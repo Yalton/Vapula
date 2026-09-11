@@ -69,3 +69,58 @@ def index_by_external_ref():
         for bead in list_all()
         if bead.get("external_ref")
     }
+
+
+def _first(rows):
+    """bd returns a list for some commands and a bare object for others."""
+    if isinstance(rows, dict):
+        return rows
+    return rows[0] if rows else None
+
+
+def create(title, *, body, external_ref, metadata, labels=None):
+    args = [
+        "create", title,
+        "-d", body,
+        "--external-ref", external_ref,
+        "--metadata", json.dumps(metadata, sort_keys=True),
+    ]
+    if labels:
+        args += ["-l", ",".join(labels)]
+    return _first(run_json(args))["id"]
+
+
+def set_metadata(bead_id, **fields):
+    args = ["update", bead_id]
+    for key, value in sorted(fields.items()):
+        args += ["--set-metadata", f"{key}={value}"]
+    run_json(args)
+
+
+def close(bead_id):
+    run_json(["close", bead_id])
+
+
+def reopen(bead_id):
+    run_json(["update", bead_id, "--status", "open"])
+
+
+def dep_add(blocked_id, blocker_id):
+    """Record that *blocked_id* depends on *blocker_id*, matching bd's argument
+    order: `bd dep add <blocked> <blocker>`."""
+    run_json(["dep", "add", blocked_id, blocker_id])
+
+
+def ready_claim(*, actor, labels=None, exclude_labels=None):
+    """Atomically claim the first ready bead, or None if there is none.
+
+    This is the whole claiming mechanism. bd applies blocker-aware semantics and
+    the claim in one transaction, so two scanners cannot take the same bead and
+    there is no assignment race to lose.
+    """
+    args = ["ready", "--claim"]
+    for label in labels or []:
+        args += ["--label", label]
+    for label in exclude_labels or []:
+        args += ["--exclude-label", label]
+    return _first(run_json(args, actor=actor))
