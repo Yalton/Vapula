@@ -8,7 +8,13 @@ HOST="${FLEET_HOST:-yalt@192.168.1.154}"
 DEST='$HOME/.openhands'
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-files=("agent-fleet-scan.py" "fleet/__init__.py" "fleet/beads.py" "fleet/sync.py")
+# Derived, never hardcoded: a list written by hand silently omits a module the
+# scanner imports, and the scan then dies in the container while every local
+# test passes. fleet/merge.py and fleet/project.py were both missed this way.
+files=("agent-fleet-scan.py")
+while IFS= read -r module; do
+  files+=("${module#"$SRC"/}")
+done < <(find "$SRC/fleet" -name '*.py' -type f | sort)
 
 echo "staging to ${HOST}"
 tar -C "$SRC" -cf - "${files[@]}" | ssh "$HOST" "cat > /tmp/fleet-deploy.tar"
