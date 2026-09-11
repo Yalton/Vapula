@@ -205,6 +205,19 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(count, 2)
         self.assertEqual(set_metadata.call_count, 2)
 
+    def test_dry_run_inspects_without_claiming(self):
+        """A dry run must not mutate the queue. Claiming first and checking the
+        flag afterwards left beads in_progress with no worker behind them."""
+        with patch.object(scan.beads, "ready_claim") as ready_claim, \
+                patch.object(scan.beads, "ready", return_value=[self._bead(1)]) as ready, \
+                patch.object(scan, "spawn") as spawn:
+            count = scan.dispatch("token", "key", "bot", max_spawn=2, dry_run=True)
+
+        ready_claim.assert_not_called()
+        ready.assert_called_once()
+        spawn.assert_not_called()
+        self.assertEqual(count, 1)
+
     def test_stops_when_nothing_is_ready(self):
         with patch.object(scan.beads, "ready_claim", return_value=None), \
                 patch.object(scan, "spawn") as spawn:

@@ -111,6 +111,17 @@ def dep_add(blocked_id, blocker_id):
     run_json(["dep", "add", blocked_id, blocker_id])
 
 
+def ready(*, labels=None, exclude_labels=None):
+    """Ready work, read-only. Used by dry runs, which must not mutate the queue."""
+    args = ["ready"]
+    for label in labels or []:
+        args += ["--label", label]
+    for label in exclude_labels or []:
+        args += ["--exclude-label", label]
+    rows = run_json(args)
+    return rows if isinstance(rows, list) else [rows]
+
+
 def ready_claim(*, actor, labels=None, exclude_labels=None):
     """Atomically claim the first ready bead, or None if there is none.
 

@@ -443,6 +443,15 @@ def dispatch(token, key, bot, max_spawn, dry_run):
     code here. A claim that cannot be turned into a running worker is handed back
     immediately rather than left in_progress with nothing working it.
     """
+    if dry_run:
+        # Read-only: claiming here would leave beads in_progress with no worker
+        # behind them, which is the opposite of what a dry run is for.
+        candidates = beads.ready()[:max_spawn]
+        for bead in candidates:
+            metadata = bead.get("metadata") or {}
+            print(f"  {metadata.get('repo')}#{metadata.get('issue')}: would spawn")
+        return len(candidates)
+
     spawned = 0
     while spawned < max_spawn:
         bead = beads.ready_claim(actor=FLEET_ACTOR)
@@ -451,10 +460,6 @@ def dispatch(token, key, bot, max_spawn, dry_run):
         repo = bead["metadata"]["repo"]
         number = bead["metadata"]["issue"]
         issue = gitea(f"/repos/{repo}/issues/{number}", token)
-        if dry_run:
-            print(f"  {repo}#{number}: would spawn")
-            spawned += 1
-            continue
         try:
             conversation = spawn(repo, issue, bot, token, key, False)
         except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
