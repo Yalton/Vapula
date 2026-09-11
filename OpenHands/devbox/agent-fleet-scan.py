@@ -856,6 +856,20 @@ def spawn_ci_fix(repo, pr, status, bot, token, key, dry_run):
     return canvas("/api/conversations", key, "POST", body)["id"]
 
 
+def enrolled_repos():
+    """Repositories with outstanding queued work.
+
+    The integration branch is created, not merely read, so this must be narrower
+    than "every repository the bot collaborates on". Using the wider set put an
+    integration branch on Weltbon, which has no agent issues at all.
+    """
+    return {
+        (bead.get("metadata") or {}).get("repo")
+        for bead in beads.list_all()
+        if bead.get("status") != "closed" and (bead.get("metadata") or {}).get("repo")
+    }
+
+
 def provider_usage():
     """Percent of each frontier window consumed, or None where never polled."""
     try:
@@ -991,10 +1005,13 @@ def main():
     # on it and their merged work accumulates there, so a dependent clones a base
     # that already contains its prerequisite rather than stacking on its branch.
     if not args.dry_run:
-        for repo in repos:
-            settings = project_settings(repo, token)
-            ensure_integration_branch(repo, settings["integration_branch"], token)
-            merge_ready_pulls(repo, settings["integration_branch"], bot, token)
+        for repo in sorted(enrolled_repos() & set(repos)):
+            try:
+                settings = project_settings(repo, token)
+                ensure_integration_branch(repo, settings["integration_branch"], token)
+                merge_ready_pulls(repo, settings["integration_branch"], bot, token)
+            except Exception as exc:  # noqa: BLE001 - one repo must not stop the scan
+                print(f"  {repo}: integration phase failed ({exc})", file=sys.stderr)
 
     spawned = 0
 

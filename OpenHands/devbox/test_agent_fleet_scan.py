@@ -636,5 +636,24 @@ class FrontierRoutingTests(unittest.TestCase):
         set_labels.assert_called_once_with("fleet-1", ["tier:frontier"])
 
 
+class EnrolledReposTests(unittest.TestCase):
+    def test_only_repos_with_queued_work_are_enrolled(self):
+        """ensure_integration_branch creates a branch. Running it for every repo
+        the bot can see put an integration branch on Weltbon, a real project
+        with no agent issues at all."""
+        rows = [
+            {"status": "open", "metadata": {"repo": "o/lab"}},
+            {"status": "in_progress", "metadata": {"repo": "o/other"}},
+            {"status": "closed", "metadata": {"repo": "o/finished"}},
+        ]
+        with patch.object(scan.beads, "list_all", return_value=rows):
+            self.assertEqual(scan.enrolled_repos(), {"o/lab", "o/other"})
+
+    def test_a_repo_whose_work_is_all_closed_is_not_enrolled(self):
+        rows = [{"status": "closed", "metadata": {"repo": "o/done"}}]
+        with patch.object(scan.beads, "list_all", return_value=rows):
+            self.assertEqual(scan.enrolled_repos(), set())
+
+
 if __name__ == "__main__":
     unittest.main()
