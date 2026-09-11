@@ -390,6 +390,17 @@ def dependency_branch(repo, issue, token):
     return ""
 
 
+def blockers(repo, number, token):
+    """Issue numbers blocking *number*, from Gitea's native dependency graph.
+
+    Replaces parsing "Depends on #N" out of the issue body: re.search takes only
+    the first match, so an issue with two prerequisites silently lost one, and
+    nothing checked for cycles.
+    """
+    found = gitea(f"/repos/{repo}/issues/{number}/dependencies", token) or []
+    return [dep["number"] for dep in found]
+
+
 def promote_ready_staged_issues(repo, token, dry_run):
     """Promote a staged issue once its declared prerequisite has an open PR."""
     labels = gitea(f"/repos/{repo}/labels?limit=100", token) or []

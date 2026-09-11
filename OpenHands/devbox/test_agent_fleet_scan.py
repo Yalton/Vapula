@@ -249,5 +249,24 @@ class AutomationWorkspacePruneTests(unittest.TestCase):
             scan.prune_automation_workspaces(keep=1)
 
 
+class BlockersTests(unittest.TestCase):
+    def test_blockers_reads_giteas_native_dependency_endpoint(self):
+        seen = {}
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            seen["path"] = path
+            return [{"number": 1}, {"number": 2}]
+
+        with patch.object(scan, "gitea", side_effect=fake_gitea):
+            result = scan.blockers("o/r", 3, "token")
+
+        self.assertEqual(seen["path"], "/repos/o/r/issues/3/dependencies")
+        self.assertEqual(result, [1, 2])
+
+    def test_no_dependencies_is_an_empty_list(self):
+        with patch.object(scan, "gitea", return_value=None):
+            self.assertEqual(scan.blockers("o/r", 3, "token"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
