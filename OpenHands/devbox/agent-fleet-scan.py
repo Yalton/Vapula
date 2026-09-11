@@ -29,6 +29,8 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from fleet import beads, sync
+
 # Configuration comes from the environment when present, so the same script runs
 # unchanged as a host systemd timer and inside an automation sandbox, where
 # loopback is not Canvas and secrets arrive as environment variables.
@@ -388,6 +390,39 @@ def dependency_branch(repo, issue, token):
         if re.search(rf"#{number}(?!\d)", pr.get("body") or ""):
             return (pr.get("head") or {}).get("ref")
     return ""
+
+
+def sync_all(repos, token):
+    """Project every enrolled repository's agent issues into Beads.
+
+    The index is read once per scan rather than once per repository: it is a
+    single bd invocation covering every project, and reading it repeatedly would
+    let one repository's sync see a stale view of another's.
+    """
+    existing = beads.index_by_external_ref()
+    ids = {}
+    for repo in repos:
+        ids.update(sync.sync_repo(
+            repo,
+            open_issues(repo, token),
+            lambda number, r=repo: blockers(r, number, token),
+            existing,
+        ))
+    return ids
+
+
+def sync_all_safely(repos, token):
+    """Run the projection without letting it take the scan down with it.
+
+    While dispatch still runs off Gitea labels, the Beads projection is an
+    observation. An unreachable queue must cost that observation and nothing
+    else: raising here would abort the run before CI remediation and issue work,
+    which are still the parts doing real work.
+    """
+    try:
+        sync_all(repos, token)
+    except Exception as exc:  # noqa: BLE001 - observation must never break the fleet
+        print(f"beads projection failed ({exc}); continuing", file=sys.stderr)
 
 
 def blockers(repo, number, token):
@@ -772,6 +807,11 @@ def main():
     tracked_launches = _worker_launches()
     repos = tracked_repos(token)
     print(f"bot {bot} tracks {len(repos)} repo(s): {', '.join(repos)}")
+
+    # Observing only for now: the projection runs so it can be compared against
+    # Gitea before dispatch is moved onto it.
+    if not args.dry_run:
+        sync_all_safely(repos, token)
 
     spawned = 0
 

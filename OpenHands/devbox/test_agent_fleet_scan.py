@@ -5,12 +5,18 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+
+# The scanner imports the `fleet` package that sits beside it. importlib does
+# not put the loaded file's directory on sys.path, so without this the whole
+# test module fails to import.
+sys.path.insert(0, str(Path(__file__).parent))
 
 MODULE_PATH = Path(__file__).with_name("agent-fleet-scan.py")
 SPEC = importlib.util.spec_from_file_location("agent_fleet_scan", MODULE_PATH)
@@ -266,6 +272,31 @@ class BlockersTests(unittest.TestCase):
     def test_no_dependencies_is_an_empty_list(self):
         with patch.object(scan, "gitea", return_value=None):
             self.assertEqual(scan.blockers("o/r", 3, "token"), [])
+
+
+class SyncAllTests(unittest.TestCase):
+    def test_each_enrolled_repo_is_synced_with_its_own_issues(self):
+        synced = []
+
+        def fake_sync_repo(repo, issues, blockers_for, existing):
+            synced.append((repo, [i["number"] for i in issues]))
+            return {}
+
+        with patch.object(scan, "open_issues", side_effect=lambda r, t: [{"number": 1}]), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.sync, "sync_repo", side_effect=fake_sync_repo):
+            scan.sync_all(["o/a", "o/b"], "token")
+
+        self.assertEqual(synced, [("o/a", [1]), ("o/b", [1])])
+
+
+class SyncIsObservationalTests(unittest.TestCase):
+    def test_a_failing_projection_does_not_abort_the_scan(self):
+        """Phase 1 runs the sync alongside the working scheduler. A queue that is
+        unreachable must cost the projection, never the fleet's actual work."""
+        with patch.object(scan.beads, "index_by_external_ref",
+                          side_effect=RuntimeError("bd not installed")):
+            scan.sync_all_safely(["o/a"], "token")
 
 
 if __name__ == "__main__":
