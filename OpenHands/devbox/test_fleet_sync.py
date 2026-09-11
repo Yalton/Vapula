@@ -72,5 +72,42 @@ class SyncRepoTests(unittest.TestCase):
         self.assertEqual(self.deps, [])
 
 
+class DescopeTests(unittest.TestCase):
+    def setUp(self):
+        self.closed = []
+        self.patches = [
+            patch("fleet.sync.beads.create", return_value="bead-new"),
+            patch("fleet.sync.beads.close", side_effect=self.closed.append),
+            patch("fleet.sync.beads.dep_add"),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def test_a_bead_whose_issue_left_scope_is_closed(self):
+        existing = {"gitea-o/r#9": {"id": "bead-9", "status": "open"}}
+
+        sync.sync_repo("o/r", [], lambda n: [], existing=existing)
+
+        self.assertEqual(self.closed, ["bead-9"])
+
+    def test_an_already_closed_bead_is_not_closed_again(self):
+        existing = {"gitea-o/r#9": {"id": "bead-9", "status": "closed"}}
+
+        sync.sync_repo("o/r", [], lambda n: [], existing=existing)
+
+        self.assertEqual(self.closed, [])
+
+    def test_another_repositorys_beads_are_untouched(self):
+        existing = {"gitea-other/repo#1": {"id": "bead-x", "status": "open"}}
+
+        sync.sync_repo("o/r", [], lambda n: [], existing=existing)
+
+        self.assertEqual(self.closed, [])
+
+
 if __name__ == "__main__":
     unittest.main()

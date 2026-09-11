@@ -39,6 +39,18 @@ def sync_repo(repo, issues, blockers_for, existing):
             metadata={"repo": repo, "issue": issue["number"]},
         )
 
+    # An issue that loses the agent label leaves scope. Its bead must close, or
+    # it stays claimable forever: bd ready has no idea the issue was descoped.
+    prefix = f"gitea-{repo}#"
+    for ref, bead in existing.items():
+        if not ref.startswith(prefix):
+            continue  # another project's bead
+        if ref in ids:
+            continue  # still in scope
+        if bead.get("status") == "closed":
+            continue
+        beads.close(bead["id"])
+
     for issue in issues:
         ref = external_ref(repo, issue["number"])
         for blocker in blockers_for(issue["number"]):
