@@ -128,5 +128,19 @@ class LabelTests(unittest.TestCase):
         self.assertEqual(calls[0][calls[0].index("--set-labels") + 1], "tier:claude")
 
 
+class ReopenTests(unittest.TestCase):
+    def test_reopen_also_clears_the_assignee(self):
+        """`bd ready --claim` skips any bead that already has an assignee, even
+        an open one. Reopening without clearing it strands the bead forever:
+        ready lists it, claim refuses it, and nothing ever works it again."""
+        calls = []
+        with patch.object(beads, "run_json", side_effect=lambda a, actor=None: calls.append(a) or []):
+            beads.reopen("fleet-1")
+
+        self.assertTrue(any("--status" in c for c in calls))
+        assign = [c for c in calls if c and c[0] == "assign"]
+        self.assertEqual(assign, [["assign", "fleet-1", ""]])
+
+
 if __name__ == "__main__":
     unittest.main()

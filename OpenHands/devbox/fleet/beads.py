@@ -102,7 +102,15 @@ def close(bead_id):
 
 
 def reopen(bead_id):
+    """Return a bead to the queue, assignee and all.
+
+    Clearing the assignee is not cosmetic: `bd ready --claim` skips any bead
+    that already has one, even an open bead, so reopening without clearing it
+    strands the work forever -- ready lists it, claim refuses it, and nothing
+    ever picks it up again.
+    """
     run_json(["update", bead_id, "--status", "open"])
+    run_json(["assign", bead_id, ""])
 
 
 def dep_add(blocked_id, blocker_id):
