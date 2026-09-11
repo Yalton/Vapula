@@ -383,6 +383,32 @@ def has_open_pr(repo, number, token):
 
 
 
+def open_review_pull(repo, branch, token):
+    """Open a single integration-to-default pull request for a human to review.
+
+    Opened, never merged. This is the one place a person is required, and it is
+    one review of the whole chain rather than one per issue.
+    """
+    default = gitea(f"/repos/{repo}", token)["default_branch"]
+    for pull in gitea(f"/repos/{repo}/pulls?state=open&limit=50", token) or []:
+        if ((pull.get("head") or {}).get("ref") == branch
+                and (pull.get("base") or {}).get("ref") == default):
+            return None  # already waiting on a human
+    comparison = gitea(f"/repos/{repo}/compare/{default}...{branch}", token) or {}
+    if not comparison.get("total_commits"):
+        return None  # nothing to review
+    created = gitea(f"/repos/{repo}/pulls", token, "POST", {
+        "title": f"Integrate agent work into {default}",
+        "body": f"Automated: every agent issue in this project is complete.\n\n"
+                f"{comparison['total_commits']} commit(s) on `{branch}`. "
+                f"Review and merge when satisfied. Nothing merges this automatically.",
+        "head": branch,
+        "base": default,
+    })
+    print(f"  {repo}: opened review pull request !{created['number']}")
+    return created["number"]
+
+
 MAX_ATTEMPTS_PER_TIER = 2
 
 
@@ -970,6 +996,23 @@ def main():
     # whose blockers are all closed, and claims it in the same transaction.
     claimed, queue_failed = dispatch_safely(token, key, bot, args.max_spawn - spawned, args.dry_run)
     spawned += claimed
+
+    # A project with nothing left in the queue has finished its chain. One
+    # review pull request for the whole thing, opened and left for a human.
+    if not args.dry_run and not queue_failed:
+        outstanding = set()
+        for bead in beads.list_all():
+            if bead.get("status") != "closed":
+                outstanding.add(((bead.get("metadata") or {}).get("repo")))
+        for repo in repos:
+            if repo in outstanding:
+                continue
+            try:
+                settings = project_settings(repo, token)
+                open_review_pull(repo, settings["integration_branch"], token)
+            except Exception as exc:  # noqa: BLE001 - review is not worth a failed scan
+                print(f"  {repo}: could not open review pull request ({exc})",
+                      file=sys.stderr)
 
     if spawned == 0 and not args.dry_run:
         queue_self_for_deletion(key)

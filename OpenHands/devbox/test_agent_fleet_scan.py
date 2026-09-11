@@ -528,5 +528,54 @@ class AgentSettingsTests(unittest.TestCase):
         self.assertEqual(scan.agent_settings("nonsense")["agent_kind"], "openhands")
 
 
+class ReviewPullTests(unittest.TestCase):
+    def test_a_review_pull_is_opened_when_no_work_remains(self):
+        created = {}
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return []
+            if path == "/repos/o/r":
+                return {"default_branch": "master"}
+            if path.endswith("/compare/master...integration"):
+                return {"total_commits": 3}
+            if method == "POST" and path.endswith("/pulls"):
+                created.update(payload)
+                return {"number": 42}
+            return {}
+
+        with patch.object(scan, "gitea", side_effect=fake_gitea):
+            number = scan.open_review_pull("o/r", "integration", "t")
+
+        self.assertEqual(number, 42)
+        self.assertEqual(created["head"], "integration")
+        self.assertEqual(created["base"], "master")
+
+    def test_no_pull_is_opened_when_integration_matches_the_default_branch(self):
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return []
+            if path == "/repos/o/r":
+                return {"default_branch": "master"}
+            if path.endswith("/compare/master...integration"):
+                return {"total_commits": 0}
+            self.fail(f"must not call {path}")
+
+        with patch.object(scan, "gitea", side_effect=fake_gitea):
+            self.assertIsNone(scan.open_review_pull("o/r", "integration", "t"))
+
+    def test_an_existing_review_pull_is_not_duplicated(self):
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [{"number": 7, "head": {"ref": "integration"},
+                         "base": {"ref": "master"}}]
+            if path == "/repos/o/r":
+                return {"default_branch": "master"}
+            self.fail(f"must not call {path}")
+
+        with patch.object(scan, "gitea", side_effect=fake_gitea):
+            self.assertIsNone(scan.open_review_pull("o/r", "integration", "t"))
+
+
 if __name__ == "__main__":
     unittest.main()
