@@ -95,120 +95,6 @@ class CiFixPromptTests(unittest.TestCase):
         self.assertIn("never merge", scan.CI_FIX_PROMPT)
 
 
-class WorkerLifecycleTests(unittest.TestCase):
-    def setUp(self):
-        self.tempdir = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tempdir.name)
-        self.state_patch = patch.object(scan, "STATE_DIR", self.state_dir)
-        self.state_patch.start()
-
-    def tearDown(self):
-        self.state_patch.stop()
-        self.tempdir.cleanup()
-
-    def _record_launch(self):
-        scan.record_worker_launch("acme/widget", 7, "conversation-7")
-
-    def test_running_worker_keeps_claim_and_launch_record(self):
-        self._record_launch()
-        with patch.object(scan, "has_open_pr", return_value=False), \
-                patch.object(scan, "canvas", return_value={"execution_status": "running"}), \
-                patch.object(scan, "gitea") as gitea, \
-                patch.object(scan, "release") as release:
-            scan.reconcile_worker_launches("token", "canvas-key", "openhands-bot")
-
-        release.assert_not_called()
-        gitea.assert_not_called()
-        self.assertEqual(scan._worker_launches(), {
-            "acme/widget#7": {"conversation_id": "conversation-7"},
-        })
-
-    def test_terminal_worker_without_pr_releases_our_claim(self):
-        self._record_launch()
-
-        def fake_gitea(path, token, method="GET", payload=None):
-            if path == "/repos/acme/widget/issues/7":
-                return {"assignees": [{"login": "openhands-bot"}]}
-            self.assertEqual(path, "/repos/acme/widget/issues/7/comments")
-            self.assertEqual(method, "POST")
-            self.assertIn("claim released", payload["body"])
-            return {}
-
-        with patch.object(scan, "has_open_pr", return_value=False), \
-                patch.object(scan, "canvas", return_value={"execution_status": "error"}), \
-                patch.object(scan, "gitea", side_effect=fake_gitea), \
-                patch.object(scan, "release") as release:
-            scan.reconcile_worker_launches("token", "canvas-key", "openhands-bot")
-
-        release.assert_called_once_with("acme/widget", 7, "token")
-        self.assertEqual(scan._worker_launches(), {})
-
-    def test_terminal_worker_preserves_changed_issue_owner(self):
-        self._record_launch()
-        with patch.object(scan, "has_open_pr", return_value=False), \
-                patch.object(scan, "canvas", return_value={"execution_status": "stopped"}), \
-                patch.object(scan, "gitea", return_value={"assignees": [{"login": "human"}]}), \
-                patch.object(scan, "release") as release:
-            scan.reconcile_worker_launches("token", "canvas-key", "openhands-bot")
-
-        release.assert_not_called()
-        self.assertEqual(scan._worker_launches(), {})
-
-    def test_corrupt_launch_ledger_keeps_claims_and_rejects_new_record(self):
-        ledger = self.state_dir / scan.WORKER_LAUNCHES
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        ledger.write_text("not json")
-
-        with patch.object(scan, "has_open_pr") as has_open_pr, \
-                patch.object(scan, "canvas") as canvas:
-            scan.reconcile_worker_launches("token", "canvas-key", "openhands-bot")
-
-        has_open_pr.assert_not_called()
-        canvas.assert_not_called()
-        with self.assertRaisesRegex(RuntimeError, "unreadable"):
-            self._record_launch()
-        self.assertEqual(ledger.read_text(), "not json")
-
-
-    def test_one_failing_entry_does_not_abort_the_rest_of_reconciliation(self):
-        scan.record_worker_launch("acme/widget", 7, "conversation-7")
-        scan.record_worker_launch("acme/widget", 8, "conversation-8")
-
-        def fake_has_open_pr(repo, number, token):
-            if number == 7:
-                raise RuntimeError("gitea is briefly unavailable")
-            return True
-
-        with patch.object(scan, "has_open_pr", side_effect=fake_has_open_pr), \
-                patch.object(scan, "canvas") as canvas, \
-                patch.object(scan, "gitea") as gitea, \
-                patch.object(scan, "release") as release:
-            scan.reconcile_worker_launches("token", "canvas-key", "openhands-bot")
-
-        canvas.assert_not_called()
-        gitea.assert_not_called()
-        release.assert_not_called()
-        self.assertEqual(scan._worker_launches(), {
-            "acme/widget#7": {"conversation_id": "conversation-7"},
-        })
-
-    def test_unparseable_ledger_key_is_skipped_without_losing_other_entries(self):
-        scan.record_worker_launch("acme/widget", 8, "conversation-8")
-        ledger = self.state_dir / scan.WORKER_LAUNCHES
-        launches = json.loads(ledger.read_text())
-        launches["garbage-key"] = {"conversation_id": "conversation-x"}
-        ledger.write_text(json.dumps(launches))
-
-        with patch.object(scan, "has_open_pr", return_value=True), \
-                patch.object(scan, "canvas") as canvas, \
-                patch.object(scan, "release") as release:
-            scan.reconcile_worker_launches("token", "canvas-key", "openhands-bot")
-
-        canvas.assert_not_called()
-        release.assert_not_called()
-        self.assertEqual(scan._worker_launches(), {
-            "garbage-key": {"conversation_id": "conversation-x"},
-        })
 
 class AutomationWorkspacePruneTests(unittest.TestCase):
     """Canvas leaves a ~500 MB venv per automation run behind. At a 15-minute
@@ -297,6 +183,92 @@ class SyncIsObservationalTests(unittest.TestCase):
         with patch.object(scan.beads, "index_by_external_ref",
                           side_effect=RuntimeError("bd not installed")):
             scan.sync_all_safely(["o/a"], "token")
+
+
+class DispatchTests(unittest.TestCase):
+    def _bead(self, number):
+        return {
+            "id": f"fleet-{number}",
+            "metadata": {"repo": "o/r", "issue": number},
+        }
+
+    def test_claims_and_spawns_until_the_cap_is_reached(self):
+        claims = [self._bead(1), self._bead(2), self._bead(3)]
+        spawned = []
+
+        with patch.object(scan.beads, "ready_claim", side_effect=claims), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
+                patch.object(scan, "spawn", side_effect=lambda *a, **k: spawned.append(a) or "conv-1"):
+            count = scan.dispatch("token", "key", "bot", max_spawn=2, dry_run=False)
+
+        self.assertEqual(count, 2)
+        self.assertEqual(set_metadata.call_count, 2)
+
+    def test_stops_when_nothing_is_ready(self):
+        with patch.object(scan.beads, "ready_claim", return_value=None), \
+                patch.object(scan, "spawn") as spawn:
+            count = scan.dispatch("token", "key", "bot", max_spawn=2, dry_run=False)
+
+        self.assertEqual(count, 0)
+        spawn.assert_not_called()
+
+    def test_a_failed_launch_reopens_the_bead_rather_than_stranding_it(self):
+        with patch.object(scan.beads, "ready_claim", side_effect=[self._bead(1), None]), \
+                patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
+                patch.object(scan, "spawn", side_effect=RuntimeError("canvas down")):
+            count = scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+
+        self.assertEqual(count, 0)
+        reopen.assert_called_once_with("fleet-1")
+
+
+class BeadReconcileTests(unittest.TestCase):
+    def _in_progress(self, conversation="conv-1"):
+        return [{
+            "id": "fleet-1",
+            "status": "in_progress",
+            "metadata": {"repo": "o/r", "issue": 1, "conversation_id": conversation},
+        }]
+
+    def test_dead_worker_without_a_pr_reopens_the_bead(self):
+        with patch.object(scan.beads, "list_all", return_value=self._in_progress()), \
+                patch.object(scan, "has_open_pr", return_value=False), \
+                patch.object(scan, "canvas", return_value={"execution_status": "error"}), \
+                patch.object(scan, "gitea") as gitea, \
+                patch.object(scan.beads, "reopen") as reopen:
+            scan.reconcile("token", "key")
+
+        reopen.assert_called_once_with("fleet-1")
+        self.assertTrue(any("comments" in c.args[0] for c in gitea.call_args_list))
+
+    def test_running_worker_is_left_alone(self):
+        with patch.object(scan.beads, "list_all", return_value=self._in_progress()), \
+                patch.object(scan, "has_open_pr", return_value=False), \
+                patch.object(scan, "canvas", return_value={"execution_status": "running"}), \
+                patch.object(scan.beads, "reopen") as reopen:
+            scan.reconcile("token", "key")
+
+        reopen.assert_not_called()
+
+    def test_unreachable_canvas_retains_the_claim(self):
+        with patch.object(scan.beads, "list_all", return_value=self._in_progress()), \
+                patch.object(scan, "has_open_pr", return_value=False), \
+                patch.object(scan, "canvas", side_effect=RuntimeError("canvas down")), \
+                patch.object(scan.beads, "reopen") as reopen:
+            scan.reconcile("token", "key")
+
+        reopen.assert_not_called()
+
+    def test_a_bead_with_an_open_pr_is_left_alone_even_when_the_worker_is_dead(self):
+        with patch.object(scan.beads, "list_all", return_value=self._in_progress()), \
+                patch.object(scan, "has_open_pr", return_value=True), \
+                patch.object(scan, "canvas", return_value={"execution_status": "finished"}), \
+                patch.object(scan.beads, "reopen") as reopen:
+            scan.reconcile("token", "key")
+
+        reopen.assert_not_called()
 
 
 if __name__ == "__main__":

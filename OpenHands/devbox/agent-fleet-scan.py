@@ -6,9 +6,15 @@ giving it to a language model buys unreliability for tokens. This script does th
 deterministic part -- find, claim, spawn, reap -- and the agent only does the
 work it is good at, which is writing the fix.
 
-The claim lives in Gitea: an issue is claimed by assigning it to the bot. That is
-the only state every agent can see regardless of which fleet, machine or backend
-it runs on. See agent-fleet-design.md.
+The queue lives in Beads. Each scan projects the agent-labelled issues of every
+enrolled repository into it, one way, and then claims ready work with
+`bd ready --claim` -- a single transaction that applies blocker-aware semantics
+and takes the claim together, so dependency ordering and the claim race are both
+the queue's problem rather than this script's.
+
+Gitea remains where humans file work and where the dependency graph is declared.
+Nothing here writes scheduling state back to it. See
+docs/superpowers/specs/2026-09-10-fleet-scheduling-design.md.
 
 Run it by hand for a dry run:
 
@@ -38,7 +44,6 @@ GITEA = os.environ.get("GITEA_URL", "https://gitea.example")
 CANVAS = os.environ.get("CANVAS_URL", "http://127.0.0.1:8000")
 TOKEN_FILE = Path.home() / ".config" / "agent-fleet" / "gitea-token"
 LABEL = "agent"
-STAGED_LABEL = "staged"
 # Nemotron 3.5 Lightning, ggml-org Q4_0 pulled from Hugging Face through ollama.
 # Chosen on measurement, 2026-09-10: fastest of five models on the same issue
 # (59s), second-lowest prompt tokens, and 524,288 tokens of fully resident
@@ -49,10 +54,6 @@ LLM_BASE_URL = "http://172.17.0.1:8787/v1"
 # One RTX 4090 runs one 30B model at a time; ollama serialises the rest. Spawning
 # more than this produces a queue, not throughput. API-backed fleets can raise it.
 MAX_SPAWN_PER_CYCLE = 2
-
-# An assigned issue with no pull request and no movement for this long is treated
-# as abandoned by a crashed agent, and released for another attempt.
-STALE_CLAIM_MINUTES = 45
 
 # Two failed attempts is enough. A cron retrying an impossible task forever is a
 # treadmill that burns a GPU.
@@ -118,7 +119,6 @@ STATE_DIR = Path(os.environ.get("FLEET_STATE_DIR") or _default_state_dir())
 # conversation it is currently executing inside, so the deletion is deferred by
 # one cycle. Runs that spawned work are never queued.
 PENDING_DELETE = "pending-delete.json"
-WORKER_LAUNCHES = "worker-launches.json"
 
 # Canvas materialises a fresh workspace per automation run, builds a ~500 MB
 # virtualenv in it, and never removes it. At a 15-minute cron that is roughly
@@ -381,16 +381,6 @@ def has_open_pr(repo, number, token):
     )
 
 
-def dependency_branch(repo, issue, token):
-    match = re.search(r"(?im)^\s*depends\s+on\s+#(\d+)\b", issue.get("body") or "")
-    if not match:
-        return None
-    number = int(match.group(1))
-    for pr in gitea(f"/repos/{repo}/pulls?state=open&limit=50", token) or []:
-        if re.search(rf"#{number}(?!\d)", pr.get("body") or ""):
-            return (pr.get("head") or {}).get("ref")
-    return ""
-
 
 def sync_all(repos, token):
     """Project every enrolled repository's agent issues into Beads.
@@ -409,6 +399,72 @@ def sync_all(repos, token):
             existing,
         ))
     return ids
+
+
+FLEET_ACTOR = os.environ.get("FLEET_ACTOR", "local-fleet")
+
+TERMINAL_STATUSES = {"FINISHED", "STOPPED", "ERROR", "FAILED"}
+
+
+def reconcile(token, key):
+    """Hand back beads whose worker died without producing a pull request.
+
+    Canvas reports execution_status in lowercase, so it is upper-cased before
+    comparison. Comparing it raw is why the previous reconciler never released
+    anything while its tests passed.
+    """
+    for bead in beads.list_all():
+        if bead.get("status") != "in_progress":
+            continue
+        metadata = bead.get("metadata") or {}
+        repo, number = metadata.get("repo"), metadata.get("issue")
+        conversation = metadata.get("conversation_id")
+        if not (repo and number and conversation):
+            continue
+        try:
+            if has_open_pr(repo, number, token):
+                continue
+            status = canvas(f"/api/conversations/{conversation}", key).get("execution_status")
+            if (status or "").upper() not in TERMINAL_STATUSES:
+                continue  # running, or ambiguous: never duplicate work
+            beads.reopen(bead["id"])
+            gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
+                  {"body": "Worker ended without a pull request; returned to the queue."})
+            print(f"  {repo}#{number}: worker {status}; bead reopened")
+        except Exception as exc:  # noqa: BLE001 - one bad bead must not abort the scan
+            print(f"could not reconcile {bead['id']} ({exc}); claim retained", file=sys.stderr)
+
+
+def dispatch(token, key, bot, max_spawn, dry_run):
+    """Claim ready beads and start a worker for each.
+
+    bd applies blocker-aware semantics inside the claim, so an issue whose
+    prerequisite is still open is never returned and dependency ordering needs no
+    code here. A claim that cannot be turned into a running worker is handed back
+    immediately rather than left in_progress with nothing working it.
+    """
+    spawned = 0
+    while spawned < max_spawn:
+        bead = beads.ready_claim(actor=FLEET_ACTOR)
+        if not bead:
+            break
+        repo = bead["metadata"]["repo"]
+        number = bead["metadata"]["issue"]
+        issue = gitea(f"/repos/{repo}/issues/{number}", token)
+        if dry_run:
+            print(f"  {repo}#{number}: would spawn")
+            spawned += 1
+            continue
+        try:
+            conversation = spawn(repo, issue, bot, token, key, False)
+        except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
+            beads.reopen(bead["id"])
+            print(f"  {repo}#{number}: launch failed ({exc}); bead reopened", file=sys.stderr)
+            continue
+        beads.set_metadata(bead["id"], conversation_id=conversation)
+        spawned += 1
+        print(f"  {repo}#{number}: claimed {bead['id']} and spawned {conversation}")
+    return spawned
 
 
 def sync_all_safely(repos, token):
@@ -436,41 +492,6 @@ def blockers(repo, number, token):
     return [dep["number"] for dep in found]
 
 
-def promote_ready_staged_issues(repo, token, dry_run):
-    """Promote a staged issue once its declared prerequisite has an open PR."""
-    labels = gitea(f"/repos/{repo}/labels?limit=100", token) or []
-    ids = {label.get("name"): label.get("id") for label in labels}
-    if not ids.get(LABEL) or not ids.get(STAGED_LABEL):
-        return
-    staged = gitea(f"/repos/{repo}/issues?state=open&labels={STAGED_LABEL}&limit=50", token) or []
-    for issue in staged:
-        if issue.get("pull_request") or not dependency_branch(repo, issue, token):
-            continue
-        print(f"  {repo}#{issue['number']}: prerequisite PR open; promoting to {LABEL}")
-        if not dry_run:
-            keep = [ids[label["name"]] for label in issue.get("labels", [])
-                    if label.get("name") != STAGED_LABEL and label.get("name") in ids]
-            gitea(f"/repos/{repo}/issues/{issue['number']}/labels", token, "PUT",
-                  {"labels": keep + [ids[LABEL]]})
-
-
-def attempt_count(issue):
-    return sum(1 for label in issue.get("labels", []) if label["name"].startswith("agent-attempt-"))
-
-
-def claim(repo, issue, bot, token):
-    """Assign the issue, then read it back. Gitea's PATCH is last-writer-wins,
-    not compare-and-set, so the read-back is what actually settles a race."""
-    number = issue["number"]
-    gitea(f"/repos/{repo}/issues/{number}", token, "PATCH", {"assignees": [bot]})
-    fresh = gitea(f"/repos/{repo}/issues/{number}", token)
-    holders = [a["login"] for a in (fresh.get("assignees") or [])]
-    return holders == [bot]
-
-
-def release(repo, number, token):
-    gitea(f"/repos/{repo}/issues/{number}", token, "PATCH", {"assignees": []})
-
 
 def prune_automation_workspaces(keep=None):
     """Delete the workspaces left by earlier automation runs.
@@ -495,132 +516,8 @@ def prune_automation_workspaces(keep=None):
         print(f"pruned {len(runs) - keep} stale automation workspace(s)")
 
 
-def _worker_launches():
-    path = STATE_DIR / WORKER_LAUNCHES
-    if not path.exists():
-        return {}
-    try:
-        launches = json.loads(path.read_text())
-    except (ValueError, OSError):
-        print("worker launch ledger is unreadable; retaining worker claims", file=sys.stderr)
-        return None
-    if not isinstance(launches, dict):
-        print("worker launch ledger has invalid shape; retaining worker claims", file=sys.stderr)
-        return None
-    return launches
 
 
-def _save_worker_launches(launches):
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    path = STATE_DIR / WORKER_LAUNCHES
-    temporary = path.with_name(f"{path.name}.tmp")
-    temporary.write_text(json.dumps(launches))
-    temporary.replace(path)
-
-
-def record_worker_launch(repo, number, conversation_id):
-    launches = _worker_launches()
-    if launches is None:
-        raise RuntimeError("worker launch ledger is unreadable")
-    launches[f"{repo}#{number}"] = {"conversation_id": conversation_id}
-    _save_worker_launches(launches)
-
-
-def reconcile_worker_launches(token, key, bot):
-    """Release only workers Canvas positively reports as terminal without a PR."""
-    launches = _worker_launches()
-    if launches is None:
-        return
-    changed = False
-    for identity, launch in list(launches.items()):
-        # One unreachable repository or malformed entry must not abort the scan:
-        # reconciliation runs before any work, so an exception here would cost the
-        # whole run. A retained claim is reconciled by the next scan instead.
-        try:
-            repo, number_text = identity.rsplit("#", 1)
-            number = int(number_text)
-            if has_open_pr(repo, number, token):
-                del launches[identity]; changed = True; continue
-            try:
-                status = canvas(f"/api/conversations/{launch['conversation_id']}", key).get("execution_status")
-            except Exception:
-                continue  # missing/temporarily unavailable is ambiguous; never duplicate work
-            # Canvas reports these lowercase ("error", "finished"). Compared without
-            # normalising, the terminal test never matched and no claim was ever
-            # released: the worker died, the ledger kept its entry, and the
-            # stale-claim path skips anything the ledger knows about.
-            if (status or "").upper() in {"FINISHED", "STOPPED", "ERROR", "FAILED"}:
-                fresh = gitea(f"/repos/{repo}/issues/{number}", token)
-                if [a["login"] for a in (fresh.get("assignees") or [])] != [bot]:
-                    del launches[identity]; changed = True; continue
-                release(repo, number, token)
-                gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
-                      {"body": "Worker ended without a pull request; claim released for retry."})
-                del launches[identity]; changed = True
-        except Exception as exc:  # noqa: BLE001 - retaining the claim is the safe outcome
-            print(f"could not reconcile worker launch {identity} ({exc}); claim retained", file=sys.stderr)
-    if changed:
-        _save_worker_launches(launches)
-
-
-def is_stale(issue):
-    updated = datetime.fromisoformat(issue["updated_at"].replace("Z", "+00:00"))
-    return datetime.now(timezone.utc) - updated > timedelta(minutes=STALE_CLAIM_MINUTES)
-
-
-CI_FIX_PROMPT = """A pull request you opened is failing CI. Fix the branch so the build passes. The token is in the environment variable GITEA_TOKEN. The Gitea API base is {gitea}/api/v1
-
-Repository: {repo}
-Pull request: #{number}
-Branch: {branch}
-Failing checks: {checks}
-Job logs: {urls}
-
-Hard rules:
-- Push only to {branch}. Never push to {base}, and never merge anything.
-- The base branch is protected: never push {base}, even to test a fix.
-- **Do not edit, delete or skip tests to make the build pass.** If a test fails,
-  the test is the evidence and the code is what is wrong. Making CI green by
-  removing the check is worse than leaving it red.
-- Change as little as possible. You are fixing a build failure, not revising the
-  pull request.
-- Work only inside {workdir}.
-
-Steps:
-
-1. rm -rf {workdir}
-2. git clone https://{bot}:$GITEA_TOKEN@{host}/{repo}.git {workdir}
-3. cd {workdir} && git checkout {branch}
-4. Find out why CI failed. Fetch the job log from the URL above with curl, or reproduce the failing command locally if that is quicker.
-5. Fix the cause. If the failure is not caused by this branch — for example the same failure exists on {base} — do not invent a fix. Say so in a comment on the pull request and finish.
-6. Commit and push to {branch}. Pushing re-triggers CI; you do not need to do anything else to re-run it.
-7. Comment on the pull request describing what failed and what you changed.
-   The scanner already recorded this remediation attempt before starting you;
-   do not add another {marker} comment.
-8. Report what you did, then finish.
-"""
-
-
-WORKER_PROMPT = """Work Gitea issue {number} in the repository {repo}, end to end. The token is in the environment variable GITEA_TOKEN. The Gitea API base is {gitea}/api/v1
-
-Do these steps in order:
-{memory_step}
-1. rm -rf {workdir}
-2. git clone https://{bot}:$GITEA_TOKEN@{host}/{repo}.git {workdir}
-3. cd {workdir} && git fetch origin {base} && git checkout -b fix/issue-{number} origin/{base}
-4. Read the issue text: curl -s -H "Authorization: token $GITEA_TOKEN" {gitea}/api/v1/repos/{repo}/issues/{number}
-5. Make the code change the issue asks for, and add the tests it asks for.
-6. Run: python -m pytest -q     All tests must pass. Fix and re-run until they do.
-7. Commit all changes and push: git push -u origin fix/issue-{number}
-8. Open a pull request:
-   curl -s -X POST -H "Authorization: token $GITEA_TOKEN" -H "Content-Type: application/json" -d '{{"title":"Fix issue {number}","body":"Closes #{number}","head":"fix/issue-{number}","base":"{base}"}}' {gitea}/api/v1/repos/{repo}/pulls
-9. If you cannot finish, comment on the issue saying what blocked you, so the failure is visible rather than silent.
-{remember_step}10. Report the pull request number, then finish.
-
-8b. After the PR succeeds, promote every open issue whose body contains `Depends on #{number}`: fetch repository labels, find the `agent` ID, and PUT `{{"labels":[<agent-id>]}}` to its `/issues/<number>/labels` endpoint.
-
-Work only inside {workdir}. Do not modify anything else.
-"""
 
 
 def commit_status(repo, sha, token):
@@ -680,6 +577,60 @@ def failing_bot_prs(repo, bot, token):
             continue
         out.append((pr, status))
     return out
+
+
+CI_FIX_PROMPT = """A pull request you opened is failing CI. Fix the branch so the build passes. The token is in the environment variable GITEA_TOKEN. The Gitea API base is {gitea}/api/v1
+
+Repository: {repo}
+Pull request: #{number}
+Branch: {branch}
+Failing checks: {checks}
+Job logs: {urls}
+
+Hard rules:
+- Push only to {branch}. Never push to {base}, and never merge anything.
+- The base branch is protected: never push {base}, even to test a fix.
+- **Do not edit, delete or skip tests to make the build pass.** If a test fails,
+  the test is the evidence and the code is what is wrong. Making CI green by
+  removing the check is worse than leaving it red.
+- Change as little as possible. You are fixing a build failure, not revising the
+  pull request.
+- Work only inside {workdir}.
+
+Steps:
+
+1. rm -rf {workdir}
+2. git clone https://{bot}:$GITEA_TOKEN@{host}/{repo}.git {workdir}
+3. cd {workdir} && git checkout {branch}
+4. Find out why CI failed. Fetch the job log from the URL above with curl, or reproduce the failing command locally if that is quicker.
+5. Fix the cause. If the failure is not caused by this branch — for example the same failure exists on {base} — do not invent a fix. Say so in a comment on the pull request and finish.
+6. Commit and push to {branch}. Pushing re-triggers CI; you do not need to do anything else to re-run it.
+7. Comment on the pull request describing what failed and what you changed.
+   The scanner already recorded this remediation attempt before starting you;
+   do not add another {marker} comment.
+8. Report what you did, then finish.
+"""
+
+
+WORKER_PROMPT = """Work Gitea issue {number} in the repository {repo}, end to end. The token is in the environment variable GITEA_TOKEN. The Gitea API base is {gitea}/api/v1
+
+Do these steps in order:
+{memory_step}
+1. rm -rf {workdir}
+2. git clone https://{bot}:$GITEA_TOKEN@{host}/{repo}.git {workdir}
+3. cd {workdir} && git fetch origin {base} && git checkout -b fix/issue-{number} origin/{base}
+4. Read the issue text: curl -s -H "Authorization: token $GITEA_TOKEN" {gitea}/api/v1/repos/{repo}/issues/{number}
+5. Make the code change the issue asks for, and add the tests it asks for.
+6. Run: python -m pytest -q     All tests must pass. Fix and re-run until they do.
+7. Commit all changes and push: git push -u origin fix/issue-{number}
+8. Open a pull request:
+   curl -s -X POST -H "Authorization: token $GITEA_TOKEN" -H "Content-Type: application/json" -d '{{"title":"Fix issue {number}","body":"Closes #{number}","head":"fix/issue-{number}","base":"{base}"}}' {gitea}/api/v1/repos/{repo}/pulls
+9. If you cannot finish, comment on the issue saying what blocked you, so the failure is visible rather than silent.
+{remember_step}10. Report the pull request number, then finish.
+
+
+Work only inside {workdir}. Do not modify anything else.
+"""
 
 
 def spawn_ci_fix(repo, pr, status, bot, token, key, dry_run):
@@ -803,23 +754,17 @@ def main():
     key = None if args.dry_run else canvas_key()
     if not args.dry_run:
         drain_pending_deletions(key)
-        reconcile_worker_launches(token, key, bot)
-    tracked_launches = _worker_launches()
     repos = tracked_repos(token)
     print(f"bot {bot} tracks {len(repos)} repo(s): {', '.join(repos)}")
 
-    # Observing only for now: the projection runs so it can be compared against
-    # Gitea before dispatch is moved onto it.
+    # Gitea is projected into Beads first, so the queue this scan dispatches from
+    # reflects issues and dependencies as they are right now. Reconcile then hands
+    # back anything whose worker died, before new work is claimed.
     if not args.dry_run:
         sync_all_safely(repos, token)
+        reconcile(token, key)
 
     spawned = 0
-
-    # CI remediation runs before new issue work: a red pull request is closer to
-    # being finished than an unclaimed issue is, and leaving it red while
-    # starting more work just accumulates broken branches.
-    for repo in repos:
-        promote_ready_staged_issues(repo, token, args.dry_run)
 
     for repo in repos:
         for pr, status in failing_bot_prs(repo, bot, token):
@@ -837,69 +782,9 @@ def main():
             spawned += 1
             print(f"  {repo}#{number}: CI red, spawned fix {conversation or '(dry run)'}")
 
-    for repo in repos:
-        for issue in open_issues(repo, token):
-            number = issue["number"]
-            holders = [a["login"] for a in (issue.get("assignees") or [])]
-
-            if STUCK_LABEL in [l["name"] for l in issue.get("labels", [])]:
-                print(f"  {repo}#{number}: stuck, skipping")
-                continue
-
-            if holders:
-                if (holders == [bot] and tracked_launches is not None
-                        and f"{repo}#{number}" not in tracked_launches
-                        and not has_open_pr(repo, number, token) and is_stale(issue)):
-                    print(f"  {repo}#{number}: claim went stale, releasing")
-                    if not args.dry_run:
-                        release(repo, number, token)
-                else:
-                    print(f"  {repo}#{number}: claimed by {holders}, skipping")
-                continue
-
-            if has_open_pr(repo, number, token):
-                print(f"  {repo}#{number}: already has an open pull request, skipping")
-                continue
-
-            if attempt_count(issue) >= MAX_ATTEMPTS:
-                print(f"  {repo}#{number}: {MAX_ATTEMPTS} attempts, marking stuck")
-                continue
-
-            if spawned >= args.max_spawn:
-                print(f"  {repo}#{number}: unclaimed, but spawn cap reached")
-                continue
-
-            if args.dry_run:
-                print(f"  {repo}#{number}: would claim -- {issue['title'][:60]}")
-                spawn(repo, issue, bot, token, key, True)
-                spawned += 1
-                continue
-
-            base = dependency_branch(repo, issue, token)
-            if base == "":
-                print(f"  {repo}#{number}: prerequisite PR is not open, skipping")
-                continue
-            if not claim(repo, issue, bot, token):
-                print(f"  {repo}#{number}: lost the claim race, skipping")
-                continue
-            try:
-                conversation = spawn(repo, issue, bot, token, key, False, base=base)
-            except Exception as exc:  # noqa: BLE001 - claim must not survive a failed launch
-                try:
-                    release(repo, number, token)
-                except Exception as release_exc:  # noqa: BLE001 - preserve both failure causes
-                    print(f"  {repo}#{number}: worker launch failed ({exc}); "
-                          f"could not release claim ({release_exc})", file=sys.stderr)
-                else:
-                    print(f"  {repo}#{number}: worker launch failed ({exc}); claim released", file=sys.stderr)
-                continue
-            try:
-                record_worker_launch(repo, number, conversation)
-            except Exception as exc:  # Canvas worker exists; retain claim rather than risk duplication.
-                print(f"{repo}#{number}: worker {conversation} launched but could not be recorded ({exc}); "
-                      "claim retained", file=sys.stderr)
-            spawned += 1
-            print(f"  {repo}#{number}: claimed and spawned {conversation}")
+    # Dependency ordering lives in the queue, not here: bd only returns a bead
+    # whose blockers are all closed, and claims it in the same transaction.
+    spawned += dispatch(token, key, bot, args.max_spawn - spawned, args.dry_run)
 
     if spawned == 0 and not args.dry_run:
         queue_self_for_deletion(key)
