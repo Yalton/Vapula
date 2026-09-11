@@ -1,0 +1,9 @@
+[Unit]
+Description=Loopback forwarder to the Headroom proxy on docker0
+Requires=headroom-loopback.socket
+After=headroom-loopback.socket headroom-proxy.service
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=1h 172.17.0.1:8787
+PrivateTmp=yes

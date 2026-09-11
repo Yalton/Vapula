@@ -1,0 +1,13 @@
+[Unit]
+Description=Loopback entrance to the Headroom proxy
+Documentation=man:systemd-socket-proxyd(8)
+
+[Socket]
+# The proxy itself binds docker0 only, so containers can reach it and the LAN
+# cannot. That also hides it from `headroom doctor`, which probes 127.0.0.1 with
+# no override, and from any agent run directly on devhost. This socket restores a
+# loopback entrance without putting the port on the LAN.
+ListenStream=127.0.0.1:8787
+
+[Install]
+WantedBy=sockets.target

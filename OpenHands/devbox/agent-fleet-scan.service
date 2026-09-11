@@ -1,0 +1,13 @@
+[Unit]
+Description=Scan tracked Gitea repos and start one agent per unclaimed issue
+Documentation=file:///data/projects/Projects/Tech/Homelab/LocalAIDevStack/agent-fleet-design.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/openhands/agent-fleet-scan.py
+# The scan reads the Canvas API key through sudo -n; a failure there should be
+# visible in the journal rather than silently spawning nothing.
+StandardOutput=journal
+StandardError=journal
