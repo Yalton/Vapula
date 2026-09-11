@@ -50,6 +50,15 @@ LABEL = "agent"
 # (59s), second-lowest prompt tokens, and 524,288 tokens of fully resident
 # context against 131,072 for the next best. See devhost-agents-runbook.md.
 MODEL = "openai/hf.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF:Q4_0"
+
+# The second local rung. A rung is only worth having if it fails differently, so
+# this is coder-tuned rather than another general model: Nemotron's failure on
+# agent-integration-lab#3 was misreading another module's load-before-mutate
+# contract, which is the kind of thing a coder model is likelier to check.
+# Costs GPU time, not money, so it belongs below any paid tier. `qwen3.8:27b` is
+# deliberately not used: its chat template rejects the mid-conversation system
+# messages OpenHands always sends, and ollama cannot override a template.
+CODER_MODEL = os.environ.get("FLEET_CODER_MODEL", "openai/qwen3-coder:30b")
 LLM_BASE_URL = "http://172.17.0.1:8787/v1"
 
 # ACP adapters talk to the vendor directly unless told otherwise, which is why
@@ -952,7 +961,8 @@ def agent_settings(tier, used=None):
     return {
         "agent_kind": "openhands",
         "agent": "CodeActAgent",
-        "llm": {"model": MODEL, "base_url": LLM_BASE_URL, "api_key": "headroom-local"},
+        "llm": {"model": CODER_MODEL if tier == "local-coder" else MODEL,
+                "base_url": LLM_BASE_URL, "api_key": "headroom-local"},
         # Condense on tokens. The default triggers only at 240 events, which
         # never happens before ollama's 32K window is blown and the request
         # is silently truncated.

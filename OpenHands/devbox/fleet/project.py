@@ -14,7 +14,7 @@ CONFIG_PATH = ".fleet.json"
 DEFAULTS = {
     "integration_branch": "integration",
     "tier": "local",
-    "ladder": ["local", "frontier"],
+    "ladder": ["local", "local-coder", "frontier"],
 }
 
 

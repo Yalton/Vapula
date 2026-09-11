@@ -13,6 +13,10 @@ from pathlib import Path
 
 PROVIDERS = ("claude", "codex")
 
+# Tiers that run on our own hardware. They meter nothing, so the usage gate has
+# no opinion about them and must never exclude them from a claim.
+LOCAL_TIERS = ("local", "local-coder")
+
 # Refuse to start frontier work once this share of a window is gone.
 THRESHOLD = float(os.environ.get("FLEET_USAGE_THRESHOLD", "75"))
 

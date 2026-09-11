@@ -720,5 +720,41 @@ class KnownReposTests(unittest.TestCase):
             self.assertEqual(scan.known_repos(), {"o/a", "o/b"})
 
 
+class LocalTierModelTests(unittest.TestCase):
+    def test_the_local_tier_uses_nemotron(self):
+        self.assertEqual(scan.agent_settings("local")["llm"]["model"], scan.MODEL)
+
+    def test_the_local_coder_tier_uses_a_different_local_model(self):
+        """A second rung is only worth having if it fails differently. Same
+        runtime, same cost, different weights."""
+        settings = scan.agent_settings("local-coder")
+
+        self.assertEqual(settings["agent_kind"], "openhands")
+        self.assertEqual(settings["llm"]["model"], scan.CODER_MODEL)
+        self.assertNotEqual(settings["llm"]["model"], scan.MODEL)
+
+    def test_both_local_tiers_share_the_local_base_url(self):
+        self.assertEqual(
+            scan.agent_settings("local-coder")["llm"]["base_url"],
+            scan.agent_settings("local")["llm"]["base_url"],
+        )
+
+    def test_a_local_tier_needs_no_proxy_secrets(self):
+        self.assertEqual(scan.tier_secrets("local-coder"), {})
+
+    def test_local_tiers_are_never_excluded_for_lack_of_usage(self):
+        excluded = scan.usage.unavailable_tiers({"claude": 99.0, "codex": 99.0})
+
+        self.assertNotIn("tier:local", excluded)
+        self.assertNotIn("tier:local-coder", excluded)
+
+    def test_the_ladder_climbs_local_then_coder_then_frontier(self):
+        ladder = ["local", "local-coder", "frontier"]
+
+        self.assertEqual(scan.next_tier("local", ladder), "local-coder")
+        self.assertEqual(scan.next_tier("local-coder", ladder), "frontier")
+        self.assertIsNone(scan.next_tier("frontier", ladder))
+
+
 if __name__ == "__main__":
     unittest.main()

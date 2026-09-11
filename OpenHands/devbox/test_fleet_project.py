@@ -18,7 +18,7 @@ class ConfigTests(unittest.TestCase):
 
         self.assertEqual(result["integration_branch"], "integration")
         self.assertEqual(result["tier"], "local")
-        self.assertEqual(result["ladder"], ["local", "frontier"])
+        self.assertEqual(result["ladder"], ["local", "local-coder", "frontier"])
 
     def test_declared_values_override_the_defaults(self):
         raw = json.dumps({"tier": "claude", "integration_branch": "staging"})
@@ -27,7 +27,7 @@ class ConfigTests(unittest.TestCase):
 
         self.assertEqual(result["tier"], "claude")
         self.assertEqual(result["integration_branch"], "staging")
-        self.assertEqual(result["ladder"], ["local", "frontier"])
+        self.assertEqual(result["ladder"], ["local", "local-coder", "frontier"])
 
     def test_unparseable_config_falls_back_to_defaults_rather_than_failing(self):
         result = project.config("o/r", lambda path: "{not json")
