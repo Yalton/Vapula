@@ -52,6 +52,13 @@ LABEL = "agent"
 MODEL = "openai/hf.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF:Q4_0"
 LLM_BASE_URL = "http://172.17.0.1:8787/v1"
 
+# ACP adapters talk to the vendor directly unless told otherwise, which is why
+# Headroom polled subscription usage zero times in this project's life. Pointing
+# them here is what makes a usage figure exist at all; the docker0 address is the
+# container's route to the host proxy.
+HEADROOM_BASE = os.environ.get("HEADROOM_BASE_URL", "http://172.17.0.1:8787")
+HEADROOM_OPENAI_BASE = os.environ.get("HEADROOM_OPENAI_BASE_URL", LLM_BASE_URL)
+
 # One RTX 4090 runs one 30B model at a time; ollama serialises the rest. Spawning
 # more than this produces a queue, not throughput. API-backed fleets can raise it.
 MAX_SPAWN_PER_CYCLE = 2
@@ -890,6 +897,23 @@ def provider_usage():
         return {name: None for name in usage.PROVIDERS}
 
 
+def tier_secrets(tier):
+    """Environment a tier's agent needs, beyond the Gitea token.
+
+    Canvas exposes conversation secrets to the agent as environment variables,
+    so this is how the ACP adapters are pointed at Headroom rather than straight
+    at the vendor. Without it no subscription traffic is ever observed and the
+    usage-based routing has nothing to route on.
+    """
+    if tier == "claude":
+        return {"ANTHROPIC_BASE_URL": {"kind": "StaticSecret", "value": HEADROOM_BASE,
+                                       "description": "route claude through headroom"}}
+    if tier == "codex":
+        return {"OPENAI_BASE_URL": {"kind": "StaticSecret", "value": HEADROOM_OPENAI_BASE,
+                                    "description": "route codex through headroom"}}
+    return {}
+
+
 def agent_settings(tier, used=None):
     """The Canvas agent configuration for a tier.
 
@@ -959,12 +983,18 @@ def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local", used=N
     if dry_run:
         print(f"    would spawn agent for {repo}#{number} in {workdir}")
         return None
+    # Resolve frontier to a concrete provider once: the agent configuration and
+    # the proxy environment must agree on which vendor is being called.
+    resolved_tier = tier
+    if resolved_tier == "frontier":
+        resolved_tier = usage.choose_provider(used or {}) or "local"
     body = {
         "workspace": {"kind": "LocalWorkspace", "working_dir": "/projects"},
         "max_iterations": 100,
-        "agent_settings": agent_settings(tier, used),
+        "agent_settings": agent_settings(resolved_tier, used),
         "secrets": {"GITEA_TOKEN": {"kind": "StaticSecret", "value": token,
-                                    "description": "gitea bot token"}},
+                                    "description": "gitea bot token"},
+                    **tier_secrets(resolved_tier)},
         "initial_message": {"role": "user",
                             "content": [{"type": "text", "text": prompt}], "run": True},
     }

@@ -687,5 +687,23 @@ class UnclaimableDiagnosticTests(unittest.TestCase):
         self.assertNotIn("ready but not claimable", " ".join(printed))
 
 
+class AcpProxyTests(unittest.TestCase):
+    def test_claude_traffic_is_pointed_at_headroom(self):
+        """ACP adapters otherwise talk straight to the vendor, so Headroom never
+        sees a token and subscription_window.latest stays null forever -- which
+        is exactly why usage-based routing had no data to route on."""
+        secrets = scan.tier_secrets("claude")
+
+        self.assertEqual(secrets["ANTHROPIC_BASE_URL"]["value"], scan.HEADROOM_BASE)
+
+    def test_codex_traffic_is_pointed_at_headrooms_openai_endpoint(self):
+        secrets = scan.tier_secrets("codex")
+
+        self.assertEqual(secrets["OPENAI_BASE_URL"]["value"], scan.HEADROOM_OPENAI_BASE)
+
+    def test_the_local_tier_adds_nothing(self):
+        self.assertEqual(scan.tier_secrets("local"), {})
+
+
 if __name__ == "__main__":
     unittest.main()
