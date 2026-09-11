@@ -250,10 +250,17 @@ class BeadReconcileTests(unittest.TestCase):
                 patch.object(scan, "has_open_pr", return_value=False), \
                 patch.object(scan, "canvas", return_value={"execution_status": "error"}), \
                 patch.object(scan, "gitea") as gitea, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan, "project_settings",
+                             return_value={"ladder": ["local", "claude"]}), \
+                patch.object(scan.beads, "set_labels"), \
                 patch.object(scan.beads, "reopen") as reopen:
             scan.reconcile("token", "key")
 
         reopen.assert_called_once_with("fleet-1")
+        # The attempt is recorded before the bead goes back, so a worker that
+        # dies repeatedly escalates instead of being retried forever.
+        set_metadata.assert_called_once_with("fleet-1", attempts_local=1)
         self.assertTrue(any("comments" in c.args[0] for c in gitea.call_args_list))
 
     def test_running_worker_is_left_alone(self):
