@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -56,10 +57,15 @@ class ChooseProviderTests(unittest.TestCase):
     def test_returns_none_when_every_provider_is_spent(self):
         self.assertIsNone(usage.choose_provider({"claude": 80.0, "codex": 99.0}))
 
-    def test_returns_none_when_nothing_has_been_polled(self):
-        self.assertIsNone(usage.choose_provider({"claude": None, "codex": None}))
+    def test_nothing_polled_and_no_blind_runs_left_yields_none(self):
+        with tempfile.TemporaryDirectory() as spent:
+            for name in usage.PROVIDERS:
+                usage.record_blind_run(name, Path(spent))
+            self.assertIsNone(
+                usage.choose_provider({"claude": None, "codex": None},
+                                      state_dir=Path(spent)))
 
-    def test_an_unknown_provider_is_not_guessed_at(self):
+    def test_a_measured_provider_beats_an_unmeasured_one(self):
         self.assertEqual(
             usage.choose_provider({"claude": None, "codex": 30.0}), "codex")
 
@@ -96,6 +102,70 @@ class UnavailableTiersTests(unittest.TestCase):
         excluded = usage.unavailable_tiers({"claude": 99.0, "codex": 99.0})
 
         self.assertNotIn("tier:local", excluded)
+
+
+class BlindRunTests(unittest.TestCase):
+    """Headroom only polls a window once traffic has flowed through it, so an
+    unknown provider can never become known without spending one run on it.
+    Excluding unknown providers outright is a deadlock: escalation sends work to
+    a tier that can never be claimed, and the chain stops with no error."""
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.state = Path(self.tempdir.name)
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def test_an_unknown_provider_is_usable_once(self):
+        self.assertEqual(
+            usage.choose_provider({"claude": None, "codex": None},
+                                  state_dir=self.state),
+            "claude",
+        )
+
+    def test_blind_runs_are_spent_once_each_then_exhausted(self):
+        for _ in usage.PROVIDERS:
+            picked = usage.choose_provider({"claude": None, "codex": None},
+                                           state_dir=self.state)
+            self.assertIsNotNone(picked)
+            usage.record_blind_run(picked, self.state)
+
+        self.assertIsNone(
+            usage.choose_provider({"claude": None, "codex": None},
+                                  state_dir=self.state))
+
+    def test_each_provider_gets_its_own_blind_run(self):
+        usage.record_blind_run("claude", self.state)
+
+        self.assertEqual(
+            usage.choose_provider({"claude": None, "codex": None},
+                                  state_dir=self.state),
+            "codex",
+        )
+
+    def test_a_known_provider_is_always_preferred_over_a_blind_one(self):
+        self.assertEqual(
+            usage.choose_provider({"claude": None, "codex": 5.0},
+                                  state_dir=self.state),
+            "codex",
+        )
+
+    def test_a_spent_known_provider_does_not_fall_back_to_a_blind_run(self):
+        """Blind runs bootstrap the poller; they are not a way around a window
+        that is measured and gone."""
+        usage.record_blind_run("claude", self.state)
+
+        self.assertIsNone(
+            usage.choose_provider({"claude": None, "codex": 99.0},
+                                  state_dir=self.state))
+
+    def test_unavailable_tiers_permits_frontier_while_a_blind_run_remains(self):
+        self.assertEqual(
+            usage.unavailable_tiers({"claude": None, "codex": None},
+                                    state_dir=self.state),
+            [],
+        )
 
 
 if __name__ == "__main__":

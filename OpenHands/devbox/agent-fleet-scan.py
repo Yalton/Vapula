@@ -1003,6 +1003,12 @@ def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local", used=N
     resolved_tier = tier
     if resolved_tier == "frontier":
         resolved_tier = usage.choose_provider(used or {}) or "local"
+    # Spending an unmeasured provider's one blind run is what produces its first
+    # usage figure. Record it here, where a worker is actually about to run, so
+    # a scan that merely considered the provider does not burn the allowance.
+    if resolved_tier in usage.PROVIDERS and (used or {}).get(resolved_tier) is None:
+        usage.record_blind_run(resolved_tier)
+        print(f"    spending the one blind run on {resolved_tier} to prime the poller")
     body = {
         "workspace": {"kind": "LocalWorkspace", "working_dir": "/projects"},
         "max_iterations": 100,
