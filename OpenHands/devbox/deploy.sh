@@ -33,5 +33,12 @@ for f in "${files[@]}"; do
 done
 [ "$failed" -eq 0 ] || { echo "deploy FAILED" >&2; exit 1; }
 
-ssh "$HOST" "sudo python3 -m py_compile ${DEST}/agent-fleet-scan.py ${DEST}/fleet/*.py"
+# Named explicitly rather than globbed: ~/.openhands is mode 700 owned by the
+# container user, so the remote shell cannot list it and a glob would be passed
+# through literally.
+remote_files=""
+for f in "${files[@]}"; do
+  remote_files="${remote_files} ${DEST}/${f}"
+done
+ssh "$HOST" "sudo python3 -m py_compile ${remote_files}"
 echo "deploy OK"
