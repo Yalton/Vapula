@@ -436,5 +436,25 @@ class MergeReadyPullsTests(unittest.TestCase):
         close.assert_not_called()
 
 
+class WorkerBaseTests(unittest.TestCase):
+    def test_a_worker_is_launched_against_the_integration_branch(self):
+        bead = {"id": "fleet-1", "metadata": {"repo": "o/r", "issue": 1}}
+        seen = {}
+
+        def fake_spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local"):
+            seen["base"] = base
+            return "conv-1"
+
+        with patch.object(scan.beads, "ready_claim", side_effect=[bead, None]), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "project_settings",
+                             return_value={"integration_branch": "integration"}), \
+                patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
+                patch.object(scan, "spawn", side_effect=fake_spawn):
+            scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+
+        self.assertEqual(seen["base"], "integration")
+
+
 if __name__ == "__main__":
     unittest.main()

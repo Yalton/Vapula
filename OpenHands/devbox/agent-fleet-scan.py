@@ -533,8 +533,10 @@ def dispatch(token, key, bot, max_spawn, dry_run):
         repo = bead["metadata"]["repo"]
         number = bead["metadata"]["issue"]
         issue = gitea(f"/repos/{repo}/issues/{number}", token)
+        settings = project_settings(repo, token)
         try:
-            conversation = spawn(repo, issue, bot, token, key, False)
+            conversation = spawn(repo, issue, bot, token, key, False,
+                                 base=settings["integration_branch"])
         except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
             beads.reopen(bead["id"])
             print(f"  {repo}#{number}: launch failed ({exc}); bead reopened", file=sys.stderr)
@@ -860,6 +862,15 @@ def main():
     if not args.dry_run:
         sync_all_safely(repos, token)
         reconcile(token, key)
+
+    # The integration branch is the one branch the scheduler owns. Workers build
+    # on it and their merged work accumulates there, so a dependent clones a base
+    # that already contains its prerequisite rather than stacking on its branch.
+    if not args.dry_run:
+        for repo in repos:
+            settings = project_settings(repo, token)
+            ensure_integration_branch(repo, settings["integration_branch"], token)
+            merge_ready_pulls(repo, settings["integration_branch"], bot, token)
 
     spawned = 0
 
