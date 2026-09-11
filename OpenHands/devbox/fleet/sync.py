@@ -15,6 +15,19 @@ def external_ref(repo, number):
     return f"gitea-{repo}#{number}"
 
 
+def tier_label(issue):
+    """The issue's declared tier label, if it declares one."""
+    for label in issue.get("labels") or []:
+        name = label.get("name") if isinstance(label, dict) else label
+        if name and name.startswith("tier:"):
+            return name
+    return None
+
+
+def _has_tier(bead):
+    return any(str(l).startswith("tier:") for l in (bead.get("labels") or []))
+
+
 def sync_repo(repo, issues, blockers_for, existing):
     """Upsert *issues* as beads and mirror their dependencies.
 
@@ -26,17 +39,24 @@ def sync_repo(repo, issues, blockers_for, existing):
     for issue in issues:
         ref = external_ref(repo, issue["number"])
         known = existing.get(ref)
+        declared = tier_label(issue)
         if known:
             # Closed beads are left closed. A bead closes when its work merges,
             # which does not close the Gitea issue, so an open Gitea issue is not
             # evidence that the work is outstanding.
             ids[ref] = known["id"]
+            # A tier declared after the bead existed still takes effect, but a
+            # tier escalation has already set is never overwritten: re-reading
+            # Gitea every scan would undo every escalation on the next pass.
+            if declared and not _has_tier(known):
+                beads.set_labels(known["id"], [declared])
             continue
         ids[ref] = beads.create(
             issue["title"],
             body=issue.get("body") or "",
             external_ref=ref,
             metadata={"repo": repo, "issue": issue["number"]},
+            labels=[declared] if declared else None,
         )
 
     # An issue that loses the agent label leaves scope. Its bead must close, or

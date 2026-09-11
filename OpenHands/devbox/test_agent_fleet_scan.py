@@ -448,12 +448,14 @@ class WorkerBaseTests(unittest.TestCase):
         bead = {"id": "fleet-1", "metadata": {"repo": "o/r", "issue": 1}}
         seen = {}
 
-        def fake_spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local"):
+        def fake_spawn(repo, issue, bot, token, key, dry_run, base=None,
+                       tier="local", used=None):
             seen["base"] = base
             return "conv-1"
 
         with patch.object(scan.beads, "ready_claim", side_effect=[bead, None]), \
                 patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "provider_usage", return_value={"claude": None, "codex": None}), \
                 patch.object(scan, "project_settings",
                              return_value={"integration_branch": "integration"}), \
                 patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
@@ -575,6 +577,63 @@ class ReviewPullTests(unittest.TestCase):
 
         with patch.object(scan, "gitea", side_effect=fake_gitea):
             self.assertIsNone(scan.open_review_pull("o/r", "integration", "t"))
+
+
+class FrontierRoutingTests(unittest.TestCase):
+    def test_a_spent_provider_is_excluded_from_the_claim(self):
+        seen = {}
+
+        def fake_ready_claim(actor, labels=None, exclude_labels=None):
+            seen["exclude"] = exclude_labels
+            return None
+
+        with patch.object(scan, "provider_usage", return_value={"claude": 90.0, "codex": 10.0}), \
+                patch.object(scan.beads, "ready_claim", side_effect=fake_ready_claim):
+            scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+
+        self.assertIn("tier:claude", seen["exclude"])
+        self.assertNotIn("tier:frontier", seen["exclude"])
+
+    def test_frontier_is_excluded_when_both_providers_are_spent(self):
+        seen = {}
+
+        def fake_ready_claim(actor, labels=None, exclude_labels=None):
+            seen["exclude"] = exclude_labels
+            return None
+
+        with patch.object(scan, "provider_usage", return_value={"claude": 90.0, "codex": 88.0}), \
+                patch.object(scan.beads, "ready_claim", side_effect=fake_ready_claim):
+            scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+
+        self.assertIn("tier:frontier", seen["exclude"])
+
+    def test_frontier_resolves_to_the_provider_with_more_headroom(self):
+        settings = scan.agent_settings("frontier", {"claude": 70.0, "codex": 5.0})
+
+        self.assertEqual(settings["agent_kind"], "acp")
+        self.assertEqual(settings["acp_server"], "codex")
+
+    def test_a_pinned_tier_ignores_the_other_provider(self):
+        settings = scan.agent_settings("claude", {"claude": 10.0, "codex": 1.0})
+
+        self.assertEqual(settings["acp_server"], "claude-code")
+
+    def test_frontier_with_no_capacity_falls_back_to_local_rather_than_spending(self):
+        """dispatch excludes these before claiming, so this is belt-and-braces:
+        if one is somehow claimed anyway it must not pick a spent provider."""
+        settings = scan.agent_settings("frontier", {"claude": 99.0, "codex": 99.0})
+
+        self.assertEqual(settings["agent_kind"], "openhands")
+
+    def test_escalation_targets_frontier_rather_than_a_named_provider(self):
+        bead = {"id": "fleet-1", "labels": ["tier:local"],
+                "metadata": {"repo": "o/r", "issue": 1, "attempts_local": 2}}
+
+        with patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan, "gitea"):
+            scan.escalate(bead, {"ladder": ["local", "frontier"]}, "token")
+
+        set_labels.assert_called_once_with("fleet-1", ["tier:frontier"])
 
 
 if __name__ == "__main__":

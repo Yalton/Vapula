@@ -36,7 +36,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import beads, merge, project, sync
+from fleet import beads, merge, project, sync, usage
 
 # Configuration comes from the environment when present, so the same script runs
 # unchanged as a host systemd timer and inside an automation sandbox, where
@@ -607,9 +607,17 @@ def dispatch(token, key, bot, max_spawn, dry_run):
             print(f"  {metadata.get('repo')}#{metadata.get('issue')}: would spawn")
         return len(candidates)
 
+    # Capacity is decided before claiming, never after: an issue whose tier has
+    # no window left is simply not claimable this scan, so there is no claim to
+    # unwind and it becomes claimable again when the window resets.
+    used = provider_usage()
+    exclude = usage.unavailable_tiers(used)
+    if exclude:
+        print(f"  no capacity for {', '.join(exclude)}; excluded from this scan")
+
     spawned = 0
     while spawned < max_spawn:
-        bead = beads.ready_claim(actor=FLEET_ACTOR)
+        bead = beads.ready_claim(actor=FLEET_ACTOR, exclude_labels=exclude)
         if not bead:
             break
         repo = bead["metadata"]["repo"]
@@ -619,7 +627,7 @@ def dispatch(token, key, bot, max_spawn, dry_run):
         try:
             conversation = spawn(repo, issue, bot, token, key, False,
                                  base=settings["integration_branch"],
-                                 tier=current_tier(bead))
+                                 tier=current_tier(bead), used=used)
         except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
             beads.reopen(bead["id"])
             print(f"  {repo}#{number}: launch failed ({exc}); bead reopened", file=sys.stderr)
@@ -848,14 +856,28 @@ def spawn_ci_fix(repo, pr, status, bot, token, key, dry_run):
     return canvas("/api/conversations", key, "POST", body)["id"]
 
 
-def agent_settings(tier):
+def provider_usage():
+    """Percent of each frontier window consumed, or None where never polled."""
+    try:
+        with urllib.request.urlopen(HEADROOM_STATS, timeout=15) as resp:
+            return usage.percent_used(json.loads(resp.read().decode()))
+    except Exception as exc:  # noqa: BLE001 - a missing proxy must not crash the scan
+        print(f"usage: stats unreachable ({exc}); treating both windows as unknown")
+        return {name: None for name in usage.PROVIDERS}
+
+
+def agent_settings(tier, used=None):
     """The Canvas agent configuration for a tier.
 
     ACP shapes taken from ~/.openhands/agent-profiles/claude-fleet.json and
-    codex-fleet.json, verified 2026-09-11. An unrecognised tier falls back to
-    the local model rather than to a paid one: a typo in .fleet.json should cost
-    nothing.
+    codex-fleet.json, verified 2026-09-11. `frontier` resolves here rather than
+    at claim time, so the choice reflects the window as it is at launch. An
+    unrecognised tier, or a frontier tier with no capacity left, falls back to
+    the local model rather than to a paid one: neither a typo in .fleet.json nor
+    a spent subscription should cost money.
     """
+    if tier == "frontier":
+        tier = usage.choose_provider(used or {}) or "local"
     if tier == "claude":
         return {"agent_kind": "acp", "acp_server": "claude-code",
                 "acp_model": "sonnet", "acp_prompt_timeout": 1800.0,
@@ -876,7 +898,7 @@ def agent_settings(tier):
     }
 
 
-def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local"):
+def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local", used=None):
     number = issue["number"]
     workdir = f"/projects/{repo.replace('/', '-')}-issue-{number}"
     base = base or gitea(f"/repos/{repo}", token)["default_branch"]
@@ -916,7 +938,7 @@ def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local"):
     body = {
         "workspace": {"kind": "LocalWorkspace", "working_dir": "/projects"},
         "max_iterations": 100,
-        "agent_settings": agent_settings(tier),
+        "agent_settings": agent_settings(tier, used),
         "secrets": {"GITEA_TOKEN": {"kind": "StaticSecret", "value": token,
                                     "description": "gitea bot token"}},
         "initial_message": {"role": "user",

@@ -109,5 +109,62 @@ class DescopeTests(unittest.TestCase):
         self.assertEqual(self.closed, [])
 
 
+class TierLabelTests(unittest.TestCase):
+    def setUp(self):
+        self.created = []
+        self.labelled = []
+        self.patches = [
+            patch("fleet.sync.beads.create", side_effect=self._create),
+            patch("fleet.sync.beads.close"),
+            patch("fleet.sync.beads.dep_add"),
+            patch("fleet.sync.beads.set_labels",
+                  side_effect=lambda i, l: self.labelled.append((i, l))),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def _create(self, title, *, body, external_ref, metadata, labels=None):
+        self.created.append((external_ref, labels))
+        return "bead-new"
+
+    def _issue(self, number, labels):
+        return {"number": number, "title": "t", "body": "b", "state": "open",
+                "labels": [{"name": n} for n in labels]}
+
+    def test_a_new_bead_carries_the_issues_tier_label(self):
+        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:frontier"])],
+                       lambda n: [], existing={})
+
+        self.assertEqual(self.created, [("gitea-o/r#1", ["tier:frontier"])])
+
+    def test_an_issue_without_a_tier_label_creates_an_unlabelled_bead(self):
+        sync.sync_repo("o/r", [self._issue(1, ["agent"])], lambda n: [], existing={})
+
+        self.assertEqual(self.created, [("gitea-o/r#1", None)])
+
+    def test_a_tier_label_added_later_reaches_an_existing_unlabelled_bead(self):
+        existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open", "labels": []}}
+
+        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:claude"])],
+                       lambda n: [], existing=existing)
+
+        self.assertEqual(self.labelled, [("bead-1", ["tier:claude"])])
+
+    def test_a_bead_escalation_has_already_moved_is_never_dragged_back(self):
+        """Escalation owns the tier once it has set one. Re-reading Gitea every
+        scan would undo every escalation on the next pass."""
+        existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open",
+                                    "labels": ["tier:frontier"]}}
+
+        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local"])],
+                       lambda n: [], existing=existing)
+
+        self.assertEqual(self.labelled, [])
+
+
 if __name__ == "__main__":
     unittest.main()
