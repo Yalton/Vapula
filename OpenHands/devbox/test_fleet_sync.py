@@ -1,0 +1,76 @@
+"""Tests for the one-way projection of Gitea issues into Beads."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+from fleet import sync
+
+
+def issue(number, title="t", body="b", state="open"):
+    return {"number": number, "title": title, "body": body, "state": state}
+
+
+class SyncRepoTests(unittest.TestCase):
+    def setUp(self):
+        self.created = []
+        self.closed = []
+        self.deps = []
+
+        self.patches = [
+            patch("fleet.sync.beads.create", side_effect=self._create),
+            patch("fleet.sync.beads.close", side_effect=self.closed.append),
+            patch("fleet.sync.beads.dep_add", side_effect=lambda a, b: self.deps.append((a, b))),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def _create(self, title, *, body, external_ref, metadata, labels=None):
+        self.created.append(external_ref)
+        return f"bead-for-{external_ref}"
+
+    def test_new_issue_becomes_a_bead_keyed_by_external_ref(self):
+        sync.sync_repo("o/r", [issue(1)], lambda n: [], existing={})
+
+        self.assertEqual(self.created, ["gitea-o/r#1"])
+
+    def test_existing_issue_is_not_created_twice(self):
+        existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open"}}
+
+        sync.sync_repo("o/r", [issue(1)], lambda n: [], existing=existing)
+
+        self.assertEqual(self.created, [])
+
+    def test_closed_bead_is_never_recreated_from_a_still_open_gitea_issue(self):
+        # A bead closes when its PR merges into integration, which does not close
+        # the Gitea issue. Recreating it here would resurrect finished work.
+        existing = {"gitea-o/r#1": {"id": "bead-1", "status": "closed"}}
+
+        sync.sync_repo("o/r", [issue(1)], lambda n: [], existing=existing)
+
+        self.assertEqual(self.created, [])
+
+    def test_dependencies_are_mirrored_as_beads_links(self):
+        issues = [issue(1), issue(2)]
+
+        sync.sync_repo("o/r", issues, lambda n: [1] if n == 2 else [], existing={})
+
+        self.assertIn(("bead-for-gitea-o/r#2", "bead-for-gitea-o/r#1"), self.deps)
+
+    def test_a_blocker_outside_the_synced_set_is_skipped_rather_than_crashing(self):
+        sync.sync_repo("o/r", [issue(2)], lambda n: [99], existing={})
+
+        self.assertEqual(self.deps, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
