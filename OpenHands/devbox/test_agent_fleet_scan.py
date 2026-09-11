@@ -306,5 +306,43 @@ class QueueFailureTests(unittest.TestCase):
         self.assertFalse(failed)
 
 
+class IntegrationBranchTests(unittest.TestCase):
+    def test_fetch_file_decodes_base64_contents(self):
+        import base64
+        payload = {"content": base64.b64encode(b"hello").decode(), "encoding": "base64"}
+
+        with patch.object(scan, "gitea", return_value=payload):
+            self.assertEqual(scan.fetch_file("o/r", ".fleet.json", "t"), "hello")
+
+    def test_a_missing_file_is_none_rather_than_an_error(self):
+        with patch.object(scan, "gitea", side_effect=RuntimeError("404")):
+            self.assertIsNone(scan.fetch_file("o/r", ".fleet.json", "t"))
+
+    def test_an_existing_integration_branch_is_left_alone(self):
+        with patch.object(scan, "gitea", return_value={"name": "integration"}) as gitea:
+            scan.ensure_integration_branch("o/r", "integration", "t")
+
+        self.assertEqual(gitea.call_count, 1)
+
+    def test_a_missing_integration_branch_is_created_from_the_default(self):
+        calls = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            calls.append((path, method, payload))
+            if method == "GET" and path.endswith("/branches/integration"):
+                raise RuntimeError("404")
+            if path == "/repos/o/r":
+                return {"default_branch": "master"}
+            return {}
+
+        with patch.object(scan, "gitea", side_effect=fake_gitea):
+            scan.ensure_integration_branch("o/r", "integration", "t")
+
+        created = [c for c in calls if c[1] == "POST"]
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0][2],
+                         {"new_branch_name": "integration", "old_branch_name": "master"})
+
+
 if __name__ == "__main__":
     unittest.main()

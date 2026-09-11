@@ -24,6 +24,7 @@ Run it by hand for a dry run:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -35,7 +36,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import beads, sync
+from fleet import beads, merge, project, sync
 
 # Configuration comes from the environment when present, so the same script runs
 # unchanged as a host systemd timer and inside an automation sandbox, where
@@ -380,6 +381,39 @@ def has_open_pr(repo, number, token):
         for p in prs
     )
 
+
+
+def fetch_file(repo, path, token):
+    """A file's contents from the repository's default branch, or None."""
+    try:
+        found = gitea(f"/repos/{repo}/contents/{path}", token)
+    except Exception:  # noqa: BLE001 - absent is the common case, not an error
+        return None
+    if not found or found.get("encoding") != "base64":
+        return None
+    return base64.b64decode(found["content"]).decode()
+
+
+def project_settings(repo, token):
+    """Configuration for *repo*, read from its own .fleet.json."""
+    return project.config(repo, lambda path: fetch_file(repo, path, token))
+
+
+def ensure_integration_branch(repo, branch, token):
+    """Create the integration branch from the default branch if it is missing.
+
+    Agents merge nothing and push only their own branches; this is the one
+    branch the scheduler creates, and it is never the default branch.
+    """
+    try:
+        gitea(f"/repos/{repo}/branches/{branch}", token)
+        return
+    except Exception:  # noqa: BLE001 - absent branch is a 404
+        pass
+    default = gitea(f"/repos/{repo}", token)["default_branch"]
+    gitea(f"/repos/{repo}/branches", token, "POST",
+          {"new_branch_name": branch, "old_branch_name": default})
+    print(f"  {repo}: created {branch} from {default}")
 
 
 def sync_all(repos, token):
