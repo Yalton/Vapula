@@ -456,5 +456,52 @@ class WorkerBaseTests(unittest.TestCase):
         self.assertEqual(seen["base"], "integration")
 
 
+class EscalationTests(unittest.TestCase):
+    LADDER = ["local", "claude"]
+
+    def test_next_tier_moves_up_the_ladder(self):
+        self.assertEqual(scan.next_tier("local", self.LADDER), "claude")
+
+    def test_the_top_of_the_ladder_has_no_next_tier(self):
+        self.assertIsNone(scan.next_tier("claude", self.LADDER))
+
+    def test_an_unknown_tier_starts_at_the_bottom(self):
+        self.assertEqual(scan.next_tier("nonsense", self.LADDER), "local")
+
+    def test_two_failures_at_a_tier_escalates_to_the_next(self):
+        bead = {"id": "fleet-1", "labels": ["tier:local"],
+                "metadata": {"repo": "o/r", "issue": 1, "attempts_local": 2}}
+
+        with patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "gitea"):
+            scan.escalate(bead, {"ladder": self.LADDER}, "token")
+
+        set_labels.assert_called_once_with("fleet-1", ["tier:claude"])
+
+    def test_failing_at_the_top_tier_marks_the_bead_stuck(self):
+        bead = {"id": "fleet-1", "labels": ["tier:claude"],
+                "metadata": {"repo": "o/r", "issue": 1, "attempts_claude": 2}}
+
+        with patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "gitea") as gitea:
+            scan.escalate(bead, {"ladder": self.LADDER}, "token")
+
+        set_labels.assert_called_once_with("fleet-1", [scan.STUCK_LABEL])
+        self.assertTrue(any("comments" in c.args[0] for c in gitea.call_args_list))
+
+    def test_one_failure_does_not_escalate(self):
+        bead = {"id": "fleet-1", "labels": ["tier:local"],
+                "metadata": {"repo": "o/r", "issue": 1, "attempts_local": 1}}
+
+        with patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "gitea"):
+            scan.escalate(bead, {"ladder": self.LADDER}, "token")
+
+        set_labels.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -383,6 +383,54 @@ def has_open_pr(repo, number, token):
 
 
 
+MAX_ATTEMPTS_PER_TIER = 2
+
+
+def current_tier(bead):
+    for label in bead.get("labels") or []:
+        if label.startswith("tier:"):
+            return label.split(":", 1)[1]
+    return "local"
+
+
+def next_tier(current, ladder):
+    """The tier above *current*, or None at the top. An unrecognised tier starts
+    at the bottom rather than escalating straight to the most expensive one."""
+    if current not in ladder:
+        return ladder[0]
+    position = ladder.index(current)
+    return ladder[position + 1] if position + 1 < len(ladder) else None
+
+
+def escalate(bead, settings, token):
+    """Move a repeatedly failing bead up its ladder, or stop and ask for a human.
+
+    Attempts are counted per tier, so a model that cannot do the work is
+    replaced rather than retried. Failure is the signal; nothing here predicts
+    difficulty from the issue text.
+    """
+    tier = current_tier(bead)
+    metadata = bead.get("metadata") or {}
+    attempts = int(metadata.get(f"attempts_{tier}") or 0)
+    if attempts < MAX_ATTEMPTS_PER_TIER:
+        return
+    ladder = settings["ladder"]
+    repo, number = metadata.get("repo"), metadata.get("issue")
+    promoted = next_tier(tier, ladder)
+    if promoted is None:
+        beads.set_labels(bead["id"], [STUCK_LABEL])
+        gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
+              {"body": f"Failed {attempts} times at tier `{tier}`, the top of the "
+                       f"ladder. Stopping and leaving this for a human."})
+        print(f"  {repo}#{number}: stuck at the top of the ladder")
+        return
+    beads.set_labels(bead["id"], [f"tier:{promoted}"])
+    gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
+          {"body": f"Failed {attempts} times at tier `{tier}`; escalating to "
+                   f"`{promoted}`."})
+    print(f"  {repo}#{number}: escalated {tier} -> {promoted}")
+
+
 ISSUE_REF = re.compile(r"#(\d+)(?!\d)")
 
 
@@ -500,10 +548,18 @@ def reconcile(token, key):
             status = canvas(f"/api/conversations/{conversation}", key).get("execution_status")
             if (status or "").upper() not in TERMINAL_STATUSES:
                 continue  # running, or ambiguous: never duplicate work
+            tier = current_tier(bead)
+            attempts = int((bead.get("metadata") or {}).get(f"attempts_{tier}") or 0) + 1
+            beads.set_metadata(bead["id"], **{f"attempts_{tier}": attempts})
             beads.reopen(bead["id"])
             gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
                   {"body": "Worker ended without a pull request; returned to the queue."})
-            print(f"  {repo}#{number}: worker {status}; bead reopened")
+            print(f"  {repo}#{number}: worker {status}; bead reopened (attempt {attempts} at {tier})")
+            # A model that has failed twice will fail again. Move the work up the
+            # ladder rather than letting one hard issue stall the whole chain.
+            escalate({**bead, "metadata": {**(bead.get("metadata") or {}),
+                                           f"attempts_{tier}": attempts}},
+                     project_settings(repo, token), token)
         except Exception as exc:  # noqa: BLE001 - one bad bead must not abort the scan
             print(f"could not reconcile {bead['id']} ({exc}); claim retained", file=sys.stderr)
 

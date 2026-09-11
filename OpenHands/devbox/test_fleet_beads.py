@@ -118,5 +118,15 @@ class WriteTests(unittest.TestCase):
         self.assertEqual(claimed["id"], "fleet-xyz")
 
 
+class LabelTests(unittest.TestCase):
+    def test_set_labels_replaces_rather_than_adds(self):
+        calls = []
+        with patch.object(beads, "run_json", side_effect=lambda a, actor=None: calls.append(a) or []):
+            beads.set_labels("fleet-1", ["tier:claude"])
+
+        self.assertIn("--set-labels", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--set-labels") + 1], "tier:claude")
+
+
 if __name__ == "__main__":
     unittest.main()

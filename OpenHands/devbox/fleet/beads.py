@@ -135,3 +135,9 @@ def ready_claim(*, actor, labels=None, exclude_labels=None):
     for label in exclude_labels or []:
         args += ["--exclude-label", label]
     return _first(run_json(args, actor=actor))
+
+
+def set_labels(bead_id, labels):
+    """Replace a bead's labels. Used by escalation, which moves a tier rather
+    than accumulating one."""
+    run_json(["update", bead_id, "--set-labels", ",".join(labels)])
