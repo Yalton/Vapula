@@ -383,6 +383,45 @@ def has_open_pr(repo, number, token):
 
 
 
+ISSUE_REF = re.compile(r"#(\d+)(?!\d)")
+
+
+def merge_ready_pulls(repo, branch, bot, token):
+    """Merge the bot's green pull requests into *branch* and close their beads.
+
+    The scheduler merges rather than the agent: it is a single process, so there
+    is no merge race to serialise, and no agent needs merge rights anywhere.
+    Merging is what closes the bead, and closing the bead is what unblocks the
+    dependent issue, so this is the step that makes a chain run unattended.
+    """
+    merged = 0
+    index = beads.index_by_external_ref()
+    for pull in gitea(f"/repos/{repo}/pulls?state=open&limit=50", token) or []:
+        if (pull.get("user") or {}).get("login") != bot:
+            continue
+        if (pull.get("base") or {}).get("ref") != branch:
+            continue  # never the default branch
+        sha = (pull.get("head") or {}).get("sha")
+        status = gitea(f"/repos/{repo}/commits/{sha}/status", token) or {}
+        state = merge.check_state(status.get("statuses") or [])
+        if state != "green":
+            print(f"  {repo}!{pull['number']}: checks {state}; not merging")
+            continue
+        gitea(f"/repos/{repo}/pulls/{pull['number']}/merge", token, "POST",
+              {"Do": "merge"})
+        merged += 1
+        print(f"  {repo}!{pull['number']}: green, merged into {branch}")
+
+        found = ISSUE_REF.search(pull.get("body") or "")
+        if not found:
+            continue
+        bead = index.get(f"gitea-{repo}#{int(found.group(1))}")
+        if bead and bead.get("status") != "closed":
+            beads.close(bead["id"])
+            print(f"    closed {bead['id']}; dependents unblock on the next scan")
+    return merged
+
+
 def fetch_file(repo, path, token):
     """A file's contents from the repository's default branch, or None."""
     try:

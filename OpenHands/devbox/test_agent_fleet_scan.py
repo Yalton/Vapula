@@ -344,5 +344,97 @@ class IntegrationBranchTests(unittest.TestCase):
                          {"new_branch_name": "integration", "old_branch_name": "master"})
 
 
+class MergeReadyPullsTests(unittest.TestCase):
+    def _pull(self, number=1, ref="fix/issue-1", base="integration", author="openhands-bot"):
+        return {
+            "number": number,
+            "user": {"login": author},
+            "head": {"ref": ref, "sha": "abc123"},
+            "base": {"ref": base},
+            "body": "Closes #1",
+        }
+
+    def test_a_green_bot_pull_into_integration_is_merged_and_its_bead_closed(self):
+        merged = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [self._pull()]
+            if path.endswith("/status"):
+                return {"statuses": [{"status": "success"}]}
+            if path.endswith("/merge"):
+                merged.append((path, payload))
+                return {}
+            return {}
+
+        index = {"gitea-o/r#1": {"id": "bead-1", "status": "in_progress"}}
+        with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "index_by_external_ref", return_value=index), \
+                patch.object(scan.beads, "close") as close:
+            count = scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t")
+
+        self.assertEqual(count, 1)
+        self.assertEqual(len(merged), 1)
+        close.assert_called_once_with("bead-1")
+
+    def test_a_pull_with_no_checks_is_never_merged(self):
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [self._pull()]
+            if path.endswith("/status"):
+                return {"statuses": []}
+            self.fail(f"must not call {path}")
+
+        with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.beads, "close") as close:
+            count = scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t")
+
+        self.assertEqual(count, 0)
+        close.assert_not_called()
+
+    def test_a_pull_targeting_the_default_branch_is_never_merged(self):
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [self._pull(base="master")]
+            self.fail(f"must not call {path}")
+
+        with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.beads, "close") as close:
+            count = scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t")
+
+        self.assertEqual(count, 0)
+        close.assert_not_called()
+
+    def test_a_human_authored_pull_is_never_merged(self):
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [self._pull(author="yalt")]
+            self.fail(f"must not call {path}")
+
+        with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}):
+            count = scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t")
+
+        self.assertEqual(count, 0)
+
+    def test_a_red_pull_is_left_for_ci_remediation(self):
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [self._pull()]
+            if path.endswith("/status"):
+                return {"statuses": [{"status": "failure"}]}
+            self.fail(f"must not call {path}")
+
+        with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.beads, "close") as close:
+            count = scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t")
+
+        self.assertEqual(count, 0)
+        close.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
