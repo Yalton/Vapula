@@ -705,5 +705,20 @@ class AcpProxyTests(unittest.TestCase):
         self.assertEqual(scan.tier_secrets("local"), {})
 
 
+class KnownReposTests(unittest.TestCase):
+    def test_a_repo_the_fleet_never_worked_is_not_finished(self):
+        """A repo with no beads is not a completed project, it is a stranger.
+        Treating it as finished aimed a review pull request at Weltbon."""
+        rows = [{"status": "closed", "metadata": {"repo": "o/worked"}}]
+        with patch.object(scan.beads, "list_all", return_value=rows):
+            self.assertEqual(scan.known_repos(), {"o/worked"})
+
+    def test_known_repos_includes_open_and_closed_work(self):
+        rows = [{"status": "open", "metadata": {"repo": "o/a"}},
+                {"status": "closed", "metadata": {"repo": "o/b"}}]
+        with patch.object(scan.beads, "list_all", return_value=rows):
+            self.assertEqual(scan.known_repos(), {"o/a", "o/b"})
+
+
 if __name__ == "__main__":
     unittest.main()

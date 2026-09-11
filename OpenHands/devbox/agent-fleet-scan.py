@@ -887,6 +887,21 @@ def enrolled_repos():
     }
 
 
+def known_repos():
+    """Every repository the fleet has beads for, worked or finished.
+
+    A repository with no beads at all is not a completed project; it is one the
+    fleet has nothing to do with. Without this distinction "no outstanding work"
+    made every tracked repository look finished and aimed a review pull request
+    at Weltbon.
+    """
+    return {
+        (bead.get("metadata") or {}).get("repo")
+        for bead in beads.list_all()
+        if (bead.get("metadata") or {}).get("repo")
+    }
+
+
 def provider_usage():
     """Percent of each frontier window consumed, or None where never polled."""
     try:
@@ -1083,9 +1098,8 @@ def main():
         for bead in beads.list_all():
             if bead.get("status") != "closed":
                 outstanding.add(((bead.get("metadata") or {}).get("repo")))
-        for repo in repos:
-            if repo in outstanding:
-                continue
+        finished = (known_repos() & set(repos)) - outstanding
+        for repo in sorted(finished):
             try:
                 settings = project_settings(repo, token)
                 open_review_pull(repo, settings["integration_branch"], token)
