@@ -931,7 +931,7 @@ Replace the `Depends on #N` prose with real Gitea dependencies: #2 blocked by #1
 ```bash
 ssh yalt@192.168.1.154 'T="$(cat ~/.config/agent-fleet/gitea-token)"; B="https://gitea.example/api/v1/repos/yalt/agent-integration-lab"
 for n in 2 3 4 5 6; do
-  curl -s -X POST -H "Authorization: token $T" -H "Content-Type: application/json" -d "{\"index\": $((n-1))}" "$B/issues/$n/dependencies" > /dev/null
+  curl -s -X POST -H "Authorization: token $T" -H "Content-Type: application/json" -d "{\"owner\":\"yalt\",\"repo\":\"agent-integration-lab\",\"index\": $((n-1))}" "$B/issues/$n/dependencies" > /dev/null
 done
 for n in 2 3 4 5 6; do
   echo -n "issue $n blocked by: "
@@ -939,7 +939,9 @@ for n in 2 3 4 5 6; do
 done'
 ```
 
-Expected: each issue reports exactly its predecessor.
+Expected: each issue reports exactly its predecessor, and each POST returns
+HTTP 201. The body must carry `owner` and `repo` as well as `index`: with `index`
+alone Gitea returns 404 `IsErrRepoNotExist`, verified 2026-09-11.
 
 - [ ] **Step 6: Clear the Beads database so it reprojects cleanly**
 
