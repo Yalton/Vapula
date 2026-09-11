@@ -655,5 +655,37 @@ class EnrolledReposTests(unittest.TestCase):
             self.assertEqual(scan.enrolled_repos(), set())
 
 
+class UnclaimableDiagnosticTests(unittest.TestCase):
+    def test_ready_but_unclaimable_beads_are_named(self):
+        """A stale assignee makes bd ready list a bead that bd ready --claim
+        refuses. That produced 35 minutes of `spawned 0 agent(s)`, which reads
+        exactly like an idle queue. Name them instead."""
+        stuck = [{"id": "fleet-1", "external_ref": "gitea-o/r#1",
+                  "assignee": "local-fleet", "metadata": {"repo": "o/r", "issue": 1}}]
+        printed = []
+
+        with patch.object(scan, "provider_usage", return_value={"claude": None, "codex": None}), \
+                patch.object(scan.beads, "ready_claim", return_value=None), \
+                patch.object(scan.beads, "ready", return_value=stuck), \
+                patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(str(x) for x in a))):
+            scan.dispatch("token", "key", "bot", max_spawn=2, dry_run=False)
+
+        joined = " ".join(printed)
+        self.assertIn("ready but not claimable", joined)
+        self.assertIn("gitea-o/r#1", joined)
+        self.assertIn("local-fleet", joined)
+
+    def test_an_empty_queue_says_nothing_alarming(self):
+        printed = []
+
+        with patch.object(scan, "provider_usage", return_value={"claude": None, "codex": None}), \
+                patch.object(scan.beads, "ready_claim", return_value=None), \
+                patch.object(scan.beads, "ready", return_value=[]), \
+                patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(str(x) for x in a))):
+            scan.dispatch("token", "key", "bot", max_spawn=2, dry_run=False)
+
+        self.assertNotIn("ready but not claimable", " ".join(printed))
+
+
 if __name__ == "__main__":
     unittest.main()

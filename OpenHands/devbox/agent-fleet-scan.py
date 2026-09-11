@@ -619,6 +619,16 @@ def dispatch(token, key, bot, max_spawn, dry_run):
     while spawned < max_spawn:
         bead = beads.ready_claim(actor=FLEET_ACTOR, exclude_labels=exclude)
         if not bead:
+            # "spawned 0" reads the same whether the queue is empty or every
+            # ready bead is refused by the claim. Say which: a stale assignee
+            # makes `ready` list work that `ready --claim` will never hand out,
+            # and that looked exactly like an idle fleet for 35 minutes.
+            try:
+                for stuck in beads.ready(exclude_labels=exclude):
+                    print(f"  {stuck.get('external_ref') or stuck.get('id')}: ready but not "
+                          f"claimable (assignee {stuck.get('assignee') or 'none'})")
+            except Exception:  # noqa: BLE001 - a diagnostic must not break dispatch
+                pass
             break
         repo = bead["metadata"]["repo"]
         number = bead["metadata"]["issue"]
