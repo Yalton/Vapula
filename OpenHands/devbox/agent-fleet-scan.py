@@ -472,6 +472,23 @@ def dispatch(token, key, bot, max_spawn, dry_run):
     return spawned
 
 
+def dispatch_safely(token, key, bot, max_spawn, dry_run):
+    """Dispatch, turning a dead queue into a loud message and a failure flag.
+
+    Canvas marks an automation run "finished" even when the command exits with a
+    traceback, so an unhandled queue error is indistinguishable from an idle
+    scan in the UI. Losing the queue must therefore announce itself in the run
+    output and make the process exit non-zero, while still leaving CI
+    remediation and workspace pruning to run.
+    """
+    try:
+        return dispatch(token, key, bot, max_spawn, dry_run), False
+    except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+        print(f"QUEUE UNAVAILABLE: {exc}", file=sys.stderr)
+        print("QUEUE UNAVAILABLE -- no work was claimed this scan")
+        return 0, True
+
+
 def sync_all_safely(repos, token):
     """Run the projection without letting it take the scan down with it.
 
@@ -791,13 +808,16 @@ def main():
 
     # Dependency ordering lives in the queue, not here: bd only returns a bead
     # whose blockers are all closed, and claims it in the same transaction.
-    spawned += dispatch(token, key, bot, args.max_spawn - spawned, args.dry_run)
+    claimed, queue_failed = dispatch_safely(token, key, bot, args.max_spawn - spawned, args.dry_run)
+    spawned += claimed
 
     if spawned == 0 and not args.dry_run:
         queue_self_for_deletion(key)
 
     print(f"spawned {spawned} agent(s)")
-    return 0
+    # Non-zero so a broken queue is visible to anything that checks, rather than
+    # reading as a quiet scan that found nothing to do.
+    return 1 if queue_failed else 0
 
 
 if __name__ == "__main__":

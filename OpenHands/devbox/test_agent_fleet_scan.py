@@ -284,5 +284,27 @@ class BeadReconcileTests(unittest.TestCase):
         reopen.assert_not_called()
 
 
+class QueueFailureTests(unittest.TestCase):
+    def test_a_broken_queue_is_loud_and_does_not_abort_the_scan(self):
+        """The queue going away is the one failure that must not be quiet: the
+        Canvas automation marks a run finished even when the script exits with a
+        traceback, so a silent queue error looks exactly like an idle scan."""
+        with patch.object(scan, "dispatch", side_effect=RuntimeError("bd: permission denied")), \
+                patch.object(scan.sys, "stderr") as stderr:
+            spawned, failed = scan.dispatch_safely("token", "key", "bot", 2, False)
+
+        self.assertEqual(spawned, 0)
+        self.assertTrue(failed)
+        printed = " ".join(str(c) for c in stderr.write.call_args_list)
+        self.assertIn("QUEUE UNAVAILABLE", printed)
+
+    def test_a_working_queue_reports_no_failure(self):
+        with patch.object(scan, "dispatch", return_value=2):
+            spawned, failed = scan.dispatch_safely("token", "key", "bot", 2, False)
+
+        self.assertEqual(spawned, 2)
+        self.assertFalse(failed)
+
+
 if __name__ == "__main__":
     unittest.main()
