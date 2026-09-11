@@ -592,7 +592,8 @@ def dispatch(token, key, bot, max_spawn, dry_run):
         settings = project_settings(repo, token)
         try:
             conversation = spawn(repo, issue, bot, token, key, False,
-                                 base=settings["integration_branch"])
+                                 base=settings["integration_branch"],
+                                 tier=current_tier(bead))
         except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
             beads.reopen(bead["id"])
             print(f"  {repo}#{number}: launch failed ({exc}); bead reopened", file=sys.stderr)
@@ -821,7 +822,35 @@ def spawn_ci_fix(repo, pr, status, bot, token, key, dry_run):
     return canvas("/api/conversations", key, "POST", body)["id"]
 
 
-def spawn(repo, issue, bot, token, key, dry_run, base=None):
+def agent_settings(tier):
+    """The Canvas agent configuration for a tier.
+
+    ACP shapes taken from ~/.openhands/agent-profiles/claude-fleet.json and
+    codex-fleet.json, verified 2026-09-11. An unrecognised tier falls back to
+    the local model rather than to a paid one: a typo in .fleet.json should cost
+    nothing.
+    """
+    if tier == "claude":
+        return {"agent_kind": "acp", "acp_server": "claude-code",
+                "acp_model": "sonnet", "acp_prompt_timeout": 1800.0,
+                "acp_startup_timeout": 90.0}
+    if tier == "codex":
+        return {"agent_kind": "acp", "acp_server": "codex",
+                "acp_model": "gpt-5.2-codex", "acp_prompt_timeout": 1800.0,
+                "acp_startup_timeout": 90.0}
+    return {
+        "agent_kind": "openhands",
+        "agent": "CodeActAgent",
+        "llm": {"model": MODEL, "base_url": LLM_BASE_URL, "api_key": "headroom-local"},
+        # Condense on tokens. The default triggers only at 240 events, which
+        # never happens before ollama's 32K window is blown and the request
+        # is silently truncated.
+        "condenser": {"condenser_kind": "llm_summarizing", "enabled": True,
+                      "max_tokens": 22000, "max_size": 80, "keep_first": 2},
+    }
+
+
+def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local"):
     number = issue["number"]
     workdir = f"/projects/{repo.replace('/', '-')}-issue-{number}"
     base = base or gitea(f"/repos/{repo}", token)["default_branch"]
@@ -861,16 +890,7 @@ def spawn(repo, issue, bot, token, key, dry_run, base=None):
     body = {
         "workspace": {"kind": "LocalWorkspace", "working_dir": "/projects"},
         "max_iterations": 100,
-        "agent_settings": {
-            "agent_kind": "openhands",
-            "agent": "CodeActAgent",
-            "llm": {"model": MODEL, "base_url": LLM_BASE_URL, "api_key": "headroom-local"},
-            # Condense on tokens. The default triggers only at 240 events, which
-            # never happens before ollama's 32K window is blown and the request
-            # is silently truncated.
-            "condenser": {"condenser_kind": "llm_summarizing", "enabled": True,
-                          "max_tokens": 22000, "max_size": 80, "keep_first": 2},
-        },
+        "agent_settings": agent_settings(tier),
         "secrets": {"GITEA_TOKEN": {"kind": "StaticSecret", "value": token,
                                     "description": "gitea bot token"}},
         "initial_message": {"role": "user",

@@ -510,5 +510,23 @@ class EscalationTests(unittest.TestCase):
         set_labels.assert_not_called()
 
 
+class AgentSettingsTests(unittest.TestCase):
+    def test_the_local_tier_uses_the_openhands_agent(self):
+        settings = scan.agent_settings("local")
+
+        self.assertEqual(settings["agent_kind"], "openhands")
+        self.assertEqual(settings["llm"]["model"], scan.MODEL)
+
+    def test_the_claude_tier_uses_the_acp_agent(self):
+        settings = scan.agent_settings("claude")
+
+        self.assertEqual(settings["agent_kind"], "acp")
+        self.assertEqual(settings["acp_server"], "claude-code")
+        self.assertEqual(settings["acp_model"], "sonnet")
+
+    def test_an_unknown_tier_falls_back_to_local_rather_than_spending(self):
+        self.assertEqual(scan.agent_settings("nonsense")["agent_kind"], "openhands")
+
+
 if __name__ == "__main__":
     unittest.main()
