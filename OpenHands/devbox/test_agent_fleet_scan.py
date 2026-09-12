@@ -497,7 +497,7 @@ class EscalationTests(unittest.TestCase):
                 patch.object(scan, "gitea") as gitea:
             scan.escalate(bead, {"ladder": self.LADDER}, "token")
 
-        set_labels.assert_called_once_with("fleet-1", [scan.STUCK_LABEL])
+        set_labels.assert_called_once_with("fleet-1", ["tier:claude", scan.STUCK_LABEL])
         self.assertTrue(any("comments" in c.args[0] for c in gitea.call_args_list))
 
     def test_one_failure_does_not_escalate(self):
@@ -780,7 +780,35 @@ class AttemptsKeyTests(unittest.TestCase):
                 patch.object(scan, "gitea"):
             scan.escalate(bead, {"ladder": ["local", "local-coder"]}, "token")
 
-        set_labels.assert_called_once_with("fleet-1", [scan.STUCK_LABEL])
+        set_labels.assert_called_once_with("fleet-1", ["tier:local-coder", scan.STUCK_LABEL])
+
+
+class StuckBeadTests(unittest.TestCase):
+    def test_a_stuck_bead_is_excluded_from_the_claim(self):
+        """Marking a bead stuck and then claiming it on the same scan is a
+        treadmill: it failed at every tier, so retrying it burns a GPU forever."""
+        seen = {}
+
+        def fake_ready_claim(actor, labels=None, exclude_labels=None):
+            seen["exclude"] = exclude_labels
+            return None
+
+        with patch.object(scan, "provider_usage", return_value={"claude": 5.0, "codex": 5.0}), \
+                patch.object(scan.beads, "ready_claim", side_effect=fake_ready_claim), \
+                patch.object(scan.beads, "ready", return_value=[]):
+            scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+
+        self.assertIn(scan.STUCK_LABEL, seen["exclude"])
+
+    def test_stuck_marking_keeps_the_tier_it_died_at(self):
+        bead = {"id": "fleet-1", "labels": ["tier:local-coder"],
+                "metadata": {"repo": "o/r", "issue": 1, "attempts_local_coder": 2}}
+
+        with patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan, "gitea"):
+            scan.escalate(bead, {"ladder": ["local", "local-coder"]}, "token")
+
+        set_labels.assert_called_once_with("fleet-1", ["tier:local-coder", scan.STUCK_LABEL])
 
 
 if __name__ == "__main__":

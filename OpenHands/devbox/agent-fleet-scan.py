@@ -472,7 +472,9 @@ def escalate(bead, settings, token):
     repo, number = metadata.get("repo"), metadata.get("issue")
     promoted = next_tier(tier, ladder)
     if promoted is None:
-        beads.set_labels(bead["id"], [STUCK_LABEL])
+        # Keep the tier it died at: "stuck" alone loses the one fact that
+        # explains why, and a re-read would treat it as an untried local issue.
+        beads.set_labels(bead["id"], [f"tier:{tier}", STUCK_LABEL])
         gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
               {"body": f"Failed {attempts} times at tier `{tier}`, the top of the "
                        f"ladder. Stopping and leaving this for a human."})
@@ -639,7 +641,10 @@ def dispatch(token, key, bot, max_spawn, dry_run):
     # no window left is simply not claimable this scan, so there is no claim to
     # unwind and it becomes claimable again when the window resets.
     used = provider_usage()
-    exclude = usage.unavailable_tiers(used)
+    # A stuck bead has failed at every tier its project allows. Re-claiming it
+    # is a treadmill that burns a GPU and never finishes, so it leaves the queue
+    # until a human intervenes.
+    exclude = usage.unavailable_tiers(used) + [STUCK_LABEL]
     if exclude:
         print(f"  no capacity for {', '.join(exclude)}; excluded from this scan")
 
