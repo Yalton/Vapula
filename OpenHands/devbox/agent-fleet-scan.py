@@ -801,20 +801,34 @@ def commit_status(repo, sha, token):
         return None
 
 
+# Gitea ignores ?page on the issue-comments endpoint: page 99 returns page 1.
+# An unbounded traversal that stops only on an empty page therefore never ends.
+MAX_COMMENT_PAGES = 20
+
+
 def ci_fix_attempts(repo, number, token):
-    """How many remediation attempts the scanner has durably recorded."""
-    attempts, page = 0, 1
-    while True:
+    """How many remediation attempts the scanner has durably recorded.
+
+    Counts distinct comment ids, and stops as soon as a page contributes
+    nothing new. Verified on Gitea 1.25.5: `?page=99` returns the same single
+    comment as page 1, so trusting the page parameter span a scan forever and
+    took the fleet down for fifteen hours on 2026-09-12 -- the marker comment
+    this function looks for is what triggered it.
+    """
+    seen = set()
+    attempts = 0
+    for page in range(1, MAX_COMMENT_PAGES + 1):
         comments = gitea(
             f"/repos/{repo}/issues/{number}/comments?limit=50&page={page}", token
         ) or []
-        attempts += sum(1 for c in comments if (c.get("body") or "").startswith(CI_MARKER))
-        # Gitea may cap page sizes below the requested limit, so a short page
-        # does not prove there are no older comments. Only an empty page ends
-        # the traversal.
-        if not comments:
-            return attempts
-        page += 1
+        # Keyed on id *and* body: a real Gitea comment always has an id, but
+        # keying on it alone makes any id-less payload look like a repeat.
+        fresh = [c for c in comments if (c.get("id"), c.get("body")) not in seen]
+        if not fresh:
+            break  # empty page, or a server that is repeating itself
+        seen.update((c.get("id"), c.get("body")) for c in fresh)
+        attempts += sum(1 for c in fresh if (c.get("body") or "").startswith(CI_MARKER))
+    return attempts
 
 
 def record_ci_fix_attempt(repo, number, token):

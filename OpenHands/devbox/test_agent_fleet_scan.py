@@ -865,5 +865,48 @@ class ScanWatchdogTests(unittest.TestCase):
             scan._on_deadline(14, None)
 
 
+class CiFixAttemptPagingTests(unittest.TestCase):
+    """Gitea ignores ?page for issue comments -- page 99 returns page 1. The
+    old loop only stopped on an empty page, so one marker comment made it spin
+    forever. It ran before dispatch, so the whole fleet stopped for 15 hours."""
+
+    def test_a_server_that_ignores_page_still_terminates(self):
+        marker = {"id": 1, "body": scan.CI_MARKER + " queued"}
+        calls = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            calls.append(path)
+            return [marker]  # same page forever, exactly as Gitea behaves
+
+        with patch.object(scan, "gitea", side_effect=fake_gitea):
+            attempts = scan.ci_fix_attempts("o/r", 23, "t")
+
+        self.assertEqual(attempts, 1)
+        self.assertLessEqual(len(calls), scan.MAX_COMMENT_PAGES)
+
+    def test_genuine_pagination_still_accumulates(self):
+        pages = [
+            [{"id": 1, "body": scan.CI_MARKER + " a"}],
+            [{"id": 2, "body": scan.CI_MARKER + " b"}],
+            [],
+        ]
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            return pages.pop(0) if pages else []
+
+        with patch.object(scan, "gitea", side_effect=fake_gitea):
+            self.assertEqual(scan.ci_fix_attempts("o/r", 23, "t"), 2)
+
+    def test_a_comment_is_never_counted_twice(self):
+        repeated = [{"id": 7, "body": scan.CI_MARKER + " once"}]
+
+        with patch.object(scan, "gitea", return_value=repeated):
+            self.assertEqual(scan.ci_fix_attempts("o/r", 23, "t"), 1)
+
+    def test_no_comments_is_no_attempts(self):
+        with patch.object(scan, "gitea", return_value=[]):
+            self.assertEqual(scan.ci_fix_attempts("o/r", 23, "t"), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
