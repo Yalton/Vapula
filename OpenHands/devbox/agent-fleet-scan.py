@@ -169,6 +169,15 @@ def _on_deadline(signum, frame):  # noqa: ARG001 - signal handler signature
         "a hung request or subprocess is the usual cause")
 
 
+def phase(name):
+    """Announce the phase a scan is entering.
+
+    A hang leaves no traceback, so the last line printed is the only evidence of
+    where it stopped. Unbuffered because a killed process never flushes.
+    """
+    print(f"[phase] {name}", flush=True)
+
+
 def arm_watchdog(seconds=None):
     """Abandon the scan if it outlives its deadline.
 
@@ -1110,8 +1119,10 @@ def main():
     # Before the usage gate, not after: a fleet blocked for days still wakes up
     # every 15 minutes, and every one of those runs leaves a workspace behind.
     if not args.dry_run:
+        phase("prune-workspaces")
         prune_automation_workspaces()
 
+    phase("usage-gate")
     if not args.ignore_usage_gate and usage_gate_blocks():
         if not args.dry_run:
             key = canvas_key()
@@ -1123,10 +1134,12 @@ def main():
     token = (os.environ.get("GITEA_TOKEN") or "").strip()
     if not token:
         token = TOKEN_FILE.read_text().strip()
+    phase("bot-login")
     bot = bot_login(token)
     key = None if args.dry_run else canvas_key()
     if not args.dry_run:
         drain_pending_deletions(key)
+    phase("tracked-repos")
     repos = tracked_repos(token)
     print(f"bot {bot} tracks {len(repos)} repo(s): {', '.join(repos)}")
 
@@ -1134,13 +1147,16 @@ def main():
     # reflects issues and dependencies as they are right now. Reconcile then hands
     # back anything whose worker died, before new work is claimed.
     if not args.dry_run:
+        phase("sync")
         sync_all_safely(repos, token)
+        phase("reconcile")
         reconcile(token, key)
 
     # The integration branch is the one branch the scheduler owns. Workers build
     # on it and their merged work accumulates there, so a dependent clones a base
     # that already contains its prerequisite rather than stacking on its branch.
     if not args.dry_run:
+        phase("integration-merge")
         for repo in sorted(enrolled_repos() & set(repos)):
             try:
                 settings = project_settings(repo, token)
@@ -1151,6 +1167,7 @@ def main():
 
     spawned = 0
 
+    phase("ci-remediation")
     for repo in repos:
         for pr, status in failing_bot_prs(repo, bot, token):
             number = pr["number"]
@@ -1169,12 +1186,14 @@ def main():
 
     # Dependency ordering lives in the queue, not here: bd only returns a bead
     # whose blockers are all closed, and claims it in the same transaction.
+    phase("dispatch")
     claimed, queue_failed = dispatch_safely(token, key, bot, args.max_spawn - spawned, args.dry_run)
     spawned += claimed
 
     # A project with nothing left in the queue has finished its chain. One
     # review pull request for the whole thing, opened and left for a human.
     if not args.dry_run and not queue_failed:
+        phase("review-pull")
         outstanding = set()
         for bead in beads.list_all():
             if bead.get("status") != "closed":
@@ -1191,6 +1210,7 @@ def main():
     if spawned == 0 and not args.dry_run:
         queue_self_for_deletion(key)
 
+    phase("done")
     print(f"spawned {spawned} agent(s)")
     # Non-zero so a broken queue is visible to anything that checks, rather than
     # reading as a quiet scan that found nothing to do.
