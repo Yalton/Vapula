@@ -21,8 +21,9 @@ class RunJsonTests(unittest.TestCase):
     def test_actor_is_passed_before_the_subcommand(self):
         seen = {}
 
-        def fake_run(args, capture_output, text, check):
+        def fake_run(args, capture_output, text, check, timeout=None):
             seen["args"] = args
+            seen["timeout"] = timeout
             return type("R", (), {"stdout": "[]"})()
 
         with patch.object(beads.subprocess, "run", side_effect=fake_run):
@@ -31,6 +32,8 @@ class RunJsonTests(unittest.TestCase):
         self.assertIn("--actor", seen["args"])
         self.assertLess(seen["args"].index("--actor"), seen["args"].index("ready"))
         self.assertEqual(seen["args"][seen["args"].index("--actor") + 1], "claude-fleet")
+        # No bd call may hang a scan; every invocation is bounded.
+        self.assertEqual(seen["timeout"], beads.TIMEOUT_SECONDS)
 
 
 class ListAllTests(unittest.TestCase):

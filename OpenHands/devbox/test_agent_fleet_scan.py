@@ -845,5 +845,25 @@ class WorkerPromptTests(unittest.TestCase):
         self.assertIn("integration", rendered)
 
 
+class ScanWatchdogTests(unittest.TestCase):
+    """A scan that hangs is indistinguishable from one with nothing to do: the
+    automation reports it running, it holds no lock anyone can see, and the work
+    it was meant to do silently never happens. Two hung for hours on 2026-09-12
+    and stopped CI remediation from ever taking its second attempt."""
+
+    def test_the_watchdog_is_armed_with_a_bounded_deadline(self):
+        self.assertGreater(scan.SCAN_DEADLINE_SECONDS, 0)
+        self.assertLessEqual(scan.SCAN_DEADLINE_SECONDS, 900)
+
+    def test_the_deadline_fits_inside_the_cron_interval(self):
+        """Overlapping scans compound the problem, so a scan must be dead before
+        the next one starts."""
+        self.assertLess(scan.SCAN_DEADLINE_SECONDS, 15 * 60)
+
+    def test_expiry_raises_a_named_error_rather_than_exiting_silently(self):
+        with self.assertRaises(scan.ScanTimeout):
+            scan._on_deadline(14, None)
+
+
 if __name__ == "__main__":
     unittest.main()

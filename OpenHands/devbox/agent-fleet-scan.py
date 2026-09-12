@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import urllib.error
@@ -148,6 +149,38 @@ AUTOMATION_RUNS = Path(
 # The automation's own timeout is 900s, so three 15-minute slots cannot still be
 # running. Keeping that many leaves the recent runs inspectable without hoarding.
 KEEP_AUTOMATION_RUNS = int(os.environ.get("FLEET_KEEP_AUTOMATION_RUNS", "3"))
+
+# A hung scan is worse than a failed one: the automation reports it running, it
+# does no work, and nothing says so. Two scans blocked on a single socket for
+# hours on 2026-09-12 and stopped CI remediation from ever taking its second
+# attempt. A socket read timeout does not bound total request time -- a server
+# that trickles bytes resets it forever -- so the whole scan gets a deadline,
+# set below the cron interval so a dead scan cannot overlap the next one.
+SCAN_DEADLINE_SECONDS = int(os.environ.get("FLEET_SCAN_DEADLINE", "600"))
+
+
+class ScanTimeout(RuntimeError):
+    """Raised when a scan exceeds its deadline."""
+
+
+def _on_deadline(signum, frame):  # noqa: ARG001 - signal handler signature
+    raise ScanTimeout(
+        f"scan exceeded {SCAN_DEADLINE_SECONDS}s and was abandoned; "
+        "a hung request or subprocess is the usual cause")
+
+
+def arm_watchdog(seconds=None):
+    """Abandon the scan if it outlives its deadline.
+
+    SIGALRM rather than a thread: the hang is inside a blocking syscall, and a
+    signal interrupts that where a cooperative check would never be reached.
+    """
+    seconds = SCAN_DEADLINE_SECONDS if seconds is None else seconds
+    try:
+        signal.signal(signal.SIGALRM, _on_deadline)
+        signal.alarm(seconds)
+    except (AttributeError, ValueError):
+        pass  # not the main thread, or a platform without SIGALRM
 
 
 def _request(url, token, method="GET", payload=None, header="Authorization"):
@@ -1072,6 +1105,8 @@ def main():
                         help="run even if the subscription window is spent (manual use)")
     args = parser.parse_args()
 
+    arm_watchdog()
+
     # Before the usage gate, not after: a fleet blocked for days still wakes up
     # every 15 minutes, and every one of those runs leaves a workspace behind.
     if not args.dry_run:
@@ -1163,4 +1198,11 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except ScanTimeout as expired:
+        # Loud and non-zero: the run history must show this differently from a
+        # scan that simply found nothing to do.
+        print(f"SCAN ABANDONED: {expired}", file=sys.stderr)
+        print(f"SCAN ABANDONED: {expired}")
+        sys.exit(1)

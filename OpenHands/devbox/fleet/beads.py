@@ -35,13 +35,20 @@ BD_BIN = os.environ.get(
 DB_DIR = Path(os.environ.get("FLEET_BEADS_DIR") or "/home/openhands/.openhands/beads/fleet")
 
 
+# No bd call should ever be able to hang a scan. Every invocation here is a
+# local query against a small database; if one takes longer than this something
+# is wrong and failing loudly beats blocking the fleet.
+TIMEOUT_SECONDS = int(os.environ.get("FLEET_BD_TIMEOUT", "60"))
+
+
 def run(args, *, actor=None):
     """Invoke bd and return stdout. Global flags precede the subcommand."""
     command = [BD_BIN, "-C", str(DB_DIR)]
     if actor:
         command += ["--actor", actor]
     command += args
-    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    result = subprocess.run(command, capture_output=True, text=True, check=True,
+                            timeout=TIMEOUT_SECONDS)
     return result.stdout
 
 
