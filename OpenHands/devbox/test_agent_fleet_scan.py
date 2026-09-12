@@ -811,5 +811,39 @@ class StuckBeadTests(unittest.TestCase):
         set_labels.assert_called_once_with("fleet-1", ["tier:local-coder", scan.STUCK_LABEL])
 
 
+class WorkerPromptTests(unittest.TestCase):
+    """The dominant failure in the lab was not bad code: workers wrote passing
+    code and then stopped without pushing. Four runs across two models did it on
+    issue 4 alone. The prompt has to make the pull request the deliverable."""
+
+    def prompt(self):
+        return scan.WORKER_PROMPT
+
+    def test_the_pull_request_is_stated_as_the_deliverable(self):
+        opening = self.prompt()[:400].lower()
+
+        self.assertIn("pull request", opening)
+
+    def test_finishing_without_a_pull_request_is_called_a_failure(self):
+        self.assertIn("not done", self.prompt().lower())
+
+    def test_the_verification_command_matches_the_project(self):
+        """Every issue specifies `python -m unittest discover -s tests -v`.
+        Telling the agent to run pytest sends it improvising."""
+        self.assertIn("unittest discover", self.prompt())
+
+    def test_push_comes_before_any_summary(self):
+        body = self.prompt()
+        self.assertLess(body.index("git push"), body.index("Report"))
+
+    def test_the_template_still_renders_with_every_placeholder(self):
+        rendered = self.prompt().format(
+            number=7, repo="o/r", gitea="https://g", host="g", workdir="/w",
+            bot="bot", base="integration", memory_step="", remember_step="")
+
+        self.assertIn("fix/issue-7", rendered)
+        self.assertIn("integration", rendered)
+
+
 if __name__ == "__main__":
     unittest.main()

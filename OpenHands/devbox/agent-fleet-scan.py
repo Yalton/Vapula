@@ -843,22 +843,35 @@ Steps:
 """
 
 
-WORKER_PROMPT = """Work Gitea issue {number} in the repository {repo}, end to end. The token is in the environment variable GITEA_TOKEN. The Gitea API base is {gitea}/api/v1
+WORKER_PROMPT = """Work Gitea issue {number} in the repository {repo}, end to end.
 
-Do these steps in order:
+**Your deliverable is an open pull request.** Code that passes tests but was
+never pushed is a failed run: the work is discarded and the issue is handed to
+another agent. You are not done when the tests pass. You are done when a pull
+request exists and you have reported its number.
+
+The token is in the environment variable GITEA_TOKEN. The Gitea API base is {gitea}/api/v1
 {memory_step}
 1. rm -rf {workdir}
 2. git clone https://{bot}:$GITEA_TOKEN@{host}/{repo}.git {workdir}
 3. cd {workdir} && git fetch origin {base} && git checkout -b fix/issue-{number} origin/{base}
-4. Read the issue text: curl -s -H "Authorization: token $GITEA_TOKEN" {gitea}/api/v1/repos/{repo}/issues/{number}
-5. Make the code change the issue asks for, and add the tests it asks for.
-6. Run: python -m pytest -q     All tests must pass. Fix and re-run until they do.
-7. Commit all changes and push: git push -u origin fix/issue-{number}
-8. Open a pull request:
+4. Read the issue: curl -s -H "Authorization: token $GITEA_TOKEN" {gitea}/api/v1/repos/{repo}/issues/{number}
+   Read the modules you are about to build on before you use them. Another agent
+   wrote them and its assumptions are not yours: check how a store is loaded and
+   saved before calling it, rather than inferring a contract from method names.
+5. Make the change the issue asks for, and add the tests it asks for.
+6. Run the project's own verification command:  python -m unittest discover -s tests -v
+   All tests must pass. Fix and re-run until they do.
+7. **Immediately** commit and push -- do not write a summary first:
+   git add -A && git commit -m "Fix issue {number}" && git push -u origin fix/issue-{number}
+8. **Immediately** open the pull request:
    curl -s -X POST -H "Authorization: token $GITEA_TOKEN" -H "Content-Type: application/json" -d '{{"title":"Fix issue {number}","body":"Closes #{number}","head":"fix/issue-{number}","base":"{base}"}}' {gitea}/api/v1/repos/{repo}/pulls
-9. If you cannot finish, comment on the issue saying what blocked you, so the failure is visible rather than silent.
-{remember_step}10. Report the pull request number, then finish.
-
+9. Confirm it exists. If the response has no "number" field, the pull request was
+   not created: read the error, fix it, and try again.
+10. If you truly cannot finish, comment on the issue explaining what blocked you,
+    so the failure is visible rather than silent:
+    curl -s -X POST -H "Authorization: token $GITEA_TOKEN" -H "Content-Type: application/json" -d '{{"body":"Blocked: <reason>"}}' {gitea}/api/v1/repos/{repo}/issues/{number}/comments
+{remember_step}11. Report the pull request number, then finish.
 
 Work only inside {workdir}. Do not modify anything else.
 """
