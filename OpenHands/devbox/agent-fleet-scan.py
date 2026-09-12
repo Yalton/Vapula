@@ -428,6 +428,18 @@ def open_review_pull(repo, branch, token):
 MAX_ATTEMPTS_PER_TIER = 2
 
 
+def attempts_key(tier):
+    """Metadata key holding a tier's attempt count.
+
+    bd validates metadata keys against [a-zA-Z_][a-zA-Z0-9_.]*, so a tier name
+    with a hyphen cannot be used raw. Passing `attempts_local-coder` made every
+    reconcile raise, and because the failure only retained the claim, the bead
+    sat in_progress for seven hours and blocked everything behind it. The label
+    keeps the readable hyphen; only the storage key is sanitised.
+    """
+    return "attempts_" + tier.replace("-", "_")
+
+
 def current_tier(bead):
     for label in bead.get("labels") or []:
         if label.startswith("tier:"):
@@ -453,7 +465,7 @@ def escalate(bead, settings, token):
     """
     tier = current_tier(bead)
     metadata = bead.get("metadata") or {}
-    attempts = int(metadata.get(f"attempts_{tier}") or 0)
+    attempts = int(metadata.get(attempts_key(tier)) or 0)
     if attempts < MAX_ATTEMPTS_PER_TIER:
         return
     ladder = settings["ladder"]
@@ -591,8 +603,8 @@ def reconcile(token, key):
             if (status or "").upper() not in TERMINAL_STATUSES:
                 continue  # running, or ambiguous: never duplicate work
             tier = current_tier(bead)
-            attempts = int((bead.get("metadata") or {}).get(f"attempts_{tier}") or 0) + 1
-            beads.set_metadata(bead["id"], **{f"attempts_{tier}": attempts})
+            attempts = int((bead.get("metadata") or {}).get(attempts_key(tier)) or 0) + 1
+            beads.set_metadata(bead["id"], **{attempts_key(tier): attempts})
             beads.reopen(bead["id"])
             gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
                   {"body": "Worker ended without a pull request; returned to the queue."})
@@ -600,7 +612,7 @@ def reconcile(token, key):
             # A model that has failed twice will fail again. Move the work up the
             # ladder rather than letting one hard issue stall the whole chain.
             escalate({**bead, "metadata": {**(bead.get("metadata") or {}),
-                                           f"attempts_{tier}": attempts}},
+                                           attempts_key(tier): attempts}},
                      project_settings(repo, token), token)
         except Exception as exc:  # noqa: BLE001 - one bad bead must not abort the scan
             print(f"could not reconcile {bead['id']} ({exc}); claim retained", file=sys.stderr)

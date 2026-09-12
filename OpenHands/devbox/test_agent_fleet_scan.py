@@ -756,5 +756,32 @@ class LocalTierModelTests(unittest.TestCase):
         self.assertIsNone(scan.next_tier("frontier", ladder))
 
 
+class AttemptsKeyTests(unittest.TestCase):
+    def test_a_hyphenated_tier_becomes_a_valid_metadata_key(self):
+        """bd requires [a-zA-Z_][a-zA-Z0-9_.]* for metadata keys. Passing
+        attempts_local-coder made every reconcile throw, so the bead stayed
+        in_progress for seven hours and blocked the rest of the chain."""
+        self.assertEqual(scan.attempts_key("local-coder"), "attempts_local_coder")
+
+    def test_a_plain_tier_is_unchanged(self):
+        self.assertEqual(scan.attempts_key("local"), "attempts_local")
+
+    def test_every_configured_tier_produces_a_key_bd_accepts(self):
+        import re
+        pattern = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_.]*$")
+        for tier in ("local", "local-coder", "claude", "codex", "frontier"):
+            self.assertRegex(scan.attempts_key(tier), pattern)
+
+    def test_escalation_reads_the_sanitised_key(self):
+        bead = {"id": "fleet-1", "labels": ["tier:local-coder"],
+                "metadata": {"repo": "o/r", "issue": 1, "attempts_local_coder": 2}}
+
+        with patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan, "gitea"):
+            scan.escalate(bead, {"ladder": ["local", "local-coder"]}, "token")
+
+        set_labels.assert_called_once_with("fleet-1", [scan.STUCK_LABEL])
+
+
 if __name__ == "__main__":
     unittest.main()
