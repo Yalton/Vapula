@@ -40,6 +40,46 @@ gate never opens without green checks, and the scanner now refuses to work
 such a repository rather than waiting on it.  When enrolling a project, add
 the workflow before the `agent` label.
 
+### Chain result — 2026-09-18 12:00
+
+All five `tetris-godot` issues completed unattended after the fix: PRs
+#6–#10 merged into `integration`, all beads closed, and the scanner opened
+PR #11 `integration → master` for human review.  Do not merge #11
+automatically.
+
+Issue #3 took two local attempts: the first candidate failed one of 41
+controller-verified tests and was discarded (`worker-failed`); the second
+failed `git diff --check` on trailing whitespace, got the one in-place
+repair conversation, and published on the first repair.  That is the first
+live proof of the retained-candidate repair path.
+
+### GPU contention on mlbox — recurred twice today, not yet fixed
+
+`localai-compat` (built 2026-09-18 07:26, port 11435) shares the single
+RTX 4090 with ollama.  Twice it loaded `qwen3.6:27b` / `gpt-oss:20b` while
+Nemotron was idle-unloaded (`OLLAMA_KEEP_ALIVE=3m`); ollama then reloaded
+Nemotron into ~10 GiB free with `CUDA0 8730 MiB` and the rest on CPU, and
+every completion took exactly 15 min and returned 500.  Because the fleet
+scan is itself a Nemotron conversation, scans timed out at 17 min and the
+fleet stopped while runs showed `RUNNING`.  Recovered both times with
+`docker restart ollama-ollama-1`; Nemotron is pinned with `keep_alive: -1`
+for now, which does not survive an ollama restart.
+
+Options, all open: `OLLAMA_KEEP_ALIVE=-1` in
+`~/Documents/Docker/Ollama/docker-compose.yml`; move the scan to the
+LLM-free `agent-fleet-scan.timer`; a scanner precheck on ollama `/api/ps`
+that refuses dispatch when `size_vram < size`.
+
+### Follow-ups found, not fixed
+
+- A verifier test failure sets `worker-failed`, which is discarded and
+  retried; only whitespace/inspect failures get the in-place repair.  The
+  repair prompt reads as if it were written for the verifier case.
+- `ScanTimeout` subclasses `RuntimeError` and is caught by the
+  `except Exception` guards in `reconcile()` and the integration phase, so
+  the 600 s deadline does not abandon a scan.
+- Workers commit `__pycache__/*.pyc`; `tetris-godot` has no `.gitignore`.
+
 ### Open
 
 - PR #6 went green (`ci / unit` push and pull_request both success) and a
