@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import call, patch
@@ -839,6 +840,8 @@ class UnclaimableDiagnosticTests(unittest.TestCase):
         with patch.object(scan, "provider_usage", return_value={"claude": None, "codex": None}), \
                 patch.object(scan.beads, "ready_claim", return_value=None), \
                 patch.object(scan.beads, "ready", return_value=stuck), \
+                patch.object(scan, "repo_has_ci_workflows", return_value=True), \
+                patch.object(scan, "project_settings", return_value={"integration_branch": "integration"}), \
                 patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(str(x) for x in a))):
             scan.dispatch("token", "key", "bot", max_spawn=2, dry_run=False)
 
@@ -953,6 +956,159 @@ class AttemptsKeyTests(unittest.TestCase):
             scan.escalate(bead, {"ladder": ["local", "local-coder"]}, "token")
 
         set_labels.assert_called_once_with("fleet-1", ["tier:local-coder", scan.STUCK_LABEL])
+
+
+class CiWaitWatchdogTests(unittest.TestCase):
+    """A candidate that waits for CI which can never arrive must become visible.
+
+    openhands-bot/tetris-godot#1 sat at awaiting-ci for three days: the repo had
+    no workflow, so Gitea reported no checks, the merge gate stayed closed by
+    design, and every scan ended healthy with nothing dispatched.
+    """
+
+    def _pull(self):
+        return {"number": 6, "user": {"login": "openhands-bot"},
+                "head": {"ref": "fix/issue-1", "sha": "abc123"},
+                "base": {"ref": "integration"}, "body": "Closes #1"}
+
+    def _bead(self, updated_at):
+        return {"id": "fleet-1", "status": "in_progress", "updated_at": updated_at,
+                "labels": ["tier:local"],
+                "metadata": {"repo": "o/r", "issue": 1, "phase": scan.PHASE_AWAITING_CI,
+                             "candidate_commit": "abc123"}}
+
+    def _run(self, statuses, workflows, updated_at):
+        comments = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [self._pull()]
+            if path.endswith("/status"):
+                return {"statuses": statuses}
+            if "/contents/" in path and "workflows" in path:
+                if workflows:
+                    return [{"path": ".gitea/workflows/ci.yml"}]
+                raise RuntimeError("GET ... -> 404: object does not exist")
+            if path.endswith("/issues/1/comments") and method == "POST":
+                comments.append(payload["body"])
+                return {}
+            self.fail(f"must not call {method} {path}")
+
+        index = {"gitea-o/r#1": self._bead(updated_at)}
+        with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "index_by_external_ref", return_value=index), \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "close") as close:
+            scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t")
+        close.assert_not_called()
+        return set_labels, set_metadata, comments
+
+    def test_awaiting_ci_with_no_workflow_in_the_repo_is_marked_stuck_at_once(self):
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        set_labels, set_metadata, comments = self._run([], workflows=False, updated_at=now)
+
+        set_labels.assert_called_once_with("fleet-1", ["tier:local", scan.STUCK_LABEL])
+        set_metadata.assert_called_once()
+        self.assertEqual(set_metadata.call_args.kwargs["phase"], scan.PHASE_STUCK)
+        self.assertEqual(len(comments), 1)
+        self.assertIn("no CI workflow", comments[0])
+
+    def test_awaiting_ci_with_a_workflow_and_a_fresh_wait_is_left_alone(self):
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        set_labels, set_metadata, comments = self._run([], workflows=True, updated_at=now)
+
+        set_labels.assert_not_called()
+        set_metadata.assert_not_called()
+        self.assertEqual(comments, [])
+
+    def test_awaiting_ci_pending_past_the_deadline_is_marked_stuck(self):
+        old = (datetime.now(timezone.utc) - timedelta(seconds=scan.CI_RESULT_DEADLINE_SECONDS + 60))
+        set_labels, set_metadata, comments = self._run(
+            [{"status": "pending"}], workflows=True, updated_at=old.strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+        set_labels.assert_called_once_with("fleet-1", ["tier:local", scan.STUCK_LABEL])
+        self.assertEqual(set_metadata.call_args.kwargs["phase"], scan.PHASE_STUCK)
+        self.assertEqual(len(comments), 1)
+        self.assertIn("no CI result", comments[0])
+
+    def test_a_bead_not_awaiting_ci_is_never_touched_by_the_watchdog(self):
+        """A pull without checks whose bead is still running belongs to the
+        reconcile path, not to this watchdog."""
+        old = datetime(2020, 1, 1, tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        bead = self._bead(old)
+        bead["metadata"]["phase"] = scan.PHASE_RUNNING
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [self._pull()]
+            if path.endswith("/status"):
+                return {"statuses": []}
+            self.fail(f"must not call {method} {path}")
+
+        with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={"gitea-o/r#1": bead}), \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata") as set_metadata:
+            scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t")
+
+        set_labels.assert_not_called()
+        set_metadata.assert_not_called()
+
+
+class DispatchCiPrecheckTests(unittest.TestCase):
+    """A repository with no CI workflow can never merge, so its work is refused
+    before a worker spends hours on it rather than after."""
+
+    def _ready(self):
+        return [{"id": "fleet-9", "status": "open", "labels": ["tier:local"],
+                 "metadata": {"repo": "o/noci", "issue": 1}}]
+
+    def test_ready_work_in_a_repo_with_no_workflow_is_marked_stuck_not_claimed(self):
+        comments = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            if "/contents/" in path and "workflows" in path:
+                raise RuntimeError("GET ... -> 404: object does not exist")
+            if path.endswith("/issues/1/comments") and method == "POST":
+                comments.append(payload["body"])
+                return {}
+            if path == "/repos/o/noci/contents/.fleet.json?ref=master" or ".fleet.json" in path:
+                raise RuntimeError("GET ... -> 404")
+            self.fail(f"must not call {method} {path}")
+
+        with patch.object(scan, "provider_usage", return_value={"claude": 5.0, "codex": 5.0}), \
+                patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "ready", return_value=self._ready()), \
+                patch.object(scan.beads, "ready_claim") as ready_claim, \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata") as set_metadata:
+            ready_claim.return_value = None
+            spawned = scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+
+        self.assertEqual(spawned, 0)
+        set_labels.assert_called_once_with("fleet-9", ["tier:local", scan.STUCK_LABEL])
+        self.assertEqual(set_metadata.call_args.kwargs["phase"], scan.PHASE_STUCK)
+        self.assertEqual(len(comments), 1)
+        self.assertIn("no CI workflow", comments[0])
+
+    def test_ready_work_in_a_repo_with_a_workflow_is_claimed_normally(self):
+        def fake_gitea(path, token, method="GET", payload=None):
+            if "/contents/" in path and "workflows" in path:
+                return [{"path": ".gitea/workflows/ci.yml"}]
+            if ".fleet.json" in path:
+                raise RuntimeError("GET ... -> 404")
+            self.fail(f"must not call {method} {path}")
+
+        with patch.object(scan, "provider_usage", return_value={"claude": 5.0, "codex": 5.0}), \
+                patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "ready", return_value=self._ready()), \
+                patch.object(scan.beads, "ready_claim", return_value=None) as ready_claim, \
+                patch.object(scan.beads, "set_labels") as set_labels:
+            scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+
+        ready_claim.assert_called_once()
+        set_labels.assert_not_called()
 
 
 class StuckBeadTests(unittest.TestCase):

@@ -1,5 +1,56 @@
 # LocalAIDevStack — handoff
 
+## Current handoff — 2026-09-18 fleet idled three days on a repo with no CI
+
+A second project, `openhands-bot/tetris-godot` (five chained issues, a Godot 4
+Tetris clone, `.fleet.json` pinned to `["local", "local-coder"]`), was enrolled
+on 2026-09-15.  Issue #1 was worked, verified by the controller, and published
+as PR #6.  It then sat at `awaiting-ci` from 2026-09-15 until 2026-09-18 with
+issues #2–#5 blocked behind it and every scan ending `[phase] done` in five
+seconds.
+
+Cause: the repository had no `.gitea/workflows/`, so Gitea never posted a
+commit status, `merge.check_state()` returned `none`, and the merge gate stayed
+closed by design.  Nothing in the scanner watched `awaiting-ci`, so nothing
+made it visible.  This is the same silent-failure class already listed below.
+
+### What was done
+
+- `.gitea/workflows/ci.yml` (the lab's unittest workflow, verbatim) was pushed
+  to `integration`, `master`, and `fix/issue-1` on `tetris-godot` via the
+  Gitea contents API.  PR #6's head moved from `af07785` to `b3c9ca8`;
+  bead `fleet-l74`'s `candidate_commit`/`candidate_head` were pointed at the
+  new head so `ci_phase_allows_retry` still recognises the candidate.
+- Scanner: an **awaiting-ci watchdog** in `merge_ready_pulls`.  A bead at
+  `awaiting-ci` whose pull has checks `none` and whose head defines no
+  workflow under `.gitea/workflows` or `.github/workflows` is marked
+  `agent-stuck` at once; one that has been waiting with `none`/`pending`
+  longer than `CI_RESULT_DEADLINE_SECONDS` (2 h) is marked stuck too.  Both
+  post a Gitea comment naming the reason and how to resume.
+- Scanner: a **dispatch precheck** (`refuse_unmergeable_work`).  Ready beads
+  in a repository whose integration branch has no workflow are marked stuck
+  before a worker is spent on them.  It fails open — a broken precheck logs
+  and dispatch continues — because the watchdog above is the guarantee.
+- Deployed via `deploy.sh`; 176 tests pass locally; dry run healthy.
+
+### Rule that follows
+
+**A repository is not fleet-ready until it has a CI workflow.**  The merge
+gate never opens without green checks, and the scanner now refuses to work
+such a repository rather than waiting on it.  When enrolling a project, add
+the workflow before the `agent` label.
+
+### Open
+
+- PR #6 went green (`ci / unit` push and pull_request both success) and a
+  manual scan merged it into `integration`, closed `fleet-l74`, and dispatched
+  issue #2 as bead `fleet-3ra`, conversation
+  `0d4dc707-2105-4635-99c5-3d30ef8676b5`.  The chain is moving again; #3–#5
+  follow on their own.
+- The `agent-stuck` label is the resume switch for both new stuck paths:
+  fix CI, remove the label, and the bead is claimable again.  There is no
+  automatic un-stick on purpose.
+
 ## Current handoff — 2026-09-14 autonomous lab run completed
 
 `yalt/agent-integration-lab` completed its six-issue autonomous dependency

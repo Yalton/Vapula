@@ -90,6 +90,14 @@ MAX_CI_FIXES = 3
 CI_FIX_MAX_ITERATIONS = 180
 CI_MARKER = "<!-- agent-ci-fix -->"
 
+# The merge gate fails closed on "no checks", and a candidate at awaiting-ci is
+# never touched by reconcile. Together those let a repository with no workflow
+# park the whole fleet forever while every scan reported healthy: tetris-godot#1
+# waited three days. A published candidate that still has no CI verdict after
+# this long is a stuck bead, not a slow runner. The lab's CI finishes in minutes.
+CI_RESULT_DEADLINE_SECONDS = 2 * 60 * 60
+WORKFLOW_DIRS = (".gitea/workflows", ".github/workflows")
+
 # These values are additive Beads metadata.  Existing beads without a phase are
 # interpreted as legacy running work, so rollout never needs a queue rebuild.
 PHASE_RUNNING = "running"
@@ -656,6 +664,11 @@ def merge_ready_pulls(repo, branch, bot, token):
         state = merge.check_state(status.get("statuses") or [])
         if state != "green":
             print(f"  {repo}!{pull['number']}: checks {state}; not merging")
+            found = ISSUE_REF.search(pull.get("body") or "")
+            bead = index.get(f"gitea-{repo}#{int(found.group(1))}") if found else None
+            reason = ci_wait_stuck_reason(bead, pull, state, token) if bead else None
+            if reason:
+                mark_ci_wait_stuck(bead, token, reason)
             continue
         try:
             gitea(f"/repos/{repo}/pulls/{pull['number']}/merge", token, "POST",
@@ -835,6 +848,14 @@ def dispatch(token, key, bot, max_spawn, dry_run):
     if exclude:
         print(f"  no capacity for {', '.join(exclude)}; excluded from this scan")
 
+    # Fail-open: this precheck only saves GPU time, while the awaiting-ci
+    # watchdog in the merge phase is the guarantee. A broken precheck must not
+    # itself become the thing that idles the fleet.
+    try:
+        refuse_unmergeable_work(token, exclude)
+    except Exception as exc:  # noqa: BLE001 - reported, dispatch continues
+        print(f"  CI precheck skipped ({exc})", file=sys.stderr)
+
     spawned = 0
     while spawned < max_spawn:
         bead = beads.ready_claim(actor=FLEET_ACTOR, exclude_labels=exclude)
@@ -883,6 +904,27 @@ def dispatch(token, key, bot, max_spawn, dry_run):
         spawned += 1
         print(f"  {repo}#{number}: claimed {bead['id']} and spawned {conversation}")
     return spawned
+
+
+def refuse_unmergeable_work(token, exclude):
+    """Mark ready work stuck when its repository can never pass the merge gate.
+
+    Checked before the claim, not after a worker finishes: a repository with no
+    workflow costs hours of GPU per issue and then parks at awaiting-ci. The
+    stuck label keeps it out of the queue until a human adds CI and removes it.
+    """
+    checked = {}
+    for bead in beads.ready(exclude_labels=exclude):
+        repo = (bead.get("metadata") or {}).get("repo")
+        if not repo:
+            continue
+        if repo not in checked:
+            branch = project_settings(repo, token)["integration_branch"]
+            checked[repo] = repo_has_ci_workflows(repo, branch, token)
+        if not checked[repo]:
+            mark_ci_wait_stuck(bead, token, f"{repo} has no CI workflow under "
+                               f"{' or '.join(WORKFLOW_DIRS)}, so no pull request from it "
+                               "can ever report checks")
 
 
 def dispatch_safely(token, key, bot, max_spawn, dry_run):
@@ -1057,6 +1099,59 @@ def handle_ci_exhaustion(bead, attempts, token, dry_run):
               "fix attempts -- would mark stuck")
     elif metadata.get("phase") != PHASE_STUCK:
         mark_ci_stuck(bead, attempts, token)
+
+
+def repo_has_ci_workflows(repo, ref, token):
+    """Whether *ref* defines any Actions workflow. Without one Gitea never posts
+    a commit status, so no pull from that ref can ever pass the merge gate."""
+    for directory in WORKFLOW_DIRS:
+        try:
+            found = gitea(f"/repos/{repo}/contents/{directory}?ref={ref}", token)
+        except Exception:  # noqa: BLE001 - absent directory is a 404
+            continue
+        if any(entry.get("path", "").endswith((".yml", ".yaml")) for entry in found or []):
+            return True
+    return False
+
+
+def bead_age_seconds(bead, now=None):
+    """Seconds since bd last wrote the bead; a bead awaiting CI is not written."""
+    stamp = bead.get("updated_at") or bead.get("created_at")
+    if not stamp:
+        return 0
+    updated = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    return ((now or datetime.now(timezone.utc)) - updated).total_seconds()
+
+
+def ci_wait_stuck_reason(bead, pull, state, token):
+    """Why an awaiting-ci candidate will never get a verdict, or None."""
+    metadata = bead.get("metadata") or {}
+    if bead.get("status") != "in_progress" or metadata.get("phase") != PHASE_AWAITING_CI:
+        return None
+    if state not in {"none", "pending"}:
+        return None
+    if state == "none" and not repo_has_ci_workflows(
+            metadata["repo"], (pull.get("head") or {}).get("sha"), token):
+        return (f"pull request #{pull['number']} has no CI workflow under "
+                f"{' or '.join(WORKFLOW_DIRS)}, so it can never report checks")
+    age = bead_age_seconds(bead)
+    if age > CI_RESULT_DEADLINE_SECONDS:
+        return (f"pull request #{pull['number']} has no CI result after "
+                f"{int(age // 3600)} hour(s) (checks {state})")
+    return None
+
+
+def mark_ci_wait_stuck(bead, token, reason):
+    """Make a candidate that waits for CI which cannot arrive visible and durable."""
+    metadata = bead.get("metadata") or {}
+    beads.set_labels(bead["id"], [f"tier:{current_tier(bead)}", STUCK_LABEL])
+    set_phase(bead, PHASE_STUCK, stuck_reason=reason, publication_state="ci-wait-stuck")
+    gitea(f"/repos/{metadata['repo']}/issues/{metadata['issue']}/comments", token, "POST", {
+        "body": f"Waiting for CI stopped: {reason}. The merge gate requires green "
+                "checks. Add a workflow (or fix the runner), then remove the "
+                f"`{STUCK_LABEL}` label from the bead to resume."
+    })
+    print(f"  {metadata['repo']}#{metadata['issue']}: CI wait stuck ({reason})")
 
 
 def mark_repair_stuck(bead, token, reason):
