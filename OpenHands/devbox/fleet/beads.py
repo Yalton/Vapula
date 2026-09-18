@@ -116,8 +116,13 @@ def reopen(bead_id):
     strands the work forever -- ready lists it, claim refuses it, and nothing
     ever picks it up again.
     """
-    run_json(["update", bead_id, "--status", "open"])
     run_json(["assign", bead_id, ""])
+    # `update --status open` reports an error for an already-open stale claim;
+    # assignee clearing above is still the essential recovery action.
+    try:
+        run_json(["update", bead_id, "--status", "open"])
+    except subprocess.CalledProcessError:
+        pass
 
 
 def dep_add(blocked_id, blocker_id):

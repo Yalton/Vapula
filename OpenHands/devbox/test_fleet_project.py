@@ -42,5 +42,21 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(seen, [".fleet.json"])
 
 
+class ReusableModuleConfigTests(unittest.TestCase):
+    def test_reusable_module_metadata_is_versioned_with_the_source_repository(self):
+        raw = json.dumps({"module_tags": ["godot", "godot-4"],
+                          "module_summary": "Reusable scene and input helpers"})
+        result = project.config("o/godot-kit", lambda path: raw)
+        self.assertEqual(result["module_tags"], ["godot", "godot-4"])
+        self.assertEqual(result["module_summary"], "Reusable scene and input helpers")
+
+    def test_malformed_module_metadata_is_safely_ignored(self):
+        for declared in (None, "godot", [" godot ", 3, ""]):
+            result = project.config("o/godot-kit", lambda path, value=declared: json.dumps({"module_tags": value, "module_summary": 3}))
+            expected = ["godot"] if isinstance(declared, list) else []
+            self.assertEqual(result["module_tags"], expected)
+            self.assertEqual(result["module_summary"], "")
+
+
 if __name__ == "__main__":
     unittest.main()

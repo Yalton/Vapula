@@ -9,8 +9,9 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 
 # The scanner imports the `fleet` package that sits beside it. importlib does
@@ -82,6 +83,32 @@ class FailingBotPrsTests(unittest.TestCase):
 
 
 class CiFixPromptTests(unittest.TestCase):
+    def test_ci_fix_includes_gitea_status_schema_failures_and_selected_tier(self):
+        status = {"statuses": [{"status": "failure", "context": "ci / unit", "target_url": "https://ci/log"}]}
+        with patch.object(scan, "prepare_worker_workspace", return_value=(Path("/w"), "base")), \
+                patch.object(scan, "canvas", return_value={"id": "conversation-1"}) as canvas:
+            scan.spawn_ci_fix("acme/widget", pull(7), status, "openhands-bot", "token", "key", False,
+                              tier="local-coder", attempt=2)
+        body = canvas.call_args.args[3]
+        self.assertIn("ci / unit", body["initial_message"]["content"][0]["text"])
+        self.assertIn("https://ci/log", body["initial_message"]["content"][0]["text"])
+        self.assertEqual(body["agent_settings"]["llm"]["model"], scan.CODER_MODEL)
+
+    def test_ci_fix_uses_the_bounded_remediation_iteration_allowance(self):
+        status = {"statuses": [{"state": "failure", "context": "ci / unit", "target_url": "https://ci/log"}]}
+        with patch.object(scan, "prepare_worker_workspace", return_value=(Path("/w"), "base")), \
+                patch.object(scan, "canvas", return_value={"id": "conversation-1"}) as canvas:
+            scan.spawn_ci_fix("acme/widget", pull(7), status, "openhands-bot", "token", "key", False)
+        self.assertEqual(canvas.call_args.args[3]["max_iterations"], scan.CI_FIX_MAX_ITERATIONS)
+
+    def test_ci_workspace_starts_at_the_failing_pr_head_sha(self):
+        pr = pull(7, head_sha="pr-head-sha")
+        status = {"statuses": [{"state": "failure"}]}
+        with patch.object(scan, "prepare_worker_workspace", return_value=(Path("/w"), "base")) as prepare, \
+                patch.object(scan, "canvas", return_value={"id": "conversation-1"}):
+            scan.spawn_ci_fix("acme/widget", pr, status, "bot", "token", "key", False)
+        self.assertEqual(prepare.call_args.args[-1], "pr-head-sha")
+
     def test_dry_run_does_not_create_a_conversation(self):
         status = {"statuses": [{"state": "failure", "context": "ci / unit", "target_url": "https://ci/log"}]}
         with patch.object(scan, "canvas") as canvas:
@@ -90,9 +117,9 @@ class CiFixPromptTests(unittest.TestCase):
         canvas.assert_not_called()
 
     def test_prompt_explicitly_protects_tests_and_target_branch(self):
-        self.assertIn("Do not edit, delete or skip tests", scan.CI_FIX_PROMPT)
-        self.assertIn("never push {base}", scan.CI_FIX_PROMPT)
-        self.assertIn("never merge", scan.CI_FIX_PROMPT)
+        self.assertIn("Preserve test assertions and coverage", scan.CI_FIX_PROMPT)
+        self.assertIn("Never push, commit, open a PR", scan.CI_FIX_PROMPT)
+        self.assertIn("controller", scan.CI_FIX_PROMPT)
 
 
 
@@ -199,11 +226,12 @@ class DispatchTests(unittest.TestCase):
         with patch.object(scan.beads, "ready_claim", side_effect=claims), \
                 patch.object(scan.beads, "set_metadata") as set_metadata, \
                 patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
-                patch.object(scan, "spawn", side_effect=lambda *a, **k: spawned.append(a) or "conv-1"):
+                patch.object(scan, "canvas"), \
+                patch.object(scan, "spawn", side_effect=lambda *a, **k: spawned.append(a) or ("conv-1", "/w", "base")):
             count = scan.dispatch("token", "key", "bot", max_spawn=2, dry_run=False)
 
         self.assertEqual(count, 2)
-        self.assertEqual(set_metadata.call_count, 2)
+        self.assertEqual(set_metadata.call_count, 6)  # preparing, registered, then running per claim
 
     def test_dry_run_inspects_without_claiming(self):
         """A dry run must not mutate the queue. Claiming first and checking the
@@ -289,6 +317,122 @@ class BeadReconcileTests(unittest.TestCase):
             scan.reconcile("token", "key")
 
         reopen.assert_not_called()
+
+
+class CiCandidateRecoveryTests(unittest.TestCase):
+    def _bead(self):
+        return {
+            "id": "fleet-4", "status": "in_progress", "labels": ["tier:local-coder"],
+            "metadata": {
+                "repo": "o/r", "issue": 4, "phase": scan.PHASE_CI_RUNNING,
+                "attempt_kind": "ci",
+                "ci_conversation_id": "ci-conv", "candidate_workspace": "/projects/candidate",
+                "candidate_branch": "fix/issue-4",
+            },
+        }
+
+    def test_errored_ci_worker_with_passing_candidate_is_published(self):
+        candidate = scan.recovery.Candidate(Path("/projects/candidate"), "before", True, "dirty")
+        verification = scan.recovery.Verification(True, "35 passed")
+        with patch.object(scan.beads, "list_all", return_value=[self._bead()]), \
+                patch.object(scan, "bot_login", return_value="openhands-bot"), \
+                patch.object(scan, "canvas", return_value={"execution_status": "error"}), \
+                patch.object(scan.recovery, "inspect", return_value=candidate), \
+                patch.object(scan, "project_settings", return_value={"verify_command": "pytest -q"}), \
+                patch.object(scan.recovery, "verify", return_value=verification), \
+                patch.object(scan.recovery, "commit", return_value="published-sha"), \
+                patch.object(scan.recovery, "push"), \
+                patch.object(scan.beads, "set_metadata") as set_metadata:
+            scan.recover_ci_candidates("token", "key")
+        self.assertIn(
+            call("fleet-4", phase=scan.PHASE_AWAITING_CI, candidate_commit="published-sha",
+                 publication_state="pushed"),
+            set_metadata.call_args_list,
+        )
+
+    def test_exhausted_ci_remediation_marks_the_owning_bead_stuck(self):
+        bead = self._bead()
+        with patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan, "gitea"):
+            scan.mark_ci_stuck(bead, 3, "token")
+        set_labels.assert_called_once_with("fleet-4", ["tier:local-coder", scan.STUCK_LABEL])
+        self.assertIn(call("fleet-4", phase=scan.PHASE_STUCK, ci_attempts=3,
+                           stuck_reason="CI remediation exhausted"), set_metadata.call_args_list)
+
+    def test_dry_run_exhaustion_does_not_change_the_bead(self):
+        with patch.object(scan, "mark_ci_stuck") as mark:
+            scan.handle_ci_exhaustion(self._bead(), 3, "token", True)
+        mark.assert_not_called()
+
+    def test_ci_lifecycle_uses_linked_issue_not_pr_number_and_never_overlaps(self):
+        pr = pull(23, head_sha="candidate-sha")
+        pr["body"] = "Closes #4"
+        self.assertEqual(scan.pull_issue_number(pr), 4)
+        active = self._bead()
+        self.assertFalse(scan.ci_phase_allows_retry(active, pr))
+        active["metadata"]["phase"] = scan.PHASE_AWAITING_CI
+        active["metadata"]["candidate_commit"] = "candidate-sha"
+        self.assertTrue(scan.ci_phase_allows_retry(active, pr))
+        pr["head"]["sha"] = "newer-head"
+        self.assertFalse(scan.ci_phase_allows_retry(active, pr))
+
+    def test_publish_error_keeps_the_same_candidate_attempt_recoverable(self):
+        bead = self._bead()
+        candidate = scan.recovery.Candidate(Path("/projects/candidate"), "before", True, "dirty")
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan, "bot_login", return_value="openhands-bot"), \
+                patch.object(scan, "canvas", return_value={"execution_status": "error"}), \
+                patch.object(scan.recovery, "inspect", return_value=candidate), \
+                patch.object(scan, "project_settings", return_value={"verify_command": "pytest -q"}), \
+                patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
+                patch.object(scan.recovery, "commit", return_value="candidate-sha"), \
+                patch.object(scan.recovery, "push", side_effect=RuntimeError("push interrupted")), \
+                patch.object(scan.beads, "set_metadata") as set_metadata:
+            scan.recover_ci_candidates("token", "key")
+        self.assertIn(call("fleet-4", phase=scan.PHASE_CI_RUNNING,
+                           recovery_result="push interrupted"), set_metadata.call_args_list)
+
+    def test_restart_replays_a_persisted_verifying_candidate(self):
+        bead = self._bead()
+        bead["metadata"]["phase"] = scan.PHASE_VERIFYING
+        candidate = scan.recovery.Candidate(Path("/projects/candidate"), "before", True, "dirty")
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan, "bot_login", return_value="openhands-bot"), \
+                patch.object(scan, "canvas", return_value={"execution_status": "error"}), \
+                patch.object(scan.recovery, "inspect", return_value=candidate), \
+                patch.object(scan, "project_settings", return_value={"verify_command": "pytest -q"}), \
+                patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
+                patch.object(scan.recovery, "commit", return_value="replayed-sha"), \
+                patch.object(scan.recovery, "push"), \
+                patch.object(scan.beads, "set_metadata") as set_metadata:
+            scan.recover_ci_candidates("token", "key")
+        self.assertIn(call("fleet-4", phase=scan.PHASE_AWAITING_CI,
+                           candidate_commit="replayed-sha", publication_state="pushed"),
+                      set_metadata.call_args_list)
+
+    def test_normal_verifying_restart_replays_publication_and_creates_pr(self):
+        bead = {"id": "fleet-normal", "status": "in_progress", "metadata": {
+            "repo": "o/r", "issue": 4, "phase": scan.PHASE_VERIFYING,
+            "attempt_kind": "normal", "conversation_id": "worker-conv",
+            "candidate_workspace": "/projects/candidate", "candidate_branch": "fix/issue-4",
+            "starting_sha": "base", "issue_title": "Feature"}}
+        candidate = scan.recovery.Candidate(Path("/projects/candidate"), "candidate", True, "dirty")
+        with patch.object(scan, "canvas", return_value={"execution_status": "error"}), \
+                patch.object(scan.recovery, "inspect", return_value=candidate), \
+                patch.object(scan, "project_settings", return_value={"verify_command": "pytest -q", "integration_branch": "integration"}), \
+                patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
+                patch.object(scan.recovery, "commit", return_value="candidate-sha"), \
+                patch.object(scan.recovery, "push"), \
+                patch.object(scan, "has_open_pr", return_value=False), \
+                patch.object(scan, "gitea") as gitea, \
+                patch.object(scan.beads, "set_metadata") as metadata:
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
+        self.assertTrue(any(call.args[0].endswith("/pulls") and call.args[2] == "POST"
+                            for call in gitea.call_args_list))
+        self.assertIn(call("fleet-normal", phase=scan.PHASE_AWAITING_CI,
+                           candidate_commit="candidate-sha", publication_state="pr-created"),
+                      metadata.call_args_list)
 
 
 class QueueFailureTests(unittest.TestCase):
@@ -400,6 +544,33 @@ class MergeReadyPullsTests(unittest.TestCase):
         self.assertEqual(count, 0)
         close.assert_not_called()
 
+    def test_prior_merged_pull_closes_its_bead_after_a_controller_crash(self):
+        pull = self._pull()
+        pull["merged"] = True
+        pull["merge_commit_sha"] = "merge-sha"
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            self.assertTrue(path.endswith("/pulls?state=closed&limit=50"))
+            return [pull]
+
+        with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.recovery, "is_ancestor", return_value=True), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={"gitea-o/r#1": {"id": "bead-1", "status": "in_progress"}}), \
+                patch.object(scan.beads, "close") as close:
+            scan.reconcile_merged_pulls("o/r", "integration", "openhands-bot", "t")
+
+        close.assert_called_once_with("bead-1")
+
+    def test_historical_merge_outside_current_integration_never_closes_new_bead(self):
+        pull = self._pull()
+        pull.update(merged=True, merge_commit_sha="old-merge")
+        with patch.object(scan, "gitea", return_value=[pull]), \
+                patch.object(scan.recovery, "is_ancestor", return_value=False), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.beads, "close") as close:
+            scan.reconcile_merged_pulls("o/r", "integration", "openhands-bot", "token")
+        close.assert_not_called()
+
     def test_a_pull_targeting_the_default_branch_is_never_merged(self):
         def fake_gitea(path, token, method="GET", payload=None):
             if path.endswith("/pulls?state=open&limit=50"):
@@ -451,7 +622,7 @@ class WorkerBaseTests(unittest.TestCase):
         def fake_spawn(repo, issue, bot, token, key, dry_run, base=None,
                        tier="local", used=None):
             seen["base"] = base
-            return "conv-1"
+            return "conv-1", "/w", "base"
 
         with patch.object(scan.beads, "ready_claim", side_effect=[bead, None]), \
                 patch.object(scan.beads, "set_metadata"), \
@@ -459,6 +630,7 @@ class WorkerBaseTests(unittest.TestCase):
                 patch.object(scan, "project_settings",
                              return_value={"integration_branch": "integration"}), \
                 patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
+                patch.object(scan, "canvas"), \
                 patch.object(scan, "spawn", side_effect=fake_spawn):
             scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
 
@@ -812,40 +984,46 @@ class StuckBeadTests(unittest.TestCase):
 
 
 class WorkerPromptTests(unittest.TestCase):
-    """The dominant failure in the lab was not bad code: workers wrote passing
-    code and then stopped without pushing. Four runs across two models did it on
-    issue 4 alone. The prompt has to make the pull request the deliverable."""
+    """Workers produce candidates; only the controller publishes them."""
 
     def prompt(self):
         return scan.WORKER_PROMPT
 
-    def test_the_pull_request_is_stated_as_the_deliverable(self):
+    def test_controller_owns_pull_request_publication(self):
         opening = self.prompt()[:400].lower()
 
-        self.assertIn("pull request", opening)
+        self.assertIn("candidate", opening)
+        self.assertIn("controller", opening)
 
-    def test_finishing_without_a_pull_request_is_called_a_failure(self):
-        self.assertIn("not done", self.prompt().lower())
+    def test_worker_is_forbidden_from_publishing(self):
+        self.assertIn("Do not commit, push, open a PR", self.prompt())
 
-    def test_the_verification_command_matches_the_project(self):
-        """Every issue specifies `python -m unittest discover -s tests -v`.
-        Telling the agent to run pytest sends it improvising."""
-        self.assertIn("unittest discover", self.prompt())
-
-    def test_push_comes_before_any_summary(self):
-        body = self.prompt()
-        self.assertLess(body.index("git push"), body.index("Report"))
+    def test_the_verification_command_is_controller_supplied(self):
+        self.assertIn("{verify_command}", self.prompt())
 
     def test_the_template_still_renders_with_every_placeholder(self):
         rendered = self.prompt().format(
             number=7, repo="o/r", gitea="https://g", host="g", workdir="/w",
-            bot="bot", base="integration", memory_step="", remember_step="")
+            bot="bot", base="integration", memory_step="", module_step="", remember_step="",
+            issue_title="title", issue_body="body", verify_command="python -m pytest -q")
 
-        self.assertIn("fix/issue-7", rendered)
-        self.assertIn("integration", rendered)
+        self.assertIn("candidate branch", rendered)
+        self.assertIn("Do not commit", rendered)
 
 
 class ScanWatchdogTests(unittest.TestCase):
+    def test_main_runs_the_full_scan_while_holding_the_controller_lock(self):
+        with patch.object(scan, "scan_lock", return_value=nullcontext()), \
+                patch.object(scan, "_main", return_value=7) as run:
+            self.assertEqual(scan.main(), 7)
+        run.assert_called_once_with()
+
+    def test_main_skips_when_another_controller_owns_the_lock(self):
+        with patch.object(scan, "scan_lock", side_effect=RuntimeError("another fleet scan owns the controller lock")), \
+                patch.object(scan, "_main") as run:
+            self.assertEqual(scan.main(), 0)
+        run.assert_not_called()
+
     """A scan that hangs is indistinguishable from one with nothing to do: the
     automation reports it running, it holds no lock anyone can see, and the work
     it was meant to do silently never happens. Two hung for hours on 2026-09-12
@@ -863,6 +1041,122 @@ class ScanWatchdogTests(unittest.TestCase):
     def test_expiry_raises_a_named_error_rather_than_exiting_silently(self):
         with self.assertRaises(scan.ScanTimeout):
             scan._on_deadline(14, None)
+
+
+class ReusableModuleTests(unittest.TestCase):
+    def test_only_opted_in_modules_with_task_matching_tags_are_selected(self):
+        issue = {"title": "Build a Godot Tetris game", "body": "Use Godot 4."}
+        settings = {
+            "owner/godot-kit": {"module_tags": ["godot", "godot-4"], "module_summary": "Scene helpers"},
+            "owner/unrelated": {"module_tags": ["database"], "module_summary": ""},
+            "owner/implicit": {},
+        }
+        with patch.object(scan, "tracked_repos", return_value=["owner/game", *settings]), \
+             patch.object(scan, "project_settings", side_effect=lambda repo, token: settings.get(repo, {})):
+            modules = scan.reusable_modules("owner/game", issue, "token")
+        self.assertEqual(modules, [{"repo": "owner/godot-kit", "tags": ["godot", "godot-4"],
+                                    "summary": "Scene helpers"}])
+
+    def test_compound_module_tag_does_not_match_an_unrelated_component(self):
+        with patch.object(scan, "tracked_repos", return_value=["owner/game", "owner/godot-kit"]), \
+             patch.object(scan, "project_settings", return_value={"module_tags": ["godot-4"]}):
+            modules = scan.reusable_modules("owner/game", {"title": "Update version 4", "body": ""}, "token")
+        self.assertEqual(modules, [])
+
+    def test_reference_checkouts_are_controller_prepared_at_task_specific_paths(self):
+        modules = [{"repo": "owner/godot-kit", "tags": ["godot"], "summary": ""}]
+        with patch.object(scan, "gitea", return_value={"default_branch": "main"}), \
+             patch.object(scan.recovery, "prepare") as prepare, \
+             patch.object(scan.recovery, "make_read_only") as read_only:
+            prepared = scan.prepare_module_references("owner/game", 8, modules, "token")
+        self.assertEqual(prepared[0]["workdir"], "/projects/owner-game-issue-8-references/owner-godot-kit")
+        self.assertEqual(prepare.call_args.args[1], scan.repo_url("owner/godot-kit"))
+        self.assertEqual(prepare.call_args.kwargs["token"], "token")
+        read_only.assert_called_once_with(Path(prepared[0]["workdir"]))
+
+
+class RetainedCandidateRepairRegressionTests(unittest.TestCase):
+    def _bead(self, phase="verification-failed"):
+        return {"id": "fleet-repair", "status": "in_progress", "labels": ["tier:local"], "metadata": {
+            "repo": "o/r", "issue": 9, "phase": phase, "attempt_kind": "normal",
+            "conversation_id": "worker-1", "candidate_workspace": "/projects/candidate",
+            "candidate_branch": "fix/issue-9", "starting_sha": "base", "issue_title": "Repair me",
+        }}
+
+    def test_whitespace_gate_failure_retains_candidate_without_publication(self):
+        bead = self._bead(phase=scan.PHASE_RUNNING)
+        candidate = scan.recovery.Candidate(Path("/projects/candidate"), "head", True,
+                                            "git diff --check failed: trailing whitespace")
+        with patch.object(scan, "canvas", return_value={"execution_status": "error"}), \
+             patch.object(scan.recovery, "inspect", return_value=candidate), \
+             patch.object(scan.recovery, "verify") as verify, \
+             patch.object(scan.beads, "set_metadata") as metadata:
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
+        verify.assert_not_called()
+        self.assertIn(call("fleet-repair", phase="verification-failed",
+                           recovery_result="git diff --check failed: trailing whitespace"),
+                      metadata.call_args_list)
+
+    def test_retained_candidate_launches_only_one_repair_conversation(self):
+        bead = self._bead()
+        def persist(_bead_id, **fields):
+            bead["metadata"].update(fields)
+        with patch.object(scan, "project_settings", return_value={"verify_command": "python -m unittest"}), \
+             patch.object(scan, "canvas", return_value={"id": "repair-1"}) as canvas, \
+             patch.object(scan, "run_conversation"), \
+             patch.object(scan.beads, "set_metadata", side_effect=persist):
+            scan.repair_retained_candidate(bead, "token", "key")
+            scan.repair_retained_candidate(bead, "token", "key")
+        canvas.assert_called_once()
+        self.assertEqual(bead["metadata"]["repair_conversation_id"], "repair-1")
+
+    def test_repaired_normal_candidate_creates_exactly_one_pr(self):
+        bead = self._bead(phase=scan.PHASE_RUNNING)
+        bead["metadata"].update(conversation_id="repair-1", repair_conversation_id="repair-1")
+        candidate = scan.recovery.Candidate(Path("/projects/candidate"), "head", True, "candidate changes found")
+        with patch.object(scan, "canvas", return_value={"execution_status": "finished"}), \
+             patch.object(scan.recovery, "inspect", return_value=candidate), \
+             patch.object(scan, "project_settings", return_value={"verify_command": "python -m unittest", "integration_branch": "integration"}), \
+             patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
+             patch.object(scan.recovery, "commit", return_value="candidate-sha"), \
+             patch.object(scan.recovery, "push"), \
+             patch.object(scan, "has_open_pr", return_value=False), \
+             patch.object(scan, "gitea") as gitea, \
+             patch.object(scan.beads, "set_metadata"):
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
+        creates = [entry for entry in gitea.call_args_list if entry.args[0].endswith("/pulls") and entry.args[2] == "POST"]
+        self.assertEqual(len(creates), 1)
+
+    def test_bounded_repair_exhaustion_remains_visible(self):
+        bead = self._bead(phase=scan.PHASE_RUNNING)
+        bead["metadata"].update(conversation_id="repair-1", repair_conversation_id="repair-1")
+        candidate = scan.recovery.Candidate(Path("/projects/candidate"), "head", True,
+                                            "git diff --check failed: trailing whitespace")
+        with patch.object(scan, "canvas", return_value={"execution_status": "error"}), \
+             patch.object(scan.recovery, "inspect", return_value=candidate), \
+             patch.object(scan, "mark_repair_stuck") as stuck:
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
+        stuck.assert_called_once_with(bead, "token", candidate.detail)
+
+    def test_interrupted_repair_launch_is_made_visible_without_a_duplicate_launch(self):
+        bead = self._bead(phase=scan.PHASE_REPAIR_PREPARING)
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+             patch.object(scan, "mark_repair_stuck") as stuck, \
+             patch.object(scan, "canvas") as canvas:
+            scan.recover_ci_candidates("token", "key")
+        stuck.assert_called_once()
+        canvas.assert_not_called()
+
+    def test_prepared_repair_replays_its_idempotent_start_before_polling(self):
+        bead = self._bead(phase=scan.PHASE_REPAIR_PREPARED)
+        bead["metadata"]["repair_conversation_id"] = "repair-1"
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+             patch.object(scan, "run_conversation") as run, \
+             patch.object(scan.beads, "set_metadata") as metadata:
+            scan.recover_ci_candidates("token", "key")
+        run.assert_called_once_with("repair-1", "key")
+        self.assertIn(call("fleet-repair", phase=scan.PHASE_RUNNING,
+                           publication_state="repair-running"), metadata.call_args_list)
 
 
 class CiFixAttemptPagingTests(unittest.TestCase):

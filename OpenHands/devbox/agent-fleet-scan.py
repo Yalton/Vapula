@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 import re
@@ -37,7 +39,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import beads, merge, project, sync, usage
+from fleet import beads, merge, project, recovery, sync, usage
 
 # Configuration comes from the environment when present, so the same script runs
 # unchanged as a host systemd timer and inside an automation sandbox, where
@@ -81,8 +83,22 @@ STUCK_LABEL = "agent-stuck"
 # A red build is not a reason to loop forever. Each remediation attempt leaves a
 # marker comment on the pull request, and the count of those is the attempt
 # count, so it survives restarts without any local state.
-MAX_CI_FIXES = 2
+# One additional local-model remediation attempt is approved for the current
+# CI-repair run.  Keep the cap bounded so a persistently failing PR still
+# stops for a human rather than consuming the GPU indefinitely.
+MAX_CI_FIXES = 3
+CI_FIX_MAX_ITERATIONS = 180
 CI_MARKER = "<!-- agent-ci-fix -->"
+
+# These values are additive Beads metadata.  Existing beads without a phase are
+# interpreted as legacy running work, so rollout never needs a queue rebuild.
+PHASE_RUNNING = "running"
+PHASE_CI_RUNNING = "ci-running"
+PHASE_VERIFYING = "verifying"
+PHASE_AWAITING_CI = "awaiting-ci"
+PHASE_STUCK = "stuck"
+PHASE_REPAIR_PREPARING = "repair-preparing"
+PHASE_REPAIR_PREPARED = "repair-prepared"
 
 # Beads gives each repository a small persistent memory that outlives any one
 # conversation. Deliberately scoped to memory only: claiming stays in Gitea, and
@@ -137,6 +153,7 @@ STATE_DIR = Path(os.environ.get("FLEET_STATE_DIR") or _default_state_dir())
 # conversation it is currently executing inside, so the deletion is deferred by
 # one cycle. Runs that spawned work are never queued.
 PENDING_DELETE = "pending-delete.json"
+SCAN_LOCK = "scanner.lock"
 
 # Canvas materialises a fresh workspace per automation run, builds a ~500 MB
 # virtualenv in it, and never removes it. At a 15-minute cron that is roughly
@@ -301,6 +318,15 @@ def canvas(path, key, method="GET", payload=None):
     return _request(f"{CANVAS}{path}", key, method, payload, header="X-Session-API-Key")
 
 
+def run_conversation(conversation, key):
+    """Start a registered conversation; Canvas 409 means replay already won."""
+    try:
+        canvas(f"/api/conversations/{conversation}/run", key, "POST")
+    except RuntimeError as exc:
+        if "-> 409:" not in str(exc):
+            raise
+
+
 def canvas_key():
     """The Canvas API key: from the environment inside an automation sandbox,
     otherwise read from the container's key file, which is mode 0600."""
@@ -379,6 +405,16 @@ def bot_login(token):
     return gitea("/user", token)["login"]
 
 
+def repo_url(repo):
+    host = GITEA.split("//", 1)[1]
+    return f"https://{host}/{repo}.git"
+
+
+def prepare_worker_workspace(workdir, repo, branch, bot, token, base=None):
+    """Only the controller handles clone credentials; agents get a scrubbed repo."""
+    return recovery.prepare(workdir, repo_url(repo), branch, token=token, source=base)
+
+
 def tracked_repos(token):
     """Every repository the bot collaborates on. Access *is* the fleet's repo set:
     add the bot to a repo and it is tracked; remove it and it is not."""
@@ -392,6 +428,74 @@ def tracked_repos(token):
             break
         page += 1
     return repos
+
+
+def normalized_terms(text):
+    """Canonical words plus adjacent pairs, shared by task and module tags."""
+    words = [word.strip("._") for word in re.findall(r"[a-z0-9][a-z0-9.+_-]*", (
+        text or "").lower())]
+    return set(words) | {f"{first}-{second}" for first, second in zip(words, words[1:])}
+
+
+def task_terms(issue):
+    """Normalized task words used to select explicitly opted-in modules."""
+    return normalized_terms(f"{issue.get('title', '')} {issue.get('body', '')}")
+
+
+def canonical_module_tag(tag):
+    """One full comparison term for a declared tag, never one component."""
+    return "-".join(word.strip("._") for word in re.findall(
+        r"[a-z0-9][a-z0-9.+_-]*", tag.lower()))
+
+
+def reusable_modules(repo, issue, token):
+    """Find opted-in Gitea modules relevant to one task.
+
+    A repository is never a reference merely because the bot can see it: its
+    own versioned .fleet.json must supply module_tags. This lets an owner add
+    a catalog repository by granting the bot access and declaring its tags,
+    without a central allow-list or worker credentials.
+    """
+    terms, matches = task_terms(issue), []
+    for candidate_repo in tracked_repos(token):
+        if candidate_repo == repo:
+            continue
+        settings = project_settings(candidate_repo, token)
+        tags = settings.get("module_tags", [])
+        matched = sorted(tag for tag in tags if canonical_module_tag(tag) in terms)
+        if matched:
+            matches.append({"repo": candidate_repo, "tags": matched,
+                            "summary": str(settings.get("module_summary") or "")})
+    return matches
+
+
+def module_workdir(repo, number, source_repo):
+    return (Path(f"/projects/{repo.replace('/', '-')}-issue-{number}-references")
+            / source_repo.replace("/", "-"))
+
+
+def prepare_module_references(repo, number, modules, token):
+    """Materialize task-specific clean reference checkouts under /projects."""
+    prepared = []
+    for module in modules:
+        source_repo = module["repo"]
+        default_branch = gitea(f"/repos/{source_repo}", token)["default_branch"]
+        workdir = module_workdir(repo, number, source_repo)
+        recovery.prepare(workdir, repo_url(source_repo), default_branch, token=token)
+        recovery.make_read_only(workdir)
+        prepared.append({**module, "workdir": str(workdir)})
+    return prepared
+
+
+def module_prompt(modules):
+    if not modules:
+        return ""
+    references = "\n".join(
+        f"- {module['repo']} at {module['workdir']} (matched: {', '.join(module['tags'])})"
+        + (f": {module['summary']}" if module['summary'] else "")
+        for module in modules)
+    return ("\nReference modules selected by the controller (read only):\n"
+            f"{references}\nInspect these before reusing them. Do not modify them or their remotes.\n")
 
 
 def repo_has_label(repo, token):
@@ -553,8 +657,12 @@ def merge_ready_pulls(repo, branch, bot, token):
         if state != "green":
             print(f"  {repo}!{pull['number']}: checks {state}; not merging")
             continue
-        gitea(f"/repos/{repo}/pulls/{pull['number']}/merge", token, "POST",
-              {"Do": "merge"})
+        try:
+            gitea(f"/repos/{repo}/pulls/{pull['number']}/merge", token, "POST",
+                  {"Do": "merge"})
+        except RuntimeError as exc:
+            print(f"  {repo}!{pull['number']}: merge deferred ({exc})")
+            continue
         merged += 1
         print(f"  {repo}!{pull['number']}: green, merged into {branch}")
 
@@ -566,6 +674,33 @@ def merge_ready_pulls(repo, branch, bot, token):
             beads.close(bead["id"])
             print(f"    closed {bead['id']}; dependents unblock on the next scan")
     return merged
+
+
+def reconcile_merged_pulls(repo, branch, bot, token):
+    """Close beads after an interrupted merge/close sequence.
+
+    Gitea's merge is authoritative.  Replaying this on each scan repairs the
+    only crash window between a successful merge request and Beads closure.
+    """
+    index = beads.index_by_external_ref()
+    for pull in gitea(f"/repos/{repo}/pulls?state=closed&limit=50", token) or []:
+        if (pull.get("user") or {}).get("login") != bot:
+            continue
+        if (pull.get("base") or {}).get("ref") != branch:
+            continue
+        if not (pull.get("merged") or pull.get("has_merged")):
+            continue
+        merge_sha = pull.get("merge_commit_sha")
+        # A reset may leave historical closed PRs in Gitea while a new Bead has
+        # the same issue reference.  Only a merge reachable from *current*
+        # integration proves that this Bead was actually completed.
+        if not merge_sha or not recovery.is_ancestor(repo_url(repo), merge_sha, branch, token=token):
+            continue
+        found = ISSUE_REF.search(pull.get("body") or "")
+        bead = index.get(f"gitea-{repo}#{int(found.group(1))}") if found else None
+        if bead and bead.get("status") != "closed":
+            beads.close(bead["id"])
+            print(f"  {repo}!{pull['number']}: prior merge reconciled; closed {bead['id']}")
 
 
 def fetch_file(repo, path, token):
@@ -638,9 +773,19 @@ def reconcile(token, key):
         metadata = bead.get("metadata") or {}
         repo, number = metadata.get("repo"), metadata.get("issue")
         conversation = metadata.get("conversation_id")
+        if metadata.get("phase") == "preparing" and not conversation:
+            beads.reopen(bead["id"])
+            beads.set_metadata(bead["id"], phase="interrupted-launch")
+            print(f"  {repo}#{number}: interrupted pre-start launch; bead reopened")
+            continue
         if not (repo and number and conversation):
             continue
         try:
+            # Controller-owned finalization runs before the legacy reopen path.
+            # A terminal worker is allowed to leave a passing, uncommitted
+            # candidate, so no PR is not evidence that it failed.
+            if finalize_terminal_candidate(bead, token, key):
+                continue
             if has_open_pr(repo, number, token):
                 continue
             status = canvas(f"/api/conversations/{conversation}", key).get("execution_status")
@@ -707,17 +852,34 @@ def dispatch(token, key, bot, max_spawn, dry_run):
             break
         repo = bead["metadata"]["repo"]
         number = bead["metadata"]["issue"]
-        issue = gitea(f"/repos/{repo}/issues/{number}", token)
-        settings = project_settings(repo, token)
         try:
-            conversation = spawn(repo, issue, bot, token, key, False,
+            beads.set_metadata(bead["id"], phase="preparing", attempt_kind="normal",
+                               candidate_workspace=f"/projects/{repo.replace('/', '-')}-issue-{number}",
+                               candidate_branch=f"fix/issue-{number}", publication_state="preparing")
+            issue = gitea(f"/repos/{repo}/issues/{number}", token)
+            settings = project_settings(repo, token)
+            conversation, workspace, starting_sha = spawn(repo, issue, bot, token, key, False,
                                  base=settings["integration_branch"],
                                  tier=current_tier(bead), used=used)
+        except ScanTimeout:
+            raise
         except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
             beads.reopen(bead["id"])
             print(f"  {repo}#{number}: launch failed ({exc}); bead reopened", file=sys.stderr)
             continue
-        beads.set_metadata(bead["id"], conversation_id=conversation)
+        beads.set_metadata(bead["id"], conversation_id=conversation,
+                           phase=PHASE_RUNNING,
+                           worker_tier=current_tier(bead),
+                           worker_base=settings["integration_branch"],
+                           candidate_workspace=workspace,
+                           candidate_branch=f"fix/issue-{number}",
+                           starting_sha=starting_sha,
+                           destination_branch=settings["integration_branch"],
+                           issue_title=issue.get("title", ""),
+                           attempt_kind="normal",
+                           publication_state="prepared")
+        run_conversation(conversation, key)
+        set_phase(bead, PHASE_RUNNING, publication_state="running")
         spawned += 1
         print(f"  {repo}#{number}: claimed {bead['id']} and spawned {conversation}")
     return spawned
@@ -845,6 +1007,195 @@ def record_ci_fix_attempt(repo, number, token):
     )
 
 
+def set_phase(bead, phase, **fields):
+    """Persist controller lifecycle facts without replacing legacy metadata."""
+    beads.set_metadata(bead["id"], phase=phase, **fields)
+
+
+def pull_issue_number(pull):
+    """The Bead is keyed by the issue a pull closes, never its PR number."""
+    found = ISSUE_REF.search(pull.get("body") or "")
+    return int(found.group(1)) if found else None
+
+
+def ci_phase_allows_retry(bead, pull):
+    """Whether a red status is eligible for another model attempt.
+
+    Callers have already established that the current head has terminal CI
+    failure.  A published candidate may therefore retry only when that exact
+    candidate, rather than a stale head, is what failed.
+    """
+    metadata = bead.get("metadata") or {}
+    phase = metadata.get("phase")
+    if phase in {PHASE_CI_RUNNING, PHASE_VERIFYING, PHASE_STUCK}:
+        return False
+    if phase == PHASE_AWAITING_CI:
+        return metadata.get("candidate_commit") == (pull.get("head") or {}).get("sha")
+    return True
+
+
+def mark_ci_stuck(bead, attempts, token):
+    """Make exhausted CI repair durable and visible, rather than merely logging it."""
+    metadata = bead.get("metadata") or {}
+    repo, number = metadata["repo"], metadata["issue"]
+    tier = current_tier(bead)
+    beads.set_labels(bead["id"], [f"tier:{tier}", STUCK_LABEL])
+    set_phase(bead, PHASE_STUCK, ci_attempts=attempts,
+              stuck_reason="CI remediation exhausted")
+    gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST", {
+        "body": f"CI remediation exhausted after {attempts} local attempt(s); "
+                "the bead is now agent-stuck with its candidate artifacts retained."
+    })
+    print(f"  {repo}#{number}: CI red after {attempts} fix attempts -- marked stuck")
+
+
+def handle_ci_exhaustion(bead, attempts, token, dry_run):
+    """Report exhaustion in dry-run mode; only a real scan may change Beads."""
+    metadata = bead.get("metadata") or {}
+    if dry_run:
+        print(f"  {metadata.get('repo')}#{metadata.get('issue')}: CI red after {attempts} "
+              "fix attempts -- would mark stuck")
+    elif metadata.get("phase") != PHASE_STUCK:
+        mark_ci_stuck(bead, attempts, token)
+
+
+def mark_repair_stuck(bead, token, reason):
+    """Leave an exhausted or interrupted retained-candidate repair visible."""
+    metadata = bead.get("metadata") or {}
+    beads.set_labels(bead["id"], [f"tier:{current_tier(bead)}", STUCK_LABEL])
+    set_phase(bead, PHASE_STUCK, repair_stuck_reason=reason,
+              publication_state="repair-stuck")
+    gitea(f"/repos/{metadata['repo']}/issues/{metadata['issue']}/comments", token, "POST", {
+        "body": f"Retained-candidate repair stopped: {reason}. "
+                "The candidate workspace was retained for human inspection."
+    })
+    print(f"  {metadata['repo']}#{metadata['issue']}: retained repair stuck ({reason})")
+
+
+def finalize_terminal_candidate(bead, token, key):
+    """Finalize either worker kind exactly once; return whether it was handled.
+
+    Attempt facts are persisted before each external effect.  Thus a crash after
+    commit, push, or PR creation resumes from the recorded candidate rather than
+    asking a model to repeat work or losing its result.
+    """
+    metadata = bead.get("metadata") or {}
+    if bead.get("status") != "in_progress" or metadata.get("phase") not in {
+            PHASE_RUNNING, PHASE_CI_RUNNING, PHASE_VERIFYING}:
+        return False
+    ci = metadata.get("attempt_kind") == "ci"
+    normal = metadata.get("attempt_kind") == "normal"
+    if not (ci or normal):
+        return False
+    conversation = metadata.get("ci_conversation_id") if ci else metadata.get("conversation_id")
+    workspace = metadata.get("candidate_workspace")
+    branch = metadata.get("candidate_branch")
+    if not (conversation and workspace and branch):
+        return False
+    status = canvas(f"/api/conversations/{conversation}", key).get("execution_status")
+    if (status or "").upper() not in TERMINAL_STATUSES:
+        return True
+    try:
+        candidate = recovery.inspect(workspace, metadata.get("starting_sha"))
+        if not candidate or candidate.detail.startswith("git diff --check failed"):
+            if metadata.get("repair_conversation_id"):
+                mark_repair_stuck(bead, token, candidate.detail if candidate else "no candidate")
+                return True
+            set_phase(bead, "verification-failed", recovery_result=(candidate.detail if candidate else "no candidate")[-2000:])
+            return True
+        set_phase(bead, PHASE_VERIFYING, candidate_head=candidate.head)
+        verification = recovery.verify(candidate, project_settings(metadata["repo"], token)["verify_command"])
+        if not verification.passed:
+            if metadata.get("repair_conversation_id"):
+                mark_repair_stuck(bead, token, verification.detail[-2000:])
+                return True
+            set_phase(bead, "ci-failed" if ci else "worker-failed",
+                      recovery_result=verification.detail[-2000:])
+            # A controller failure must never discard the only candidate by
+            # reopening and preparing the same workspace for another worker.
+            return True
+        commit = recovery.commit(candidate, f"Repair CI for issue {metadata['issue']}" if ci
+                                 else f"Fix issue {metadata['issue']}")
+        set_phase(bead, PHASE_VERIFYING, candidate_commit=commit,
+                  publication_state="committed", verification_result="passed")
+        recovery.push(candidate.workspace, branch, token=token)
+        set_phase(bead, PHASE_VERIFYING, candidate_commit=commit, publication_state="pushed")
+        if not ci and not has_open_pr(metadata["repo"], metadata["issue"], token):
+            settings = project_settings(metadata["repo"], token)
+            gitea(f"/repos/{metadata['repo']}/pulls", token, "POST", {
+                "title": metadata.get("issue_title") or f"Fix issue {metadata['issue']}",
+                "body": f"Closes #{metadata['issue']}", "head": branch,
+                "base": settings["integration_branch"],
+            })
+        set_phase(bead, PHASE_AWAITING_CI, candidate_commit=commit,
+                  publication_state="pr-created" if not ci else "pushed")
+        print(f"  {metadata['repo']}#{metadata['issue']}: verified and published {commit[:12]}")
+        return True
+    except Exception as exc:  # noqa: BLE001 - candidate metadata permits safe replay
+        set_phase(bead, PHASE_CI_RUNNING if ci else PHASE_RUNNING,
+                  recovery_result=str(exc).replace(token, "[redacted]")[-2000:])
+        print(f"could not finalize {bead['id']} ({str(exc).replace(token, '[redacted]')})", file=sys.stderr)
+        return True
+
+
+def recover_ci_candidates(token, key):
+    for bead in beads.list_all():
+        metadata = bead.get("metadata") or {}
+        if bead.get("status") != "in_progress":
+            continue
+        if metadata.get("phase") == PHASE_REPAIR_PREPARING:
+            # Canvas creation has no documented idempotency key. Replaying an
+            # unknown POST could create duplicate repair agents, so retain the
+            # candidate and make this narrow crash window operator-visible.
+            mark_repair_stuck(bead, token, "repair launch interrupted before conversation ID persisted")
+            continue
+        if metadata.get("phase") == PHASE_REPAIR_PREPARED:
+            try:
+                run_conversation(metadata["repair_conversation_id"], key)
+                set_phase(bead, PHASE_RUNNING, publication_state="repair-running")
+            except Exception as exc:  # noqa: BLE001 - retain candidate and surface failed replay
+                mark_repair_stuck(bead, token, f"repair start replay failed: {exc}")
+            continue
+        if bead.get("status") == "in_progress" and metadata.get("phase") == "verification-failed":
+            repair_retained_candidate(bead, token, key)
+            continue
+        finalize_terminal_candidate(bead, token, key)
+
+
+def repair_retained_candidate(bead, token, key):
+    """Give one retained candidate a controller-tracked in-place repair.
+
+    Never call prepare/spawn here: that would delete the only candidate.
+    """
+    metadata = bead.get("metadata") or {}
+    workspace = metadata.get("candidate_workspace")
+    if not workspace or metadata.get("repair_conversation_id"):
+        return
+    settings = project_settings(metadata["repo"], token)
+    prompt = f"""Repair the retained candidate for issue #{metadata['issue']}.
+Work only in {workspace}; do not clone, commit, push, alter remotes, or open a PR.
+Controller verification failed with:
+{metadata.get('recovery_result', '')[-2000:]}
+Fix that exact defect, then run: {settings['verify_command']}
+Report the result. The controller will verify and publish the existing candidate."""
+    body = {
+        "workspace": {"kind": "LocalWorkspace", "working_dir": "/projects"},
+        "max_iterations": 40,
+        "agent_settings": agent_settings(current_tier(bead)),
+        "secrets": tier_secrets(current_tier(bead)),
+        "initial_message": {"role": "user", "content": [{"type": "text", "text": prompt}], "run": False},
+    }
+    set_phase(bead, PHASE_REPAIR_PREPARING,
+              repair_attempts=int(metadata.get("repair_attempts") or 0) + 1,
+              publication_state="repair-preparing")
+    created = canvas("/api/conversations", key, "POST", body)["id"]
+    set_phase(bead, PHASE_REPAIR_PREPARED, original_conversation_id=metadata.get("conversation_id"),
+              conversation_id=created, repair_conversation_id=created,
+              publication_state="repair-prepared")
+    run_conversation(created, key)
+    set_phase(bead, PHASE_RUNNING, publication_state="repair-running")
+
+
 def failing_bot_prs(repo, bot, token):
     """Open pull requests by *bot* whose head commit is failing CI."""
     out = []
@@ -866,7 +1217,7 @@ def failing_bot_prs(repo, bot, token):
     return out
 
 
-CI_FIX_PROMPT = """A pull request you opened is failing CI. Fix the branch so the build passes. The token is in the environment variable GITEA_TOKEN. The Gitea API base is {gitea}/api/v1
+CI_FIX_PROMPT = """A controller-prepared pull request workspace is failing CI. Fix the branch so the build passes. The controller owns all credentials and publication.
 
 Repository: {repo}
 Pull request: #{number}
@@ -875,76 +1226,66 @@ Failing checks: {checks}
 Job logs: {urls}
 
 Hard rules:
-- Push only to {branch}. Never push to {base}, and never merge anything.
-- The base branch is protected: never push {base}, even to test a fix.
-- **Do not edit, delete or skip tests to make the build pass.** If a test fails,
-  the test is the evidence and the code is what is wrong. Making CI green by
-  removing the check is worse than leaving it red.
+- Never push, commit, open a PR, or change the git remote.
+- Preserve test assertions and coverage. You may repair a test fixture or
+  import only when the traceback proves the fixture itself is broken; never
+  weaken a requirement just to make CI green.
 - Change as little as possible. You are fixing a build failure, not revising the
   pull request.
 - Work only inside {workdir}.
 
 Steps:
 
-1. rm -rf {workdir}
-2. git clone https://{bot}:$GITEA_TOKEN@{host}/{repo}.git {workdir}
-3. cd {workdir} && git checkout {branch}
-4. Find out why CI failed. Fetch the job log from the URL above with curl, or reproduce the failing command locally if that is quicker.
+1. cd {workdir}; it is already checked out at {branch}. Do not delete it.
+2. Find out why CI failed from the supplied checks/logs, or reproduce it locally.
 5. Fix the cause. If the failure is not caused by this branch — for example the same failure exists on {base} — do not invent a fix. Say so in a comment on the pull request and finish.
-6. Commit and push to {branch}. Pushing re-triggers CI; you do not need to do anything else to re-run it.
-7. Comment on the pull request describing what failed and what you changed.
-   The scanner already recorded this remediation attempt before starting you;
-   do not add another {marker} comment.
-8. Report what you did, then finish.
+6. Re-run the verifier and report the exact result. The controller will independently verify, commit, and push a passing candidate.
+7. Finish.
 """
 
 
-WORKER_PROMPT = """Work Gitea issue {number} in the repository {repo}, end to end.
+WORKER_PROMPT = """Work issue #{number} in the controller-prepared repository {repo}.
 
-**Your deliverable is an open pull request.** Code that passes tests but was
-never pushed is a failed run: the work is discarded and the issue is handed to
-another agent. You are not done when the tests pass. You are done when a pull
-request exists and you have reported its number.
-
-The token is in the environment variable GITEA_TOKEN. The Gitea API base is {gitea}/api/v1
+**Your deliverable is a tested candidate worktree.** The controller owns
+credentials, commit/push, and pull-request publication after independent verification.
+Issue title: {issue_title}
+Issue body:
+{issue_body}
 {memory_step}
-1. rm -rf {workdir}
-2. git clone https://{bot}:$GITEA_TOKEN@{host}/{repo}.git {workdir}
-3. cd {workdir} && git fetch origin {base} && git checkout -b fix/issue-{number} origin/{base}
-4. Read the issue: curl -s -H "Authorization: token $GITEA_TOKEN" {gitea}/api/v1/repos/{repo}/issues/{number}
+{module_step}
+1. cd {workdir}; it is already checked out on its candidate branch. Do not delete it or change its remote.
+2. Read the supplied issue context below.
    Read the modules you are about to build on before you use them. Another agent
    wrote them and its assumptions are not yours: check how a store is loaded and
    saved before calling it, rather than inferring a contract from method names.
 5. Make the change the issue asks for, and add the tests it asks for.
-6. Run the project's own verification command:  python -m unittest discover -s tests -v
+6. Run the project's own verification command: {verify_command}
    All tests must pass. Fix and re-run until they do.
-7. **Immediately** commit and push -- do not write a summary first:
-   git add -A && git commit -m "Fix issue {number}" && git push -u origin fix/issue-{number}
-8. **Immediately** open the pull request:
-   curl -s -X POST -H "Authorization: token $GITEA_TOKEN" -H "Content-Type: application/json" -d '{{"title":"Fix issue {number}","body":"Closes #{number}","head":"fix/issue-{number}","base":"{base}"}}' {gitea}/api/v1/repos/{repo}/pulls
-9. Confirm it exists. If the response has no "number" field, the pull request was
-   not created: read the error, fix it, and try again.
-10. If you truly cannot finish, comment on the issue explaining what blocked you,
-    so the failure is visible rather than silent:
-    curl -s -X POST -H "Authorization: token $GITEA_TOKEN" -H "Content-Type: application/json" -d '{{"body":"Blocked: <reason>"}}' {gitea}/api/v1/repos/{repo}/issues/{number}/comments
-{remember_step}11. Report the pull request number, then finish.
+7. Do not commit, push, open a PR, or use credentials. Report the exact test command/result and your changes; the controller handles publication.
+{remember_step}8. Finish.
 
-Work only inside {workdir}. Do not modify anything else.
+Write only inside {workdir}. You may read the listed reference modules. Do not modify anything else.
 """
 
 
-def spawn_ci_fix(repo, pr, status, bot, token, key, dry_run):
+def spawn_ci_fix(repo, pr, status, bot, token, key, dry_run, *, tier="local", attempt=0,
+                 used=None):
     number = pr["number"]
     branch = (pr.get("head") or {}).get("ref", "")
     base = (pr.get("base") or {}).get("ref", "master")
-    workdir = f"/projects/{repo.replace('/', '-')}-pr-{number}-cifix"
-    failed = [s for s in status.get("statuses", []) if s.get("state") == "failure"]
+    workdir = f"/projects/{repo.replace('/', '-')}-pr-{number}-cifix-{attempt}"
+    failed = [s for s in status.get("statuses", []) if
+              (s.get("state") or s.get("status")) == "failure"]
     checks = ", ".join(s.get("context", "?") for s in failed) or "unknown"
     urls = " ".join(s.get("target_url", "") for s in failed if s.get("target_url")) or "none given"
 
     if dry_run:
         print(f"    would spawn CI fix for {repo}#{number} on {branch} ({checks})")
         return None
+
+    # CI candidates begin at the failing PR's exact head, never at its base.
+    source = (pr.get("head") or {}).get("sha") or branch
+    _, starting_sha = prepare_worker_workspace(workdir, repo, branch, bot, token, source)
 
     prompt = CI_FIX_PROMPT.format(
         gitea=GITEA, host=GITEA.split("//", 1)[1], repo=repo, number=number,
@@ -953,19 +1294,13 @@ def spawn_ci_fix(repo, pr, status, bot, token, key, dry_run):
     )
     body = {
         "workspace": {"kind": "LocalWorkspace", "working_dir": "/projects"},
-        "max_iterations": 120,
-        "agent_settings": {
-            "agent_kind": "openhands", "agent": "CodeActAgent",
-            "llm": {"model": MODEL, "base_url": LLM_BASE_URL, "api_key": "headroom-local"},
-            "condenser": {"condenser_kind": "llm_summarizing", "enabled": True,
-                          "max_tokens": 22000, "max_size": 80, "keep_first": 2},
-        },
-        "secrets": {"GITEA_TOKEN": {"kind": "StaticSecret", "value": token,
-                                    "description": "gitea bot token"}},
+        "max_iterations": CI_FIX_MAX_ITERATIONS,
+        "agent_settings": agent_settings(tier, used),
+        "secrets": tier_secrets(tier),
         "initial_message": {"role": "user",
-                            "content": [{"type": "text", "text": prompt}], "run": True},
+        "content": [{"type": "text", "text": prompt}], "run": False},
     }
-    return canvas("/api/conversations", key, "POST", body)["id"]
+    return canvas("/api/conversations", key, "POST", body)["id"], workdir, starting_sha
 
 
 def enrolled_repos():
@@ -1086,14 +1421,25 @@ def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local", used=N
     else:
         memory_step, remember_step = "", ""
 
+    settings = project_settings(repo, token)
+    modules = reusable_modules(repo, issue, token)
+    if dry_run:
+        modules = [{**module, "workdir": str(module_workdir(repo, number, module["repo"]))}
+                   for module in modules]
+    else:
+        modules = prepare_module_references(repo, number, modules, token)
     prompt = WORKER_PROMPT.format(
         number=number, repo=repo, gitea=GITEA, host=GITEA.split("//", 1)[1],
         workdir=workdir, bot=bot, base=base,
-        memory_step=memory_step, remember_step=remember_step,
+        issue_title=issue.get("title", ""), issue_body=issue.get("body", ""),
+        verify_command=settings.get("verify_command", "python -m unittest discover -s tests -v"),
+        memory_step=memory_step, module_step=module_prompt(modules),
+        remember_step=remember_step,
     )
     if dry_run:
         print(f"    would spawn agent for {repo}#{number} in {workdir}")
         return None
+    _, starting_sha = prepare_worker_workspace(workdir, repo, f"fix/issue-{number}", bot, token, base)
     # Resolve frontier to a concrete provider once: the agent configuration and
     # the proxy environment must agree on which vendor is being called.
     resolved_tier = tier
@@ -1109,17 +1455,27 @@ def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local", used=N
         "workspace": {"kind": "LocalWorkspace", "working_dir": "/projects"},
         "max_iterations": 100,
         "agent_settings": agent_settings(resolved_tier, used),
-        "secrets": {"GITEA_TOKEN": {"kind": "StaticSecret", "value": token,
-                                    "description": "gitea bot token"},
-                    **tier_secrets(resolved_tier)},
+        "secrets": tier_secrets(resolved_tier),
         "initial_message": {"role": "user",
-                            "content": [{"type": "text", "text": prompt}], "run": True},
+        "content": [{"type": "text", "text": prompt}], "run": False},
     }
     created = canvas("/api/conversations", key, "POST", body)
-    return created["id"]
+    return created["id"], workdir, starting_sha
 
 
-def main():
+@contextmanager
+def scan_lock():
+    """One controller writer at a time, including a manual scan and cron."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with (STATE_DIR / SCAN_LOCK).open("w") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("another fleet scan owns the controller lock") from exc
+        yield
+
+
+def _main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true",
                         help="report what would happen, claim nothing, spawn nothing")
@@ -1165,6 +1521,7 @@ def main():
         sync_all_safely(repos, token)
         phase("reconcile")
         reconcile(token, key)
+        recover_ci_candidates(token, key)
 
     # The integration branch is the one branch the scheduler owns. Workers build
     # on it and their merged work accumulates there, so a dependent clones a base
@@ -1175,6 +1532,7 @@ def main():
             try:
                 settings = project_settings(repo, token)
                 ensure_integration_branch(repo, settings["integration_branch"], token)
+                reconcile_merged_pulls(repo, settings["integration_branch"], bot, token)
                 merge_ready_pulls(repo, settings["integration_branch"], bot, token)
             except Exception as exc:  # noqa: BLE001 - one repo must not stop the scan
                 print(f"  {repo}: integration phase failed ({exc})", file=sys.stderr)
@@ -1182,21 +1540,55 @@ def main():
     spawned = 0
 
     phase("ci-remediation")
+    bead_index = beads.index_by_external_ref()
+    used = provider_usage()
     for repo in repos:
         for pr, status in failing_bot_prs(repo, bot, token):
-            number = pr["number"]
-            attempts = ci_fix_attempts(repo, number, token)
+            pr_number = pr["number"]
+            issue_number = pull_issue_number(pr)
+            bead = bead_index.get(f"gitea-{repo}#{issue_number}") if issue_number else None
+            if not bead or bead.get("status") == "closed":
+                print(f"  {repo}!{pr_number}: CI red, but no active bead owns it")
+                continue
+            metadata = bead.get("metadata") or {}
+            phase_name = metadata.get("phase")
+            if phase_name in {PHASE_CI_RUNNING, PHASE_VERIFYING}:
+                print(f"  {repo}#{issue_number}: CI repair already {phase_name}")
+                continue
+            if phase_name == PHASE_AWAITING_CI:
+                if not ci_phase_allows_retry(bead, pr):
+                    print(f"  {repo}#{issue_number}: waiting for published candidate CI")
+                    continue
+                # The current candidate, not a stale prior SHA, has terminally
+                # failed. It is now eligible for one evidence-backed retry.
+                set_phase(bead, "ci-failed", recovery_result="published candidate CI failed")
+            if not ci_phase_allows_retry(bead, pr):
+                continue
+            attempts = ci_fix_attempts(repo, pr_number, token)
             if attempts >= MAX_CI_FIXES:
-                print(f"  {repo}#{number}: CI red after {attempts} fix attempts -- leaving for a human")
+                handle_ci_exhaustion(bead, attempts, token, args.dry_run)
                 continue
             if spawned >= args.max_spawn:
-                print(f"  {repo}#{number}: CI red, but spawn cap reached")
+                print(f"  {repo}#{issue_number}: CI red, but spawn cap reached")
                 continue
             if not args.dry_run:
-                record_ci_fix_attempt(repo, number, token)
-            conversation = spawn_ci_fix(repo, pr, status, bot, token, key, args.dry_run)
+                record_ci_fix_attempt(repo, pr_number, token)
+            tier = current_tier(bead)
+            spawned_fix = spawn_ci_fix(repo, pr, status, bot, token, key, args.dry_run,
+                                       tier=tier, attempt=attempts + 1, used=used)
+            if not args.dry_run:
+                conversation, workdir, starting_sha = spawned_fix
+                set_phase(bead, PHASE_CI_RUNNING, ci_conversation_id=conversation,
+                          candidate_workspace=workdir, starting_sha=starting_sha,
+                          candidate_branch=(pr.get("head") or {}).get("ref", ""),
+                          destination_branch=(pr.get("base") or {}).get("ref", ""),
+                          ci_attempts=attempts + 1, ci_tier=tier,
+                          attempt_kind="ci",
+                          publication_state="prepared")
+                run_conversation(conversation, key)
+                set_phase(bead, PHASE_CI_RUNNING, publication_state="running")
             spawned += 1
-            print(f"  {repo}#{number}: CI red, spawned fix {conversation or '(dry run)'}")
+            print(f"  {repo}#{issue_number}: CI red, spawned fix {(spawned_fix[0] if spawned_fix else '(dry run)')}")
 
     # Dependency ordering lives in the queue, not here: bd only returns a bead
     # whose blockers are all closed, and claims it in the same transaction.
@@ -1229,6 +1621,17 @@ def main():
     # Non-zero so a broken queue is visible to anything that checks, rather than
     # reading as a quiet scan that found nothing to do.
     return 1 if queue_failed else 0
+
+
+def main():
+    try:
+        with scan_lock():
+            return _main()
+    except RuntimeError as exc:
+        if "controller lock" not in str(exc):
+            raise
+        print(f"SCAN SKIPPED: {exc}")
+        return 0
 
 
 if __name__ == "__main__":

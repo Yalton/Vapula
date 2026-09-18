@@ -15,6 +15,13 @@ DEFAULTS = {
     "integration_branch": "integration",
     "tier": "local",
     "ladder": ["local", "local-coder", "frontier"],
+    # The controller, not a candidate-authored test, decides publication.  A
+    # repository may override this with its documented CI-equivalent command.
+    "verify_command": "python -m unittest discover -s tests -v",
+    # A repository may opt in as a reusable module. The controller matches
+    # these tags against a task before exposing a credential-free reference.
+    "module_tags": [],
+    "module_summary": "",
 }
 
 
@@ -36,4 +43,13 @@ def config(repo, fetch):
         return dict(DEFAULTS)
     merged = dict(DEFAULTS)
     merged.update({k: v for k, v in declared.items() if k in DEFAULTS})
+    # Catalog metadata is optional and must never make a worker launch fail.
+    # Keep only meaningful tags: the scanner later compares these to task text.
+    if not isinstance(merged["module_tags"], list):
+        merged["module_tags"] = []
+    else:
+        merged["module_tags"] = [tag.strip() for tag in merged["module_tags"]
+                                 if isinstance(tag, str) and tag.strip()]
+    if not isinstance(merged["module_summary"], str):
+        merged["module_summary"] = ""
     return merged

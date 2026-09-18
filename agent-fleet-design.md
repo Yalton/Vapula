@@ -55,6 +55,26 @@ collaborator on the repositories that fleet owns. Adding a repository to a fleet
 is adding a collaborator; there is no separate list to maintain, and access and
 ownership cannot drift apart.
 
+## Reusable modules
+
+A repository can also opt in as a read-only module reference for other fleet
+tasks. Give the fleet bot access, then commit this metadata to that source
+repository's `.fleet.json`:
+
+```json
+{
+  "module_tags": ["godot", "godot-4", "ui"],
+  "module_summary": "Reusable Godot scene, input, and UI helpers"
+}
+```
+
+When an issue title or body mentions a tag (for example, `Godot 4`), the
+controller prepares a clean credential-free checkout beneath that task's
+`/projects/...-references/` directory and tells the worker where to inspect it.
+Repositories without `module_tags` are never offered merely because the bot can
+access them. Workers must treat references as read-only and respect their
+license and interfaces before reusing code.
+
 Within one fleet the race is contained by running a single scanner at a time. The
 scanner's cron interval is set longer than a scan takes, and the automation's own
 KV store holds a run-lock — sufficient here precisely because the lock never

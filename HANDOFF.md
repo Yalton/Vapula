@@ -1,5 +1,118 @@
 # LocalAIDevStack — handoff
 
+## Current handoff — 2026-09-14 autonomous lab run completed
+
+`yalt/agent-integration-lab` completed its six-issue autonomous dependency
+chain.  All issues #1–#6 are closed and there are no active lab Beads.  The
+remaining open bot PRs are historical/integration artifacts, not failed work:
+
+| PR | Branch → base | CI |
+|---|---|---|
+| #26 | `fix/issue-2` → `integration` | push and PR checks success |
+| #29 | `fix/issue-3` → `integration` | push and PR checks success |
+| #32 | `integration` → `master` | push and PR checks success; open for human review |
+
+Do **not** merge #32 automatically.  It is the intended human review point.
+Before making further scheduler changes, preserve this completed run as the
+end-to-end acceptance baseline.
+
+### Controller changes deployed during this run
+
+All changes are deployed through `OpenHands/devhost/deploy.sh`; the local suite
+passed (`python3 -m pytest -q OpenHands/devhost`, 157 tests) after the final
+deployment.
+
+- Workers get controller-prepared credential-free workspaces; controller owns
+  verification, commit, push, and PR creation.
+- Git auth is process-scoped to the exact Gitea HTTPS origin, never written to
+  a workspace remote/config.
+- A normal worker is registered before Canvas execution starts; interrupted
+  pre-start attempts clear their Beads assignee before reopening.
+- Terminal candidate recovery is limited to active attempt phases; closed and
+  `awaiting-ci` Beads are not re-finalized.
+- Failed inspection/verification retains its candidate instead of re-cloning
+  over it.  A `verification-failed` candidate now gets one controller-tracked
+  in-place repair conversation, then returns through verify/publish/PR.
+- Canvas `409 already running` is idempotent success, not a queue failure.
+- Merge failures for one green PR are deferred without aborting other merges.
+  Gitea may return `405 Please try again later` when a PR is out of merge
+  order; this was observed for #26/#29 while #28 merged successfully.
+- Lab verification default is `python -m unittest discover -s tests -v`.
+  Do not switch it to pytest: bootstrap issue #1 intentionally has zero tests
+  and pytest's zero-collection exit caused a candidate publication failure.
+
+### Important caveats / next work
+
+1. Add focused regression tests for the retained-candidate repair state
+   machine: whitespace gate failure, one repair launch only, repair success
+   publishes exactly one PR, and bounded repair exhaustion remains visible.
+2. Make merge selection dependency-aware rather than relying on Gitea's
+   listing order plus deferred 405 retries.  The current defer-and-continue
+   behavior unblocks work but is not optimal.
+3. Review/merge PR #32 manually when ready; it is green and is the final
+   `integration → master` review surface.
+4. Treat old open PRs #26/#29 as historical artifacts when inspecting the
+   completed run; both CI statuses are green.  Investigate cleanup policy only
+   if it can be done without losing audit history.
+
+
+## Current handoff — 2026-09-13 controller-only publication refactor (paused)
+
+### Deployed and proven
+
+The scanner deployment on devhost is healthy. Its controller lifecycle recovery
+was proved live on `yalt/agent-integration-lab` PR #23: the local agent ended
+in error with a dirty workspace, controller verification passed (`pytest -q`,
+35 tests), controller committed/pushed `d5c8658f`, both Gitea checks passed,
+the scanner merged into `integration`, closed `fleet-vad`, and dispatched issue
+#5. The #5 Canvas conversation is
+`115dab0c-cdfe-4e2e-9b39-fd8097103cf3`. Do not roll back the deployed scanner.
+
+Deployed source is the prior, tested recovery implementation. Local workspace
+now contains **un-deployed partial changes** attempting the next hardening:
+controller-only clone/commit/push credentials. These changes currently fail
+focused tests and must not be deployed.
+
+### Local partial refactor — do not deploy
+
+Modified files include `OpenHands/devhost/agent-fleet-scan.py` and
+`OpenHands/devhost/fleet/recovery.py`. Partial changes added
+`recovery.prepare()`, controller URL helpers, and altered prompts/spawn paths.
+They are structurally incomplete; the last focused run had seven failures and
+three errors. The changes were never deployed after this work began.
+
+Fresh Astra diagnosis (`/root/credential_boundary_diagnosis`) says replace the
+partial approach with one shared terminal-candidate finalizer:
+
+1. Persist one attempt record: kind, conversation, workspace, destination
+   branch, starting SHA, base, publication state, and candidate commit.
+2. For both normal and CI workers: inspect → credential-sanitized verify →
+   commit → push → ensure issue PR exists → await CI. Legacy beads continue on
+   the legacy path until migrated.
+3. Normal `reconcile()` currently reopens terminal workers without PR; with
+   the new prompt that forbids pushing, this deletes a successful candidate on
+   next launch. Add normal finalization before the legacy reopen/escalate path.
+4. CI preparation must start from the PR **head SHA**, not its base branch.
+   Normal work starts from confirmed `integration`.
+5. Include issue title/body and configured verifier in normal worker context.
+6. Keep the git remote clean at all times. Authenticate only individual
+   controller git operations (not a temporary token-bearing remote); scrub
+   `GITEA_TOKEN` and controller secrets from verifier environment/errors.
+7. After commit/push/PR partial failures, replay by comparing persisted
+   candidate SHA with remote branch/PR, not only `git status`.
+
+Required proof before deployment: local bare-Git-remote tests for normal branch
+ancestry/publication/one PR; CI work starting from PR-only content; crash
+replay after commit, push, and PR creation; and assertions that worker Canvas
+payload, git config, verifier environment, and persisted errors contain no
+Gitea token. Mock Canvas/Gitea only around that real Git fixture.
+
+### Important operational note
+
+The workflow ledger was paused at the user's request. Resume by reading this
+file, inspecting `git diff` (which contains the incomplete local refactor),
+and keeping deployment blocked until all focused tests and review pass.
+
 ## Current handoff — 2026-09-12 Beads scheduling (resume here)
 
 The fleet scheduler was rebuilt on a Beads work queue. It runs unattended: it
@@ -213,6 +326,24 @@ gated on repositories that have beads. The stray branch was deleted.
 
 PR #61 is still open and unmerged from earlier work. Nothing should merge it
 automatically.
+
+## PR #23 recovery proof — 2026-09-13
+
+The third local remediation conversation
+`177a8a1b-4b6c-4cba-836b-ece0d41fd19d` ended `error` after leaving a passing,
+uncommitted test-only workspace. The controller lifecycle recovered that exact
+candidate from `/projects/yalt-agent-integration-lab-pr-23-cifix`, verified it
+with `python -m pytest -q` (35 passed), committed/pushed `d5c8658f`, and waited
+for both Gitea Actions checks to pass. It then merged PR #23 into `integration`
+and closed bead `fleet-vad`; issue #5 was atomically claimed and is running as
+conversation `115dab0c-cdfe-4e2e-9b39-fd8097103cf3`.
+
+The scanner now records an additive Beads lifecycle, recovers terminal
+`ci-running`/`verifying` candidates, uses unique CI workspaces, honors the
+bead's local tier and Gitea's `status` field, serializes controller scans with a
+host lock, reconciles interrupted merge/close sequences, and marks exhausted
+remediation explicitly stuck. A dry-run mutation bug found during rollout was
+fixed and its one accidental label/comment was removed before recovery.
 
 ## Open items
 
