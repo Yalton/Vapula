@@ -20,6 +20,14 @@ measured Claude at 5h 93% / 7d 61%, so the five-hour gate correctly blocks the
 live proof until it falls below 70%. Codex remains unknown because its usage
 payload does not match the expected rate-limit-window shape.
 
+Codex lab: created `yalt/agent-testbed#14`, "Add a --version flag to the CLI",
+with `agent` and `tier:codex`; added `.gitea/workflows/ci.yml`, and the scanner
+created its `integration` branch. The scan left it unclaimed as intended because
+Codex is still unknown. A requested fresh local Tetris lab could not be created:
+the fleet token receives Gitea `403` from `POST /user/repos`. Create a private
+`yalt/tetris-lab` repository (or grant that token repository-create permission),
+then add `openhands-bot` with write access and the scanner can enroll it.
+
 ## Current handoff — 2026-09-20 frontier usage gate: designed and planned, not built (resume here)
 
 ### Start here
