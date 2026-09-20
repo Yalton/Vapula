@@ -1608,8 +1608,6 @@ def _main():
     parser.add_argument("--dry-run", action="store_true",
                         help="report what would happen, claim nothing, spawn nothing")
     parser.add_argument("--max-spawn", type=int, default=MAX_SPAWN_PER_CYCLE)
-    parser.add_argument("--ignore-usage-gate", action="store_true",
-                        help="run even if the subscription window is spent (manual use)")
     args = parser.parse_args()
 
     arm_watchdog()
@@ -1621,13 +1619,7 @@ def _main():
         prune_automation_workspaces()
 
     phase("usage-gate")
-    if False:  # direct usage filtering happens per tier at claim time
-        if not args.dry_run:
-            key = canvas_key()
-            drain_pending_deletions(key)
-            queue_self_for_deletion(key)
-        print("spawned 0 agent(s)")
-        return 0
+    # Direct usage filtering is per tier at dispatch and CI remediation time.
 
     token = (os.environ.get("GITEA_TOKEN") or "").strip()
     if not token:
