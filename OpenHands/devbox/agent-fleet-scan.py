@@ -838,6 +838,8 @@ def reconcile(token, key):
             escalate({**bead, "metadata": {**(bead.get("metadata") or {}),
                                            attempts_key(tier): attempts}},
                      project_settings(repo, token), token)
+        except ScanTimeout:
+            raise
         except Exception as exc:  # noqa: BLE001 - one bad bead must not abort the scan
             print(f"could not reconcile {bead['id']} ({exc}); claim retained", file=sys.stderr)
 

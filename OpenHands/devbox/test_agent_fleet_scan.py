@@ -292,6 +292,13 @@ class BeadReconcileTests(unittest.TestCase):
         set_metadata.assert_called_once_with("fleet-1", attempts_local=1)
         self.assertTrue(any("comments" in c.args[0] for c in gitea.call_args_list))
 
+    def test_scan_timeout_escapes_reconciliation(self):
+        with patch.object(scan.beads, "list_all", return_value=self._in_progress()), \
+                patch.object(scan, "finalize_terminal_candidate", return_value=False), \
+                patch.object(scan, "has_open_pr", side_effect=scan.ScanTimeout("deadline")):
+            with self.assertRaises(scan.ScanTimeout):
+                scan.reconcile("token", "key")
+
     def test_running_worker_is_left_alone(self):
         with patch.object(scan.beads, "list_all", return_value=self._in_progress()), \
                 patch.object(scan, "has_open_pr", return_value=False), \
