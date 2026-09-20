@@ -1,5 +1,85 @@
 # LocalAIDevStack — handoff
 
+## Current handoff — 2026-09-20 frontier usage gate: designed and planned, not built (resume here)
+
+### Start here
+
+1. Read `docs/superpowers/specs/2026-09-20-frontier-tiers-usage-gate-design.md`
+   (approved design) and
+   `docs/superpowers/plans/2026-09-20-frontier-tiers-usage-gate.md` (eleven
+   tasks, TDD, one commit each).
+2. Execute the plan from Task 1. Recommended: `superpowers:subagent-driven-development`
+   or `superpowers:executing-plans`. Nothing from it has been written yet.
+3. Do not deploy until Task 11; do not push without asking.
+
+### What the plan delivers
+
+Claude (Opus) and Codex can take hand-tagged or project-defaulted issues, but
+only while weekly usage is under 70% for either, and five-hour usage under 70%
+for Claude as well. The scanner measures both vendors itself from the fleet's
+mounted OAuth homes and owns token refresh; Headroom's `/stats` dependency and
+the blind-run bootstrap go away. OAuth endpoints and client ids in the spec were
+read out of the vendored `claude` and `codex` binaries on devhost on 2026-09-20.
+
+Operator decisions recorded in the spec: tag by hand or by `.fleet.json`
+default, never infer from issue text; Opus for the Claude tier; Codex's
+five-hour window not gated.
+
+### Repository and remote
+
+`yalt/LocalAIDevStack` now exists on Gitea (private,
+`git@gitea.example:yalt/LocalAIDevStack.git`), created 2026-09-19. `master`
+and `feat/beads-scheduling-phase-1` are pushed. Since then, unpushed on the
+branch: the spec and plan commits (`8c5c0b2`, `a53cbe7`). Nothing is on
+`master` beyond the baseline; the branch is the working line.
+
+### Fleet state
+
+- `openhands-bot/tetris-godot`: all five issues done unattended on
+  2026-09-18; PR #11 `integration → master` merged by hand on 2026-09-19.
+  Project finished. Its beads are all closed.
+- `yalt/agent-integration-lab`: done since 2026-09-14; PR #32
+  `integration → master` still open for human review. Do not auto-merge.
+- No project has open work. The fleet is idle by design until a new project
+  is enrolled. `yalt/agent-testbed` is the intended target for the live proof
+  in plan Task 11.
+- Deployed scanner == git `76f080a` plus nothing (the docs commits touch no
+  code). Contains the awaiting-ci watchdog and dispatch precheck from
+  2026-09-18.
+
+### Machines — pending reboot
+
+Neither devhost nor mlbox has been rebooted since the stack was set up. The
+operator intends to reboot now. After reboot, verify:
+
+- devhost: `openhands-agent-canvas` and `gitea-runner` containers up; the
+  Canvas automation `427816ee-7f48-40cd-a5c7-a283780d7661` still enabled;
+  Headroom proxy running (`pgrep -f "headroom proxy"`) — it is a user
+  process, not a unit, so it may not come back on its own.
+- mlbox: `ollama-ollama-1` up; nothing else holding VRAM
+  (`nvidia-smi --query-compute-apps=pid,used_memory,process_name --format=csv`).
+- A `--dry-run` scan ends `[phase] done` in about five seconds.
+
+### GPU contention on mlbox — operator decision made, not yet acted on
+
+`localai-compat` and ollama share the one RTX 4090. Twice on 2026-09-18 it
+evicted Nemotron to CPU and every completion took 15 minutes; the fleet scan,
+itself a Nemotron conversation, timed out along with it. The operator has
+ruled out `OLLAMA_KEEP_ALIVE` (no keepalive, ever). Remaining options, both
+still open: move the scan to the LLM-free `agent-fleet-scan.timer` systemd
+unit (exists, disabled) and disable the Canvas automation; or a scanner
+precheck on ollama `/api/ps` that refuses dispatch when `size_vram < size`.
+Neither is in the current plan; raise it after the usage gate lands.
+
+### Follow-ups still open (from 2026-09-18)
+
+- A verifier test failure sets `worker-failed`, which is discarded and
+  retried; only whitespace/inspect failures get the in-place repair.
+- `ScanTimeout` subclasses `RuntimeError` and is swallowed by the
+  `except Exception` guards in `reconcile()` and the integration phase.
+- Workers commit `__pycache__/*.pyc`; `tetris-godot` has no `.gitignore`.
+- Dependency-aware merge order (from 2026-09-14) still not done.
+
 ## Current handoff — 2026-09-18 fleet idled three days on a repo with no CI
 
 A second project, `openhands-bot/tetris-godot` (five chained issues, a Godot 4
