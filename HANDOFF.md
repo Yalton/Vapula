@@ -9,6 +9,12 @@ project default tier and each enrolled repository gets the three `tier:*`
 labels. Unknown usage excludes that provider; blind-run and Headroom `/stats`
 gate dependencies are removed.
 
+Deployment completed on 2026-09-20 and remote checksums matched. The first
+dry-run completed, but both providers were safely unknown: Claude refresh
+returned 403 (the mounted CLI must be logged in again) and Codex returned a
+usage payload without the expected rate-limit window. Do not start the live
+`tier:claude` proof until those two OAuth/response issues are resolved.
+
 ## Current handoff — 2026-09-20 frontier usage gate: designed and planned, not built (resume here)
 
 ### Start here
