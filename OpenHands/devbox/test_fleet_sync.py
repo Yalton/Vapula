@@ -144,7 +144,7 @@ class TierLabelTests(unittest.TestCase):
     def test_an_issue_without_a_tier_label_creates_an_unlabelled_bead(self):
         sync.sync_repo("o/r", [self._issue(1, ["agent"])], lambda n: [], existing={})
 
-        self.assertEqual(self.created, [("gitea-o/r#1", None)])
+        self.assertEqual(self.created, [("gitea-o/r#1", ["tier:local"])])
 
     def test_a_tier_label_added_later_reaches_an_existing_unlabelled_bead(self):
         existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open", "labels": []}}

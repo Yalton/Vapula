@@ -1,0 +1,40 @@
+"""Focused scanner integration checks for the direct usage gate."""
+from __future__ import annotations
+
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).parent
+sys.path.insert(0, str(ROOT))
+SPEC = importlib.util.spec_from_file_location("frontier_scan", ROOT / "agent-fleet-scan.py")
+scan = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(scan)
+
+
+class ScannerUsageGateTests(unittest.TestCase):
+    def test_provider_usage_polls_mounted_homes_and_prints_summary(self):
+        snapshot = {"claude": {"five_hour": 12.0, "seven_day": 41.0}, "codex": None}
+        lines = []
+        with patch.object(scan.subscription, "poll", return_value=snapshot) as poll, patch("builtins.print", side_effect=lambda *parts, **kwargs: lines.append(" ".join(map(str, parts)))):
+            self.assertEqual(scan.provider_usage(), snapshot)
+        poll.assert_called_once_with(scan.CLAUDE_HOME, scan.CODEX_HOME)
+        self.assertEqual(lines, ["usage: claude 5h 12% / 7d 41%; codex unknown"])
+
+    def test_frontier_tier_is_terminal_outside_ladder_and_claude_is_opus(self):
+        self.assertIsNone(scan.next_tier("claude", ["local", "local-coder", "frontier"]))
+        self.assertIsNone(scan.next_tier("frontier", ["local", "local-coder"]))
+        self.assertEqual(scan.next_tier("typo", ["local", "local-coder"]), "local")
+        self.assertEqual(scan.agent_settings("claude")["acp_model"], "opus")
+
+    def test_ensure_tier_labels_only_creates_missing_labels(self):
+        created = []
+        def gitea(path, token, method="GET", payload=None):
+            if method == "GET": return [{"name": "tier:codex"}]
+            created.append(payload); return {}
+        with patch.object(scan, "gitea", side_effect=gitea):
+            self.assertEqual(scan.ensure_tier_labels("o/r", "token"), 2)
+        self.assertEqual({item["name"] for item in created}, {"tier:claude", "tier:frontier"})
+

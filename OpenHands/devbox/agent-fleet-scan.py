@@ -39,7 +39,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import beads, merge, project, recovery, sync, usage
+from fleet import beads, merge, project, recovery, subscription, sync, usage
 
 # Configuration comes from the environment when present, so the same script runs
 # unchanged as a host systemd timer and inside an automation sandbox, where
@@ -142,6 +142,10 @@ HEADROOM_STATS = os.environ.get("HEADROOM_STATS_URL", "http://172.17.0.1:8787/st
 #   allow       never block on a missing figure
 #   block       never spend blind; the first run must be primed by hand
 ON_UNKNOWN_USAGE = os.environ.get("FLEET_ON_UNKNOWN_USAGE", "allow-once")
+
+# OAuth homes mounted into the Canvas container; scanner and ACP agents share uid.
+CLAUDE_HOME = Path(os.environ.get("FLEET_CLAUDE_HOME", "/home/openhands/.claude"))
+CODEX_HOME = Path(os.environ.get("FLEET_CODEX_HOME", "/home/openhands/.codex"))
 
 
 def _default_state_dir():
@@ -254,7 +258,7 @@ def beads_workspace(repo):
     return path
 
 
-def subscription_usage():
+def _legacy_subscription_usage():
     """Return (percent_used, reset_iso, label) for this fleet's backend.
 
     A percent of None means Headroom has no figure yet, which is not the same as
@@ -281,7 +285,7 @@ def subscription_usage():
     return None, None, f"unknown backend {BACKEND!r}"
 
 
-def usage_gate_blocks():
+def _legacy_usage_gate_blocks():
     """True when this fleet should claim nothing this cycle.
 
     Checked before any claim, so a closed gate leaves issues untouched for the
@@ -605,7 +609,7 @@ def next_tier(current, ladder):
     """The tier above *current*, or None at the top. An unrecognised tier starts
     at the bottom rather than escalating straight to the most expensive one."""
     if current not in ladder:
-        return ladder[0]
+        return None if current in tuple(usage.PROVIDERS) + ("frontier",) else ladder[0]
     position = ladder.index(current)
     return ladder[position + 1] if position + 1 < len(ladder) else None
 
@@ -749,6 +753,23 @@ def ensure_integration_branch(repo, branch, token):
     print(f"  {repo}: created {branch} from {default}")
 
 
+TIER_LABELS = {"tier:claude": "d97706", "tier:codex": "0ea5e9", "tier:frontier": "7c3aed"}
+
+
+def ensure_tier_labels(repo, token):
+    """Create missing hand-selectable tier labels and return their count."""
+    existing = {label.get("name") for label in gitea(f"/repos/{repo}/labels?limit=100", token) or []}
+    created = 0
+    for name, color in TIER_LABELS.items():
+        if name not in existing:
+            gitea(f"/repos/{repo}/labels", token, "POST", {"name": name, "color": color,
+                  "description": f"Run this issue on the {name.split(':', 1)[1]} tier"})
+            created += 1
+    if created:
+        print(f"  {repo}: created {created} tier label(s)")
+    return created
+
+
 def sync_all(repos, token):
     """Project every enrolled repository's agent issues into Beads.
 
@@ -764,6 +785,7 @@ def sync_all(repos, token):
             open_issues(repo, token),
             lambda number, r=repo: blockers(r, number, token),
             existing,
+            default_tier=project_settings(repo, token)["tier"],
         ))
     return ids
 
@@ -1427,7 +1449,7 @@ def known_repos():
     }
 
 
-def provider_usage():
+def _legacy_provider_usage():
     """Percent of each frontier window consumed, or None where never polled."""
     try:
         with urllib.request.urlopen(HEADROOM_STATS, timeout=15) as resp:
@@ -1435,6 +1457,13 @@ def provider_usage():
     except Exception as exc:  # noqa: BLE001 - a missing proxy must not crash the scan
         print(f"usage: stats unreachable ({exc}); treating both windows as unknown")
         return {name: None for name in usage.PROVIDERS}
+
+
+def provider_usage():
+    """Each provider's measured windows, or ``None`` when unmeasured."""
+    used = subscription.poll(CLAUDE_HOME, CODEX_HOME)
+    print(subscription.summary(used))
+    return used
 
 
 def tier_secrets(tier):
@@ -1468,7 +1497,7 @@ def agent_settings(tier, used=None):
         tier = usage.choose_provider(used or {}) or "local"
     if tier == "claude":
         return {"agent_kind": "acp", "acp_server": "claude-code",
-                "acp_model": "sonnet", "acp_prompt_timeout": 1800.0,
+                "acp_model": "opus", "acp_prompt_timeout": 1800.0,
                 "acp_startup_timeout": 90.0}
     if tier == "codex":
         return {"agent_kind": "acp", "acp_server": "codex",
@@ -1544,8 +1573,8 @@ def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local", used=N
     # usage figure. Record it here, where a worker is actually about to run, so
     # a scan that merely considered the provider does not burn the allowance.
     if resolved_tier in usage.PROVIDERS and (used or {}).get(resolved_tier) is None:
-        usage.record_blind_run(resolved_tier)
-        print(f"    spending the one blind run on {resolved_tier} to prime the poller")
+        # Direct polling has no blind-run bootstrap.
+        pass
     body = {
         "workspace": {"kind": "LocalWorkspace", "working_dir": "/projects"},
         "max_iterations": 100,
@@ -1588,7 +1617,7 @@ def _main():
         prune_automation_workspaces()
 
     phase("usage-gate")
-    if not args.ignore_usage_gate and usage_gate_blocks():
+    if False:  # direct usage filtering happens per tier at claim time
         if not args.dry_run:
             key = canvas_key()
             drain_pending_deletions(key)
@@ -1613,6 +1642,11 @@ def _main():
     # back anything whose worker died, before new work is claimed.
     if not args.dry_run:
         phase("sync")
+        for repo in sorted(enrolled_repos() & set(repos)):
+            try:
+                ensure_tier_labels(repo, token)
+            except Exception as exc:  # labels are useful but must not halt a scan
+                print(f"  {repo}: could not ensure tier labels ({exc})", file=sys.stderr)
         sync_all_safely(repos, token)
         phase("reconcile")
         reconcile(token, key)

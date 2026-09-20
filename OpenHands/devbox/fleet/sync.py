@@ -28,7 +28,7 @@ def _has_tier(bead):
     return any(str(l).startswith("tier:") for l in (bead.get("labels") or []))
 
 
-def sync_repo(repo, issues, blockers_for, existing):
+def sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
     """Upsert *issues* as beads and mirror their dependencies.
 
     Returns a mapping of external reference to bead id for everything in the
@@ -56,7 +56,7 @@ def sync_repo(repo, issues, blockers_for, existing):
             body=issue.get("body") or "",
             external_ref=ref,
             metadata={"repo": repo, "issue": issue["number"]},
-            labels=[declared] if declared else None,
+            labels=[declared or f"tier:{default_tier}"],
         )
 
     # An issue that loses the agent label leaves scope. Its bead must close, or

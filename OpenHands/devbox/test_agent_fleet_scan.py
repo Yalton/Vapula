@@ -192,7 +192,7 @@ class SyncAllTests(unittest.TestCase):
     def test_each_enrolled_repo_is_synced_with_its_own_issues(self):
         synced = []
 
-        def fake_sync_repo(repo, issues, blockers_for, existing):
+        def fake_sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
             synced.append((repo, [i["number"] for i in issues]))
             return {}
 
@@ -697,7 +697,7 @@ class AgentSettingsTests(unittest.TestCase):
 
         self.assertEqual(settings["agent_kind"], "acp")
         self.assertEqual(settings["acp_server"], "claude-code")
-        self.assertEqual(settings["acp_model"], "sonnet")
+        self.assertEqual(settings["acp_model"], "opus")
 
     def test_an_unknown_tier_falls_back_to_local_rather_than_spending(self):
         self.assertEqual(scan.agent_settings("nonsense")["agent_kind"], "openhands")
