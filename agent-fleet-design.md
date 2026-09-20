@@ -317,6 +317,10 @@ Revisit auto-merge only with a track record to point at.
 4. One ACP fleet — Codex or Claude Code — on a single real repository.
 5. Second ACP fleet, with the repository partition made explicit.
 
+Frontier tiers are claimable only while weekly usage is under 70%; Claude also
+requires its five-hour usage below 70%. The scanner measures these directly
+from the fleet OAuth homes; Claude Code ACP runs Opus.
+
 ## Related
 
 - `devhost-agents-runbook.md` — the running deployment, its gotchas and commands.

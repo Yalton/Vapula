@@ -1,5 +1,14 @@
 # LocalAIDevStack — handoff
 
+## Current handoff — 2026-09-20 frontier tiers gated on real usage
+
+The scanner measures Claude and Codex usage directly from the mounted OAuth
+homes, refreshes tokens atomically, and admits work only below 70% weekly (and
+below 70% five-hour for Claude). Claude ACP uses Opus. New beads receive a
+project default tier and each enrolled repository gets the three `tier:*`
+labels. Unknown usage excludes that provider; blind-run and Headroom `/stats`
+gate dependencies are removed.
+
 ## Current handoff — 2026-09-20 frontier usage gate: designed and planned, not built (resume here)
 
 ### Start here
