@@ -28,6 +28,12 @@ the fleet token receives Gitea `403` from `POST /user/repos`. Create a private
 `yalt/tetris-lab` repository (or grant that token repository-create permission),
 then add `openhands-bot` with write access and the scanner can enroll it.
 
+Local lab: `openhands-bot/tetris-lab` was created with `.fleet.json`, CI, and
+issue #1 tagged `agent`/`tier:local`. The scanner enrolled it and created its
+integration branch, but its 600-second watchdog left bead `fleet-fih` in
+`in_progress`/`preparing` without a conversation. This reproduces the known
+swallowed-`ScanTimeout` defect; follow-up `fleet-cj8` now blocks that bead.
+
 ## Current handoff — 2026-09-20 frontier usage gate: designed and planned, not built (resume here)
 
 ### Start here
