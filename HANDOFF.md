@@ -34,6 +34,14 @@ integration branch, but its 600-second watchdog left bead `fleet-fih` in
 `in_progress`/`preparing` without a conversation. This reproduces the known
 swallowed-`ScanTimeout` defect; follow-up `fleet-cj8` now blocks that bead.
 
+2026-09-20 recovery: `b4f7512` lets `ScanTimeout` propagate out of
+reconciliation; its focused regression and the 175-test suite passed, then it
+was deployed. `fleet-cj8` is closed and `fleet-fih` is now running in a Canvas
+conversation. Canvas also required recovery: two malformed lease-only
+conversation directories (no `meta.json`, mode 0200) were moved intact to
+`agent-canvas/conversations-quarantine/20260920-2334/`, then the container was
+restarted and its port-18000 health endpoint returned `{"status":"ok"}`.
+
 ## Current handoff — 2026-09-20 frontier usage gate: designed and planned, not built (resume here)
 
 ### Start here
