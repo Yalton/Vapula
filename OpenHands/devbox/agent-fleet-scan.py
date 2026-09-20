@@ -842,7 +842,7 @@ def reconcile(token, key):
             print(f"could not reconcile {bead['id']} ({exc}); claim retained", file=sys.stderr)
 
 
-def dispatch(token, key, bot, max_spawn, dry_run):
+def dispatch(token, key, bot, max_spawn, dry_run, used=None):
     """Claim ready beads and start a worker for each.
 
     bd applies blocker-aware semantics inside the claim, so an issue whose
@@ -862,7 +862,7 @@ def dispatch(token, key, bot, max_spawn, dry_run):
     # Capacity is decided before claiming, never after: an issue whose tier has
     # no window left is simply not claimable this scan, so there is no claim to
     # unwind and it becomes claimable again when the window resets.
-    used = provider_usage()
+    used = provider_usage() if used is None else used
     # A stuck bead has failed at every tier its project allows. Re-claiming it
     # is a treadmill that burns a GPU and never finishes, so it leaves the queue
     # until a human intervenes.
@@ -949,7 +949,7 @@ def refuse_unmergeable_work(token, exclude):
                                "can ever report checks")
 
 
-def dispatch_safely(token, key, bot, max_spawn, dry_run):
+def dispatch_safely(token, key, bot, max_spawn, dry_run, used=None):
     """Dispatch, turning a dead queue into a loud message and a failure flag.
 
     Canvas marks an automation run "finished" even when the command exits with a
@@ -959,7 +959,7 @@ def dispatch_safely(token, key, bot, max_spawn, dry_run):
     remediation and workspace pruning to run.
     """
     try:
-        return dispatch(token, key, bot, max_spawn, dry_run), False
+        return dispatch(token, key, bot, max_spawn, dry_run, used), False
     except Exception as exc:  # noqa: BLE001 - reported, not swallowed
         print(f"QUEUE UNAVAILABLE: {exc}", file=sys.stderr)
         print("QUEUE UNAVAILABLE -- no work was claimed this scan")
@@ -1400,6 +1400,10 @@ def spawn_ci_fix(repo, pr, status, bot, token, key, dry_run, *, tier="local", at
         print(f"    would spawn CI fix for {repo}#{number} on {branch} ({checks})")
         return None
 
+    # Resolve frontier once so ACP configuration and routing secrets agree.
+    resolved_tier = usage.choose_provider(used or {}) if tier == "frontier" else tier
+    if not resolved_tier:
+        raise RuntimeError("frontier usage unavailable for CI repair")
     # CI candidates begin at the failing PR's exact head, never at its base.
     source = (pr.get("head") or {}).get("sha") or branch
     _, starting_sha = prepare_worker_workspace(workdir, repo, branch, bot, token, source)
@@ -1412,8 +1416,8 @@ def spawn_ci_fix(repo, pr, status, bot, token, key, dry_run, *, tier="local", at
     body = {
         "workspace": {"kind": "LocalWorkspace", "working_dir": "/projects"},
         "max_iterations": CI_FIX_MAX_ITERATIONS,
-        "agent_settings": agent_settings(tier, used),
-        "secrets": tier_secrets(tier),
+        "agent_settings": agent_settings(resolved_tier, used),
+        "secrets": tier_secrets(resolved_tier),
         "initial_message": {"role": "user",
         "content": [{"type": "text", "text": prompt}], "run": False},
     }
@@ -1700,9 +1704,16 @@ def _main():
             if spawned >= args.max_spawn:
                 print(f"  {repo}#{issue_number}: CI red, but spawn cap reached")
                 continue
+            tier = current_tier(bead)
+            if tier == "frontier":
+                if usage.choose_provider(used) is None:
+                    print(f"  {repo}#{issue_number}: CI repair blocked; frontier usage unavailable")
+                    continue
+            elif tier in usage.PROVIDERS and not usage.available(tier, used.get(tier)):
+                print(f"  {repo}#{issue_number}: CI repair blocked; {tier} usage unavailable")
+                continue
             if not args.dry_run:
                 record_ci_fix_attempt(repo, pr_number, token)
-            tier = current_tier(bead)
             spawned_fix = spawn_ci_fix(repo, pr, status, bot, token, key, args.dry_run,
                                        tier=tier, attempt=attempts + 1, used=used)
             if not args.dry_run:
@@ -1722,7 +1733,7 @@ def _main():
     # Dependency ordering lives in the queue, not here: bd only returns a bead
     # whose blockers are all closed, and claims it in the same transaction.
     phase("dispatch")
-    claimed, queue_failed = dispatch_safely(token, key, bot, args.max_spawn - spawned, args.dry_run)
+    claimed, queue_failed = dispatch_safely(token, key, bot, args.max_spawn - spawned, args.dry_run, used)
     spawned += claimed
 
     # A project with nothing left in the queue has finished its chain. One
