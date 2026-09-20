@@ -15,6 +15,11 @@ returned 403 (the mounted CLI must be logged in again) and Codex returned a
 usage payload without the expected rate-limit window. Do not start the live
 `tier:claude` proof until those two OAuth/response issues are resolved.
 
+Claude was reauthenticated successfully at 15:10 CDT. A follow-up dry-run
+measured Claude at 5h 93% / 7d 61%, so the five-hour gate correctly blocks the
+live proof until it falls below 70%. Codex remains unknown because its usage
+payload does not match the expected rate-limit-window shape.
+
 ## Current handoff — 2026-09-20 frontier usage gate: designed and planned, not built (resume here)
 
 ### Start here
