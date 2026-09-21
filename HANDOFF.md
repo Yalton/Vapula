@@ -42,6 +42,14 @@ conversation directories (no `meta.json`, mode 0200) were moved intact to
 `agent-canvas/conversations-quarantine/20260920-2334/`, then the container was
 restarted and its port-18000 health endpoint returned `{"status":"ok"}`.
 
+Frontier proof — 2026-09-21: Claude was measured at 5h 33% / 7d 66% (eligible;
+Codex remains unknown). Preserve failed local #1 as `agent-stuck`; fresh issues
+#2–#6 form the Tetris chain with native Gitea dependencies (#3→#2 through
+#6→#5), all labelled `agent` and `tier:claude`. #2 (`fleet-csq`) is now running
+as Claude Code ACP, model `opus`, conversation
+`3c043dd7-5bf2-4ae7-9785-adb574ffa66c`. Follow-ups cannot dispatch until their
+predecessor closes.
+
 ## Current handoff — 2026-09-20 frontier usage gate: designed and planned, not built (resume here)
 
 ### Start here
