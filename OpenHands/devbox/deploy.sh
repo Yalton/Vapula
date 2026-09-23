@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Deploy the fleet scanner to the path the Canvas automation actually executes.
+# That path is ~/.openhands (dotted) and NOT ~/openhands; deploying to the latter
+# silently does nothing, which cost a full evening on 2026-09-10.
+set -euo pipefail
+
+HOST="${FLEET_HOST:-yalt@192.168.1.154}"
+DEST='$HOME/agent-fleet/controller'
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Derived, never hardcoded: a list written by hand silently omits a module the
+# scanner imports, and the scan then dies in the container while every local
+# test passes. fleet/merge.py and fleet/project.py were both missed this way.
+files=("agent-fleet-scan.py")
+while IFS= read -r module; do
+  files+=("${module#"$SRC"/}")
+done < <(find "$SRC/fleet" -name '*.py' -type f | sort)
+
+echo "staging to ${HOST}"
+tar -C "$SRC" -cf - "${files[@]}" | ssh "$HOST" "cat > /tmp/fleet-deploy.tar"
+
+ssh "$HOST" "sudo mkdir -p ${DEST}/fleet \
+&& sudo tar -C ${DEST} -xf /tmp/fleet-deploy.tar \
+&& rm -f /tmp/fleet-deploy.tar \
+&& sudo chown -R yalt:yalt ${DEST}/agent-fleet-scan.py ${DEST}/fleet \
+&& sudo chmod 755 ${DEST}/agent-fleet-scan.py"
+
+# Seed host-owned Beads state once.  Canvas's copy is retained unchanged for
+# rollback; every later deploy preserves controller-generated state.
+ssh "$HOST" "if [ ! -d \$HOME/agent-fleet/beads/fleet/.beads ]; then \
+  sudo mkdir -p \$HOME/agent-fleet/beads && \
+  sudo cp -a \$HOME/.openhands/beads/fleet \$HOME/agent-fleet/beads/fleet && \
+  sudo chown -R \$(id -u):\$(id -g) \$HOME/agent-fleet/beads/fleet; \
+fi"
+
+echo "verifying checksums"
+failed=0
+for f in "${files[@]}"; do
+  local_sum="$(sha256sum "${SRC}/${f}" | cut -d' ' -f1)"
+  remote_sum="$(ssh "$HOST" "sudo sha256sum ${DEST}/${f}" | cut -d' ' -f1)"
+  if [ "$local_sum" != "$remote_sum" ]; then
+    echo "MISMATCH ${f}: local ${local_sum} remote ${remote_sum}" >&2
+    failed=1
+  else
+    echo "  ok ${f}"
+  fi
+done
+[ "$failed" -eq 0 ] || { echo "deploy FAILED" >&2; exit 1; }
+
+# Named explicitly rather than globbed: ~/.openhands is mode 700 owned by the
+# container user, so the remote shell cannot list it and a glob would be passed
+# through literally.
+remote_files=""
+for f in "${files[@]}"; do
+  remote_files="${remote_files} ${DEST}/${f}"
+done
+ssh "$HOST" "sudo python3 -m py_compile ${remote_files}"
+
+# Keep the host timer and the mounted scanner in lockstep.  The unit runs the
+# scanner in the Canvas container, where its Beads database and subscription
+# credential homes are actually mounted.
+scp "$SRC/agent-fleet-scan.service" "$HOST:/tmp/agent-fleet-scan.service"
+scp "$SRC/agent-fleet-scan.timer" "$HOST:/tmp/agent-fleet-scan.timer"
+ssh "$HOST" "install -m 0644 /tmp/agent-fleet-scan.service \$HOME/.config/systemd/user/agent-fleet-scan.service \
+  && install -m 0644 /tmp/agent-fleet-scan.timer \$HOME/.config/systemd/user/agent-fleet-scan.timer \
+  && rm -f /tmp/agent-fleet-scan.service /tmp/agent-fleet-scan.timer \
+  && systemctl --user daemon-reload \
+  && systemctl --user enable --now agent-fleet-scan.timer"
+echo "deploy OK"

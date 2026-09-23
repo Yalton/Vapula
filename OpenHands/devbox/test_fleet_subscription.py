@@ -1,0 +1,124 @@
+"""Tests for direct subscription polling without real network calls."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fleet import subscription, usage
+
+NOW = 1_800_000_000.0
+CODEX_NOW = datetime(2026, 9, 20, 1, tzinfo=timezone.utc).timestamp()
+
+
+class FakeHttp:
+    def __init__(self, responses): self.responses, self.calls = responses, []
+    def __call__(self, method, url, headers, body):
+        self.calls.append((method, url, headers, body))
+        response = self.responses[(method, url)]
+        if callable(response): response = response(headers, body)
+        status, payload = response
+        return status, json.dumps(payload).encode()
+
+
+def claude_home(tmp, expires=None):
+    path = Path(tmp) / ".credentials.json"
+    path.write_text(json.dumps({"claudeAiOauth": {"accessToken": "sk-ant-oat01-LIVE", "refreshToken": "sk-ant-ort01-REFRESH", "expiresAt": expires or int((NOW + 3600) * 1000), "extra": True}, "unrelated": {"keep": True}}))
+    os.chmod(path, 0o600)
+    return Path(tmp)
+
+
+def codex_home(tmp, last="2026-09-20T00:00:00Z"):
+    path = Path(tmp) / "auth.json"
+    path.write_text(json.dumps({"auth_mode": "chatgpt", "tokens": {"id_token": "id-OLD", "access_token": "eyJ-ACCESS", "refresh_token": "rt-REFRESH", "account_id": "acct_1"}, "last_refresh": last}))
+    os.chmod(path, 0o600)
+    return Path(tmp)
+
+
+def claude_usage(five=12, seven=41): return {"five_hour": {"utilization": five}, "seven_day": {"utilization": seven}}
+def codex_usage(five=30, seven=55): return {"rate_limit": {"primary_window": {"used_percent": five}, "secondary_window": {"used_percent": seven}}}
+
+
+def codex_weekly_only_usage(weekly=23):
+    return {"rate_limit": {"primary_window": {"used_percent": weekly, "limit_window_seconds": 604800}, "secondary_window": None}}
+
+
+class SubscriptionTests(unittest.TestCase):
+    def test_claude_reads_valid_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            http = FakeHttp({("GET", subscription.CLAUDE_USAGE_URL): (200, claude_usage())})
+            self.assertEqual(subscription.claude_window(claude_home(tmp), http, NOW), {"five_hour": 12.0, "seven_day": 41.0})
+        self.assertEqual(http.calls[0][2]["Authorization"], "Bearer sk-ant-oat01-LIVE")
+
+    def test_claude_refreshes_and_writes_private_rotated_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = claude_home(tmp, int((NOW - 1) * 1000))
+            http = FakeHttp({("POST", subscription.CLAUDE_TOKEN_URL): (200, {"access_token": "sk-ant-oat01-NEW", "refresh_token": "sk-ant-ort01-NEW", "expires_in": 60}), ("GET", subscription.CLAUDE_USAGE_URL): (200, claude_usage())})
+            subscription.claude_window(home, http, NOW)
+            saved = json.loads((home / ".credentials.json").read_text())
+            self.assertEqual(stat.S_IMODE((home / ".credentials.json").stat().st_mode), 0o600)
+        self.assertEqual([call[0] for call in http.calls], ["POST", "GET"])
+        self.assertEqual(saved["claudeAiOauth"]["accessToken"], "sk-ant-oat01-NEW")
+        self.assertTrue(saved["claudeAiOauth"]["extra"])
+        self.assertEqual(saved["unrelated"], {"keep": True})
+
+    def test_claude_errors_do_not_expose_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            http = FakeHttp({("GET", subscription.CLAUDE_USAGE_URL): (429, {})})
+            with self.assertRaises(subscription.PollError) as caught: subscription.claude_window(claude_home(tmp), http, NOW)
+        self.assertNotIn("sk-ant-oat01-LIVE", str(caught.exception))
+
+    def test_codex_refreshes_once_on_401_and_retries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = codex_home(tmp)
+            def usage(headers, _): return (401, {}) if headers["Authorization"].endswith("ACCESS") else (200, codex_usage(1, 2))
+            http = FakeHttp({("GET", subscription.CODEX_USAGE_URL): usage, ("POST", subscription.CODEX_TOKEN_URL): (200, {"id_token": "id-NEW", "access_token": "eyJ-NEW", "refresh_token": "rt-NEW"})})
+            self.assertEqual(subscription.codex_window(home, http, CODEX_NOW), {"five_hour": 1.0, "seven_day": 2.0})
+            saved = json.loads((home / "auth.json").read_text())
+        self.assertEqual([call[0] for call in http.calls], ["GET", "POST", "GET"])
+        self.assertEqual(saved["tokens"]["access_token"], "eyJ-NEW")
+
+    def test_codex_stale_token_refreshes_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            http = FakeHttp({("POST", subscription.CODEX_TOKEN_URL): (200, {"access_token": "eyJ-NEW", "refresh_token": "rt-NEW"}), ("GET", subscription.CODEX_USAGE_URL): (200, codex_usage())})
+            subscription.codex_window(codex_home(tmp, "2026-09-10T00:00:00.123456789Z"), http, CODEX_NOW)
+        self.assertEqual([call[0] for call in http.calls], ["POST", "GET"])
+
+    def test_poll_redacts_unexpected_errors_and_keeps_other_provider(self):
+        with tempfile.TemporaryDirectory() as c, tempfile.TemporaryDirectory() as x:
+            def failure(*args): raise ConnectionError(f"lost {args[2].get('Authorization')}")
+            http = FakeHttp({("GET", subscription.CLAUDE_USAGE_URL): failure, ("GET", subscription.CODEX_USAGE_URL): (200, codex_usage(9, 19))})
+            printed = []
+            with patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(map(str, a)))):
+                used = subscription.poll(claude_home(c), codex_home(x), http=http, now=CODEX_NOW)
+        self.assertIsNone(used["claude"]); self.assertEqual(used["codex"]["seven_day"], 19.0)
+        self.assertNotIn("sk-ant-oat01-LIVE", "\n".join(printed))
+
+    def test_codex_accepts_a_weekly_only_primary_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            http = FakeHttp({("GET", subscription.CODEX_USAGE_URL): (200, codex_weekly_only_usage())})
+            window = subscription.codex_window(codex_home(tmp), http, CODEX_NOW)
+            self.assertEqual(window, {"seven_day": 23.0})
+        self.assertTrue(usage.available("codex", window))
+        self.assertEqual(usage.choose_provider({"claude": None, "codex": window}), "codex")
+        self.assertEqual(
+            subscription.summary({"claude": None, "codex": {"seven_day": 23.0}}),
+            "usage: claude unknown; codex 7d 23%",
+        )
+
+    def test_codex_rejects_a_response_without_a_weekly_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = {"rate_limit": {"primary_window": {"used_percent": 12, "limit_window_seconds": 18000}}}
+            http = FakeHttp({("GET", subscription.CODEX_USAGE_URL): (200, payload)})
+            with self.assertRaises(subscription.PollError):
+                subscription.codex_window(codex_home(tmp), http, CODEX_NOW)
+
+    def test_summary(self):
+        self.assertEqual(subscription.summary({"claude": {"five_hour": 12, "seven_day": 41}, "codex": None}), "usage: claude 5h 12% / 7d 41%; codex unknown")

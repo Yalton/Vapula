@@ -1,0 +1,380 @@
+"""Production-shaped tests for controller candidate recovery."""
+
+from __future__ import annotations
+
+import subprocess
+import os
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fleet import recovery
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tempdir.name) / "repo"
+        self.repo.mkdir()
+        self._git("init")
+        self._git("config", "user.email", "fleet@example.test")
+        self._git("config", "user.name", "Fleet")
+        (self.repo / "work.txt").write_text("base\n")
+        self._git("add", "work.txt")
+        self._git("commit", "-m", "base")
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def _git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), *args], check=True,
+                              text=True, capture_output=True)
+
+    def _worker(self):
+        """Return a prepared worker checkout, its start SHA, and the remote."""
+        bare = Path(self.tempdir.name) / "remote.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        self._git("remote", "add", "origin", str(bare))
+        self._git("push", "origin", "HEAD:main")
+        worker, starting_sha = recovery.prepare(
+            Path(self.tempdir.name) / "worker", str(bare), "fix/issue-1",
+            token="", source="origin/main")
+        return worker, starting_sha, str(bare)
+
+    def _import(self, worker, starting_sha, remote):
+        return recovery.import_candidate(worker, Path(self.tempdir.name) / "trusted", remote,
+                                         "fix/issue-1", token="", starting_sha=starting_sha)
+
+    def test_dirty_workspace_is_a_recoverable_candidate(self):
+        worker, start, remote = self._worker()
+        (worker / "work.txt").write_text("candidate\n")
+        candidate = self._import(worker, start, remote)
+        self.assertIsNotNone(candidate)
+        self.assertTrue(candidate.changed)
+        self.assertEqual(candidate.workspace, Path(self.tempdir.name) / "trusted")
+        self.assertEqual((candidate.workspace / "work.txt").read_text(), "candidate\n")
+
+    def test_clean_workspace_is_not_retried_as_a_candidate(self):
+        worker, start, remote = self._worker()
+        self.assertIsNone(self._import(worker, start, remote))
+
+    def test_missing_worker_workspace_is_not_a_candidate(self):
+        self.assertIsNone(recovery.import_candidate(
+            Path(self.tempdir.name) / "missing", Path(self.tempdir.name) / "trusted",
+            "https://example.invalid/o/r.git", "main", token="", starting_sha="head"))
+        self.assertFalse((Path(self.tempdir.name) / "trusted").exists())
+
+    def test_worker_conversation_runtime_state_is_not_a_candidate_change(self):
+        worker, start, remote = self._worker()
+        runtime = worker / "workspace" / "conversations" / "run-1"
+        runtime.mkdir(parents=True)
+        state = runtime / "base_state.json"
+        state.write_text("private worker state")
+        state.chmod(0o600)
+
+        self.assertIsNone(self._import(worker, start, remote))
+        self.assertNotIn(Path("workspace/conversations/run-1/base_state.json"),
+                         list(recovery._candidate_paths(worker)))
+
+    def test_nested_conversations_source_is_imported_and_verified(self):
+        worker, start, remote = self._worker()
+        (worker / "workspace" / "conversations").mkdir(parents=True)
+        (worker / "workspace" / "conversations" / "state.json").write_text("runtime")
+        (worker / "conversations").mkdir()
+        (worker / "conversations" / "notes.md").write_text("source\n")
+        source = worker / "src" / "conversations"
+        source.mkdir(parents=True)
+        (source / "model.py").write_text("VALUE = 1\n")
+
+        candidate = self._import(worker, start, remote)
+
+        self.assertIsNotNone(candidate)
+        self.assertEqual((candidate.workspace / "src/conversations/model.py").read_text(), "VALUE = 1\n")
+        self.assertEqual((candidate.workspace / "conversations/notes.md").read_text(), "source\n")
+        self.assertFalse((candidate.workspace / "workspace" / "conversations").exists())
+        result = recovery.verify(candidate, "test -f src/conversations/model.py && "
+                                            "test -f conversations/notes.md && "
+                                            "test ! -e workspace/conversations")
+        self.assertTrue(result.passed, result.detail)
+
+    def test_worker_git_configuration_is_never_executed_by_the_controller(self):
+        worker, start, remote = self._worker()
+        marker = Path(self.tempdir.name) / "worker-code-ran"
+        hook = worker / "evil.sh"
+        hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
+        hook.chmod(0o755)
+        with (worker / ".git" / "config").open("a") as config:
+            config.write(f"[core]\n\tfsmonitor = {hook}\n\thooksPath = {worker}\n"
+                         f"[diff]\n\texternal = {hook}\n")
+        for name in ("pre-commit", "post-checkout", "reference-transaction"):
+            (worker / name).write_text(f"#!/bin/sh\ntouch {marker}\n")
+            (worker / name).chmod(0o755)
+        (worker / "work.txt").write_text("candidate\n")
+
+        candidate = self._import(worker, start, remote)
+        recovery.commit(candidate, "Fix issue 1")
+
+        self.assertFalse(marker.exists())
+        self.assertNotIn("fsmonitor", (candidate.workspace / ".git" / "config").read_text())
+
+    def test_worker_deletions_and_commits_are_imported_as_a_tree(self):
+        (self.repo / "gone.txt").write_text("remove me\n")
+        self._git("add", "gone.txt")
+        self._git("commit", "-m", "second file")
+        worker, start, remote = self._worker()
+        (worker / "gone.txt").unlink()
+        (worker / "work.txt").write_text("committed\n")
+        subprocess.run(["git", "-C", str(worker), "-c", "user.email=w@example.test",
+                        "-c", "user.name=W", "commit", "-qam", "worker"], check=True)
+
+        candidate = self._import(worker, start, remote)
+
+        self.assertEqual(candidate.head, start)
+        self.assertFalse((candidate.workspace / "gone.txt").exists())
+        self.assertEqual((candidate.workspace / "work.txt").read_text(), "committed\n")
+
+    def test_worker_may_replace_a_tracked_file_with_a_directory(self):
+        worker, start, remote = self._worker()
+        (worker / "work.txt").unlink()
+        (worker / "work.txt").mkdir()
+        (worker / "work.txt" / "inner.txt").write_text("nested\n")
+
+        candidate = self._import(worker, start, remote)
+
+        self.assertEqual((candidate.workspace / "work.txt" / "inner.txt").read_text(), "nested\n")
+
+    def test_whitespace_errors_in_new_files_fail_the_import_gate(self):
+        worker, start, remote = self._worker()
+        (worker / "new.txt").write_text("trailing \n")
+
+        candidate = self._import(worker, start, remote)
+
+        self.assertTrue(candidate.detail.startswith("git diff --check failed"))
+
+    def test_unreadable_worker_directory_fails_import_instead_of_dropping_files(self):
+        worker, start, remote = self._worker()
+        hidden = worker / "src"
+        hidden.mkdir()
+        (hidden / "kept.py").write_text("VALUE = 1\n")
+        hidden.chmod(0)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "unreadable"):
+                self._import(worker, start, remote)
+        finally:
+            hidden.chmod(0o755)
+
+    def test_controller_import_rejects_special_files(self):
+        worker, start, remote = self._worker()
+        os.mkfifo(worker / "pipe")
+
+        with self.assertRaisesRegex(RuntimeError, "special file"):
+            self._import(worker, start, remote)
+
+    def test_cleanup_permission_restore_does_not_follow_worker_symlinks(self):
+        sentinel = Path(self.tempdir.name) / "outside"
+        sentinel.write_text("unchanged")
+        sentinel.chmod(0o600)
+        (self.repo / "outside-link").symlink_to(sentinel)
+
+        recovery.make_writable(self.repo)
+
+        self.assertEqual(sentinel.read_text(), "unchanged")
+        self.assertEqual(sentinel.stat().st_mode & 0o777, 0o600)
+
+    def test_worker_symlinks_inside_the_checkout_are_imported_as_links(self):
+        worker, start, remote = self._worker()
+        (worker / "docs").mkdir()
+        (worker / "docs" / "work-link").symlink_to("../work.txt")
+
+        candidate = self._import(worker, start, remote)
+
+        link = candidate.workspace / "docs" / "work-link"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), "../work.txt")
+
+    def test_ignored_escaping_symlinks_are_dropped_not_followed(self):
+        worker, start, remote = self._worker()
+        (worker / ".gitignore").write_text("venv/\n")
+        (worker / "venv" / "bin").mkdir(parents=True)
+        (worker / "venv" / "bin" / "python").symlink_to("/usr/bin/python3")
+
+        candidate = self._import(worker, start, remote)
+
+        self.assertFalse(os.path.lexists(candidate.workspace / "venv" / "bin" / "python"))
+        self.assertEqual((candidate.workspace / ".gitignore").read_text(), "venv/\n")
+
+    def test_tracked_escaping_symlinks_are_refused(self):
+        worker, start, remote = self._worker()
+        sentinel = Path(self.tempdir.name) / "outside"
+        sentinel.write_text("host data\n")
+        (worker / "escape").symlink_to(sentinel)
+        (worker / "climb").symlink_to("../../outside")
+
+        with self.assertRaisesRegex(RuntimeError, "points outside the checkout"):
+            self._import(worker, start, remote)
+        self.assertEqual(sentinel.read_text(), "host data\n")
+
+    def test_destination_refuses_a_symlinked_ancestor(self):
+        trusted = Path(self.tempdir.name) / "trusted"
+        trusted.mkdir()
+        (trusted / "a").symlink_to(self.tempdir.name)
+
+        with self.assertRaisesRegex(RuntimeError, "crosses a symlink"):
+            recovery._destination(trusted, Path("a/b/c.txt"))
+        self.assertEqual(recovery._destination(trusted, Path("a")), trusted / "a")
+
+    def test_worker_file_never_writes_through_a_tracked_symlink(self):
+        sentinel = Path(self.tempdir.name) / "outside"
+        sentinel.write_text("host data\n")
+        (self.repo / "config").symlink_to(sentinel)
+        self._git("add", "config")
+        self._git("commit", "-m", "tracked link")
+        worker, start, remote = self._worker()
+        (worker / "config").unlink()
+        (worker / "config").write_text("worker data\n")
+
+        candidate = self._import(worker, start, remote)
+
+        self.assertEqual(sentinel.read_text(), "host data\n")
+        self.assertFalse((candidate.workspace / "config").is_symlink())
+        self.assertEqual((candidate.workspace / "config").read_text(), "worker data\n")
+
+    def test_unchanged_tracked_symlink_is_not_a_candidate_change(self):
+        (self.repo / "link").symlink_to("work.txt")
+        self._git("add", "link")
+        self._git("commit", "-m", "tracked link")
+        worker, start, remote = self._worker()
+
+        self.assertIsNone(self._import(worker, start, remote))
+
+    def test_verification_captures_the_exact_failure_output(self):
+        (self.repo / "verify.py").write_text("raise SystemExit('proof failed')\n")
+        candidate = recovery.Candidate(self.repo, "head", True, "candidate")
+        # An untracked verifier fixture is deliberately a candidate, and the
+        # controller records its output rather than pretending it passed.
+        result = recovery.verify(candidate, "python verify.py")
+        self.assertFalse(result.passed)
+        self.assertIn("proof failed", result.detail)
+
+    def test_verification_runs_compound_shell_checks(self):
+        (self.repo / "project.godot").write_text("[application]\n")
+        (self.repo / "scenes").mkdir()
+        (self.repo / "scenes" / "Main.tscn").write_text("[gd_scene]\n")
+        candidate = recovery.Candidate(self.repo, "head", True, "candidate")
+
+        result = recovery.verify(
+            candidate,
+            "test -f project.godot && test -f scenes/Main.tscn",
+        )
+
+        self.assertTrue(result.passed)
+
+    def test_verification_fails_when_a_compound_check_fails(self):
+        (self.repo / "project.godot").write_text("[application]\n")
+        candidate = recovery.Candidate(self.repo, "head", True, "candidate")
+
+        result = recovery.verify(
+            candidate,
+            "test -f project.godot && test -f scenes/Main.tscn",
+        )
+
+        self.assertFalse(result.passed)
+
+    def test_verification_rejects_a_blank_command(self):
+        (self.repo / "project.godot").write_text("[application]\n")
+        candidate = recovery.Candidate(self.repo, "head", True, "candidate")
+
+        result = recovery.verify(candidate, "   ")
+
+        self.assertFalse(result.passed)
+        self.assertIn("empty", result.detail)
+
+    def test_timed_out_verifier_kills_its_process_group(self):
+        (self.repo / "project.godot").write_text("[application]\n")
+        candidate = recovery.Candidate(self.repo, "head", True, "candidate")
+        child_pid = self.repo / "child.pid"
+        with patch.object(recovery, "VERIFY_TIMEOUT_SECONDS", 0.1):
+            result = recovery.verify(candidate, "sleep 30 & echo $! > child.pid; wait")
+        self.assertFalse(result.passed)
+        self.assertIn("timed out", result.detail)
+        # Docker removes the verifier's PID namespace; it never creates a
+        # candidate-controlled child process on the controller host.
+        self.assertFalse(child_pid.exists())
+
+    def test_controller_publish_uses_a_clean_remote_and_one_non_force_push(self):
+        bare = Path(self.tempdir.name) / "remote.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        self._git("branch", "-M", "integration")
+        self._git("remote", "add", "origin", str(bare))
+        self._git("push", "-u", "origin", "integration")
+        workspace, starting_sha = recovery.prepare(
+            Path(self.tempdir.name) / "worker", str(bare), "fix/issue-1",
+            token="not-in-worktree", source="origin/integration")
+        (workspace / "work.txt").write_text("candidate\n")
+        candidate = recovery.inspect_trusted(workspace)
+        self.assertIsNotNone(candidate)
+        commit = recovery.commit(candidate, "Fix issue 1")
+        recovery.push(workspace, "fix/issue-1", token="not-in-worktree")
+        remote_sha = subprocess.run(
+            ["git", "--git-dir", str(bare), "rev-parse", "refs/heads/fix/issue-1"],
+            check=True, text=True, capture_output=True).stdout.strip()
+        self.assertEqual(commit, remote_sha)
+        self.assertNotIn("not-in-worktree", (workspace / ".git/config").read_text())
+
+    def test_verifier_never_inherits_controller_token(self):
+        candidate = recovery.Candidate(self.repo, "head", True, "candidate")
+        with patch.dict("os.environ", {"GITEA_TOKEN": "controller-secret"}, clear=False):
+            result = recovery.verify(candidate, "sh -c 'test -z \"$GITEA_TOKEN\"'")
+        self.assertTrue(result.passed)
+
+    def test_ancestry_proof_rejects_a_reset_history(self):
+        bare = Path(self.tempdir.name) / "ancestry.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        self._git("remote", "add", "origin", str(bare))
+        self._git("push", "origin", "HEAD:integration")
+        old = self._git("rev-parse", "HEAD").stdout.strip()
+        (self.repo / "work.txt").write_text("old history\n")
+        self._git("commit", "-am", "old")
+        old_tip = self._git("rev-parse", "HEAD").stdout.strip()
+        self._git("push", "--force", "origin", f"{old_tip}:integration")
+        self._git("push", "--force", "origin", f"{old}:integration")
+        self.assertFalse(recovery.is_ancestor(str(bare), old_tip, "integration", token="unused"))
+
+    def test_controller_auth_header_is_scoped_to_the_exact_gitea_origin(self):
+        env = recovery._credential_env("secret", "https://repo.example.test/org/project.git")
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "http.https://repo.example.test/.extraheader")
+        self.assertNotIn("secret", env["GIT_CONFIG_KEY_0"])
+
+
+    def test_reference_checkout_can_be_made_non_writable(self):
+        nested = self.repo / "nested"
+        nested.mkdir()
+        child = nested / "module.gd"
+        child.write_text("extends Node\n")
+        sentinel = Path(self.tempdir.name) / "outside"
+        sentinel.write_text("unchanged")
+        (self.repo / "outside-link").symlink_to(sentinel)
+        recovery.make_read_only(self.repo)
+        self.assertNotEqual(sentinel.stat().st_mode & 0o200, 0)
+        self.assertEqual((self.repo.stat().st_mode & 0o222), 0)
+        self.assertEqual((nested.stat().st_mode & 0o222), 0)
+        self.assertEqual((child.stat().st_mode & 0o222), 0)
+
+    def test_read_only_reference_path_can_be_prepared_again(self):
+        bare = Path(self.tempdir.name) / "reference.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        self._git("remote", "add", "origin", str(bare))
+        self._git("push", "origin", "HEAD:main")
+        workspace = Path(self.tempdir.name) / "reference"
+        recovery.prepare(workspace, str(bare), "reference", token="", source="origin/main")
+        recovery.make_read_only(workspace)
+        recovery.prepare(workspace, str(bare), "reference", token="", source="origin/main")
+        self.assertTrue((workspace / "work.txt").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

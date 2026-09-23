@@ -1,254 +1,366 @@
-# LocalAIDevStack — handoff
+# Fleet handoff — 2026-09-23 (afternoon) — security fixes deployed and proven
 
-## Current handoff — 2026-09-10 lifecycle reconciliation (resume here)
+## Current status
 
-The user is testing an unattended staged issue chain in the private Gitea repository
-`yalt/agent-integration-lab`: #1 carries `agent`; #2–#6 carry `staged` and declare
-dependencies. Required behavior is: a worker claims #1, implements it, opens a PR,
-then the scanner promotes an unblocked staged issue to `agent` and launches its worker
-from the prerequisite PR branch. This must happen through the enabled Canvas cron,
-not by manually launching the scanner.
+Both blocking review findings from this morning are fixed, reviewed,
+deployed to the host controller, and proven by a fresh E2E. Nothing is
+committed yet.
 
-### What was changed locally (not yet conclusively deployed)
+- Worker `.git` code execution: `recovery.import_candidate(worker_dir, ...)`
+  reads the stopped worker checkout as plain files only (rejects symlinks,
+  special files, and unreadable directories), copies into a fresh controller
+  clone at `starting_sha`, and runs Git only there (`inspect_trusted()`).
+  `recovery.inspect()` is removed. Regression:
+  `test_worker_git_configuration_is_never_executed_by_the_controller`.
+- Runtime exclusion: agent-server state lives at candidate-relative
+  `workspace/conversations/` (not a top-level `conversations/`). Defined once as
+  `isolation.RUNTIME_STATE`; recovery and verifier both use
+  `isolation.is_runtime_path()`. `src/conversations/` and a top-level
+  `conversations/` are source.
+- Local suite: 206 passed. Two focused reviews: no blocking findings.
+- E2E: Gitea `yalt/agent-integration-lab#35` → worker → controller verified and
+  published `943718b702e3` → PR #36, CI green, merged into `integration`.
+  The first finalize attempt failed with EACCES on
+  `workspace/conversations/...`; that exposed the wrong runtime path and was
+  fixed before the successful retry.
 
-`OpenHands/devhost/agent-fleet-scan.py` now has a durable
-`worker-launches.json` mapping `{repo}#{issue}` to Canvas conversation ID. On each
-non-dry scanner run it reconciles these entries:
+### Follow-ups (resolved 2026-09-23 evening, commit 5f59dfe)
 
-- if an issue has an open PR, forget the completed launch record;
-- if Canvas positively returns `FINISHED`, `STOPPED`, `ERROR`, or `FAILED` and the
-  issue is still assigned only to `openhands-bot`, release the claim and add a retry
-  comment;
-- if Canvas is running, absent, or otherwise ambiguous, retain the claim;
-- if the Gitea owner changed, never release the new owner's claim.
+Tracked in the local stealth Beads workspace (prefix `lads`); all closed.
 
-The ledger was hardened while doing this: corrupt/invalid JSON now fails closed
-(claims are retained), new worker records refuse to overwrite bad state, and writes
-use a temporary file plus `replace()` for atomic replacement. The stale-claim path
-also skips any issue with a known worker launch record. A Canvas worker that was
-created but could not be persisted remains claimed rather than being duplicated.
-
-Focused tests were added to `OpenHands/devhost/test_agent_fleet_scan.py` for running,
-terminal, reassigned, and corrupt-ledger cases. Last local verification passed:
-
-```sh
-python3 -m py_compile OpenHands/devhost/agent-fleet-scan.py OpenHands/devhost/test_agent_fleet_scan.py
-python3 -m unittest -v OpenHands/devhost/test_agent_fleet_scan.py
-# 9 tests, all OK
-```
-
-### Resume checklist
-
-1. A final safety review agent was started for this lifecycle patch but its result was
-   not collected before the chat stopped. Inspect/fix any blocker it reports.
-2. Deploy exactly the scanner file to devhost, then compile and dry-run it. The prior
-   combined `scp`/SSH command was interrupted after ~1.5 seconds, so do **not** assume
-   whether the copy landed; compare checksums first.
-
-   ```sh
-   sha256sum OpenHands/devhost/agent-fleet-scan.py
-   ssh yalt@192.168.1.154 'sha256sum ~/openhands/agent-fleet-scan.py'
-   scp OpenHands/devhost/agent-fleet-scan.py yalt@192.168.1.154:~/openhands/agent-fleet-scan.py
-   ssh yalt@192.168.1.154 'python3 -m py_compile ~/openhands/agent-fleet-scan.py && GITEA_TOKEN="$(cat ~/.config/agent-fleet/gitea-token)" python3 ~/openhands/agent-fleet-scan.py --dry-run --max-spawn 1'
-   ```
-
-3. Inspect real Gitea issues/PRs and Canvas automation state before mutating anything.
-   The user previously authorized test resets (closing bot PRs/deleting `fix/issue-*`
-   test branches/unassigning bot/resetting labels), but did not request another reset
-   after this patch. Do not reset implicitly.
-4. To prove the full requirement, observe an actual cron-triggered worker open a PR
-   and then a later cron run promote its dependent staged issue. Clearly distinguish
-   automated scans from manual scanner invocations in reporting.
-
-### Related prior fixes
-
-- Dependency resolution happens **before** claiming an issue; a staged dependent with
-  no prerequisite PR remains unclaimed.
-- A dependent worker checks out `origin/<prerequisite-head>` and targets its PR there.
-- The scanner has `promote_ready_staged_issues()` that changes `staged` to `agent`
-  after finding the prerequisite PR. It uses Gitea's label `PUT` endpoint with numeric
-  label IDs.
-- The worker prompt also tells it to promote directly dependent issues after opening a
-  PR, but this agent-side promotion remains unproven; scanner-side promotion is the
-  durable mechanism to test.
+- Unused `_terminate_process_group()` removed.
+- agent-integration-lab tests use temporary data files; `.pulseboard.json` is
+  untracked and ignored (PR #37).
+- Worker symlinks: in-checkout links import as links, ignored escaping links
+  are dropped, tracked escaping links are refused; writes refuse symlinked
+  ancestors; discovery intake uses `O_NOFOLLOW`.
+- Gitea 405 merge retries: unmergeable green bot PRs are skipped; orphans are
+  closed; live candidates go stuck after two scans on the same head. Stale PRs
+  #26/#29 closed.
+- Review PR #32 conflict resolved by PR #38 (master merged into integration);
+  #32 is mergeable and awaits human review.
 
 ---
 
-State as of 2026-09-10. Written to be enough to resume cold.
+# Fleet handoff — 2026-09-23 (morning) — superseded by the section above
 
-Read [README.md](README.md) for what the stack is,
-[devhost-agents-runbook.md](devhost-agents-runbook.md) for operating it, and
-[agent-fleet-design.md](agent-fleet-design.md) for why it is shaped this way.
-This file is only the current position and what to do next.
+## Current status
 
-## Hosts
+The host controller migration, controlled E2E, and baseline tests succeeded,
+but the final security review found two blocking defects. **Do not describe
+this isolation work as complete or deploy further changes until they are
+fixed and reviewed.**
 
-| | |
-|---|---|
-| **devhost** `192.168.1.154` | Agents. OpenHands Canvas, Headroom proxy, the fleet scanner. SSH as `yalt`, passwordless sudo. |
-| **mlbox** `192.168.1.210` | Inference. ollama, LocalAI, Open WebUI and other GPU services. Single RTX 4090, 24 GiB. SSH as `yalt`, **sudo needs a password** — anything needing root there has to be run by hand. |
-| **Gitea** `gitea.example` | `yalt/agent-testbed`, `yalt/agent-testbed-2` (throwaway), `yalt/Weltbon` (real). |
+### Proven completed evidence
 
-## Running right now
+- Dedicated Gitea issue `yalt/agent-integration-lab#33` produced PR #34.
+  The controller verified and published commit `3c339523e9d6`; CI went green
+  and the controller merged it into `integration`.
+- The project verifier configuration was published to the *default branch*
+  (`master`), because `project_settings()` fetches `.fleet.json` without a
+  ref. The working command is:
 
-- Canvas UI: <http://192.168.1.154:8000/canvas> — LAN-open, no authentication, by decision.
-- Headroom proxy: `headroom-proxy` and `headroom-loopback.socket`, both active.
-  **Compression is disabled** (`--no-optimize`); see the runbook for the A/B that
-  decided it.
-- Fleet scan: a Canvas automation named **Agent fleet scan**, cron `*/15 * * * *`,
-  enabled. The old `agent-fleet-scan.timer` systemd unit is **disabled** on
-  purpose — do not enable both.
-- speaker-inference on mlbox: stopped, wakes on request through Sablier. Leave it
-  that way; its 2.87 GB is what makes the current context settings fit.
+  ```sh
+  PYTHONPATH=src python -m unittest discover -s tests -v
+  ```
 
-## Model
+- The real disposable network-isolated verifier passed all 28 Pulseboard
+  tests. Full local devhost regression suite passed: **199 tests**.
+- Host Beads `fleet-7i4` (verifier config) and `fleet-2rl` (#33 E2E) are
+  closed. #34 is closed/merged.
 
-The fleet runs **`hf.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF:Q4_0`**
-via ollama, chosen on measurement against four alternatives. It was fastest, near
-lowest in tokens, and holds 524,288 tokens of context fully resident where the
-next best manages 131,072.
+### Blocking review findings
 
-Ollama's own library has no q4 build of it — the smallest is 25.4 GB, too big for
-this card. `ollama pull hf.co/<repo>:<quant>` fetches community GGUFs directly,
-which is how it got here.
+1. **Controller code execution through worker `.git` (critical security).**
+   `fleet/recovery.py:inspect()` executes `git rev-parse`, `git status`,
+   `git rev-list`, and `git diff` inside a worker-writable checkout. A worker
+   can set `core.fsmonitor` or another executable Git setting and cause the
+   host controller to execute worker-controlled code before trusted import.
 
-Contexts are still at ollama's default 32,768. Raising that needs
-`OLLAMA_CONTEXT_LENGTH` in a systemd drop-in on mlbox, which needs root:
+   Required fix: never invoke Git in a worker checkout. Stop the worker, make
+   a filesystem-only safe snapshot (reject symlinks; exclude `.git` and only
+   root runtime state), import it into a freshly cloned controller checkout,
+   then use Git **only on that trusted clone** to derive changes/deletions and
+   run `diff --check`. Preserve no-worker-change behavior without calling Git
+   on the candidate. Add a malicious `.git/config`/fsmonitor regression that
+   proves controller import does not execute it.
 
-```sh
-sudo mkdir -p /etc/systemd/system/ollama.service.d
-sudo tee /etc/systemd/system/ollama.service.d/kv-cache.conf <<'EOF'
-[Service]
-Environment="OLLAMA_FLASH_ATTENTION=1"
-Environment="OLLAMA_KV_CACHE_TYPE=q8_0"
-Environment="OLLAMA_CONTEXT_LENGTH=49152"
-EOF
-sudo systemctl daemon-reload && sudo systemctl restart ollama
+2. **Over-broad `conversations` exclusion (critical data integrity).**
+   The verifier previously used `shutil.ignore_patterns("conversations")`,
+   which would omit a legitimate `src/conversations/` subtree. A local,
+   unverified correction was just made in `fleet/isolation.py`: a root-aware
+   `ignore_runtime()` callback excludes only `workspace/conversations`.
+
+   Required test: root `conversations/` runtime data is excluded, while a
+   tracked/nested `src/conversations/...` file is copied, verified, and
+   imported. Confirm recovery import uses the same root-only rule.
+
+### Important current local state
+
+- `OpenHands/devhost/fleet/isolation.py` has the root-aware verifier callback
+  edit, but it has not received regression coverage or a post-fix review.
+- An attempted broad rewrite of `recovery.inspect()`/`import_candidate()` to
+  eliminate worker Git reads did **not** apply. The dangerous code is still
+  present; start from the review finding above rather than assuming it is
+  fixed.
+- Preserve unrelated dirty worktree changes. Do not reset/checkout/clean.
+
+### Safe continuation order
+
+1. Read `recovery.inspect`, `recovery.import_candidate`, `recovery.prepare`,
+   and `agent-fleet-scan.finalize_terminal_candidate` together.
+2. Replace worker-side Git inspection with controller-side comparison after a
+   safe filesystem import; add malicious-Git and deletion regressions.
+3. Add the nested `src/conversations` import/verifier regression.
+4. Run focused recovery/isolation/scanner tests, then the full devhost suite.
+5. Request a focused security re-review. Only then deploy host source and run
+   a controlled fresh E2E (do not reuse #33 as proof of the security fix).
+
+### Remote details
+
+- Host: `yalt@192.168.1.154`
+- Controller source: `/home/user/agent-fleet/controller`
+- Candidate workspaces: `/home/user/openhands/projects`
+- Host Beads: `/home/user/agent-fleet/beads/fleet`
+- Controller token: `/home/user/.config/agent-fleet/gitea-token` (never print)
+- Deploy command: `bash OpenHands/devhost/deploy.sh`
+- Do not query host `bd` while `agent-fleet-scan.service` is active; embedded
+  Dolt access contends with the controller.
+
+---
+
+# Fleet handoff — 2026-09-22
+
+## 2026-09-22 pickup state — isolation migration incomplete; do not deploy
+
+The existing 2026-09-21 hardening work remains unreviewed/un-deployed. Today
+added the first controller-isolation foundations, but **did not complete the
+worker lifecycle migration**. Do not deploy or enable the changed service yet.
+
+### What changed and is locally checked
+
+- Added `OpenHands/devhost/fleet/isolation.py`:
+  - `start_worker()` defines a disposable agent-server container with only the
+    candidate checkout bind-mounted at `/workspace`, no Docker socket, dropped
+    capabilities, no-new-privileges, PID/CPU/memory limits, an empty tmpfs
+    home, and loopback-only API publication.
+  - `verify()` copies the candidate to a fresh snapshot, runs it in a
+    disposable container with `--network none`, and discards all mutations.
+- `fleet/recovery.py` now invokes that isolated verifier. Its focused tests and
+  the new `test_fleet_isolation.py` passed (17 tests); full local fleet suite
+  passed earlier with **187 tests**.
+- The real verifier probe passed: a no-network container saw its copied
+  candidate, had UID 10001, and did not see `.claude`.
+- `agent-fleet-scan.service` was changed toward host-controller execution and
+  `deploy.sh` toward `/home/user/agent-fleet/controller`; neither has been
+  deployed after these changes.
+- `WORKSPACE_ROOT` was added to the scanner. Its correct remote value is
+  `/home/user/openhands/projects`, not `/home/user/agent-fleet/projects`.
+
+### Remote facts established
+
+- Canvas currently mounts `/home/user/openhands/projects` as `/projects`.
+- `/home/user/.openhands` is mode `0700` and owned by the Canvas UID, so `yalt`
+  cannot run controller source from there.
+- Created the dedicated trusted controller directory:
+  `/home/user/agent-fleet/controller` (`0750`, `yalt:yalt`).
+- Existing `/home/user/agent-fleet` is Canvas-owned; do not change its OAuth
+  homes. Candidate workspaces stay at `/home/user/openhands/projects`.
+
+### Critical review findings still open
+
+1. The scanner still launches normal, CI-repair, and retained-candidate work
+   through credential-bearing Canvas calls. `isolation.start_worker()` is not
+   wired into a complete persistent lifecycle.
+2. The scanner must persist controller-only worker metadata in Beads:
+   `worker_container`, `worker_endpoint`, `worker_key`, and `conversation_id`.
+   Reconcile/finalize must reconstruct the handle, query `worker_status()`,
+   stop the container on terminal state, then retain the existing verify/
+   commit/push flow. Crash cleanup must fail visible/recoverable, never silently
+   reopen a running worker.
+3. Apply the same runtime abstraction to `spawn_ci_fix()` and
+   `repair_retained_candidate()`; remove their Canvas calls and old
+   `run_conversation()` assumptions.
+4. Fail closed `claude`, `codex`, and `frontier` before launch until a real
+   credential broker exists. Do not mount OAuth homes into any worker.
+5. Only after all paths use the runtime: deploy host-controller source,
+   run host-context `--max-spawn 0`, then one controlled local-tier E2E issue,
+   full suite, and a focused security/correctness re-review.
+
+### Important failed/partial attempt
+
+An attempted normal-dispatch substitution was reverted because it changed
+`spawn()` to return `Worker` while dispatch/reconcile still expected a Canvas
+conversation ID. The scanner compiles now. Keep the lifecycle conversion as
+one coherent patch; do not partially switch `spawn()` alone.
+
+### Safe pickup sequence
+
+1. Read `spawn`, `spawn_ci_fix`, `repair_retained_candidate`, `reconcile`, and
+   `finalize_terminal_candidate` together.
+2. Introduce helper(s) to serialize/deserialize `isolation.Worker` metadata and
+   obtain terminal status; add focused tests before switching any call site.
+3. Convert normal dispatch, then CI repair, then retained repair. Remove Canvas
+   lifecycle calls only after their replacement is tested.
+4. Update deploy service/source location consistently and prove host service
+   can read source, use Docker, use Beads, and access the existing workspace.
+
+### Worktree and tracking note
+
+`bd where` reports no active local Beads workspace; do not run `bd init`
+without explicit direction. Preserve all pre-existing unrelated changes listed
+below. No destructive Git cleanup was performed.
+
+---
+
+# Fleet handoff — 2026-09-21
+
+## State at pause
+
+The fleet is operational, but the next authorized hardening work is deliberately
+paused for a reboot. Do not deploy the current local worktree as-is: it contains
+an incomplete larger hardening batch and unrelated user changes.
+
+The user agreed to the security direction: isolate workers and verifiers, and
+fail closed for frontier ACP work until a credential broker exists. Do not retain
+the current OAuth-mounted frontier-worker arrangement merely for convenience.
+
+## What is deployed and proven
+
+- Gitea fleet controller scans via `agent-fleet-scan.timer` on devhost
+  (`yalt@192.168.1.154`), using `openhands-agent-canvas`.
+- The scanner handles labeled Gitea issues, Beads dependencies,
+  controller-owned verification/publication, integration-branch PRs, and one
+  human-facing integration-to-default review PR.
+- Tier labels are semantic: `tier:local`, `tier:frontier`, etc. `frontier` is
+  resolved at dispatch from direct Claude/Codex usage polling.
+- Claude was reauthenticated successfully on 2026-09-21. A real no-spawn scan
+  reported `claude 5h 40% / 7d 85%; codex 7d 35%`. Claude is currently excluded
+  only because 85% weekly use is above the capacity threshold, not because auth
+  is broken.
+- Current deployed scanner hardening:
+  - `ScanTimeout` bypasses ordinary operational-error handlers.
+  - verifier commands have a 300s timeout and terminate/reap their full process
+    group.
+  - local focused tests: 131 passed; complete suite: 186 passed.
+  - remote checksum/in-memory compile and real `--max-spawn 0` controller scan
+    passed.
+
+## Security finding and approved direction
+
+Current Canvas design is *not* a true worker security boundary:
+
+- `OpenHands/devhost/compose.yaml` mounts Canvas state, all `/projects`, and both
+  OAuth homes into `openhands-agent-canvas`.
+- Normal, CI-repair, and retained-candidate conversations use
+  `LocalWorkspace("/projects")` inside that credential-bearing container.
+- `fleet/recovery.py` verifies candidate-controlled code in the controller
+  process.
+- Controller Git operations currently run against worker-writable repositories.
+
+Required target design:
+
+1. Move the trusted controller/launcher to the host. It owns Gitea token, Beads,
+   source, clean Git checkouts, Docker control, and publication.
+2. Launch one disposable container per worker attempt with only that candidate
+   directory mounted, optional module references read-only, empty home, no Docker
+   socket, dropped capabilities, resource limits, and allowlisted environment.
+3. Launch a separate fresh verifier container against a frozen candidate copy;
+   it has no network by default and its mutations are discarded.
+4. Stop each worker completely before collection. Import only safe candidate
+   files into a clean controller checkout; never trust worker `.git`, hooks,
+   config, symlinks, or background processes.
+5. Until an OAuth credential broker is designed and proven, reject
+   `tier:claude`, `tier:codex`, and `tier:frontier` dispatches rather than mount
+   `.claude` / `.codex` in worker containers. Local workers remain supported.
+
+The broker is future scope. Docker mount changes alone do not protect OAuth
+credentials because ACP agents can read credentials made available to them.
+
+## Un-deployed local work
+
+`OpenHands/devhost/agent-fleet-scan.py` and
+`OpenHands/devhost/test_agent_fleet_scan.py` contain discovery intake hardening.
+It is local only and has not been reviewed or deployed as part of isolation.
+
+It adds:
+
+- Pagination of all open `agent` issues (up to 100 pages) before discovery-marker
+  replay detection.
+- In-memory marker registration after a successful create, so duplicate rows in
+  one `.fleet-discoveries.json` do not create duplicate Gitea issues.
+- Tests for a duplicate row and a marker found on page two.
+
+Focused check already run successfully:
+
+```bash
+python3 -m unittest OpenHands/devhost/test_agent_fleet_scan.py
+# 119 OK at handoff time
 ```
 
-Do **not** build a larger-context variant with `ollama create`: it copies the
-18 GB blob rather than referencing it, and took the disk from 49 GB free to 14 GB
-before it was killed. mlbox is at 95% (49 GB free) and cannot absorb many more
-models.
+Do not deploy this patch independently without review and the full suite.
 
-If the context is raised, raise `condenser.max_tokens` in `agent-fleet-scan.py`
-from 22,000 to match. Setting it above the model's window silently truncates.
+## Remaining approved hardening work
 
-## Credentials
+1. Implement and prove the worker/verifier isolation target above.
+2. Pin merge eligibility to the PR's exact candidate SHA and an explicit,
+   project-configured list of required CI contexts. Enable matching Gitea branch
+   protection; absent configuration must fail closed.
+3. Finish discovery intake replay safety, including ambiguous POST retry and
+   pagination proof, then deploy it with the isolation batch.
+4. Run fault injection: restart Canvas/Gitea/Beads mid-run; stale CI/head
+   movement; rejected OAuth refresh; worker/verifier timeout; malicious Git
+   config/hooks/symlinks/background processes. Each must leave visible,
+   recoverable controller state.
+5. Request one focused security/correctness review after implementation, then
+   deploy and run a no-spawn production scan plus one controlled local-tier
+   end-to-end issue.
 
-| What | Where |
-|---|---|
-| Canvas API key | `~/.openhands/agent-canvas/api-key.txt` on devhost, mode 600, needs `sudo` to read |
-| Gitea bot token | Canvas secret `GITEA_TOKEN`; also `~/.config/agent-fleet/gitea-token` |
-| Claude / Codex subscriptions | `~/agent-fleet/{claude,codex}-home` on devhost, mounted into the container |
-| Your own Gitea token | `~/.config/tea/config.yml` on the workstation |
+## Reboot/resume checklist
 
-The agent acts as the Gitea account **`openhands-bot`**, a collaborator on the
-three repositories above. Removing it from a repository removes that repository
-from the fleet. Its subscription credentials are copied OAuth tokens and will go
-stale; that shows up as an auth failure, and the fix is to copy them again.
+On devhost after reboot:
 
-## In flight
-
-**Weltbon PR #61** — the fleet's first change to a real project, fixing issue #58
-(non-admin users could not see the API tokens nav). One file, +5/-1, verified by
-hand as matching the issue's prescribed fix. The agent did **not** typecheck it
-and said so in the PR body. Gitea Actions `ci / unit` was still pending when this
-was written. **Nobody has merged it, and nothing should merge it automatically.**
-
-`master` on Weltbon now has a branch-protection rule whose push whitelist is only
-`yalt`, added so the bot cannot push there even if instructed badly. Remove it if
-it gets in the way.
-
-**CI remediation is built and deployed, but automation remains disabled.** The
-scanner examines bot-authored open PRs before new issue work. It only remediates
-a red head commit when the target branch is not also red, records a durable
-pre-launch marker comment, caps attempts at two, and pages all comments so a
-Gitea page-size cap cannot hide markers. The agent is told never to edit tests,
-merge, or push the target branch. Focused regression coverage is in
-`OpenHands/devhost/test_agent_fleet_scan.py`; run
-`python3 -m unittest -v OpenHands/devhost/test_agent_fleet_scan.py`. Status API
-confirmed: `GET /repos/{owner}/{repo}/commits/{sha}/status` returns state plus a
-`target_url` for the job log.
-
-## Things that fail silently here
-
-Every one of these was found the hard way; all cost more than the fix.
-
-- **ollama offloads to CPU without saying so.** `size_vram < size` in `/api/ps`
-  is the only signal. The fleet ran for hours with 1.40 GB of the model on the
-  CPU.
-- **ollama truncates over-long requests without erroring.** A 43,945-token
-  request against a 32K window simply lost its beginning.
-- **Headroom's token-mode compression rewrote file contents** the agent had read,
-  and cost 2.9x more tokens than passthrough by causing retry loops.
-- **Secrets reach a command only if the command names them.** `python3 script.py`
-  gets none; `GITEA_TOKEN="$GITEA_TOKEN" python3 script.py` gets it.
-- **`GET /api/conversations/search?limit=200`** returns zero items rather than an
-  error. 100 works.
-- **A weak model writing memory poisons it.** One recorded pytest's output as the
-  test command. `FLEET_MEMORY_WRITES` defaults to `off` for this reason.
-- **`qwen3.8:27b` cannot run this agent loop.** Its own chat template raises
-  `System message must be at the beginning`, and OpenHands sends system reminders
-  mid-conversation. Both ollama and LocalAI honour it. LocalAI could override the
-  template; ollama cannot.
-
-## Incident, 2026-09-10: the fleet claimed a real issue
-
-Adding `openhands-bot` to Weltbon put every open issue in that repository into
-scope, and the cron scan claimed **Weltbon #60** before anyone noticed.
-
-Cause: `GET /issues?state=open&labels=agent` returns **every** open issue when the
-repository does not define an `agent` label. Gitea ignores an unknown label
-filter rather than rejecting it or returning nothing. Weltbon has no `agent`
-label, so all 10 open issues looked eligible.
-
-Contained with no damage: no branch, no commit, no comment, `master` untouched at
-`ccb6207a`. The claim on #60 was released and the automation disabled.
-
-Fixed by never trusting the server-side filter: `open_issues()` now checks that
-the repository defines the label at all, then checks each issue's own label list.
-The API filter is an optimisation, not the guarantee.
-
-**The automation is currently disabled.** Re-enable it with a PATCH to
-`/api/automation/v1/427816ee-7f48-40cd-a5c7-a283780d7661` setting
-`{"enabled": true}` once you are satisfied with the scope.
-
-Note that CI remediation, unlike issue work, is **not label-gated**: it acts on
-any open pull request authored by the bot in any tracked repository, which
-includes Weltbon PR #61. That is deliberate — it is the bot's own pull request —
-but it means enabling the automation permits autonomous pushes to bot-authored
-branches on a real project. `master` is protected; the branches are not.
-
-## Open items, roughly in order
-
-0. `yalt/agent-integration-lab` is a private staged fleet test: README-only Pulseboard brief and six issues. Only #1 was labeled `agent`; it produced bot-authored PR #7 (`fix/issue-1`). Issues #2–#6 remain `staged`; review #7 before promoting #2. Scanner now releases a claim if Canvas worker creation throws, rather than leaving it stranded.
-1. Keep the automation limited to this staged test until the claim-to-spawn gap is resolved; it can push bot-authored branches through CI remediation.
-2. Watch Weltbon PR #61's CI result; typecheck before merging anything.
-3. More samples on Nemotron. The model comparison rests on one small issue plus
-   one real one. Nothing has tested whether it uses long context well.
-4. Wire the Claude and Codex fleets to repositories. Both are configured and
-   verified but track nothing; they need their own bot accounts and a disjoint
-   repository partition.
-5. The usage gate has never read a real percentage, because no subscription
-   traffic has gone through Headroom yet.
-6. Escalation: a failed local attempt should retry on a paid tier. The signal
-   (`agent-stuck`), the tiers and the budget brake all exist already.
-7. Neither devhost nor mlbox has been rebooted since any of this was set up.
-8. Disk on mlbox is at 95%. `qwen3:14b` and `qwen3.8:27b` are both effectively
-   unusable and could be removed.
-
-## Quick commands
-
-```sh
-# devhost
-systemctl --user status headroom-proxy
-docker logs -f openhands-agent-canvas
-K=$(sudo cat ~/.openhands/agent-canvas/api-key.txt)
-curl -s -H "X-Session-API-Key: $K" http://127.0.0.1:8000/api/automation/v1        # automations
-python3 ~/openhands/agent-fleet-scan.py --dry-run                                  # decide nothing
-
-# mlbox
-curl -s http://127.0.0.1:11434/api/ps | python3 -m json.tool    # check size_vram vs size
-tea issues --login bot --repo yalt/agent-testbed
+```bash
+ssh yalt@192.168.1.154 '
+  docker ps --format "table {{.Names}}\t{{.Status}}"
+  systemctl --user is-active agent-fleet-scan.timer
+  systemctl --user is-enabled agent-fleet-scan.timer
+'
 ```
+
+Expected: `openhands-agent-canvas` is running and the scanner timer is active
+and enabled. Do not run a normal scan until reviewing active Beads/workflows;
+it may claim work. A safe controller health check is:
+
+```bash
+ssh yalt@192.168.1.154 \
+  'cat /home/user/.config/agent-fleet/gitea-token | \
+   docker exec -i openhands-agent-canvas python3 -u \
+   /home/openhands/.openhands/agent-fleet-scan.py --token-stdin --max-spawn 0'
+```
+
+## Useful paths
+
+- Local project: `/data/projects/Projects/Tech/Homelab/LocalAIDevStack/OpenHands/devhost`
+- Deployed controller source: `/home/user/.openhands/` on devhost, mounted in
+  Canvas at `/home/openhands/.openhands`.
+- Deploy after review/tests only: `bash OpenHands/devhost/deploy.sh`
+- Host-only fleet Gitea token: `/home/user/.config/agent-fleet/gitea-token`.
+  Never print it or expose it to workers.
+- Gitea API on devhost: `http://127.0.0.1:3003/api/v1`.
+- Remote Beads controller database:
+  `/home/openhands/.openhands/agent-tools/bd -C /home/openhands/.openhands/beads/fleet`
+- Claude and Codex persistent homes are controller-only in the target design:
+  `/home/openhands/.claude`, `/home/openhands/.codex`.
+
+## Worktree caution
+
+Preserve unrelated user changes:
+
+- `.claude/.headroom_wrap_marker.json` and
+  `.claude/.headroom_wrap_owners.json` are deleted.
+- `.claude/settings.local.json` is modified.
+- `.serena/` is untracked.
+
+Relevant fleet changes are also uncommitted. Do not use destructive Git cleanup
+commands.

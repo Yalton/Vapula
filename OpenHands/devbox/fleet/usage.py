@@ -1,0 +1,32 @@
+"""Pure admission rules for directly measured frontier usage."""
+from __future__ import annotations
+
+import os
+
+PROVIDERS = ("claude", "codex")
+LOCAL_TIERS = ("local", "local-coder")
+THRESHOLD = float(os.environ.get("FLEET_USAGE_THRESHOLD", "70"))
+
+
+def available(name, window, threshold=None):
+    threshold = THRESHOLD if threshold is None else threshold
+    # Temporary input compatibility for callers upgraded independently from the
+    # scanner; production polling always supplies the two-window mapping.
+    if isinstance(window, (float, int)):
+        window = {"five_hour": window, "seven_day": window}
+    if not window or window["seven_day"] >= threshold:
+        return False
+    return name != "claude" or window["five_hour"] < threshold
+
+
+def choose_provider(used, allowed=PROVIDERS, threshold=None):
+    candidates = [(100.0 - (used[name] if isinstance(used[name], (float, int)) else used[name]["seven_day"]), name) for name in PROVIDERS
+                  if name in allowed and available(name, used.get(name), threshold)]
+    return sorted(candidates, key=lambda item: (-item[0], item[1]))[0][1] if candidates else None
+
+
+def unavailable_tiers(used, threshold=None):
+    excluded = [f"tier:{name}" for name in PROVIDERS if not available(name, used.get(name), threshold)]
+    if choose_provider(used, threshold=threshold) is None:
+        excluded.append("tier:frontier")
+    return excluded

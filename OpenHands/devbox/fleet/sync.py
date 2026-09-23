@@ -1,0 +1,84 @@
+"""Project Gitea issues into Beads. One way, always.
+
+Gitea owns issue text, state, labels and the dependency graph. Beads owns every
+runtime fact. Nothing in this module writes to Gitea, and nothing reads runtime
+state back out of it, so a single fact never has two writers -- which is the
+failure that produced the double-promotion bug this design replaces.
+"""
+
+from __future__ import annotations
+
+from . import beads
+
+
+def external_ref(repo, number):
+    return f"gitea-{repo}#{number}"
+
+
+def tier_label(issue):
+    """The issue's declared tier label, if it declares one."""
+    for label in issue.get("labels") or []:
+        name = label.get("name") if isinstance(label, dict) else label
+        if name and name.startswith("tier:"):
+            return name
+    return None
+
+
+def _has_tier(bead):
+    return any(str(l).startswith("tier:") for l in (bead.get("labels") or []))
+
+
+def sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
+    """Upsert *issues* as beads and mirror their dependencies.
+
+    Returns a mapping of external reference to bead id for everything in the
+    synced set, so the caller can resolve beads without a second lookup.
+    """
+    ids = {}
+
+    for issue in issues:
+        ref = external_ref(repo, issue["number"])
+        known = existing.get(ref)
+        declared = tier_label(issue)
+        if known:
+            # Closed beads are left closed. A bead closes when its work merges,
+            # which does not close the Gitea issue, so an open Gitea issue is not
+            # evidence that the work is outstanding.
+            ids[ref] = known["id"]
+            # A tier declared after the bead existed still takes effect, but a
+            # tier escalation has already set is never overwritten: re-reading
+            # Gitea every scan would undo every escalation on the next pass.
+            if declared and not _has_tier(known):
+                beads.set_labels(known["id"], [declared])
+            continue
+        ids[ref] = beads.create(
+            issue["title"],
+            body=issue.get("body") or "",
+            external_ref=ref,
+            metadata={"repo": repo, "issue": issue["number"]},
+            labels=[declared or f"tier:{default_tier}"],
+        )
+
+    # An issue that loses the agent label leaves scope. Its bead must close, or
+    # it stays claimable forever: bd ready has no idea the issue was descoped.
+    prefix = f"gitea-{repo}#"
+    for ref, bead in existing.items():
+        if not ref.startswith(prefix):
+            continue  # another project's bead
+        if ref in ids:
+            continue  # still in scope
+        if bead.get("status") == "closed":
+            continue
+        beads.close(bead["id"])
+
+    for issue in issues:
+        ref = external_ref(repo, issue["number"])
+        for blocker in blockers_for(issue["number"]):
+            blocker_ref = external_ref(repo, blocker)
+            if blocker_ref not in ids:
+                # The blocker is not agent-labelled, or lives elsewhere. Recording
+                # a link to a bead that does not exist would corrupt the graph.
+                continue
+            beads.dep_add(ids[ref], ids[blocker_ref])
+
+    return ids

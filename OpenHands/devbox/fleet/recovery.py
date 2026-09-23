@@ -1,0 +1,317 @@
+"""Deterministic recovery and publication of an agent candidate workspace.
+
+Agents are allowed to make a candidate; this module is the controller-owned
+boundary that decides whether it is proven well enough to publish.  All git
+operations are deliberately non-force and are safe to replay after a scanner
+crash: a successfully-created commit is discovered before another is made.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import shutil
+import subprocess
+import base64
+import os
+import tempfile
+from urllib.parse import urlsplit
+from pathlib import Path
+
+from fleet import isolation
+
+
+@dataclass(frozen=True)
+class Candidate:
+    workspace: Path
+    head: str
+    changed: bool
+    detail: str
+
+
+@dataclass(frozen=True)
+class Verification:
+    passed: bool
+    detail: str
+
+
+VERIFY_TIMEOUT_SECONDS = int(os.environ.get("FLEET_VERIFY_TIMEOUT", "300"))
+
+
+def _worker_runtime_path(path: Path) -> bool:
+    """Keep agent-server conversation state out of the code candidate.
+
+    ``openhands-agent-server`` writes private, worker-owned conversation state
+    below its working directory.  It is neither source nor an allowed result
+    to publish; treating it as a change also makes a stopped worker impossible
+    to import once its restrictive files are encountered.
+    """
+    return isolation.is_runtime_path(path)
+
+
+def _candidate_paths(source: Path):
+    """Yield candidate-relative entries, skipping Git metadata and runtime state.
+
+    This never runs Git in *source*: a worker controls its ``.git`` directory
+    and could configure hooks or ``core.fsmonitor`` to execute on the host.
+    """
+    def unreadable(error: OSError):
+        # Silently skipping an unreadable directory would import the candidate
+        # without its contents and delete the matching tracked files.
+        raise RuntimeError(f"candidate path is unreadable: {error.filename}") from error
+
+    for root, directories, files in os.walk(source, topdown=True, onerror=unreadable,
+                                            followlinks=False):
+        current = Path(root).relative_to(source)
+        directories[:] = [
+            name for name in directories
+            if name != ".git" and not _worker_runtime_path(current / name)
+        ]
+        for name in [*directories, *files]:
+            if name != ".git":
+                yield current / name
+
+
+def _credential_env(token: str, remote_url: str) -> dict[str, str]:
+    parsed = urlsplit(remote_url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        return dict(os.environ)
+    credential = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return {**os.environ, "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"http.{parsed.scheme}://{parsed.netloc}/.extraheader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {credential}"}
+
+
+def _git(workspace: Path, *args: str, check: bool = True,
+         token: str | None = None, remote_url: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Run git without ever writing authentication into a repository remote.
+
+    The extra HTTP header exists only in the subprocess environment.  In
+    particular, do not replace this with a token-bearing origin URL: that URL
+    is visible to the worker and can survive a controller crash in .git/config.
+    """
+    env = None
+    if token:
+        if remote_url is None:
+            remote_url = _git(workspace, "remote", "get-url", "origin").stdout.strip()
+        env = _credential_env(token, remote_url)
+    return subprocess.run(
+        ["git", "-C", str(workspace), *args], text=True, capture_output=True,
+        check=check, env=env,
+    )
+
+
+def inspect_trusted(workdir: str | Path) -> Candidate | None:
+    """Stage and describe changes in a controller-owned checkout.
+
+    Never call this on a worker checkout: Git honours repository configuration
+    such as ``core.fsmonitor``, so running it there executes worker code.
+    """
+    workspace = Path(workdir)
+    _git(workspace, "add", "-A")
+    head = _git(workspace, "rev-parse", "HEAD").stdout.strip()
+    if _git(workspace, "diff", "--cached", "--quiet", check=False).returncode == 0:
+        return None
+    checked = _git(workspace, "diff", "--cached", "--check", check=False)
+    if checked.returncode:
+        return Candidate(workspace, head, True, f"git diff --check failed: {checked.stdout}{checked.stderr}".strip())
+    return Candidate(workspace, head, True, "candidate changes found")
+
+
+def verify(candidate: Candidate, command: str) -> Verification:
+    """Verify a frozen candidate copy in a fresh no-network container."""
+    passed, detail = isolation.verify(candidate.workspace, command,
+                                      timeout_seconds=VERIFY_TIMEOUT_SECONDS)
+    return Verification(passed, detail)
+
+
+def _destination(trusted: Path, relative: Path) -> Path:
+    """Return *relative* in the trusted clone, refusing a symlinked ancestor.
+
+    Every write and removal goes through this, so no parent directory link can
+    redirect the controller outside its clone.
+    """
+    current = trusted
+    for part in relative.parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise RuntimeError(f"candidate path crosses a symlink: {relative}")
+    return trusted / relative
+
+
+def _link_escapes(relative: Path, target: str) -> bool:
+    """Whether a link target is absolute or leaves the checkout lexically."""
+    if os.path.isabs(target):
+        return True
+    resolved = os.path.normpath(os.path.join(os.path.dirname(relative), target))
+    return resolved == ".." or resolved.startswith("../")
+
+
+def import_candidate(worker_workdir: str | Path, workdir: str | Path, clean_url: str, branch: str,
+                     *, token: str, starting_sha: str) -> Candidate | None:
+    """Copy a stopped worker's files into a fresh controller-owned checkout.
+
+    The worker checkout is read only as plain files; its Git configuration,
+    hooks, and object database are never used.  Changes and deletions are
+    derived by Git in the trusted clone at *starting_sha*, so commits the
+    worker made are imported as their resulting tree.  Worker symlinks are
+    recreated as links and never followed, and every destination is removed
+    before it is written, so neither the worker nor a tracked symlink can make
+    the controller read or write outside its checkout.  A link pointing
+    outside the checkout is dropped when Git ignores it (a local virtualenv)
+    and otherwise refused, so it can never be published.  Special files are
+    refused.
+    """
+    source = Path(worker_workdir)
+    if not source.is_dir():
+        return None
+    directories, files, links = set(), set(), {}
+    for relative in _candidate_paths(source):
+        path = source / relative
+        if path.is_symlink():
+            links[relative] = os.readlink(path)
+        elif path.is_dir():
+            directories.add(relative)
+        elif path.is_file():
+            files.add(relative)
+        else:
+            raise RuntimeError(f"candidate contains special file: {relative}")
+    trusted, _ = prepare(workdir, clean_url, branch, token=token, source=starting_sha)
+    # Remove tracked files the worker deleted or replaced with a directory.
+    # Runtime paths are never read from the worker, so any tracked copy stays
+    # as the clean clone has it rather than being treated as deleted.
+    tracked = _git(trusted, "ls-files", "-z").stdout.split("\0")
+    for name in filter(None, tracked):
+        relative = Path(name)
+        if relative in files or relative in links or _worker_runtime_path(relative):
+            continue
+        target = _destination(trusted, relative)
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.is_dir():
+            shutil.rmtree(target)
+    for relative in sorted(directories):
+        target = _destination(trusted, relative)
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        target.mkdir(exist_ok=True)
+    # Regular files first: the worker's .gitignore decides which escaping
+    # links are ignored local state.
+    for relative in [*files, *links]:
+        # A tracked symlink here would redirect the write outside the clone.
+        target = _destination(trusted, relative)
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.is_dir():
+            shutil.rmtree(target)
+        if relative in links:
+            if _link_escapes(relative, links[relative]):
+                ignored = _git(trusted, "check-ignore", "-q", "--no-index", str(relative),
+                               check=False).returncode == 0
+                if not ignored:
+                    raise RuntimeError(f"candidate symlink points outside the checkout: {relative}")
+                continue
+            target.symlink_to(links[relative])
+        else:
+            shutil.copy2(source / relative, target, follow_symlinks=False)
+    return inspect_trusted(trusted)
+
+
+def prepare(workdir: str | Path, clean_url: str, branch: str, *, token: str,
+            source: str | None = None) -> tuple[Path, str]:
+    """Controller-only clone; the worker sees a usable repo with no credential."""
+    workspace = Path(workdir)
+    if workspace.exists():
+        try:
+            make_writable(workspace)
+            shutil.rmtree(workspace)
+        except PermissionError:
+            # Workers run as UID 10001 and may leave mode-0600 runtime state.
+            # Reclaim only this controller-prepared checkout, then retry.
+            subprocess.run(["sudo", "chown", "-h", "-R", "-P",
+                            f"{os.getuid()}:{os.getgid()}", str(workspace)],
+                           check=True, capture_output=True, text=True)
+            make_writable(workspace)
+            shutil.rmtree(workspace)
+    # Clone the clean URL while the controller supplies a one-process header.
+    # Git stores only `clean_url` in .git/config.
+    parent = workspace.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "clone", clean_url, str(workspace)], check=True,
+                   capture_output=True, text=True,
+                   env=_credential_env(token, clean_url))
+    source_ref = source or f"origin/{branch}"
+    # Named branches live on the freshly cloned origin; CI passes an immutable
+    # SHA and must retain that exact source instead.
+    if source and not source.startswith("origin/") and not all(char in "0123456789abcdef" for char in source.lower()):
+        source_ref = f"origin/{source}"
+    _git(workspace, "checkout", "-B", branch, source_ref)
+    # This is a fresh controller-owned checkout.  Do not repeat this after a
+    # worker has created files it owns; the controller may not chmod those.
+    isolation.make_worker_writable(workspace)
+    return workspace, _git(workspace, "rev-parse", "HEAD").stdout.strip()
+
+
+def make_read_only(workspace: str | Path) -> None:
+    """Remove write permission from a controller-prepared reference checkout."""
+    root = Path(workspace)
+    for directory, directories, files in os.walk(root):
+        for name in [*directories, *files]:
+            path = Path(directory) / name
+            if not path.is_symlink():
+                path.chmod(path.stat().st_mode & ~0o222)
+    root.chmod(root.stat().st_mode & ~0o222)
+
+
+def make_writable(workspace: str | Path) -> None:
+    """Restore owner write bits before replacing a prior reference checkout."""
+    root = Path(workspace)
+    for directory, directories, files in os.walk(root):
+        for name in [*directories, *files]:
+            path = Path(directory) / name
+            if not path.is_symlink():
+                path.chmod(path.stat().st_mode | 0o200)
+    root.chmod(root.stat().st_mode | 0o200)
+
+
+def publish(candidate: Candidate, branch: str, message: str, *, token: str) -> str:
+    """Commit uncommitted work and non-force push *branch*; return pushed SHA."""
+    status = _git(candidate.workspace, "status", "--porcelain=v1").stdout.strip()
+    if status:
+        _git(candidate.workspace, "add", "-A")
+        _git(candidate.workspace, "commit", "-m", message)
+    _git(candidate.workspace, "push", "origin", f"HEAD:{branch}", token=token)
+    return _git(candidate.workspace, "rev-parse", "HEAD").stdout.strip()
+
+
+def commit(candidate: Candidate, message: str) -> str:
+    """Create a commit if required and return its SHA, without publishing it."""
+    status = _git(candidate.workspace, "status", "--porcelain=v1").stdout.strip()
+    if status:
+        _git(candidate.workspace, "add", "-A")
+        _git(candidate.workspace, "commit", "-m", message)
+    return _git(candidate.workspace, "rev-parse", "HEAD").stdout.strip()
+
+
+def push(workspace: Path, branch: str, *, token: str) -> None:
+    """Push a previously persisted candidate SHA with ephemeral credentials."""
+    _git(workspace, "push", "origin", f"HEAD:{branch}", token=token)
+
+
+def is_ancestor(clean_url: str, ancestor: str, descendant_ref: str, *, token: str) -> bool:
+    """Prove a historical commit is reachable from a live branch tip.
+
+    The temporary object database is controller-owned and discarded immediately;
+    neither the worker workspace nor a persistent remote receives credentials.
+    """
+    with tempfile.TemporaryDirectory(prefix="fleet-ancestry-") as directory:
+        workspace = Path(directory)
+        subprocess.run(["git", "init", "-q", str(workspace)], check=True,
+                       capture_output=True, text=True)
+        try:
+            _git(workspace, "fetch", "--no-tags", clean_url,
+                 f"{descendant_ref}:refs/fleet/tip",
+                 f"{ancestor}:refs/fleet/ancestor", token=token, remote_url=clean_url)
+        except subprocess.CalledProcessError:
+            return False
+        return _git(workspace, "merge-base", "--is-ancestor", "refs/fleet/ancestor",
+                    "refs/fleet/tip", check=False).returncode == 0

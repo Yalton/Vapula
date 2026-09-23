@@ -6,8 +6,12 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 %h/openhands/agent-fleet-scan.py
-# The scan reads the Canvas API key through sudo -n; a failure there should be
-# visible in the journal rather than silently spawning nothing.
+# The controller is trusted host code.  It owns Docker, Beads, Git credentials,
+# and clean checkouts; disposable worker/verifier containers never inherit them.
+Environment=FLEET_WORKSPACE_ROOT=%h/openhands/projects
+Environment=BEADS_ROOT=%h/agent-fleet/beads
+Environment=FLEET_BEADS_DIR=%h/agent-fleet/beads/fleet
+Environment=BD_BIN=%h/.local/bin/bd
+ExecStart=/bin/sh -c 'exec /usr/bin/python3 -u %h/agent-fleet/controller/agent-fleet-scan.py --token-stdin < %h/.config/agent-fleet/gitea-token'
 StandardOutput=journal
 StandardError=journal
