@@ -1,6 +1,6 @@
 # Fleet credential broker
 
-Status: approved design, not yet implemented
+Status: approved design, probe complete, not yet implemented
 Date: 2026-09-23
 Extends: [2026-09-20-frontier-tiers-usage-gate-design.md](2026-09-20-frontier-tiers-usage-gate-design.md)
 
@@ -53,8 +53,10 @@ Location: `OpenHands/devhost/broker/`. Stdlib Python, systemd user unit
   Headroom. Reachable from containers, not from the LAN.
 - **Admin socket:** `~/agent-fleet/broker/admin.sock`, mode 0600, owner
   `yalt`. Used only by the controller; not mounted into any container.
-- **Credential store:** `~/agent-fleet/broker/credentials/{claude,codex}.json`,
-  mode 0600, directory 0700.
+- **Credential store:** `~/agent-fleet/broker/credentials/claude/.credentials.json`
+  and `~/agent-fleet/broker/credentials/codex/auth.json`, files 0600,
+  directories 0700. These are the vendors' own file formats, so the existing
+  `fleet/subscription.py` refresh and usage code reads them unchanged.
 - **Grants:** held in memory only. A broker restart revokes every grant.
 - **Usage records:** `~/agent-fleet/broker/usage/<worker>.json`, updated after
   each response so usage survives revoke and broker crashes.
@@ -76,12 +78,14 @@ record, or empty usage if there is none.
 
 For a request carrying `Authorization: Bearer <worker token>`, the broker
 checks that the token is known, the deadline has not passed, the budget has
-room, the path is on the provider allow-list (Claude: `/v1/messages` and
-`/v1/messages/count_tokens`; Codex: settled by the feasibility probe), the
-requested model is allowed for the tier, the body is under the size limit, and
+room, the method and path (ignoring the query string) are on the provider
+allow-list (Claude: `POST /v1/messages`, `POST /v1/messages/count_tokens`;
+Codex: `POST /v1/responses`), the requested model is allowed for the provider
+(Claude: `claude-opus-*`, `claude-sonnet-*`, `claude-haiku-*`; Codex: `gpt-5*`), the body is under the size limit, and
 the worker is under its concurrency limit. It then replaces the auth header
-with the provider's real OAuth header (plus any OAuth-required header), sends
-the request to Headroom, and streams the response back unchanged while counting
+with the provider's real OAuth header (Claude: `Authorization: Bearer` plus
+`oauth-2025-04-20` appended to `anthropic-beta`; Codex: `Authorization: Bearer`
+plus `ChatGPT-Account-Id`), sends the request to Headroom unchanged in path, and streams the response back unchanged while counting
 tokens from the JSON or SSE usage fields.
 
 Refusals:
@@ -104,7 +108,12 @@ reason.
   calls `register` and gives the worker only:
   - Claude: `ANTHROPIC_BASE_URL=http://<docker0>:<port>`,
     `ANTHROPIC_AUTH_TOKEN=<worker token>`.
-  - Codex: the equivalent base URL and key variables (from the probe).
+  - Codex: `OPENAI_BASE_URL=http://<docker0>:<port>/v1`, and `OPENAI_API_KEY`
+    and `CODEX_API_KEY` set to the worker token. Codex ignores
+    `OPENAI_BASE_URL` on its own; the OpenHands SDK turns it into a custom
+    `CODEX_CONFIG` model provider for `codex-acp`.
+  - The Codex tier runs `gpt-5.6-terra`. ChatGPT-plan accounts reject
+    `gpt-5.2-codex`.
 - Every path that stops a worker calls `revoke` and records the result on the
   bead as `broker_usage`.
 - The subscription usage poller reads window usage from broker `status`
@@ -112,9 +121,11 @@ reason.
 
 ### Worker image
 
-A derived worker image adds the `claude-code` and `codex` ACP servers. It is
-built from a Dockerfile in the repo and pinned by digest. The current isolated
-image runs only the local OpenHands agent.
+A derived worker image preinstalls `@agentclientprotocol/claude-agent-acp`
+0.81.1 and `@agentclientprotocol/codex-acp` 1.13.1. The base image fetches them
+with `npx` at conversation start, which cannot work in the worker: its home is
+a `noexec` tmpfs. The image is built on devhost from a Dockerfile in the repo
+and referenced by image ID.
 
 ### Login
 
@@ -128,9 +139,10 @@ The same flow serves normal, CI-repair, and retained-repair workers.
 
 1. The controller resolves the tier as today (`frontier` picks Claude or Codex
    from the usage gate).
-2. Persist `phase=preparing` and `broker_worker=<container name>` on the bead
-   before any side effect.
-3. `register` with the default or `.fleet.json` budget and deadline.
+2. Choose the worker's container name, then `register` it with the default or
+   `.fleet.json` budget and deadline. The grant is keyed by the container name,
+   which is persisted as `worker_container` with the rest of the worker
+   metadata after launch, exactly as today.
 4. `isolation.start_worker` launches the container with only the environment
    above. No home, file, or other secret is mounted.
 5. Persist worker metadata as today. The worker token is never written to the
@@ -143,10 +155,10 @@ The same flow serves normal, CI-repair, and retained-repair workers.
 
 ### Crash replay
 
-- `revoke` is called on every stop path: finalize, reconcile of interrupted
-  launches, and stuck marking. It is idempotent.
-- A controller crash between `register` and launch leaves an unused grant that
-  its deadline expires.
+- `revoke` is called on every path that stops a worker. It is idempotent.
+- A controller crash between `register` and persisting worker metadata leaves
+  a grant nobody holds; its deadline expires it. A failed launch revokes
+  immediately.
 - A broker restart drops all grants, so no token outlives its worker.
 
 ## Refresh and failure handling
@@ -175,15 +187,19 @@ The same flow serves normal, CI-repair, and retained-repair workers.
 - A missing or unresponsive admin socket means zero capacity for every
   frontier tier. The scan says so. Local tiers are unaffected.
 - No frontier worker launches without a successful `register`.
-- A failed `revoke` is retried on later scans. A down broker holds no grants.
+- A failed `revoke` is logged, not retried: a down broker holds no grants, and
+  the usage record stays on disk.
 
 ### Upstream errors
 
 - 5xx responses and timeouts from Headroom or the vendor pass through and do
   not count against the budget.
-- Usage is counted from vendor-reported usage fields. A stream that ends
-  before its usage event is counted at its input tokens plus the request's
-  `max_tokens`, so truncating a stream cannot evade the budget.
+- The budget is checked when a request is admitted; a request already in
+  flight completes and is charged in full.
+- Usage is counted from vendor-reported usage fields (Claude input includes
+  cache creation and cache reads). A stream that ends
+  before its usage event is counted at the input tokens seen plus the
+  request's `max_tokens` (`max_output_tokens` for Codex, 32,000 when absent), so truncating a stream cannot evade the budget.
 
 ### Logging
 
@@ -192,7 +208,13 @@ bodies, headers, or tokens. Output goes to the journal.
 
 ## Testing
 
-### Step 0: feasibility probe (throwaway)
+### Step 0: feasibility probe (done 2026-09-23)
+
+Result: both providers work through an auth-swapping proxy and Headroom.
+Claude Code with a placeholder `ANTHROPIC_AUTH_TOKEN` completed a prompt on
+`claude-opus-5-5` (200 on `/v1/messages?beta=true`). Codex completed a prompt on
+`gpt-5.6-terra` through Headroom's `/v1/responses` with a custom model provider.
+The details above reflect what the probe found. The original probe plan:
 
 On devhost, with a 30-line pass-through that swaps the auth header:
 
@@ -232,8 +254,8 @@ credential store, cannot reach the admin socket, and gets 401 after revoke.
 ## Rollout
 
 1. Build and pin the derived worker image.
-2. Deploy `fleet-broker.service`, run `broker login claude` (and `codex` if the
-   probe passed), check `status`.
+2. Deploy `fleet-broker.service`, run `python3 -m broker.login claude` and
+   `python3 -m broker.login codex`, check `status`.
 3. Deploy the controller with frontier tiers enabled; run a `--max-spawn 0`
    scan and confirm capacity reporting.
 4. Run one controlled `tier:claude` E2E issue in `yalt/agent-integration-lab`;
