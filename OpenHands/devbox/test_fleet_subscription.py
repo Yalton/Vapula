@@ -122,3 +122,40 @@ class SubscriptionTests(unittest.TestCase):
 
     def test_summary(self):
         self.assertEqual(subscription.summary({"claude": {"five_hour": 12, "seven_day": 41}, "codex": None}), "usage: claude 5h 12% / 7d 41%; codex unknown")
+
+
+class PublicRefreshTests(unittest.TestCase):
+    def test_refresh_claude_rewrites_credentials(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / ".credentials.json"
+            path.write_text(json.dumps({"claudeAiOauth": {
+                "accessToken": "old-access", "refreshToken": "old-refresh", "expiresAt": 0}}))
+            def http(method, url, headers, body):
+                self.assertEqual(url, subscription.CLAUDE_TOKEN_URL)
+                return 200, json.dumps({"access_token": "new-access", "refresh_token": "new-refresh",
+                                        "expires_in": 3600}).encode()
+            oauth = subscription.refresh_claude(Path(home), http, 1000.0)
+            self.assertEqual(oauth["accessToken"], "new-access")
+            saved = json.loads(path.read_text())["claudeAiOauth"]
+            self.assertEqual(saved["refreshToken"], "new-refresh")
+            self.assertEqual(saved["expiresAt"], 4_600_000)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_failed_claude_refresh_keeps_the_old_file(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / ".credentials.json"
+            original = json.dumps({"claudeAiOauth": {"accessToken": "a", "refreshToken": "r", "expiresAt": 0}})
+            path.write_text(original)
+            with self.assertRaises(subscription.PollError):
+                subscription.refresh_claude(Path(home), lambda *args: (400, b"{}"), 1000.0)
+            self.assertEqual(path.read_text(), original)
+
+    def test_refresh_codex_rewrites_tokens(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "auth.json"
+            path.write_text(json.dumps({"tokens": {"access_token": "old", "refresh_token": "r",
+                                                   "account_id": "acct"}}))
+            http = lambda *args: (200, json.dumps({"access_token": "new", "refresh_token": "r2"}).encode())
+            tokens = subscription.refresh_codex(Path(home), http, 1000.0)
+            self.assertEqual(tokens["access_token"], "new")
+            self.assertEqual(json.loads(path.read_text())["tokens"]["account_id"], "acct")

@@ -196,6 +196,26 @@ def codex_window(home, http, now):
     return windows
 
 
+def refresh_claude(home, http, now):
+    """Refresh a Claude login in *home* and return its new OAuth mapping."""
+    path = Path(home) / ".credentials.json"
+    data = _read_json(path)
+    oauth = data.get("claudeAiOauth") or {}
+    if not oauth.get("refreshToken"):
+        raise PollError(f"{path} has no refreshToken")
+    return _refresh_claude(path, data, oauth, http, now)
+
+
+def refresh_codex(home, http, now):
+    """Refresh a Codex login in *home* and return its new token mapping."""
+    path = Path(home) / "auth.json"
+    data = _read_json(path)
+    tokens = data.get("tokens") or {}
+    if not tokens.get("refresh_token"):
+        raise PollError(f"{path} has no refresh_token")
+    return _refresh_codex(path, data, tokens, http, now)
+
+
 def urllib_http(method, url, headers, body):
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
