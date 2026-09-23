@@ -1,0 +1,87 @@
+"""Launch-contract tests for disposable fleet containers."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fleet import isolation
+
+
+class IsolationTests(unittest.TestCase):
+    def test_worker_contract_exposes_only_candidate_and_loopback_api(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = isolation._hardening_args("fleet-worker-test", Path(directory), network="bridge", detached=True)
+        self.assertIn("--cap-drop", args)
+        self.assertIn("ALL", args)
+        self.assertEqual(args[args.index("--user") + 1], "10001:1000")
+        self.assertIn("no-new-privileges", args)
+        self.assertIn("/home/openhands:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700", args)
+        self.assertIn("type=bind,src=", " ".join(args))
+        self.assertIn("dst=/workspace", " ".join(args))
+        self.assertNotIn("/projects", " ".join(args))
+        self.assertNotIn(".claude", " ".join(args))
+        self.assertNotIn(".codex", " ".join(args))
+
+    @patch("fleet.isolation._run")
+    @patch("fleet.isolation._request")
+    @patch("fleet.isolation._endpoint", return_value="http://127.0.0.1:49123")
+    def test_start_worker_uses_fresh_key_and_fixed_workspace(self, endpoint, request, run):
+        run.return_value.stdout = "container-id\n"
+        request.side_effect = [{}, {"id": "conversation-1"}, {}]
+        with tempfile.TemporaryDirectory() as directory:
+            worker = isolation.start_worker(directory, {"agent_settings": {"agent_kind": "openhands"}})
+        launch = run.call_args.args[0]
+        self.assertIn("--publish", launch)
+        self.assertIn("127.0.0.1::8000", launch)
+        self.assertIn("LOCAL_BACKEND_API_KEY=" + worker.key, launch)
+        self.assertEqual(worker.conversation, "conversation-1")
+        created = request.call_args_list[1].args[4]
+        self.assertEqual(created["workspace"]["working_dir"], "/workspace")
+
+    def test_worker_metadata_round_trips_each_attempt_conversation_key(self):
+        worker = isolation.Worker("fleet-worker-1", "http://127.0.0.1:1234", "key", "conversation-1")
+        values = isolation.metadata(worker, "ci_conversation_id")
+
+        self.assertEqual(isolation.from_metadata(values, "ci_conversation_id"), worker)
+        self.assertIsNone(isolation.from_metadata({}, "ci_conversation_id"))
+
+    @patch("fleet.isolation.worker_status", return_value="finished")
+    def test_terminal_status_normalizes_only_terminal_worker_states(self, status):
+        worker = isolation.Worker("fleet-worker-1", "http://127.0.0.1:1234", "key", "conversation-1")
+        self.assertEqual(isolation.terminal_status(worker), "FINISHED")
+        status.return_value = "running"
+        self.assertIsNone(isolation.terminal_status(worker))
+
+    @patch("fleet.isolation.subprocess.run")
+    @patch("fleet.isolation.worker_status", side_effect=OSError("connection refused"))
+    def test_terminal_status_recovers_stopped_container_when_api_is_unreachable(self, _status, run):
+        run.return_value.stdout = "exited\n"
+        worker = isolation.Worker("fleet-worker-1", "http://127.0.0.1:1234", "key", "conversation-1")
+        self.assertEqual(isolation.terminal_status(worker), "ERROR")
+        self.assertEqual(run.call_args.args[0][:3], [isolation.DOCKER, "inspect", "--format"])
+
+    @patch("fleet.isolation.subprocess.run")
+    def test_verifier_is_networkless_and_receives_a_snapshot(self, run):
+        run.return_value.returncode = 0
+        run.return_value.stdout = "ok\n"
+        run.return_value.stderr = ""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            source.mkdir()
+            (source / "proof.txt").write_text("candidate")
+            passed, _ = isolation.verify(source, "test -f proof.txt")
+        self.assertTrue(passed)
+        launch = run.call_args_list[0].args[0]
+        self.assertIn("--network", launch)
+        self.assertEqual(launch[launch.index("--network") + 1], "none")
+        self.assertIn("/home/openhands:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700", launch)
+        self.assertNotIn(str(source), " ".join(launch))
+
+
+if __name__ == "__main__":
+    unittest.main()

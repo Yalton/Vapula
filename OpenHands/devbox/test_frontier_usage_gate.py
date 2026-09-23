@@ -38,12 +38,10 @@ class ScannerUsageGateTests(unittest.TestCase):
             self.assertEqual(scan.ensure_tier_labels("o/r", "token"), 2)
         self.assertEqual({item["name"] for item in created}, {"tier:claude", "tier:frontier"})
 
-    def test_frontier_ci_fix_uses_one_resolved_provider_for_settings_and_secrets(self):
+    def test_frontier_ci_fix_is_rejected_without_a_credential_broker(self):
         pull = {"number": 7, "head": {"ref": "fix/issue-7", "sha": "abc"}, "base": {"ref": "integration"}}
         status = {"statuses": []}
-        with patch.object(scan, "prepare_worker_workspace", return_value=(None, "abc")), patch.object(scan, "canvas", return_value={"id": "conversation"}) as canvas:
-            scan.spawn_ci_fix("o/r", pull, status, "bot", "token", "key", False, tier="frontier", attempt=1,
-                              used={"claude": {"five_hour": 1, "seven_day": 1}, "codex": {"five_hour": 1, "seven_day": 50}})
-        body = canvas.call_args.args[3]
-        self.assertEqual(body["agent_settings"]["acp_server"], "claude-code")
-        self.assertIn("ANTHROPIC_BASE_URL", body["secrets"])
+        with patch.object(scan, "prepare_worker_workspace", return_value=(None, "abc")):
+            with self.assertRaisesRegex(RuntimeError, "credential broker"):
+                scan.spawn_ci_fix("o/r", pull, status, "bot", "token", "key", False, tier="frontier", attempt=1,
+                                  used={"claude": {"five_hour": 1, "seven_day": 1}, "codex": {"five_hour": 1, "seven_day": 50}})

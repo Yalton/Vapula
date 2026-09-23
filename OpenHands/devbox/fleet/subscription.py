@@ -169,10 +169,31 @@ def codex_window(home, http, now):
     if status != 200:
         raise PollError(f"usage endpoint returned {status}")
     values = (_json(body).get("rate_limit") or {})
-    try:
-        return {"five_hour": float((values.get("primary_window") or {})["used_percent"]), "seven_day": float((values.get("secondary_window") or {})["used_percent"])}
-    except (KeyError, TypeError, ValueError) as exc:
-        raise PollError(f"invalid usage response: {exc.__class__.__name__}") from None
+    windows = {}
+    # Codex does not guarantee that “primary” means five hours or that a
+    # secondary window exists. The current Pro payload exposes only a
+    # 604800-second weekly primary window.
+    for field, fallback in (("primary_window", "five_hour"), ("secondary_window", "seven_day")):
+        window = values.get(field) or {}
+        if not window:
+            continue
+        try:
+            used = float(window["used_percent"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise PollError(f"invalid usage response: {exc.__class__.__name__}") from None
+        seconds = window.get("limit_window_seconds")
+        if seconds == 18_000:
+            name = "five_hour"
+        elif seconds == 604_800:
+            name = "seven_day"
+        elif seconds is None:
+            name = fallback
+        else:
+            continue
+        windows[name] = used
+    if "seven_day" not in windows:
+        raise PollError("invalid usage response: missing weekly window")
+    return windows
 
 
 def urllib_http(method, url, headers, body):
@@ -201,5 +222,10 @@ def summary(used):
     parts = []
     for name in PROVIDERS:
         window = used.get(name)
-        parts.append(f"{name} unknown" if window is None else f"{name} 5h {window['five_hour']:.0f}% / 7d {window['seven_day']:.0f}%")
+        if window is None:
+            parts.append(f"{name} unknown")
+        elif "five_hour" in window:
+            parts.append(f"{name} 5h {window['five_hour']:.0f}% / 7d {window['seven_day']:.0f}%")
+        else:
+            parts.append(f"{name} 7d {window['seven_day']:.0f}%")
     return "usage: " + "; ".join(parts)
