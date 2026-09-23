@@ -1,0 +1,93 @@
+"""Grant lifecycle tests for the fleet credential broker."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from broker import grants
+
+WORKER = "fleet-worker-0123456789abcdef"
+
+
+class GrantTableTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.now = [1000.0]
+        self.table = grants.GrantTable(Path(self.tempdir.name), clock=lambda: self.now[0])
+
+    def refused(self, status, reason, call, *args):
+        with self.assertRaises(grants.Refused) as caught:
+            call(*args)
+        self.assertEqual((caught.exception.status, caught.exception.reason), (status, reason))
+
+    def test_registered_token_resolves_to_its_grant(self):
+        token = self.table.register(WORKER, "claude", 100, 60)
+        self.assertGreaterEqual(len(token), 43)
+        self.assertEqual(self.table.check(token).worker, WORKER)
+
+    def test_unknown_or_missing_token_is_401(self):
+        self.refused(401, "unknown token", self.table.check, "nope")
+        self.refused(401, "unknown token", self.table.check, None)
+
+    def test_deadline_is_401(self):
+        token = self.table.register(WORKER, "claude", 100, 60)
+        self.now[0] += 61
+        self.refused(401, "deadline passed", self.table.check, token)
+
+    def test_exhausted_budget_is_429(self):
+        token = self.table.register(WORKER, "claude", 100, 60)
+        grant = self.table.check(token)
+        self.table.charge(grant, 60, 40)
+        self.refused(429, "budget exhausted", self.table.check, token)
+
+    def test_concurrency_limit_is_403_and_finish_frees_a_slot(self):
+        grant = self.table.check(self.table.register(WORKER, "claude", 100, 60))
+        for _ in range(grants.MAX_CONCURRENT):
+            self.table.admit(grant)
+        self.refused(403, "too many concurrent requests", self.table.admit, grant)
+        self.table.finish(grant)
+        self.table.admit(grant)
+        self.assertEqual(grant.requests, grants.MAX_CONCURRENT + 1)
+
+    def test_invalid_registration_is_rejected(self):
+        for args in (("../escape", "claude", 1, 1), (WORKER, "gemini", 1, 1),
+                     (WORKER, "claude", 0, 1), (WORKER, "claude", 1, 0), (WORKER, "claude", True, 1)):
+            with self.assertRaises(ValueError):
+                self.table.register(*args)
+
+    def test_reregistering_a_worker_replaces_its_old_token(self):
+        old = self.table.register(WORKER, "claude", 100, 60)
+        new = self.table.register(WORKER, "claude", 100, 60)
+        self.refused(401, "unknown token", self.table.check, old)
+        self.assertEqual(self.table.check(new).worker, WORKER)
+
+    def test_usage_record_is_written_after_each_charge_and_denial(self):
+        grant = self.table.check(self.table.register(WORKER, "codex", 100, 60))
+        self.table.charge(grant, 3, 4)
+        self.table.deny(grant)
+        record = json.loads((Path(self.tempdir.name) / f"{WORKER}.json").read_text())
+        self.assertEqual(record, {"worker": WORKER, "provider": "codex", "input_tokens": 3,
+                                  "output_tokens": 4, "requests": 0, "denied": 1})
+        self.assertEqual((Path(self.tempdir.name) / f"{WORKER}.json").stat().st_mode & 0o777, 0o600)
+
+    def test_revoke_kills_the_token_and_is_idempotent(self):
+        token = self.table.register(WORKER, "claude", 100, 60)
+        self.table.charge(self.table.check(token), 5, 5)
+        first = self.table.revoke(WORKER)
+        self.refused(401, "unknown token", self.table.check, token)
+        self.assertEqual(first["input_tokens"], 5)
+        self.assertEqual(self.table.revoke(WORKER), first)
+
+    def test_revoke_of_an_unknown_worker_is_empty(self):
+        self.assertEqual(self.table.revoke(WORKER), {})
+        self.assertEqual(self.table.revoke("../../etc/passwd"), {})
+
+
+if __name__ == "__main__":
+    unittest.main()
