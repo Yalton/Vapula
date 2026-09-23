@@ -24,16 +24,21 @@ committed yet.
   `workspace/conversations/...`; that exposed the wrong runtime path and was
   fixed before the successful retry.
 
-### Open follow-ups (not filed; no local Beads workspace)
+### Follow-ups (resolved 2026-09-23 evening, commit 5f59dfe)
 
-- `.pulseboard.json` is tracked in agent-integration-lab and the worker's test
-  runs rewrite its timestamps, so it rode along in #36. Repo hygiene: untrack
-  and ignore it, or make tests use a temp data file.
-- Gitea returns `405 Please try again later` when merging PRs !26 and !29 on
-  every scan.
-- `recovery._terminate_process_group()` is unused.
-- Any symlink in a worker checkout (e.g. an in-repo virtualenv) rejects the
-  whole candidate.
+Tracked in the local stealth Beads workspace (prefix `lads`); all closed.
+
+- Unused `_terminate_process_group()` removed.
+- agent-integration-lab tests use temporary data files; `.pulseboard.json` is
+  untracked and ignored (PR #37).
+- Worker symlinks: in-checkout links import as links, ignored escaping links
+  are dropped, tracked escaping links are refused; writes refuse symlinked
+  ancestors; discovery intake uses `O_NOFOLLOW`.
+- Gitea 405 merge retries: unmergeable green bot PRs are skipped; orphans are
+  closed; live candidates go stuck after two scans on the same head. Stale PRs
+  #26/#29 closed.
+- Review PR #32 conflict resolved by PR #38 (master merged into integration);
+  #32 is mergeable and awaits human review.
 
 ---
 
