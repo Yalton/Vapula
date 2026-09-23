@@ -185,14 +185,71 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(sentinel.read_text(), "unchanged")
         self.assertEqual(sentinel.stat().st_mode & 0o777, 0o600)
 
-    def test_controller_import_rejects_worker_symlinks_before_clone_or_copy(self):
-        (self.repo / "escape").symlink_to("/etc/passwd")
+    def test_worker_symlinks_inside_the_checkout_are_imported_as_links(self):
+        worker, start, remote = self._worker()
+        (worker / "docs").mkdir()
+        (worker / "docs" / "work-link").symlink_to("../work.txt")
 
-        with self.assertRaisesRegex(RuntimeError, "contains symlink"):
-            recovery.import_candidate(self.repo, Path(self.tempdir.name) / "trusted",
-                                      "https://example.invalid/o/r.git", "main",
-                                      token="token", starting_sha="head")
-        self.assertFalse((Path(self.tempdir.name) / "trusted").exists())
+        candidate = self._import(worker, start, remote)
+
+        link = candidate.workspace / "docs" / "work-link"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), "../work.txt")
+
+    def test_ignored_escaping_symlinks_are_dropped_not_followed(self):
+        worker, start, remote = self._worker()
+        (worker / ".gitignore").write_text("venv/\n")
+        (worker / "venv" / "bin").mkdir(parents=True)
+        (worker / "venv" / "bin" / "python").symlink_to("/usr/bin/python3")
+
+        candidate = self._import(worker, start, remote)
+
+        self.assertFalse(os.path.lexists(candidate.workspace / "venv" / "bin" / "python"))
+        self.assertEqual((candidate.workspace / ".gitignore").read_text(), "venv/\n")
+
+    def test_tracked_escaping_symlinks_are_refused(self):
+        worker, start, remote = self._worker()
+        sentinel = Path(self.tempdir.name) / "outside"
+        sentinel.write_text("host data\n")
+        (worker / "escape").symlink_to(sentinel)
+        (worker / "climb").symlink_to("../../outside")
+
+        with self.assertRaisesRegex(RuntimeError, "points outside the checkout"):
+            self._import(worker, start, remote)
+        self.assertEqual(sentinel.read_text(), "host data\n")
+
+    def test_destination_refuses_a_symlinked_ancestor(self):
+        trusted = Path(self.tempdir.name) / "trusted"
+        trusted.mkdir()
+        (trusted / "a").symlink_to(self.tempdir.name)
+
+        with self.assertRaisesRegex(RuntimeError, "crosses a symlink"):
+            recovery._destination(trusted, Path("a/b/c.txt"))
+        self.assertEqual(recovery._destination(trusted, Path("a")), trusted / "a")
+
+    def test_worker_file_never_writes_through_a_tracked_symlink(self):
+        sentinel = Path(self.tempdir.name) / "outside"
+        sentinel.write_text("host data\n")
+        (self.repo / "config").symlink_to(sentinel)
+        self._git("add", "config")
+        self._git("commit", "-m", "tracked link")
+        worker, start, remote = self._worker()
+        (worker / "config").unlink()
+        (worker / "config").write_text("worker data\n")
+
+        candidate = self._import(worker, start, remote)
+
+        self.assertEqual(sentinel.read_text(), "host data\n")
+        self.assertFalse((candidate.workspace / "config").is_symlink())
+        self.assertEqual((candidate.workspace / "config").read_text(), "worker data\n")
+
+    def test_unchanged_tracked_symlink_is_not_a_candidate_change(self):
+        (self.repo / "link").symlink_to("work.txt")
+        self._git("add", "link")
+        self._git("commit", "-m", "tracked link")
+        worker, start, remote = self._worker()
+
+        self.assertIsNone(self._import(worker, start, remote))
 
     def test_verification_captures_the_exact_failure_output(self):
         (self.repo / "verify.py").write_text("raise SystemExit('proof failed')\n")
@@ -298,7 +355,11 @@ class RecoveryTests(unittest.TestCase):
         nested.mkdir()
         child = nested / "module.gd"
         child.write_text("extends Node\n")
+        sentinel = Path(self.tempdir.name) / "outside"
+        sentinel.write_text("unchanged")
+        (self.repo / "outside-link").symlink_to(sentinel)
         recovery.make_read_only(self.repo)
+        self.assertNotEqual(sentinel.stat().st_mode & 0o200, 0)
         self.assertEqual((self.repo.stat().st_mode & 0o222), 0)
         self.assertEqual((nested.stat().st_mode & 0o222), 0)
         self.assertEqual((child.stat().st_mode & 0o222), 0)

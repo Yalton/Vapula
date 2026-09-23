@@ -332,12 +332,18 @@ def gitea(path, token, method="GET", payload=None):
 def ingest_discoveries(workspace, repo, token):
     """Create labeled Gitea issues from a worker's credential-free JSON file."""
     path = Path(workspace) / DISCOVERIES_FILE
+    if path.is_symlink():
+        # The worker owns this path; following it would let the controller
+        # read an arbitrary host file into a Gitea issue.
+        raise RuntimeError(f"invalid {DISCOVERIES_FILE}: symlink")
     if not path.is_file():
         return []
     try:
-        if path.stat().st_size > 32_768:
-            raise RuntimeError(f"invalid {DISCOVERIES_FILE}: file too large")
-        rows = json.loads(path.read_text())
+        # O_NOFOLLOW also refuses a link swapped in after the check above.
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), encoding="utf-8") as handle:
+            if os.fstat(handle.fileno()).st_size > 32_768:
+                raise RuntimeError(f"invalid {DISCOVERIES_FILE}: file too large")
+            rows = json.loads(handle.read())
     except (OSError, ValueError) as exc:
         raise RuntimeError(f"invalid {DISCOVERIES_FILE}: {exc.__class__.__name__}") from None
     if not isinstance(rows, list) or len(rows) > 20:
@@ -753,6 +759,11 @@ def merge_ready_pulls(repo, branch, bot, token):
             if reason:
                 mark_ci_wait_stuck(bead, token, reason)
             continue
+        if pull.get("mergeable") is False:
+            found = ISSUE_REF.search(pull.get("body") or "")
+            bead = index.get(f"gitea-{repo}#{int(found.group(1))}") if found else None
+            handle_unmergeable_pull(repo, pull, bead, token)
+            continue
         try:
             gitea(f"/repos/{repo}/pulls/{pull['number']}/merge", token, "POST",
                   {"Do": "merge"})
@@ -770,6 +781,42 @@ def merge_ready_pulls(repo, branch, bot, token):
             beads.close(bead["id"])
             print(f"    closed {bead['id']}; dependents unblock on the next scan")
     return merged
+
+
+def handle_unmergeable_pull(repo, pull, bead, token):
+    """Stop retrying a green pull request that conflicts with its base.
+
+    Gitea answers such a merge with 405 "Please try again later" forever.
+    A pull whose issue and bead are already closed is an orphan and is closed.
+    A live candidate is marked stuck only after the same head conflicts on two
+    scans, because Gitea also reports a pull as unmergeable while it is still
+    checking it.
+    """
+    number, sha = pull["number"], (pull.get("head") or {}).get("sha")
+    issue = pull_issue_number(pull)
+    if issue is not None and (bead is None or bead.get("status") == "closed"):
+        if (gitea(f"/repos/{repo}/issues/{issue}", token) or {}).get("state") == "closed":
+            gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST", {
+                "body": f"Closing: this pull request conflicts with its base branch and "
+                        f"issue #{issue} is already closed, so it can never be merged."})
+            gitea(f"/repos/{repo}/pulls/{number}", token, "PATCH", {"state": "closed"})
+            print(f"  {repo}!{number}: conflicts and #{issue} is closed; closed orphan pull request")
+            return
+    metadata = (bead or {}).get("metadata") or {}
+    if not bead or bead.get("status") != "in_progress" or metadata.get("phase") != PHASE_AWAITING_CI:
+        print(f"  {repo}!{number}: conflicts with its base; not merging")
+        return
+    if metadata.get("merge_conflict_sha") != sha:
+        beads.set_metadata(bead["id"], merge_conflict_sha=sha)
+        print(f"  {repo}!{number}: conflicts with its base; rechecking next scan")
+        return
+    reason = f"pull request #{number} conflicts with {(pull.get('base') or {}).get('ref')}"
+    beads.set_labels(bead["id"], [f"tier:{current_tier(bead)}", STUCK_LABEL])
+    set_phase(bead, PHASE_STUCK, stuck_reason=reason, publication_state="merge-conflict")
+    gitea(f"/repos/{metadata['repo']}/issues/{metadata['issue']}/comments", token, "POST", {
+        "body": f"Merging stopped: {reason}. Resolve the conflict on the branch, "
+                f"then remove the `{STUCK_LABEL}` label from the bead to resume."})
+    print(f"  {metadata['repo']}#{metadata['issue']}: merge conflict stuck ({reason})")
 
 
 def reconcile_merged_pulls(repo, branch, bot, token):

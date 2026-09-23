@@ -68,6 +68,19 @@ class DiscoveryIntakeTests(unittest.TestCase):
                 scan.ingest_discoveries(tmp, "acme/game", "token")
             self.assertTrue(path.exists())
 
+    def test_discovery_symlink_is_never_followed_to_a_host_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            secret = Path(tmp) / "host-secret.json"
+            secret.write_text(json.dumps([{"title": "leaked host file"}]))
+            workspace = Path(tmp) / "worker"
+            workspace.mkdir()
+            (workspace / scan.DISCOVERIES_FILE).symlink_to(secret)
+            with patch.object(scan, "gitea") as gitea, \
+                    self.assertRaisesRegex(RuntimeError, "symlink"):
+                scan.ingest_discoveries(workspace, "acme/game", "token")
+            gitea.assert_not_called()
+            self.assertTrue(secret.exists())
+
     def test_duplicate_rows_create_only_one_issue(self):
         row = {"title": "Fix latent collision bug", "body": "Found while testing", "tier": "frontier"}
         with tempfile.TemporaryDirectory() as tmp:
@@ -609,6 +622,56 @@ class MergeReadyPullsTests(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(len(merged), 1)
         close.assert_called_once_with("bead-1")
+
+    def _unmergeable(self, bead, issue_state="open"):
+        calls = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            calls.append((path, method, payload))
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [{**self._pull(), "mergeable": False}]
+            if path.endswith("/status"):
+                return {"statuses": [{"status": "success"}]}
+            if path.endswith("/merge"):
+                self.fail("an unmergeable pull request must not be merged")
+            if path.endswith("/issues/1"):
+                return {"state": issue_state}
+            return {}
+        index = {"gitea-o/r#1": bead} if bead else {}
+        with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "index_by_external_ref", return_value=index), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "set_labels") as set_labels:
+            self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t"), 0)
+        return calls, set_metadata, set_labels
+
+    def test_conflicting_orphan_pull_is_closed_once_its_issue_is_closed(self):
+        calls, _, set_labels = self._unmergeable({"id": "bead-1", "status": "closed"}, "closed")
+        self.assertIn(("/repos/o/r/pulls/1", "PATCH", {"state": "closed"}), calls)
+        set_labels.assert_not_called()
+
+    def test_conflicting_pull_with_an_open_issue_is_never_closed(self):
+        calls, _, _ = self._unmergeable({"id": "bead-1", "status": "closed"}, "open")
+        self.assertFalse([c for c in calls if c[1] == "PATCH"])
+
+    def test_first_conflict_on_a_live_candidate_only_records_the_head(self):
+        bead = {"id": "bead-1", "status": "in_progress",
+                "metadata": {"repo": "o/r", "issue": 1, "phase": scan.PHASE_AWAITING_CI}}
+        calls, set_metadata, set_labels = self._unmergeable(bead)
+        set_metadata.assert_called_once_with("bead-1", merge_conflict_sha="abc123")
+        set_labels.assert_not_called()
+        self.assertFalse([c for c in calls if c[1] != "GET"])
+
+    def test_repeated_conflict_on_the_same_head_marks_the_candidate_stuck(self):
+        bead = {"id": "bead-1", "status": "in_progress", "labels": ["tier:local"],
+                "metadata": {"repo": "o/r", "issue": 1, "phase": scan.PHASE_AWAITING_CI,
+                             "merge_conflict_sha": "abc123"}}
+        calls, set_metadata, set_labels = self._unmergeable(bead)
+        set_labels.assert_called_once_with("bead-1", ["tier:local", scan.STUCK_LABEL])
+        self.assertIn(call("bead-1", phase=scan.PHASE_STUCK,
+                           stuck_reason="pull request #1 conflicts with integration",
+                           publication_state="merge-conflict"), set_metadata.call_args_list)
+        self.assertTrue([c for c in calls if c[0] == "/repos/o/r/issues/1/comments"])
 
     def test_a_pull_with_no_checks_is_never_merged(self):
         def fake_gitea(path, token, method="GET", payload=None):

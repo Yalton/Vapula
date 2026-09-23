@@ -13,7 +13,6 @@ import shutil
 import subprocess
 import base64
 import os
-import signal
 import tempfile
 from urllib.parse import urlsplit
 from pathlib import Path
@@ -72,22 +71,6 @@ def _candidate_paths(source: Path):
                 yield current / name
 
 
-def _terminate_process_group(process: subprocess.Popen[str]) -> tuple[str, str]:
-    """Stop a timed-out verifier and every child it started, then reap it."""
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    try:
-        return process.communicate(timeout=5)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        return process.communicate()
-
-
 def _credential_env(token: str, remote_url: str) -> dict[str, str]:
     parsed = urlsplit(remote_url)
     if parsed.scheme != "https" or not parsed.netloc:
@@ -141,6 +124,28 @@ def verify(candidate: Candidate, command: str) -> Verification:
     return Verification(passed, detail)
 
 
+def _destination(trusted: Path, relative: Path) -> Path:
+    """Return *relative* in the trusted clone, refusing a symlinked ancestor.
+
+    Every write and removal goes through this, so no parent directory link can
+    redirect the controller outside its clone.
+    """
+    current = trusted
+    for part in relative.parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise RuntimeError(f"candidate path crosses a symlink: {relative}")
+    return trusted / relative
+
+
+def _link_escapes(relative: Path, target: str) -> bool:
+    """Whether a link target is absolute or leaves the checkout lexically."""
+    if os.path.isabs(target):
+        return True
+    resolved = os.path.normpath(os.path.join(os.path.dirname(relative), target))
+    return resolved == ".." or resolved.startswith("../")
+
+
 def import_candidate(worker_workdir: str | Path, workdir: str | Path, clean_url: str, branch: str,
                      *, token: str, starting_sha: str) -> Candidate | None:
     """Copy a stopped worker's files into a fresh controller-owned checkout.
@@ -148,19 +153,23 @@ def import_candidate(worker_workdir: str | Path, workdir: str | Path, clean_url:
     The worker checkout is read only as plain files; its Git configuration,
     hooks, and object database are never used.  Changes and deletions are
     derived by Git in the trusted clone at *starting_sha*, so commits the
-    worker made are imported as their resulting tree.  Symlinks and special
-    files are refused rather than followed so a worker cannot make the
-    controller read or write outside its checkout.
+    worker made are imported as their resulting tree.  Worker symlinks are
+    recreated as links and never followed, and every destination is removed
+    before it is written, so neither the worker nor a tracked symlink can make
+    the controller read or write outside its checkout.  A link pointing
+    outside the checkout is dropped when Git ignores it (a local virtualenv)
+    and otherwise refused, so it can never be published.  Special files are
+    refused.
     """
     source = Path(worker_workdir)
     if not source.is_dir():
         return None
-    directories, files = set(), set()
+    directories, files, links = set(), set(), {}
     for relative in _candidate_paths(source):
         path = source / relative
         if path.is_symlink():
-            raise RuntimeError(f"candidate contains symlink: {relative}")
-        if path.is_dir():
+            links[relative] = os.readlink(path)
+        elif path.is_dir():
             directories.add(relative)
         elif path.is_file():
             files.add(relative)
@@ -173,23 +182,37 @@ def import_candidate(worker_workdir: str | Path, workdir: str | Path, clean_url:
     tracked = _git(trusted, "ls-files", "-z").stdout.split("\0")
     for name in filter(None, tracked):
         relative = Path(name)
-        if relative in files or _worker_runtime_path(relative):
+        if relative in files or relative in links or _worker_runtime_path(relative):
             continue
-        target = trusted / relative
+        target = _destination(trusted, relative)
         if target.is_symlink() or target.is_file():
             target.unlink()
         elif target.is_dir():
             shutil.rmtree(target)
     for relative in sorted(directories):
-        target = trusted / relative
+        target = _destination(trusted, relative)
         if target.is_symlink() or target.is_file():
             target.unlink()
         target.mkdir(exist_ok=True)
-    for relative in files:
-        target = trusted / relative
-        if target.is_dir() and not target.is_symlink():
+    # Regular files first: the worker's .gitignore decides which escaping
+    # links are ignored local state.
+    for relative in [*files, *links]:
+        # A tracked symlink here would redirect the write outside the clone.
+        target = _destination(trusted, relative)
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.is_dir():
             shutil.rmtree(target)
-        shutil.copy2(source / relative, target)
+        if relative in links:
+            if _link_escapes(relative, links[relative]):
+                ignored = _git(trusted, "check-ignore", "-q", "--no-index", str(relative),
+                               check=False).returncode == 0
+                if not ignored:
+                    raise RuntimeError(f"candidate symlink points outside the checkout: {relative}")
+                continue
+            target.symlink_to(links[relative])
+        else:
+            shutil.copy2(source / relative, target, follow_symlinks=False)
     return inspect_trusted(trusted)
 
 
@@ -234,7 +257,8 @@ def make_read_only(workspace: str | Path) -> None:
     for directory, directories, files in os.walk(root):
         for name in [*directories, *files]:
             path = Path(directory) / name
-            path.chmod(path.stat().st_mode & ~0o222)
+            if not path.is_symlink():
+                path.chmod(path.stat().st_mode & ~0o222)
     root.chmod(root.stat().st_mode & ~0o222)
 
 
