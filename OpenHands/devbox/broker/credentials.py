@@ -22,49 +22,92 @@ class NeedsLogin(Exception):
     """The provider has no usable login; an operator must run broker.login."""
 
 
+class _RefreshNeeded(Exception):
+    """A usage reader asked for a refresh; status() does it single-flight instead."""
+
+
 class CredentialStore:
     def __init__(self, root: Path, http=subscription.urllib_http, clock=time.time):
         self.root, self.http, self.clock = Path(root), http, clock
         self._locks = {name: threading.Lock() for name in PROVIDERS}
         self._state = {name: "ok" for name in PROVIDERS}
+        # The credential file's identity when the state was recorded: a
+        # needs-login verdict is only kept while the file it judged is unchanged.
+        self._seen = {name: None for name in PROVIDERS}
 
     def home(self, provider: str) -> Path:
         return self.root / provider
 
+    def _path(self, provider: str) -> Path:
+        return self.home(provider) / FILES[provider]
+
+    def _signature(self, provider: str):
+        try:
+            stat = self._path(provider).stat()
+        except OSError:
+            return None
+        return (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+
+    def _mark(self, provider: str, state: str) -> None:
+        self._state[provider] = state
+        self._seen[provider] = self._signature(provider)
+
     def state(self, provider: str) -> str:
-        if not (self.home(provider) / FILES[provider]).is_file():
+        if not self._path(provider).is_file():
             return "needs-login"
+        # A fresh broker.login (or any other rewrite) supersedes a stale verdict.
+        if self._state[provider] == "needs-login" and self._signature(provider) != self._seen[provider]:
+            return "ok"
         return self._state[provider]
 
     def _read(self, provider: str) -> dict:
         try:
-            return json.loads((self.home(provider) / FILES[provider]).read_text())
-        except FileNotFoundError:
-            self._state[provider] = "needs-login"
-            raise NeedsLogin(provider) from None
+            return json.loads(self._path(provider).read_text())
         except (OSError, ValueError):
-            self._state[provider] = "needs-login"
+            self._mark(provider, "needs-login")
             raise NeedsLogin(provider) from None
+
+    def _access_token(self, provider: str):
+        data = self._read(provider)
+        if provider == "claude":
+            return (data.get("claudeAiOauth") or {}).get("accessToken")
+        return (data.get("tokens") or {}).get("access_token")
 
     def _claude_expiring(self) -> bool:
         oauth = self._read("claude").get("claudeAiOauth") or {}
         return float(oauth.get("expiresAt") or 0) / 1000 - self.clock() < subscription.EXPIRY_BUFFER_S
 
+    def _needs_refresh(self, provider: str) -> bool:
+        if provider == "claude":
+            return self._claude_expiring()
+        refreshed = subscription._parse_rfc3339(self._read("codex").get("last_refresh"))
+        return refreshed is None or self.clock() - refreshed > subscription.CODEX_STALE_S
+
+    def _refresh_once(self, provider: str, stale_token=None) -> None:
+        """Refresh single-flight: skip it if another thread already did."""
+        with self._locks[provider]:
+            if stale_token is None:
+                if not self._needs_refresh(provider):
+                    return
+            elif self._access_token(provider) != stale_token:
+                return
+            self._refresh_locked(provider)
+
     def headers(self, provider: str) -> dict[str, str]:
         if provider == "claude":
             if self._claude_expiring():
-                with self._locks["claude"]:
-                    if self._claude_expiring():  # another thread may have refreshed
-                        self._refresh_locked("claude")
+                self._refresh_once("claude")
             oauth = self._read("claude").get("claudeAiOauth") or {}
             if not oauth.get("accessToken"):
-                self._state["claude"] = "needs-login"
+                self._mark("claude", "needs-login")
                 raise NeedsLogin("claude")
+            self._mark("claude", "ok")
             return {"Authorization": f"Bearer {oauth['accessToken']}"}
         tokens = self._read("codex").get("tokens") or {}
         if not tokens.get("access_token"):
-            self._state["codex"] = "needs-login"
+            self._mark("codex", "needs-login")
             raise NeedsLogin("codex")
+        self._mark("codex", "ok")
         return {"Authorization": f"Bearer {tokens['access_token']}",
                 "ChatGPT-Account-Id": tokens.get("account_id") or ""}
 
@@ -76,31 +119,71 @@ class CredentialStore:
         refresh = subscription.refresh_claude if provider == "claude" else subscription.refresh_codex
         try:
             refresh(self.home(provider), self.http, self.clock())
-        except subscription.PollError:
-            self._state[provider] = "needs-login"
-            raise NeedsLogin(provider) from None
-        self._state[provider] = "ok"
+        except subscription.CredentialMissing as exc:
+            # The token endpoint rejected the login (400/401) or the file is
+            # unusable: only an operator can fix that.
+            self._mark(provider, "needs-login")
+            raise NeedsLogin(subscription.redact(exc)) from None
+        except subscription.PollError as exc:
+            # A 5xx/429 is transient; the next call tries again.
+            self._mark(provider, "error")
+            raise NeedsLogin(subscription.redact(exc)) from None
+        self._mark(provider, "ok")
+
+    def _window(self, provider: str):
+        """Read usage without holding the provider lock across HTTP calls.
+
+        Any refresh the read needs goes through the same single-flight path
+        as headers(); the usage request itself runs unlocked.
+        """
+        reader = subscription.claude_window if provider == "claude" else subscription.codex_window
+        token_urls = {subscription.CLAUDE_TOKEN_URL, subscription.CODEX_TOKEN_URL}
+
+        def http(method, url, headers, body):
+            if url in token_urls:
+                raise _RefreshNeeded()
+            return self.http(method, url, headers, body)
+
+        if self._needs_refresh(provider):
+            self._refresh_once(provider)
+        before = self._access_token(provider)
+        try:
+            return reader(self.home(provider), http, self.clock())
+        except _RefreshNeeded:
+            self._refresh_once(provider, stale_token=before)
+        try:
+            return reader(self.home(provider), http, self.clock())
+        except _RefreshNeeded:
+            raise subscription.PollError("usage endpoint rejected a freshly refreshed token") from None
 
     def status(self) -> dict:
         report = {}
         for provider in PROVIDERS:
-            if self.state(provider) == "needs-login":
+            if not self._path(provider).is_file():
+                self._mark(provider, "needs-login")
                 report[provider] = {"state": "needs-login", "window": None, "detail": "no usable login"}
                 continue
-            reader = subscription.claude_window if provider == "claude" else subscription.codex_window
             try:
-                with self._locks[provider]:
-                    window = reader(self.home(provider), self.http, self.clock())
+                window = self._window(provider)
             except subscription.CredentialMissing as exc:
-                detail = subscription.redact(exc)
-                self._state[provider] = "needs-login"
-                report[provider] = {"state": "needs-login", "window": None, "detail": detail}
+                self._mark(provider, "needs-login")
+                report[provider] = {"state": "needs-login", "window": None,
+                                    "detail": subscription.redact(exc)}
+                continue
+            except NeedsLogin as exc:
+                # _refresh_locked/_read already recorded needs-login or error.
+                report[provider] = {"state": self._state[provider], "window": None,
+                                    "detail": subscription.redact(exc)}
                 continue
             except subscription.PollError as exc:
-                detail = subscription.redact(exc)
-                self._state[provider] = "error"
-                report[provider] = {"state": "error", "window": None, "detail": detail}
+                self._mark(provider, "error")
+                report[provider] = {"state": "error", "window": None, "detail": subscription.redact(exc)}
                 continue
-            self._state[provider] = "ok"
+            except Exception as exc:  # noqa: BLE001 - a network error must not kill the reply
+                self._mark(provider, "error")
+                report[provider] = {"state": "error", "window": None,
+                                    "detail": f"{exc.__class__.__name__}: {subscription.redact(exc)}"}
+                continue
+            self._mark(provider, "ok")
             report[provider] = {"state": "ok", "window": window, "detail": ""}
         return report

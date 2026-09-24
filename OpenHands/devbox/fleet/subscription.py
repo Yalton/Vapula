@@ -80,8 +80,11 @@ def write_json_atomically(path, data):
 
 def _post_json(http, url, payload):
     status, body = http("POST", url, {"Content-Type": "application/json"}, json.dumps(payload).encode())
-    if status != 200:
+    if status in (400, 401):
+        # The vendor rejected the refresh token: only a new login fixes that.
         raise CredentialMissing(f"token endpoint returned {status}")
+    if status != 200:
+        raise PollError(f"token endpoint returned {status}")
     return _json(body)
 
 

@@ -170,6 +170,15 @@ class CredentialMissingTests(unittest.TestCase):
             with self.assertRaises(subscription.CredentialMissing):
                 subscription.refresh_claude(Path(home), lambda *args: (400, b"{}"), 1000.0)
 
+    def test_only_a_rejected_refresh_token_is_credential_missing(self):
+        for status, missing in ((400, True), (401, True), (429, False), (500, False), (503, False)):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as home:
+                (Path(home) / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+                    "accessToken": "a", "refreshToken": "r", "expiresAt": 0}}))
+                with self.assertRaises(subscription.PollError) as caught:
+                    subscription.refresh_claude(Path(home), lambda *args: (status, b"{}"), 1000.0)
+                self.assertEqual(isinstance(caught.exception, subscription.CredentialMissing), missing)
+
     def test_usage_endpoint_failure_is_a_poll_error_but_not_credential_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
             http = FakeHttp({("GET", subscription.CLAUDE_USAGE_URL): (500, {})})
