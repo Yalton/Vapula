@@ -54,21 +54,22 @@ class LoginTests(unittest.TestCase):
 
     def test_main_warns_if_throwaway_home_not_fully_removed(self):
         broker_home = Path(self.tempdir.name) / "broker"
+        scratch_path = None
 
         def subprocess_side_effect(*args, **kwargs):
             # Extract scratch path from docker command args
             # The mount arg looks like: type=bind,src=/path/to/scratch,dst=/home/openhands
+            nonlocal scratch_path
             cmd = args[0]
-            scratch = None
             for arg in cmd:
                 if arg.startswith("type=bind,src="):
                     scratch_str = arg.split("src=")[1].split(",")[0]
-                    scratch = Path(scratch_str)
+                    scratch_path = Path(scratch_str)
                     break
-            if scratch:
+            if scratch_path:
                 # Create valid credential in scratch dir (simulating vendor CLI login)
-                (scratch / ".claude").mkdir(parents=True, exist_ok=True)
-                (scratch / ".claude" / ".credentials.json").write_text(json.dumps(
+                (scratch_path / ".claude").mkdir(parents=True, exist_ok=True)
+                (scratch_path / ".claude" / ".credentials.json").write_text(json.dumps(
                     {"claudeAiOauth": {"accessToken": "a", "refreshToken": "r", "expiresAt": 1}}))
 
         stderr_capture = io.StringIO()
@@ -79,9 +80,10 @@ class LoginTests(unittest.TestCase):
                         result = login.main(["claude"])
 
         # Verify scratch dir wasn't actually removed (rmtree was mocked), so warning should appear
+        self.assertIsNotNone(scratch_path, "subprocess mock should have captured scratch path")
         stderr = stderr_capture.getvalue()
-        self.assertIn("warning: could not fully remove", stderr)
-        self.assertIn("it may hold login state", stderr)
+        expected_warning = f"warning: could not fully remove {scratch_path}; delete it by hand (it may hold login state)\n"
+        self.assertIn(expected_warning, stderr)
         self.assertEqual(result, 0)
         # Verify credential was stored
         cred_file = broker_home / "credentials" / "claude" / ".credentials.json"
