@@ -90,5 +90,22 @@ class LoginTests(unittest.TestCase):
         self.assertTrue(cred_file.exists())
 
 
+    def test_main_creates_the_vendor_config_dir_before_the_cli_runs(self):
+        # Codex refuses to start when CODEX_HOME does not exist yet.
+        broker_home = Path(self.tempdir.name) / "broker"
+        seen = {}
+
+        def fake_run(cmd, **kwargs):
+            scratch = Path(next(a for a in cmd if a.startswith("type=bind,src=")).split("src=")[1].split(",")[0])
+            seen["exists"] = (scratch / ".codex").is_dir()
+            (scratch / ".codex" / "auth.json").write_text(json.dumps(
+                {"tokens": {"access_token": "a", "refresh_token": "r"}}))
+
+        with mock.patch.dict(os.environ, {"FLEET_BROKER_HOME": str(broker_home)}), \
+                mock.patch("broker.login.subprocess.run", side_effect=fake_run):
+            self.assertEqual(login.main(["codex"]), 0)
+        self.assertTrue(seen["exists"])
+        self.assertTrue((broker_home / "credentials" / "codex" / "auth.json").is_file())
+
 if __name__ == "__main__":
     unittest.main()

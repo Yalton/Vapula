@@ -73,6 +73,9 @@ def main(argv: list[str]) -> int:
     try:
         if provider == "claude":
             print("In the Claude session: run /login, finish it in your browser, then /exit.")
+        # The vendor CLI expects its config dir to exist; Codex refuses to
+        # start when CODEX_HOME is missing.
+        (scratch / SOURCES[provider].parent).mkdir(mode=0o700)
         subprocess.run(command(provider, scratch, image), check=False)
         target = install(provider, scratch, home / "credentials")
     finally:
