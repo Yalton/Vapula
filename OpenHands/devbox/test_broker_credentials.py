@@ -1,0 +1,101 @@
+"""Credential store tests for the fleet credential broker."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from broker import credentials
+from fleet import subscription
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.root = Path(self.tempdir.name)
+        self.calls = []
+
+    def claude(self, expires_at_ms):
+        home = self.root / "claude"
+        home.mkdir(exist_ok=True)
+        (home / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "real-access", "refreshToken": "real-refresh", "expiresAt": expires_at_ms}}))
+
+    def codex(self):
+        home = self.root / "codex"
+        home.mkdir(exist_ok=True)
+        (home / "auth.json").write_text(json.dumps({"tokens": {
+            "access_token": "codex-access", "refresh_token": "codex-refresh", "account_id": "acct"},
+            "last_refresh": "2026-09-23T00:00:00.000000Z"}))
+
+    def store(self, http=None):
+        def default(method, url, headers, body):
+            self.calls.append(url)
+            time.sleep(0.05)
+            return 200, json.dumps({"access_token": "fresh-access", "refresh_token": "fresh-refresh",
+                                    "expires_in": 3600}).encode()
+        return credentials.CredentialStore(self.root, http=http or default, clock=lambda: 1000.0)
+
+    def test_claude_headers_use_the_stored_token(self):
+        self.claude(10_000_000)
+        self.assertEqual(self.store().headers("claude"), {"Authorization": "Bearer real-access"})
+
+    def test_codex_headers_include_the_account(self):
+        self.codex()
+        self.assertEqual(self.store().headers("codex"),
+                         {"Authorization": "Bearer codex-access", "ChatGPT-Account-Id": "acct"})
+
+    def test_missing_credentials_need_login(self):
+        store = self.store()
+        with self.assertRaises(credentials.NeedsLogin):
+            store.headers("claude")
+        self.assertEqual(store.state("claude"), "needs-login")
+
+    def test_expiring_claude_token_is_refreshed_once_under_concurrency(self):
+        self.claude(1_000_000)  # expires at t=1000s, inside the buffer
+        store = self.store()
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(store.headers("claude"))) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(self.calls, [subscription.CLAUDE_TOKEN_URL])
+        self.assertEqual({r["Authorization"] for r in results}, {"Bearer fresh-access"})
+
+    def test_failed_refresh_needs_login_and_keeps_the_file(self):
+        self.claude(1_000_000)
+        path = self.root / "claude" / ".credentials.json"
+        before = path.read_text()
+        store = self.store(http=lambda *args: (400, b"{}"))
+        with self.assertRaises(credentials.NeedsLogin):
+            store.headers("claude")
+        self.assertEqual(store.state("claude"), "needs-login")
+        self.assertEqual(path.read_text(), before)
+
+    def test_status_reports_windows_and_login_state(self):
+        self.claude(10_000_000)
+        def http(method, url, headers, body):
+            return 200, json.dumps({"five_hour": {"utilization": 12}, "seven_day": {"utilization": 34}}).encode()
+        status = self.store(http=http).status()
+        self.assertEqual(status["claude"], {"state": "ok", "window": {"five_hour": 12.0, "seven_day": 34.0},
+                                            "detail": ""})
+        self.assertEqual(status["codex"]["state"], "needs-login")
+        self.assertIsNone(status["codex"]["window"])
+
+    def test_status_detail_never_contains_a_token(self):
+        self.claude(10_000_000)
+        status = self.store(http=lambda *args: (500, b"Bearer real-access")).status()
+        self.assertEqual(status["claude"]["state"], "error")
+        self.assertNotIn("real-access", json.dumps(status))
+
+
+if __name__ == "__main__":
+    unittest.main()
