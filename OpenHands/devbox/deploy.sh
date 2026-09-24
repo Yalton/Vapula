@@ -15,14 +15,17 @@ files=("agent-fleet-scan.py")
 while IFS= read -r module; do
   files+=("${module#"$SRC"/}")
 done < <(find "$SRC/fleet" -name '*.py' -type f | sort)
+while IFS= read -r module; do
+  files+=("${module#"$SRC"/}")
+done < <(find "$SRC/broker" -name '*.py' -type f | sort)
 
 echo "staging to ${HOST}"
 tar -C "$SRC" -cf - "${files[@]}" | ssh "$HOST" "cat > /tmp/fleet-deploy.tar"
 
-ssh "$HOST" "sudo mkdir -p ${DEST}/fleet \
+ssh "$HOST" "sudo mkdir -p ${DEST}/fleet ${DEST}/broker \
 && sudo tar -C ${DEST} -xf /tmp/fleet-deploy.tar \
 && rm -f /tmp/fleet-deploy.tar \
-&& sudo chown -R yalt:yalt ${DEST}/agent-fleet-scan.py ${DEST}/fleet \
+&& sudo chown -R yalt:yalt ${DEST}/agent-fleet-scan.py ${DEST}/fleet ${DEST}/broker \
 && sudo chmod 755 ${DEST}/agent-fleet-scan.py"
 
 # Seed host-owned Beads state once.  Canvas's copy is retained unchanged for
@@ -66,4 +69,18 @@ ssh "$HOST" "install -m 0644 /tmp/agent-fleet-scan.service \$HOME/.config/system
   && rm -f /tmp/agent-fleet-scan.service /tmp/agent-fleet-scan.timer \
   && systemctl --user daemon-reload \
   && systemctl --user enable --now agent-fleet-scan.timer"
+
+# Workers must run the pinned image the controller was tested against.
+tar -C "$SRC" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar -C /tmp -xf - \
+  && image=\$(docker build -q -t fleet-worker:latest /tmp/worker-image) \
+  && rm -rf /tmp/worker-image \
+  && umask 077 && mkdir -p \$HOME/.config/agent-fleet \
+  && echo FLEET_AGENT_IMAGE=\$image > \$HOME/.config/agent-fleet/worker-image.env"
+
+scp "$SRC/fleet-broker.service" "$HOST:/tmp/fleet-broker.service"
+ssh "$HOST" "install -m 0644 /tmp/fleet-broker.service \$HOME/.config/systemd/user/fleet-broker.service \
+  && rm -f /tmp/fleet-broker.service \
+  && systemctl --user daemon-reload \
+  && systemctl --user enable fleet-broker.service \
+  && systemctl --user restart fleet-broker.service"
 echo "deploy OK"
