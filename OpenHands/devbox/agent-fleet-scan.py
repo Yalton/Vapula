@@ -40,7 +40,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import beads, isolation, merge, project, recovery, subscription, sync, usage
+from fleet import beads, broker_client, isolation, merge, project, recovery, subscription, sync, usage
 
 # Configuration comes from the environment when present, so the same script runs
 # unchanged as a host systemd timer and inside an automation sandbox, where
@@ -147,8 +147,6 @@ HEADROOM_STATS = os.environ.get("HEADROOM_STATS_URL", "http://172.17.0.1:8787/st
 ON_UNKNOWN_USAGE = os.environ.get("FLEET_ON_UNKNOWN_USAGE", "allow-once")
 
 # OAuth homes mounted into the Canvas container; scanner and ACP agents share uid.
-CLAUDE_HOME = Path(os.environ.get("FLEET_CLAUDE_HOME", "/home/openhands/.claude"))
-CODEX_HOME = Path(os.environ.get("FLEET_CODEX_HOME", "/home/openhands/.codex"))
 
 
 def _default_state_dir():
@@ -923,14 +921,57 @@ ISOLATED_WORKDIR = "/workspace"
 
 
 def isolated_worker_payload(prompt, tier, used, max_iterations):
-    """Build the uncredentialed request accepted by a disposable local worker."""
-    if tier in {"claude", "codex", "frontier"}:
-        raise RuntimeError(f"tier:{tier} is unavailable until a credential broker is proven")
+    """Build the request accepted by a disposable worker.
+
+    Claude and Codex workers hold no credential: start_isolated gives them a
+    broker grant instead. ``frontier`` must be resolved to a provider first.
+    """
+    if tier == "frontier":
+        raise RuntimeError("tier:frontier must be resolved to a provider before launch")
     return {
         "max_iterations": max_iterations,
         "agent_settings": agent_settings(tier, used),
         "initial_message": {"role": "user", "content": [{"type": "text", "text": prompt}], "run": False},
     }
+
+
+def start_isolated(workdir, prompt, tier, used, max_iterations, settings):
+    """Launch one worker, minting a broker grant first for subscription tiers.
+
+    No grant, no launch: a broker that is down or logged out fails the frontier
+    attempt closed. A failed launch revokes its grant immediately.
+    """
+    body = isolated_worker_payload(prompt, tier, used, max_iterations)
+    if tier not in usage.PROVIDERS:
+        return isolation.start_worker(workdir, body)
+    name = isolation.new_worker_name()
+    token = broker_client.register(name, tier, settings["broker_budget"],
+                                   settings["broker_deadline_seconds"])
+    try:
+        return isolation.start_worker(workdir, body, name=name,
+                                      env=broker_client.worker_env(tier, token))
+    except BaseException as exc:
+        try:
+            broker_client.revoke(name)
+        except (broker_client.BrokerUnavailable, RuntimeError):
+            pass
+        # A failed `docker run` renders its argv, which carries the token.
+        if token in str(exc):
+            raise RuntimeError(str(exc).replace(token, "[redacted]")) from None
+        raise
+
+
+def stop_and_revoke(bead, worker):
+    """Stop a worker and end its broker grant, recording what it spent."""
+    isolation.stop_worker(worker.container)
+    try:
+        spent = broker_client.revoke(worker.container)
+    except (broker_client.BrokerUnavailable, RuntimeError) as exc:
+        # A down broker holds no grants; its usage record stays on disk.
+        print(f"  broker: could not revoke {worker.container} ({exc})", file=sys.stderr)
+        return
+    if spent and spent.get("requests"):
+        beads.set_metadata(bead["id"], broker_usage=spent)
 
 
 def reconcile(token, key):
@@ -972,7 +1013,7 @@ def reconcile(token, key):
             status = isolation.terminal_status(worker)
             if not status:
                 continue  # running, or ambiguous: never duplicate work
-            isolation.stop_worker(worker.container)
+            stop_and_revoke(bead, worker)
             tier = current_tier(bead)
             attempts = int((bead.get("metadata") or {}).get(attempts_key(tier)) or 0) + 1
             beads.set_metadata(bead["id"], **{attempts_key(tier): attempts})
@@ -1371,7 +1412,7 @@ def finalize_terminal_candidate(bead, token, key):
     status = isolation.terminal_status(worker)
     if not status:
         return True
-    isolation.stop_worker(worker.container)
+    stop_and_revoke(bead, worker)
     try:
         discovered = ingest_discoveries(workspace, metadata["repo"], token)
         if discovered:
@@ -1468,11 +1509,16 @@ Controller verification failed with:
 {metadata.get('recovery_result', '')[-2000:]}
 Fix that exact defect, then run: {settings['verify_command']}
 Report the result. The controller will verify and publish the existing candidate."""
-    body = isolated_worker_payload(prompt, current_tier(bead), None, 40)
+    # Resolve frontier exactly as spawn does: a worker launches as one provider.
+    tier = current_tier(bead)
+    used = None
+    if tier == "frontier":
+        used = provider_usage()
+        tier = usage.choose_provider(used) or "local"
     set_phase(bead, PHASE_REPAIR_PREPARING,
               repair_attempts=int(metadata.get("repair_attempts") or 0) + 1,
               publication_state="repair-preparing")
-    worker = isolation.start_worker(workspace, body)
+    worker = start_isolated(workspace, prompt, tier, used, 40, settings)
     set_phase(bead, PHASE_REPAIR_PREPARED, original_conversation_id=metadata.get("conversation_id"),
               **isolation.metadata(worker, "repair_conversation_id"), publication_state="repair-prepared")
     set_phase(bead, PHASE_RUNNING, publication_state="repair-running")
@@ -1579,8 +1625,9 @@ def spawn_ci_fix(repo, pr, status, bot, token, key, dry_run, *, tier="local", at
         branch=branch, base=base, checks=checks, urls=urls, workdir=ISOLATED_WORKDIR,
         bot=bot, marker=CI_MARKER,
     )
-    body = isolated_worker_payload(prompt, resolved_tier, used, CI_FIX_MAX_ITERATIONS)
-    return isolation.start_worker(workdir, body), workdir, starting_sha
+    settings = project_settings(repo, token)
+    return (start_isolated(workdir, prompt, resolved_tier, used, CI_FIX_MAX_ITERATIONS, settings),
+            workdir, starting_sha)
 
 
 def enrolled_repos():
@@ -1623,27 +1670,27 @@ def _legacy_provider_usage():
 
 
 def provider_usage():
-    """Each provider's measured windows, or ``None`` when unmeasured."""
-    used = subscription.poll(CLAUDE_HOME, CODEX_HOME)
+    """Each provider's measured windows, or ``None`` when unmeasured.
+
+    The broker is the only holder of the subscription logins, so it is the
+    only thing that can measure them. A broker that is down or logged out
+    leaves that provider with no capacity, which keeps frontier work queued.
+    """
+    try:
+        providers = broker_client.status()
+    except broker_client.BrokerUnavailable as exc:
+        print(f"broker: unavailable ({exc}); frontier tiers have no capacity")
+        providers = {}
+    used = {}
+    for name in usage.PROVIDERS:
+        entry = providers.get(name) or {}
+        used[name] = entry.get("window") if entry.get("state") == "ok" else None
+        if entry.get("state") == "needs-login":
+            print(f"broker: {name} needs login (run: python3 -m broker.login {name})")
+        elif entry and entry.get("state") != "ok":
+            print(f"broker: {name} unavailable ({entry.get('detail')})")
     print(subscription.summary(used))
     return used
-
-
-def tier_secrets(tier):
-    """Environment a tier's agent needs, beyond the Gitea token.
-
-    Canvas exposes conversation secrets to the agent as environment variables,
-    so this is how the ACP adapters are pointed at Headroom rather than straight
-    at the vendor. Without it no subscription traffic is ever observed and the
-    usage-based routing has nothing to route on.
-    """
-    if tier == "claude":
-        return {"ANTHROPIC_BASE_URL": {"kind": "StaticSecret", "value": HEADROOM_BASE,
-                                       "description": "route claude through headroom"}}
-    if tier == "codex":
-        return {"OPENAI_BASE_URL": {"kind": "StaticSecret", "value": HEADROOM_OPENAI_BASE,
-                                    "description": "route codex through headroom"}}
-    return {}
 
 
 def agent_settings(tier, used=None):
@@ -1659,12 +1706,13 @@ def agent_settings(tier, used=None):
     if tier == "frontier":
         tier = usage.choose_provider(used or {}) or "local"
     if tier == "claude":
-        return {"agent_kind": "acp", "acp_server": "claude-code",
+        return {"agent_kind": "acp", "acp_server": "claude-code", "acp_command": ["claude-agent-acp"],
                 "acp_model": "opus", "acp_prompt_timeout": 1800.0,
                 "acp_startup_timeout": 90.0}
     if tier == "codex":
-        return {"agent_kind": "acp", "acp_server": "codex",
-                "acp_model": "gpt-5.2-codex", "acp_prompt_timeout": 1800.0,
+        # ChatGPT-plan accounts reject the older *-codex models (probe, 2026-09-23).
+        return {"agent_kind": "acp", "acp_server": "codex", "acp_command": ["codex-acp"],
+                "acp_model": "gpt-5.6-terra", "acp_prompt_timeout": 1800.0,
                 "acp_startup_timeout": 90.0}
     return {
         "agent_kind": "openhands",
@@ -1735,8 +1783,7 @@ def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local", used=N
     if resolved_tier in usage.PROVIDERS and (used or {}).get(resolved_tier) is None:
         # Direct polling has no blind-run bootstrap.
         pass
-    body = isolated_worker_payload(prompt, resolved_tier, used, 100)
-    return isolation.start_worker(workdir, body), workdir, starting_sha
+    return start_isolated(workdir, prompt, resolved_tier, used, 100, settings), workdir, starting_sha
 
 
 @contextmanager

@@ -15,12 +15,14 @@ SPEC.loader.exec_module(scan)
 
 
 class ScannerUsageGateTests(unittest.TestCase):
-    def test_provider_usage_polls_mounted_homes_and_prints_summary(self):
+    def test_provider_usage_asks_the_broker_and_prints_summary(self):
         snapshot = {"claude": {"five_hour": 12.0, "seven_day": 41.0}, "codex": None}
+        status = {"claude": {"state": "ok", "window": snapshot["claude"], "detail": ""},
+                  "codex": {"state": "ok", "window": None, "detail": ""}}
         lines = []
-        with patch.object(scan.subscription, "poll", return_value=snapshot) as poll, patch("builtins.print", side_effect=lambda *parts, **kwargs: lines.append(" ".join(map(str, parts)))):
+        with patch.object(scan.broker_client, "status", return_value=status) as broker, patch("builtins.print", side_effect=lambda *parts, **kwargs: lines.append(" ".join(map(str, parts)))):
             self.assertEqual(scan.provider_usage(), snapshot)
-        poll.assert_called_once_with(scan.CLAUDE_HOME, scan.CODEX_HOME)
+        broker.assert_called_once_with()
         self.assertEqual(lines, ["usage: claude 5h 12% / 7d 41%; codex unknown"])
 
     def test_frontier_tier_is_terminal_outside_ladder_and_claude_is_opus(self):
@@ -38,10 +40,16 @@ class ScannerUsageGateTests(unittest.TestCase):
             self.assertEqual(scan.ensure_tier_labels("o/r", "token"), 2)
         self.assertEqual({item["name"] for item in created}, {"tier:claude", "tier:frontier"})
 
-    def test_frontier_ci_fix_is_rejected_without_a_credential_broker(self):
+    def test_frontier_ci_fix_launches_the_resolved_provider_with_a_broker_grant(self):
         pull = {"number": 7, "head": {"ref": "fix/issue-7", "sha": "abc"}, "base": {"ref": "integration"}}
         status = {"statuses": []}
-        with patch.object(scan, "prepare_worker_workspace", return_value=(None, "abc")):
-            with self.assertRaisesRegex(RuntimeError, "credential broker"):
-                scan.spawn_ci_fix("o/r", pull, status, "bot", "token", "key", False, tier="frontier", attempt=1,
-                                  used={"claude": {"five_hour": 1, "seven_day": 1}, "codex": {"five_hour": 1, "seven_day": 50}})
+        settings = {"broker_budget": 1000, "broker_deadline_seconds": 60}
+        with patch.object(scan, "prepare_worker_workspace", return_value=(None, "abc")), \
+                patch.object(scan, "project_settings", return_value=settings), \
+                patch.object(scan.broker_client, "register", return_value="grant-token") as register, \
+                patch.object(scan.isolation, "start_worker", return_value="worker") as start:
+            scan.spawn_ci_fix("o/r", pull, status, "bot", "token", "key", False, tier="frontier", attempt=1,
+                              used={"claude": {"five_hour": 1, "seven_day": 1}, "codex": {"five_hour": 1, "seven_day": 50}})
+        self.assertEqual(register.call_args.args[1:], ("claude", 1000, 60))
+        self.assertEqual(start.call_args.args[1]["agent_settings"]["acp_server"], "claude-code")
+        self.assertEqual(start.call_args.kwargs["env"]["ANTHROPIC_AUTH_TOKEN"], "grant-token")
