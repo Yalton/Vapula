@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import http.server
 import json
+import math
 import socket
 import struct
 import sys
@@ -43,6 +44,10 @@ class ProxyTests(unittest.TestCase):
     def setUp(self):
         self.seen = []
         self.upstream_status = [200]
+        # When set, (payload, content_type) overrides the default STREAM /
+        # error-JSON response on a 200 -- used by tests that need a specific
+        # non-streaming upstream body (e.g. a count_tokens reply).
+        self.upstream_response = None
         test = self
 
         class Upstream(http.server.BaseHTTPRequestHandler):
@@ -52,9 +57,13 @@ class ProxyTests(unittest.TestCase):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 test.seen.append((self.path, dict(self.headers), body))
                 status = test.upstream_status.pop(0) if len(test.upstream_status) > 1 else test.upstream_status[0]
-                payload = STREAM if status == 200 else b'{"error":"upstream"}'
+                if test.upstream_response is not None and status == 200:
+                    payload, content_type = test.upstream_response
+                else:
+                    payload = STREAM if status == 200 else b'{"error":"upstream"}'
+                    content_type = "text/event-stream" if status == 200 else "application/json"
                 self.send_response(status)
-                self.send_header("Content-Type", "text/event-stream" if status == 200 else "application/json")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
@@ -176,6 +185,35 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(self.request()[0], 502)
         usage = self.table.revoke(WORKER)
         self.assertEqual((usage.get("input_tokens", 0), usage.get("output_tokens", 0)), (0, 0))
+
+    # -- Fix round 2: count_tokens must never be charged ---------------------
+
+    def test_count_tokens_request_is_never_charged(self):
+        # count_tokens is free at the vendor. A large body must not be
+        # charged against the input-floor estimate, and an upstream reply
+        # with a bare "input_tokens" key (no "usage" object -- the real
+        # count_tokens response shape) must not be treated as truncated
+        # either.
+        self.upstream_response = (json.dumps({"input_tokens": 100000}).encode(), "application/json")
+        body = {"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "x" * (400 * 1024)}]}
+        status, response_body = self.request(path="/v1/messages/count_tokens", body=body)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(response_body), {"input_tokens": 100000})
+        grant = self.table.check(self.token)
+        self.assertEqual((grant.input_tokens, grant.output_tokens), (0, 0))
+        self.assertEqual(grant.requests, 1)
+        self.assertEqual(self.table.revoke(WORKER)["requests"], 1)
+
+    def test_messages_without_usage_still_charges_the_input_floor(self):
+        # Guards against the count_tokens exemption widening by accident:
+        # an ordinary /v1/messages response that never reports usage must
+        # still be charged the request-body input floor.
+        self.upstream_response = (b'{"id":"msg_1"}', "application/json")
+        payload = {"model": "claude-opus-5-5", "max_tokens": 64}
+        status, _ = self.request(body=payload)
+        self.assertEqual(status, 200)
+        expected_floor = math.ceil(len(json.dumps(payload).encode()) / 4)
+        self.assertEqual(self.table.revoke(WORKER)["input_tokens"], expected_floor)
 
     def test_budget_exhaustion_refuses_the_next_request(self):
         self.table.charge(self.table.check(self.token), 995, 0)

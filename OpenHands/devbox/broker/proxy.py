@@ -21,6 +21,10 @@ ROUTES = {
     "claude": {("POST", "/v1/messages"), ("POST", "/v1/messages/count_tokens")},
     "codex": {("POST", "/v1/responses")},
 }
+# count_tokens is free at the vendor: metering and charging are skipped for
+# it entirely (see _handle), rather than relying on the meter to compute a
+# zero charge.
+COUNT_TOKENS_PATH = "/v1/messages/count_tokens"
 MODEL_PREFIXES = {
     "claude": ("claude-opus-", "claude-sonnet-", "claude-haiku-"),
     "codex": ("gpt-5",),
@@ -164,7 +168,11 @@ def make_handler(grants, credentials, upstream: str, log=print):
                 status = response.status
                 ok = 200 <= status < 300
                 streaming = "text/event-stream" in (response.getheader("Content-Type") or "")
-                meter = Meter(provider, streaming, Meter.max_tokens_from(provider, parsed), len(body))
+                # count_tokens is free: no Meter is built and nothing is ever
+                # charged for it, but everything else (admission, header
+                # swap, streaming, the request count) proceeds as normal.
+                free = parts.path == COUNT_TOKENS_PATH
+                meter = None if free else Meter(provider, streaming, Meter.max_tokens_from(provider, parsed), len(body))
                 charged_already = client_gone = False
                 # Header sending and body streaming both live inside this
                 # try/finally: a client that disconnects the instant upstream
@@ -187,7 +195,7 @@ def make_handler(grants, credentials, upstream: str, log=print):
                         client_gone = True
                     drained, drain_deadline = 0, None
                     while not (client_gone and not ok) and (chunk := response.read1(65536)):
-                        if ok:
+                        if ok and meter is not None:
                             meter.feed(chunk)
                         if not client_gone:
                             try:
@@ -201,7 +209,7 @@ def make_handler(grants, credentials, upstream: str, log=print):
                             drain_deadline = time.monotonic() + UPSTREAM_TIMEOUT
                         if drained >= DRAIN_LIMIT or time.monotonic() >= drain_deadline:
                             break
-                    if ok:
+                    if ok and meter is not None:
                         charged = meter.finish()
                         # Flagged before charging: a raise from charge() must
                         # not let the finally below charge a second time.
@@ -215,7 +223,7 @@ def make_handler(grants, credentials, upstream: str, log=print):
                     if client_gone:
                         self.close_connection = True
                     connection.close()
-                    if ok and not charged_already:
+                    if ok and meter is not None and not charged_already:
                         charged = meter.finish()
                         grants.charge(grant, *charged)
             finally:
