@@ -30,8 +30,12 @@ def call(request: dict, socket_path: Path | None = None, timeout: float = 10) ->
             reply = json.loads(client.makefile().readline() or "null")
     except (OSError, ValueError) as exc:
         raise BrokerUnavailable(f"{exc.__class__.__name__}: {exc}") from None
+    if not reply:
+        # The connection closed without an answer: the broker is not serving.
+        raise BrokerUnavailable("broker returned no reply")
     if not isinstance(reply, dict) or not reply.get("ok"):
-        raise RuntimeError((reply or {}).get("error") or "broker returned no reply")
+        raise RuntimeError((reply if isinstance(reply, dict) else {}).get("error")
+                           or "broker returned an invalid reply")
     return reply
 
 
@@ -44,8 +48,12 @@ def revoke(worker: str) -> dict:
     return call({"op": "revoke", "worker": worker})["usage"]
 
 
+# A status poll makes up to four vendor HTTP calls (15 s timeout each).
+STATUS_TIMEOUT = 60
+
+
 def status() -> dict:
-    return call({"op": "status"})["providers"]
+    return call({"op": "status"}, timeout=STATUS_TIMEOUT)["providers"]
 
 
 def worker_env(provider: str, token: str) -> dict[str, str]:

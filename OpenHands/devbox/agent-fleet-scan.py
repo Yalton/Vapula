@@ -1714,6 +1714,10 @@ def provider_usage():
     except broker_client.BrokerUnavailable as exc:
         print(f"broker: unavailable ({exc}); frontier tiers have no capacity")
         providers = {}
+    except RuntimeError as exc:
+        # A broker-side failure is no capacity, never a reason to abort the scan.
+        print(f"broker: status failed ({subscription.redact(exc)}); frontier tiers have no capacity")
+        providers = {}
     used = {}
     for name in usage.PROVIDERS:
         entry = providers.get(name) or {}

@@ -1672,6 +1672,50 @@ class BrokerUsageTests(unittest.TestCase):
             self.assertEqual(scan.provider_usage(), {"claude": None, "codex": None})
 
 
+class BrokerStatusFailureTests(unittest.TestCase):
+    """A broker-side failure during status is no capacity, never an aborted scan."""
+
+    def test_a_network_error_through_a_real_admin_socket_is_no_capacity(self):
+        import threading
+        import urllib.error
+        from broker import admin, credentials, grants
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "credentials"
+            (root / "claude").mkdir(parents=True)
+            (root / "claude" / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-ant-oat01-LIVE", "refreshToken": "r", "expiresAt": 10_000_000}}))
+            (root / "codex").mkdir()
+            (root / "codex" / "auth.json").write_text(json.dumps({"tokens": {
+                "access_token": "a", "refresh_token": "r", "account_id": "x"},
+                "last_refresh": "2026-09-23T00:00:00Z"}))
+
+            def http(method, url, headers, body):
+                if "anthropic" in url:
+                    raise urllib.error.URLError("no route to host")
+                return 200, json.dumps({"rate_limit": {"primary_window": {
+                    "used_percent": 9, "limit_window_seconds": 604_800}}}).encode()
+
+            store = credentials.CredentialStore(root, http=http, clock=lambda: 1000.0)
+            path = Path(tmp) / "admin.sock"
+            server = admin.serve(path, grants.GrantTable(Path(tmp) / "usage"), store)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with patch.object(scan.broker_client, "SOCKET", path), \
+                        patch("builtins.print") as printed:
+                    used = scan.provider_usage()
+            finally:
+                server.shutdown()
+                server.server_close()
+        self.assertEqual(used, {"claude": None, "codex": {"seven_day": 9.0}})
+        self.assertNotIn("sk-ant-oat01-LIVE", str(printed.call_args_list))
+
+    def test_a_failed_status_reply_is_no_capacity(self):
+        with patch.object(scan.broker_client, "status", side_effect=RuntimeError("OSError: boom")), \
+                patch("builtins.print") as printed:
+            self.assertEqual(scan.provider_usage(), {"claude": None, "codex": None})
+        self.assertTrue(any("status failed" in str(c) for c in printed.call_args_list))
+
+
 class BrokerWiringTests(unittest.TestCase):
     """Every launch and stop path goes through the broker-aware helpers."""
 

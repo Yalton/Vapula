@@ -53,6 +53,26 @@ class ClientTests(unittest.TestCase):
             with self.assertRaises(broker_client.BrokerUnavailable):
                 broker_client.status()
 
+    def test_an_empty_reply_is_broker_unavailable(self):
+        import socket
+        path = Path(self.tempdir.name) / "mute.sock"
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(path))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        def hang_up():
+            connection, _ = listener.accept()
+            connection.recv(4096)
+            connection.close()
+        threading.Thread(target=hang_up, daemon=True).start()
+        with self.assertRaises(broker_client.BrokerUnavailable):
+            broker_client.call({"op": "status"}, socket_path=path)
+
+    def test_status_waits_longer_than_register(self):
+        with patch.object(broker_client, "call", return_value={"providers": {}}) as call:
+            broker_client.status()
+        self.assertEqual(call.call_args.kwargs["timeout"], 60)
+
     def test_worker_env_per_provider(self):
         with patch.object(broker_client, "BROKER_URL", "http://172.17.0.1:8790"):
             self.assertEqual(broker_client.worker_env("claude", "t"), {

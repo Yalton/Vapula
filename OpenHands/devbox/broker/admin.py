@@ -11,6 +11,8 @@ import os
 import socketserver
 from pathlib import Path
 
+from fleet.subscription import redact
+
 
 def handle(request, grants, credentials) -> dict:
     if not isinstance(request, dict):
@@ -30,6 +32,8 @@ def handle(request, grants, credentials) -> dict:
             return {"ok": True, "providers": credentials.status()}
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
+    except Exception as exc:  # noqa: BLE001 - every request gets a reply
+        return {"ok": False, "error": f"{exc.__class__.__name__}: {redact(exc)}"}
     return {"ok": False, "error": "unknown op"}
 
 

@@ -56,6 +56,15 @@ class AdminTests(unittest.TestCase):
         self.assertFalse(admin.handle({"op": "explode"}, self.table, creds)["ok"])
         self.assertFalse(admin.handle(["not", "a", "dict"], self.table, creds)["ok"])
 
+    def test_an_unexpected_failure_is_a_redacted_error_reply(self):
+        class Broken(FakeCredentials):
+            def status(self):
+                raise OSError("network down near Bearer sk-ant-oat01-SECRET")
+        reply = admin.handle({"op": "status"}, self.table, Broken())
+        self.assertFalse(reply["ok"])
+        self.assertIn("OSError", reply["error"])
+        self.assertNotIn("sk-ant-oat01-SECRET", reply["error"])
+
     def test_socket_is_private_and_speaks_json_lines(self):
         path = Path(self.tempdir.name) / "admin.sock"
         server = admin.serve(path, self.table, FakeCredentials())
