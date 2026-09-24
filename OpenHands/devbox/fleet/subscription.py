@@ -66,8 +66,16 @@ def write_json_atomically(path, data):
         fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
         with os.fdopen(fd, "w") as fh:
             json.dump(data, fh, indent=2)
+            fh.flush()
+            # A rotated refresh token that is lost in a crash logs the fleet out.
+            os.fsync(fh.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     except OSError as exc:
         raise PollError(f"could not write {path}: {exc.__class__.__name__}") from None
     finally:

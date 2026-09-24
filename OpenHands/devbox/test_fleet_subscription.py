@@ -161,6 +161,28 @@ class PublicRefreshTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text())["tokens"]["account_id"], "acct")
 
 
+class DurableWriteTests(unittest.TestCase):
+    def test_credentials_are_fsynced_before_replace_and_the_directory_after(self):
+        events = []
+        real_fsync, real_replace = os.fsync, os.replace
+        def fsync(fd):
+            events.append(("fsync", stat.S_ISDIR(os.fstat(fd).st_mode)))
+            real_fsync(fd)
+        def replace(src, dst):
+            events.append(("replace", None))
+            real_replace(src, dst)
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "auth.json"
+            path.write_text("{}")
+            with patch.object(subscription.os, "fsync", side_effect=fsync), \
+                    patch.object(subscription.os, "replace", side_effect=replace):
+                subscription.write_json_atomically(path, {"tokens": {"access_token": "a"}})
+            self.assertEqual(json.loads(path.read_text()), {"tokens": {"access_token": "a"}})
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(os.listdir(home), ["auth.json"])
+        self.assertEqual(events, [("fsync", False), ("replace", None), ("fsync", True)])
+
+
 class CredentialMissingTests(unittest.TestCase):
     def test_token_endpoint_failure_raises_credential_missing(self):
         with tempfile.TemporaryDirectory() as home:
