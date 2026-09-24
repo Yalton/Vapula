@@ -1716,6 +1716,130 @@ class BrokerStatusFailureTests(unittest.TestCase):
         self.assertTrue(any("status failed" in str(c) for c in printed.call_args_list))
 
 
+class OrphanWorkerTests(unittest.TestCase):
+    """A launch interrupted after `docker run` must not leave a live grant behind."""
+
+    NAME = "fleet-worker-0123456789abcdef"
+    SETTINGS = {"verify_command": "python -m unittest", "broker_budget": 1000,
+                "broker_deadline_seconds": 60}
+
+    def _preparing(self, **extra):
+        return {"id": "fleet-7", "status": "in_progress", "labels": ["tier:claude"],
+                "metadata": {"repo": "o/r", "issue": 7, "phase": "preparing", **extra}}
+
+    def test_interrupted_launch_stops_and_revokes_the_recorded_worker_before_reopening(self):
+        from unittest.mock import MagicMock
+        order = MagicMock()
+        with patch.object(scan.beads, "list_all", return_value=[self._preparing(worker_container=self.NAME)]), \
+                patch.object(scan.isolation, "stop_worker", order.stop_worker), \
+                patch.object(scan.broker_client, "revoke", order.revoke), \
+                patch.object(scan.beads, "reopen", order.reopen), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch("builtins.print"):
+            order.revoke.return_value = {}
+            scan.reconcile("token", "key")
+        self.assertEqual([c[0] for c in order.mock_calls],
+                         ["stop_worker", "revoke", "reopen"])
+        order.stop_worker.assert_called_once_with(self.NAME)
+        order.revoke.assert_called_once_with(self.NAME)
+        order.reopen.assert_called_once_with("fleet-7")
+
+    def test_interrupted_launch_without_a_recorded_worker_just_reopens(self):
+        with patch.object(scan.beads, "list_all", return_value=[self._preparing()]), \
+                patch.object(scan.isolation, "stop_worker") as stop, \
+                patch.object(scan.broker_client, "revoke") as revoke, \
+                patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan.beads, "set_metadata") as metadata, \
+                patch("builtins.print"):
+            scan.reconcile("token", "key")
+        stop.assert_not_called()
+        revoke.assert_not_called()
+        reopen.assert_called_once_with("fleet-7")
+        metadata.assert_called_once_with("fleet-7", phase="interrupted-launch")
+
+    def test_interrupted_repair_stops_and_revokes_the_recorded_worker(self):
+        bead = self._preparing(phase=scan.PHASE_REPAIR_PREPARING, worker_container=self.NAME)
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan.isolation, "stop_worker") as stop, \
+                patch.object(scan.broker_client, "revoke", return_value={}) as revoke, \
+                patch.object(scan, "mark_repair_stuck") as stuck:
+            scan.recover_ci_candidates("token", "key")
+        stop.assert_called_once_with(self.NAME)
+        revoke.assert_called_once_with(self.NAME)
+        stuck.assert_called_once()
+
+    def test_the_worker_name_is_recorded_after_the_grant_and_before_docker_run(self):
+        events = []
+        with patch.object(scan.isolation, "new_worker_name", return_value=self.NAME), \
+                patch.object(scan.broker_client, "register",
+                             side_effect=lambda *a: events.append("register") or "grant-token"), \
+                patch.object(scan.isolation, "start_worker",
+                             side_effect=lambda *a, **k: events.append("start") or worker()):
+            scan.start_isolated("/w", "prompt", "claude", {}, 10, self.SETTINGS,
+                                on_worker=lambda name: events.append(("name", name)))
+        self.assertEqual(events, ["register", ("name", self.NAME), "start"])
+
+    def test_dispatch_persists_the_worker_name_on_the_bead(self):
+        bead = {"id": "fleet-1", "metadata": {"repo": "o/r", "issue": 1}}
+        def fake_spawn(*args, on_worker=None, **kwargs):
+            on_worker(self.NAME)
+            return worker("conv-1"), "/w", "base"
+        with patch.object(scan.beads, "ready_claim", side_effect=[bead, None]), \
+                patch.object(scan.beads, "set_metadata") as metadata, \
+                patch.object(scan, "provider_usage", return_value={"claude": None, "codex": None}), \
+                patch.object(scan, "project_settings", return_value={"integration_branch": "main"}), \
+                patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
+                patch.object(scan, "refuse_unmergeable_work"), \
+                patch.object(scan, "spawn", side_effect=fake_spawn), \
+                patch("builtins.print"):
+            scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+        self.assertIn(call("fleet-1", worker_container=self.NAME), metadata.call_args_list)
+
+    def test_repair_records_the_worker_name_with_the_preparing_phase(self):
+        bead = {"id": "fleet-repair", "status": "in_progress", "labels": ["tier:claude"], "metadata": {
+            "repo": "o/r", "issue": 9, "phase": "verification-failed", "attempt_kind": "normal",
+            **worker_metadata(conversation="worker-1"), "candidate_workspace": "/projects/candidate",
+            "candidate_branch": "fix/issue-9", "starting_sha": "base", "recovery_result": "failed"}}
+        writes = []
+        def start(*_args, **_kwargs):
+            writes.append("start")
+            return worker("repair-1")
+        with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan.isolation, "new_worker_name", return_value=self.NAME), \
+                patch.object(scan.broker_client, "register", return_value="grant-token"), \
+                patch.object(scan.isolation, "start_worker", side_effect=start), \
+                patch.object(scan.beads, "set_metadata",
+                             side_effect=lambda _id, **fields: writes.append(fields)):
+            scan.repair_retained_candidate(bead, "token", "key")
+        self.assertEqual(writes[0]["phase"], scan.PHASE_REPAIR_PREPARING)
+        self.assertEqual(writes[0]["worker_container"], self.NAME)
+        self.assertEqual(writes[1], "start")
+
+    def test_ci_fix_persists_the_worker_name_before_launch(self):
+        bead = {"id": "fleet-1", "status": "in_progress", "labels": ["tier:claude"],
+                "metadata": {"phase": "ci-failed"}}
+        pr = pull(11)
+        pr["body"] = "Closes #1"
+        events = []
+        with patch.object(scan.beads, "index_by_external_ref", return_value={"gitea-o/r#1": bead}), \
+                patch.object(scan, "failing_bot_prs", return_value=[(pr, {"statuses": [{"state": "failure"}]})]), \
+                patch.object(scan, "ci_phase_allows_retry", return_value=True), \
+                patch.object(scan, "ci_fix_attempts", return_value=0), \
+                patch.object(scan, "record_ci_fix_attempt"), \
+                patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
+                patch.object(scan.isolation, "new_worker_name", return_value=self.NAME), \
+                patch.object(scan.broker_client, "register", return_value="grant-token"), \
+                patch.object(scan.isolation, "start_worker",
+                             side_effect=lambda *a, **k: events.append("start") or worker("ci-1")), \
+                patch.object(scan.beads, "set_metadata",
+                             side_effect=lambda _id, **fields: events.append(fields)), \
+                patch("builtins.print"):
+            scan.remediate_ci_failures(["o/r"], "bot", "token", "key", False, 5,
+                                       {"claude": {"five_hour": 1.0, "seven_day": 1.0}, "codex": None})
+        self.assertEqual(events[:2], [{"worker_container": self.NAME}, "start"])
+
+
 class BrokerWiringTests(unittest.TestCase):
     """Every launch and stop path goes through the broker-aware helpers."""
 
