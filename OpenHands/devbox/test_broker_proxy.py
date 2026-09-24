@@ -5,9 +5,12 @@ from __future__ import annotations
 import http.client
 import http.server
 import json
+import socket
+import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -92,6 +95,23 @@ class ProxyTests(unittest.TestCase):
         connection.close()
         return result
 
+    def raw_exchange(self, request_line, extra_headers="", body=b"", timeout=10):
+        """Send a literal HTTP/1.1 request over a raw socket.
+
+        Used where http.client would normalize or reject the request target
+        or headers we need to send exactly as written (e.g. absolute-form or
+        protocol-relative request targets).
+        """
+        sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=timeout)
+        self.addCleanup(sock.close)
+        head = f"{request_line}\r\nHost: 127.0.0.1\r\n{extra_headers}Connection: close\r\n\r\n".encode()
+        sock.sendall(head + body)
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        status, data = response.status, response.read()
+        response.close()
+        return status, data
+
     def test_forwards_with_real_credentials_and_meters_usage(self):
         status, body = self.request()
         self.assertEqual(status, 200)
@@ -168,6 +188,141 @@ class ProxyTests(unittest.TestCase):
                                  body={"model": "gpt-5.6-terra", "stream": True})
         self.assertEqual(status, 200)
         self.assertEqual(self.seen[0][1]["ChatGPT-Account-Id"], "acct")
+
+    # -- Fix round 1: security-boundary regressions --------------------------
+
+    def test_absolute_form_target_is_refused(self):
+        # A worker sending an absolute-form request-target (`POST
+        # http://evil.example/...`) must not have that raw target forwarded
+        # upstream with the real OAuth header attached.
+        payload = json.dumps({"model": "claude-opus-5-5", "max_tokens": 64}).encode()
+        status, _ = self.raw_exchange(
+            "POST http://evil.example/v1/messages HTTP/1.1",
+            f"Authorization: Bearer {self.token}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(payload)}\r\n",
+            payload,
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(self.seen, [])
+
+    def test_protocol_relative_target_is_refused(self):
+        # A `//host/path` (network-path reference) target must be refused
+        # the same way, not treated as a same-origin path.
+        payload = json.dumps({"model": "claude-opus-5-5", "max_tokens": 64}).encode()
+        status, _ = self.raw_exchange(
+            "POST //evil.example/v1/messages HTTP/1.1",
+            f"Authorization: Bearer {self.token}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(payload)}\r\n",
+            payload,
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(self.seen, [])
+
+    def test_negative_content_length_is_refused(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        self.addCleanup(connection.close)
+        body = json.dumps({"model": "claude-opus-5-5", "max_tokens": 64}).encode()
+        try:
+            connection.request("POST", "/v1/messages", body=body, headers={
+                "Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
+                "Content-Length": "-10",
+            })
+            response = connection.getresponse()
+            status = response.status
+            response.read()
+        finally:
+            connection.close()
+        self.assertEqual(status, 403)
+        self.assertEqual(self.seen, [])
+
+    def test_non_numeric_content_length_is_refused(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        self.addCleanup(connection.close)
+        body = json.dumps({"model": "claude-opus-5-5", "max_tokens": 64}).encode()
+        try:
+            connection.request("POST", "/v1/messages", body=body, headers={
+                "Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
+                "Content-Length": "banana",
+            })
+            response = connection.getresponse()
+            status = response.status
+            response.read()
+        finally:
+            connection.close()
+        self.assertEqual(status, 403)
+        self.assertEqual(self.seen, [])
+
+    def test_chunked_request_body_is_refused(self):
+        # Even with an otherwise-valid, correctly sized Content-Length, a
+        # Transfer-Encoding header must cause an outright refusal (defends
+        # against CL/TE request framing ambiguity), not silent forwarding.
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+        self.addCleanup(connection.close)
+        body = json.dumps({"model": "claude-opus-5-5", "max_tokens": 64}).encode()
+        connection.request("POST", "/v1/messages", body=body, headers={
+            "Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
+            "Content-Length": str(len(body)), "Transfer-Encoding": "chunked",
+        })
+        response = connection.getresponse()
+        status = response.status
+        response.read()
+        connection.close()
+        self.assertEqual(status, 403)
+        self.assertEqual(self.seen, [])
+
+    def test_disallowed_headers_dropped_allowed_headers_forwarded(self):
+        status, _ = self.request(headers={
+            "X-Headroom-Base-Url": "http://evil.example",
+            "Forwarded": "for=1.2.3.4",
+            "X-Forwarded-Host": "evil.example",
+            "Cookie": "session=abc",
+            "chatgpt-account-id": "attacker",
+            "anthropic-version": "2023-06-01",
+            "x-stainless-os": "Linux",
+        })
+        self.assertEqual(status, 200)
+        _, headers, _ = self.seen[0]
+        lowered = {k.lower(): v for k, v in headers.items()}
+        for name in ("x-headroom-base-url", "forwarded", "x-forwarded-host", "cookie", "chatgpt-account-id"):
+            self.assertNotIn(name, lowered)
+        self.assertEqual(lowered["anthropic-version"], "2023-06-01")
+        self.assertEqual(lowered["x-stainless-os"], "Linux")
+
+    def test_upstream_connection_failure_returns_502_without_denial(self):
+        self.upstream.shutdown()
+        self.upstream.server_close()
+        status, _ = self.request()
+        self.assertEqual(status, 502)
+        self.assertEqual(self.table.revoke(WORKER)["denied"], 0)
+
+    def test_client_disconnect_after_upstream_accepts_still_charges(self):
+        # A client that disappears right as the proxy starts writing the
+        # response back (after upstream already accepted the request) must
+        # not let the worker dodge the charge for tokens upstream reports.
+        payload = json.dumps({"model": "claude-opus-5-5", "max_tokens": 64, "stream": True}).encode()
+        request = (
+            f"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            f"Authorization: Bearer {self.token}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
+        ).encode() + payload
+        sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10)
+        sock.sendall(request)
+        # Force an RST on close so the proxy's next write to this client
+        # fails immediately (a graceful FIN could let it drain the buffer).
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+        # The client dies before any upstream bytes reach the meter, so this
+        # is charged via Meter's estimate fallback (the request's max_tokens)
+        # rather than a vendor-reported count -- check the total, not
+        # specifically input_tokens.
+        deadline = time.monotonic() + 5
+        grant = self.table.check(self.token)
+        while time.monotonic() < deadline and not (grant.input_tokens or grant.output_tokens):
+            time.sleep(0.02)
+            grant = self.table.check(self.token)
+        self.assertGreater(grant.input_tokens + grant.output_tokens, 0)
 
 
 if __name__ == "__main__":

@@ -28,10 +28,17 @@ MODEL_PREFIXES = {
 MAX_BODY = 4 * 1024 * 1024
 OAUTH_BETA = "oauth-2025-04-20"
 UPSTREAM_TIMEOUT = 1800
-# Hop-by-hop, framing, and credential headers never cross the broker.
-DROP_REQUEST = {"authorization", "x-api-key", "host", "content-length", "connection",
-                "accept-encoding", "transfer-encoding", "keep-alive", "upgrade",
-                "proxy-authorization", "te", "trailer"}
+
+# Request headers are an allow-list, not a deny-list: only what a legitimate
+# API client needs crosses the broker. Everything else -- Authorization,
+# x-api-key, Cookie, Forwarded/X-Forwarded-*, X-Headroom-*, hop-by-hop and
+# framing headers, and any worker-invented header -- is dropped by omission.
+ALLOWED_REQUEST_HEADERS = {
+    "content-type", "accept", "user-agent", "anthropic-version", "anthropic-beta",
+    "anthropic-dangerous-direct-browser-access", "openai-beta", "originator",
+    "session-id", "thread-id", "x-client-request-id",
+}
+ALLOWED_REQUEST_PREFIXES = ("x-stainless-", "x-claude-code-", "x-codex-")
 DROP_RESPONSE = {"content-length", "transfer-encoding", "connection", "content-encoding", "keep-alive"}
 
 
@@ -42,14 +49,19 @@ def _bearer(headers) -> str | None:
     return headers.get("x-api-key") or None
 
 
+def _allowed_request_header(name: str) -> bool:
+    lowered = name.lower()
+    return lowered in ALLOWED_REQUEST_HEADERS or lowered.startswith(ALLOWED_REQUEST_PREFIXES)
+
+
 def make_handler(grants, credentials, upstream: str, log=print):
     target = urlsplit(upstream)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def _refuse(self, status: int, reason: str, grant=None) -> None:
-            if grant is not None:
+        def _refuse(self, status: int, reason: str, grant=None, deny: bool = True) -> None:
+            if grant is not None and deny:
                 grants.deny(grant)
             payload = json.dumps({"error": {"type": "fleet_broker", "message": reason}}).encode()
             self.send_response(status)
@@ -63,8 +75,14 @@ def make_handler(grants, credentials, upstream: str, log=print):
                             "status": status, "reason": reason}))
 
         def _upstream_headers(self, provider: str) -> dict[str, str]:
-            headers = {k: v for k, v in self.headers.items() if k.lower() not in DROP_REQUEST}
-            headers.update(credentials.headers(provider))
+            headers = {k: v for k, v in self.headers.items() if _allowed_request_header(k)}
+            injected = credentials.headers(provider)
+            # Credential headers injected here always win: a worker-supplied
+            # header of the same name (in any case) can never coexist with,
+            # let alone override, the real one.
+            injected_lower = {k.lower() for k in injected}
+            headers = {k: v for k, v in headers.items() if k.lower() not in injected_lower}
+            headers.update(injected)
             if provider == "claude":
                 beta = next((k for k in headers if k.lower() == "anthropic-beta"), None)
                 if beta is None:
@@ -73,11 +91,11 @@ def make_handler(grants, credentials, upstream: str, log=print):
                     headers[beta] = f"{headers[beta]},{OAUTH_BETA}"
             return headers
 
-        def _send_upstream(self, provider: str, body: bytes):
+        def _send_upstream(self, provider: str, body: bytes, target_path: str):
             headers = self._upstream_headers(provider)
             headers["Content-Length"] = str(len(body))
             connection = http.client.HTTPConnection(target.hostname, target.port, timeout=UPSTREAM_TIMEOUT)
-            connection.request(self.command, self.path, body=body, headers=headers)
+            connection.request(self.command, target_path, body=body, headers=headers)
             return connection, connection.getresponse()
 
         def _handle(self) -> None:
@@ -89,10 +107,27 @@ def make_handler(grants, credentials, upstream: str, log=print):
             provider = grant.provider
             if self.headers.get("Upgrade"):
                 return self._refuse(403, "protocol upgrade not allowed", grant)
-            if (self.command, urlsplit(self.path).path) not in ROUTES[provider]:
+            # Only accept an origin-form request-target ("/path[?query]").
+            # Anything else -- absolute-form ("http://host/path", which a
+            # naive urlsplit(self.path).path check would still resolve to a
+            # route-looking path) or a protocol-relative/network-path
+            # reference ("//host/path") -- gets refused outright, and the
+            # target actually forwarded upstream is rebuilt from the parsed
+            # path+query only, never the raw request-line text.
+            if not self.path.startswith("/") or self.path.startswith("//"):
+                return self._refuse(403, "invalid request target", grant)
+            parts = urlsplit(self.path)
+            target_path = parts.path + (f"?{parts.query}" if parts.query else "")
+            if (self.command, parts.path) not in ROUTES[provider]:
                 return self._refuse(403, "path not allowed", grant)
-            length = int(self.headers.get("Content-Length") or 0)
-            if length > MAX_BODY:
+            if self.headers.get("Transfer-Encoding"):
+                return self._refuse(403, "chunked request body not allowed", grant)
+            raw_length = self.headers.get("Content-Length")
+            try:
+                length = int(raw_length) if raw_length is not None else 0
+            except ValueError:
+                return self._refuse(403, "invalid content-length", grant)
+            if length < 0 or length > MAX_BODY:
                 return self._refuse(403, "request body too large", grant)
             body = self.rfile.read(length) if length else b""
             try:
@@ -109,35 +144,56 @@ def make_handler(grants, credentials, upstream: str, log=print):
             status, charged = 0, (0, 0)
             try:
                 try:
-                    connection, response = self._send_upstream(provider, body)
+                    connection, response = self._send_upstream(provider, body, target_path)
                     if response.status == 401:
                         response.read()
                         connection.close()
                         credentials.refresh(provider)
-                        connection, response = self._send_upstream(provider, body)
+                        connection, response = self._send_upstream(provider, body, target_path)
                 except NeedsLogin:
                     return self._refuse(503, f"{provider} needs login", grant)
+                except (OSError, TimeoutError, http.client.HTTPException):
+                    # Upstream refused/timed out, or the refresh call itself
+                    # hit a network error -- not the worker's fault, so this
+                    # doesn't count against them.
+                    return self._refuse(502, "upstream unavailable", grant, deny=False)
                 status = response.status
                 streaming = "text/event-stream" in (response.getheader("Content-Type") or "")
                 meter = Meter(provider, streaming, Meter.max_tokens_from(provider, parsed))
-                self.send_response(status)
-                for key, value in response.getheaders():
-                    if key.lower() not in DROP_RESPONSE:
-                        self.send_header(key, value)
-                self.send_header("Transfer-Encoding", "chunked")
-                self.end_headers()
+                charged_already = False
+                # Header sending and body streaming both live inside this
+                # try/finally: a client that disconnects the instant upstream
+                # accepted (during send_response/end_headers, before any
+                # chunk is written) must still get charged for what upstream
+                # already reported, not skip the charge because the finally
+                # that does it never ran. The charge itself happens right
+                # after the last upstream chunk is read but *before* the
+                # terminal "0\r\n\r\n" is written -- so it lands before any
+                # observer of this response (including a test) can possibly
+                # see it complete, instead of racing a client that reads to
+                # EOF against this thread's own finally block.
                 try:
+                    self.send_response(status)
+                    for key, value in response.getheaders():
+                        if key.lower() not in DROP_RESPONSE:
+                            self.send_header(key, value)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
                     while chunk := response.read1(65536):
                         if 200 <= status < 300:
                             meter.feed(chunk)
                         self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                         self.wfile.flush()
+                    if 200 <= status < 300:
+                        charged = meter.finish()
+                        grants.charge(grant, *charged)
+                        charged_already = True
                     self.wfile.write(b"0\r\n\r\n")
                 except (BrokenPipeError, ConnectionResetError):
                     self.close_connection = True
                 finally:
                     connection.close()
-                    if 200 <= status < 300:
+                    if 200 <= status < 300 and not charged_already:
                         charged = meter.finish()
                         grants.charge(grant, *charged)
             finally:
