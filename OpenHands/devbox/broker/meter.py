@@ -1,16 +1,20 @@
 """Count vendor-reported tokens from a proxied response.
 
 Anthropic streams usage in ``message_start`` and ``message_delta`` events;
-OpenAI's Responses API reports it once in ``response.completed``. A response
-that ends before its usage arrives is charged the input seen plus the request's
-output limit, so cutting a stream short can never dodge the budget.
+OpenAI's Responses API reports it once in its terminal event
+(``response.completed``, ``response.incomplete`` or ``response.failed``). A
+stream that ends before its usage arrives is charged at least one input token
+per four request-body bytes plus the request's output limit, so cutting a
+stream short can never dodge the budget.
 """
 
 from __future__ import annotations
 
 import json
+import math
 
 CODEX_OUTPUT_ESTIMATE = 32_000
+CODEX_TERMINAL_EVENTS = ("response.completed", "response.incomplete", "response.failed")
 
 
 def _int(value) -> int:
@@ -18,9 +22,12 @@ def _int(value) -> int:
 
 
 class Meter:
-    def __init__(self, provider: str, streaming: bool, request_max_tokens: int | None):
+    def __init__(self, provider: str, streaming: bool, request_max_tokens: int | None,
+                 request_body_bytes: int = 0):
         self.provider, self.streaming = provider, streaming
         self.request_max_tokens = request_max_tokens
+        # A rough lower bound on the prompt: ~4 bytes of request per token.
+        self.input_floor = math.ceil(max(request_body_bytes, 0) / 4)
         self.input_tokens = self.output_tokens = 0
         self.complete = False
         self._buffer = b""
@@ -56,6 +63,11 @@ class Meter:
                 self.complete = True
         elif kind == "response.completed":
             self._openai_usage((event.get("response") or {}).get("usage") or {})
+        elif kind in CODEX_TERMINAL_EVENTS:
+            # An incomplete or failed response still spent what it reports.
+            usage = (event.get("response") or {}).get("usage")
+            if isinstance(usage, dict) and usage:
+                self._openai_usage(usage)
 
     def _claude_usage(self, usage: dict) -> None:
         if "input_tokens" in usage:
@@ -85,4 +97,4 @@ class Meter:
         if self.complete:
             return self.input_tokens, self.output_tokens
         estimate = self.request_max_tokens or (CODEX_OUTPUT_ESTIMATE if self.provider == "codex" else 0)
-        return self.input_tokens, max(self.output_tokens, estimate)
+        return max(self.input_tokens, self.input_floor), max(self.output_tokens, estimate)

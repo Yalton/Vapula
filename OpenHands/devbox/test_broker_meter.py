@@ -60,6 +60,27 @@ class MeterTests(unittest.TestCase):
         meter.feed(b"not json")
         self.assertEqual(meter.finish(), (0, 50))
 
+    def test_codex_incomplete_and_failed_responses_are_charged_their_usage(self):
+        for kind in ("response.incomplete", "response.failed"):
+            with self.subTest(kind=kind):
+                meter = Meter("codex", streaming=True, request_max_tokens=None, request_body_bytes=4000)
+                meter.feed(sse((kind, {"type": kind, "response": {
+                    "usage": {"input_tokens": 1234, "output_tokens": 56}}})))
+                self.assertEqual(meter.finish(), (1234, 56))
+
+    def test_truncated_stream_without_usage_charges_the_input_floor(self):
+        codex = Meter("codex", streaming=True, request_max_tokens=None, request_body_bytes=4001)
+        codex.feed(sse(("response.created", {"type": "response.created"})))
+        self.assertEqual(codex.finish(), (1001, CODEX_OUTPUT_ESTIMATE))
+        claude = Meter("claude", streaming=True, request_max_tokens=64, request_body_bytes=400)
+        claude.feed(b"event: ping\n")
+        self.assertEqual(claude.finish(), (100, 64))
+
+    def test_reported_input_above_the_floor_wins(self):
+        meter = Meter("claude", streaming=True, request_max_tokens=4096, request_body_bytes=40)
+        meter.feed(CLAUDE_STREAM.split(b"event: message_delta")[0])
+        self.assertEqual(meter.finish(), (115, 4096))
+
     def test_max_tokens_from_request_bodies(self):
         self.assertEqual(Meter.max_tokens_from("claude", {"max_tokens": 64}), 64)
         self.assertEqual(Meter.max_tokens_from("codex", {"max_output_tokens": 8}), 8)

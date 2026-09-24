@@ -28,6 +28,10 @@ MODEL_PREFIXES = {
 MAX_BODY = 4 * 1024 * 1024
 OAUTH_BETA = "oauth-2025-04-20"
 UPSTREAM_TIMEOUT = 1800
+# After a worker hangs up, upstream keeps generating (and billing). The proxy
+# keeps reading so the vendor-reported usage is still charged, up to this much.
+DRAIN_LIMIT = 64 * 1024 * 1024
+CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
 # Request headers are an allow-list, not a deny-list: only what a legitimate
 # API client needs crosses the broker. Everything else -- Authorization,
@@ -158,42 +162,60 @@ def make_handler(grants, credentials, upstream: str, log=print):
                     # doesn't count against them.
                     return self._refuse(502, "upstream unavailable", grant, deny=False)
                 status = response.status
+                ok = 200 <= status < 300
                 streaming = "text/event-stream" in (response.getheader("Content-Type") or "")
-                meter = Meter(provider, streaming, Meter.max_tokens_from(provider, parsed))
-                charged_already = False
+                meter = Meter(provider, streaming, Meter.max_tokens_from(provider, parsed), len(body))
+                charged_already = client_gone = False
                 # Header sending and body streaming both live inside this
                 # try/finally: a client that disconnects the instant upstream
-                # accepted (during send_response/end_headers, before any
-                # chunk is written) must still get charged for what upstream
-                # already reported, not skip the charge because the finally
-                # that does it never ran. The charge itself happens right
-                # after the last upstream chunk is read but *before* the
-                # terminal "0\r\n\r\n" is written -- so it lands before any
-                # observer of this response (including a test) can possibly
-                # see it complete, instead of racing a client that reads to
-                # EOF against this thread's own finally block.
+                # accepted must still get charged for what upstream reports.
+                # A disconnect does not stop the read either: upstream keeps
+                # generating, so a 2xx response is drained (up to DRAIN_LIMIT
+                # bytes or the upstream timeout) and its usage metered. The
+                # charge lands right after the last upstream chunk is read but
+                # *before* the terminal "0\r\n\r\n" is written, so it is in
+                # place before any observer can see the response complete.
                 try:
-                    self.send_response(status)
-                    for key, value in response.getheaders():
-                        if key.lower() not in DROP_RESPONSE:
-                            self.send_header(key, value)
-                    self.send_header("Transfer-Encoding", "chunked")
-                    self.end_headers()
-                    while chunk := response.read1(65536):
-                        if 200 <= status < 300:
+                    try:
+                        self.send_response(status)
+                        for key, value in response.getheaders():
+                            if key.lower() not in DROP_RESPONSE:
+                                self.send_header(key, value)
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.end_headers()
+                    except CLIENT_GONE:
+                        client_gone = True
+                    drained, drain_deadline = 0, None
+                    while not (client_gone and not ok) and (chunk := response.read1(65536)):
+                        if ok:
                             meter.feed(chunk)
-                        self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
-                        self.wfile.flush()
-                    if 200 <= status < 300:
+                        if not client_gone:
+                            try:
+                                self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                                self.wfile.flush()
+                            except CLIENT_GONE:
+                                client_gone = True
+                            continue
+                        drained += len(chunk)
+                        if drain_deadline is None:
+                            drain_deadline = time.monotonic() + UPSTREAM_TIMEOUT
+                        if drained >= DRAIN_LIMIT or time.monotonic() >= drain_deadline:
+                            break
+                    if ok:
                         charged = meter.finish()
-                        grants.charge(grant, *charged)
+                        # Flagged before charging: a raise from charge() must
+                        # not let the finally below charge a second time.
                         charged_already = True
-                    self.wfile.write(b"0\r\n\r\n")
-                except (BrokenPipeError, ConnectionResetError):
-                    self.close_connection = True
+                        grants.charge(grant, *charged)
+                    if not client_gone:
+                        self.wfile.write(b"0\r\n\r\n")
+                except CLIENT_GONE:
+                    client_gone = True
                 finally:
+                    if client_gone:
+                        self.close_connection = True
                     connection.close()
-                    if 200 <= status < 300 and not charged_already:
+                    if ok and not charged_already:
                         charged = meter.finish()
                         grants.charge(grant, *charged)
             finally:

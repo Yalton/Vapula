@@ -324,6 +324,90 @@ class ProxyTests(unittest.TestCase):
             grant = self.table.check(self.token)
         self.assertGreater(grant.input_tokens + grant.output_tokens, 0)
 
+    def test_a_failing_charge_is_never_retried_as_a_second_charge(self):
+        calls = []
+        def charge(grant, input_tokens, output_tokens):
+            calls.append((input_tokens, output_tokens))
+            raise OSError("usage record could not be written")
+        self.table.charge = charge
+        try:
+            self.request()
+        except (http.client.HTTPException, OSError):
+            pass  # the handler died mid-response; only the charge count matters
+        deadline = time.monotonic() + 5
+        grant = self.table.check(self.token)
+        while time.monotonic() < deadline and (grant.active or not calls):
+            time.sleep(0.02)
+        self.assertEqual(calls, [(10, 5)])
+
+
+class CodexDrainTests(unittest.TestCase):
+    """A worker that hangs up mid-stream still pays for what upstream reports."""
+
+    CODEX_WORKER = "fleet-worker-fedcba9876543210"
+
+    def setUp(self):
+        self.client_gone = threading.Event()
+        test = self
+
+        class Upstream(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                self.wfile.write(b'data: {"type":"response.created"}\n\n')
+                self.wfile.flush()
+                test.client_gone.wait(5)
+                time.sleep(0.2)
+                # This write reaches the proxy after its worker is gone.
+                self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"x"}\n\n')
+                self.wfile.flush()
+                time.sleep(0.2)
+                self.wfile.write(b'data: {"type":"response.completed","response":{"usage":'
+                                 b'{"input_tokens":20,"output_tokens":9}}}\n\n')
+                self.wfile.flush()
+
+            def log_message(self, *args):
+                pass
+
+        self.upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        self.addCleanup(self.upstream.server_close)
+        self.addCleanup(self.upstream.shutdown)
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.table = grants.GrantTable(Path(self.tempdir.name))
+        handler = proxy.make_handler(self.table, FakeCredentials(),
+                                     f"http://127.0.0.1:{self.upstream.server_address[1]}",
+                                     log=lambda line: None)
+        self.server = proxy.serve(("127.0.0.1", 0), handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.token = self.table.register(self.CODEX_WORKER, "codex", 1_000_000, 60)
+
+    def test_client_abort_on_a_codex_stream_still_charges_the_completed_usage(self):
+        payload = json.dumps({"model": "gpt-5.6-terra", "stream": True, "input": "hi"}).encode()
+        sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10)
+        sock.sendall((f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      f"Authorization: Bearer {self.token}\r\nContent-Type: application/json\r\n"
+                      f"Content-Length: {len(payload)}\r\n\r\n").encode() + payload)
+        self.assertTrue(sock.recv(65536).startswith(b"HTTP/1.1 200"))
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+        self.client_gone.set()
+        deadline = time.monotonic() + 5
+        grant = self.table.check(self.token)
+        # The charge is final once the proxy has finished the request.
+        while time.monotonic() < deadline and (grant.active or not grant.output_tokens):
+            time.sleep(0.02)
+        self.assertEqual((grant.input_tokens, grant.output_tokens), (20, 9))
+
 
 if __name__ == "__main__":
     unittest.main()
