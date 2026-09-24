@@ -83,6 +83,11 @@ def _name(kind: str) -> str:
     return f"fleet-{kind}-{uuid.uuid4().hex[:16]}"
 
 
+def new_worker_name() -> str:
+    """Name a worker before launch so a broker grant can be keyed to it."""
+    return _name("worker")
+
+
 def _run(args: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
     return subprocess.run([DOCKER, *args], text=True, capture_output=True, check=True, **kwargs)
 
@@ -155,14 +160,20 @@ def _request(endpoint: str, key: str, path: str, method: str = "GET", payload=No
         raise RuntimeError(f"worker API {method} {path} -> {exc.code}: {exc.read().decode()}") from exc
 
 
-def start_worker(workspace: str | Path, payload: dict) -> Worker:
-    """Start a fresh local-tier agent server and immediately start its job."""
+def start_worker(workspace: str | Path, payload: dict, *, name: str | None = None,
+                 env: dict[str, str] | None = None) -> Worker:
+    """Start a fresh agent server and immediately start its job.
+
+    *env* carries only broker-issued values (a base URL and a per-worker
+    token); no controller credential is ever passed to a worker.
+    """
     checkout = Path(workspace).resolve()
     if not checkout.is_dir():
         raise RuntimeError(f"candidate workspace does not exist: {checkout}")
-    name, key = _name("worker"), secrets.token_urlsafe(32)
+    name, key = name or _name("worker"), secrets.token_urlsafe(32)
+    extra = [arg for item in sorted((env or {}).items()) for arg in ("--env", f"{item[0]}={item[1]}")]
     args = _hardening_args(name, checkout, network="bridge", detached=True) + [
-        "--publish", "127.0.0.1::8000", "--env", f"LOCAL_BACKEND_API_KEY={key}",
+        "--publish", "127.0.0.1::8000", "--env", f"LOCAL_BACKEND_API_KEY={key}", *extra,
         "--entrypoint", "/bin/sh", IMAGE, "-c",
         "umask 0007; git config --global --add safe.directory /workspace; "
         "exec openhands-agent-server --host 0.0.0.0 --port 8000",

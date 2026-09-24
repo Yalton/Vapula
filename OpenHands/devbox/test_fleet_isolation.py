@@ -82,6 +82,23 @@ class IsolationTests(unittest.TestCase):
         self.assertIn("/home/openhands:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700", launch)
         self.assertNotIn(str(source), " ".join(launch))
 
+    def test_new_worker_names_match_the_broker_pattern(self):
+        self.assertRegex(isolation.new_worker_name(), r"^fleet-worker-[0-9a-f]{16}$")
+
+    @patch("fleet.isolation._request")
+    @patch("fleet.isolation._endpoint", return_value="http://127.0.0.1:1")
+    @patch("fleet.isolation._run")
+    def test_start_worker_uses_the_given_name_and_environment(self, run, _endpoint, request):
+        request.side_effect = [{}, {"id": "conv"}, {}]
+        with tempfile.TemporaryDirectory() as directory:
+            worker = isolation.start_worker(directory, {}, name="fleet-worker-0123456789abcdef",
+                                            env={"ANTHROPIC_AUTH_TOKEN": "t"})
+        args = run.call_args.args[0]
+        self.assertEqual(worker.container, "fleet-worker-0123456789abcdef")
+        self.assertEqual(args[args.index("--name") + 1], "fleet-worker-0123456789abcdef")
+        self.assertIn("ANTHROPIC_AUTH_TOKEN=t", args)
+        self.assertLess(args.index("ANTHROPIC_AUTH_TOKEN=t"), args.index(isolation.IMAGE))
+
 
 if __name__ == "__main__":
     unittest.main()
