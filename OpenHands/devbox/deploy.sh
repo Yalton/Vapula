@@ -19,6 +19,22 @@ while IFS= read -r module; do
   files+=("${module#"$SRC"/}")
 done < <(find "$SRC/broker" -name '*.py' -type f | sort)
 
+# Everything the running broker executes. A deploy restarts the broker only if
+# one of these changed, because a restart drops every in-flight grant.
+broker_files=""
+for f in "${files[@]}"; do
+  case "$f" in broker/*|fleet/__init__.py|fleet/subscription.py) broker_files="${broker_files} ${DEST}/${f}" ;; esac
+done
+broker_unit='$HOME/.config/systemd/user/fleet-broker.service'
+broker_fingerprint() {
+  ssh "$HOST" "sudo sha256sum ${broker_files} ${broker_unit} 2>&1 | sha256sum | cut -d' ' -f1"
+}
+broker_before="$(broker_fingerprint)"
+broker_was_active=no
+if ssh "$HOST" "systemctl --user is-active --quiet fleet-broker.service"; then
+  broker_was_active=yes
+fi
+
 echo "staging to ${HOST}"
 tar -C "$SRC" -cf - "${files[@]}" | ssh "$HOST" "cat > /tmp/fleet-deploy.tar"
 
@@ -59,9 +75,43 @@ for f in "${files[@]}"; do
 done
 ssh "$HOST" "sudo python3 -m py_compile ${remote_files}"
 
+# Workers must run the pinned image the controller was tested against. Built
+# before the broker and the scan timer, so no scan launches a stale image.
+tar -C "$SRC" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar -C /tmp -xf - \
+  && image=\$(docker build -q -t fleet-worker:latest /tmp/worker-image) \
+  && rm -rf /tmp/worker-image \
+  && umask 077 && mkdir -p \$HOME/.config/agent-fleet \
+  && echo FLEET_AGENT_IMAGE=\$image > \$HOME/.config/agent-fleet/worker-image.env"
+
+# The broker must be up before the scan timer can ask it for grants. enable
+# --now starts it on first install and is a no-op while it already runs.
+scp "$SRC/fleet-broker.service" "$HOST:/tmp/fleet-broker.service"
+ssh "$HOST" "install -m 0644 /tmp/fleet-broker.service \$HOME/.config/systemd/user/fleet-broker.service \
+  && rm -f /tmp/fleet-broker.service \
+  && systemctl --user daemon-reload \
+  && systemctl --user enable --now fleet-broker.service"
+broker_after="$(broker_fingerprint)"
+if [ "$broker_was_active" = no ]; then
+  echo "broker started"
+elif [ "$broker_before" = "$broker_after" ]; then
+  echo "broker unchanged; not restarted"
+else
+  # Fail closed: if Docker cannot be asked, assume workers are running.
+  if ! running_workers="$(ssh "$HOST" "docker ps -q --filter name=^fleet-worker-")"; then
+    running_workers="unknown"
+  fi
+  if [ -z "$running_workers" ]; then
+    ssh "$HOST" "systemctl --user restart fleet-broker.service"
+    echo "broker changed; restarted"
+  else
+    echo "broker changed; restart pending: fleet workers are running and hold grants." >&2
+    echo "  once none run: ssh ${HOST} systemctl --user restart fleet-broker.service" >&2
+  fi
+fi
+
 # Keep the host timer and the mounted scanner in lockstep.  The unit runs the
 # scanner in the Canvas container, where its Beads database and subscription
-# credential homes are actually mounted.
+# credential homes are actually mounted. Enabled last: image and broker exist.
 scp "$SRC/agent-fleet-scan.service" "$HOST:/tmp/agent-fleet-scan.service"
 scp "$SRC/agent-fleet-scan.timer" "$HOST:/tmp/agent-fleet-scan.timer"
 ssh "$HOST" "install -m 0644 /tmp/agent-fleet-scan.service \$HOME/.config/systemd/user/agent-fleet-scan.service \
@@ -69,18 +119,4 @@ ssh "$HOST" "install -m 0644 /tmp/agent-fleet-scan.service \$HOME/.config/system
   && rm -f /tmp/agent-fleet-scan.service /tmp/agent-fleet-scan.timer \
   && systemctl --user daemon-reload \
   && systemctl --user enable --now agent-fleet-scan.timer"
-
-# Workers must run the pinned image the controller was tested against.
-tar -C "$SRC" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar -C /tmp -xf - \
-  && image=\$(docker build -q -t fleet-worker:latest /tmp/worker-image) \
-  && rm -rf /tmp/worker-image \
-  && umask 077 && mkdir -p \$HOME/.config/agent-fleet \
-  && echo FLEET_AGENT_IMAGE=\$image > \$HOME/.config/agent-fleet/worker-image.env"
-
-scp "$SRC/fleet-broker.service" "$HOST:/tmp/fleet-broker.service"
-ssh "$HOST" "install -m 0644 /tmp/fleet-broker.service \$HOME/.config/systemd/user/fleet-broker.service \
-  && rm -f /tmp/fleet-broker.service \
-  && systemctl --user daemon-reload \
-  && systemctl --user enable fleet-broker.service \
-  && systemctl --user restart fleet-broker.service"
 echo "deploy OK"
