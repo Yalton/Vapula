@@ -1,0 +1,57 @@
+"""The scanner's side of the credential broker's admin socket.
+
+The scanner mints a grant just before a frontier worker starts and revokes it
+whenever that worker stops. It never sees an OAuth token; the worker token it
+receives is handed straight to the container and never stored.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+from pathlib import Path
+
+SOCKET = Path(os.environ.get("FLEET_BROKER_SOCKET",
+                             str(Path.home() / "agent-fleet" / "broker" / "admin.sock")))
+BROKER_URL = os.environ.get("FLEET_BROKER_URL", "http://172.17.0.1:8790")
+
+
+class BrokerUnavailable(RuntimeError):
+    """The broker's admin socket could not be reached."""
+
+
+def call(request: dict, socket_path: Path | None = None, timeout: float = 10) -> dict:
+    try:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(timeout)
+            client.connect(str(socket_path or SOCKET))
+            client.sendall(json.dumps(request).encode() + b"\n")
+            reply = json.loads(client.makefile().readline() or "null")
+    except (OSError, ValueError) as exc:
+        raise BrokerUnavailable(f"{exc.__class__.__name__}: {exc}") from None
+    if not isinstance(reply, dict) or not reply.get("ok"):
+        raise RuntimeError((reply or {}).get("error") or "broker returned no reply")
+    return reply
+
+
+def register(worker: str, provider: str, token_budget: int, deadline_seconds: int) -> str:
+    return call({"op": "register", "worker": worker, "provider": provider,
+                 "token_budget": token_budget, "deadline_seconds": deadline_seconds})["token"]
+
+
+def revoke(worker: str) -> dict:
+    return call({"op": "revoke", "worker": worker})["usage"]
+
+
+def status() -> dict:
+    return call({"op": "status"})["providers"]
+
+
+def worker_env(provider: str, token: str) -> dict[str, str]:
+    """The only credential-related environment a frontier worker receives."""
+    if provider == "claude":
+        return {"ANTHROPIC_BASE_URL": BROKER_URL, "ANTHROPIC_AUTH_TOKEN": token}
+    # Codex ignores OPENAI_BASE_URL itself; the OpenHands SDK converts it into a
+    # custom CODEX_CONFIG model provider for codex-acp.
+    return {"OPENAI_BASE_URL": f"{BROKER_URL}/v1", "OPENAI_API_KEY": token, "CODEX_API_KEY": token}

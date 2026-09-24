@@ -1,0 +1,65 @@
+"""Tests for the scanner's credential broker client."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+from broker import admin, grants
+from fleet import broker_client
+
+WORKER = "fleet-worker-0123456789abcdef"
+
+
+class FakeCredentials:
+    def state(self, provider):
+        return "ok"
+
+    def status(self):
+        return {"claude": {"state": "ok", "window": {"five_hour": 1.0, "seven_day": 2.0}, "detail": ""}}
+
+
+class ClientTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.path = Path(self.tempdir.name) / "admin.sock"
+        self.table = grants.GrantTable(Path(self.tempdir.name))
+        server = admin.serve(self.path, self.table, FakeCredentials())
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        patcher = patch.object(broker_client, "SOCKET", self.path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_register_revoke_status_round_trip(self):
+        token = broker_client.register(WORKER, "claude", 10, 60)
+        self.assertEqual(self.table.check(token).worker, WORKER)
+        self.assertEqual(broker_client.revoke(WORKER)["worker"], WORKER)
+        self.assertEqual(broker_client.status()["claude"]["window"]["seven_day"], 2.0)
+
+    def test_refusal_is_a_runtime_error(self):
+        with self.assertRaisesRegex(RuntimeError, "invalid worker name"):
+            broker_client.register("bad", "claude", 10, 60)
+
+    def test_missing_socket_is_broker_unavailable(self):
+        with patch.object(broker_client, "SOCKET", Path(self.tempdir.name) / "missing.sock"):
+            with self.assertRaises(broker_client.BrokerUnavailable):
+                broker_client.status()
+
+    def test_worker_env_per_provider(self):
+        with patch.object(broker_client, "BROKER_URL", "http://172.17.0.1:8790"):
+            self.assertEqual(broker_client.worker_env("claude", "t"), {
+                "ANTHROPIC_BASE_URL": "http://172.17.0.1:8790", "ANTHROPIC_AUTH_TOKEN": "t"})
+            self.assertEqual(broker_client.worker_env("codex", "t"), {
+                "OPENAI_BASE_URL": "http://172.17.0.1:8790/v1", "OPENAI_API_KEY": "t", "CODEX_API_KEY": "t"})
+
+
+if __name__ == "__main__":
+    unittest.main()
