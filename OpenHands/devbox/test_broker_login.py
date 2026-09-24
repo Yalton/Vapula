@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 from broker import login
@@ -47,6 +51,41 @@ class LoginTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "no usable"):
             login.install("codex", self.scratch, self.root)
         self.assertFalse((self.root / "codex" / "auth.json").exists())
+
+    def test_main_warns_if_throwaway_home_not_fully_removed(self):
+        broker_home = Path(self.tempdir.name) / "broker"
+
+        def subprocess_side_effect(*args, **kwargs):
+            # Extract scratch path from docker command args
+            # The mount arg looks like: type=bind,src=/path/to/scratch,dst=/home/openhands
+            cmd = args[0]
+            scratch = None
+            for arg in cmd:
+                if arg.startswith("type=bind,src="):
+                    scratch_str = arg.split("src=")[1].split(",")[0]
+                    scratch = Path(scratch_str)
+                    break
+            if scratch:
+                # Create valid credential in scratch dir (simulating vendor CLI login)
+                (scratch / ".claude").mkdir(parents=True, exist_ok=True)
+                (scratch / ".claude" / ".credentials.json").write_text(json.dumps(
+                    {"claudeAiOauth": {"accessToken": "a", "refreshToken": "r", "expiresAt": 1}}))
+
+        stderr_capture = io.StringIO()
+        with mock.patch.dict(os.environ, {"FLEET_BROKER_HOME": str(broker_home)}):
+            with mock.patch("broker.login.subprocess.run", side_effect=subprocess_side_effect):
+                with mock.patch("broker.login.shutil.rmtree"):
+                    with contextlib.redirect_stderr(stderr_capture):
+                        result = login.main(["claude"])
+
+        # Verify scratch dir wasn't actually removed (rmtree was mocked), so warning should appear
+        stderr = stderr_capture.getvalue()
+        self.assertIn("warning: could not fully remove", stderr)
+        self.assertIn("it may hold login state", stderr)
+        self.assertEqual(result, 0)
+        # Verify credential was stored
+        cred_file = broker_home / "credentials" / "claude" / ".credentials.json"
+        self.assertTrue(cred_file.exists())
 
 
 if __name__ == "__main__":

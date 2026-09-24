@@ -77,6 +77,8 @@ def main(argv: list[str]) -> int:
         target = install(provider, scratch, home / "credentials")
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+        if scratch.exists():
+            print(f"warning: could not fully remove {scratch}; delete by hand (it may hold login state)", file=sys.stderr)
     print(f"{provider} login stored at {target}. Restart is not needed.")
     return 0
 
