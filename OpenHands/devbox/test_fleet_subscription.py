@@ -159,3 +159,20 @@ class PublicRefreshTests(unittest.TestCase):
             tokens = subscription.refresh_codex(Path(home), http, 1000.0)
             self.assertEqual(tokens["access_token"], "new")
             self.assertEqual(json.loads(path.read_text())["tokens"]["account_id"], "acct")
+
+
+class CredentialMissingTests(unittest.TestCase):
+    def test_token_endpoint_failure_raises_credential_missing(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / ".credentials.json"
+            path.write_text(json.dumps({"claudeAiOauth": {
+                "accessToken": "a", "refreshToken": "r", "expiresAt": 0}}))
+            with self.assertRaises(subscription.CredentialMissing):
+                subscription.refresh_claude(Path(home), lambda *args: (400, b"{}"), 1000.0)
+
+    def test_usage_endpoint_failure_is_a_poll_error_but_not_credential_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            http = FakeHttp({("GET", subscription.CLAUDE_USAGE_URL): (500, {})})
+            with self.assertRaises(subscription.PollError) as caught:
+                subscription.claude_window(claude_home(tmp), http, NOW)
+            self.assertNotIsInstance(caught.exception, subscription.CredentialMissing)

@@ -34,6 +34,10 @@ class PollError(RuntimeError):
     """A usage poll failed; its message never contains an OAuth token."""
 
 
+class CredentialMissing(PollError):
+    """No usable login; an operator must log in again."""
+
+
 def redact(text):
     return _SECRET.sub("[redacted]", str(text))
 
@@ -49,9 +53,9 @@ def _read_json(path):
     try:
         return json.loads(Path(path).read_text())
     except FileNotFoundError:
-        raise PollError(f"{path} missing") from None
+        raise CredentialMissing(f"{path} missing") from None
     except (OSError, ValueError) as exc:
-        raise PollError(f"could not read {path}: {exc.__class__.__name__}") from None
+        raise CredentialMissing(f"could not read {path}: {exc.__class__.__name__}") from None
 
 
 def write_json_atomically(path, data):
@@ -77,7 +81,7 @@ def write_json_atomically(path, data):
 def _post_json(http, url, payload):
     status, body = http("POST", url, {"Content-Type": "application/json"}, json.dumps(payload).encode())
     if status != 200:
-        raise PollError(f"token endpoint returned {status}")
+        raise CredentialMissing(f"token endpoint returned {status}")
     return _json(body)
 
 
@@ -89,7 +93,7 @@ def _refresh_claude(path, data, oauth, http, now):
         new_oauth["refreshToken"] = reply.get("refresh_token") or oauth["refreshToken"]
         new_oauth["expiresAt"] = int((now + int(reply["expires_in"])) * 1000)
     except (KeyError, TypeError, ValueError) as exc:
-        raise PollError(f"invalid token response: {exc.__class__.__name__}") from None
+        raise CredentialMissing(f"invalid token response: {exc.__class__.__name__}") from None
     saved = dict(data)
     saved["claudeAiOauth"] = new_oauth
     write_json_atomically(path, saved)
@@ -101,10 +105,10 @@ def claude_window(home, http, now):
     data = _read_json(path)
     oauth = data.get("claudeAiOauth") or {}
     if not oauth.get("accessToken"):
-        raise PollError(f"{path} has no accessToken")
+        raise CredentialMissing(f"{path} has no accessToken")
     if float(oauth.get("expiresAt") or 0) / 1000 - now < EXPIRY_BUFFER_S:
         if not oauth.get("refreshToken"):
-            raise PollError(f"{path} token expired and no refreshToken")
+            raise CredentialMissing(f"{path} token expired and no refreshToken")
         oauth = _refresh_claude(path, data, oauth, http, now)
     status, body = http("GET", CLAUDE_USAGE_URL, {"Authorization": f"Bearer {oauth['accessToken']}", "anthropic-beta": CLAUDE_BETA}, None)
     if status != 200:
@@ -137,7 +141,7 @@ def _refresh_codex(path, data, tokens, http, now):
         refreshed["access_token"] = reply["access_token"]
         refreshed["refresh_token"] = reply.get("refresh_token") or tokens["refresh_token"]
     except (KeyError, TypeError) as exc:
-        raise PollError(f"invalid token response: {exc.__class__.__name__}") from None
+        raise CredentialMissing(f"invalid token response: {exc.__class__.__name__}") from None
     if reply.get("id_token"):
         refreshed["id_token"] = reply["id_token"]
     saved = dict(data)
@@ -156,7 +160,7 @@ def codex_window(home, http, now):
     data = _read_json(path)
     tokens = data.get("tokens") or {}
     if not tokens.get("access_token") or not tokens.get("refresh_token"):
-        raise PollError(f"{path} has no tokens")
+        raise CredentialMissing(f"{path} has no tokens")
     refreshed = _parse_rfc3339(data.get("last_refresh"))
     if refreshed is None or now - refreshed > CODEX_STALE_S:
         tokens = _refresh_codex(path, data, tokens, http, now)
@@ -202,7 +206,7 @@ def refresh_claude(home, http, now):
     data = _read_json(path)
     oauth = data.get("claudeAiOauth") or {}
     if not oauth.get("refreshToken"):
-        raise PollError(f"{path} has no refreshToken")
+        raise CredentialMissing(f"{path} has no refreshToken")
     return _refresh_claude(path, data, oauth, http, now)
 
 
@@ -212,7 +216,7 @@ def refresh_codex(home, http, now):
     data = _read_json(path)
     tokens = data.get("tokens") or {}
     if not tokens.get("refresh_token"):
-        raise PollError(f"{path} has no refresh_token")
+        raise CredentialMissing(f"{path} has no refresh_token")
     return _refresh_codex(path, data, tokens, http, now)
 
 

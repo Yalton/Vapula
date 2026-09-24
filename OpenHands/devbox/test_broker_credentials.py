@@ -96,6 +96,24 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(status["claude"]["state"], "error")
         self.assertNotIn("real-access", json.dumps(status))
 
+    def test_status_flags_a_credential_file_without_an_access_token_as_needs_login(self):
+        home = self.root / "claude"
+        home.mkdir(exist_ok=True)
+        (home / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "refreshToken": "real-refresh", "expiresAt": 10_000_000}}))
+        status = self.store().status()
+        self.assertEqual(status["claude"]["state"], "needs-login")
+        self.assertIsNone(status["claude"]["window"])
+
+    def test_status_flags_a_usage_response_missing_the_weekly_window_as_an_error(self):
+        self.codex()
+        def http(method, url, headers, body):
+            return 200, json.dumps({"rate_limit": {"primary_window": {
+                "used_percent": 5, "limit_window_seconds": 18_000}}}).encode()
+        status = self.store(http=http).status()
+        self.assertEqual(status["codex"]["state"], "error")
+        self.assertIsNone(status["codex"]["window"])
+
 
 if __name__ == "__main__":
     unittest.main()

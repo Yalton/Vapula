@@ -91,12 +91,15 @@ class CredentialStore:
             try:
                 with self._locks[provider]:
                     window = reader(self.home(provider), self.http, self.clock())
+            except subscription.CredentialMissing as exc:
+                detail = subscription.redact(exc)
+                self._state[provider] = "needs-login"
+                report[provider] = {"state": "needs-login", "window": None, "detail": detail}
+                continue
             except subscription.PollError as exc:
                 detail = subscription.redact(exc)
-                state = "needs-login" if "token endpoint" in detail or "missing" in detail else "error"
-                if state == "needs-login":
-                    self._state[provider] = state
-                report[provider] = {"state": state, "window": None, "detail": detail}
+                self._state[provider] = "error"
+                report[provider] = {"state": "error", "window": None, "detail": detail}
                 continue
             self._state[provider] = "ok"
             report[provider] = {"state": "ok", "window": window, "detail": ""}
