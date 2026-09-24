@@ -1756,5 +1756,86 @@ class BrokerWiringTests(unittest.TestCase):
         self.assertEqual(start.call_args.args[5], settings)
 
 
+class BrokerRefusalTests(unittest.TestCase):
+    """A broker refusal is normal operation: it must never abort the scan or
+    spend a repair or CI attempt on a launch that never started."""
+
+    SETTINGS = {"verify_command": "python -m unittest", "broker_budget": 1000,
+                "broker_deadline_seconds": 60}
+
+    def _repair_bead(self):
+        return {"id": "fleet-repair", "status": "in_progress", "labels": ["tier:claude"], "metadata": {
+            "repo": "o/r", "issue": 9, "phase": "verification-failed", "attempt_kind": "normal",
+            **worker_metadata(conversation="worker-1"), "candidate_workspace": "/projects/candidate",
+            "candidate_branch": "fix/issue-9", "starting_sha": "base", "recovery_result": "failed",
+            "repair_attempts": 1,
+        }}
+
+    def test_broker_down_during_retained_repair_leaves_the_bead_for_retry(self):
+        bead = self._repair_bead()
+        def persist(_bead_id, **fields):
+            bead["metadata"].update(fields)
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan.broker_client, "register",
+                             side_effect=scan.broker_client.BrokerUnavailable("no socket")), \
+                patch.object(scan.isolation, "start_worker") as start, \
+                patch.object(scan.beads, "set_metadata", side_effect=persist) as metadata, \
+                patch.object(scan, "mark_repair_stuck") as stuck, \
+                patch("builtins.print"):
+            scan.recover_ci_candidates("token", "key")
+        start.assert_not_called()
+        metadata.assert_not_called()
+        stuck.assert_not_called()
+        self.assertEqual(bead["metadata"]["phase"], "verification-failed")
+        self.assertEqual(bead["metadata"]["repair_attempts"], 1)
+
+    def test_repair_marks_preparing_before_the_worker_starts(self):
+        bead = self._repair_bead()
+        phases = []
+        def persist(_bead_id, **fields):
+            bead["metadata"].update(fields)
+            phases.append(fields.get("phase"))
+        def start(*_args, **_kwargs):
+            self.assertEqual(phases, [scan.PHASE_REPAIR_PREPARING])
+            return worker("repair-1")
+        with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan.broker_client, "register", return_value="grant-token"), \
+                patch.object(scan.isolation, "start_worker", side_effect=start), \
+                patch.object(scan.beads, "set_metadata", side_effect=persist):
+            scan.repair_retained_candidate(bead, "token", "key")
+        self.assertEqual(bead["metadata"]["repair_attempts"], 2)
+        self.assertEqual(bead["metadata"]["repair_conversation_id"], "repair-1")
+
+    def test_broker_down_during_ci_fix_moves_on_to_the_next_pull(self):
+        beads_by_ref = {
+            "gitea-o/r#1": {"id": "fleet-1", "status": "in_progress", "labels": ["tier:claude"],
+                            "metadata": {"phase": "ci-failed"}},
+            "gitea-o/r#2": {"id": "fleet-2", "status": "in_progress", "labels": ["tier:local"],
+                            "metadata": {"phase": "ci-failed"}},
+        }
+        first, second = pull(11), pull(12)
+        first["body"], second["body"] = "Closes #1", "Closes #2"
+        red = {"statuses": [{"state": "failure"}]}
+        used = {"claude": {"five_hour": 1.0, "seven_day": 1.0}, "codex": None}
+        with patch.object(scan.beads, "index_by_external_ref", return_value=beads_by_ref), \
+                patch.object(scan, "failing_bot_prs", return_value=[(first, red), (second, red)]), \
+                patch.object(scan, "ci_phase_allows_retry", return_value=True), \
+                patch.object(scan, "ci_fix_attempts", return_value=0), \
+                patch.object(scan, "record_ci_fix_attempt") as record, \
+                patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
+                patch.object(scan.broker_client, "register",
+                             side_effect=scan.broker_client.BrokerUnavailable("no socket")), \
+                patch.object(scan.isolation, "start_worker", return_value=worker("ci-2")) as start, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch("builtins.print"):
+            spawned = scan.remediate_ci_failures(["o/r"], "bot", "token", "key", False, 5, used)
+        self.assertEqual(spawned, 1)
+        start.assert_called_once()
+        # Only the launch that actually started consumed a CI attempt.
+        record.assert_called_once_with("o/r", 12, "token")
+
+
 if __name__ == "__main__":
     unittest.main()
