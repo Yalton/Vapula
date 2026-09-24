@@ -22,6 +22,10 @@ DEFAULTS = {
     # these tags against a task before exposing a credential-free reference.
     "module_tags": [],
     "module_summary": "",
+    # Per-attempt spend limits enforced by the credential broker for the
+    # Claude and Codex tiers: vendor-reported tokens and wall-clock seconds.
+    "broker_budget": 3_000_000,
+    "broker_deadline_seconds": 7_200,
 }
 
 
@@ -52,4 +56,8 @@ def config(repo, fetch):
                                  if isinstance(tag, str) and tag.strip()]
     if not isinstance(merged["module_summary"], str):
         merged["module_summary"] = ""
+    for key in ("broker_budget", "broker_deadline_seconds"):
+        value = merged[key]
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            merged[key] = DEFAULTS[key]
     return merged
