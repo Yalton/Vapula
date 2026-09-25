@@ -1840,6 +1840,83 @@ class OrphanWorkerTests(unittest.TestCase):
         self.assertEqual(events[:2], [{"worker_container": self.NAME}, "start"])
 
 
+class ClosedBeadWorkerReapTests(unittest.TestCase):
+    """A worker whose bead is no longer in_progress is stopped and revoked."""
+
+    CLOSED = "fleet-worker-00000000000000c1"
+    ACTIVE = "fleet-worker-00000000000000a1"
+    STRAY = "fleet-worker-00000000000000f1"
+    USAGE = {"worker": CLOSED, "provider": "claude", "input_tokens": 5,
+             "output_tokens": 6, "requests": 2, "denied": 0}
+
+    def beads_list(self):
+        return [
+            {"id": "fleet-closed", "status": "closed", "metadata": {"worker_container": self.CLOSED}},
+            {"id": "fleet-active", "status": "in_progress", "metadata": {"worker_container": self.ACTIVE}},
+            {"id": "fleet-old", "status": "closed", "metadata": {"worker_container": ""}},
+        ]
+
+    def reap(self, running, dry_run=False, revoke=None):
+        with patch.object(scan.isolation, "running_workers", return_value=set(running)), \
+                patch.object(scan.beads, "list_all", return_value=self.beads_list()), \
+                patch.object(scan.isolation, "stop_worker") as stop, \
+                patch.object(scan.broker_client, "revoke",
+                             side_effect=revoke or (lambda name: self.USAGE if name == self.CLOSED else {})) as revoked, \
+                patch.object(scan.beads, "set_metadata") as metadata, \
+                patch("builtins.print"):
+            scan.reap_orphan_workers(dry_run=dry_run)
+        return stop, revoked, metadata
+
+    def test_a_worker_of_a_closed_bead_is_stopped_revoked_and_its_usage_recorded(self):
+        stop, revoked, metadata = self.reap({self.CLOSED})
+        stop.assert_called_once_with(self.CLOSED)
+        revoked.assert_called_once_with(self.CLOSED)
+        self.assertEqual(metadata.call_args_list, [call("fleet-closed", broker_usage=self.USAGE),
+                                                   call("fleet-closed", worker_container="")])
+
+    def test_a_worker_of_an_in_progress_bead_is_untouched(self):
+        stop, revoked, metadata = self.reap({self.ACTIVE})
+        stop.assert_not_called()
+        revoked.assert_not_called()
+        metadata.assert_not_called()
+
+    def test_an_unowned_worker_is_stopped_and_revoked_without_a_bead(self):
+        usage = {**self.USAGE, "worker": self.STRAY}
+        stop, revoked, metadata = self.reap({self.STRAY, self.ACTIVE}, revoke=lambda name: usage)
+        stop.assert_called_once_with(self.STRAY)
+        revoked.assert_called_once_with(self.STRAY)
+        metadata.assert_not_called()
+
+    def test_a_docker_error_stops_nothing_and_does_not_abort(self):
+        with patch.object(scan.isolation, "_run",
+                          side_effect=scan.isolation.subprocess.CalledProcessError(1, ["docker", "ps"])), \
+                patch.object(scan.beads, "list_all", return_value=self.beads_list()) as listed, \
+                patch.object(scan.isolation, "stop_worker") as stop, \
+                patch.object(scan.broker_client, "revoke") as revoked, \
+                patch("builtins.print") as printed:
+            scan.reap_orphan_workers()
+        stop.assert_not_called()
+        revoked.assert_not_called()
+        listed.assert_not_called()
+        self.assertEqual(len(printed.call_args_list), 1)
+
+    def test_a_dry_run_stops_nothing(self):
+        stop, revoked, metadata = self.reap({self.CLOSED, self.STRAY}, dry_run=True)
+        stop.assert_not_called()
+        revoked.assert_not_called()
+        metadata.assert_not_called()
+
+    def test_one_failed_stop_does_not_skip_the_rest(self):
+        with patch.object(scan.isolation, "running_workers", return_value={self.CLOSED, self.STRAY}), \
+                patch.object(scan.beads, "list_all", return_value=self.beads_list()), \
+                patch.object(scan.isolation, "stop_worker") as stop, \
+                patch.object(scan.broker_client, "revoke", side_effect=ValueError("bad reply")), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch("builtins.print"):
+            scan.reap_orphan_workers()
+        self.assertEqual({c.args[0] for c in stop.call_args_list}, {self.CLOSED, self.STRAY})
+
+
 class BrokerWiringTests(unittest.TestCase):
     """Every launch and stop path goes through the broker-aware helpers."""
 

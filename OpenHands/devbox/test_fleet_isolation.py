@@ -114,6 +114,20 @@ class IsolationTests(unittest.TestCase):
         self.assertIn("/home/openhands:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700", launch)
         self.assertNotIn(str(source), " ".join(launch))
 
+    @patch("fleet.isolation._run")
+    def test_running_workers_lists_only_fleet_worker_names(self, run):
+        run.return_value.stdout = "fleet-worker-0123456789abcdef\nfleet-worker-fedcba9876543210\n"
+        self.assertEqual(isolation.running_workers(),
+                         {"fleet-worker-0123456789abcdef", "fleet-worker-fedcba9876543210"})
+        self.assertEqual(run.call_args.args[0],
+                         ["ps", "--filter", "name=^fleet-worker-", "--format", "{{.Names}}"])
+
+    @patch("fleet.isolation._run", side_effect=OSError("no docker"))
+    def test_running_workers_is_empty_when_docker_fails(self, _run):
+        with patch("builtins.print") as printed:
+            self.assertEqual(isolation.running_workers(), set())
+        self.assertEqual(len(printed.call_args_list), 1)
+
     def test_new_worker_names_match_the_broker_pattern(self):
         self.assertRegex(isolation.new_worker_name(), r"^fleet-worker-[0-9a-f]{16}$")
 

@@ -16,6 +16,7 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -219,6 +220,21 @@ def start_worker(workspace: str | Path, payload: dict, *, name: str | None = Non
 
 def worker_status(worker: Worker) -> str:
     return str(_request(worker.endpoint, worker.key, f"/api/conversations/{worker.conversation}").get("execution_status") or "")
+
+
+def running_workers() -> set[str]:
+    """Names of every running fleet worker container, or none if Docker fails.
+
+    A Docker failure must never abort a scan, so it is reported on one line and
+    treated as "no workers seen": the caller then stops nothing.
+    """
+    try:
+        result = _run(["ps", "--filter", "name=^fleet-worker-", "--format", "{{.Names}}"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = (str(exc).splitlines() or [exc.__class__.__name__])[0]
+        print(f"  docker: could not list running workers ({detail})", file=sys.stderr)
+        return set()
+    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
 
 
 def stop_worker(container: str) -> None:

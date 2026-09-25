@@ -996,8 +996,51 @@ def stop_and_revoke(bead, worker):
         # A down broker holds no grants; its usage record stays on disk.
         print(f"  broker: could not revoke {worker.container} ({exc})", file=sys.stderr)
         return
-    if spent and spent.get("requests"):
+    if bead is not None and spent and spent.get("requests"):
         beads.set_metadata(bead["id"], broker_usage=spent)
+
+
+def reap_orphan_workers(dry_run=False):
+    """Stop and revoke every running worker that no in_progress bead owns.
+
+    reconcile and CI recovery only look at in_progress beads, so a bead closed
+    while its worker runs (issue closed, agent label removed, a green merge
+    during a CI fix) would otherwise leave that container running on a live
+    grant until its deadline. A container whose bead is known has its usage
+    recorded there and its worker_container cleared so it is never revisited.
+    """
+    running = isolation.running_workers()
+    if not running:
+        return
+    try:
+        all_beads = beads.list_all()
+    except Exception as exc:  # noqa: BLE001 - ownership unknown: stop nothing
+        print(f"  could not list beads to find orphan workers ({exc})", file=sys.stderr)
+        return
+    owned, former = set(), {}
+    for bead in all_beads:
+        name = (bead.get("metadata") or {}).get("worker_container")
+        if not name:
+            continue
+        if bead.get("status") == "in_progress":
+            owned.add(name)
+        else:
+            former.setdefault(name, bead)
+    for name in sorted(running - owned):
+        bead = former.get(name)
+        owner = f"bead {bead['id']} ({bead.get('status')})" if bead else "no bead"
+        if dry_run:
+            print(f"  would stop orphan worker {name}: {owner}")
+            continue
+        try:
+            stop_and_revoke(bead, launched_container(name))
+            if bead is not None:
+                beads.set_metadata(bead["id"], worker_container="")
+            print(f"  stopped orphan worker {name}: {owner}")
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one worker must not abort the scan
+            print(f"  could not stop orphan worker {name} ({exc})", file=sys.stderr)
 
 
 def reconcile(token, key):
@@ -1980,6 +2023,10 @@ def _main():
         phase("reconcile")
         reconcile(token, key)
         recover_ci_candidates(token, key)
+        reap_orphan_workers()
+    else:
+        phase("reconcile")
+        reap_orphan_workers(dry_run=True)
 
     # The integration branch is the one branch the scheduler owns. Workers build
     # on it and their merged work accumulates there, so a dependent clones a base
