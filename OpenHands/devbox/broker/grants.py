@@ -42,6 +42,9 @@ class Grant:
     requests: int = 0
     denied: int = 0
     active: int = 0
+    # Tokens held by admitted, still-open requests: each one's worst case
+    # (input floor plus its output limit) until it settles.
+    reserved: int = 0
 
 
 def _digest(token: str) -> str:
@@ -86,16 +89,29 @@ class GrantTable:
             raise Refused(429, "budget exhausted")
         return grant
 
-    def admit(self, grant: Grant) -> None:
+    def admit(self, grant: Grant, reservation: int) -> None:
+        """Admit one request, reserving its worst-case spend against the budget.
+
+        check() alone compares only what has been charged, so a worker just
+        under budget could otherwise open several huge requests at once. The
+        reservation is held until finish() releases it.
+        """
+        reservation = max(0, int(reservation))
         with self._lock:
             if grant.active >= MAX_CONCURRENT:
                 raise Refused(403, "too many concurrent requests")
+            spent = grant.input_tokens + grant.output_tokens
+            if spent + grant.reserved + reservation > grant.budget:
+                raise Refused(429, "budget exhausted")
+            grant.reserved += reservation
             grant.active += 1
             grant.requests += 1
 
-    def finish(self, grant: Grant) -> None:
+    def finish(self, grant: Grant, reservation: int) -> None:
+        """Settle an admitted request: free its slot and release its reservation."""
         with self._lock:
             grant.active = max(0, grant.active - 1)
+            grant.reserved = max(0, grant.reserved - max(0, int(reservation)))
 
     def charge(self, grant: Grant, input_tokens: int, output_tokens: int) -> None:
         with self._lock:

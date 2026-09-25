@@ -10,12 +10,13 @@ from __future__ import annotations
 import http.client
 import http.server
 import json
+import math
 import time
 from urllib.parse import urlsplit
 
 from broker.credentials import NeedsLogin
 from broker.grants import Refused
-from broker.meter import Meter
+from broker.meter import CODEX_OUTPUT_ESTIMATE, Meter
 
 ROUTES = {
     "claude": {("POST", "/v1/messages"), ("POST", "/v1/messages/count_tokens")},
@@ -145,8 +146,20 @@ def make_handler(grants, credentials, upstream: str, log=print):
             model = parsed.get("model") if isinstance(parsed, dict) else None
             if not (isinstance(model, str) and model.startswith(MODEL_PREFIXES[provider])):
                 return self._refuse(403, "model not allowed", grant)
+            # count_tokens is free: no Meter is built, nothing is reserved and
+            # nothing is ever charged for it, but everything else (admission,
+            # header swap, streaming, the request count) proceeds as normal.
+            free = parts.path == COUNT_TOKENS_PATH
+            output_limit = Meter.max_tokens_from(provider, parsed)
+            if provider == "claude" and not free and output_limit is None:
+                return self._refuse(403, "max_tokens required", grant)
+            # Reserve the request's worst case -- the same input floor and
+            # output limit the meter charges a truncated stream -- so that
+            # concurrent requests cannot together overshoot the budget.
+            reservation = 0 if free else (math.ceil(len(body) / 4) +
+                                          (output_limit or CODEX_OUTPUT_ESTIMATE))
             try:
-                grants.admit(grant)
+                grants.admit(grant, reservation)
             except Refused as refusal:
                 return self._refuse(refusal.status, refusal.reason, grant)
             status, charged = 0, (0, 0)
@@ -168,11 +181,7 @@ def make_handler(grants, credentials, upstream: str, log=print):
                 status = response.status
                 ok = 200 <= status < 300
                 streaming = "text/event-stream" in (response.getheader("Content-Type") or "")
-                # count_tokens is free: no Meter is built and nothing is ever
-                # charged for it, but everything else (admission, header
-                # swap, streaming, the request count) proceeds as normal.
-                free = parts.path == COUNT_TOKENS_PATH
-                meter = None if free else Meter(provider, streaming, Meter.max_tokens_from(provider, parsed), len(body))
+                meter = None if free else Meter(provider, streaming, output_limit, len(body))
                 charged_already = client_gone = False
                 # Header sending and body streaming both live inside this
                 # try/finally: a client that disconnects the instant upstream
@@ -227,7 +236,10 @@ def make_handler(grants, credentials, upstream: str, log=print):
                         charged = meter.finish()
                         grants.charge(grant, *charged)
             finally:
-                grants.finish(grant)
+                # The one place an admitted request settles: every path above
+                # (success, upstream error, 502, 503, disconnect, exception)
+                # releases its reservation here exactly once.
+                grants.finish(grant, reservation)
                 log(json.dumps({"worker": grant.worker, "provider": provider,
                                 "path": urlsplit(self.path).path, "status": status,
                                 "input_tokens": charged[0], "output_tokens": charged[1],

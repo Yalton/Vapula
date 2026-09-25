@@ -49,11 +49,34 @@ class GrantTableTests(unittest.TestCase):
     def test_concurrency_limit_is_403_and_finish_frees_a_slot(self):
         grant = self.table.check(self.table.register(WORKER, "claude", 100, 60))
         for _ in range(grants.MAX_CONCURRENT):
-            self.table.admit(grant)
-        self.refused(403, "too many concurrent requests", self.table.admit, grant)
-        self.table.finish(grant)
-        self.table.admit(grant)
+            self.table.admit(grant, 0)
+        self.refused(403, "too many concurrent requests", self.table.admit, grant, 0)
+        self.table.finish(grant, 0)
+        self.table.admit(grant, 0)
         self.assertEqual(grant.requests, grants.MAX_CONCURRENT + 1)
+
+    def test_an_in_flight_reservation_refuses_a_request_that_would_overshoot(self):
+        grant = self.table.check(self.table.register(WORKER, "claude", 1000, 60))
+        self.table.admit(grant, 800)
+        self.refused(429, "budget exhausted", self.table.admit, grant, 300)
+        self.assertEqual((grant.reserved, grant.active, grant.requests), (800, 1, 1))
+        # The first request settles at its real, smaller usage.
+        self.table.charge(grant, 100, 50)
+        self.table.finish(grant, 800)
+        self.assertEqual(grant.reserved, 0)
+        self.table.admit(grant, 300)
+        self.assertEqual((grant.reserved, grant.active, grant.requests), (300, 1, 2))
+
+    def test_a_reservation_that_exactly_fits_is_admitted(self):
+        grant = self.table.check(self.table.register(WORKER, "claude", 1000, 60))
+        self.table.charge(grant, 400, 0)
+        self.table.admit(grant, 600)
+        self.refused(429, "budget exhausted", self.table.admit, grant, 1)
+
+    def test_check_still_compares_only_charged_tokens(self):
+        token = self.table.register(WORKER, "claude", 1000, 60)
+        self.table.admit(self.table.check(token), 999)
+        self.assertEqual(self.table.check(token).worker, WORKER)
 
     def test_invalid_registration_is_rejected(self):
         for args in (("../escape", "claude", 1, 1), (WORKER, "gemini", 1, 1),

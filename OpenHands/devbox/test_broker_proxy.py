@@ -215,17 +215,141 @@ class ProxyTests(unittest.TestCase):
         expected_floor = math.ceil(len(json.dumps(payload).encode()) / 4)
         self.assertEqual(self.table.revoke(WORKER)["input_tokens"], expected_floor)
 
+    def reservation(self, body=None):
+        payload = json.dumps(body if body is not None else
+                             {"model": "claude-opus-5-5", "max_tokens": 64, "stream": True}).encode()
+        return math.ceil(len(payload) / 4) + (body or {"max_tokens": 64}).get("max_tokens", 0)
+
     def test_budget_exhaustion_refuses_the_next_request(self):
-        self.table.charge(self.table.check(self.token), 995, 0)
-        self.assertEqual(self.request()[0], 200)  # admitted with 5 tokens left, charged in full
+        # Admitted with exactly its worst case left, charged in full; the
+        # next request no longer fits.
+        self.table.charge(self.table.check(self.token), 1000 - self.reservation(), 0)
+        self.assertEqual(self.request()[0], 200)
         self.assertEqual(self.request()[0], 429)
 
     def test_codex_gets_account_header(self):
-        token = self.table.register("fleet-worker-fedcba9876543210", "codex", 1000, 60)
+        # Without max_output_tokens a Codex request reserves 32,000 output
+        # tokens, so its grant must be able to hold that.
+        token = self.table.register("fleet-worker-fedcba9876543210", "codex", 100_000, 60)
         status, _ = self.request(path="/v1/responses", token=token,
                                  body={"model": "gpt-5.6-terra", "stream": True})
         self.assertEqual(status, 200)
         self.assertEqual(self.seen[0][1]["ChatGPT-Account-Id"], "acct")
+
+    # -- Security fix F3: in-flight reservations ------------------------------
+
+    def settled(self):
+        """The grant once the proxy has run its request's finally block.
+
+        The worker sees the response complete a moment before the handler
+        settles it, so poll rather than race the handler thread.
+        """
+        deadline = time.monotonic() + 5
+        grant = self.table.check(self.token)
+        while time.monotonic() < deadline and grant.active:
+            time.sleep(0.02)
+        return grant
+
+    def hold_upstream(self):
+        """Make upstream block every request until the returned event is set."""
+        release, arrived = threading.Event(), threading.Semaphore(0)
+        original = self.upstream.RequestHandlerClass.do_POST
+
+        def do_POST(handler):
+            arrived.release()
+            release.wait(10)
+            original(handler)
+        self.upstream.RequestHandlerClass.do_POST = do_POST
+        self.addCleanup(release.set)
+        return release, arrived
+
+    def test_a_second_request_is_refused_while_the_first_holds_its_reservation(self):
+        first = {"model": "claude-opus-5-5", "max_tokens": 800 - self.reservation(
+            {"model": "claude-opus-5-5", "max_tokens": 0, "stream": True}), "stream": True}
+        # Serialized max_tokens changes length only if its digit count does.
+        self.assertEqual(self.reservation(first), 800)
+        second = {"model": "claude-opus-5-5", "max_tokens": 300 - 16, "stream": True}
+        self.assertEqual(self.reservation(second), 300)
+        release, arrived = self.hold_upstream()
+        results = []
+        thread = threading.Thread(target=lambda: results.append(self.request(body=first)[0]))
+        thread.start()
+        self.assertTrue(arrived.acquire(timeout=5))
+        grant = self.table.check(self.token)
+        self.assertEqual(grant.reserved, 800)
+        self.assertEqual(self.request(body=second)[0], 429)
+        release.set()
+        thread.join(10)
+        self.assertEqual(results, [200])
+        grant = self.settled()
+        self.assertEqual((grant.reserved, grant.active), (0, 0))
+        self.assertEqual(grant.input_tokens + grant.output_tokens, 15)  # real usage, not 800
+        self.assertEqual(self.request(body=second)[0], 200)
+        self.assertEqual(self.settled().reserved, 0)
+
+    def test_reservation_is_released_on_upstream_error(self):
+        self.upstream_status[:] = [500]
+        self.assertEqual(self.request()[0], 500)
+        grant = self.settled()
+        self.assertEqual((grant.reserved, grant.active), (0, 0))
+
+    def test_reservation_is_released_when_upstream_is_unreachable_or_needs_login(self):
+        self.creds.login = False
+        self.assertEqual(self.request()[0], 503)
+        self.creds.login = True
+        self.upstream.shutdown()
+        self.upstream.server_close()
+        self.assertEqual(self.request()[0], 502)
+        grant = self.settled()
+        self.assertEqual((grant.reserved, grant.active), (0, 0))
+
+    def test_reservation_is_released_on_client_disconnect(self):
+        payload = json.dumps({"model": "claude-opus-5-5", "max_tokens": 64, "stream": True}).encode()
+        sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10)
+        sock.sendall((f"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      f"Authorization: Bearer {self.token}\r\nContent-Type: application/json\r\n"
+                      f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode() + payload)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+        deadline = time.monotonic() + 5
+        grant = self.table.check(self.token)
+        while time.monotonic() < deadline and (grant.requests == 0 or grant.active):
+            time.sleep(0.02)
+        self.assertEqual((grant.requests, grant.active, grant.reserved), (1, 0, 0))
+
+    def test_count_tokens_reserves_nothing(self):
+        self.table.charge(self.table.check(self.token), 999, 0)
+        self.upstream_response = (json.dumps({"input_tokens": 100000}).encode(), "application/json")
+        body = {"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "x" * 4096}]}
+        release, arrived = self.hold_upstream()
+        results = []
+        thread = threading.Thread(target=lambda: results.append(
+            self.request(path="/v1/messages/count_tokens", body=body)[0]))
+        thread.start()
+        self.assertTrue(arrived.acquire(timeout=5))
+        self.assertEqual(self.table.check(self.token).reserved, 0)
+        release.set()
+        thread.join(10)
+        self.assertEqual(results, [200])
+        grant = self.settled()
+        self.assertEqual((grant.input_tokens, grant.output_tokens, grant.reserved), (999, 0, 0))
+
+    def test_claude_messages_without_max_tokens_is_refused(self):
+        for body in ({"model": "claude-opus-5-5", "stream": True},
+                     {"model": "claude-opus-5-5", "max_tokens": "64"},
+                     {"model": "claude-opus-5-5", "max_tokens": True}):
+            status, data = self.request(body=body)
+            self.assertEqual(status, 403)
+            self.assertIn(b"max_tokens required", data)
+        self.assertEqual(self.seen, [])
+        self.assertEqual(self.table.check(self.token).requests, 0)
+
+    def test_codex_reservation_falls_back_to_the_output_estimate(self):
+        token = self.table.register("fleet-worker-fedcba9876543210", "codex", 32_000, 60)
+        body = {"model": "gpt-5.6-terra", "stream": True}
+        self.assertEqual(self.request(path="/v1/responses", token=token, body=body)[0], 429)
+        body["max_output_tokens"] = 1000
+        self.assertEqual(self.request(path="/v1/responses", token=token, body=body)[0], 200)
 
     # -- Fix round 1: security-boundary regressions --------------------------
 
