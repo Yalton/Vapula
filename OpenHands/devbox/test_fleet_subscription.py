@@ -207,3 +207,33 @@ class CredentialMissingTests(unittest.TestCase):
             with self.assertRaises(subscription.PollError) as caught:
                 subscription.claude_window(claude_home(tmp), http, NOW)
             self.assertNotIsInstance(caught.exception, subscription.CredentialMissing)
+
+
+class UserAgentTests(unittest.TestCase):
+    def test_urllib_http_sends_an_explicit_user_agent(self):
+        # Cloudflare in front of the Claude token endpoint answers Python's
+        # default User-Agent with 403 (error 1010), which looked like a dead
+        # login while the refresh token was never even presented.
+        seen = {}
+
+        class Response:
+            status = 200
+
+            def read(self):
+                return b"{}"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(request, timeout):
+            seen.update({k.lower(): v for k, v in request.header_items()})
+            return Response()
+
+        with patch.object(subscription.urllib.request, "urlopen", side_effect=fake_urlopen):
+            subscription.urllib_http("POST", "https://example.test/token",
+                                     {"Content-Type": "application/json"}, b"{}")
+        self.assertEqual(seen["user-agent"], subscription.USER_AGENT)
+        self.assertNotIn("python-urllib", seen["user-agent"].lower())

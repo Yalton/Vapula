@@ -24,6 +24,9 @@ CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 HTTP_TIMEOUT = 15
+# Cloudflare in front of the Claude token endpoint rejects Python's default
+# User-Agent with 403 (error 1010) before the request reaches Anthropic.
+USER_AGENT = "fleet-broker/1.0"
 EXPIRY_BUFFER_S = 60
 CODEX_STALE_S = 24 * 60 * 60
 PROVIDERS = ("claude", "codex")
@@ -232,7 +235,7 @@ def refresh_codex(home, http, now):
 
 
 def urllib_http(method, url, headers, body):
-    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    req = urllib.request.Request(url, data=body, method=method, headers={"User-Agent": USER_AGENT, **headers})
     try:
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as response:
             return response.status, response.read()
