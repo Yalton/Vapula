@@ -1,0 +1,21 @@
+[Unit]
+Description=Fleet credential broker (owns frontier OAuth; per-worker grants)
+After=network-online.target headroom-proxy.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/agent-fleet/controller
+Environment=FLEET_BROKER_HOME=%h/agent-fleet/broker
+Environment=FLEET_BROKER_LISTEN=172.17.0.1:8790
+Environment=FLEET_BROKER_UPSTREAM=http://172.17.0.1:8787
+ExecStartPre=/bin/sh -c 'for i in $(seq 30); do ip -4 addr show docker0 >/dev/null 2>&1 && exit 0; sleep 2; done; exit 1'
+ExecStart=/usr/bin/python3 -u -m broker.service
+Restart=on-failure
+RestartSec=5
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

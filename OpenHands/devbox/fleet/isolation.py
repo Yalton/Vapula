@@ -16,6 +16,7 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -27,6 +28,9 @@ IMAGE = os.environ.get("FLEET_AGENT_IMAGE", "ghcr.io/openhands/agent-canvas:1.17
 DOCKER = os.environ.get("FLEET_DOCKER", "docker")
 WORKER_TIMEOUT_SECONDS = int(os.environ.get("FLEET_WORKER_START_TIMEOUT", "45"))
 VERIFY_TIMEOUT_SECONDS = int(os.environ.get("FLEET_VERIFY_TIMEOUT", "300"))
+# Workers run on a dedicated bridge created by deploy.sh with inter-container
+# traffic disabled, so no worker can reach another worker's agent server.
+WORKER_NETWORK = os.environ.get("FLEET_WORKER_NETWORK", "fleet-workers")
 
 
 @dataclass(frozen=True)
@@ -81,6 +85,11 @@ def terminal_status(worker: Worker) -> str | None:
 
 def _name(kind: str) -> str:
     return f"fleet-{kind}-{uuid.uuid4().hex[:16]}"
+
+
+def new_worker_name() -> str:
+    """Name a worker before launch so a broker grant can be keyed to it."""
+    return _name("worker")
 
 
 def _run(args: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
@@ -155,14 +164,23 @@ def _request(endpoint: str, key: str, path: str, method: str = "GET", payload=No
         raise RuntimeError(f"worker API {method} {path} -> {exc.code}: {exc.read().decode()}") from exc
 
 
-def start_worker(workspace: str | Path, payload: dict) -> Worker:
-    """Start a fresh local-tier agent server and immediately start its job."""
+def start_worker(workspace: str | Path, payload: dict, *, name: str | None = None,
+                 env: dict[str, str] | None = None) -> Worker:
+    """Start a fresh agent server and immediately start its job.
+
+    *env* carries only broker-issued values (a base URL and a per-worker
+    token); no controller credential is ever passed to a worker.
+    """
     checkout = Path(workspace).resolve()
     if not checkout.is_dir():
         raise RuntimeError(f"candidate workspace does not exist: {checkout}")
-    name, key = _name("worker"), secrets.token_urlsafe(32)
-    args = _hardening_args(name, checkout, network="bridge", detached=True) + [
-        "--publish", "127.0.0.1::8000", "--env", f"LOCAL_BACKEND_API_KEY={key}",
+    name, key = name or _name("worker"), secrets.token_urlsafe(32)
+    extra = [arg for item in sorted((env or {}).items()) for arg in ("--env", f"{item[0]}={item[1]}")]
+    # The entrypoint below replaces the image's own, so the key must use the
+    # names openhands-agent-server itself reads; without one it skips auth.
+    args = _hardening_args(name, checkout, network=WORKER_NETWORK, detached=True) + [
+        "--publish", "127.0.0.1::8000",
+        "--env", f"OH_SESSION_API_KEYS_0={key}", "--env", f"SESSION_API_KEY={key}", *extra,
         "--entrypoint", "/bin/sh", IMAGE, "-c",
         "umask 0007; git config --global --add safe.directory /workspace; "
         "exec openhands-agent-server --host 0.0.0.0 --port 8000",
@@ -202,6 +220,21 @@ def start_worker(workspace: str | Path, payload: dict) -> Worker:
 
 def worker_status(worker: Worker) -> str:
     return str(_request(worker.endpoint, worker.key, f"/api/conversations/{worker.conversation}").get("execution_status") or "")
+
+
+def running_workers() -> set[str]:
+    """Names of every running fleet worker container, or none if Docker fails.
+
+    A Docker failure must never abort a scan, so it is reported on one line and
+    treated as "no workers seen": the caller then stops nothing.
+    """
+    try:
+        result = _run(["ps", "--filter", "name=^fleet-worker-", "--format", "{{.Names}}"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = (str(exc).splitlines() or [exc.__class__.__name__])[0]
+        print(f"  docker: could not list running workers ({detail})", file=sys.stderr)
+        return set()
+    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
 
 
 def stop_worker(container: str) -> None:

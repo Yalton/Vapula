@@ -1,0 +1,575 @@
+"""End-to-end tests of the broker's worker-facing proxy against a fake upstream."""
+
+from __future__ import annotations
+
+import http.client
+import http.server
+import json
+import math
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from broker import credentials, grants, proxy
+
+WORKER = "fleet-worker-0123456789abcdef"
+STREAM = (b'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n'
+          b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":5}}\n\n'
+          b'event: message_stop\ndata: {"type":"message_stop"}\n\n')
+
+
+class FakeCredentials:
+    def __init__(self):
+        self.refreshed = 0
+        self.login = True
+
+    def headers(self, provider):
+        if not self.login:
+            raise credentials.NeedsLogin(provider)
+        token = "real-access" if self.refreshed == 0 else "fresh-access"
+        extra = {"ChatGPT-Account-Id": "acct"} if provider == "codex" else {}
+        return {"Authorization": f"Bearer {token}", **extra}
+
+    def refresh(self, provider):
+        self.refreshed += 1
+
+
+class ProxyTests(unittest.TestCase):
+    def setUp(self):
+        self.seen = []
+        self.upstream_status = [200]
+        # When set, (payload, content_type) overrides the default STREAM /
+        # error-JSON response on a 200 -- used by tests that need a specific
+        # non-streaming upstream body (e.g. a count_tokens reply).
+        self.upstream_response = None
+        test = self
+
+        class Upstream(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                test.seen.append((self.path, dict(self.headers), body))
+                status = test.upstream_status.pop(0) if len(test.upstream_status) > 1 else test.upstream_status[0]
+                if test.upstream_response is not None and status == 200:
+                    payload, content_type = test.upstream_response
+                else:
+                    payload = STREAM if status == 200 else b'{"error":"upstream"}'
+                    content_type = "text/event-stream" if status == 200 else "application/json"
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        self.upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        # Registered in this order so cleanups run LIFO: shutdown() (stop the
+        # serve_forever loop) before server_close() (release the listening
+        # socket), avoiding ResourceWarnings for unclosed sockets.
+        self.addCleanup(self.upstream.server_close)
+        self.addCleanup(self.upstream.shutdown)
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.table = grants.GrantTable(Path(self.tempdir.name))
+        self.creds = FakeCredentials()
+        self.logs = []
+        handler = proxy.make_handler(self.table, self.creds,
+                                     f"http://127.0.0.1:{self.upstream.server_address[1]}", log=self.logs.append)
+        self.server = proxy.serve(("127.0.0.1", 0), handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.token = self.table.register(WORKER, "claude", 1000, 60)
+
+    def request(self, path="/v1/messages?beta=true", body=None, token=None, method="POST", headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+        self.addCleanup(connection.close)
+        payload = json.dumps(body if body is not None else
+                             {"model": "claude-opus-5-5", "max_tokens": 64, "stream": True}).encode()
+        connection.request(method, path, body=payload, headers={
+            "Authorization": f"Bearer {token or self.token}", "anthropic-beta": "claude-code-20250219",
+            "Content-Type": "application/json", **(headers or {})})
+        response = connection.getresponse()
+        result = response.status, response.read()
+        connection.close()
+        return result
+
+    def raw_exchange(self, request_line, extra_headers="", body=b"", timeout=10):
+        """Send a literal HTTP/1.1 request over a raw socket.
+
+        Used where http.client would normalize or reject the request target
+        or headers we need to send exactly as written (e.g. absolute-form or
+        protocol-relative request targets).
+        """
+        sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=timeout)
+        self.addCleanup(sock.close)
+        head = f"{request_line}\r\nHost: 127.0.0.1\r\n{extra_headers}Connection: close\r\n\r\n".encode()
+        sock.sendall(head + body)
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        status, data = response.status, response.read()
+        response.close()
+        return status, data
+
+    def test_forwards_with_real_credentials_and_meters_usage(self):
+        status, body = self.request()
+        self.assertEqual(status, 200)
+        self.assertEqual(body, STREAM)
+        path, headers, _ = self.seen[0]
+        self.assertEqual(path, "/v1/messages?beta=true")
+        self.assertEqual(headers["Authorization"], "Bearer real-access")
+        self.assertEqual(headers["anthropic-beta"], "claude-code-20250219,oauth-2025-04-20")
+        self.assertEqual(self.table.revoke(WORKER)["input_tokens"], 10)
+
+    def test_worker_token_never_reaches_upstream_or_logs(self):
+        self.request()
+        self.assertNotIn(self.token, json.dumps([dict(h) for _, h, _ in self.seen]))
+        self.assertNotIn(self.token, "\n".join(self.logs))
+        self.assertNotIn("real-access", "\n".join(self.logs))
+
+    def test_refusals(self):
+        self.assertEqual(self.request(token="bogus")[0], 401)
+        self.assertEqual(self.request(path="/v1/complete")[0], 403)
+        self.assertEqual(self.request(method="GET")[0], 403)
+        self.assertEqual(self.request(body={"model": "gpt-5.6-terra", "max_tokens": 1})[0], 403)
+        self.assertEqual(self.request(headers={"Upgrade": "websocket"})[0], 403)
+        self.assertEqual(self.table.revoke(WORKER)["denied"], 4)
+        self.assertEqual(self.seen, [])
+
+    def test_oversized_body_is_refused(self):
+        # Controller ruling: do NOT send a real >4 MiB body -- the proxy
+        # correctly refuses on the Content-Length header before reading the
+        # body, so a client actually streaming that much data would just see
+        # BrokenPipe/ECONNRESET and the test would flake. Instead send a
+        # small JSON body but lie about its size via an explicit
+        # Content-Length header, using http.client's header passthrough
+        # (supplying our own "Content-Length" suppresses http.client's
+        # auto-computed one). The proxy's behavior under test -- checking
+        # Content-Length before reading the body -- is unchanged.
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+        self.addCleanup(connection.close)
+        body = json.dumps({"model": "claude-opus-5-5", "max_tokens": 64}).encode()
+        connection.request("POST", "/v1/messages", body=body, headers={
+            "Authorization": f"Bearer {self.token}",
+            "Content-Type": "application/json",
+            "Content-Length": str(proxy.MAX_BODY + 1),
+        })
+        response = connection.getresponse()
+        status = response.status
+        response.read()
+        connection.close()
+        self.assertEqual(status, 403)
+
+    def test_needs_login_is_503(self):
+        self.creds.login = False
+        self.assertEqual(self.request()[0], 503)
+
+    def test_upstream_401_refreshes_once_and_retries(self):
+        self.upstream_status[:] = [401, 200]
+        self.assertEqual(self.request()[0], 200)
+        self.assertEqual(self.creds.refreshed, 1)
+        self.assertEqual(self.seen[1][1]["Authorization"], "Bearer fresh-access")
+
+    def test_upstream_5xx_passes_through_uncharged(self):
+        self.upstream_status[:] = [502]
+        self.assertEqual(self.request()[0], 502)
+        usage = self.table.revoke(WORKER)
+        self.assertEqual((usage.get("input_tokens", 0), usage.get("output_tokens", 0)), (0, 0))
+
+    # -- Fix round 2: count_tokens must never be charged ---------------------
+
+    def test_count_tokens_request_is_never_charged(self):
+        # count_tokens is free at the vendor. A large body must not be
+        # charged against the input-floor estimate, and an upstream reply
+        # with a bare "input_tokens" key (no "usage" object -- the real
+        # count_tokens response shape) must not be treated as truncated
+        # either.
+        self.upstream_response = (json.dumps({"input_tokens": 100000}).encode(), "application/json")
+        body = {"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "x" * (400 * 1024)}]}
+        status, response_body = self.request(path="/v1/messages/count_tokens", body=body)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(response_body), {"input_tokens": 100000})
+        grant = self.table.check(self.token)
+        self.assertEqual((grant.input_tokens, grant.output_tokens), (0, 0))
+        self.assertEqual(grant.requests, 1)
+        self.assertEqual(self.table.revoke(WORKER)["requests"], 1)
+
+    def test_messages_without_usage_still_charges_the_input_floor(self):
+        # Guards against the count_tokens exemption widening by accident:
+        # an ordinary /v1/messages response that never reports usage must
+        # still be charged the request-body input floor.
+        self.upstream_response = (b'{"id":"msg_1"}', "application/json")
+        payload = {"model": "claude-opus-5-5", "max_tokens": 64}
+        status, _ = self.request(body=payload)
+        self.assertEqual(status, 200)
+        expected_floor = math.ceil(len(json.dumps(payload).encode()) / 4)
+        self.assertEqual(self.table.revoke(WORKER)["input_tokens"], expected_floor)
+
+    def reservation(self, body=None):
+        payload = json.dumps(body if body is not None else
+                             {"model": "claude-opus-5-5", "max_tokens": 64, "stream": True}).encode()
+        return math.ceil(len(payload) / 4) + (body or {"max_tokens": 64}).get("max_tokens", 0)
+
+    def test_budget_exhaustion_refuses_the_next_request(self):
+        # Admitted with exactly its worst case left, charged in full; the
+        # next request no longer fits.
+        self.table.charge(self.table.check(self.token), 1000 - self.reservation(), 0)
+        self.assertEqual(self.request()[0], 200)
+        self.assertEqual(self.request()[0], 429)
+
+    def test_codex_gets_account_header(self):
+        # Without max_output_tokens a Codex request reserves 32,000 output
+        # tokens, so its grant must be able to hold that.
+        token = self.table.register("fleet-worker-fedcba9876543210", "codex", 100_000, 60)
+        status, _ = self.request(path="/v1/responses", token=token,
+                                 body={"model": "gpt-5.6-terra", "stream": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.seen[0][1]["ChatGPT-Account-Id"], "acct")
+
+    # -- Security fix F3: in-flight reservations ------------------------------
+
+    def settled(self):
+        """The grant once the proxy has run its request's finally block.
+
+        The worker sees the response complete a moment before the handler
+        settles it, so poll rather than race the handler thread.
+        """
+        deadline = time.monotonic() + 5
+        grant = self.table.check(self.token)
+        while time.monotonic() < deadline and grant.active:
+            time.sleep(0.02)
+        return grant
+
+    def hold_upstream(self):
+        """Make upstream block every request until the returned event is set."""
+        release, arrived = threading.Event(), threading.Semaphore(0)
+        original = self.upstream.RequestHandlerClass.do_POST
+
+        def do_POST(handler):
+            arrived.release()
+            release.wait(10)
+            original(handler)
+        self.upstream.RequestHandlerClass.do_POST = do_POST
+        self.addCleanup(release.set)
+        return release, arrived
+
+    def test_a_second_request_is_refused_while_the_first_holds_its_reservation(self):
+        first = {"model": "claude-opus-5-5", "max_tokens": 800 - self.reservation(
+            {"model": "claude-opus-5-5", "max_tokens": 0, "stream": True}), "stream": True}
+        # Serialized max_tokens changes length only if its digit count does.
+        self.assertEqual(self.reservation(first), 800)
+        second = {"model": "claude-opus-5-5", "max_tokens": 300 - 16, "stream": True}
+        self.assertEqual(self.reservation(second), 300)
+        release, arrived = self.hold_upstream()
+        results = []
+        thread = threading.Thread(target=lambda: results.append(self.request(body=first)[0]))
+        thread.start()
+        self.assertTrue(arrived.acquire(timeout=5))
+        grant = self.table.check(self.token)
+        self.assertEqual(grant.reserved, 800)
+        self.assertEqual(self.request(body=second)[0], 429)
+        release.set()
+        thread.join(10)
+        self.assertEqual(results, [200])
+        grant = self.settled()
+        self.assertEqual((grant.reserved, grant.active), (0, 0))
+        self.assertEqual(grant.input_tokens + grant.output_tokens, 15)  # real usage, not 800
+        self.assertEqual(self.request(body=second)[0], 200)
+        self.assertEqual(self.settled().reserved, 0)
+
+    def test_reservation_is_released_on_upstream_error(self):
+        self.upstream_status[:] = [500]
+        self.assertEqual(self.request()[0], 500)
+        grant = self.settled()
+        self.assertEqual((grant.reserved, grant.active), (0, 0))
+
+    def test_reservation_is_released_when_upstream_is_unreachable_or_needs_login(self):
+        self.creds.login = False
+        self.assertEqual(self.request()[0], 503)
+        self.creds.login = True
+        self.upstream.shutdown()
+        self.upstream.server_close()
+        self.assertEqual(self.request()[0], 502)
+        grant = self.settled()
+        self.assertEqual((grant.reserved, grant.active), (0, 0))
+
+    def test_reservation_is_released_on_client_disconnect(self):
+        payload = json.dumps({"model": "claude-opus-5-5", "max_tokens": 64, "stream": True}).encode()
+        sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10)
+        sock.sendall((f"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      f"Authorization: Bearer {self.token}\r\nContent-Type: application/json\r\n"
+                      f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode() + payload)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+        deadline = time.monotonic() + 5
+        grant = self.table.check(self.token)
+        while time.monotonic() < deadline and (grant.requests == 0 or grant.active):
+            time.sleep(0.02)
+        self.assertEqual((grant.requests, grant.active, grant.reserved), (1, 0, 0))
+
+    def test_count_tokens_reserves_nothing(self):
+        self.table.charge(self.table.check(self.token), 999, 0)
+        self.upstream_response = (json.dumps({"input_tokens": 100000}).encode(), "application/json")
+        body = {"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "x" * 4096}]}
+        release, arrived = self.hold_upstream()
+        results = []
+        thread = threading.Thread(target=lambda: results.append(
+            self.request(path="/v1/messages/count_tokens", body=body)[0]))
+        thread.start()
+        self.assertTrue(arrived.acquire(timeout=5))
+        self.assertEqual(self.table.check(self.token).reserved, 0)
+        release.set()
+        thread.join(10)
+        self.assertEqual(results, [200])
+        grant = self.settled()
+        self.assertEqual((grant.input_tokens, grant.output_tokens, grant.reserved), (999, 0, 0))
+
+    def test_claude_messages_without_max_tokens_is_refused(self):
+        for body in ({"model": "claude-opus-5-5", "stream": True},
+                     {"model": "claude-opus-5-5", "max_tokens": "64"},
+                     {"model": "claude-opus-5-5", "max_tokens": True}):
+            status, data = self.request(body=body)
+            self.assertEqual(status, 403)
+            self.assertIn(b"max_tokens required", data)
+        self.assertEqual(self.seen, [])
+        self.assertEqual(self.table.check(self.token).requests, 0)
+
+    def test_codex_reservation_falls_back_to_the_output_estimate(self):
+        token = self.table.register("fleet-worker-fedcba9876543210", "codex", 32_000, 60)
+        body = {"model": "gpt-5.6-terra", "stream": True}
+        self.assertEqual(self.request(path="/v1/responses", token=token, body=body)[0], 429)
+        body["max_output_tokens"] = 1000
+        self.assertEqual(self.request(path="/v1/responses", token=token, body=body)[0], 200)
+
+    # -- Fix round 1: security-boundary regressions --------------------------
+
+    def test_absolute_form_target_is_refused(self):
+        # A worker sending an absolute-form request-target (`POST
+        # http://evil.example/...`) must not have that raw target forwarded
+        # upstream with the real OAuth header attached.
+        payload = json.dumps({"model": "claude-opus-5-5", "max_tokens": 64}).encode()
+        status, _ = self.raw_exchange(
+            "POST http://evil.example/v1/messages HTTP/1.1",
+            f"Authorization: Bearer {self.token}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(payload)}\r\n",
+            payload,
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(self.seen, [])
+
+    def test_protocol_relative_target_is_refused(self):
+        # A `//host/path` (network-path reference) target must be refused
+        # the same way, not treated as a same-origin path.
+        payload = json.dumps({"model": "claude-opus-5-5", "max_tokens": 64}).encode()
+        status, _ = self.raw_exchange(
+            "POST //evil.example/v1/messages HTTP/1.1",
+            f"Authorization: Bearer {self.token}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(payload)}\r\n",
+            payload,
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(self.seen, [])
+
+    def test_negative_content_length_is_refused(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        self.addCleanup(connection.close)
+        body = json.dumps({"model": "claude-opus-5-5", "max_tokens": 64}).encode()
+        try:
+            connection.request("POST", "/v1/messages", body=body, headers={
+                "Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
+                "Content-Length": "-10",
+            })
+            response = connection.getresponse()
+            status = response.status
+            response.read()
+        finally:
+            connection.close()
+        self.assertEqual(status, 403)
+        self.assertEqual(self.seen, [])
+
+    def test_non_numeric_content_length_is_refused(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        self.addCleanup(connection.close)
+        body = json.dumps({"model": "claude-opus-5-5", "max_tokens": 64}).encode()
+        try:
+            connection.request("POST", "/v1/messages", body=body, headers={
+                "Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
+                "Content-Length": "banana",
+            })
+            response = connection.getresponse()
+            status = response.status
+            response.read()
+        finally:
+            connection.close()
+        self.assertEqual(status, 403)
+        self.assertEqual(self.seen, [])
+
+    def test_chunked_request_body_is_refused(self):
+        # Even with an otherwise-valid, correctly sized Content-Length, a
+        # Transfer-Encoding header must cause an outright refusal (defends
+        # against CL/TE request framing ambiguity), not silent forwarding.
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+        self.addCleanup(connection.close)
+        body = json.dumps({"model": "claude-opus-5-5", "max_tokens": 64}).encode()
+        connection.request("POST", "/v1/messages", body=body, headers={
+            "Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
+            "Content-Length": str(len(body)), "Transfer-Encoding": "chunked",
+        })
+        response = connection.getresponse()
+        status = response.status
+        response.read()
+        connection.close()
+        self.assertEqual(status, 403)
+        self.assertEqual(self.seen, [])
+
+    def test_disallowed_headers_dropped_allowed_headers_forwarded(self):
+        status, _ = self.request(headers={
+            "X-Headroom-Base-Url": "http://evil.example",
+            "Forwarded": "for=1.2.3.4",
+            "X-Forwarded-Host": "evil.example",
+            "Cookie": "session=abc",
+            "chatgpt-account-id": "attacker",
+            "anthropic-version": "2023-06-01",
+            "x-stainless-os": "Linux",
+        })
+        self.assertEqual(status, 200)
+        _, headers, _ = self.seen[0]
+        lowered = {k.lower(): v for k, v in headers.items()}
+        for name in ("x-headroom-base-url", "forwarded", "x-forwarded-host", "cookie", "chatgpt-account-id"):
+            self.assertNotIn(name, lowered)
+        self.assertEqual(lowered["anthropic-version"], "2023-06-01")
+        self.assertEqual(lowered["x-stainless-os"], "Linux")
+
+    def test_upstream_connection_failure_returns_502_without_denial(self):
+        self.upstream.shutdown()
+        self.upstream.server_close()
+        status, _ = self.request()
+        self.assertEqual(status, 502)
+        self.assertEqual(self.table.revoke(WORKER)["denied"], 0)
+
+    def test_client_disconnect_after_upstream_accepts_still_charges(self):
+        # A client that disappears right as the proxy starts writing the
+        # response back (after upstream already accepted the request) must
+        # not let the worker dodge the charge for tokens upstream reports.
+        payload = json.dumps({"model": "claude-opus-5-5", "max_tokens": 64, "stream": True}).encode()
+        request = (
+            f"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            f"Authorization: Bearer {self.token}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
+        ).encode() + payload
+        sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10)
+        sock.sendall(request)
+        # Force an RST on close so the proxy's next write to this client
+        # fails immediately (a graceful FIN could let it drain the buffer).
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+        # The client dies before any upstream bytes reach the meter, so this
+        # is charged via Meter's estimate fallback (the request's max_tokens)
+        # rather than a vendor-reported count -- check the total, not
+        # specifically input_tokens.
+        deadline = time.monotonic() + 5
+        grant = self.table.check(self.token)
+        while time.monotonic() < deadline and not (grant.input_tokens or grant.output_tokens):
+            time.sleep(0.02)
+            grant = self.table.check(self.token)
+        self.assertGreater(grant.input_tokens + grant.output_tokens, 0)
+
+    def test_a_failing_charge_is_never_retried_as_a_second_charge(self):
+        calls = []
+        def charge(grant, input_tokens, output_tokens):
+            calls.append((input_tokens, output_tokens))
+            raise OSError("usage record could not be written")
+        self.table.charge = charge
+        try:
+            self.request()
+        except (http.client.HTTPException, OSError):
+            pass  # the handler died mid-response; only the charge count matters
+        deadline = time.monotonic() + 5
+        grant = self.table.check(self.token)
+        while time.monotonic() < deadline and (grant.active or not calls):
+            time.sleep(0.02)
+        self.assertEqual(calls, [(10, 5)])
+
+
+class CodexDrainTests(unittest.TestCase):
+    """A worker that hangs up mid-stream still pays for what upstream reports."""
+
+    CODEX_WORKER = "fleet-worker-fedcba9876543210"
+
+    def setUp(self):
+        self.client_gone = threading.Event()
+        test = self
+
+        class Upstream(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                self.wfile.write(b'data: {"type":"response.created"}\n\n')
+                self.wfile.flush()
+                test.client_gone.wait(5)
+                time.sleep(0.2)
+                # This write reaches the proxy after its worker is gone.
+                self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"x"}\n\n')
+                self.wfile.flush()
+                time.sleep(0.2)
+                self.wfile.write(b'data: {"type":"response.completed","response":{"usage":'
+                                 b'{"input_tokens":20,"output_tokens":9}}}\n\n')
+                self.wfile.flush()
+
+            def log_message(self, *args):
+                pass
+
+        self.upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        self.addCleanup(self.upstream.server_close)
+        self.addCleanup(self.upstream.shutdown)
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.table = grants.GrantTable(Path(self.tempdir.name))
+        handler = proxy.make_handler(self.table, FakeCredentials(),
+                                     f"http://127.0.0.1:{self.upstream.server_address[1]}",
+                                     log=lambda line: None)
+        self.server = proxy.serve(("127.0.0.1", 0), handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.token = self.table.register(self.CODEX_WORKER, "codex", 1_000_000, 60)
+
+    def test_client_abort_on_a_codex_stream_still_charges_the_completed_usage(self):
+        payload = json.dumps({"model": "gpt-5.6-terra", "stream": True, "input": "hi"}).encode()
+        sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10)
+        sock.sendall((f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      f"Authorization: Bearer {self.token}\r\nContent-Type: application/json\r\n"
+                      f"Content-Length: {len(payload)}\r\n\r\n").encode() + payload)
+        self.assertTrue(sock.recv(65536).startswith(b"HTTP/1.1 200"))
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+        self.client_gone.set()
+        deadline = time.monotonic() + 5
+        grant = self.table.check(self.token)
+        # The charge is final once the proxy has finished the request.
+        while time.monotonic() < deadline and (grant.active or not grant.output_tokens):
+            time.sleep(0.02)
+        self.assertEqual((grant.input_tokens, grant.output_tokens), (20, 9))
+
+
+if __name__ == "__main__":
+    unittest.main()

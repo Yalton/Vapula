@@ -38,10 +38,42 @@ class IsolationTests(unittest.TestCase):
         launch = run.call_args.args[0]
         self.assertIn("--publish", launch)
         self.assertIn("127.0.0.1::8000", launch)
-        self.assertIn("LOCAL_BACKEND_API_KEY=" + worker.key, launch)
+        self.assertIn("OH_SESSION_API_KEYS_0=" + worker.key, launch)
+        self.assertIn("SESSION_API_KEY=" + worker.key, launch)
+        self.assertNotIn("LOCAL_BACKEND_API_KEY", " ".join(launch))
         self.assertEqual(worker.conversation, "conversation-1")
         created = request.call_args_list[1].args[4]
         self.assertEqual(created["workspace"]["working_dir"], "/workspace")
+
+    @patch("fleet.isolation._run")
+    @patch("fleet.isolation._request")
+    @patch("fleet.isolation._endpoint", return_value="http://127.0.0.1:49123")
+    def test_launch_sets_the_agent_server_session_key_to_the_handle_key(self, _endpoint, request, run):
+        # The shell entrypoint bypasses the image's LOCAL_BACKEND_API_KEY
+        # mapping; the agent server must receive the key under its own name
+        # or it serves every API unauthenticated.
+        request.side_effect = [{}, {"id": "conversation-1"}, {}]
+        with tempfile.TemporaryDirectory() as directory:
+            worker = isolation.start_worker(directory, {})
+        launch = run.call_args.args[0]
+        env = {launch[i + 1].split("=", 1)[0]: launch[i + 1].split("=", 1)[1]
+               for i, arg in enumerate(launch) if arg == "--env"}
+        self.assertEqual(env["OH_SESSION_API_KEYS_0"], worker.key)
+        self.assertEqual(env["SESSION_API_KEY"], worker.key)
+        self.assertTrue(worker.key)
+        self.assertEqual({call.args[1] for call in request.call_args_list}, {worker.key})
+
+    @patch("fleet.isolation._run")
+    @patch("fleet.isolation._request")
+    @patch("fleet.isolation._endpoint", return_value="http://127.0.0.1:49123")
+    def test_start_worker_uses_the_isolated_worker_network(self, _endpoint, request, run):
+        request.side_effect = [{}, {"id": "conversation-1"}, {}]
+        with tempfile.TemporaryDirectory() as directory:
+            isolation.start_worker(directory, {})
+        launch = run.call_args.args[0]
+        self.assertEqual(launch[launch.index("--network") + 1], isolation.WORKER_NETWORK)
+        self.assertNotIn("bridge", launch)
+        self.assertEqual(launch[launch.index("--publish") + 1], "127.0.0.1::8000")
 
     def test_worker_metadata_round_trips_each_attempt_conversation_key(self):
         worker = isolation.Worker("fleet-worker-1", "http://127.0.0.1:1234", "key", "conversation-1")
@@ -81,6 +113,37 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(launch[launch.index("--network") + 1], "none")
         self.assertIn("/home/openhands:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700", launch)
         self.assertNotIn(str(source), " ".join(launch))
+
+    @patch("fleet.isolation._run")
+    def test_running_workers_lists_only_fleet_worker_names(self, run):
+        run.return_value.stdout = "fleet-worker-0123456789abcdef\nfleet-worker-fedcba9876543210\n"
+        self.assertEqual(isolation.running_workers(),
+                         {"fleet-worker-0123456789abcdef", "fleet-worker-fedcba9876543210"})
+        self.assertEqual(run.call_args.args[0],
+                         ["ps", "--filter", "name=^fleet-worker-", "--format", "{{.Names}}"])
+
+    @patch("fleet.isolation._run", side_effect=OSError("no docker"))
+    def test_running_workers_is_empty_when_docker_fails(self, _run):
+        with patch("builtins.print") as printed:
+            self.assertEqual(isolation.running_workers(), set())
+        self.assertEqual(len(printed.call_args_list), 1)
+
+    def test_new_worker_names_match_the_broker_pattern(self):
+        self.assertRegex(isolation.new_worker_name(), r"^fleet-worker-[0-9a-f]{16}$")
+
+    @patch("fleet.isolation._request")
+    @patch("fleet.isolation._endpoint", return_value="http://127.0.0.1:1")
+    @patch("fleet.isolation._run")
+    def test_start_worker_uses_the_given_name_and_environment(self, run, _endpoint, request):
+        request.side_effect = [{}, {"id": "conv"}, {}]
+        with tempfile.TemporaryDirectory() as directory:
+            worker = isolation.start_worker(directory, {}, name="fleet-worker-0123456789abcdef",
+                                            env={"ANTHROPIC_AUTH_TOKEN": "t"})
+        args = run.call_args.args[0]
+        self.assertEqual(worker.container, "fleet-worker-0123456789abcdef")
+        self.assertEqual(args[args.index("--name") + 1], "fleet-worker-0123456789abcdef")
+        self.assertIn("ANTHROPIC_AUTH_TOKEN=t", args)
+        self.assertLess(args.index("ANTHROPIC_AUTH_TOKEN=t"), args.index(isolation.IMAGE))
 
 
 if __name__ == "__main__":

@@ -40,7 +40,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import beads, isolation, merge, project, recovery, subscription, sync, usage
+from fleet import beads, broker_client, isolation, merge, project, recovery, subscription, sync, usage
 
 # Configuration comes from the environment when present, so the same script runs
 # unchanged as a host systemd timer and inside an automation sandbox, where
@@ -147,8 +147,6 @@ HEADROOM_STATS = os.environ.get("HEADROOM_STATS_URL", "http://172.17.0.1:8787/st
 ON_UNKNOWN_USAGE = os.environ.get("FLEET_ON_UNKNOWN_USAGE", "allow-once")
 
 # OAuth homes mounted into the Canvas container; scanner and ACP agents share uid.
-CLAUDE_HOME = Path(os.environ.get("FLEET_CLAUDE_HOME", "/home/openhands/.claude"))
-CODEX_HOME = Path(os.environ.get("FLEET_CODEX_HOME", "/home/openhands/.codex"))
 
 
 def _default_state_dir():
@@ -923,14 +921,126 @@ ISOLATED_WORKDIR = "/workspace"
 
 
 def isolated_worker_payload(prompt, tier, used, max_iterations):
-    """Build the uncredentialed request accepted by a disposable local worker."""
-    if tier in {"claude", "codex", "frontier"}:
-        raise RuntimeError(f"tier:{tier} is unavailable until a credential broker is proven")
+    """Build the request accepted by a disposable worker.
+
+    Claude and Codex workers hold no credential: start_isolated gives them a
+    broker grant instead. ``frontier`` must be resolved to a provider first.
+    """
+    if tier == "frontier":
+        raise RuntimeError("tier:frontier must be resolved to a provider before launch")
     return {
         "max_iterations": max_iterations,
         "agent_settings": agent_settings(tier, used),
         "initial_message": {"role": "user", "content": [{"type": "text", "text": prompt}], "run": False},
     }
+
+
+def start_isolated(workdir, prompt, tier, used, max_iterations, settings, on_launch=None,
+                   on_worker=None):
+    """Launch one worker, minting a broker grant first for subscription tiers.
+
+    No grant, no launch: a broker that is down or logged out fails the frontier
+    attempt closed. A failed launch revokes its grant immediately.
+
+    *on_launch* runs once the grant exists and just before the worker starts,
+    so durable bookkeeping (an attempt counter, a crash-window phase) is never
+    spent on a launch the broker refused.
+
+    *on_worker* receives a subscription worker's container name just before
+    *on_launch*, so a crash after `docker run` still leaves the name of the
+    container holding the grant on record for recovery to stop and revoke.
+    """
+    body = isolated_worker_payload(prompt, tier, used, max_iterations)
+    if tier not in usage.PROVIDERS:
+        if on_launch:
+            on_launch()
+        return isolation.start_worker(workdir, body)
+    name = isolation.new_worker_name()
+    token = broker_client.register(name, tier, settings["broker_budget"],
+                                   settings["broker_deadline_seconds"])
+    try:
+        if on_worker:
+            on_worker(name)
+        if on_launch:
+            on_launch()
+        return isolation.start_worker(workdir, body, name=name,
+                                      env=broker_client.worker_env(tier, token))
+    except BaseException as exc:
+        try:
+            broker_client.revoke(name)
+        except (broker_client.BrokerUnavailable, RuntimeError):
+            pass
+        # A failed `docker run` renders its argv, which carries the token.
+        if token in str(exc):
+            raise RuntimeError(str(exc).replace(token, "[redacted]")) from None
+        raise
+
+
+def one_line(exc, token):
+    """A launch failure as one printable line, with the Gitea token removed."""
+    text = str(exc).replace(token, "[redacted]") if token else str(exc)
+    return (text.splitlines() or [exc.__class__.__name__])[0]
+
+
+def launched_container(name):
+    """A handle to a container known only by name: enough to stop and revoke it."""
+    return isolation.Worker(name, "", "", "")
+
+
+def stop_and_revoke(bead, worker):
+    """Stop a worker and end its broker grant, recording what it spent."""
+    isolation.stop_worker(worker.container)
+    try:
+        spent = broker_client.revoke(worker.container)
+    except (broker_client.BrokerUnavailable, RuntimeError) as exc:
+        # A down broker holds no grants; its usage record stays on disk.
+        print(f"  broker: could not revoke {worker.container} ({exc})", file=sys.stderr)
+        return
+    if bead is not None and spent and spent.get("requests"):
+        beads.set_metadata(bead["id"], broker_usage=spent)
+
+
+def reap_orphan_workers(dry_run=False):
+    """Stop and revoke every running worker that no in_progress bead owns.
+
+    reconcile and CI recovery only look at in_progress beads, so a bead closed
+    while its worker runs (issue closed, agent label removed, a green merge
+    during a CI fix) would otherwise leave that container running on a live
+    grant until its deadline. A container whose bead is known has its usage
+    recorded there and its worker_container cleared so it is never revisited.
+    """
+    running = isolation.running_workers()
+    if not running:
+        return
+    try:
+        all_beads = beads.list_all()
+    except Exception as exc:  # noqa: BLE001 - ownership unknown: stop nothing
+        print(f"  could not list beads to find orphan workers ({exc})", file=sys.stderr)
+        return
+    owned, former = set(), {}
+    for bead in all_beads:
+        name = (bead.get("metadata") or {}).get("worker_container")
+        if not name:
+            continue
+        if bead.get("status") == "in_progress":
+            owned.add(name)
+        else:
+            former.setdefault(name, bead)
+    for name in sorted(running - owned):
+        bead = former.get(name)
+        owner = f"bead {bead['id']} ({bead.get('status')})" if bead else "no bead"
+        if dry_run:
+            print(f"  would stop orphan worker {name}: {owner}")
+            continue
+        try:
+            stop_and_revoke(bead, launched_container(name))
+            if bead is not None:
+                beads.set_metadata(bead["id"], worker_container="")
+            print(f"  stopped orphan worker {name}: {owner}")
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one worker must not abort the scan
+            print(f"  could not stop orphan worker {name} ({exc})", file=sys.stderr)
 
 
 def reconcile(token, key):
@@ -950,6 +1060,10 @@ def reconcile(token, key):
         repo, number = metadata.get("repo"), metadata.get("issue")
         conversation = metadata.get("conversation_id")
         if metadata.get("phase") == "preparing" and not conversation:
+            # The launch may have got as far as `docker run`: that container
+            # holds a live grant and would duplicate the reopened work.
+            if metadata.get("worker_container"):
+                stop_and_revoke(bead, launched_container(metadata["worker_container"]))
             beads.reopen(bead["id"])
             beads.set_metadata(bead["id"], phase="interrupted-launch")
             print(f"  {repo}#{number}: interrupted pre-start launch; bead reopened")
@@ -972,7 +1086,7 @@ def reconcile(token, key):
             status = isolation.terminal_status(worker)
             if not status:
                 continue  # running, or ambiguous: never duplicate work
-            isolation.stop_worker(worker.container)
+            stop_and_revoke(bead, worker)
             tier = current_tier(bead)
             attempts = int((bead.get("metadata") or {}).get(attempts_key(tier)) or 0) + 1
             beads.set_metadata(bead["id"], **{attempts_key(tier): attempts})
@@ -1050,9 +1164,11 @@ def dispatch(token, key, bot, max_spawn, dry_run, used=None):
                                candidate_branch=f"fix/issue-{number}", publication_state="preparing")
             issue = gitea(f"/repos/{repo}/issues/{number}", token)
             settings = project_settings(repo, token)
-            worker, workspace, starting_sha = spawn(repo, issue, bot, token, key, False,
-                                                     base=settings["integration_branch"],
-                                                     tier=current_tier(bead), used=used)
+            worker, workspace, starting_sha = spawn(
+                repo, issue, bot, token, key, False, base=settings["integration_branch"],
+                tier=current_tier(bead), used=used,
+                on_worker=lambda name, bead_id=bead["id"]: beads.set_metadata(
+                    bead_id, worker_container=name))
         except ScanTimeout:
             raise
         except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
@@ -1371,7 +1487,7 @@ def finalize_terminal_candidate(bead, token, key):
     status = isolation.terminal_status(worker)
     if not status:
         return True
-    isolation.stop_worker(worker.container)
+    stop_and_revoke(bead, worker)
     try:
         discovered = ingest_discoveries(workspace, metadata["repo"], token)
         if discovered:
@@ -1441,6 +1557,8 @@ def recover_ci_candidates(token, key):
             # Canvas creation has no documented idempotency key. Replaying an
             # unknown POST could create duplicate repair agents, so retain the
             # candidate and make this narrow crash window operator-visible.
+            if metadata.get("worker_container"):
+                stop_and_revoke(bead, launched_container(metadata["worker_container"]))
             mark_repair_stuck(bead, token, "repair launch interrupted before conversation ID persisted")
             continue
         if metadata.get("phase") == PHASE_REPAIR_PREPARED:
@@ -1468,11 +1586,37 @@ Controller verification failed with:
 {metadata.get('recovery_result', '')[-2000:]}
 Fix that exact defect, then run: {settings['verify_command']}
 Report the result. The controller will verify and publish the existing candidate."""
-    body = isolated_worker_payload(prompt, current_tier(bead), None, 40)
-    set_phase(bead, PHASE_REPAIR_PREPARING,
-              repair_attempts=int(metadata.get("repair_attempts") or 0) + 1,
-              publication_state="repair-preparing")
-    worker = isolation.start_worker(workspace, body)
+    # Resolve frontier exactly as spawn does: a worker launches as one provider.
+    tier = current_tier(bead)
+    used = None
+    if tier == "frontier":
+        used = provider_usage()
+        tier = usage.choose_provider(used) or "local"
+    launched, names = [], []
+
+    def preparing():
+        # The crash window this phase marks opens only once a launch is certain.
+        # The container name is recorded in the same write, before it starts.
+        set_phase(bead, PHASE_REPAIR_PREPARING,
+                  repair_attempts=int(metadata.get("repair_attempts") or 0) + 1,
+                  publication_state="repair-preparing",
+                  **({"worker_container": names[-1]} if names else {}))
+        launched.append(True)
+
+    try:
+        worker = start_isolated(workspace, prompt, tier, used, 40, settings, on_launch=preparing,
+                                on_worker=names.append)
+    except Exception as exc:  # noqa: BLE001 - one repair must not abort the scan
+        if launched:
+            # The worker may have been half-started: leave PREPARING for the
+            # next scan to make visible rather than risk a duplicate.
+            print(f"  {metadata['repo']}#{metadata['issue']}: repair launch failed "
+                  f"({one_line(exc, token)})", file=sys.stderr)
+        else:
+            # Refused before any durable change: the next scan retries it.
+            print(f"  {metadata['repo']}#{metadata['issue']}: repair not launched "
+                  f"({one_line(exc, token)}); will retry", file=sys.stderr)
+        return
     set_phase(bead, PHASE_REPAIR_PREPARED, original_conversation_id=metadata.get("conversation_id"),
               **isolation.metadata(worker, "repair_conversation_id"), publication_state="repair-prepared")
     set_phase(bead, PHASE_RUNNING, publication_state="repair-running")
@@ -1552,7 +1696,7 @@ Write only inside {workdir}. Do not modify anything else.
 
 
 def spawn_ci_fix(repo, pr, status, bot, token, key, dry_run, *, tier="local", attempt=0,
-                 used=None):
+                 used=None, on_launch=None, on_worker=None):
     number = pr["number"]
     branch = (pr.get("head") or {}).get("ref", "")
     base = (pr.get("base") or {}).get("ref", "master")
@@ -1579,8 +1723,10 @@ def spawn_ci_fix(repo, pr, status, bot, token, key, dry_run, *, tier="local", at
         branch=branch, base=base, checks=checks, urls=urls, workdir=ISOLATED_WORKDIR,
         bot=bot, marker=CI_MARKER,
     )
-    body = isolated_worker_payload(prompt, resolved_tier, used, CI_FIX_MAX_ITERATIONS)
-    return isolation.start_worker(workdir, body), workdir, starting_sha
+    settings = project_settings(repo, token)
+    return (start_isolated(workdir, prompt, resolved_tier, used, CI_FIX_MAX_ITERATIONS, settings,
+                           on_launch=on_launch, on_worker=on_worker),
+            workdir, starting_sha)
 
 
 def enrolled_repos():
@@ -1623,27 +1769,31 @@ def _legacy_provider_usage():
 
 
 def provider_usage():
-    """Each provider's measured windows, or ``None`` when unmeasured."""
-    used = subscription.poll(CLAUDE_HOME, CODEX_HOME)
+    """Each provider's measured windows, or ``None`` when unmeasured.
+
+    The broker is the only holder of the subscription logins, so it is the
+    only thing that can measure them. A broker that is down or logged out
+    leaves that provider with no capacity, which keeps frontier work queued.
+    """
+    try:
+        providers = broker_client.status()
+    except broker_client.BrokerUnavailable as exc:
+        print(f"broker: unavailable ({exc}); frontier tiers have no capacity")
+        providers = {}
+    except RuntimeError as exc:
+        # A broker-side failure is no capacity, never a reason to abort the scan.
+        print(f"broker: status failed ({subscription.redact(exc)}); frontier tiers have no capacity")
+        providers = {}
+    used = {}
+    for name in usage.PROVIDERS:
+        entry = providers.get(name) or {}
+        used[name] = entry.get("window") if entry.get("state") == "ok" else None
+        if entry.get("state") == "needs-login":
+            print(f"broker: {name} needs login (run: python3 -m broker.login {name})")
+        elif entry and entry.get("state") != "ok":
+            print(f"broker: {name} unavailable ({entry.get('detail')})")
     print(subscription.summary(used))
     return used
-
-
-def tier_secrets(tier):
-    """Environment a tier's agent needs, beyond the Gitea token.
-
-    Canvas exposes conversation secrets to the agent as environment variables,
-    so this is how the ACP adapters are pointed at Headroom rather than straight
-    at the vendor. Without it no subscription traffic is ever observed and the
-    usage-based routing has nothing to route on.
-    """
-    if tier == "claude":
-        return {"ANTHROPIC_BASE_URL": {"kind": "StaticSecret", "value": HEADROOM_BASE,
-                                       "description": "route claude through headroom"}}
-    if tier == "codex":
-        return {"OPENAI_BASE_URL": {"kind": "StaticSecret", "value": HEADROOM_OPENAI_BASE,
-                                    "description": "route codex through headroom"}}
-    return {}
 
 
 def agent_settings(tier, used=None):
@@ -1659,12 +1809,13 @@ def agent_settings(tier, used=None):
     if tier == "frontier":
         tier = usage.choose_provider(used or {}) or "local"
     if tier == "claude":
-        return {"agent_kind": "acp", "acp_server": "claude-code",
+        return {"agent_kind": "acp", "acp_server": "claude-code", "acp_command": ["claude-agent-acp"],
                 "acp_model": "opus", "acp_prompt_timeout": 1800.0,
                 "acp_startup_timeout": 90.0}
     if tier == "codex":
-        return {"agent_kind": "acp", "acp_server": "codex",
-                "acp_model": "gpt-5.2-codex", "acp_prompt_timeout": 1800.0,
+        # ChatGPT-plan accounts reject the older *-codex models (probe, 2026-09-23).
+        return {"agent_kind": "acp", "acp_server": "codex", "acp_command": ["codex-acp"],
+                "acp_model": "gpt-5.6-terra", "acp_prompt_timeout": 1800.0,
                 "acp_startup_timeout": 90.0}
     return {
         "agent_kind": "openhands",
@@ -1679,7 +1830,8 @@ def agent_settings(tier, used=None):
     }
 
 
-def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local", used=None):
+def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local", used=None,
+          on_worker=None):
     number = issue["number"]
     workdir = str(WORKSPACE_ROOT / f"{repo.replace('/', '-')}-issue-{number}")
     base = base or gitea(f"/repos/{repo}", token)["default_branch"]
@@ -1735,8 +1887,77 @@ def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local", used=N
     if resolved_tier in usage.PROVIDERS and (used or {}).get(resolved_tier) is None:
         # Direct polling has no blind-run bootstrap.
         pass
-    body = isolated_worker_payload(prompt, resolved_tier, used, 100)
-    return isolation.start_worker(workdir, body), workdir, starting_sha
+    return (start_isolated(workdir, prompt, resolved_tier, used, 100, settings, on_worker=on_worker),
+            workdir, starting_sha)
+
+
+def remediate_ci_failures(repos, bot, token, key, dry_run, max_spawn, used):
+    """Launch CI repairs for failing bot pull requests; return how many started."""
+    spawned = 0
+    bead_index = beads.index_by_external_ref()
+    for repo in repos:
+        for pr, status in failing_bot_prs(repo, bot, token):
+            pr_number = pr["number"]
+            issue_number = pull_issue_number(pr)
+            bead = bead_index.get(f"gitea-{repo}#{issue_number}") if issue_number else None
+            if not bead or bead.get("status") == "closed":
+                print(f"  {repo}!{pr_number}: CI red, but no active bead owns it")
+                continue
+            metadata = bead.get("metadata") or {}
+            phase_name = metadata.get("phase")
+            if phase_name in {PHASE_CI_RUNNING, PHASE_VERIFYING}:
+                print(f"  {repo}#{issue_number}: CI repair already {phase_name}")
+                continue
+            if phase_name == PHASE_AWAITING_CI:
+                if not ci_phase_allows_retry(bead, pr):
+                    print(f"  {repo}#{issue_number}: waiting for published candidate CI")
+                    continue
+                # The current candidate, not a stale prior SHA, has terminally
+                # failed. It is now eligible for one evidence-backed retry.
+                set_phase(bead, "ci-failed", recovery_result="published candidate CI failed")
+            if not ci_phase_allows_retry(bead, pr):
+                continue
+            attempts = ci_fix_attempts(repo, pr_number, token)
+            if attempts >= MAX_CI_FIXES:
+                handle_ci_exhaustion(bead, attempts, token, dry_run)
+                continue
+            if spawned >= max_spawn:
+                print(f"  {repo}#{issue_number}: CI red, but spawn cap reached")
+                continue
+            tier = current_tier(bead)
+            if tier == "frontier":
+                if usage.choose_provider(used) is None:
+                    print(f"  {repo}#{issue_number}: CI repair blocked; frontier usage unavailable")
+                    continue
+            elif tier in usage.PROVIDERS and not usage.available(tier, used.get(tier)):
+                print(f"  {repo}#{issue_number}: CI repair blocked; {tier} usage unavailable")
+                continue
+            # The attempt marker is posted once the launch is certain (after any
+            # broker grant), so a refused launch does not consume a CI attempt.
+            record = None if dry_run else (lambda: record_ci_fix_attempt(repo, pr_number, token))
+            name_worker = None if dry_run else (
+                lambda name, bead_id=bead["id"]: beads.set_metadata(bead_id, worker_container=name))
+            try:
+                spawned_fix = spawn_ci_fix(repo, pr, status, bot, token, key, dry_run,
+                                           tier=tier, attempt=attempts + 1, used=used,
+                                           on_launch=record, on_worker=name_worker)
+            except Exception as exc:  # noqa: BLE001 - one PR must not stop the scan
+                print(f"  {repo}#{issue_number}: CI repair launch failed ({one_line(exc, token)})",
+                      file=sys.stderr)
+                continue
+            if not dry_run:
+                worker, workdir, starting_sha = spawned_fix
+                set_phase(bead, PHASE_CI_RUNNING, **isolation.metadata(worker, "ci_conversation_id"),
+                          candidate_workspace=workdir, starting_sha=starting_sha,
+                          candidate_branch=(pr.get("head") or {}).get("ref", ""),
+                          destination_branch=(pr.get("base") or {}).get("ref", ""),
+                          ci_attempts=attempts + 1, ci_tier=tier,
+                          attempt_kind="ci",
+                          publication_state="prepared")
+                set_phase(bead, PHASE_CI_RUNNING, publication_state="running")
+            spawned += 1
+            print(f"  {repo}#{issue_number}: CI red, spawned fix {(spawned_fix[0].conversation if spawned_fix else '(dry run)')}")
+    return spawned
 
 
 @contextmanager
@@ -1802,6 +2023,10 @@ def _main():
         phase("reconcile")
         reconcile(token, key)
         recover_ci_candidates(token, key)
+        reap_orphan_workers()
+    else:
+        phase("reconcile")
+        reap_orphan_workers(dry_run=True)
 
     # The integration branch is the one branch the scheduler owns. Workers build
     # on it and their merged work accumulates there, so a dependent clones a base
@@ -1820,61 +2045,8 @@ def _main():
     spawned = 0
 
     phase("ci-remediation")
-    bead_index = beads.index_by_external_ref()
     used = provider_usage()
-    for repo in repos:
-        for pr, status in failing_bot_prs(repo, bot, token):
-            pr_number = pr["number"]
-            issue_number = pull_issue_number(pr)
-            bead = bead_index.get(f"gitea-{repo}#{issue_number}") if issue_number else None
-            if not bead or bead.get("status") == "closed":
-                print(f"  {repo}!{pr_number}: CI red, but no active bead owns it")
-                continue
-            metadata = bead.get("metadata") or {}
-            phase_name = metadata.get("phase")
-            if phase_name in {PHASE_CI_RUNNING, PHASE_VERIFYING}:
-                print(f"  {repo}#{issue_number}: CI repair already {phase_name}")
-                continue
-            if phase_name == PHASE_AWAITING_CI:
-                if not ci_phase_allows_retry(bead, pr):
-                    print(f"  {repo}#{issue_number}: waiting for published candidate CI")
-                    continue
-                # The current candidate, not a stale prior SHA, has terminally
-                # failed. It is now eligible for one evidence-backed retry.
-                set_phase(bead, "ci-failed", recovery_result="published candidate CI failed")
-            if not ci_phase_allows_retry(bead, pr):
-                continue
-            attempts = ci_fix_attempts(repo, pr_number, token)
-            if attempts >= MAX_CI_FIXES:
-                handle_ci_exhaustion(bead, attempts, token, args.dry_run)
-                continue
-            if spawned >= args.max_spawn:
-                print(f"  {repo}#{issue_number}: CI red, but spawn cap reached")
-                continue
-            tier = current_tier(bead)
-            if tier == "frontier":
-                if usage.choose_provider(used) is None:
-                    print(f"  {repo}#{issue_number}: CI repair blocked; frontier usage unavailable")
-                    continue
-            elif tier in usage.PROVIDERS and not usage.available(tier, used.get(tier)):
-                print(f"  {repo}#{issue_number}: CI repair blocked; {tier} usage unavailable")
-                continue
-            if not args.dry_run:
-                record_ci_fix_attempt(repo, pr_number, token)
-            spawned_fix = spawn_ci_fix(repo, pr, status, bot, token, key, args.dry_run,
-                                       tier=tier, attempt=attempts + 1, used=used)
-            if not args.dry_run:
-                worker, workdir, starting_sha = spawned_fix
-                set_phase(bead, PHASE_CI_RUNNING, **isolation.metadata(worker, "ci_conversation_id"),
-                          candidate_workspace=workdir, starting_sha=starting_sha,
-                          candidate_branch=(pr.get("head") or {}).get("ref", ""),
-                          destination_branch=(pr.get("base") or {}).get("ref", ""),
-                          ci_attempts=attempts + 1, ci_tier=tier,
-                          attempt_kind="ci",
-                          publication_state="prepared")
-                set_phase(bead, PHASE_CI_RUNNING, publication_state="running")
-            spawned += 1
-            print(f"  {repo}#{issue_number}: CI red, spawned fix {(spawned_fix[0].conversation if spawned_fix else '(dry run)')}")
+    spawned += remediate_ci_failures(repos, bot, token, key, args.dry_run, args.max_spawn, used)
 
     # Dependency ordering lives in the queue, not here: bd only returns a bead
     # whose blockers are all closed, and claims it in the same transaction.

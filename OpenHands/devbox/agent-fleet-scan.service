@@ -12,6 +12,9 @@ Environment=FLEET_WORKSPACE_ROOT=%h/openhands/projects
 Environment=BEADS_ROOT=%h/agent-fleet/beads
 Environment=FLEET_BEADS_DIR=%h/agent-fleet/beads/fleet
 Environment=BD_BIN=%h/.local/bin/bd
+Environment=FLEET_BROKER_SOCKET=%h/agent-fleet/broker/admin.sock
+Environment=FLEET_BROKER_URL=http://172.17.0.1:8790
+EnvironmentFile=-%h/.config/agent-fleet/worker-image.env
 ExecStart=/bin/sh -c 'exec /usr/bin/python3 -u %h/agent-fleet/controller/agent-fleet-scan.py --token-stdin < %h/.config/agent-fleet/gitea-token'
 StandardOutput=journal
 StandardError=journal

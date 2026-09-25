@@ -1,3 +1,56 @@
+# Fleet handoff — 2026-09-25 — credential broker deployed; frontier tiers enabled
+
+## Current status
+
+The fleet credential broker is built, reviewed, and running on devhost. Claude
+and Codex workers now reach their subscriptions only through it: each attempt
+gets a random per-worker token with a token budget and deadline, the real OAuth
+token stays in the broker, and the scanner revokes the grant whenever a worker
+stops. Spec: `docs/superpowers/specs/2026-09-23-fleet-credential-broker-design.md`;
+plan: `docs/superpowers/plans/2026-09-23-fleet-credential-broker.md`.
+
+### What is running on devhost
+
+- `fleet-broker.service` (user unit): worker listener `172.17.0.1:8790`, admin
+  socket `~/agent-fleet/broker/admin.sock` (0600), logins in
+  `~/agent-fleet/broker/credentials/{claude,codex}/` (0600 files, 0700 dirs).
+- Workers run the pinned image recorded in `~/.config/agent-fleet/worker-image.env`
+  on the `fleet-workers` network (`enable_icc=false`), with their agent server
+  keyed by `OH_SESSION_API_KEYS_0`.
+- The scanner reads subscription usage from the broker; the Canvas-owned
+  `~/agent-fleet/claude-home` and `codex-home` are no longer read by fleet code.
+
+### Proven live (2026-09-24)
+
+- Worker container cannot see the broker home or admin socket; unknown token
+  401; real grant 200; revoked grant 401; worker-to-worker traffic blocked;
+  unkeyed agent-server call 401.
+- Claude E2E: `yalt/agent-integration-lab#39` → PR #40 verified, CI green,
+  merged; bead usage recorded (5 requests, 42,500 in / 831 out).
+- Broker journal holds no token strings.
+
+### Operating it
+
+- Re-login a provider: `ssh -t yalt@192.168.1.154 'cd ~/agent-fleet/controller && set -a && . ~/.config/agent-fleet/worker-image.env && set +a && python3 -m broker.login claude'` (or `codex`).
+- Status: `ssh yalt@192.168.1.154 'cd ~/agent-fleet/controller && python3 -c "from fleet import broker_client as b; print(b.status())"'`.
+- Deploy: `bash OpenHands/devhost/deploy.sh` (restarts the broker only when its
+  files changed and no fleet worker is running; refuses a `fleet-workers`
+  network that allows inter-container traffic).
+- Per-project caps: `.fleet.json` `broker_budget` (default 3,000,000 tokens)
+  and `broker_deadline_seconds` (default 7,200).
+
+### Open follow-ups (local Beads, prefix `lads`)
+
+- `lads-ia4` run the budget-cap E2E once Claude is back under the 70% gate
+  (parked 2026-09-25: Claude weekly 75%, Codex weekly 97%).
+- `lads-dna` point the broker at a loopback-only Headroom or the vendors.
+- `lads-ni0`, `lads-746`, `lads-1nm`, `lads-6gw`, `lads-8kq`, `lads-9i3`,
+  `lads-9ng`, `lads-qcz`, `lads-e4d`, `lads-ehx`: smaller hardening items.
+- Not done, needs a decision: `OpenHands/devhost/compose.yaml` still mounts the
+  old Claude/Codex login homes into the Canvas container.
+
+---
+
 # Fleet handoff — 2026-09-23 (afternoon) — security fixes deployed and proven
 
 ## Current status

@@ -1007,21 +1007,26 @@ class UnclaimableDiagnosticTests(unittest.TestCase):
 
 
 class AcpProxyTests(unittest.TestCase):
-    def test_claude_traffic_is_pointed_at_headroom(self):
-        """ACP adapters otherwise talk straight to the vendor, so Headroom never
-        sees a token and subscription_window.latest stays null forever -- which
-        is exactly why usage-based routing had no data to route on."""
-        secrets = scan.tier_secrets("claude")
+    """ACP adapters otherwise talk straight to the vendor with a real login.
+    A frontier worker is pointed at the broker, which holds the login and
+    meters every request."""
 
-        self.assertEqual(secrets["ANTHROPIC_BASE_URL"]["value"], scan.HEADROOM_BASE)
+    SETTINGS = {"broker_budget": 1000, "broker_deadline_seconds": 60}
 
-    def test_codex_traffic_is_pointed_at_headrooms_openai_endpoint(self):
-        secrets = scan.tier_secrets("codex")
+    def _env(self, tier):
+        with patch.object(scan.broker_client, "register", return_value="grant-token"), \
+                patch.object(scan.isolation, "start_worker", return_value=worker()) as start:
+            scan.start_isolated("/w", "prompt", tier, {}, 10, self.SETTINGS)
+        return start.call_args.kwargs.get("env")
 
-        self.assertEqual(secrets["OPENAI_BASE_URL"]["value"], scan.HEADROOM_OPENAI_BASE)
+    def test_claude_traffic_is_pointed_at_the_broker(self):
+        self.assertEqual(self._env("claude")["ANTHROPIC_BASE_URL"], scan.broker_client.BROKER_URL)
+
+    def test_codex_traffic_is_pointed_at_the_brokers_openai_endpoint(self):
+        self.assertEqual(self._env("codex")["OPENAI_BASE_URL"], scan.broker_client.BROKER_URL + "/v1")
 
     def test_the_local_tier_adds_nothing(self):
-        self.assertEqual(scan.tier_secrets("local"), {})
+        self.assertIsNone(self._env("local"))
 
 
 class KnownReposTests(unittest.TestCase):
@@ -1058,8 +1063,13 @@ class LocalTierModelTests(unittest.TestCase):
             scan.agent_settings("local")["llm"]["base_url"],
         )
 
-    def test_a_local_tier_needs_no_proxy_secrets(self):
-        self.assertEqual(scan.tier_secrets("local-coder"), {})
+    def test_a_local_tier_needs_no_broker_grant(self):
+        with patch.object(scan.broker_client, "register") as register, \
+                patch.object(scan.isolation, "start_worker", return_value=worker()) as start:
+            scan.start_isolated("/w", "prompt", "local-coder", {}, 10,
+                                {"broker_budget": 1000, "broker_deadline_seconds": 60})
+        register.assert_not_called()
+        self.assertNotIn("env", start.call_args.kwargs)
 
     def test_local_tiers_are_never_excluded_for_lack_of_usage(self):
         excluded = scan.usage.unavailable_tiers({"claude": 99.0, "codex": 99.0})
@@ -1551,6 +1561,525 @@ class CiFixAttemptPagingTests(unittest.TestCase):
     def test_no_comments_is_no_attempts(self):
         with patch.object(scan, "gitea", return_value=[]):
             self.assertEqual(scan.ci_fix_attempts("o/r", 23, "t"), 0)
+
+
+class BrokerLaunchTests(unittest.TestCase):
+    SETTINGS = {"broker_budget": 1000, "broker_deadline_seconds": 60}
+
+    def test_local_tiers_launch_without_the_broker(self):
+        with patch.object(scan.broker_client, "register") as register, \
+                patch.object(scan.isolation, "start_worker", return_value=worker()) as start:
+            scan.start_isolated("/w", "prompt", "local", {}, 10, self.SETTINGS)
+        register.assert_not_called()
+        self.assertNotIn("env", start.call_args.kwargs)
+
+    def test_claude_worker_gets_only_a_broker_grant(self):
+        with patch.object(scan.isolation, "new_worker_name", return_value="fleet-worker-0123456789abcdef"), \
+                patch.object(scan.broker_client, "register", return_value="grant-token") as register, \
+                patch.object(scan.isolation, "start_worker", return_value=worker()) as start, \
+                patch.object(scan.beads, "set_metadata") as metadata, \
+                patch("builtins.print") as printed:
+            scan.start_isolated("/w", "prompt", "claude", {}, 10, self.SETTINGS)
+        # The worker token goes to the container only: never to Beads or output.
+        self.assertNotIn("grant-token", str(metadata.call_args_list) + str(printed.call_args_list))
+        register.assert_called_once_with("fleet-worker-0123456789abcdef", "claude", 1000, 60)
+        self.assertEqual(start.call_args.kwargs["name"], "fleet-worker-0123456789abcdef")
+        self.assertEqual(start.call_args.kwargs["env"]["ANTHROPIC_AUTH_TOKEN"], "grant-token")
+        body = start.call_args.args[1]
+        self.assertEqual(body["agent_settings"]["acp_command"], ["claude-agent-acp"])
+
+    def test_failed_launch_revokes_its_grant(self):
+        with patch.object(scan.isolation, "new_worker_name", return_value="fleet-worker-0123456789abcdef"), \
+                patch.object(scan.broker_client, "register", return_value="grant-token"), \
+                patch.object(scan.broker_client, "revoke") as revoke, \
+                patch.object(scan.isolation, "start_worker", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                scan.start_isolated("/w", "prompt", "codex", {}, 10, self.SETTINGS)
+        revoke.assert_called_once_with("fleet-worker-0123456789abcdef")
+
+    def test_a_failed_docker_run_never_reveals_the_grant_token(self):
+        # CalledProcessError renders the full argv, which carries --env TOKEN=...
+        failure = scan.subprocess.CalledProcessError(
+            125, ["docker", "run", "--env", "ANTHROPIC_AUTH_TOKEN=grant-token"])
+        with patch.object(scan.isolation, "new_worker_name", return_value="fleet-worker-0123456789abcdef"), \
+                patch.object(scan.broker_client, "register", return_value="grant-token"), \
+                patch.object(scan.broker_client, "revoke") as revoke, \
+                patch.object(scan.isolation, "start_worker", side_effect=failure):
+            with self.assertRaises(RuntimeError) as raised:
+                scan.start_isolated("/w", "prompt", "claude", {}, 10, self.SETTINGS)
+        self.assertNotIn("grant-token", str(raised.exception))
+        self.assertIn("[redacted]", str(raised.exception))
+        revoke.assert_called_once_with("fleet-worker-0123456789abcdef")
+
+    def test_broker_down_fails_the_frontier_launch_closed(self):
+        with patch.object(scan.broker_client, "register",
+                          side_effect=scan.broker_client.BrokerUnavailable("no socket")), \
+                patch.object(scan.isolation, "start_worker") as start:
+            with self.assertRaises(scan.broker_client.BrokerUnavailable):
+                scan.start_isolated("/w", "prompt", "claude", {}, 10, self.SETTINGS)
+        start.assert_not_called()
+
+    def test_codex_runs_the_chatgpt_plan_model(self):
+        settings = scan.agent_settings("codex")
+        self.assertEqual(settings["acp_model"], "gpt-5.6-terra")
+        self.assertEqual(settings["acp_command"], ["codex-acp"])
+
+    def test_unresolved_frontier_is_still_refused(self):
+        with self.assertRaises(RuntimeError):
+            scan.isolated_worker_payload("prompt", "frontier", {}, 10)
+
+
+class BrokerStopTests(unittest.TestCase):
+    def test_stop_records_usage_on_the_bead(self):
+        usage = {"worker": "fleet-test-worker", "provider": "claude", "input_tokens": 5,
+                 "output_tokens": 6, "requests": 2, "denied": 0}
+        with patch.object(scan.isolation, "stop_worker") as stop, \
+                patch.object(scan.broker_client, "revoke", return_value=usage), \
+                patch.object(scan.beads, "set_metadata") as metadata:
+            scan.stop_and_revoke({"id": "fleet-1"}, worker())
+        stop.assert_called_once_with("fleet-test-worker")
+        metadata.assert_called_once_with("fleet-1", broker_usage=usage)
+
+    def test_local_worker_stop_writes_nothing(self):
+        with patch.object(scan.isolation, "stop_worker"), \
+                patch.object(scan.broker_client, "revoke", return_value={}), \
+                patch.object(scan.beads, "set_metadata") as metadata:
+            scan.stop_and_revoke({"id": "fleet-1"}, worker())
+        metadata.assert_not_called()
+
+    def test_broker_down_does_not_stop_finalization(self):
+        with patch.object(scan.isolation, "stop_worker") as stop, \
+                patch.object(scan.broker_client, "revoke",
+                             side_effect=scan.broker_client.BrokerUnavailable("no socket")):
+            scan.stop_and_revoke({"id": "fleet-1"}, worker())
+        stop.assert_called_once()
+
+
+class BrokerUsageTests(unittest.TestCase):
+    def test_usage_comes_from_broker_status(self):
+        status = {"claude": {"state": "ok", "window": {"five_hour": 1.0, "seven_day": 2.0}, "detail": ""},
+                  "codex": {"state": "needs-login", "window": None, "detail": "no usable login"}}
+        with patch.object(scan.broker_client, "status", return_value=status), \
+                patch("builtins.print") as printed:
+            used = scan.provider_usage()
+        self.assertEqual(used, {"claude": {"five_hour": 1.0, "seven_day": 2.0}, "codex": None})
+        self.assertIn(call("broker: codex needs login (run: python3 -m broker.login codex)"),
+                      printed.call_args_list)
+
+    def test_broker_down_means_no_frontier_capacity(self):
+        with patch.object(scan.broker_client, "status",
+                          side_effect=scan.broker_client.BrokerUnavailable("no socket")):
+            self.assertEqual(scan.provider_usage(), {"claude": None, "codex": None})
+
+
+class BrokerStatusFailureTests(unittest.TestCase):
+    """A broker-side failure during status is no capacity, never an aborted scan."""
+
+    def test_a_network_error_through_a_real_admin_socket_is_no_capacity(self):
+        import threading
+        import urllib.error
+        from broker import admin, credentials, grants
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "credentials"
+            (root / "claude").mkdir(parents=True)
+            (root / "claude" / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-ant-oat01-LIVE", "refreshToken": "r", "expiresAt": 10_000_000}}))
+            (root / "codex").mkdir()
+            (root / "codex" / "auth.json").write_text(json.dumps({"tokens": {
+                "access_token": "a", "refresh_token": "r", "account_id": "x"},
+                "last_refresh": "2026-09-23T00:00:00Z"}))
+
+            def http(method, url, headers, body):
+                if "anthropic" in url:
+                    raise urllib.error.URLError("no route to host")
+                return 200, json.dumps({"rate_limit": {"primary_window": {
+                    "used_percent": 9, "limit_window_seconds": 604_800}}}).encode()
+
+            store = credentials.CredentialStore(root, http=http, clock=lambda: 1000.0)
+            path = Path(tmp) / "admin.sock"
+            server = admin.serve(path, grants.GrantTable(Path(tmp) / "usage"), store)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with patch.object(scan.broker_client, "SOCKET", path), \
+                        patch("builtins.print") as printed:
+                    used = scan.provider_usage()
+            finally:
+                server.shutdown()
+                server.server_close()
+        self.assertEqual(used, {"claude": None, "codex": {"seven_day": 9.0}})
+        self.assertNotIn("sk-ant-oat01-LIVE", str(printed.call_args_list))
+
+    def test_a_failed_status_reply_is_no_capacity(self):
+        with patch.object(scan.broker_client, "status", side_effect=RuntimeError("OSError: boom")), \
+                patch("builtins.print") as printed:
+            self.assertEqual(scan.provider_usage(), {"claude": None, "codex": None})
+        self.assertTrue(any("status failed" in str(c) for c in printed.call_args_list))
+
+
+class OrphanWorkerTests(unittest.TestCase):
+    """A launch interrupted after `docker run` must not leave a live grant behind."""
+
+    NAME = "fleet-worker-0123456789abcdef"
+    SETTINGS = {"verify_command": "python -m unittest", "broker_budget": 1000,
+                "broker_deadline_seconds": 60}
+
+    def _preparing(self, **extra):
+        return {"id": "fleet-7", "status": "in_progress", "labels": ["tier:claude"],
+                "metadata": {"repo": "o/r", "issue": 7, "phase": "preparing", **extra}}
+
+    def test_interrupted_launch_stops_and_revokes_the_recorded_worker_before_reopening(self):
+        from unittest.mock import MagicMock
+        order = MagicMock()
+        with patch.object(scan.beads, "list_all", return_value=[self._preparing(worker_container=self.NAME)]), \
+                patch.object(scan.isolation, "stop_worker", order.stop_worker), \
+                patch.object(scan.broker_client, "revoke", order.revoke), \
+                patch.object(scan.beads, "reopen", order.reopen), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch("builtins.print"):
+            order.revoke.return_value = {}
+            scan.reconcile("token", "key")
+        self.assertEqual([c[0] for c in order.mock_calls],
+                         ["stop_worker", "revoke", "reopen"])
+        order.stop_worker.assert_called_once_with(self.NAME)
+        order.revoke.assert_called_once_with(self.NAME)
+        order.reopen.assert_called_once_with("fleet-7")
+
+    def test_interrupted_launch_without_a_recorded_worker_just_reopens(self):
+        with patch.object(scan.beads, "list_all", return_value=[self._preparing()]), \
+                patch.object(scan.isolation, "stop_worker") as stop, \
+                patch.object(scan.broker_client, "revoke") as revoke, \
+                patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan.beads, "set_metadata") as metadata, \
+                patch("builtins.print"):
+            scan.reconcile("token", "key")
+        stop.assert_not_called()
+        revoke.assert_not_called()
+        reopen.assert_called_once_with("fleet-7")
+        metadata.assert_called_once_with("fleet-7", phase="interrupted-launch")
+
+    def test_interrupted_repair_stops_and_revokes_the_recorded_worker(self):
+        bead = self._preparing(phase=scan.PHASE_REPAIR_PREPARING, worker_container=self.NAME)
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan.isolation, "stop_worker") as stop, \
+                patch.object(scan.broker_client, "revoke", return_value={}) as revoke, \
+                patch.object(scan, "mark_repair_stuck") as stuck:
+            scan.recover_ci_candidates("token", "key")
+        stop.assert_called_once_with(self.NAME)
+        revoke.assert_called_once_with(self.NAME)
+        stuck.assert_called_once()
+
+    def test_the_worker_name_is_recorded_after_the_grant_and_before_docker_run(self):
+        events = []
+        with patch.object(scan.isolation, "new_worker_name", return_value=self.NAME), \
+                patch.object(scan.broker_client, "register",
+                             side_effect=lambda *a: events.append("register") or "grant-token"), \
+                patch.object(scan.isolation, "start_worker",
+                             side_effect=lambda *a, **k: events.append("start") or worker()):
+            scan.start_isolated("/w", "prompt", "claude", {}, 10, self.SETTINGS,
+                                on_worker=lambda name: events.append(("name", name)))
+        self.assertEqual(events, ["register", ("name", self.NAME), "start"])
+
+    def test_dispatch_persists_the_worker_name_on_the_bead(self):
+        bead = {"id": "fleet-1", "metadata": {"repo": "o/r", "issue": 1}}
+        def fake_spawn(*args, on_worker=None, **kwargs):
+            on_worker(self.NAME)
+            return worker("conv-1"), "/w", "base"
+        with patch.object(scan.beads, "ready_claim", side_effect=[bead, None]), \
+                patch.object(scan.beads, "set_metadata") as metadata, \
+                patch.object(scan, "provider_usage", return_value={"claude": None, "codex": None}), \
+                patch.object(scan, "project_settings", return_value={"integration_branch": "main"}), \
+                patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
+                patch.object(scan, "refuse_unmergeable_work"), \
+                patch.object(scan, "spawn", side_effect=fake_spawn), \
+                patch("builtins.print"):
+            scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+        self.assertIn(call("fleet-1", worker_container=self.NAME), metadata.call_args_list)
+
+    def test_repair_records_the_worker_name_with_the_preparing_phase(self):
+        bead = {"id": "fleet-repair", "status": "in_progress", "labels": ["tier:claude"], "metadata": {
+            "repo": "o/r", "issue": 9, "phase": "verification-failed", "attempt_kind": "normal",
+            **worker_metadata(conversation="worker-1"), "candidate_workspace": "/projects/candidate",
+            "candidate_branch": "fix/issue-9", "starting_sha": "base", "recovery_result": "failed"}}
+        writes = []
+        def start(*_args, **_kwargs):
+            writes.append("start")
+            return worker("repair-1")
+        with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan.isolation, "new_worker_name", return_value=self.NAME), \
+                patch.object(scan.broker_client, "register", return_value="grant-token"), \
+                patch.object(scan.isolation, "start_worker", side_effect=start), \
+                patch.object(scan.beads, "set_metadata",
+                             side_effect=lambda _id, **fields: writes.append(fields)):
+            scan.repair_retained_candidate(bead, "token", "key")
+        self.assertEqual(writes[0]["phase"], scan.PHASE_REPAIR_PREPARING)
+        self.assertEqual(writes[0]["worker_container"], self.NAME)
+        self.assertEqual(writes[1], "start")
+
+    def test_ci_fix_persists_the_worker_name_before_launch(self):
+        bead = {"id": "fleet-1", "status": "in_progress", "labels": ["tier:claude"],
+                "metadata": {"phase": "ci-failed"}}
+        pr = pull(11)
+        pr["body"] = "Closes #1"
+        events = []
+        with patch.object(scan.beads, "index_by_external_ref", return_value={"gitea-o/r#1": bead}), \
+                patch.object(scan, "failing_bot_prs", return_value=[(pr, {"statuses": [{"state": "failure"}]})]), \
+                patch.object(scan, "ci_phase_allows_retry", return_value=True), \
+                patch.object(scan, "ci_fix_attempts", return_value=0), \
+                patch.object(scan, "record_ci_fix_attempt"), \
+                patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
+                patch.object(scan.isolation, "new_worker_name", return_value=self.NAME), \
+                patch.object(scan.broker_client, "register", return_value="grant-token"), \
+                patch.object(scan.isolation, "start_worker",
+                             side_effect=lambda *a, **k: events.append("start") or worker("ci-1")), \
+                patch.object(scan.beads, "set_metadata",
+                             side_effect=lambda _id, **fields: events.append(fields)), \
+                patch("builtins.print"):
+            scan.remediate_ci_failures(["o/r"], "bot", "token", "key", False, 5,
+                                       {"claude": {"five_hour": 1.0, "seven_day": 1.0}, "codex": None})
+        self.assertEqual(events[:2], [{"worker_container": self.NAME}, "start"])
+
+
+class ClosedBeadWorkerReapTests(unittest.TestCase):
+    """A worker whose bead is no longer in_progress is stopped and revoked."""
+
+    CLOSED = "fleet-worker-00000000000000c1"
+    ACTIVE = "fleet-worker-00000000000000a1"
+    STRAY = "fleet-worker-00000000000000f1"
+    USAGE = {"worker": CLOSED, "provider": "claude", "input_tokens": 5,
+             "output_tokens": 6, "requests": 2, "denied": 0}
+
+    def beads_list(self):
+        return [
+            {"id": "fleet-closed", "status": "closed", "metadata": {"worker_container": self.CLOSED}},
+            {"id": "fleet-active", "status": "in_progress", "metadata": {"worker_container": self.ACTIVE}},
+            {"id": "fleet-old", "status": "closed", "metadata": {"worker_container": ""}},
+        ]
+
+    def reap(self, running, dry_run=False, revoke=None):
+        with patch.object(scan.isolation, "running_workers", return_value=set(running)), \
+                patch.object(scan.beads, "list_all", return_value=self.beads_list()), \
+                patch.object(scan.isolation, "stop_worker") as stop, \
+                patch.object(scan.broker_client, "revoke",
+                             side_effect=revoke or (lambda name: self.USAGE if name == self.CLOSED else {})) as revoked, \
+                patch.object(scan.beads, "set_metadata") as metadata, \
+                patch("builtins.print"):
+            scan.reap_orphan_workers(dry_run=dry_run)
+        return stop, revoked, metadata
+
+    def test_a_worker_of_a_closed_bead_is_stopped_revoked_and_its_usage_recorded(self):
+        stop, revoked, metadata = self.reap({self.CLOSED})
+        stop.assert_called_once_with(self.CLOSED)
+        revoked.assert_called_once_with(self.CLOSED)
+        self.assertEqual(metadata.call_args_list, [call("fleet-closed", broker_usage=self.USAGE),
+                                                   call("fleet-closed", worker_container="")])
+
+    def test_a_worker_of_an_in_progress_bead_is_untouched(self):
+        stop, revoked, metadata = self.reap({self.ACTIVE})
+        stop.assert_not_called()
+        revoked.assert_not_called()
+        metadata.assert_not_called()
+
+    def test_an_unowned_worker_is_stopped_and_revoked_without_a_bead(self):
+        usage = {**self.USAGE, "worker": self.STRAY}
+        stop, revoked, metadata = self.reap({self.STRAY, self.ACTIVE}, revoke=lambda name: usage)
+        stop.assert_called_once_with(self.STRAY)
+        revoked.assert_called_once_with(self.STRAY)
+        metadata.assert_not_called()
+
+    def test_a_docker_error_stops_nothing_and_does_not_abort(self):
+        with patch.object(scan.isolation, "_run",
+                          side_effect=scan.isolation.subprocess.CalledProcessError(1, ["docker", "ps"])), \
+                patch.object(scan.beads, "list_all", return_value=self.beads_list()) as listed, \
+                patch.object(scan.isolation, "stop_worker") as stop, \
+                patch.object(scan.broker_client, "revoke") as revoked, \
+                patch("builtins.print") as printed:
+            scan.reap_orphan_workers()
+        stop.assert_not_called()
+        revoked.assert_not_called()
+        listed.assert_not_called()
+        self.assertEqual(len(printed.call_args_list), 1)
+
+    def test_a_dry_run_stops_nothing(self):
+        stop, revoked, metadata = self.reap({self.CLOSED, self.STRAY}, dry_run=True)
+        stop.assert_not_called()
+        revoked.assert_not_called()
+        metadata.assert_not_called()
+
+    def test_one_failed_stop_does_not_skip_the_rest(self):
+        with patch.object(scan.isolation, "running_workers", return_value={self.CLOSED, self.STRAY}), \
+                patch.object(scan.beads, "list_all", return_value=self.beads_list()), \
+                patch.object(scan.isolation, "stop_worker") as stop, \
+                patch.object(scan.broker_client, "revoke", side_effect=ValueError("bad reply")), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch("builtins.print"):
+            scan.reap_orphan_workers()
+        self.assertEqual({c.args[0] for c in stop.call_args_list}, {self.CLOSED, self.STRAY})
+
+
+class BrokerWiringTests(unittest.TestCase):
+    """Every launch and stop path goes through the broker-aware helpers."""
+
+    SETTINGS = {"verify_command": "python -m unittest", "broker_budget": 1000,
+                "broker_deadline_seconds": 60}
+
+    def _repair_bead(self, tier):
+        return {"id": "fleet-repair", "status": "in_progress", "labels": [f"tier:{tier}"], "metadata": {
+            "repo": "o/r", "issue": 9, "phase": "verification-failed", "attempt_kind": "normal",
+            **worker_metadata(conversation="worker-1"), "candidate_workspace": "/projects/candidate",
+            "candidate_branch": "fix/issue-9", "starting_sha": "base", "recovery_result": "failed",
+        }}
+
+    def test_frontier_repair_resolves_a_provider_before_launch(self):
+        bead = self._repair_bead("frontier")
+        used = {"claude": {"five_hour": 1.0, "seven_day": 80.0}, "codex": {"five_hour": 1.0, "seven_day": 5.0}}
+        with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan, "provider_usage", return_value=used), \
+                patch.object(scan, "start_isolated", return_value=worker("repair-1")) as start, \
+                patch.object(scan.beads, "set_metadata"):
+            scan.repair_retained_candidate(bead, "token", "key")
+        self.assertEqual(start.call_args.args[2], "codex")
+        self.assertEqual(start.call_args.args[5], self.SETTINGS)
+
+    def test_frontier_repair_without_capacity_runs_locally(self):
+        bead = self._repair_bead("frontier")
+        with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan, "provider_usage", return_value={"claude": None, "codex": None}), \
+                patch.object(scan, "start_isolated", return_value=worker("repair-1")) as start, \
+                patch.object(scan.beads, "set_metadata"):
+            scan.repair_retained_candidate(bead, "token", "key")
+        self.assertEqual(start.call_args.args[2], "local")
+
+    def test_finalization_stops_through_the_broker(self):
+        bead = self._repair_bead("claude")
+        bead["metadata"]["phase"] = scan.PHASE_RUNNING
+        with patch.object(scan.isolation, "terminal_status", return_value="ERROR"), \
+                patch.object(scan, "stop_and_revoke") as stop, \
+                patch.object(scan.recovery, "import_candidate", return_value=None), \
+                patch.object(scan.beads, "set_metadata"):
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
+        stop.assert_called_once()
+        self.assertIs(stop.call_args.args[0], bead)
+        self.assertEqual(stop.call_args.args[1].container, "fleet-test-worker")
+
+    def test_reconcile_stops_through_the_broker(self):
+        bead = {"id": "fleet-2", "status": "in_progress", "labels": ["tier:claude"],
+                "metadata": {"repo": "o/r", "issue": 3, **worker_metadata()}}
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan, "finalize_terminal_candidate", return_value=False), \
+                patch.object(scan, "has_open_pr", return_value=False), \
+                patch.object(scan.isolation, "terminal_status", return_value="ERROR"), \
+                patch.object(scan, "stop_and_revoke") as stop, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan.beads, "reopen"), \
+                patch.object(scan, "gitea"), \
+                patch.object(scan, "project_settings", return_value={"ladder": ["local"]}), \
+                patch.object(scan, "escalate"):
+            scan.reconcile("token", "key")
+        stop.assert_called_once()
+        self.assertIs(stop.call_args.args[0], bead)
+
+    def test_spawn_launches_through_the_broker(self):
+        settings = {"verify_command": "true", "broker_budget": 1000, "broker_deadline_seconds": 60}
+        with patch.object(scan, "project_settings", return_value=settings), \
+                patch.object(scan, "beads_workspace", return_value=None), \
+                patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
+                patch.object(scan, "start_isolated", return_value=worker()) as start:
+            scan.spawn("o/r", {"number": 4, "title": "t", "body": "b"}, "bot", "token", "key", False,
+                       base="master", tier="claude", used={"claude": None, "codex": None})
+        self.assertEqual(start.call_args.args[2], "claude")
+        self.assertEqual(start.call_args.args[5], settings)
+
+    def test_ci_fix_launches_through_the_broker(self):
+        settings = {"broker_budget": 1000, "broker_deadline_seconds": 60}
+        status = {"statuses": [{"state": "failure"}]}
+        with patch.object(scan, "project_settings", return_value=settings), \
+                patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
+                patch.object(scan, "start_isolated", return_value=worker()) as start:
+            scan.spawn_ci_fix("o/r", pull(7), status, "bot", "token", "key", False, tier="codex")
+        self.assertEqual(start.call_args.args[2], "codex")
+        self.assertEqual(start.call_args.args[5], settings)
+
+
+class BrokerRefusalTests(unittest.TestCase):
+    """A broker refusal is normal operation: it must never abort the scan or
+    spend a repair or CI attempt on a launch that never started."""
+
+    SETTINGS = {"verify_command": "python -m unittest", "broker_budget": 1000,
+                "broker_deadline_seconds": 60}
+
+    def _repair_bead(self):
+        return {"id": "fleet-repair", "status": "in_progress", "labels": ["tier:claude"], "metadata": {
+            "repo": "o/r", "issue": 9, "phase": "verification-failed", "attempt_kind": "normal",
+            **worker_metadata(conversation="worker-1"), "candidate_workspace": "/projects/candidate",
+            "candidate_branch": "fix/issue-9", "starting_sha": "base", "recovery_result": "failed",
+            "repair_attempts": 1,
+        }}
+
+    def test_broker_down_during_retained_repair_leaves_the_bead_for_retry(self):
+        bead = self._repair_bead()
+        def persist(_bead_id, **fields):
+            bead["metadata"].update(fields)
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan.broker_client, "register",
+                             side_effect=scan.broker_client.BrokerUnavailable("no socket")), \
+                patch.object(scan.isolation, "start_worker") as start, \
+                patch.object(scan.beads, "set_metadata", side_effect=persist) as metadata, \
+                patch.object(scan, "mark_repair_stuck") as stuck, \
+                patch("builtins.print"):
+            scan.recover_ci_candidates("token", "key")
+        start.assert_not_called()
+        metadata.assert_not_called()
+        stuck.assert_not_called()
+        self.assertEqual(bead["metadata"]["phase"], "verification-failed")
+        self.assertEqual(bead["metadata"]["repair_attempts"], 1)
+
+    def test_repair_marks_preparing_before_the_worker_starts(self):
+        bead = self._repair_bead()
+        phases = []
+        def persist(_bead_id, **fields):
+            bead["metadata"].update(fields)
+            phases.append(fields.get("phase"))
+        def start(*_args, **_kwargs):
+            self.assertEqual(phases, [scan.PHASE_REPAIR_PREPARING])
+            return worker("repair-1")
+        with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan.broker_client, "register", return_value="grant-token"), \
+                patch.object(scan.isolation, "start_worker", side_effect=start), \
+                patch.object(scan.beads, "set_metadata", side_effect=persist):
+            scan.repair_retained_candidate(bead, "token", "key")
+        self.assertEqual(bead["metadata"]["repair_attempts"], 2)
+        self.assertEqual(bead["metadata"]["repair_conversation_id"], "repair-1")
+
+    def test_broker_down_during_ci_fix_moves_on_to_the_next_pull(self):
+        beads_by_ref = {
+            "gitea-o/r#1": {"id": "fleet-1", "status": "in_progress", "labels": ["tier:claude"],
+                            "metadata": {"phase": "ci-failed"}},
+            "gitea-o/r#2": {"id": "fleet-2", "status": "in_progress", "labels": ["tier:local"],
+                            "metadata": {"phase": "ci-failed"}},
+        }
+        first, second = pull(11), pull(12)
+        first["body"], second["body"] = "Closes #1", "Closes #2"
+        red = {"statuses": [{"state": "failure"}]}
+        used = {"claude": {"five_hour": 1.0, "seven_day": 1.0}, "codex": None}
+        with patch.object(scan.beads, "index_by_external_ref", return_value=beads_by_ref), \
+                patch.object(scan, "failing_bot_prs", return_value=[(first, red), (second, red)]), \
+                patch.object(scan, "ci_phase_allows_retry", return_value=True), \
+                patch.object(scan, "ci_fix_attempts", return_value=0), \
+                patch.object(scan, "record_ci_fix_attempt") as record, \
+                patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
+                patch.object(scan.broker_client, "register",
+                             side_effect=scan.broker_client.BrokerUnavailable("no socket")), \
+                patch.object(scan.isolation, "start_worker", return_value=worker("ci-2")) as start, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch("builtins.print"):
+            spawned = scan.remediate_ci_failures(["o/r"], "bot", "token", "key", False, 5, used)
+        self.assertEqual(spawned, 1)
+        start.assert_called_once()
+        # Only the launch that actually started consumed a CI attempt.
+        record.assert_called_once_with("o/r", 12, "token")
 
 
 if __name__ == "__main__":

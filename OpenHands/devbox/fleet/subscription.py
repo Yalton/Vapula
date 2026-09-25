@@ -24,6 +24,9 @@ CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 HTTP_TIMEOUT = 15
+# Cloudflare in front of the Claude token endpoint rejects Python's default
+# User-Agent with 403 (error 1010) before the request reaches Anthropic.
+USER_AGENT = "fleet-broker/1.0"
 EXPIRY_BUFFER_S = 60
 CODEX_STALE_S = 24 * 60 * 60
 PROVIDERS = ("claude", "codex")
@@ -32,6 +35,10 @@ _SECRET = re.compile(r"(sk-ant-[A-Za-z0-9_-]+|Bearer [^\s'\"]+|eyJ[A-Za-z0-9_.-]
 
 class PollError(RuntimeError):
     """A usage poll failed; its message never contains an OAuth token."""
+
+
+class CredentialMissing(PollError):
+    """No usable login; an operator must log in again."""
 
 
 def redact(text):
@@ -49,9 +56,9 @@ def _read_json(path):
     try:
         return json.loads(Path(path).read_text())
     except FileNotFoundError:
-        raise PollError(f"{path} missing") from None
+        raise CredentialMissing(f"{path} missing") from None
     except (OSError, ValueError) as exc:
-        raise PollError(f"could not read {path}: {exc.__class__.__name__}") from None
+        raise CredentialMissing(f"could not read {path}: {exc.__class__.__name__}") from None
 
 
 def write_json_atomically(path, data):
@@ -62,8 +69,16 @@ def write_json_atomically(path, data):
         fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
         with os.fdopen(fd, "w") as fh:
             json.dump(data, fh, indent=2)
+            fh.flush()
+            # A rotated refresh token that is lost in a crash logs the fleet out.
+            os.fsync(fh.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     except OSError as exc:
         raise PollError(f"could not write {path}: {exc.__class__.__name__}") from None
     finally:
@@ -76,6 +91,9 @@ def write_json_atomically(path, data):
 
 def _post_json(http, url, payload):
     status, body = http("POST", url, {"Content-Type": "application/json"}, json.dumps(payload).encode())
+    if status in (400, 401):
+        # The vendor rejected the refresh token: only a new login fixes that.
+        raise CredentialMissing(f"token endpoint returned {status}")
     if status != 200:
         raise PollError(f"token endpoint returned {status}")
     return _json(body)
@@ -89,7 +107,7 @@ def _refresh_claude(path, data, oauth, http, now):
         new_oauth["refreshToken"] = reply.get("refresh_token") or oauth["refreshToken"]
         new_oauth["expiresAt"] = int((now + int(reply["expires_in"])) * 1000)
     except (KeyError, TypeError, ValueError) as exc:
-        raise PollError(f"invalid token response: {exc.__class__.__name__}") from None
+        raise CredentialMissing(f"invalid token response: {exc.__class__.__name__}") from None
     saved = dict(data)
     saved["claudeAiOauth"] = new_oauth
     write_json_atomically(path, saved)
@@ -101,10 +119,10 @@ def claude_window(home, http, now):
     data = _read_json(path)
     oauth = data.get("claudeAiOauth") or {}
     if not oauth.get("accessToken"):
-        raise PollError(f"{path} has no accessToken")
+        raise CredentialMissing(f"{path} has no accessToken")
     if float(oauth.get("expiresAt") or 0) / 1000 - now < EXPIRY_BUFFER_S:
         if not oauth.get("refreshToken"):
-            raise PollError(f"{path} token expired and no refreshToken")
+            raise CredentialMissing(f"{path} token expired and no refreshToken")
         oauth = _refresh_claude(path, data, oauth, http, now)
     status, body = http("GET", CLAUDE_USAGE_URL, {"Authorization": f"Bearer {oauth['accessToken']}", "anthropic-beta": CLAUDE_BETA}, None)
     if status != 200:
@@ -137,7 +155,7 @@ def _refresh_codex(path, data, tokens, http, now):
         refreshed["access_token"] = reply["access_token"]
         refreshed["refresh_token"] = reply.get("refresh_token") or tokens["refresh_token"]
     except (KeyError, TypeError) as exc:
-        raise PollError(f"invalid token response: {exc.__class__.__name__}") from None
+        raise CredentialMissing(f"invalid token response: {exc.__class__.__name__}") from None
     if reply.get("id_token"):
         refreshed["id_token"] = reply["id_token"]
     saved = dict(data)
@@ -156,7 +174,7 @@ def codex_window(home, http, now):
     data = _read_json(path)
     tokens = data.get("tokens") or {}
     if not tokens.get("access_token") or not tokens.get("refresh_token"):
-        raise PollError(f"{path} has no tokens")
+        raise CredentialMissing(f"{path} has no tokens")
     refreshed = _parse_rfc3339(data.get("last_refresh"))
     if refreshed is None or now - refreshed > CODEX_STALE_S:
         tokens = _refresh_codex(path, data, tokens, http, now)
@@ -196,8 +214,28 @@ def codex_window(home, http, now):
     return windows
 
 
+def refresh_claude(home, http, now):
+    """Refresh a Claude login in *home* and return its new OAuth mapping."""
+    path = Path(home) / ".credentials.json"
+    data = _read_json(path)
+    oauth = data.get("claudeAiOauth") or {}
+    if not oauth.get("refreshToken"):
+        raise CredentialMissing(f"{path} has no refreshToken")
+    return _refresh_claude(path, data, oauth, http, now)
+
+
+def refresh_codex(home, http, now):
+    """Refresh a Codex login in *home* and return its new token mapping."""
+    path = Path(home) / "auth.json"
+    data = _read_json(path)
+    tokens = data.get("tokens") or {}
+    if not tokens.get("refresh_token"):
+        raise CredentialMissing(f"{path} has no refresh_token")
+    return _refresh_codex(path, data, tokens, http, now)
+
+
 def urllib_http(method, url, headers, body):
-    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    req = urllib.request.Request(url, data=body, method=method, headers={"User-Agent": USER_AGENT, **headers})
     try:
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as response:
             return response.status, response.read()

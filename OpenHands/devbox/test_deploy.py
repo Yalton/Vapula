@@ -1,0 +1,110 @@
+"""deploy.sh ordering and broker-restart policy, run against fake ssh/scp."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+SRC = Path(__file__).parent
+FAKE_SSH = textwrap.dedent("""\
+    #!/usr/bin/env python3
+    import hashlib, os, sys
+    from pathlib import Path
+    state = Path(os.environ["FAKE_STATE"])
+    command = sys.argv[-1]
+    with open(state / "log", "a") as log:
+        log.write(command.replace("\\n", " ") + "\\n")
+    if not sys.stdin.isatty():
+        sys.stdin.buffer.read()
+    if "is-active" in command:
+        sys.exit(0 if os.environ["FAKE_ACTIVE"] == "yes" else 3)
+    if "| sha256sum" in command:
+        seen = state / "fingerprints"
+        count = int(seen.read_text()) if seen.exists() else 0
+        seen.write_text(str(count + 1))
+        print(os.environ["FAKE_BEFORE"] if count == 0 else os.environ["FAKE_AFTER"])
+    elif command.startswith("sudo sha256sum "):
+        relative = command.split()[2].split("/controller/", 1)[1]
+        digest = hashlib.sha256((Path(os.environ["FAKE_SRC"]) / relative).read_bytes()).hexdigest()
+        print(f"{digest}  {relative}")
+    elif "docker ps" in command:
+        print(os.environ["FAKE_WORKERS"])
+    elif "network inspect -f" in command:
+        print(os.environ.get("FAKE_ICC", "false"))
+""")
+FAKE_SCP = "#!/bin/sh\necho \"scp $*\" >> \"$FAKE_STATE/log\"\n"
+
+
+class DeployTests(unittest.TestCase):
+    def deploy(self, *, active="yes", before="a", after="b", workers="", icc="false", ok=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            for name, body in (("ssh", FAKE_SSH), ("scp", FAKE_SCP)):
+                (bin_dir / name).write_text(body)
+                (bin_dir / name).chmod(0o755)
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_STATE": tmp,
+                   "FAKE_SRC": str(SRC), "FAKE_ACTIVE": active, "FAKE_BEFORE": before,
+                   "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_ICC": icc}
+            result = subprocess.run(["bash", str(SRC / "deploy.sh")], env=env, text=True,
+                                    capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+            log = (Path(tmp) / "log").read_text().splitlines()
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return result, log
+
+    @staticmethod
+    def index(log, needle):
+        return next(i for i, line in enumerate(log) if needle in line)
+
+    def test_an_existing_network_that_allows_worker_traffic_stops_the_deploy(self):
+        result, log = self.deploy(icc="true", ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("fleet-workers allows inter-container traffic", result.stderr)
+        self.assertFalse([line for line in log if "docker build" in line
+                          or "enable --now agent-fleet-scan.timer" in line])
+
+    def test_image_and_broker_come_before_the_scan_timer(self):
+        _, log = self.deploy()
+        build = self.index(log, "docker build")
+        broker = self.index(log, "enable --now fleet-broker.service")
+        timer = self.index(log, "enable --now agent-fleet-scan.timer")
+        self.assertLess(build, broker)
+        self.assertLess(broker, timer)
+
+    def test_isolated_worker_network_is_created_before_the_image_and_scan_timer(self):
+        _, log = self.deploy()
+        network = self.index(log, "docker network create --driver bridge "
+                                  "-o com.docker.network.bridge.enable_icc=false fleet-workers")
+        self.assertIn("docker network inspect fleet-workers", log[network])
+        self.assertLess(network, self.index(log, "docker build"))
+        self.assertLess(network, self.index(log, "enable --now agent-fleet-scan.timer"))
+
+    def test_changed_broker_restarts_only_with_no_workers_running(self):
+        result, log = self.deploy(before="a", after="b", workers="")
+        self.assertTrue(any("restart fleet-broker.service" in line for line in log))
+        result, log = self.deploy(before="a", after="b", workers="abc123")
+        self.assertFalse(any("restart fleet-broker.service" in line for line in log))
+        self.assertIn("restart pending", result.stderr)
+
+    def test_unchanged_broker_is_never_restarted(self):
+        result, log = self.deploy(before="same", after="same")
+        self.assertFalse(any("restart fleet-broker.service" in line for line in log))
+        self.assertFalse(any("docker ps" in line for line in log))
+        self.assertIn("broker unchanged", result.stdout)
+
+    def test_first_install_starts_without_a_restart(self):
+        result, log = self.deploy(active="no", before="a", after="b")
+        self.assertTrue(any("enable --now fleet-broker.service" in line for line in log))
+        self.assertFalse(any("restart fleet-broker.service" in line for line in log))
+
+
+if __name__ == "__main__":
+    unittest.main()

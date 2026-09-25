@@ -15,14 +15,33 @@ files=("agent-fleet-scan.py")
 while IFS= read -r module; do
   files+=("${module#"$SRC"/}")
 done < <(find "$SRC/fleet" -name '*.py' -type f | sort)
+while IFS= read -r module; do
+  files+=("${module#"$SRC"/}")
+done < <(find "$SRC/broker" -name '*.py' -type f | sort)
+
+# Everything the running broker executes. A deploy restarts the broker only if
+# one of these changed, because a restart drops every in-flight grant.
+broker_files=""
+for f in "${files[@]}"; do
+  case "$f" in broker/*|fleet/__init__.py|fleet/subscription.py) broker_files="${broker_files} ${DEST}/${f}" ;; esac
+done
+broker_unit='$HOME/.config/systemd/user/fleet-broker.service'
+broker_fingerprint() {
+  ssh "$HOST" "sudo sha256sum ${broker_files} ${broker_unit} 2>&1 | sha256sum | cut -d' ' -f1"
+}
+broker_before="$(broker_fingerprint)"
+broker_was_active=no
+if ssh "$HOST" "systemctl --user is-active --quiet fleet-broker.service"; then
+  broker_was_active=yes
+fi
 
 echo "staging to ${HOST}"
 tar -C "$SRC" -cf - "${files[@]}" | ssh "$HOST" "cat > /tmp/fleet-deploy.tar"
 
-ssh "$HOST" "sudo mkdir -p ${DEST}/fleet \
+ssh "$HOST" "sudo mkdir -p ${DEST}/fleet ${DEST}/broker \
 && sudo tar -C ${DEST} -xf /tmp/fleet-deploy.tar \
 && rm -f /tmp/fleet-deploy.tar \
-&& sudo chown -R yalt:yalt ${DEST}/agent-fleet-scan.py ${DEST}/fleet \
+&& sudo chown -R yalt:yalt ${DEST}/agent-fleet-scan.py ${DEST}/fleet ${DEST}/broker \
 && sudo chmod 755 ${DEST}/agent-fleet-scan.py"
 
 # Seed host-owned Beads state once.  Canvas's copy is retained unchanged for
@@ -56,9 +75,53 @@ for f in "${files[@]}"; do
 done
 ssh "$HOST" "sudo python3 -m py_compile ${remote_files}"
 
+# Workers get their own bridge with inter-container traffic disabled, so one
+# worker can never reach another's agent server. Created idempotently before
+# the image build, and so before the scan timer can launch a worker on it.
+ssh "$HOST" "docker network inspect fleet-workers >/dev/null 2>&1 \
+  || docker network create --driver bridge -o com.docker.network.bridge.enable_icc=false fleet-workers"
+# An existing network is never recreated (workers may be attached), so prove
+# it still isolates workers rather than trusting whoever created it.
+icc="$(ssh "$HOST" "docker network inspect -f '{{index .Options \"com.docker.network.bridge.enable_icc\"}}' fleet-workers")"
+[ "$icc" = false ] || { echo "fleet-workers allows inter-container traffic; remove it when no workers run" >&2; exit 1; }
+
+# Workers must run the pinned image the controller was tested against. Built
+# before the broker and the scan timer, so no scan launches a stale image.
+tar -C "$SRC" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar -C /tmp -xf - \
+  && image=\$(docker build -q -t fleet-worker:latest /tmp/worker-image) \
+  && rm -rf /tmp/worker-image \
+  && umask 077 && mkdir -p \$HOME/.config/agent-fleet \
+  && echo FLEET_AGENT_IMAGE=\$image > \$HOME/.config/agent-fleet/worker-image.env"
+
+# The broker must be up before the scan timer can ask it for grants. enable
+# --now starts it on first install and is a no-op while it already runs.
+scp "$SRC/fleet-broker.service" "$HOST:/tmp/fleet-broker.service"
+ssh "$HOST" "install -m 0644 /tmp/fleet-broker.service \$HOME/.config/systemd/user/fleet-broker.service \
+  && rm -f /tmp/fleet-broker.service \
+  && systemctl --user daemon-reload \
+  && systemctl --user enable --now fleet-broker.service"
+broker_after="$(broker_fingerprint)"
+if [ "$broker_was_active" = no ]; then
+  echo "broker started"
+elif [ "$broker_before" = "$broker_after" ]; then
+  echo "broker unchanged; not restarted"
+else
+  # Fail closed: if Docker cannot be asked, assume workers are running.
+  if ! running_workers="$(ssh "$HOST" "docker ps -q --filter name=^fleet-worker-")"; then
+    running_workers="unknown"
+  fi
+  if [ -z "$running_workers" ]; then
+    ssh "$HOST" "systemctl --user restart fleet-broker.service"
+    echo "broker changed; restarted"
+  else
+    echo "broker changed; restart pending: fleet workers are running and hold grants." >&2
+    echo "  once none run: ssh ${HOST} systemctl --user restart fleet-broker.service" >&2
+  fi
+fi
+
 # Keep the host timer and the mounted scanner in lockstep.  The unit runs the
 # scanner in the Canvas container, where its Beads database and subscription
-# credential homes are actually mounted.
+# credential homes are actually mounted. Enabled last: image and broker exist.
 scp "$SRC/agent-fleet-scan.service" "$HOST:/tmp/agent-fleet-scan.service"
 scp "$SRC/agent-fleet-scan.timer" "$HOST:/tmp/agent-fleet-scan.timer"
 ssh "$HOST" "install -m 0644 /tmp/agent-fleet-scan.service \$HOME/.config/systemd/user/agent-fleet-scan.service \

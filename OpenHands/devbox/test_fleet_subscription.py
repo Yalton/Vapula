@@ -122,3 +122,118 @@ class SubscriptionTests(unittest.TestCase):
 
     def test_summary(self):
         self.assertEqual(subscription.summary({"claude": {"five_hour": 12, "seven_day": 41}, "codex": None}), "usage: claude 5h 12% / 7d 41%; codex unknown")
+
+
+class PublicRefreshTests(unittest.TestCase):
+    def test_refresh_claude_rewrites_credentials(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / ".credentials.json"
+            path.write_text(json.dumps({"claudeAiOauth": {
+                "accessToken": "old-access", "refreshToken": "old-refresh", "expiresAt": 0}}))
+            def http(method, url, headers, body):
+                self.assertEqual(url, subscription.CLAUDE_TOKEN_URL)
+                return 200, json.dumps({"access_token": "new-access", "refresh_token": "new-refresh",
+                                        "expires_in": 3600}).encode()
+            oauth = subscription.refresh_claude(Path(home), http, 1000.0)
+            self.assertEqual(oauth["accessToken"], "new-access")
+            saved = json.loads(path.read_text())["claudeAiOauth"]
+            self.assertEqual(saved["refreshToken"], "new-refresh")
+            self.assertEqual(saved["expiresAt"], 4_600_000)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_failed_claude_refresh_keeps_the_old_file(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / ".credentials.json"
+            original = json.dumps({"claudeAiOauth": {"accessToken": "a", "refreshToken": "r", "expiresAt": 0}})
+            path.write_text(original)
+            with self.assertRaises(subscription.PollError):
+                subscription.refresh_claude(Path(home), lambda *args: (400, b"{}"), 1000.0)
+            self.assertEqual(path.read_text(), original)
+
+    def test_refresh_codex_rewrites_tokens(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "auth.json"
+            path.write_text(json.dumps({"tokens": {"access_token": "old", "refresh_token": "r",
+                                                   "account_id": "acct"}}))
+            http = lambda *args: (200, json.dumps({"access_token": "new", "refresh_token": "r2"}).encode())
+            tokens = subscription.refresh_codex(Path(home), http, 1000.0)
+            self.assertEqual(tokens["access_token"], "new")
+            self.assertEqual(json.loads(path.read_text())["tokens"]["account_id"], "acct")
+
+
+class DurableWriteTests(unittest.TestCase):
+    def test_credentials_are_fsynced_before_replace_and_the_directory_after(self):
+        events = []
+        real_fsync, real_replace = os.fsync, os.replace
+        def fsync(fd):
+            events.append(("fsync", stat.S_ISDIR(os.fstat(fd).st_mode)))
+            real_fsync(fd)
+        def replace(src, dst):
+            events.append(("replace", None))
+            real_replace(src, dst)
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "auth.json"
+            path.write_text("{}")
+            with patch.object(subscription.os, "fsync", side_effect=fsync), \
+                    patch.object(subscription.os, "replace", side_effect=replace):
+                subscription.write_json_atomically(path, {"tokens": {"access_token": "a"}})
+            self.assertEqual(json.loads(path.read_text()), {"tokens": {"access_token": "a"}})
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(os.listdir(home), ["auth.json"])
+        self.assertEqual(events, [("fsync", False), ("replace", None), ("fsync", True)])
+
+
+class CredentialMissingTests(unittest.TestCase):
+    def test_token_endpoint_failure_raises_credential_missing(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / ".credentials.json"
+            path.write_text(json.dumps({"claudeAiOauth": {
+                "accessToken": "a", "refreshToken": "r", "expiresAt": 0}}))
+            with self.assertRaises(subscription.CredentialMissing):
+                subscription.refresh_claude(Path(home), lambda *args: (400, b"{}"), 1000.0)
+
+    def test_only_a_rejected_refresh_token_is_credential_missing(self):
+        for status, missing in ((400, True), (401, True), (429, False), (500, False), (503, False)):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as home:
+                (Path(home) / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+                    "accessToken": "a", "refreshToken": "r", "expiresAt": 0}}))
+                with self.assertRaises(subscription.PollError) as caught:
+                    subscription.refresh_claude(Path(home), lambda *args: (status, b"{}"), 1000.0)
+                self.assertEqual(isinstance(caught.exception, subscription.CredentialMissing), missing)
+
+    def test_usage_endpoint_failure_is_a_poll_error_but_not_credential_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            http = FakeHttp({("GET", subscription.CLAUDE_USAGE_URL): (500, {})})
+            with self.assertRaises(subscription.PollError) as caught:
+                subscription.claude_window(claude_home(tmp), http, NOW)
+            self.assertNotIsInstance(caught.exception, subscription.CredentialMissing)
+
+
+class UserAgentTests(unittest.TestCase):
+    def test_urllib_http_sends_an_explicit_user_agent(self):
+        # Cloudflare in front of the Claude token endpoint answers Python's
+        # default User-Agent with 403 (error 1010), which looked like a dead
+        # login while the refresh token was never even presented.
+        seen = {}
+
+        class Response:
+            status = 200
+
+            def read(self):
+                return b"{}"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(request, timeout):
+            seen.update({k.lower(): v for k, v in request.header_items()})
+            return Response()
+
+        with patch.object(subscription.urllib.request, "urlopen", side_effect=fake_urlopen):
+            subscription.urllib_http("POST", "https://example.test/token",
+                                     {"Content-Type": "application/json"}, b"{}")
+        self.assertEqual(seen["user-agent"], subscription.USER_AGENT)
+        self.assertNotIn("python-urllib", seen["user-agent"].lower())

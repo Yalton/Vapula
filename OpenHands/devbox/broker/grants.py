@@ -1,0 +1,151 @@
+"""In-memory worker grants for the fleet credential broker.
+
+A grant lets exactly one worker spend one provider's subscription until its
+budget or deadline runs out. Grants live only in memory, so a broker restart
+revokes all of them; usage records on disk outlive the grant for the scanner.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import re
+import secrets
+import threading
+import time
+from pathlib import Path
+
+from fleet.subscription import write_json_atomically
+
+WORKER_NAME = re.compile(r"^fleet-worker-[0-9a-f]{16}$")
+PROVIDERS = ("claude", "codex")
+MAX_CONCURRENT = 4
+
+
+class Refused(Exception):
+    """A request the broker will not forward, with its HTTP status."""
+
+    def __init__(self, status: int, reason: str):
+        super().__init__(reason)
+        self.status, self.reason = status, reason
+
+
+@dataclass
+class Grant:
+    worker: str
+    provider: str
+    budget: int
+    deadline: float
+    input_tokens: int = 0
+    output_tokens: int = 0
+    requests: int = 0
+    denied: int = 0
+    active: int = 0
+    # Tokens held by admitted, still-open requests: each one's worst case
+    # (input floor plus its output limit) until it settles.
+    reserved: int = 0
+
+
+def _digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _positive_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+class GrantTable:
+    def __init__(self, usage_dir: Path, clock=time.time):
+        self.usage_dir, self.clock = Path(usage_dir), clock
+        self._lock = threading.Lock()
+        self._by_digest: dict[str, Grant] = {}
+        self._by_worker: dict[str, str] = {}
+
+    def register(self, worker, provider, token_budget, deadline_seconds) -> str:
+        if not isinstance(worker, str) or not WORKER_NAME.match(worker):
+            raise ValueError("invalid worker name")
+        if provider not in PROVIDERS:
+            raise ValueError("unknown provider")
+        if not (_positive_int(token_budget) and _positive_int(deadline_seconds)):
+            raise ValueError("budget and deadline must be positive integers")
+        token = secrets.token_urlsafe(32)
+        grant = Grant(worker, provider, token_budget, self.clock() + deadline_seconds)
+        with self._lock:
+            old = self._by_worker.pop(worker, None)
+            if old:
+                self._by_digest.pop(old, None)
+            self._by_digest[_digest(token)] = grant
+            self._by_worker[worker] = _digest(token)
+        return token
+
+    def check(self, token) -> Grant:
+        grant = self._by_digest.get(_digest(token)) if token else None
+        if grant is None:
+            raise Refused(401, "unknown token")
+        if self.clock() >= grant.deadline:
+            raise Refused(401, "deadline passed")
+        if grant.input_tokens + grant.output_tokens >= grant.budget:
+            raise Refused(429, "budget exhausted")
+        return grant
+
+    def admit(self, grant: Grant, reservation: int) -> None:
+        """Admit one request, reserving its worst-case spend against the budget.
+
+        check() alone compares only what has been charged, so a worker just
+        under budget could otherwise open several huge requests at once. The
+        reservation is held until finish() releases it.
+        """
+        reservation = max(0, int(reservation))
+        with self._lock:
+            if grant.active >= MAX_CONCURRENT:
+                raise Refused(403, "too many concurrent requests")
+            spent = grant.input_tokens + grant.output_tokens
+            if spent + grant.reserved + reservation > grant.budget:
+                raise Refused(429, "budget exhausted")
+            grant.reserved += reservation
+            grant.active += 1
+            grant.requests += 1
+
+    def finish(self, grant: Grant, reservation: int) -> None:
+        """Settle an admitted request: free its slot and release its reservation."""
+        with self._lock:
+            grant.active = max(0, grant.active - 1)
+            grant.reserved = max(0, grant.reserved - max(0, int(reservation)))
+
+    def charge(self, grant: Grant, input_tokens: int, output_tokens: int) -> None:
+        with self._lock:
+            grant.input_tokens += max(0, int(input_tokens))
+            grant.output_tokens += max(0, int(output_tokens))
+            record = self.usage(grant)
+        self._save(record)
+
+    def deny(self, grant: Grant) -> None:
+        with self._lock:
+            grant.denied += 1
+            record = self.usage(grant)
+        self._save(record)
+
+    def usage(self, grant: Grant) -> dict:
+        return {"worker": grant.worker, "provider": grant.provider,
+                "input_tokens": grant.input_tokens, "output_tokens": grant.output_tokens,
+                "requests": grant.requests, "denied": grant.denied}
+
+    def revoke(self, worker) -> dict:
+        if not isinstance(worker, str) or not WORKER_NAME.match(worker):
+            return {}
+        with self._lock:
+            digest = self._by_worker.pop(worker, None)
+            grant = self._by_digest.pop(digest, None) if digest else None
+            record = self.usage(grant) if grant else None
+        if record is not None:
+            self._save(record)
+            return record
+        path = self.usage_dir / f"{worker}.json"
+        try:
+            return json.loads(path.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def _save(self, record: dict) -> None:
+        write_json_atomically(self.usage_dir / f"{record['worker']}.json", record)
