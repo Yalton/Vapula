@@ -38,10 +38,42 @@ class IsolationTests(unittest.TestCase):
         launch = run.call_args.args[0]
         self.assertIn("--publish", launch)
         self.assertIn("127.0.0.1::8000", launch)
-        self.assertIn("LOCAL_BACKEND_API_KEY=" + worker.key, launch)
+        self.assertIn("OH_SESSION_API_KEYS_0=" + worker.key, launch)
+        self.assertIn("SESSION_API_KEY=" + worker.key, launch)
+        self.assertNotIn("LOCAL_BACKEND_API_KEY", " ".join(launch))
         self.assertEqual(worker.conversation, "conversation-1")
         created = request.call_args_list[1].args[4]
         self.assertEqual(created["workspace"]["working_dir"], "/workspace")
+
+    @patch("fleet.isolation._run")
+    @patch("fleet.isolation._request")
+    @patch("fleet.isolation._endpoint", return_value="http://127.0.0.1:49123")
+    def test_launch_sets_the_agent_server_session_key_to_the_handle_key(self, _endpoint, request, run):
+        # The shell entrypoint bypasses the image's LOCAL_BACKEND_API_KEY
+        # mapping; the agent server must receive the key under its own name
+        # or it serves every API unauthenticated.
+        request.side_effect = [{}, {"id": "conversation-1"}, {}]
+        with tempfile.TemporaryDirectory() as directory:
+            worker = isolation.start_worker(directory, {})
+        launch = run.call_args.args[0]
+        env = {launch[i + 1].split("=", 1)[0]: launch[i + 1].split("=", 1)[1]
+               for i, arg in enumerate(launch) if arg == "--env"}
+        self.assertEqual(env["OH_SESSION_API_KEYS_0"], worker.key)
+        self.assertEqual(env["SESSION_API_KEY"], worker.key)
+        self.assertTrue(worker.key)
+        self.assertEqual({call.args[1] for call in request.call_args_list}, {worker.key})
+
+    @patch("fleet.isolation._run")
+    @patch("fleet.isolation._request")
+    @patch("fleet.isolation._endpoint", return_value="http://127.0.0.1:49123")
+    def test_start_worker_uses_the_isolated_worker_network(self, _endpoint, request, run):
+        request.side_effect = [{}, {"id": "conversation-1"}, {}]
+        with tempfile.TemporaryDirectory() as directory:
+            isolation.start_worker(directory, {})
+        launch = run.call_args.args[0]
+        self.assertEqual(launch[launch.index("--network") + 1], isolation.WORKER_NETWORK)
+        self.assertNotIn("bridge", launch)
+        self.assertEqual(launch[launch.index("--publish") + 1], "127.0.0.1::8000")
 
     def test_worker_metadata_round_trips_each_attempt_conversation_key(self):
         worker = isolation.Worker("fleet-worker-1", "http://127.0.0.1:1234", "key", "conversation-1")

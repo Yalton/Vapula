@@ -27,6 +27,9 @@ IMAGE = os.environ.get("FLEET_AGENT_IMAGE", "ghcr.io/openhands/agent-canvas:1.17
 DOCKER = os.environ.get("FLEET_DOCKER", "docker")
 WORKER_TIMEOUT_SECONDS = int(os.environ.get("FLEET_WORKER_START_TIMEOUT", "45"))
 VERIFY_TIMEOUT_SECONDS = int(os.environ.get("FLEET_VERIFY_TIMEOUT", "300"))
+# Workers run on a dedicated bridge created by deploy.sh with inter-container
+# traffic disabled, so no worker can reach another worker's agent server.
+WORKER_NETWORK = os.environ.get("FLEET_WORKER_NETWORK", "fleet-workers")
 
 
 @dataclass(frozen=True)
@@ -172,8 +175,11 @@ def start_worker(workspace: str | Path, payload: dict, *, name: str | None = Non
         raise RuntimeError(f"candidate workspace does not exist: {checkout}")
     name, key = name or _name("worker"), secrets.token_urlsafe(32)
     extra = [arg for item in sorted((env or {}).items()) for arg in ("--env", f"{item[0]}={item[1]}")]
-    args = _hardening_args(name, checkout, network="bridge", detached=True) + [
-        "--publish", "127.0.0.1::8000", "--env", f"LOCAL_BACKEND_API_KEY={key}", *extra,
+    # The entrypoint below replaces the image's own, so the key must use the
+    # names openhands-agent-server itself reads; without one it skips auth.
+    args = _hardening_args(name, checkout, network=WORKER_NETWORK, detached=True) + [
+        "--publish", "127.0.0.1::8000",
+        "--env", f"OH_SESSION_API_KEYS_0={key}", "--env", f"SESSION_API_KEY={key}", *extra,
         "--entrypoint", "/bin/sh", IMAGE, "-c",
         "umask 0007; git config --global --add safe.directory /workspace; "
         "exec openhands-agent-server --host 0.0.0.0 --port 8000",

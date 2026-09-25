@@ -75,6 +75,12 @@ for f in "${files[@]}"; do
 done
 ssh "$HOST" "sudo python3 -m py_compile ${remote_files}"
 
+# Workers get their own bridge with inter-container traffic disabled, so one
+# worker can never reach another's agent server. Created idempotently before
+# the image build, and so before the scan timer can launch a worker on it.
+ssh "$HOST" "docker network inspect fleet-workers >/dev/null 2>&1 \
+  || docker network create --driver bridge -o com.docker.network.bridge.enable_icc=false fleet-workers"
+
 # Workers must run the pinned image the controller was tested against. Built
 # before the broker and the scan timer, so no scan launches a stale image.
 tar -C "$SRC" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar -C /tmp -xf - \

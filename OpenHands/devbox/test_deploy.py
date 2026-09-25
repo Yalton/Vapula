@@ -69,6 +69,14 @@ class DeployTests(unittest.TestCase):
         self.assertLess(build, broker)
         self.assertLess(broker, timer)
 
+    def test_isolated_worker_network_is_created_before_the_image_and_scan_timer(self):
+        _, log = self.deploy()
+        network = self.index(log, "docker network create --driver bridge "
+                                  "-o com.docker.network.bridge.enable_icc=false fleet-workers")
+        self.assertIn("docker network inspect fleet-workers", log[network])
+        self.assertLess(network, self.index(log, "docker build"))
+        self.assertLess(network, self.index(log, "enable --now agent-fleet-scan.timer"))
+
     def test_changed_broker_restarts_only_with_no_workers_running(self):
         result, log = self.deploy(before="a", after="b", workers="")
         self.assertTrue(any("restart fleet-broker.service" in line for line in log))
