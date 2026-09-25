@@ -28,8 +28,6 @@ services:
       # $CODEX_HOME or ~/.codex). Mounted rather than baked in, so they survive
       # a container recreate and can be revoked by deleting one directory.
       # Both are chown 10001 and mode 600; the container user is the only reader.
-      - ${HOME}/agent-fleet/claude-home:/home/openhands/.claude
-      - ${HOME}/agent-fleet/codex-home:/home/openhands/.codex
     # No LLM_* / OPENAI_* environment variables here on purpose: Canvas ignores
     # them. It reads its model configuration from its own settings store under
     # ~/.openhands, which survives a container replacement. Set it in the UI, or
