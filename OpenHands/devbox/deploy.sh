@@ -80,6 +80,10 @@ ssh "$HOST" "sudo python3 -m py_compile ${remote_files}"
 # the image build, and so before the scan timer can launch a worker on it.
 ssh "$HOST" "docker network inspect fleet-workers >/dev/null 2>&1 \
   || docker network create --driver bridge -o com.docker.network.bridge.enable_icc=false fleet-workers"
+# An existing network is never recreated (workers may be attached), so prove
+# it still isolates workers rather than trusting whoever created it.
+icc="$(ssh "$HOST" "docker network inspect -f '{{index .Options \"com.docker.network.bridge.enable_icc\"}}' fleet-workers")"
+[ "$icc" = false ] || { echo "fleet-workers allows inter-container traffic; remove it when no workers run" >&2; exit 1; }
 
 # Workers must run the pinned image the controller was tested against. Built
 # before the broker and the scan timer, so no scan launches a stale image.

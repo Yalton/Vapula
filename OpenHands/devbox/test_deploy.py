@@ -36,12 +36,14 @@ FAKE_SSH = textwrap.dedent("""\
         print(f"{digest}  {relative}")
     elif "docker ps" in command:
         print(os.environ["FAKE_WORKERS"])
+    elif "network inspect -f" in command:
+        print(os.environ.get("FAKE_ICC", "false"))
 """)
 FAKE_SCP = "#!/bin/sh\necho \"scp $*\" >> \"$FAKE_STATE/log\"\n"
 
 
 class DeployTests(unittest.TestCase):
-    def deploy(self, *, active="yes", before="a", after="b", workers=""):
+    def deploy(self, *, active="yes", before="a", after="b", workers="", icc="false", ok=True):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
@@ -50,16 +52,24 @@ class DeployTests(unittest.TestCase):
                 (bin_dir / name).chmod(0o755)
             env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_STATE": tmp,
                    "FAKE_SRC": str(SRC), "FAKE_ACTIVE": active, "FAKE_BEFORE": before,
-                   "FAKE_AFTER": after, "FAKE_WORKERS": workers}
+                   "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_ICC": icc}
             result = subprocess.run(["bash", str(SRC / "deploy.sh")], env=env, text=True,
                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
             log = (Path(tmp) / "log").read_text().splitlines()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stderr)
         return result, log
 
     @staticmethod
     def index(log, needle):
         return next(i for i, line in enumerate(log) if needle in line)
+
+    def test_an_existing_network_that_allows_worker_traffic_stops_the_deploy(self):
+        result, log = self.deploy(icc="true", ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("fleet-workers allows inter-container traffic", result.stderr)
+        self.assertFalse([line for line in log if "docker build" in line
+                          or "enable --now agent-fleet-scan.timer" in line])
 
     def test_image_and_broker_come_before_the_scan_timer(self):
         _, log = self.deploy()
