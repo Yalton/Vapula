@@ -101,6 +101,7 @@ class ServerTests(unittest.TestCase):
         self.engine.post_message.side_effect = PermissionError("read-only")
         status, body = self.json("GET", "/api/threads/t-w")
         self.assertTrue(body["readonly"])
+        self.assertEqual(body["issue"], 1)
         self.assertEqual(self.json("POST", "/api/threads/t-w/messages", {"text": "hi"})[0], 403)
 
     def test_events_paging(self):

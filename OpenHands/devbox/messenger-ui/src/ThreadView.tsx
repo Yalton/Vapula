@@ -1,0 +1,75 @@
+import { FormEvent, useEffect, useMemo, useState } from "react";
+import { EventMessage, shouldRenderEvent } from "#/components/conversation-events/chat";
+import { api, CachedEvent, stream, Thread } from "./api";
+
+export function ThreadView({ threadId }: { threadId: string }) {
+  const [thread, setThread] = useState<Thread | null>(null);
+  const [events, setEvents] = useState<CachedEvent[]>([]);
+  const [text, setText] = useState("");
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    let closed = false, close = () => {};
+    (async () => {
+      const first = await api.thread(threadId);
+      let after = 0, all: CachedEvent[] = [];
+      for (;;) {
+        const page = await api.events(threadId, after);
+        all = all.concat(page.items);
+        if (page.items.length === 0) break;
+        after = page.next;
+      }
+      if (closed) return;
+      setThread(first);
+      setEvents(all);
+      close = stream(threadId, after,
+        (e) => setEvents((prev) => (prev.some((p) => p.seq === e.seq) ? prev : [...prev, e])),
+        (t) => setThread((prev) => ({ ...prev, ...t })));
+    })().catch(() => {});
+    return () => { closed = true; close(); };
+  }, [threadId]);
+
+  const all = useMemo(() => events.map((e) => e.event), [events]);
+  const visible = useMemo(() => all.filter((e) => shouldRenderEvent(e as never)), [all]);
+
+  const send = (e: FormEvent) => {
+    e.preventDefault();
+    if (!text.trim()) return;
+    api.message(threadId, text)
+      .then((r) => {
+        setText("");
+        setNotice(r.result === "queued" ? "queued — will be sent as a follow-up" : "");
+      })
+      .catch((err) => setNotice(err.message));
+  };
+
+  if (!thread) return null;
+  return (
+    <main className="flex h-screen flex-col">
+      <header className="flex items-center gap-3 border-b border-neutral-800 px-4 py-2">
+        <span className="font-medium">{thread.repo}</span>
+        <span className="rounded bg-neutral-800 px-2 text-xs" data-testid="state">{thread.state}</span>
+        {thread.pr_url && <a className="text-violet-400" href={thread.pr_url} target="_blank" rel="noreferrer">PR #{thread.pr_number}</a>}
+        {thread.state === "stalled" && <button onClick={() => api.retry(threadId)} className="ml-auto rounded bg-neutral-800 px-2">Retry</button>}
+      </header>
+      {thread.reason && <div className="bg-amber-950 px-4 py-1 text-sm text-amber-200">{thread.reason}</div>}
+      <div className="flex-1 space-y-2 overflow-y-auto p-4">
+        {thread.instruction && <div className="rounded bg-violet-950 p-2">{thread.instruction}</div>}
+        {visible.map((event, i) => (
+          <EventMessage key={String(event.id)} event={event as never} messages={all as never}
+            isLastMessage={i === visible.length - 1} isInLast10Actions={i >= visible.length - 10} />
+        ))}
+      </div>
+      {thread.readonly ? (
+        <div className="border-t border-neutral-800 p-3 text-sm text-neutral-500">Ticket thread · discuss on the Gitea issue</div>
+      ) : (
+        <form onSubmit={send} className="flex flex-wrap gap-2 border-t border-neutral-800 p-3">
+          {notice && <p className="w-full text-sm text-amber-300">{notice}</p>}
+          <input aria-label="Message" value={text} onChange={(e) => setText(e.target.value)}
+            className="flex-1 rounded bg-neutral-800 px-3 py-2" placeholder="Steer or follow up (optional)" />
+          <button className="rounded bg-violet-700 px-3">Send</button>
+        </form>
+      )}
+    </main>
+  );
+}

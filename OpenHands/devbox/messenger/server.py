@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from messenger import config, tickets
 
-PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "instruction", "state", "reason",
+PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
                  "pr_number", "pr_url", "followups", "created_at", "updated_at")
 COOKIE = "fm_session"
 MAX_BODY = 65536

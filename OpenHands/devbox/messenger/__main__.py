@@ -25,6 +25,15 @@ def _loop(name, interval, wake, body, clean=str):
             time.sleep(interval)
 
 
+def can_write_override(client):
+    """FLEET_MESSENGER_SKIP_WRITE_CHECK=1 is TEST-ONLY (Playwright run with a dummy
+    Gitea token): it skips the Gitea write-permission check. Off by default."""
+    if os.environ.get("FLEET_MESSENGER_SKIP_WRITE_CHECK") == "1":
+        print("messenger: WARNING write check disabled (test only)", file=sys.stderr)
+        return lambda repo: True
+    return client.can_write
+
+
 def main():
     cfg = config.load()
     token_file = Path(os.environ.get("FLEET_GITEA_TOKEN_FILE")
@@ -59,7 +68,7 @@ def main():
     threading.Thread(target=_loop, args=("engine", 5, wake, run_engine, eng._clean), daemon=True).start()
     threading.Thread(target=_loop, args=("poller", 2, None, poll, eng._clean), daemon=True).start()
     app = server.App(cfg, store, eng, wake=wake, ui_dir=os.environ.get("FLEET_MESSENGER_UI"),
-                     can_write=client.can_write)
+                     can_write=can_write_override(client))
     server.serve(app, os.environ.get("FLEET_MESSENGER_HOST", "0.0.0.0"),
                  int(os.environ.get("FLEET_MESSENGER_PORT", "8800")))
 

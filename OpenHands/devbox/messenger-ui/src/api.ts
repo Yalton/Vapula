@@ -1,0 +1,41 @@
+export type Contact = { id: string; name: string; tier: string; provider: string | null; modes: string[] };
+export type Thread = {
+  id: string; kind: "direct" | "ticket"; contact: string | null; repo: string; title: string | null;
+  issue: number | null;
+  instruction: string | null; state: string; reason: string; pr_number: number | null; pr_url: string | null;
+  followups: number; created_at: string; updated_at: string; readonly: boolean;
+  messages?: { text: string; created_at: string }[];
+};
+export type CachedEvent = { seq: number; event: { id: string; kind?: string; [k: string]: unknown } };
+export type MessageResult = { ok: true; result: "delivered" | "queued" };
+
+async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, { credentials: "same-origin", headers: { "Content-Type": "application/json" }, ...init });
+  if (res.status === 401) throw new Error("login");
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+  return body as T;
+}
+
+export const api = {
+  login: (password: string) => call<{ ok: true }>("/login", { method: "POST", body: JSON.stringify({ password }) }),
+  contacts: () => call<Contact[]>("/api/contacts"),
+  threads: (contact: string) => call<Thread[]>(`/api/contacts/${contact}/threads`),
+  thread: (id: string) => call<Thread>(`/api/threads/${id}`),
+  events: (id: string, after = 0) => call<{ items: CachedEvent[]; next: number }>(`/api/threads/${id}/events?after=${after}`),
+  create: (contact: string, repo: string, instruction: string) =>
+    call<Thread>(`/api/contacts/${contact}/threads`, { method: "POST", body: JSON.stringify({ repo, instruction }) }),
+  message: (id: string, text: string) =>
+    call<MessageResult>(`/api/threads/${id}/messages`, { method: "POST", body: JSON.stringify({ text }) }),
+  retry: (id: string) => call(`/api/threads/${id}/retry`, { method: "POST", body: "{}" }),
+};
+
+export function stream(id: string, after: number, onEvent: (e: CachedEvent) => void, onThread: (t: Thread) => void) {
+  const source = new EventSource(`/api/threads/${id}/stream?after=${after}`);
+  source.onmessage = (msg) => {
+    const data = JSON.parse(msg.data);
+    if (data.type === "event") onEvent({ seq: data.seq, event: data.event });
+    if (data.type === "thread") onThread(data.thread);
+  };
+  return () => source.close();
+}
