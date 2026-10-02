@@ -6,6 +6,7 @@ effect before the next one, so a restart resumes rather than repeats.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import time
@@ -24,14 +25,23 @@ def extract_assumptions(workspace):
     """Take the agent's assumptions out of the candidate, quoted and capped.
 
     The file is worker-authored, so it is quoted line by line: it cannot add
-    headings or break out of its section of the controller's PR body.
+    headings or break out of its section of the controller's PR body. Whatever
+    sits at the path is removed, and anything but a regular file counts as none.
     """
     path = Path(workspace) / ASSUMPTIONS
-    if not path.is_file() or path.is_symlink():
+    if path.is_symlink() or not path.exists():
         path.unlink(missing_ok=True)
         return ""
-    text = path.read_text(errors="replace")[:ASSUMPTION_LIMIT]
+    if path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+        return ""
+    if not path.is_file():
+        path.unlink(missing_ok=True)
+        return ""
+    with path.open("rb") as handle:
+        raw = handle.read(ASSUMPTION_LIMIT * 4)
     path.unlink()
+    text = raw.decode("utf-8", errors="replace")[:ASSUMPTION_LIMIT]
     return "\n".join(f"> {line}" for line in text.strip().splitlines())
 
 
@@ -44,13 +54,14 @@ def pr_body(thread, assumptions):
     return "\n".join(parts)
 
 
-def _only_head(workspace, starting_sha):
-    """True when the trusted checkout holds nothing beyond *starting_sha*."""
-    status = subprocess.run(["git", "-C", str(workspace), "status", "--porcelain=v1"],
-                            capture_output=True, text=True, check=True).stdout.strip()
-    head = subprocess.run(["git", "-C", str(workspace), "rev-parse", "HEAD"],
-                          capture_output=True, text=True, check=False).stdout.strip()
-    return not status and head == starting_sha
+def _no_change(workspace, starting_sha):
+    """True when the trusted checkout, once staged, matches *starting_sha*."""
+    subprocess.run(["git", "-C", str(workspace), "add", "-A"], capture_output=True, check=True)
+    done = subprocess.run(["git", "-C", str(workspace), "diff", "--cached", "--quiet", starting_sha],
+                          capture_output=True, check=False)
+    if done.returncode > 1:
+        raise RuntimeError(f"git diff failed: {done.stderr.decode(errors='replace')[-200:]}")
+    return done.returncode == 0
 
 
 class Engine:
@@ -169,6 +180,8 @@ class Engine:
         launch.stop_and_revoke(attempt["container"])
         isolation.reclaim_candidate(attempt["workspace"])
         self.store.update_attempt(attempt["id"], status=status, finished_at=now())
+        if status != "FINISHED":
+            return self._fail_attempt(thread, self.store.attempt(attempt["id"]), f"the agent ended {status}")
         self.store.set_state(thread["id"], "publishing")
 
     # publishing -> awaiting-ci (resumable by stage)
@@ -186,7 +199,7 @@ class Engine:
             if recovery.publication_rejected(candidate):
                 return self._fail_attempt(thread, attempt, self._clean(candidate.detail, 300))
             assumptions = extract_assumptions(candidate.workspace)
-            if _only_head(candidate.workspace, attempt["starting_sha"]):
+            if _no_change(candidate.workspace, attempt["starting_sha"]):
                 return self._fail_attempt(thread, attempt, "the agent finished with no change")
             verification = recovery.verify(candidate, settings["verify_command"])
             if not verification.passed:

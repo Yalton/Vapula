@@ -46,9 +46,13 @@ class PublishTests(unittest.TestCase):
     def tearDown(self):
         self.dir.cleanup()
 
+    def stage(self):
+        subprocess.run(["git", "-C", str(self.trusted), "add", "-A"], check=True)
+
     def finish(self, *, status="FINISHED", candidate="changed", verified=True):
         if candidate == "changed":
             (self.trusted / "change.txt").write_text("new\n")  # the worker's real change
+            self.stage()
         cand = None if candidate is None else Candidate(self.trusted, "head", candidate == "changed", "")
         with patch("fleet.isolation.terminal_status", return_value=status), \
              patch("fleet.isolation.reclaim_candidate"), \
@@ -74,6 +78,7 @@ class PublishTests(unittest.TestCase):
 
     def test_finished_worker_is_published_as_pr_into_integration(self):
         (self.trusted / ".fleet-assumptions.md").write_text("Used argparse, not click.\n")
+        self.stage()
         stop, commit, push = self.finish()
         stop.assert_called_once_with("fleet-direct-a")
         push.assert_called_once_with(self.trusted, f"direct/{self.tid}", token="T")
@@ -105,6 +110,7 @@ class PublishTests(unittest.TestCase):
 
     def test_assumptions_only_change_is_no_change(self):
         (self.trusted / ".fleet-assumptions.md").write_text("Nothing to do.\n")
+        self.stage()  # inspect_trusted leaves the candidate staged
         with patch("fleet.isolation.terminal_status", return_value="FINISHED"), \
              patch("fleet.isolation.reclaim_candidate"), patch("fleet.launch.stop_and_revoke"), \
              patch("fleet.recovery.import_candidate",
@@ -114,7 +120,9 @@ class PublishTests(unittest.TestCase):
             self.eng.step(self.store.thread(self.tid))
             self.eng.step(self.store.thread(self.tid))
         verify.assert_not_called()
-        self.assertIn("no change", self.store.thread(self.tid)["reason"])
+        thread = self.store.thread(self.tid)
+        self.assertIn("no change", thread["reason"])
+        self.assertEqual((thread["state"], thread["retries_used"]), ("queued", 1))
 
     def test_assumptions_are_capped_and_quoted(self):
         (self.trusted / ".fleet-assumptions.md").write_text("## Fake heading\n" + "x" * 9000)
@@ -123,6 +131,40 @@ class PublishTests(unittest.TestCase):
         self.assertTrue(all(line.startswith(">") for line in text.splitlines() if line))
         body = engine.pr_body(self.store.thread(self.tid), text)
         self.assertIn("Requested in Fleet Messenger thread", body)
+
+    def test_directory_at_assumptions_path_is_removed(self):
+        d = self.trusted / ".fleet-assumptions.md"
+        d.mkdir()
+        (d / "x").write_text("y")
+        self.assertEqual(engine.extract_assumptions(self.trusted), "")
+        self.assertFalse(d.exists())
+
+    def resume(self, stage):
+        self.store.update_attempt(self.aid, stage=stage, commit_sha="c0ffee", finished_at=1.0)
+        self.store.set_state(self.tid, "publishing")
+        (self.trusted / ".fleet-pr-body.md").write_text("> Used argparse, not click.\n")
+        with patch("fleet.recovery.import_candidate") as imp, patch("fleet.recovery.verify") as verify, \
+             patch("fleet.recovery.commit") as commit, patch("fleet.recovery.push") as push:
+            self.eng.step(self.store.thread(self.tid))
+        for mock in (imp, verify, commit):
+            mock.assert_not_called()
+        self.assertIn("Used argparse, not click.", self.git.open_pull.call_args.kwargs["body"])
+        self.assertEqual(self.store.thread(self.tid)["state"], "awaiting-ci")
+        return push
+
+    def test_resume_from_committed_pushes_then_opens_pr(self):
+        self.resume("committed").assert_called_once_with(self.trusted, f"direct/{self.tid}", token="T")
+
+    def test_resume_from_pushed_only_opens_pr(self):
+        self.resume("pushed").assert_not_called()
+
+    def test_errored_worker_is_a_failed_attempt_not_published(self):
+        stop, commit, push = self.finish(status="ERROR")
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["retries_used"]), ("queued", 1))
+        self.assertIn("ended ERROR", thread["reason"])
+        commit.assert_not_called()
+        self.git.open_pull.assert_not_called()
 
     def test_stop_failure_blocks_import_and_keeps_running(self):
         from fleet.launch import StopFailed
