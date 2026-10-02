@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
+from fleet import launch as launch_mod
 from fleet.isolation import Worker
 from messenger import engine
 from messenger.config import Config, Contact
@@ -86,15 +87,54 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("broker down", thread["reason"])
         self.assertIsNotNone(self.store.current_attempt(tid)["finished_at"])
 
-    def test_token_never_reaches_reason_or_attempt_detail(self):
+    def test_token_never_reaches_reason_detail_or_stderr(self):
+        import contextlib
+        import io
+        eng = engine.Engine(self.store, CFG, self.git, self.cap,
+                            workspace_root=Path(self.dir.name), token="ghp_secret123")
         tid = self.store.create_direct("local", "o/r", "x")
-        with patch("fleet.recovery.prepare", side_effect=RuntimeError("clone https://u:T@g/o/r.git failed")), \
+        err = io.StringIO()
+        with patch("fleet.recovery.prepare",
+                   side_effect=RuntimeError("clone https://u:ghp_secret123@g/o/r.git failed")), \
              patch("fleet.isolation.new_direct_name", return_value="fleet-direct-0123456789abcdef"), \
-             patch("fleet.launch.stop_and_revoke"):
+             patch("fleet.launch.stop_and_revoke",
+                   side_effect=RuntimeError("stop ghp_secret123 failed")), \
+             contextlib.redirect_stderr(err):
+            eng.step(self.store.thread(tid))
+        thread = self.store.thread(tid)
+        for text in (thread["reason"], self.store.current_attempt(tid)["detail"], err.getvalue()):
+            self.assertNotIn("ghp_secret123", text)
+        self.assertIn("[redacted]", thread["reason"])
+
+    def test_failed_cleanup_is_recorded_and_container_kept(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        with patch("fleet.recovery.prepare", return_value=(Path("/w"), "sha0")), \
+             patch("fleet.isolation.new_direct_name", return_value="fleet-direct-0123456789abcdef"), \
+             patch("fleet.launch.start", side_effect=RuntimeError("broker down")), \
+             patch("fleet.launch.stop_and_revoke", side_effect=launch_mod.StopFailed("docker hung")):
             self.eng.step(self.store.thread(tid))
-        self.assertNotIn(":T@", self.store.thread(tid)["reason"])
-        self.assertNotIn(":T@", self.store.current_attempt(tid)["detail"])
-        self.assertIn("[redacted]", self.store.thread(tid)["reason"])
+        thread, attempt = self.store.thread(tid), self.store.current_attempt(tid)
+        self.assertEqual(thread["state"], "queued")
+        self.assertIn("cleanup failed", thread["reason"])
+        self.assertIn("cleanup failed: docker hung", attempt["detail"])
+        self.assertEqual(attempt["container"], "fleet-direct-0123456789abcdef")
+        self.assertIsNotNone(attempt["finished_at"])
+
+    def test_thread_waits_while_old_container_runs_then_launches(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        old = "fleet-direct-0123456789abcdef"
+        aid = self.store.new_attempt(tid, "b", "/w", "local")
+        self.store.update_attempt(aid, container=old, finished_at="2026-01-01T00:00:00Z")
+        with patch("fleet.isolation.running_containers", return_value={old}):
+            _, start = self.launch(tid)
+        start.assert_not_called()
+        thread = self.store.thread(tid)
+        self.assertEqual(thread["state"], "queued")
+        self.assertEqual(thread["reason"], f"waiting for cleanup of {old}")
+        with patch("fleet.isolation.running_containers", return_value=set()):
+            _, start = self.launch(tid)
+        start.assert_called_once()
+        self.assertEqual(self.store.thread(tid)["state"], "running")
 
     def test_pending_messages_go_into_the_first_prompt(self):
         tid = self.store.create_direct("local", "o/r", "x")

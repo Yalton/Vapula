@@ -56,6 +56,11 @@ class Engine:
         if contact is None or "direct" not in contact.modes:
             self.store.set_state(thread["id"], "failed", f"contact {thread['contact']} cannot take direct tasks")
             return
+        previous = self.store.current_attempt(thread["id"])
+        if (previous and previous["finished_at"] and previous["container"]
+                and previous["container"] in isolation.running_containers("fleet-direct-")):
+            self.store.set_state(thread["id"], "queued", f"waiting for cleanup of {previous['container']}")
+            return
         if self.running_count() >= self.cfg.max_direct_workers:
             self.store.set_state(thread["id"], "queued",
                                  f"waiting: direct worker limit ({self.cfg.max_direct_workers}) reached")
@@ -93,13 +98,16 @@ class Engine:
                                      max_iterations=MAX_ITERATIONS, settings=settings, name=name,
                                      on_worker=lambda n: self.store.update_attempt(attempt_id, container=n))
         except Exception as exc:  # noqa: BLE001 - hand the thread back to the queue
+            cleanup = ""
             try:
                 launch.stop_and_revoke(name)
-            except Exception:  # noqa: BLE001 - nothing may have started
-                pass
-            self.store.update_attempt(attempt_id, status="launch-failed", detail=self._clean(exc),
-                                      finished_at=now())
-            self.store.set_state(thread["id"], "queued", f"launch failed: {self._clean(exc, 300)}")
+            except Exception as stop_exc:  # noqa: BLE001 - the container may still be running
+                cleanup = f"; cleanup failed: {self._clean(stop_exc, 200)}"
+            # Finished, with the name kept: the next tick waits for it and the reaper stops it.
+            self.store.update_attempt(attempt_id, status="launch-failed", container=name,
+                                      detail=self._clean(exc) + cleanup, finished_at=now())
+            self.store.set_state(thread["id"], "queued",
+                                 f"launch failed: {self._clean(exc, 300)}{cleanup}")
             return
         for message in pending:
             self.store.mark_delivered(message["id"], attempt_id)
