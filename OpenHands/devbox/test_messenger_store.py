@@ -104,3 +104,10 @@ class StoreTests(unittest.TestCase):
         import stat
         mode = stat.S_IMODE(self.store.path.stat().st_mode)
         self.assertEqual(mode, 0o600)
+
+    def test_direct_threads_in_states(self):
+        a = self.store.create_direct("local", "o/r", "a")
+        b = self.store.create_direct("local", "o/r", "b")
+        self.store.set_state(b, "merged")
+        self.assertEqual([t["id"] for t in self.store.direct_threads_in({"merged"})], [b])
+        self.assertEqual({t["id"] for t in self.store.direct_threads_in({"merged", "queued"})}, {a, b})

@@ -112,6 +112,12 @@ class Store:
         return self._rows("SELECT * FROM threads WHERE kind = 'direct' AND state NOT IN"
                           " ('merged', 'stalled', 'failed') ORDER BY created_at, rowid")
 
+    def direct_threads_in(self, states):
+        states = sorted(states)
+        marks = ",".join("?" for _ in states)
+        return self._rows(f"SELECT * FROM threads WHERE kind = 'direct' AND state IN ({marks})"
+                          f" ORDER BY created_at, id", tuple(states))
+
     def set_state(self, thread_id, state, reason="", **fields):
         unknown = set(fields) - THREAD_FIELDS
         if unknown:

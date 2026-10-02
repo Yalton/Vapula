@@ -10,13 +10,17 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 from fleet import isolation, launch, recovery
+from messenger import worker_events
 from messenger.prompts import direct_prompt
 from messenger.store import now
 
 MAX_ITERATIONS = 100
+NO_CHECKS_SECONDS = 1800
+MESSAGE_LIMIT = 8000
 ASSUMPTIONS = ".fleet-assumptions.md"
 ASSUMPTION_LIMIT = 4000
 
@@ -78,10 +82,6 @@ class Engine:
 
     def running_count(self):
         return sum(1 for t in self.store.open_direct() if t["state"] in {"starting", "running"})
-
-    def tick(self):
-        for thread in self.store.open_direct():
-            self.step(thread)
 
     def step(self, thread):
         handler = getattr(self, f"_on_{thread['state'].replace('-', '_')}", None)
@@ -229,3 +229,86 @@ class Engine:
                                  retries_used=thread["retries_used"] + 1)
         else:
             self.store.set_state(thread["id"], "stalled", reason)
+
+    # awaiting-ci -> merged | stalled
+    def _on_awaiting_ci(self, thread):
+        repo, number = thread["repo"], thread["pr_number"]
+        pull = self.git.pull(repo, number)
+        if pull.get("merged"):
+            # The scanner merges every green bot PR into integration and may win.
+            self.store.set_state(thread["id"], "merged")
+            return
+        if pull.get("state") == "closed":
+            self.store.set_state(thread["id"], "stalled", f"pull request #{number} was closed unmerged")
+            return
+        state = self.git.check_state(repo, (pull.get("head") or {}).get("sha"))
+        if state == "red":
+            self.store.set_state(thread["id"], "stalled", f"CI failed on pull request #{number}")
+        elif state == "none":
+            created = datetime.fromisoformat(pull["created_at"].replace("Z", "+00:00")).timestamp()
+            if self.clock() - created > NO_CHECKS_SECONDS:
+                self.store.set_state(thread["id"], "stalled",
+                                     f"no CI checks reported on pull request #{number} after 30 minutes")
+        elif state == "green":
+            if pull.get("mergeable") is False:
+                self.store.set_state(thread["id"], "stalled",
+                                     f"pull request #{number} has a merge conflict with its base")
+                return
+            self.git.merge(repo, number)
+            self.store.set_state(thread["id"], "merged")
+
+    def post_message(self, thread_id, text):
+        thread = self.store.thread(thread_id)
+        if thread is None or thread["kind"] != "direct":
+            raise PermissionError("ticket threads are read-only; use the Gitea issue")
+        text = (text or "").strip()
+        if not text or len(text) > MESSAGE_LIMIT:
+            raise ValueError(f"message must be 1-{MESSAGE_LIMIT} characters")
+        message_id = self.store.add_message(thread_id, text)
+        if thread["state"] == "running":
+            attempt = self.store.current_attempt(thread_id)
+            worker_events.send_message(self.worker(attempt), text)
+            self.store.mark_delivered(message_id, attempt["id"])
+
+    def retry(self, thread_id):
+        thread = self.store.thread(thread_id)
+        if thread and thread["kind"] == "direct" and thread["state"] == "stalled":
+            self.store.set_state(thread_id, "queued", "retry requested")
+
+    def _start_follow_ups(self):
+        for thread in self.store.direct_threads_in({"merged", "stalled"}):
+            if not self.store.pending_messages(thread["id"]):
+                continue
+            if thread["state"] == "merged":
+                self.store.set_state(thread["id"], "queued", "follow-up requested",
+                                     followups=thread["followups"] + 1, retries_used=0)
+            else:
+                self.store.set_state(thread["id"], "queued", "new instructions received")
+
+    def tick(self):
+        self._start_follow_ups()
+        for thread in self.store.open_direct():
+            self.step(thread)
+
+    def recover(self):
+        """Resume every unfinished thread after a restart; never drop a candidate."""
+        for thread in self.store.open_direct():
+            attempt = self.store.current_attempt(thread["id"])
+            if thread["state"] == "starting":
+                if attempt and attempt["container"]:
+                    self.store.set_state(thread["id"], "running")
+                else:
+                    if attempt:
+                        self.store.update_attempt(attempt["id"], status="interrupted", finished_at=now())
+                    self.store.set_state(thread["id"], "queued", "restarted before launch")
+
+    def reap_orphans(self):
+        owned = self.store.live_containers()
+        stopped = []
+        for name in sorted(isolation.running_containers("fleet-direct-") - owned):
+            try:
+                launch.stop_and_revoke(name)
+                stopped.append(name)
+            except Exception as exc:  # noqa: BLE001 - try again next minute
+                print(f"messenger: could not stop orphan {name} ({exc})", file=sys.stderr)
+        return stopped
