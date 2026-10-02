@@ -6,9 +6,10 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from messenger import config, server
@@ -35,7 +36,9 @@ class ServerTests(unittest.TestCase):
         self.dir.cleanup()
 
     def call(self, method, path, body=None, auth=True):
-        headers = {"Cookie": self.cookie} if auth else {}
+        headers = {"Content-Type": "application/json"}
+        if auth:
+            headers["Cookie"] = self.cookie
         raw = json.dumps(body).encode() if body is not None else b""
         status, out_headers, payload = self.app.handle(method, path, headers, raw)
         return status, out_headers, payload
@@ -77,7 +80,7 @@ class ServerTests(unittest.TestCase):
         app = server.App(self.cfg, self.store, self.engine, wake=self.wake, ui_dir=None,
                          can_write=lambda repo: False)
         app.sessions = self.app.sessions
-        status, _, _ = app.handle("POST", "/api/contacts/local/threads", {"Cookie": self.cookie},
+        status, _, _ = app.handle("POST", "/api/contacts/local/threads", {"Cookie": self.cookie, "Content-Type": "application/json"},
                                   json.dumps({"repo": "o/r", "instruction": "x"}).encode())
         self.assertEqual(status, 403)
 
@@ -146,6 +149,124 @@ class ServerTests(unittest.TestCase):
                 self.assertNotIn(b"root:", payload)
                 if status == 200:
                     self.assertEqual(payload, b"<html>INDEX</html>")
+
+    def test_overlong_instruction_is_400(self):
+        status, _ = self.json("POST", "/api/contacts/local/threads", {"repo": "o/r", "instruction": "x" * 8001})
+        self.assertEqual(status, 400)
+
+    # -- hardening
+    def test_body_length_validation(self):
+        self.assertEqual(server.body_length({}), 0)
+        self.assertEqual(server.body_length({"Content-Length": "12"}), 12)
+        self.assertEqual(server.body_length({"Content-Length": str(server.MAX_BODY)}), server.MAX_BODY)
+        for value, status in (("abc", 400), ("-1", 400), (str(server.MAX_BODY + 1), 413)):
+            with self.subTest(value=value):
+                with self.assertRaises(server.RequestError) as ctx:
+                    server.body_length({"Content-Length": value})
+                self.assertEqual(ctx.exception.status, status)
+
+    def test_post_requires_json_content_type(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        raw = json.dumps({"text": "hi"}).encode()
+        status, _, _ = self.app.handle("POST", f"/api/threads/{tid}/messages",
+                                       {"Cookie": self.cookie, "Content-Type": "text/plain"}, raw)
+        self.assertEqual(status, 415)
+        status, _, _ = self.app.handle("POST", f"/api/threads/{tid}/messages", {"Cookie": self.cookie}, raw)
+        self.assertEqual(status, 415)
+        status, _, _ = self.app.handle("POST", f"/api/threads/{tid}/messages",
+                                       {"Cookie": self.cookie, "Content-Type": "application/json; charset=utf-8"}, raw)
+        self.assertEqual(status, 202)
+
+    def test_cross_origin_post_is_refused(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        raw = json.dumps({"text": "hi"}).encode()
+        base = {"Cookie": self.cookie, "Content-Type": "application/json", "Host": "dev:8800"}
+        status, _, _ = self.app.handle("POST", f"/api/threads/{tid}/messages",
+                                       {**base, "Origin": "http://dev:9999"}, raw)
+        self.assertEqual(status, 403)
+        status, _, _ = self.app.handle("POST", f"/api/threads/{tid}/messages",
+                                       {**base, "Origin": "http://dev:8800"}, raw)
+        self.assertEqual(status, 202)
+        status, _, _ = self.app.handle("POST", "/login", {"Origin": "http://evil:1", "Host": "dev:8800"},
+                                       json.dumps({"password": "pw"}).encode())
+        self.assertEqual(status, 403)
+
+    def test_login_checks_are_serialized(self):
+        active, peak = [0], [0]
+        guard = threading.Lock()
+
+        def slow_check(stored, password):
+            with guard:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            time.sleep(0.2)
+            with guard:
+                active[0] -= 1
+            return False
+
+        with patch.object(config, "check_password", slow_check), patch.object(server.time, "sleep", lambda s: None):
+            threads = [threading.Thread(target=self.call, args=("POST", "/login", {"password": "x"}, False))
+                       for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(peak[0], 1)
+
+
+class StreamTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.dir.name) / "m.db")
+        cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),),
+                     ("o/r",), config.hash_password("pw"), 2)
+        self.app = server.App(cfg, self.store, MagicMock(), wake=threading.Event(), ui_dir=None)
+        self.tid = self.store.create_direct("local", "o/r", "x")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def run_stream(self, passes, before=None, clock=None):
+        frames, count = [], [0]
+
+        def alive():
+            count[0] += 1
+            return count[0] <= passes
+
+        def sleep(_):
+            if before:
+                before(count[0])
+
+        with patch.object(server.time, "sleep", sleep):
+            if clock:
+                with patch.object(server.time, "monotonic", clock):
+                    self.app.stream(self.tid, 0, frames.append, alive)
+            else:
+                self.app.stream(self.tid, 0, frames.append, alive)
+        return frames
+
+    def test_event_frame_for_new_event(self):
+        self.store.add_events(self.tid, [{"id": "a"}])
+        frames = self.run_stream(1)
+        self.assertEqual(frames[0]["type"], "event")
+        self.assertEqual(frames[0]["event"], {"id": "a"})
+
+    def test_thread_frame_after_state_change(self):
+        def change(n):
+            if n == 1:
+                self.store.set_state(self.tid, "running")
+
+        frames = self.run_stream(2, before=change)
+        threads = [f for f in frames if f and f["type"] == "thread"]
+        self.assertEqual(len(threads), 1)
+        self.assertEqual(threads[0]["thread"]["state"], "running")
+        self.assertNotIn("container", threads[0]["thread"])
+
+    def test_keepalive_after_15_seconds(self):
+        ticks = iter([0, 20, 20, 20])
+        frames = self.run_stream(1, clock=lambda: next(ticks))
+        self.assertIn(None, frames)
+        self.assertEqual(self.run_stream(1, clock=lambda: 0), [])
 
 
 if __name__ == "__main__":

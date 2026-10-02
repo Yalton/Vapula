@@ -12,12 +12,12 @@ from messenger import capacity, config, engine, gitea, server, tickets, worker_e
 from messenger.store import Store
 
 
-def _loop(name, interval, wake, body):
+def _loop(name, interval, wake, body, clean=str):
     while True:
         try:
             body()
         except Exception as exc:  # noqa: BLE001 - a loop must outlive one bad pass
-            print(f"messenger: {name} pass failed ({exc})", file=sys.stderr)
+            print(f"messenger: {name} pass failed ({clean(exc)})", file=sys.stderr)
         if wake is not None:
             wake.wait(interval)
             wake.clear()
@@ -56,8 +56,8 @@ def main():
             tickets.prune()
             last_reap[0] = time.monotonic()
 
-    threading.Thread(target=_loop, args=("engine", 5, wake, run_engine), daemon=True).start()
-    threading.Thread(target=_loop, args=("poller", 2, None, poll), daemon=True).start()
+    threading.Thread(target=_loop, args=("engine", 5, wake, run_engine, eng._clean), daemon=True).start()
+    threading.Thread(target=_loop, args=("poller", 2, None, poll, eng._clean), daemon=True).start()
     app = server.App(cfg, store, eng, wake=wake, ui_dir=os.environ.get("FLEET_MESSENGER_UI"),
                      can_write=client.can_write)
     server.serve(app, os.environ.get("FLEET_MESSENGER_HOST", "0.0.0.0"),

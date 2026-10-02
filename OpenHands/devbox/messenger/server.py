@@ -10,6 +10,8 @@ import json
 import mimetypes
 import re
 import secrets
+import sys
+import threading
 import time
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +23,29 @@ from messenger import config, tickets
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "instruction", "state", "reason",
                  "pr_number", "pr_url", "followups", "created_at", "updated_at")
 COOKIE = "fm_session"
+MAX_BODY = 65536
+
+
+class RequestError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status, self.message = status, message
+
+
+def body_length(headers):
+    """Validated Content-Length (0 when absent); raises RequestError(400/413)."""
+    raw = headers.get("Content-Length")
+    if raw is None or str(raw).strip() == "":
+        return 0
+    try:
+        length = int(str(raw).strip())
+    except ValueError:
+        raise RequestError(400, "invalid Content-Length") from None
+    if length < 0:
+        raise RequestError(400, "invalid Content-Length")
+    if length > MAX_BODY:
+        raise RequestError(413, "request body too large")
+    return length
 
 
 def public_thread(row):
@@ -42,6 +67,7 @@ class App:
         self.ui_dir = Path(ui_dir) if ui_dir else None
         self.can_write = can_write
         self.sessions = set()
+        self.login_lock = threading.Lock()  # one scrypt check at a time
 
     # -- helpers
     def _json(self, status, body, headers=None):
@@ -55,6 +81,10 @@ class App:
     def handle(self, method, path, headers, body):
         url = urlsplit(path)
         query = parse_qs(url.query)
+        if method == "POST":
+            denied = self._csrf(headers, login=url.path == "/login")
+            if denied:
+                return denied
         if method == "POST" and url.path == "/login":
             return self._login(body)
         if not url.path.startswith("/api/"):
@@ -80,13 +110,26 @@ class App:
                 return handler(*match.groups(), payload=payload, query=query)
         return self._json(404, {"error": "not found"})
 
+    def _csrf(self, headers, login=False):
+        """Reject cross-site simple POSTs: JSON content type and same-origin."""
+        h = {k.lower(): v for k, v in headers.items()}
+        origin = h.get("origin")
+        if origin and urlsplit(origin).netloc != (h.get("host") or ""):
+            return self._json(403, {"error": "cross-origin request refused"})
+        if not login and not (h.get("content-type") or "").lower().startswith("application/json"):
+            return self._json(415, {"error": "Content-Type must be application/json"})
+        return None
+
     def _login(self, body):
         try:
             password = json.loads(body or b"{}").get("password") or ""
         except (ValueError, AttributeError):
             password = ""
-        if not config.check_password(self.cfg.password_scrypt, password):
-            time.sleep(1)  # slow down guessing
+        with self.login_lock:
+            ok = config.check_password(self.cfg.password_scrypt, password)
+            if not ok:
+                time.sleep(1)  # slow down guessing
+        if not ok:
             return self._json(401, {"error": "wrong password"})
         token = secrets.token_urlsafe(32)
         self.sessions.add(token)
@@ -190,13 +233,25 @@ class App:
 def serve(app, host, port):
     class Handler(BaseHTTPRequestHandler):
         def _respond(self, method):
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(length) if length else b""
             url = urlsplit(self.path)
             match = re.fullmatch(r"/api/threads/([A-Za-z0-9_.-]+)/stream", url.path)
             if method == "GET" and match:
                 return self._stream(match.group(1), url)
-            status, headers, payload = app.handle(method, self.path, dict(self.headers), body)
+            try:
+                body = self.rfile.read(body_length(self.headers) or 0)
+            except RequestError as exc:
+                self.close_connection = True  # the unread body must not be parsed as a request
+                return self._send(exc.status, {"Content-Type": "application/json"},
+                                  json.dumps({"error": exc.message}).encode())
+            try:
+                status, headers, payload = app.handle(method, self.path, dict(self.headers), body)
+            except Exception as exc:  # noqa: BLE001
+                print(f"messenger: request failed ({type(exc).__name__})", file=sys.stderr)
+                status, headers = 500, {"Content-Type": "application/json"}
+                payload = json.dumps({"error": "internal error"}).encode()
+            self._send(status, headers, payload)
+
+        def _send(self, status, headers, payload):
             self.send_response(status)
             for key, value in headers.items():
                 self.send_header(key, value)
