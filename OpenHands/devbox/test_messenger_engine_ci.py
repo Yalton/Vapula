@@ -64,11 +64,36 @@ class CiTests(unittest.TestCase):
         thread = self.store.thread(self.tid)
         self.assertEqual((thread["state"], thread["retries_used"]), ("stalled", 0))
         self.assertIn("CI", thread["reason"])
-        self.store.set_state(self.tid, "awaiting-ci", pr_number=9)
-        self.pull(mergeable=False)
+
+    def test_conflict_stalls_only_when_the_same_head_stays_unmergeable(self):
         self.git.check_state.return_value = "green"
+        self.pull(mergeable=False)
+        self.eng.step(self.store.thread(self.tid))  # Gitea may still be checking
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["reason"]),
+                         ("awaiting-ci", "waiting for Gitea to confirm mergeability"))
+        self.clock[0] += 60
         self.eng.step(self.store.thread(self.tid))
-        self.assertIn("conflict", self.store.thread(self.tid)["reason"])
+        self.assertEqual(self.store.thread(self.tid)["state"], "awaiting-ci")
+        self.pull(mergeable=False, head={"sha": "newhead"})  # a new head starts over
+        self.clock[0] += engine.MERGEABILITY_CONFIRM_SECONDS
+        self.eng.step(self.store.thread(self.tid))
+        self.assertEqual(self.store.thread(self.tid)["state"], "awaiting-ci")
+        self.clock[0] += engine.MERGEABILITY_CONFIRM_SECONDS
+        self.eng.step(self.store.thread(self.tid))
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["retries_used"]), ("stalled", 0))
+        self.assertIn("conflict", thread["reason"])
+        self.git.merge.assert_not_called()
+
+    def test_a_transient_unmergeable_report_then_merges(self):
+        self.git.check_state.return_value = "green"
+        self.pull(mergeable=False)
+        self.eng.step(self.store.thread(self.tid))
+        self.pull(mergeable=True)
+        self.eng.step(self.store.thread(self.tid))
+        self.git.merge.assert_called_once_with("o/r", 9)
+        self.assertEqual(self.store.thread(self.tid)["state"], "merged")
 
     def test_no_checks_waits_then_stalls_after_30_minutes(self):
         self.pull()
@@ -79,23 +104,47 @@ class CiTests(unittest.TestCase):
         self.eng.step(self.store.thread(self.tid))
         self.assertIn("no CI checks", self.store.thread(self.tid)["reason"])
 
-    def test_message_while_running_goes_to_worker(self):
+    def make_running(self):
         self.store.set_state(self.tid, "running")
         self.store.update_attempt(self.aid, container="fleet-direct-a", endpoint="http://e", key="k",
                                   conversation="c", finished_at=None)
+
+    def run_step(self, status="running", send=None):
+        with patch("fleet.isolation.worker_status", return_value=status), \
+             patch("messenger.worker_events.send_message", side_effect=send) as sent, \
+             patch("messenger.worker_events.fetch_events", return_value=[]), \
+             patch("fleet.launch.stop_and_revoke"), patch("fleet.isolation.reclaim_candidate"):
+            self.eng.step(self.store.thread(self.tid))
+        return sent
+
+    def test_message_while_running_is_sent_on_the_next_tick(self):
+        self.make_running()
         with patch("messenger.worker_events.send_message") as send:
-            self.assertEqual(self.eng.post_message(self.tid, "use pytest"), "delivered")
-        self.assertEqual(send.call_args.args[1], "use pytest")
+            self.assertEqual(self.eng.post_message(self.tid, "use pytest"), "queued")
+        send.assert_not_called()  # never from the HTTP thread
+        sent = self.run_step()
+        self.assertEqual(sent.call_args.args[1], "use pytest")
+        self.assertEqual(self.store.pending_messages(self.tid), [])
+        self.assertEqual(self.store.messages(self.tid)[0]["attempt_id"], self.aid)
+
+    def test_send_failure_leaves_message_pending_for_the_next_tick(self):
+        self.make_running()
+        self.eng.post_message(self.tid, "use pytest")
+        self.eng.post_message(self.tid, "and docs")
+        sent = self.run_step(send=RuntimeError("down T"))
+        self.assertEqual(sent.call_count, 1)  # order kept: stop at the first failure
+        self.assertEqual(len(self.store.pending_messages(self.tid)), 2)
+        self.assertEqual(self.store.thread(self.tid)["state"], "running")
+        self.run_step()
         self.assertEqual(self.store.pending_messages(self.tid), [])
 
-    def test_send_failure_leaves_message_pending_and_returns_queued(self):
-        self.store.set_state(self.tid, "running")
-        self.store.update_attempt(self.aid, container="fleet-direct-a", endpoint="http://e", key="k",
-                                  conversation="c", finished_at=None)
-        with patch("messenger.worker_events.send_message", side_effect=RuntimeError("down T")):
-            result = self.eng.post_message(self.tid, "use pytest")
-        self.assertEqual(result, "queued")
-        self.assertEqual(len(self.store.pending_messages(self.tid)), 1)
+    def test_a_terminal_worker_is_never_sent_a_message(self):
+        self.make_running()
+        self.eng.post_message(self.tid, "too late")
+        sent = self.run_step(status="FINISHED")
+        sent.assert_not_called()
+        self.assertEqual(len(self.store.pending_messages(self.tid)), 1)  # becomes a follow-up
+        self.assertEqual(self.store.thread(self.tid)["state"], "publishing")
 
     def test_message_during_awaiting_ci_becomes_follow_up_after_merge(self):
         with patch("messenger.worker_events.send_message") as send:
@@ -129,6 +178,8 @@ class CiTests(unittest.TestCase):
         self.store.set_state(self.tid, "stalled", "CI failed")
         self.git.close_pull.side_effect = RuntimeError("boom T")  # must not block the requeue
         self.eng.retry(self.tid)
+        self.git.close_pull.assert_not_called()  # the engine thread closes it
+        self.eng.tick()
         thread = self.store.thread(self.tid)
         self.assertEqual((thread["state"], thread["followups"]), ("queued", 1))
         self.assertEqual((thread["pr_number"], thread["pr_url"]), (None, None))
@@ -144,22 +195,112 @@ class CiTests(unittest.TestCase):
         self.assertEqual((thread["followups"], thread["pr_number"]), (1, None))
         self.git.close_pull.assert_called_once()
 
-    def test_post_message_waits_for_engine_lock(self):
+    def blocked_call(self, call):
+        """Run *call* on another thread while this one holds Engine.lock."""
         import threading
         done = threading.Event()
-        self.eng.lock.acquire()
-        worker = threading.Thread(target=lambda: (self.eng.post_message(self.tid, "hi"), done.set()))
-        worker.start()
-        self.assertFalse(done.wait(0.3))
-        self.eng.lock.release()
+        with self.eng.lock:
+            worker = threading.Thread(target=lambda: (call(), done.set()))
+            worker.start()
+            finished = done.wait(2)
         worker.join(5)
-        self.assertTrue(done.is_set())
+        return finished
+
+    def test_post_message_returns_while_the_engine_holds_its_lock(self):
+        import threading
+        self.eng.wake = threading.Event()
+        self.make_running()
+        self.assertTrue(self.blocked_call(lambda: self.eng.post_message(self.tid, "hi")))
+        self.assertTrue(self.eng.wake.is_set())
+        self.assertEqual(len(self.store.pending_messages(self.tid)), 1)
+
+    def test_retry_returns_while_the_engine_holds_its_lock(self):
+        self.store.set_state(self.tid, "stalled", "CI failed", pr_number=None)
+        self.assertTrue(self.blocked_call(lambda: self.eng.retry(self.tid)))
+        self.git.close_pull.assert_not_called()
 
     def test_retry_moves_stalled_to_queued(self):
         self.store.set_state(self.tid, "stalled", "CI failed", pr_number=None)
         self.eng.retry(self.tid)
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["reason"]), ("stalled", "retry requested"))
+        self.eng.tick()
         self.assertEqual(self.store.thread(self.tid)["state"], "queued")
         self.assertEqual(self.store.thread(self.tid)["followups"], 0)
+
+    def test_retry_of_an_open_thread_does_nothing(self):
+        self.eng.retry(self.tid)
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["reason"]), ("awaiting-ci", ""))
+
+    def test_repeated_step_errors_give_the_thread_up(self):
+        from messenger.gitea import GiteaError
+        self.git.pull.side_effect = GiteaError(404, "GET /repos/o/r/pulls/9: not found")
+        for _ in range(engine.MAX_STEP_FAILURES - 1):
+            self.eng.step(self.store.thread(self.tid))
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["state"], "awaiting-ci")
+        self.assertIn("404", thread["reason"])
+        self.eng.step(self.store.thread(self.tid))
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["state"], "stalled")
+        self.assertTrue(thread["reason"].startswith("gave up after repeated errors: Gitea 404"))
+
+    def test_a_clean_step_resets_the_error_count(self):
+        self.git.pull.side_effect = RuntimeError("merge 405")
+        for _ in range(engine.MAX_STEP_FAILURES - 1):
+            self.eng.step(self.store.thread(self.tid))
+        self.git.pull.side_effect = None
+        self.pull()
+        self.git.check_state.return_value = "pending"
+        self.eng.step(self.store.thread(self.tid))
+        self.git.pull.side_effect = RuntimeError("merge 405")
+        for _ in range(engine.MAX_STEP_FAILURES - 1):
+            self.eng.step(self.store.thread(self.tid))
+        self.assertEqual(self.store.thread(self.tid)["state"], "awaiting-ci")
+
+    def test_a_running_thread_is_given_up_only_once_its_worker_is_stopped(self):
+        from fleet.launch import StopFailed
+        self.make_running()
+        broken = {"side_effect": RuntimeError("docker inspect hung")}
+        with patch("fleet.isolation.worker_status", side_effect=OSError("refused")), \
+             patch("fleet.isolation.container_state", **broken), \
+             patch("fleet.launch.stop_and_revoke", side_effect=StopFailed("docker hung")) as stop:
+            for _ in range(engine.MAX_STEP_FAILURES + 1):
+                self.eng.step(self.store.thread(self.tid))
+        self.assertEqual(stop.call_count, 2)
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["state"], "running")
+        self.assertIn("could not stop the worker", thread["reason"])
+        with patch("fleet.isolation.worker_status", side_effect=OSError("refused")), \
+             patch("fleet.isolation.container_state", **broken), \
+             patch("fleet.launch.stop_and_revoke") as stop:
+            self.eng.step(self.store.thread(self.tid))
+        stop.assert_called_once_with("fleet-direct-a")
+        thread, attempt = self.store.thread(self.tid), self.store.attempt(self.aid)
+        self.assertEqual(thread["state"], "stalled")
+        self.assertIn("gave up after repeated errors: docker inspect hung", thread["reason"])
+        self.assertIsNotNone(attempt["finished_at"])
+
+    def test_a_step_that_moved_the_thread_before_failing_keeps_its_new_state(self):
+        self.pull()
+        self.git.check_state.return_value = "green"
+        original = self.store.set_state
+
+        def flaky(tid, state, reason="", **fields):
+            original(tid, state, reason, **fields)
+            if state == "merged":
+                raise RuntimeError("after the write")
+        with patch.object(self.store, "set_state", side_effect=flaky):
+            self.eng.step(self.store.thread(self.tid))
+        self.assertEqual(self.store.thread(self.tid)["state"], "merged")
+
+    def test_merged_follow_up_clears_the_old_pull_request(self):
+        self.store.set_state(self.tid, "merged", pr_number=9, pr_url="https://g/o/r/pulls/9")
+        self.eng.post_message(self.tid, "also add docs")
+        self.eng.tick()
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["pr_number"], thread["pr_url"]), ("queued", None, None))
 
 
 class RecoveryTests(unittest.TestCase):
@@ -193,6 +334,23 @@ class RecoveryTests(unittest.TestCase):
         self.store.set_state(tid, "starting")
         self.eng.recover()
         self.assertEqual(self.store.thread(tid)["state"], "running")
+
+    def test_a_starting_thread_seen_by_tick_is_resumed_like_recover(self):
+        full = self.store.create_direct("local", "o/r", "x")
+        aid = self.store.new_attempt(full, "b", str(self.root / "w"), "local")
+        self.store.update_attempt(aid, container="fleet-direct-a", endpoint="http://e", key="k",
+                                  conversation="c")
+        self.store.set_state(full, "starting")
+        half = self.store.create_direct("local", "o/r", "y")
+        hid = self.store.new_attempt(half, "b", str(self.root / "w2"), "local")
+        self.store.update_attempt(hid, container="fleet-direct-half")
+        self.store.set_state(half, "starting")
+        self.eng.step(self.store.thread(full))
+        self.eng.step(self.store.thread(half))
+        self.assertEqual(self.store.thread(full)["state"], "running")
+        self.assertEqual(self.store.thread(half)["state"], "queued")
+        self.assertEqual(self.store.attempt(hid)["container"], "fleet-direct-half")
+        self.assertIsNotNone(self.store.attempt(hid)["finished_at"])
 
     def test_starting_with_half_recorded_container_is_interrupted_and_kept_for_reaping(self):
         tid = self.store.create_direct("local", "o/r", "x")

@@ -143,6 +143,40 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("also update the README", start.call_args.args[1])
         self.assertEqual(self.store.pending_messages(tid), [])
 
+    def test_a_repository_gone_from_gitea_fails_the_thread(self):
+        from messenger.gitea import GiteaError
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.git.ensure_branch.side_effect = GiteaError(404, "GET /repos/o/r: not found")
+        self.git.repo_exists.return_value = False
+        _, start = self.launch(tid)
+        start.assert_not_called()
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["reason"]),
+                         ("failed", "repository o/r no longer exists in Gitea"))
+        self.assertIsNone(self.store.current_attempt(tid))
+
+    def test_a_404_for_an_existing_repository_is_an_ordinary_error(self):
+        from messenger.gitea import GiteaError
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.git.ensure_branch.side_effect = GiteaError(404, "POST branches: no default branch")
+        self.git.repo_exists.return_value = True
+        self.launch(tid)
+        thread = self.store.thread(tid)
+        self.assertEqual(thread["state"], "queued")
+        self.assertIn("no default branch", thread["reason"])
+
+    def test_a_waiting_thread_is_not_rewritten_every_tick(self):
+        self.cap.decide.return_value = (None, "claude at 5h 92%")
+        tid = self.store.create_direct("claude", "o/r", "x")
+        self.launch(tid)
+        version = self.store.thread(tid)["version"]
+        self.launch(tid)
+        self.launch(tid)
+        self.assertEqual(self.store.thread(tid)["version"], version)
+        self.cap.decide.return_value = (None, "claude at 5h 95%")
+        self.launch(tid)
+        self.assertEqual(self.store.thread(tid)["reason"], "claude at 5h 95%")
+
     def test_unknown_contact_fails_thread(self):
         tid = self.store.create_direct("ghost", "o/r", "x")
         self.eng.step(self.store.thread(tid))

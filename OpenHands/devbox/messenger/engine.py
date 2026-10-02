@@ -24,6 +24,11 @@ NO_CHECKS_SECONDS = 1800
 MESSAGE_LIMIT = 8000
 ASSUMPTIONS = ".fleet-assumptions.md"
 ASSUMPTION_LIMIT = 4000
+MAX_STEP_FAILURES = 5  # consecutive raising steps before a thread is given up
+MERGEABILITY_CONFIRM_SECONDS = 120
+RETRY_REQUESTED = "retry requested"
+TERMINAL = {"FINISHED", "STOPPED", "PAUSED", "ERROR", "FAILED"}
+GONE = "GONE"  # the worker's API is unreachable and Docker no longer runs it
 
 
 def extract_assumptions(workspace):
@@ -84,10 +89,16 @@ def _no_change(workspace, starting_sha):
 
 
 class Engine:
-    def __init__(self, store, cfg, gitea_client, capacity, *, workspace_root, token, clock=time.time):
+    def __init__(self, store, cfg, gitea_client, capacity, *, workspace_root, token, clock=time.time,
+                 wake=None):
         self.store, self.cfg, self.git, self.capacity = store, cfg, gitea_client, capacity
         self.workspace_root, self.token, self.clock = Path(workspace_root), token, clock
-        self.lock = threading.RLock()  # serializes the engine thread with post_message/retry
+        # Serializes the engine's own passes (tick, recover). HTTP handlers never
+        # take it: they only record a request and wake the engine.
+        self.lock = threading.RLock()
+        self.wake = wake  # an Event-like with set(); wakes the engine loop early
+        self._failures = {}  # thread id -> consecutive raising steps (in memory)
+        self._unmergeable = {}  # thread id -> (head sha, first seen unmergeable)
 
     def _clean(self, exc, limit=500):
         """Error text safe to store or log: the Gitea token never leaves the engine."""
@@ -106,12 +117,46 @@ class Engine:
         try:
             handler(thread)
         except Exception as exc:  # noqa: BLE001 - a thread's failure is its own state
-            detail = self._clean(exc)
-            print(f"messenger: {thread['id']} {thread['state']}: {detail}", file=sys.stderr)
             try:
-                self.store.set_state(thread["id"], thread["state"], detail)
+                self._step_failed(thread, exc)
             except Exception:  # noqa: BLE001 - step never raises
                 pass
+        else:
+            self._failures.pop(thread["id"], None)
+
+    def _step_failed(self, thread, exc):
+        """Record one raising step; give the thread up after too many in a row."""
+        detail = self._clean(exc)
+        print(f"messenger: {thread['id']} {thread['state']}: {detail}", file=sys.stderr)
+        current = self.store.thread(thread["id"])
+        if current is None or current["state"] != thread["state"]:
+            self._failures.pop(thread["id"], None)  # it moved on before failing
+            return
+        count = self._failures.get(thread["id"], 0) + 1
+        self._failures[thread["id"]] = count
+        if count < MAX_STEP_FAILURES:
+            self.store.set_state(thread["id"], thread["state"], detail)
+            return
+        reason = f"gave up after repeated errors: {self._clean(exc, 300)}"
+        attempt = self.store.current_attempt(thread["id"])
+        if attempt and not attempt["finished_at"]:
+            if thread["state"] in {"starting", "running"} and attempt["container"]:
+                try:
+                    launch.stop_and_revoke(attempt["container"])
+                except Exception as stop_exc:  # noqa: BLE001 - never abandon a live worker
+                    self.store.set_state(thread["id"], thread["state"],
+                                         f"{detail}; could not stop the worker to give up: "
+                                         f"{self._clean(stop_exc, 200)}")
+                    return
+            self.store.update_attempt(attempt["id"], status="abandoned", detail=reason,
+                                      finished_at=now())
+        self._failures.pop(thread["id"], None)
+        self.store.set_state(thread["id"], "stalled", reason)
+
+    def _wait(self, thread, reason):
+        """Keep a queued thread waiting; touch its row only when the reason changes."""
+        if thread["reason"] != reason:
+            self.store.set_state(thread["id"], thread["state"], reason)
 
     # queued -> starting -> running
     def _on_queued(self, thread):
@@ -122,15 +167,14 @@ class Engine:
         previous = self.store.current_attempt(thread["id"])
         if (previous and previous["finished_at"] and previous["container"]
                 and previous["container"] in isolation.running_containers("fleet-direct-")):
-            self.store.set_state(thread["id"], "queued", f"waiting for cleanup of {previous['container']}")
+            self._wait(thread, f"waiting for cleanup of {previous['container']}")
             return
         if self.running_count() >= self.cfg.max_direct_workers:
-            self.store.set_state(thread["id"], "queued",
-                                 f"waiting: direct worker limit ({self.cfg.max_direct_workers}) reached")
+            self._wait(thread, f"waiting: direct worker limit ({self.cfg.max_direct_workers}) reached")
             return
         provider, reason = self.capacity.decide(contact)
         if provider is None:
-            self.store.set_state(thread["id"], "queued", reason)
+            self._wait(thread, reason)
             return
         self._launch(thread, provider)
 
@@ -140,9 +184,15 @@ class Engine:
 
     def _launch(self, thread, provider):
         repo = thread["repo"]
-        settings = self.git.settings(repo)
-        base = settings["integration_branch"]
-        self.git.ensure_branch(repo, base)
+        try:
+            settings = self.git.settings(repo)
+            base = settings["integration_branch"]
+            self.git.ensure_branch(repo, base)
+        except Exception as exc:
+            if getattr(exc, "status", None) == 404 and not self.git.repo_exists(repo):
+                self.store.set_state(thread["id"], "failed", f"repository {repo} no longer exists in Gitea")
+                return
+            raise
         branch = self._branch(thread)
         workdir = self.workspace_root / f"{repo.replace('/', '-')}-{thread['id']}-{thread['followups'] + 1}"
         attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), provider)
@@ -186,17 +236,69 @@ class Engine:
         return isolation.Worker(attempt["container"], attempt["endpoint"], attempt["key"],
                                 attempt["conversation"])
 
+    # starting -> running | queued (only after a crash inside _launch)
+    def _on_starting(self, thread):
+        self._resume_starting(thread, self.store.current_attempt(thread["id"]))
+
+    def _resume_starting(self, thread, attempt):
+        if attempt and attempt["container"] and attempt["endpoint"] and attempt["conversation"]:
+            self.store.set_state(thread["id"], "running")
+            return
+        # Keep any container name: the reaper stops a half-started worker.
+        if attempt:
+            self.store.update_attempt(attempt["id"], status="interrupted", finished_at=now())
+        self.store.set_state(thread["id"], "queued", "restarted before launch")
+
+    def _worker_outcome(self, worker):
+        """The worker's terminal status, GONE, or None while it still runs.
+
+        Only an unreachable API with Docker reporting the container exited or
+        missing means "gone" (a host or messenger restart): its checkout is
+        finalized like a finished one. A status the API reports is believed.
+        """
+        try:
+            status = isolation.worker_status(worker).upper()
+        except (OSError, RuntimeError):
+            state = isolation.container_state(worker.container)
+            return GONE if state in {"", "exited", "dead"} else None
+        return status if status in TERMINAL else None
+
+    def _deliver_pending(self, thread, attempt):
+        """Send the owner's queued messages to the live worker, oldest first."""
+        for message in self.store.pending_messages(thread["id"]):
+            try:
+                worker_events.send_message(self.worker(attempt), message["text"])
+            except Exception as exc:  # noqa: BLE001 - stays pending: next tick or a follow-up
+                print(f"messenger: {thread['id']} could not deliver a message: {self._clean(exc)}",
+                      file=sys.stderr)
+                return
+            self.store.mark_delivered(message["id"], attempt["id"])
+
+    def _cache_final_events(self, thread, attempt):
+        """The poller may not have read the last events; read them before the stop."""
+        try:
+            self.store.add_events(thread["id"], worker_events.fetch_events(
+                self.worker(attempt), self.store.last_event_timestamp(thread["id"])))
+        except Exception as exc:  # noqa: BLE001 - never blocks the stop
+            print(f"messenger: {thread['id']} final events unavailable: {self._clean(exc)}",
+                  file=sys.stderr)
+
     # running -> publishing
     def _on_running(self, thread):
         attempt = self.store.current_attempt(thread["id"])
-        status = isolation.terminal_status(self.worker(attempt))
+        status = self._worker_outcome(self.worker(attempt))
         if not status:
+            # Still working: steer it now. A terminal worker never gets a message
+            # (it would be lost); it stays pending and becomes a follow-up.
+            self._deliver_pending(thread, attempt)
             return
+        if status != GONE:
+            self._cache_final_events(thread, attempt)
         # StopFailed propagates to step(): an unquiesced checkout is never imported.
         launch.stop_and_revoke(attempt["container"])
         isolation.reclaim_candidate(attempt["workspace"])
         self.store.update_attempt(attempt["id"], status=status, finished_at=now())
-        if status != "FINISHED":
+        if status not in {"FINISHED", GONE}:
             return self._fail_attempt(thread, self.store.attempt(attempt["id"]), f"the agent ended {status}")
         self.store.set_state(thread["id"], "publishing")
 
@@ -207,12 +309,17 @@ class Engine:
         settings = self.git.settings(repo)
         trusted = Path(attempt["workspace"] + "-controller")
         if attempt["stage"] == "launched":
-            candidate = recovery.import_candidate(attempt["workspace"], trusted, self.git.clone_url(repo),
-                                                  branch, token=self.token,
-                                                  starting_sha=attempt["starting_sha"])
+            try:
+                candidate = recovery.import_candidate(attempt["workspace"], trusted, self.git.clone_url(repo),
+                                                      branch, token=self.token,
+                                                      starting_sha=attempt["starting_sha"])
+                rejected = bool(candidate and candidate.changed and recovery.publication_rejected(candidate))
+            except Exception as exc:  # noqa: BLE001 - an unimportable candidate is a failed attempt
+                return self._fail_attempt(thread, attempt,
+                                          f"the candidate could not be imported: {self._clean(exc, 300)}")
             if not candidate or not candidate.changed:
                 return self._fail_attempt(thread, attempt, "the agent finished with no change")
-            if recovery.publication_rejected(candidate):
+            if rejected:
                 return self._fail_attempt(thread, attempt, self._clean(candidate.detail, 300))
             assumptions = extract_assumptions(candidate.workspace)
             if _no_change(candidate.workspace, attempt["starting_sha"]):
@@ -230,7 +337,9 @@ class Engine:
             recovery.push(trusted, branch, token=self.token)
             self.store.update_attempt(attempt["id"], stage="pushed")
             attempt = self.store.attempt(attempt["id"])
-        if attempt["stage"] == "pushed":
+        # "pr" with the state still publishing: the state write after open_pull
+        # failed. open_pull returns the existing pull request.
+        if attempt["stage"] in {"pushed", "pr"}:
             body_file = trusted / ".fleet-pr-body.md"
             body = body_file.read_text() if body_file.is_file() else pr_body(thread, "")
             pull = self.git.open_pull(repo, head=branch, base=settings["integration_branch"],
@@ -268,38 +377,52 @@ class Engine:
                                      f"no CI checks reported on pull request #{number} after 30 minutes")
         elif state == "green":
             if pull.get("mergeable") is False:
-                self.store.set_state(thread["id"], "stalled",
-                                     f"pull request #{number} has a merge conflict with its base")
+                if self._conflict_confirmed(thread, (pull.get("head") or {}).get("sha")):
+                    self._unmergeable.pop(thread["id"], None)
+                    self.store.set_state(thread["id"], "stalled",
+                                         f"pull request #{number} has a merge conflict with its base")
+                else:
+                    self._wait(thread, "waiting for Gitea to confirm mergeability")
                 return
+            self._unmergeable.pop(thread["id"], None)
             self.git.merge(repo, number)
             self.store.set_state(thread["id"], "merged")
 
+    def _conflict_confirmed(self, thread, sha):
+        """Gitea reports false while it is still checking: believe it only when
+        the same head is unmergeable on two checks far enough apart."""
+        seen = self._unmergeable.get(thread["id"])
+        if seen and seen[0] == sha:
+            return self.clock() - seen[1] >= MERGEABILITY_CONFIRM_SECONDS
+        self._unmergeable[thread["id"]] = (sha, self.clock())
+        return False
+
+    def _wake(self):
+        if self.wake is not None:
+            self.wake.set()
+
     def post_message(self, thread_id, text):
-        with self.lock:
-            thread = self.store.thread(thread_id)
-            if thread is None or thread["kind"] != "direct":
-                raise PermissionError("ticket threads are read-only; use the Gitea issue")
-            text = (text or "").strip()
-            if not text or len(text) > MESSAGE_LIMIT:
-                raise ValueError(f"message must be 1-{MESSAGE_LIMIT} characters")
-            message_id = self.store.add_message(thread_id, text)
-            if thread["state"] != "running":
-                return "queued"
-            attempt = self.store.current_attempt(thread_id)
-            try:
-                worker_events.send_message(self.worker(attempt), text)
-            except Exception as exc:  # noqa: BLE001 - the message stays pending for the next attempt
-                print(f"messenger: {thread_id} could not deliver a message: {self._clean(exc)}",
-                      file=sys.stderr)
-                return "queued"
-            self.store.mark_delivered(message_id, attempt["id"])
-            return "delivered"
+        """Store the owner's message; the engine thread delivers it.
+
+        Never takes Engine.lock, which a tick holds through clones and
+        verification. A running worker gets it on the next tick; any other
+        thread keeps it pending for its next attempt or follow-up.
+        """
+        thread = self.store.thread(thread_id)
+        if thread is None or thread["kind"] != "direct":
+            raise PermissionError("ticket threads are read-only; use the Gitea issue")
+        text = (text or "").strip()
+        if not text or len(text) > MESSAGE_LIMIT:
+            raise ValueError(f"message must be 1-{MESSAGE_LIMIT} characters")
+        self.store.add_message(thread_id, text)
+        self._wake()
+        return "queued"
 
     def retry(self, thread_id):
-        with self.lock:
-            thread = self.store.thread(thread_id)
-            if thread and thread["kind"] == "direct" and thread["state"] == "stalled":
-                self._requeue_stalled(thread, "retry requested")
+        """Record a retry request on a stalled thread; the engine applies it."""
+        thread = self.store.thread(thread_id)
+        if thread and thread["kind"] == "direct" and self.store.request_retry(thread_id, RETRY_REQUESTED):
+            self._wake()
 
     def _requeue_stalled(self, thread, reason):
         """Requeue a stalled thread; one that already has a PR gets a fresh branch."""
@@ -318,10 +441,13 @@ class Engine:
     def _start_follow_ups(self):
         for thread in self.store.direct_threads_in({"merged", "stalled"}):
             if not self.store.pending_messages(thread["id"]):
+                if thread["state"] == "stalled" and thread["reason"] == RETRY_REQUESTED:
+                    self._requeue_stalled(thread, RETRY_REQUESTED)
                 continue
             if thread["state"] == "merged":
                 self.store.set_state(thread["id"], "queued", "follow-up requested",
-                                     followups=thread["followups"] + 1, retries_used=0)
+                                     followups=thread["followups"] + 1, retries_used=0,
+                                     pr_number=None, pr_url=None)
             else:
                 self._requeue_stalled(thread, "new instructions received")
 
@@ -335,16 +461,8 @@ class Engine:
         """Resume every unfinished thread after a restart; never drop a candidate."""
         with self.lock:
             for thread in self.store.open_direct():
-                attempt = self.store.current_attempt(thread["id"])
                 if thread["state"] == "starting":
-                    if attempt and attempt["container"] and attempt["endpoint"] and attempt["conversation"]:
-                        self.store.set_state(thread["id"], "running")
-                    else:
-                        # Keep any container name: the reaper stops a half-started worker.
-                        if attempt:
-                            self.store.update_attempt(attempt["id"], status="interrupted",
-                                                      finished_at=now())
-                        self.store.set_state(thread["id"], "queued", "restarted before launch")
+                    self._resume_starting(thread, self.store.current_attempt(thread["id"]))
 
     def reap_orphans(self):
         owned = self.store.live_containers()

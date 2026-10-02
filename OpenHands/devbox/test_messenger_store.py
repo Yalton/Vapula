@@ -85,6 +85,17 @@ class StoreTests(unittest.TestCase):
         result_ids = [t["id"] for t in self.store.open_direct()]
         self.assertEqual(result_ids, tids)
 
+    def test_request_retry_marks_only_a_stalled_direct_thread(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.assertFalse(self.store.request_retry(tid, "retry requested"))
+        self.store.set_state(tid, "stalled", "CI failed")
+        version = self.store.thread(tid)["version"]
+        self.assertTrue(self.store.request_retry(tid, "retry requested"))
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["reason"]), ("stalled", "retry requested"))
+        self.assertGreater(thread["version"], version)
+        self.assertFalse(self.store.request_retry("missing", "retry requested"))
+
     def test_set_state_raises_on_unknown_thread(self):
         with self.assertRaises(KeyError) as ctx:
             self.store.set_state("nonexistent", "started")

@@ -22,6 +22,7 @@ SETTINGS = {"integration_branch": "integration", "verify_command": "make test"}
 class PublishTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)  # subtests call setUp again for a fresh thread
         self.root = Path(self.dir.name)
         self.store = Store(self.root / "m.db")
         self.git = MagicMock()
@@ -42,19 +43,22 @@ class PublishTests(unittest.TestCase):
         self.sha0 = subprocess.run(["git", "-C", str(self.trusted), "rev-parse", "HEAD"],
                                    capture_output=True, text=True, check=True).stdout.strip()
         self.store.update_attempt(self.aid, starting_sha=self.sha0)
-
-    def tearDown(self):
-        self.dir.cleanup()
+        fetch = patch("messenger.worker_events.fetch_events", return_value=[])  # no real worker API
+        fetch.start()
+        self.addCleanup(fetch.stop)
 
     def stage(self):
         subprocess.run(["git", "-C", str(self.trusted), "add", "-A"], check=True)
 
-    def finish(self, *, status="FINISHED", candidate="changed", verified=True):
+    def finish(self, *, status="FINISHED", candidate="changed", verified=True, docker=None):
         if candidate == "changed":
             (self.trusted / "change.txt").write_text("new\n")  # the worker's real change
             self.stage()
         cand = None if candidate is None else Candidate(self.trusted, "head", candidate == "changed", "")
-        with patch("fleet.isolation.terminal_status", return_value=status), \
+        api = ({"side_effect": OSError("connection refused")} if status is None
+               else {"return_value": status})
+        with patch("fleet.isolation.worker_status", **api), \
+             patch("fleet.isolation.container_state", return_value=docker), \
              patch("fleet.isolation.reclaim_candidate"), \
              patch("fleet.launch.stop_and_revoke") as stop, \
              patch("fleet.recovery.import_candidate", return_value=cand), \
@@ -70,7 +74,7 @@ class PublishTests(unittest.TestCase):
         return stop, commit, push
 
     def test_still_running_worker_is_left_alone(self):
-        with patch("fleet.isolation.terminal_status", return_value=None), \
+        with patch("fleet.isolation.worker_status", return_value="running"), \
              patch("fleet.launch.stop_and_revoke") as stop:
             self.eng.step(self.store.thread(self.tid))
         stop.assert_not_called()
@@ -111,7 +115,7 @@ class PublishTests(unittest.TestCase):
     def test_assumptions_only_change_is_no_change(self):
         (self.trusted / ".fleet-assumptions.md").write_text("Nothing to do.\n")
         self.stage()  # inspect_trusted leaves the candidate staged
-        with patch("fleet.isolation.terminal_status", return_value="FINISHED"), \
+        with patch("fleet.isolation.worker_status", return_value="FINISHED"), \
              patch("fleet.isolation.reclaim_candidate"), patch("fleet.launch.stop_and_revoke"), \
              patch("fleet.recovery.import_candidate",
                    return_value=Candidate(self.trusted, self.sha0, True, "")), \
@@ -178,9 +182,94 @@ class PublishTests(unittest.TestCase):
         commit.assert_not_called()
         self.git.open_pull.assert_not_called()
 
+    def test_final_events_are_cached_before_the_worker_is_stopped(self):
+        order = []
+        events = [{"id": "e-last", "timestamp": "2026-10-02T00:00:09"}]
+        self.store.add_events(self.tid, [{"id": "e-first", "timestamp": "2026-10-02T00:00:01"}])
+        with patch("messenger.worker_events.fetch_events",
+                   side_effect=lambda w, since: order.append(("fetch", w.container, since)) or events), \
+             patch("fleet.isolation.worker_status", return_value="FINISHED"), \
+             patch("fleet.isolation.reclaim_candidate"), \
+             patch("fleet.launch.stop_and_revoke", side_effect=lambda c: order.append(("stop", c))):
+            self.eng.step(self.store.thread(self.tid))
+        self.assertEqual(order, [("fetch", "fleet-direct-a", "2026-10-02T00:00:01"),
+                                 ("stop", "fleet-direct-a")])
+        self.assertEqual([e["event"]["id"] for e in self.store.events(self.tid)], ["e-first", "e-last"])
+        self.assertEqual(self.store.thread(self.tid)["state"], "publishing")
+
+    def test_final_event_fetch_failure_never_blocks_the_stop(self):
+        with patch("messenger.worker_events.fetch_events", side_effect=RuntimeError("worker API -> 500")), \
+             patch("fleet.isolation.worker_status", return_value="FINISHED"), \
+             patch("fleet.isolation.reclaim_candidate"), \
+             patch("fleet.launch.stop_and_revoke") as stop:
+            self.eng.step(self.store.thread(self.tid))
+        stop.assert_called_once_with("fleet-direct-a")
+        self.assertEqual(self.store.thread(self.tid)["state"], "publishing")
+
+    def test_a_worker_gone_after_a_restart_is_finalized_like_a_finished_one(self):
+        for docker in ("", "exited"):
+            with self.subTest(docker=docker):
+                self.setUp()
+                stop, commit, push = self.finish(status=None, docker=docker)
+                stop.assert_called_once_with("fleet-direct-a")
+                commit.assert_called_once()
+                attempt = self.store.current_attempt(self.tid)
+                self.assertEqual(attempt["status"], engine.GONE)
+                self.assertEqual(self.store.thread(self.tid)["state"], "awaiting-ci")
+
+    def test_an_unreachable_api_with_a_running_container_keeps_waiting(self):
+        stop, commit, _ = self.finish(status=None, docker="running")
+        stop.assert_not_called()
+        self.assertEqual(self.store.thread(self.tid)["state"], "running")
+
+    def test_a_status_the_api_reports_as_failed_still_fails_the_attempt(self):
+        for status in ("STOPPED", "PAUSED", "FAILED"):
+            with self.subTest(status=status):
+                self.setUp()
+                _, commit, _ = self.finish(status=status)
+                commit.assert_not_called()
+                thread = self.store.thread(self.tid)
+                self.assertEqual((thread["state"], thread["retries_used"]), ("queued", 1))
+                self.assertIn(f"ended {status}", thread["reason"])
+
+    def test_an_unimportable_candidate_is_a_failed_attempt_retried_once(self):
+        for retries, expected in ((0, "queued"), (1, "stalled")):
+            self.store.update_attempt(self.aid, stage="launched", finished_at="t")
+            self.store.set_state(self.tid, "publishing", retries_used=retries)
+            with patch("fleet.recovery.import_candidate",
+                       side_effect=RuntimeError("candidate symlink points outside the checkout: .venv")), \
+                 patch("fleet.recovery.verify") as verify:
+                self.eng.step(self.store.thread(self.tid))
+            verify.assert_not_called()
+            thread = self.store.thread(self.tid)
+            self.assertEqual(thread["state"], expected)
+            self.assertIn("could not be imported", thread["reason"])
+            self.assertIn(".venv", thread["reason"])
+
+    def test_publication_rejected_raising_is_a_failed_attempt(self):
+        self.store.update_attempt(self.aid, finished_at="t")
+        self.store.set_state(self.tid, "publishing")
+        with patch("fleet.recovery.import_candidate",
+                   return_value=Candidate(self.trusted, "head", True, "")), \
+             patch("fleet.recovery.publication_rejected", side_effect=OSError("unreadable")):
+            self.eng.step(self.store.thread(self.tid))
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["retries_used"]), ("queued", 1))
+
+    def test_stage_pr_with_state_publishing_reopens_the_existing_pull(self):
+        self.store.update_attempt(self.aid, stage="pr", commit_sha="c0ffee", finished_at="t")
+        self.store.set_state(self.tid, "publishing")
+        with patch("fleet.recovery.import_candidate") as imp, patch("fleet.recovery.push") as push:
+            self.eng.step(self.store.thread(self.tid))
+        imp.assert_not_called()
+        push.assert_not_called()
+        self.git.open_pull.assert_called_once()
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["pr_number"]), ("awaiting-ci", 9))
+
     def test_stop_failure_blocks_import_and_keeps_running(self):
         from fleet.launch import StopFailed
-        with patch("fleet.isolation.terminal_status", return_value="FINISHED"), \
+        with patch("fleet.isolation.worker_status", return_value="FINISHED"), \
              patch("fleet.isolation.reclaim_candidate") as reclaim, \
              patch("fleet.launch.stop_and_revoke", side_effect=StopFailed("cannot prove stopped")), \
              patch("fleet.recovery.import_candidate") as imp:

@@ -42,11 +42,11 @@ def main():
     store = Store(Path(os.environ.get("FLEET_MESSENGER_DB")
                        or Path.home() / ".local/state/fleet-messenger/messenger.db"))
     client = gitea.Client(os.environ.get("GITEA_URL", "https://gitea.example"), token)
+    wake = threading.Event()
     eng = engine.Engine(store, cfg, client, capacity.Capacity(),
-                        workspace_root=Path(os.environ["FLEET_WORKSPACE_ROOT"]), token=token)
+                        workspace_root=Path(os.environ["FLEET_WORKSPACE_ROOT"]), token=token, wake=wake)
     eng.recover()
     eng.reap_orphans()
-    wake = threading.Event()
 
     def poll():
         live = tickets.sync(store)

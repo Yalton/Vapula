@@ -238,6 +238,22 @@ def worker_status(worker: Worker) -> str:
     return str(_request(worker.endpoint, worker.key, f"/api/conversations/{worker.conversation}").get("execution_status") or "")
 
 
+def container_state(container: str) -> str:
+    """Docker's state for *container* ("running", "exited", ...), or "" if it is gone.
+
+    Any other Docker failure raises RuntimeError: an unanswered inspect is not
+    proof that the container is missing.
+    """
+    result = subprocess.run([DOCKER, "inspect", "--format", "{{.State.Status}}", container],
+                            text=True, capture_output=True, check=False, timeout=20)
+    if result.returncode == 0:
+        return result.stdout.strip().lower()
+    detail = result.stderr.lower()
+    if "no such object" in detail or "no such container" in detail:
+        return ""
+    raise RuntimeError(f"could not inspect {container}: {result.stderr.strip()[:200]}")
+
+
 def new_direct_name() -> str:
     """Name a messenger-owned worker; the scanner never lists this prefix."""
     return _name("direct")

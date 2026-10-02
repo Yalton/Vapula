@@ -131,6 +131,17 @@ class Store:
                        f"{', ' + sets if sets else ''} WHERE id = ?",
                        (state, reason, now(), v, *fields.values(), thread_id))
 
+    def request_retry(self, thread_id, reason):
+        """Mark a stalled direct thread for retry, atomically; False if not stalled."""
+        with closing(self._connect()) as db, db:
+            if not db.execute("SELECT 1 FROM threads WHERE id = ? AND kind = 'direct' AND state = 'stalled'",
+                              (thread_id,)).fetchone():
+                return False
+            v = self._bump(db)
+            db.execute("UPDATE threads SET reason = ?, updated_at = ?, version = ? WHERE id = ?"
+                       " AND state = 'stalled'", (reason, now(), v, thread_id))
+            return True
+
     def new_attempt(self, thread_id, branch, workspace, provider):
         with closing(self._connect()) as db, db:
             cur = db.execute("INSERT INTO attempts (thread_id, branch, workspace, provider, created_at)"

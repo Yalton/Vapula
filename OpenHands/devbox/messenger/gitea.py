@@ -47,6 +47,16 @@ class Client:
             return False
         return bool((found.get("permissions") or {}).get("push"))
 
+    def repo_exists(self, repo):
+        """False only when Gitea answers 404 for the repository itself."""
+        try:
+            self.request(f"/repos/{repo}")
+        except GiteaError as exc:
+            if exc.status == 404:
+                return False
+            raise
+        return True
+
     def fetch_file(self, repo, path):
         try:
             found = self.request(f"/repos/{repo}/contents/{path}")

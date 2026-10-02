@@ -54,6 +54,16 @@ class GiteaTests(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=err):
             self.assertIsNone(self.client.fetch_file("o/r", ".fleet.json"))
 
+    def test_repo_exists_is_false_only_for_a_404(self):
+        with patch("urllib.request.urlopen", return_value=reply({"name": "r"})):
+            self.assertTrue(self.client.repo_exists("o/r"))
+        gone = urllib.error.HTTPError("u", 404, "x", {}, io.BytesIO(b""))
+        with patch("urllib.request.urlopen", side_effect=gone):
+            self.assertFalse(self.client.repo_exists("o/r"))
+        down = urllib.error.HTTPError("u", 502, "x", {}, io.BytesIO(b""))
+        with patch("urllib.request.urlopen", side_effect=down), self.assertRaises(gitea.GiteaError):
+            self.client.repo_exists("o/r")
+
     def test_open_pull_reuses_an_open_one(self):
         existing = [{"number": 7, "head": {"ref": "direct/d-1"}, "base": {"ref": "integration"}}]
         with patch.object(self.client, "request", return_value=existing) as req:

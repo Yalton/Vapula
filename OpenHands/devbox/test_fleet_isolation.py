@@ -133,6 +133,16 @@ class IsolationTests(unittest.TestCase):
             self.assertEqual(isolation.running_workers(), set())
         self.assertEqual(len(printed.call_args_list), 1)
 
+    @patch("fleet.isolation.subprocess.run")
+    def test_container_state_tells_missing_from_docker_failure(self, run):
+        run.return_value.returncode, run.return_value.stdout = 0, "exited\n"
+        self.assertEqual(isolation.container_state("fleet-direct-1"), "exited")
+        run.return_value.returncode, run.return_value.stderr = 1, "Error: No such object: fleet-direct-1"
+        self.assertEqual(isolation.container_state("fleet-direct-1"), "")
+        run.return_value.stderr = "Cannot connect to the Docker daemon"
+        with self.assertRaises(RuntimeError):
+            isolation.container_state("fleet-direct-1")
+
     def test_new_worker_names_match_the_broker_pattern(self):
         self.assertRegex(isolation.new_worker_name(), r"^fleet-worker-[0-9a-f]{16}$")
 
