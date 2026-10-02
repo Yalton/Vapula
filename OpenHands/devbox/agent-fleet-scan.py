@@ -615,8 +615,17 @@ def has_open_pr(repo, number, token):
     in_ref = re.compile(rf"issue-{number}(?!\d)")
     return any(
         in_body.search(p.get("body") or "") or in_ref.search(p.get("head", {}).get("ref", "") or "")
-        for p in prs
+        for p in prs if not is_direct_pull(p)
     )
+
+
+def is_direct_pull(pull):
+    """Whether Fleet Messenger owns this pull request (its ``direct/`` branch).
+
+    Such a pull request belongs to no issue or bead, whatever its body quotes:
+    the scanner merges it when green and otherwise leaves it alone.
+    """
+    return ((pull.get("head") or {}).get("ref") or "").startswith("direct/")
 
 
 
@@ -759,6 +768,8 @@ def merge_ready_pulls(repo, branch, bot, token):
         state = merge.check_state(status.get("statuses") or [])
         if state != "green":
             print(f"  {repo}!{pull['number']}: checks {state}; not merging")
+            if is_direct_pull(pull):
+                continue  # the messenger owns its own CI wait
             found = ISSUE_REF.search(pull.get("body") or "")
             bead = index.get(f"gitea-{repo}#{int(found.group(1))}") if found else None
             reason = ci_wait_stuck_reason(bead, pull, state, token) if bead else None
@@ -766,6 +777,9 @@ def merge_ready_pulls(repo, branch, bot, token):
                 mark_ci_wait_stuck(bead, token, reason)
             continue
         if pull.get("mergeable") is False:
+            if is_direct_pull(pull):
+                print(f"  {repo}!{pull['number']}: conflicts with its base; not merging")
+                continue
             found = ISSUE_REF.search(pull.get("body") or "")
             bead = index.get(f"gitea-{repo}#{int(found.group(1))}") if found else None
             handle_unmergeable_pull(repo, pull, bead, token)
@@ -796,6 +810,9 @@ def handle_unmergeable_pull(repo, pull, bead, token):
     checking it.
     """
     number, sha = pull["number"], (pull.get("head") or {}).get("sha")
+    if is_direct_pull(pull):
+        print(f"  {repo}!{number}: conflicts with its base; not merging")
+        return
     issue = pull_issue_number(pull)
     if issue is not None and (bead is None or bead.get("status") == "closed"):
         if (gitea(f"/repos/{repo}/issues/{issue}", token) or {}).get("state") == "closed":
@@ -1947,6 +1964,8 @@ def set_phase(bead, phase, **fields):
 
 def pull_issue_number(pull):
     """Resolve the issue from the controlled branch or the PR closing text."""
+    if is_direct_pull(pull):
+        return None
     branch = re.fullmatch(r"fix/issue-(\d+)", (pull.get("head") or {}).get("ref") or "")
     closing = re.search(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b",
                         pull.get("body") or "", re.IGNORECASE)
@@ -2412,7 +2431,7 @@ def failing_bot_prs(repo, bot, token):
     """Open pull requests by *bot* whose head commit is failing CI."""
     out = []
     for pr in gitea(f"/repos/{repo}/pulls?state=open&limit=50", token) or []:
-        if (pr.get("user") or {}).get("login") != bot:
+        if (pr.get("user") or {}).get("login") != bot or is_direct_pull(pr):
             continue
         head = pr.get("head") or {}
         status = commit_status(repo, head.get("sha", ""), token)

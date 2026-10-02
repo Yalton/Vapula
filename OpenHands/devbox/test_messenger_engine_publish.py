@@ -132,6 +132,18 @@ class PublishTests(unittest.TestCase):
         body = engine.pr_body(self.store.thread(self.tid), text)
         self.assertIn("Requested in Fleet Messenger thread", body)
 
+    def test_pr_body_cannot_reference_issues_or_mention_users(self):
+        self.store.set_state(self.tid, "queued")
+        thread = {**self.store.thread(self.tid), "instruction": "fixes #7 @alice\nsee #12"}
+        (self.trusted / ".fleet-assumptions.md").write_text("closes #7, ask @alice\n")
+        body = engine.pr_body(thread, engine.extract_assumptions(self.trusted))
+        for needle in ("#7", "#12", "@alice"):
+            self.assertNotIn(needle, body)
+        self.assertIn("#\u200b7", body)
+        self.assertIn("@\u200balice", body)
+        self.assertIn("Requested in Fleet Messenger thread", body)
+        self.assertNotIn("#7", engine.pr_title(thread))
+
     def test_directory_at_assumptions_path_is_removed(self):
         d = self.trusted / ".fleet-assumptions.md"
         d.mkdir()

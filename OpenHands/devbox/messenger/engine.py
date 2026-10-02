@@ -50,11 +50,25 @@ def extract_assumptions(workspace):
     return "\n".join(f"> {line}" for line in text.strip().splitlines())
 
 
+def neutralize(text):
+    """Quoted text that cannot reference an issue or mention a user.
+
+    A zero-width space after every ``#`` and ``@`` keeps it readable while
+    Gitea, and the scanner's ``#N`` matching, no longer see a reference: a
+    direct task quoting "fixes #7" must never close or claim issue 7.
+    """
+    return text.replace("#", "#\u200b").replace("@", "@\u200b")
+
+
+def pr_title(thread):
+    return neutralize(thread["instruction"].splitlines()[0][:80])
+
+
 def pr_body(thread, assumptions):
     parts = [f"Requested in Fleet Messenger thread `{thread['id']}`.", "", "**Task**", "",
-             "\n".join(f"> {line}" for line in thread["instruction"].splitlines()), ""]
+             "\n".join(f"> {line}" for line in neutralize(thread["instruction"]).splitlines()), ""]
     if assumptions:
-        parts += ["**Assumptions the agent made**", "", assumptions, ""]
+        parts += ["**Assumptions the agent made**", "", neutralize(assumptions), ""]
     parts.append("Verified by the fleet controller in an isolated, network-less container.")
     return "\n".join(parts)
 
@@ -207,7 +221,8 @@ class Engine:
             if not verification.passed:
                 return self._fail_attempt(thread, attempt, "verification failed: "
                                           + self._clean(verification.detail, 300))
-            sha = recovery.commit(candidate, f"{thread['instruction'].splitlines()[0][:60]} (fleet {thread['id']})")
+            subject = neutralize(thread["instruction"].splitlines()[0][:60])
+            sha = recovery.commit(candidate, f"{subject} (fleet {thread['id']})")
             (trusted / ".fleet-pr-body.md").write_text(pr_body(thread, assumptions))
             self.store.update_attempt(attempt["id"], stage="committed", commit_sha=sha)
             attempt = self.store.attempt(attempt["id"])
@@ -219,7 +234,7 @@ class Engine:
             body_file = trusted / ".fleet-pr-body.md"
             body = body_file.read_text() if body_file.is_file() else pr_body(thread, "")
             pull = self.git.open_pull(repo, head=branch, base=settings["integration_branch"],
-                                      title=thread["instruction"].splitlines()[0][:80], body=body)
+                                      title=pr_title(thread), body=body)
             self.store.update_attempt(attempt["id"], stage="pr")
             self.store.set_state(thread["id"], "awaiting-ci", pr_number=pull["number"],
                                  pr_url=pull.get("html_url") or "")

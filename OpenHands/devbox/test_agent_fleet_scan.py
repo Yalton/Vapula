@@ -787,6 +787,99 @@ class MergeReadyPullsTests(unittest.TestCase):
         close.assert_not_called()
 
 
+class DirectPullTests(unittest.TestCase):
+    """Fleet Messenger owns direct/ pull requests; the scanner only merges them."""
+
+    def _direct(self, **extra):
+        return {"number": 9, "user": {"login": "openhands-bot"},
+                "head": {"ref": "direct/d-abc123", "sha": "dsha"},
+                "base": {"ref": "integration", "sha": "base"},
+                "body": "Task\n> fixes #7 and closes #7 for @alice", **extra}
+
+    def test_a_direct_pull_names_no_issue(self):
+        self.assertIsNone(scan.pull_issue_number(self._direct()))
+
+    def test_a_direct_pull_does_not_claim_an_issue(self):
+        with patch.object(scan, "gitea", return_value=[self._direct()]):
+            self.assertFalse(scan.has_open_pr("o/r", 7, "t"))
+
+    def test_a_red_direct_pull_gets_no_ci_repair(self):
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [self._direct()]
+            if path.endswith("/dsha/status"):
+                return {"state": "failure"}
+            return {"state": "success"}
+        index = {"gitea-o/r#7": {"id": "bead-7", "status": "in_progress",
+                                 "metadata": {"phase": scan.PHASE_AWAITING_CI}}}
+        with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "index_by_external_ref", return_value=index), \
+                patch.object(scan, "start_isolated") as start, \
+                patch.object(scan, "set_phase") as set_phase:
+            self.assertEqual(scan.failing_bot_prs("o/r", "openhands-bot", "t"), [])
+            spawned = scan.remediate_ci_failures(["o/r"], "openhands-bot", "t", "key", False, 5, {})
+        self.assertEqual(spawned, 0)
+        start.assert_not_called()
+        set_phase.assert_not_called()
+
+    def test_a_green_direct_pull_is_merged_but_closes_no_issue_or_bead(self):
+        calls = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            calls.append((path, method))
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [self._direct()]
+            if path.endswith("/status"):
+                return {"statuses": [{"status": "success"}]}
+            return {}
+        index = {"gitea-o/r#7": {"id": "bead-7", "status": "in_progress"}}
+        with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "index_by_external_ref", return_value=index), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "close") as close:
+            self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t"), 1)
+        self.assertIn(("/repos/o/r/pulls/9/merge", "POST"), calls)
+        self.assertFalse([c for c in calls if "/issues/7" in c[0]])
+        close.assert_not_called()
+        set_metadata.assert_not_called()
+
+    def test_a_merged_direct_pull_is_never_reconciled_into_an_issue(self):
+        merged = self._direct(merged=True, merge_commit_sha="m")
+        with patch.object(scan, "gitea", return_value=[merged]) as gitea, \
+                patch.object(scan.recovery, "is_ancestor", return_value=True), \
+                patch.object(scan.beads, "index_by_external_ref",
+                             return_value={"gitea-o/r#7": {"id": "bead-7", "status": "in_progress"}}), \
+                patch.object(scan.beads, "close") as close:
+            scan.reconcile_merged_pulls("o/r", "integration", "openhands-bot", "t")
+        close.assert_not_called()
+        self.assertEqual(gitea.call_count, 1)
+
+    def test_a_pending_or_conflicting_direct_pull_touches_no_bead_or_issue(self):
+        for status, mergeable in (("pending", None), ("success", False)):
+            calls = []
+
+            def fake_gitea(path, token, method="GET", payload=None):
+                calls.append((path, method))
+                if path.endswith("/pulls?state=open&limit=50"):
+                    return [self._direct(mergeable=mergeable)]
+                if path.endswith("/status"):
+                    return {"statuses": [{"status": status}]}
+                return {"state": "closed"}
+            index = {"gitea-o/r#7": {"id": "bead-7", "status": "closed",
+                                     "metadata": {"phase": scan.PHASE_AWAITING_CI}}}
+            with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                    patch.object(scan.beads, "index_by_external_ref", return_value=index), \
+                    patch.object(scan.beads, "set_metadata") as set_metadata, \
+                    patch.object(scan.beads, "set_labels") as set_labels, \
+                    patch.object(scan, "mark_ci_wait_stuck") as stuck:
+                self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t"), 0)
+            self.assertFalse([c for c in calls if c[1] != "GET"], status)
+            self.assertFalse([c for c in calls if "/issues/" in c[0]], status)
+            set_metadata.assert_not_called()
+            set_labels.assert_not_called()
+            stuck.assert_not_called()
+
+
 class WorkerBaseTests(unittest.TestCase):
     def test_a_worker_is_launched_against_the_integration_branch(self):
         bead = {"id": "fleet-1", "metadata": {"repo": "o/r", "issue": 1}}
