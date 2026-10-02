@@ -233,31 +233,72 @@ class CiTests(unittest.TestCase):
         thread = self.store.thread(self.tid)
         self.assertEqual((thread["state"], thread["reason"]), ("awaiting-ci", ""))
 
-    def test_repeated_step_errors_give_the_thread_up(self):
-        from messenger.gitea import GiteaError
-        self.git.pull.side_effect = GiteaError(404, "GET /repos/o/r/pulls/9: not found")
-        for _ in range(engine.MAX_STEP_FAILURES - 1):
+    def fail(self, exc, n, gap=0):
+        self.git.pull.side_effect = exc
+        for _ in range(n):
             self.eng.step(self.store.thread(self.tid))
+            self.clock[0] += gap
+
+    def test_persistent_step_errors_give_the_thread_up_after_the_window(self):
+        from messenger.gitea import GiteaError
+        err = GiteaError(404, "GET /repos/o/r/pulls/9: not found")
+        self.fail(err, engine.MAX_STEP_FAILURES, gap=120)  # 5 failures inside 10 minutes
         thread = self.store.thread(self.tid)
         self.assertEqual(thread["state"], "awaiting-ci")
         self.assertIn("404", thread["reason"])
+        self.clock[0] = self.first_failure_at() + engine.GIVE_UP_AFTER_SECONDS
         self.eng.step(self.store.thread(self.tid))
         thread = self.store.thread(self.tid)
         self.assertEqual(thread["state"], "stalled")
         self.assertTrue(thread["reason"].startswith("gave up after repeated errors: Gitea 404"))
 
-    def test_a_clean_step_resets_the_error_count(self):
-        self.git.pull.side_effect = RuntimeError("merge 405")
-        for _ in range(engine.MAX_STEP_FAILURES - 1):
+    def first_failure_at(self):
+        return self.eng._failures[self.tid][1]
+
+    def test_many_failures_inside_the_window_do_not_give_up(self):
+        self.fail(ValueError("bad"), 20, gap=10)
+        self.assertEqual(self.store.thread(self.tid)["state"], "awaiting-ci")
+
+    def test_gitea_server_errors_never_give_up_an_awaiting_ci_thread(self):
+        from messenger.gitea import GiteaError
+        self.fail(GiteaError(500, "down"), 10, gap=30)  # spread over 5 minutes
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["state"], "awaiting-ci")
+        self.assertIn("500", thread["reason"])
+        self.clock[0] += 5 * engine.GIVE_UP_AFTER_SECONDS
+        self.fail(GiteaError(0, "refused"), 3)
+        self.fail(GiteaError(429, "slow down"), 3)
+        self.assertEqual(self.store.thread(self.tid)["state"], "awaiting-ci")
+
+    def test_network_errors_never_give_up_a_queued_thread(self):
+        self.store.set_state(self.tid, "queued")
+        self.eng.capacity.decide.side_effect = OSError("refused")
+        for _ in range(10):
             self.eng.step(self.store.thread(self.tid))
+            self.clock[0] += engine.GIVE_UP_AFTER_SECONDS
+        self.assertIn("refused", self.store.thread(self.tid)["reason"])
+        self.assertEqual(self.store.thread(self.tid)["state"], "queued")
+
+    def test_transient_errors_neither_count_nor_reset_the_tracking(self):
+        from messenger.gitea import GiteaError
+        self.fail(ValueError("bad"), 2, gap=10)
+        before = self.eng._failures[self.tid]
+        self.fail(GiteaError(503, "restarting"), 3, gap=10)
+        self.assertEqual(self.eng._failures[self.tid], before)
+
+    def test_a_clean_step_restarts_the_give_up_window(self):
+        self.fail(RuntimeError("merge 405"), engine.MAX_STEP_FAILURES - 1, gap=10)
         self.git.pull.side_effect = None
         self.pull()
         self.git.check_state.return_value = "pending"
         self.eng.step(self.store.thread(self.tid))
-        self.git.pull.side_effect = RuntimeError("merge 405")
-        for _ in range(engine.MAX_STEP_FAILURES - 1):
-            self.eng.step(self.store.thread(self.tid))
+        self.assertNotIn(self.tid, self.eng._failures)
+        self.clock[0] += engine.GIVE_UP_AFTER_SECONDS
+        self.fail(RuntimeError("merge 405"), engine.MAX_STEP_FAILURES, gap=10)  # new window starts here
         self.assertEqual(self.store.thread(self.tid)["state"], "awaiting-ci")
+        self.clock[0] += engine.GIVE_UP_AFTER_SECONDS
+        self.fail(RuntimeError("merge 405"), 1)
+        self.assertEqual(self.store.thread(self.tid)["state"], "stalled")
 
     def test_a_running_thread_is_given_up_only_once_its_worker_is_stopped(self):
         from fleet.launch import StopFailed
@@ -268,6 +309,7 @@ class CiTests(unittest.TestCase):
              patch("fleet.launch.stop_and_revoke", side_effect=StopFailed("docker hung")) as stop:
             for _ in range(engine.MAX_STEP_FAILURES + 1):
                 self.eng.step(self.store.thread(self.tid))
+                self.clock[0] += engine.GIVE_UP_AFTER_SECONDS
         self.assertEqual(stop.call_count, 2)
         thread = self.store.thread(self.tid)
         self.assertEqual(thread["state"], "running")

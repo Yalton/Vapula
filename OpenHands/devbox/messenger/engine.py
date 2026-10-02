@@ -16,6 +16,7 @@ from pathlib import Path
 
 from fleet import isolation, launch, recovery
 from messenger import worker_events
+from messenger.gitea import GiteaError
 from messenger.prompts import direct_prompt
 from messenger.store import now
 
@@ -24,7 +25,8 @@ NO_CHECKS_SECONDS = 1800
 MESSAGE_LIMIT = 8000
 ASSUMPTIONS = ".fleet-assumptions.md"
 ASSUMPTION_LIMIT = 4000
-MAX_STEP_FAILURES = 5  # consecutive raising steps before a thread is given up
+MAX_STEP_FAILURES = 5  # consecutive raising steps before a thread is given up...
+GIVE_UP_AFTER_SECONDS = 1800  # ...and only once this long has passed since the first of them
 MERGEABILITY_CONFIRM_SECONDS = 120
 RETRY_REQUESTED = "retry requested"
 TERMINAL = {"FINISHED", "STOPPED", "PAUSED", "ERROR", "FAILED"}
@@ -97,7 +99,7 @@ class Engine:
         # take it: they only record a request and wake the engine.
         self.lock = threading.RLock()
         self.wake = wake  # an Event-like with set(); wakes the engine loop early
-        self._failures = {}  # thread id -> consecutive raising steps (in memory)
+        self._failures = {}  # thread id -> (consecutive raising steps, first failure time)
         self._unmergeable = {}  # thread id -> (head sha, first seen unmergeable)
 
     def _clean(self, exc, limit=500):
@@ -124,6 +126,13 @@ class Engine:
         else:
             self._failures.pop(thread["id"], None)
 
+    @staticmethod
+    def _transient(exc):
+        """Errors that say the network or Gitea is briefly away, not that the thread is broken."""
+        if isinstance(exc, GiteaError):
+            return exc.status in (0, 429) or exc.status >= 500
+        return isinstance(exc, OSError)
+
     def _step_failed(self, thread, exc):
         """Record one raising step; give the thread up after too many in a row."""
         detail = self._clean(exc)
@@ -132,9 +141,14 @@ class Engine:
         if current is None or current["state"] != thread["state"]:
             self._failures.pop(thread["id"], None)  # it moved on before failing
             return
-        count = self._failures.get(thread["id"], 0) + 1
-        self._failures[thread["id"]] = count
-        if count < MAX_STEP_FAILURES:
+        if thread["state"] in {"queued", "awaiting-ci"} and self._transient(exc):
+            # A network blip or Gitea restart: note it, but never count toward giving up.
+            self.store.set_state(thread["id"], thread["state"], detail)
+            return
+        count, first_at = self._failures.get(thread["id"], (0, self.clock()))
+        count += 1
+        self._failures[thread["id"]] = (count, first_at)
+        if count < MAX_STEP_FAILURES or self.clock() - first_at < GIVE_UP_AFTER_SECONDS:
             self.store.set_state(thread["id"], thread["state"], detail)
             return
         reason = f"gave up after repeated errors: {self._clean(exc, 300)}"
