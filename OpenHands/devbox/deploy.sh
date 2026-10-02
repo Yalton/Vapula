@@ -108,7 +108,7 @@ elif [ "$broker_before" = "$broker_after" ]; then
   echo "broker unchanged; not restarted"
 else
   # Fail closed: if Docker cannot be asked, assume workers are running.
-  if ! running_workers="$(ssh "$HOST" "docker ps -q --filter name=^fleet-worker-")"; then
+  if ! running_workers="$(ssh "$HOST" "docker ps -q --filter name=^fleet-worker- --filter name=^fleet-direct-")"; then
     running_workers="unknown"
   fi
   if [ -z "$running_workers" ]; then

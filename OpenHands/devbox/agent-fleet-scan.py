@@ -41,7 +41,8 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import beads, broker_client, isolation, merge, native_canvas, project, recovery, subscription, sync, usage, view_registry
+from fleet import beads, broker_client, isolation, launch, merge, native_canvas, project, recovery, subscription, sync, usage, view_registry
+from fleet.launch import LLM_BASE_URL, MODEL, agent_settings
 
 # Configuration comes from the environment when present, so the same script runs
 # unchanged as a host systemd timer and inside an automation sandbox, where
@@ -56,7 +57,6 @@ DISCOVERIES_FILE = ".fleet-discoveries.json"
 # Chosen on measurement, 2026-09-10: fastest of five models on the same issue
 # (59s), second-lowest prompt tokens, and 524,288 tokens of fully resident
 # context against 131,072 for the next best. See devhost-agents-runbook.md.
-MODEL = "openai/hf.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF:Q4_0"
 
 # The second local rung. A rung is only worth having if it fails differently, so
 # this is coder-tuned rather than another general model: Nemotron's failure on
@@ -66,7 +66,6 @@ MODEL = "openai/hf.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF:Q4_0"
 # deliberately not used: its chat template rejects the mid-conversation system
 # messages OpenHands always sends, and ollama cannot override a template.
 CODER_MODEL = os.environ.get("FLEET_CODER_MODEL", "openai/qwen3-coder:30b")
-LLM_BASE_URL = "http://172.17.0.1:8787/v1"
 
 # ACP adapters talk to the vendor directly unless told otherwise, which is why
 # Headroom polled subscription usage zero times in this project's life. Pointing
@@ -1162,13 +1161,7 @@ def isolated_worker_payload(prompt, tier, used, max_iterations):
     Claude and Codex workers hold no credential: start_isolated gives them a
     broker grant instead. ``frontier`` must be resolved to a provider first.
     """
-    if tier == "frontier":
-        raise RuntimeError("tier:frontier must be resolved to a provider before launch")
-    return {
-        "max_iterations": max_iterations,
-        "agent_settings": agent_settings(tier, used),
-        "initial_message": {"role": "user", "content": [{"type": "text", "text": prompt}], "run": False},
-    }
+    return launch.worker_payload(prompt, tier, used, max_iterations)
 
 
 def record_view(worker, tier, broker_token, view):
@@ -1216,13 +1209,13 @@ def start_isolated(workdir, prompt, tier, used, max_iterations, settings, on_lau
             if on_launch:
                 on_launch()
             return native_canvas.start(workdir, body, tier, name=name, view=view)
+    if not native:
         name = isolation.new_worker_name()
-        if on_worker:
-            on_worker(name)
-        if on_launch:
-            on_launch()
-        return record_view(isolation.start_worker(workdir, body, name=name), tier, "", view)
-    name = native_canvas.new_name() if native else isolation.new_worker_name()
+        worker, token = launch.start(workdir, prompt, tier, used=used,
+                                     max_iterations=max_iterations, settings=settings,
+                                     name=name, on_worker=on_worker, on_launch=on_launch)
+        return record_view(worker, tier, token, view)
+    name = native_canvas.new_name()
     token = broker_client.register(name, tier, settings["broker_budget"],
                                    settings["broker_deadline_seconds"])
     try:
@@ -1231,8 +1224,7 @@ def start_isolated(workdir, prompt, tier, used, max_iterations, settings, on_lau
         if on_launch:
             on_launch()
         env = broker_client.worker_env(tier, token)
-        worker = (native_canvas.start(workdir, body, tier, name=name, env=env, view=view)
-                  if native else isolation.start_worker(workdir, body, name=name, env=env))
+        worker = native_canvas.start(workdir, body, tier, name=name, env=env, view=view)
     except BaseException as exc:
         try:
             broker_client.revoke(name)
@@ -1270,20 +1262,28 @@ def stop_worker(name):
 
 def stop_and_revoke(bead, worker):
     """Stop a worker and end its broker grant, recording what it spent."""
-    stop_error = None
-    try:
-        stop_worker(worker.container)
-    except RuntimeError as exc:
-        stop_error = exc  # Revoke grant, but never import an unquiesced checkout.
-    try:
-        spent = broker_client.revoke(worker.container)
-    except (broker_client.BrokerUnavailable, RuntimeError) as exc:
-        # A down broker holds no grants; its usage record stays on disk.
-        print(f"  broker: could not revoke {worker.container} ({exc})", file=sys.stderr)
-        note_view_stopped(worker.container, None)
-        if stop_error:
-            raise stop_error
-        return
+    if native_canvas.is_native(worker.container):
+        stop_error = None
+        try:
+            stop_worker(worker.container)
+        except RuntimeError as exc:
+            stop_error = exc  # Revoke grant, but never import an unquiesced checkout.
+        try:
+            spent = broker_client.revoke(worker.container)
+        except (broker_client.BrokerUnavailable, RuntimeError) as exc:
+            # A down broker holds no grants; its usage record stays on disk.
+            print(f"  broker: could not revoke {worker.container} ({exc})", file=sys.stderr)
+            note_view_stopped(worker.container, None)
+            if stop_error:
+                raise stop_error
+            return
+    else:
+        try:
+            spent = launch.stop_and_revoke(worker.container)
+        except RuntimeError:
+            note_view_stopped(worker.container, None)
+            raise
+        stop_error = None
     note_view_stopped(worker.container, spent or None)
     if bead is not None and spent and spent.get("requests"):
         beads.set_metadata(bead["id"], broker_usage=spent)
@@ -2605,40 +2605,6 @@ def provider_usage():
             print(f"broker: {name} unavailable ({entry.get('detail')})")
     print(subscription.summary(used))
     return used
-
-
-def agent_settings(tier, used=None):
-    """The Canvas agent configuration for a tier.
-
-    ACP shapes taken from ~/.openhands/agent-profiles/claude-fleet.json and
-    codex-fleet.json, verified 2026-09-11. `frontier` resolves here rather than
-    at claim time, so the choice reflects the window as it is at launch. An
-    unrecognised tier, or a frontier tier with no capacity left, falls back to
-    the local model rather than to a paid one: neither a typo in .fleet.json nor
-    a spent subscription should cost money.
-    """
-    if tier == "frontier":
-        tier = usage.choose_provider(used or {}) or "local"
-    if tier == "claude":
-        return {"agent_kind": "acp", "acp_server": "claude-code", "acp_command": ["claude-agent-acp"],
-                "acp_model": "opus", "acp_prompt_timeout": 1800.0,
-                "acp_startup_timeout": 90.0}
-    if tier == "codex":
-        # ChatGPT-plan accounts reject the older *-codex models (probe, 2026-09-23).
-        return {"agent_kind": "acp", "acp_server": "codex", "acp_command": ["codex-acp"],
-                "acp_model": "gpt-5.6-terra", "acp_prompt_timeout": 1800.0,
-                "acp_startup_timeout": 90.0}
-    return {
-        "agent_kind": "openhands",
-        "agent": "CodeActAgent",
-        "llm": {"model": MODEL,
-                "base_url": LLM_BASE_URL, "api_key": "headroom-local"},
-        # Condense on tokens. The default triggers only at 240 events, which
-        # never happens before ollama's 32K window is blown and the request
-        # is silently truncated.
-        "condenser": {"condenser_kind": "llm_summarizing", "enabled": True,
-                      "max_tokens": 22000, "max_size": 80, "keep_first": 2},
-    }
 
 
 def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local", used=None,
