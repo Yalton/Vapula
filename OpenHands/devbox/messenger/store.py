@@ -8,6 +8,7 @@ the engine, poller, and HTTP threads never share one.
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import sqlite3
 from contextlib import closing
@@ -52,9 +53,11 @@ class Store:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path.parent.chmod(0o700)
+        if not self.path.exists():
+            os.close(os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600))
         with closing(self._connect()) as db, db:
             db.executescript(SCHEMA)
-        self.path.chmod(0o600)
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=30)
@@ -103,11 +106,11 @@ class Store:
         marks = ",".join("?" for _ in tiers) or "NULL"
         return self._rows(f"SELECT * FROM threads WHERE (kind = 'direct' AND contact = ?)"
                           f" OR (kind = 'ticket' AND tier IN ({marks}))"
-                          f" ORDER BY updated_at DESC, id", (contact_id, *tiers))
+                          f" ORDER BY updated_at DESC, version DESC", (contact_id, *tiers))
 
     def open_direct(self):
         return self._rows("SELECT * FROM threads WHERE kind = 'direct' AND state NOT IN"
-                          " ('merged', 'stalled', 'failed') ORDER BY created_at, id")
+                          " ('merged', 'stalled', 'failed') ORDER BY created_at, rowid")
 
     def set_state(self, thread_id, state, reason="", **fields):
         unknown = set(fields) - THREAD_FIELDS
@@ -115,6 +118,8 @@ class Store:
             raise ValueError(f"unknown thread fields: {sorted(unknown)}")
         sets = ", ".join(f"{k} = ?" for k in fields)
         with closing(self._connect()) as db, db:
+            if not db.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone():
+                raise KeyError(thread_id)
             v = self._bump(db)
             db.execute(f"UPDATE threads SET state = ?, reason = ?, updated_at = ?, version = ?"
                        f"{', ' + sets if sets else ''} WHERE id = ?",
@@ -151,6 +156,8 @@ class Store:
 
     def add_message(self, thread_id, text):
         with closing(self._connect()) as db, db:
+            if not db.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone():
+                raise KeyError(thread_id)
             cur = db.execute("INSERT INTO messages (thread_id, text, created_at) VALUES (?, ?, ?)",
                              (thread_id, text, now()))
             v = self._bump(db)

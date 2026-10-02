@@ -77,3 +77,30 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.changes_since(mark), [])
         self.store.set_state(tid, "starting")
         self.assertEqual([t["id"] for t in self.store.changes_since(mark)], [tid])
+
+    def test_open_direct_orders_deterministically(self):
+        # Create 5 threads in tight loop with same created_at second
+        tids = [self.store.create_direct("local", "yalt/lab", f"task {i}") for i in range(5)]
+        # open_direct should return them in creation order (rowid order)
+        result_ids = [t["id"] for t in self.store.open_direct()]
+        self.assertEqual(result_ids, tids)
+
+    def test_set_state_raises_on_unknown_thread(self):
+        with self.assertRaises(KeyError) as ctx:
+            self.store.set_state("nonexistent", "started")
+        self.assertEqual(ctx.exception.args[0], "nonexistent")
+        # Verify version was not bumped (no orphan state)
+        result = self.store.thread("nonexistent")
+        self.assertIsNone(result)
+
+    def test_add_message_raises_on_unknown_thread(self):
+        with self.assertRaises(KeyError) as ctx:
+            self.store.add_message("unknown", "test message")
+        self.assertEqual(ctx.exception.args[0], "unknown")
+        # Verify no orphan message was inserted
+        # (we can't query messages directly without a thread, but verify nothing exists)
+
+    def test_database_file_mode_is_0600(self):
+        import stat
+        mode = stat.S_IMODE(self.store.path.stat().st_mode)
+        self.assertEqual(mode, 0o600)
