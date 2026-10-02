@@ -1,0 +1,118 @@
+"""Direct-task launch: queued -> starting -> running."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fleet.isolation import Worker
+from messenger import engine
+from messenger.config import Config, Contact
+from messenger.store import Store
+
+CFG = Config((Contact("local", "Local", "local", None, ("direct",)),
+              Contact("claude", "Claude", "frontier", "claude", ("direct",))),
+             ("o/r",), "x:y", 1)
+SETTINGS = {"integration_branch": "integration", "verify_command": "make test",
+            "broker_budget": 10, "broker_deadline_seconds": 60}
+
+
+class LaunchTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.dir.name) / "m.db")
+        self.git = MagicMock()
+        self.git.settings.return_value = SETTINGS
+        self.git.clone_url.return_value = "https://g/o/r.git"
+        self.cap = MagicMock()
+        self.cap.decide.return_value = ("local", "")
+        self.eng = engine.Engine(self.store, CFG, self.git, self.cap,
+                                 workspace_root=Path(self.dir.name), token="T")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def launch(self, tid, worker=Worker("fleet-direct-0123456789abcdef", "http://e", "k", "conv")):
+        with patch("fleet.recovery.prepare", return_value=(Path("/w"), "sha0")) as prep, \
+             patch("fleet.isolation.new_direct_name", return_value=worker.container), \
+             patch("fleet.launch.start", return_value=(worker, "")) as start:
+            self.eng.step(self.store.thread(tid))
+        return prep, start
+
+    def test_queued_thread_launches_on_integration(self):
+        tid = self.store.create_direct("local", "o/r", "add a --verbose flag")
+        prep, start = self.launch(tid)
+        self.git.ensure_branch.assert_called_once_with("o/r", "integration")
+        self.assertEqual(prep.call_args.args[2], f"direct/{tid}")
+        self.assertEqual(prep.call_args.kwargs["source"], "integration")
+        self.assertIn("add a --verbose flag", start.call_args.args[1])
+        self.assertEqual(start.call_args.args[2], "local")
+        thread, attempt = self.store.thread(tid), self.store.current_attempt(tid)
+        self.assertEqual(thread["state"], "running")
+        self.assertEqual((attempt["container"], attempt["conversation"], attempt["starting_sha"]),
+                         ("fleet-direct-0123456789abcdef", "conv", "sha0"))
+
+    def test_capacity_refusal_keeps_thread_queued_with_reason(self):
+        self.cap.decide.return_value = (None, "claude at 5h 92%")
+        tid = self.store.create_direct("claude", "o/r", "x")
+        _, start = self.launch(tid)
+        start.assert_not_called()
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["reason"]), ("queued", "claude at 5h 92%"))
+
+    def test_worker_limit_holds_thread(self):
+        first = self.store.create_direct("local", "o/r", "a")
+        self.launch(first)
+        second = self.store.create_direct("local", "o/r", "b")
+        _, start = self.launch(second)
+        start.assert_not_called()
+        self.assertIn("direct worker limit", self.store.thread(second)["reason"])
+
+    def test_launch_failure_requeues_and_revokes(self):
+        tid = self.store.create_direct("claude", "o/r", "x")
+        self.cap.decide.return_value = ("claude", "")
+        with patch("fleet.recovery.prepare", return_value=(Path("/w"), "sha0")), \
+             patch("fleet.isolation.new_direct_name", return_value="fleet-direct-0123456789abcdef"), \
+             patch("fleet.launch.start", side_effect=RuntimeError("broker down")), \
+             patch("fleet.launch.stop_and_revoke") as stop:
+            self.eng.step(self.store.thread(tid))
+        stop.assert_called_once_with("fleet-direct-0123456789abcdef")
+        thread = self.store.thread(tid)
+        self.assertEqual(thread["state"], "queued")
+        self.assertIn("broker down", thread["reason"])
+        self.assertIsNotNone(self.store.current_attempt(tid)["finished_at"])
+
+    def test_token_never_reaches_reason_or_attempt_detail(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        with patch("fleet.recovery.prepare", side_effect=RuntimeError("clone https://u:T@g/o/r.git failed")), \
+             patch("fleet.isolation.new_direct_name", return_value="fleet-direct-0123456789abcdef"), \
+             patch("fleet.launch.stop_and_revoke"):
+            self.eng.step(self.store.thread(tid))
+        self.assertNotIn(":T@", self.store.thread(tid)["reason"])
+        self.assertNotIn(":T@", self.store.current_attempt(tid)["detail"])
+        self.assertIn("[redacted]", self.store.thread(tid)["reason"])
+
+    def test_pending_messages_go_into_the_first_prompt(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.store.add_message(tid, "also update the README")
+        _, start = self.launch(tid)
+        self.assertIn("also update the README", start.call_args.args[1])
+        self.assertEqual(self.store.pending_messages(tid), [])
+
+    def test_unknown_contact_fails_thread(self):
+        tid = self.store.create_direct("ghost", "o/r", "x")
+        self.eng.step(self.store.thread(tid))
+        self.assertEqual(self.store.thread(tid)["state"], "failed")
+
+    def test_prompt_forbids_questions(self):
+        from messenger import prompts
+        text = prompts.direct_prompt(repo="o/r", instruction="do X", follow_ups=["and Y"],
+                                     verify_command="make test")
+        self.assertIn("Never ask", text)
+        self.assertIn(".fleet-assumptions.md", text)
+        self.assertIn("and Y", text)
+        self.assertIn("make test", text)
