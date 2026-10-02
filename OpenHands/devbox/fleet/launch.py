@@ -11,6 +11,10 @@ import sys
 
 from fleet import broker_client, isolation, usage
 
+# Nemotron 3.5 Lightning, ggml-org Q4_0 pulled from Hugging Face through ollama.
+# Chosen on measurement, 2026-09-10: fastest of five models on the same issue
+# (59s), second-lowest prompt tokens, and 524,288 tokens of fully resident
+# context against 131,072 for the next best. See devhost-agents-runbook.md.
 MODEL = "openai/hf.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF:Q4_0"
 LLM_BASE_URL = "http://172.17.0.1:8787/v1"
 
@@ -91,18 +95,35 @@ def start(workdir, prompt, tier, *, used, max_iterations, settings, name,
     return worker, token
 
 
-def stop_and_revoke(container):
-    """Stop a worker and end its broker grant; return what it spent, if known."""
+class StopFailed(RuntimeError):
+    """The container could not be proven stopped; the grant was still revoked.
+
+    *spent* is what the broker reported for the revoked grant, or None when the
+    broker was unavailable, so a caller can still record the spend.
+    """
+
+    def __init__(self, message, spent=None):
+        super().__init__(message)
+        self.spent = spent
+
+
+def stop_and_revoke(container, *, stop=None):
+    """Stop a worker and end its broker grant; return what it spent, if known.
+
+    *stop* defaults to isolation.stop_worker. If it raises RuntimeError the
+    grant is revoked anyway and StopFailed carries the spend.
+    """
+    stop = stop or isolation.stop_worker
     stop_error = None
     try:
-        isolation.stop_worker(container)
+        stop(container)
     except RuntimeError as exc:
         stop_error = exc  # Revoke the grant, but never import an unquiesced checkout.
     spent = None
     try:
-        spent = broker_client.revoke(container)
+        spent = broker_client.revoke(container) or None
     except (broker_client.BrokerUnavailable, RuntimeError) as exc:
         print(f"  broker: could not revoke {container} ({exc})", file=sys.stderr)
     if stop_error:
-        raise stop_error
-    return spent or None
+        raise StopFailed(str(stop_error), spent) from stop_error
+    return spent

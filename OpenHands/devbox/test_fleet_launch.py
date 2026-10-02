@@ -57,9 +57,21 @@ class LaunchTests(unittest.TestCase):
     def test_stop_and_revoke_revokes_even_when_stop_fails(self):
         with patch("fleet.isolation.stop_worker", side_effect=RuntimeError("stuck")), \
              patch("fleet.broker_client.revoke", return_value={"requests": 1}) as revoke:
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(launch.StopFailed) as caught:
                 launch.stop_and_revoke("fleet-direct-0123456789abcdef")
         revoke.assert_called_once()
+        self.assertIsInstance(caught.exception, RuntimeError)
+        self.assertEqual(caught.exception.spent, {"requests": 1})
+        self.assertEqual(str(caught.exception), "stuck")
+
+    def test_stop_and_revoke_uses_the_given_stop(self):
+        stop = patch("fleet.broker_client.revoke", return_value={})
+        with stop, patch("fleet.isolation.stop_worker") as default:
+            from unittest.mock import Mock
+            custom = Mock()
+            self.assertIsNone(launch.stop_and_revoke("c", stop=custom))
+        custom.assert_called_once_with("c")
+        default.assert_not_called()
 
     def test_direct_names_are_invisible_to_the_scanner_listing(self):
         name = isolation.new_direct_name()

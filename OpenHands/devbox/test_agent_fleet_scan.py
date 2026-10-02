@@ -1763,6 +1763,17 @@ class BrokerStopTests(unittest.TestCase):
                 patch.object(scan.view_registry, "stopped", side_effect=OSError("disk full")), \
                 patch("builtins.print"):
             scan.stop_and_revoke({"id": "fleet-1"}, worker())
+    def test_failed_stop_still_records_spend_then_raises(self):
+        usage = {"worker": "fleet-test-worker", "requests": 2}
+        with patch.object(scan.isolation, "stop_worker", side_effect=RuntimeError("stuck")), \
+                patch.object(scan.broker_client, "revoke", return_value=usage), \
+                patch.object(scan.beads, "set_metadata") as metadata, \
+                patch.object(scan.view_registry, "stopped") as stopped:
+            with self.assertRaises(RuntimeError):
+                scan.stop_and_revoke({"id": "fleet-1"}, worker())
+        stopped.assert_called_once_with("fleet-test-worker", usage)
+        metadata.assert_called_once_with("fleet-1", broker_usage=usage)
+
     def test_stop_records_usage_on_the_bead(self):
         usage = {"worker": "fleet-test-worker", "provider": "claude", "input_tokens": 5,
                  "output_tokens": 6, "requests": 2, "denied": 0}

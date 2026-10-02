@@ -42,7 +42,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fleet import beads, broker_client, isolation, launch, merge, native_canvas, project, recovery, subscription, sync, usage, view_registry
-from fleet.launch import LLM_BASE_URL, MODEL, agent_settings
+# MODEL and agent_settings are re-exported: tests and callers address them on the scanner.
+from fleet.launch import LLM_BASE_URL, MODEL, agent_settings  # noqa: F401
 
 # Configuration comes from the environment when present, so the same script runs
 # unchanged as a host systemd timer and inside an automation sandbox, where
@@ -53,10 +54,6 @@ TOKEN_FILE = Path.home() / ".config" / "agent-fleet" / "gitea-token"
 WORKSPACE_ROOT = Path(os.environ.get("FLEET_WORKSPACE_ROOT", "/projects"))
 LABEL = "agent"
 DISCOVERIES_FILE = ".fleet-discoveries.json"
-# Nemotron 3.5 Lightning, ggml-org Q4_0 pulled from Hugging Face through ollama.
-# Chosen on measurement, 2026-09-10: fastest of five models on the same issue
-# (59s), second-lowest prompt tokens, and 524,288 tokens of fully resident
-# context against 131,072 for the next best. See devhost-agents-runbook.md.
 
 # The second local rung. A rung is only worth having if it fails differently, so
 # this is coder-tuned rather than another general model: Nemotron's failure on
@@ -1262,29 +1259,12 @@ def stop_worker(name):
 
 def stop_and_revoke(bead, worker):
     """Stop a worker and end its broker grant, recording what it spent."""
-    if native_canvas.is_native(worker.container):
-        stop_error = None
-        try:
-            stop_worker(worker.container)
-        except RuntimeError as exc:
-            stop_error = exc  # Revoke grant, but never import an unquiesced checkout.
-        try:
-            spent = broker_client.revoke(worker.container)
-        except (broker_client.BrokerUnavailable, RuntimeError) as exc:
-            # A down broker holds no grants; its usage record stays on disk.
-            print(f"  broker: could not revoke {worker.container} ({exc})", file=sys.stderr)
-            note_view_stopped(worker.container, None)
-            if stop_error:
-                raise stop_error
-            return
-    else:
-        try:
-            spent = launch.stop_and_revoke(worker.container)
-        except RuntimeError:
-            note_view_stopped(worker.container, None)
-            raise
-        stop_error = None
-    note_view_stopped(worker.container, spent or None)
+    stop_error = None
+    try:
+        spent = launch.stop_and_revoke(worker.container, stop=stop_worker)
+    except launch.StopFailed as exc:
+        stop_error, spent = exc, exc.spent  # Record the spend, then fail the stop.
+    note_view_stopped(worker.container, spent)
     if bead is not None and spent and spent.get("requests"):
         beads.set_metadata(bead["id"], broker_usage=spent)
     if stop_error:
