@@ -1,0 +1,89 @@
+{
+  "compilerOptions": {
+    "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.app.tsbuildinfo",
+    "target": "es2023",
+    "lib": ["ES2023", "DOM"],
+    "module": "esnext",
+    "types": ["vite/client", "vite-plugin-svgr/client", "node"],
+    "strict": true,
+    "isolatedModules": true,
+    "resolveJsonModule": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "allowArbitraryExtensions": true,
+    "skipLibCheck": true,
+
+    /* Bundler mode */
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "moduleDetection": "force",
+    "noEmit": true,
+    "paths": {
+      "#/stores/conversation-store": [
+            "./src/shims/conversation-store.ts"
+      ],
+      "#/stores/model-store": [
+            "./src/shims/model-store.ts"
+      ],
+      "#/hooks/use-conversation-id": [
+            "./src/shims/use-conversation-id.ts"
+      ],
+      "#/utils/custom-toast-handlers": [
+            "./src/shims/toast.ts"
+      ],
+      "#/components/shared/buttons/conversation-confirmation-buttons": [
+            "./src/shims/empty-component.tsx"
+      ],
+      "#/components/features/chat/model-messages": [
+            "./src/shims/empty-component.tsx"
+      ],
+      "#/hooks/query/use-config": [
+            "./src/shims/use-config.ts"
+      ],
+      "#/hooks/query/use-settings": [
+            "./src/shims/use-settings.ts"
+      ],
+      "#/hooks/use-agent-state": [
+            "./src/shims/use-agent-state.ts"
+      ],
+      "#/context/navigation-context": [
+            "./src/shims/navigation-context.tsx"
+      ],
+      "#/contexts/active-backend-context": [
+            "./src/shims/active-backend-context.tsx"
+      ],
+      "#/hooks/mutation/use-fork-conversation": [
+            "./src/shims/use-fork-conversation.ts"
+      ],
+      "#/api/conversation-service/conversation-service.api": [
+            "./src/shims/conversation-service.ts"
+      ],
+      "#/hooks/query/use-workspace-files": [
+            "./src/shims/use-workspace-files.ts"
+      ],
+      "#/services/canvas-ui": [
+            "./src/shims/canvas-ui.ts"
+      ],
+      "#/contexts/conversation-websocket-context": [
+            "./src/shims/websocket-types.ts"
+      ],
+      "#/hooks/chat/use-slash-command": [
+            "./src/shims/slash-command-types.ts"
+      ],
+      "#/hooks/mutation/conversation-mutation-utils": [
+            "./src/shims/conversation-mutation-utils.ts"
+      ],
+      "#/i18n": [
+            "./src/shims/i18n.ts"
+      ],
+      "#/*": [
+            "./src/openhands/*"
+      ]
+    },
+    "jsx": "react-jsx",
+
+    /* Linting */
+    "noFallthroughCasesInSwitch": true
+  },
+  "include": ["src"]
+}
