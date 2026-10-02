@@ -1,0 +1,236 @@
+"""Fleet Messenger HTTP: login, JSON API, server-sent events, and the UI.
+
+`App.handle` is a pure function of the request so it is tested without
+sockets; `serve` adapts it to http.server and adds the streaming route.
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import re
+import secrets
+import time
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from messenger import config, tickets
+
+PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "instruction", "state", "reason",
+                 "pr_number", "pr_url", "followups", "created_at", "updated_at")
+COOKIE = "fm_session"
+
+
+def public_thread(row):
+    data = {k: row.get(k) for k in PUBLIC_THREAD}
+    data["readonly"] = row.get("kind") != "direct"
+    return data
+
+
+def _after(query):
+    try:
+        return int((query.get("after") or ["0"])[0] or 0)
+    except ValueError:
+        return 0
+
+
+class App:
+    def __init__(self, cfg, store, engine, *, wake, ui_dir, can_write=lambda repo: True):
+        self.cfg, self.store, self.engine, self.wake = cfg, store, engine, wake
+        self.ui_dir = Path(ui_dir) if ui_dir else None
+        self.can_write = can_write
+        self.sessions = set()
+
+    # -- helpers
+    def _json(self, status, body, headers=None):
+        return status, {"Content-Type": "application/json", **(headers or {})}, json.dumps(body).encode()
+
+    def authed(self, headers):
+        cookie = SimpleCookie(headers.get("Cookie") or "")
+        return COOKIE in cookie and cookie[COOKIE].value in self.sessions
+
+    # -- routing
+    def handle(self, method, path, headers, body):
+        url = urlsplit(path)
+        query = parse_qs(url.query)
+        if method == "POST" and url.path == "/login":
+            return self._login(body)
+        if not url.path.startswith("/api/"):
+            return self._static(url.path)
+        if not self.authed(headers):
+            return self._json(401, {"error": "login required"})
+        try:
+            payload = json.loads(body or b"null")
+        except ValueError:
+            return self._json(400, {"error": "invalid JSON"})
+        routes = [
+            ("GET", r"/api/contacts", self._contacts),
+            ("GET", r"/api/contacts/([a-z0-9-]+)/threads", self._threads),
+            ("POST", r"/api/contacts/([a-z0-9-]+)/threads", self._create),
+            ("GET", r"/api/threads/([A-Za-z0-9_.-]+)", self._thread),
+            ("GET", r"/api/threads/([A-Za-z0-9_.-]+)/events", self._events),
+            ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/messages", self._message),
+            ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/retry", self._retry),
+        ]
+        for verb, pattern, handler in routes:
+            match = re.fullmatch(pattern, url.path)
+            if match and verb == method:
+                return handler(*match.groups(), payload=payload, query=query)
+        return self._json(404, {"error": "not found"})
+
+    def _login(self, body):
+        try:
+            password = json.loads(body or b"{}").get("password") or ""
+        except (ValueError, AttributeError):
+            password = ""
+        if not config.check_password(self.cfg.password_scrypt, password):
+            time.sleep(1)  # slow down guessing
+            return self._json(401, {"error": "wrong password"})
+        token = secrets.token_urlsafe(32)
+        self.sessions.add(token)
+        return self._json(200, {"ok": True}, {
+            "Set-Cookie": f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/"})
+
+    def _contacts(self, payload=None, query=None):
+        return self._json(200, [{"id": c.id, "name": c.name, "tier": c.tier, "provider": c.provider,
+                                 "modes": list(c.modes)} for c in self.cfg.contacts])
+
+    def _threads(self, contact_id, payload=None, query=None):
+        contact = self.cfg.contact(contact_id)
+        if contact is None:
+            return self._json(404, {"error": "no such contact"})
+        rows = self.store.threads_for(contact_id, tickets.ticket_tiers(contact))
+        return self._json(200, [public_thread(r) for r in rows])
+
+    def _create(self, contact_id, payload=None, query=None):
+        contact = self.cfg.contact(contact_id)
+        if contact is None:
+            return self._json(404, {"error": "no such contact"})
+        if "direct" not in contact.modes:
+            return self._json(403, {"error": f"{contact.name} only works tickets"})
+        payload = payload if isinstance(payload, dict) else {}
+        repo, instruction = payload.get("repo"), (payload.get("instruction") or "").strip()
+        if repo not in self.cfg.repos or not self.can_write(repo):
+            return self._json(403, {"error": "repository is not on the allowlist or not writable"})
+        if not instruction or len(instruction) > 8000:
+            return self._json(400, {"error": "instruction must be 1-8000 characters"})
+        tid = self.store.create_direct(contact_id, repo, instruction)
+        self.wake.set()
+        return self._json(201, public_thread(self.store.thread(tid)))
+
+    def _thread(self, thread_id, payload=None, query=None):
+        row = self.store.thread(thread_id)
+        if row is None:
+            return self._json(404, {"error": "no such thread"})
+        data = public_thread(row)
+        data["messages"] = [{"text": m["text"], "created_at": m["created_at"]}
+                            for m in self.store.messages(thread_id)]
+        return self._json(200, data)
+
+    def _events(self, thread_id, payload=None, query=None):
+        if self.store.thread(thread_id) is None:
+            return self._json(404, {"error": "no such thread"})
+        after = _after(query)
+        items = self.store.events(thread_id, after=after)
+        return self._json(200, {"items": items, "next": items[-1]["seq"] if items else after})
+
+    def _message(self, thread_id, payload=None, query=None):
+        if self.store.thread(thread_id) is None:
+            return self._json(404, {"error": "no such thread"})
+        text = payload.get("text") if isinstance(payload, dict) else None
+        try:
+            result = self.engine.post_message(thread_id, text if isinstance(text, str) else "")
+        except PermissionError as exc:
+            return self._json(403, {"error": str(exc)})
+        except ValueError as exc:
+            return self._json(400, {"error": str(exc)})
+        self.wake.set()
+        return self._json(202, {"ok": True, "result": result})
+
+    def _retry(self, thread_id, payload=None, query=None):
+        if self.store.thread(thread_id) is None:
+            return self._json(404, {"error": "no such thread"})
+        self.engine.retry(thread_id)
+        self.wake.set()
+        return self._json(202, {"ok": True})
+
+    def _static(self, path):
+        if self.ui_dir is None:
+            return 404, {"Content-Type": "text/plain"}, b"UI not built"
+        root = self.ui_dir.resolve()
+        target = (root / unquote(path).lstrip("/")).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            target = root / "index.html"  # client-side routes
+        if not target.is_file():
+            return 404, {"Content-Type": "text/plain"}, b"UI not built"
+        kind = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        return 200, {"Content-Type": kind}, target.read_bytes()
+
+    # -- streaming (used by serve)
+    def stream(self, thread_id, after, write, alive):
+        """Push new events and thread changes until *alive()* is false."""
+        version = self.store.thread(thread_id)["version"]
+        last_ping = time.monotonic()
+        while alive():
+            for item in self.store.events(thread_id, after=after):
+                after = item["seq"]
+                write({"type": "event", **item})
+            row = self.store.thread(thread_id)
+            if row["version"] != version:
+                version = row["version"]
+                write({"type": "thread", "thread": public_thread(row)})
+            if time.monotonic() - last_ping > 15:
+                write(None)
+                last_ping = time.monotonic()
+            time.sleep(1)
+
+
+def serve(app, host, port):
+    class Handler(BaseHTTPRequestHandler):
+        def _respond(self, method):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else b""
+            url = urlsplit(self.path)
+            match = re.fullmatch(r"/api/threads/([A-Za-z0-9_.-]+)/stream", url.path)
+            if method == "GET" and match:
+                return self._stream(match.group(1), url)
+            status, headers, payload = app.handle(method, self.path, dict(self.headers), body)
+            self.send_response(status)
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def _stream(self, thread_id, url):
+            if not app.authed(dict(self.headers)) or app.store.thread(thread_id) is None:
+                self.send_error(401 if not app.authed(dict(self.headers)) else 404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            alive = [True]
+
+            def write(item):
+                try:
+                    line = ": keepalive\n\n" if item is None else f"data: {json.dumps(item)}\n\n"
+                    self.wfile.write(line.encode())
+                    self.wfile.flush()
+                except OSError:
+                    alive[0] = False
+
+            app.stream(thread_id, _after(parse_qs(url.query)), write, lambda: alive[0])
+
+        def do_GET(self):
+            self._respond("GET")
+
+        def do_POST(self):
+            self._respond("POST")
+
+        def log_message(self, fmt, *args):
+            pass  # requests carry cookies; keep them out of the journal
+
+    ThreadingHTTPServer((host, port), Handler).serve_forever()
