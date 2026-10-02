@@ -42,7 +42,9 @@ class StoreTests(unittest.TestCase):
         mid = self.store.add_message(tid, "use pytest")
         self.assertEqual([m["text"] for m in self.store.pending_messages(tid)], ["use pytest"])
         aid = self.store.new_attempt(tid, "b", "/w", "local")
+        version = self.store.thread(tid)["version"]
         self.store.mark_delivered(mid, aid)
+        self.assertGreater(self.store.thread(tid)["version"], version)  # the UI sees delivery
         self.assertEqual(self.store.pending_messages(tid), [])
         self.assertEqual(len(self.store.messages(tid)), 1)
 

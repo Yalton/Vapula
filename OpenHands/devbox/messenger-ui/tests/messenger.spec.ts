@@ -29,6 +29,17 @@ test("seeded direct thread renders agent events, stalled reason, retry, and queu
   await page.getByLabel("Message").fill("please also add tests");
   await page.getByLabel("Message").locator("xpath=following-sibling::button").click();
   await expect(page.getByText("queued — will be sent as a follow-up")).toBeVisible();
+  const queued = page.getByTestId("owner-message").filter({ hasText: "please also add tests" });
+  await expect(queued).toBeVisible();
+  await expect(queued.getByText("queued", { exact: true })).toBeVisible();
+});
+
+test("the owner's delivered messages render in the thread without a queued mark", async ({ page }) => {
+  await signIn(page);
+  await page.getByRole("button", { name: /Seeded direct task/ }).click();
+  const delivered = page.getByTestId("owner-message").filter({ hasText: "seeded-delivered-message" });
+  await expect(delivered).toBeVisible();
+  await expect(delivered.getByText("queued", { exact: true })).toHaveCount(0);
 });
 
 test("seeded ticket thread is read-only", async ({ page }) => {

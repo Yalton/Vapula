@@ -4,8 +4,9 @@ export type Thread = {
   issue: number | null;
   instruction: string | null; state: string; reason: string; pr_number: number | null; pr_url: string | null;
   followups: number; created_at: string; updated_at: string; readonly: boolean;
-  messages?: { text: string; created_at: string }[];
+  messages?: OwnerMessage[];
 };
+export type OwnerMessage = { text: string; created_at: string; delivered: boolean };
 export type CachedEvent = { seq: number; event: { id: string; kind?: string; [k: string]: unknown } };
 export type MessageResult = { ok: true; result: "delivered" | "queued" };
 

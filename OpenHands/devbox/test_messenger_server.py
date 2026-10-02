@@ -56,6 +56,12 @@ class ServerTests(unittest.TestCase):
         self.assertIn("HttpOnly", headers["Set-Cookie"])
         self.assertIn("SameSite=Strict", headers["Set-Cookie"])
 
+    def test_a_non_string_password_is_a_wrong_password(self):
+        for password in (123, ["pw"], {"pw": 1}, True):
+            with self.subTest(password=password), patch("time.sleep"):
+                status, _, _ = self.call("POST", "/login", {"password": password}, auth=False)
+                self.assertEqual(status, 401)
+
     def test_contacts_listing(self):
         status, body = self.json("GET", "/api/contacts")
         self.assertEqual(status, 200)
@@ -94,6 +100,17 @@ class ServerTests(unittest.TestCase):
             self.assertNotIn("SECRETKEY", text)
             self.assertNotIn("127.0.0.1:5", text)
             self.assertNotIn("fleet-direct-a", text)
+
+    def test_thread_messages_say_whether_they_were_delivered(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        aid = self.store.new_attempt(tid, "b", "/w", "local")
+        sent = self.store.add_message(tid, "use pytest")
+        self.store.mark_delivered(sent, aid)
+        self.store.add_message(tid, "and docs")
+        _, body = self.json("GET", f"/api/threads/{tid}")
+        self.assertEqual([(m["text"], m["delivered"]) for m in body["messages"]],
+                         [("use pytest", True), ("and docs", False)])
+        self.assertTrue(all(set(m) == {"text", "created_at", "delivered"} for m in body["messages"]))
 
     def test_ticket_threads_are_readonly(self):
         self.store.upsert_ticket("t-w", contact_tier="local", repo="o/r", title="T", issue=1,
@@ -262,6 +279,20 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(len(threads), 1)
         self.assertEqual(threads[0]["thread"]["state"], "running")
         self.assertNotIn("container", threads[0]["thread"])
+
+    def test_thread_frame_carries_messages_and_their_delivery(self):
+        mid = self.store.add_message(self.tid, "use pytest")
+        aid = self.store.new_attempt(self.tid, "b", "/w", "local")
+
+        def deliver(n):
+            if n == 1:
+                self.store.mark_delivered(mid, aid)
+
+        frames = self.run_stream(2, before=deliver)
+        threads = [f for f in frames if f and f["type"] == "thread"]
+        self.assertEqual(len(threads), 1)
+        self.assertEqual(threads[0]["thread"]["messages"][0]["delivered"], True)
+        self.assertNotIn("attempt_id", json.dumps(threads[0]))
 
     def test_keepalive_after_15_seconds(self):
         ticks = iter([0, 20, 20, 20])

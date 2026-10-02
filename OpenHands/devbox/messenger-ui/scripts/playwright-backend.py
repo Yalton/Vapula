@@ -27,6 +27,8 @@ text = lambda t: [{"type": "text", "text": t}]
 store = Store(root / "messenger.db")
 seeded = store.create_direct("local", "yalt/agent-integration-lab", "Seeded direct task")
 store.set_state(seeded, "stalled", "seeded stall reason")
+store.mark_delivered(store.add_message(seeded, "seeded-delivered-message"),
+                     store.new_attempt(seeded, f"direct/{seeded}", str(root / "ws" / "seeded"), "local"))
 store.add_events(seeded, [
     {"id": "ev-msg", "timestamp": TS % 1, "source": "agent", "kind": "MessageEvent",
      "llm_message": {"role": "assistant", "content": text("seeded-agent-text")},

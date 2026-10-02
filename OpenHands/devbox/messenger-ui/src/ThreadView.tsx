@@ -1,6 +1,27 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { EventMessage, shouldRenderEvent } from "#/components/conversation-events/chat";
-import { api, CachedEvent, isAuthLost, stream, Thread } from "./api";
+import { api, CachedEvent, isAuthLost, OwnerMessage, stream, Thread } from "./api";
+
+/** Milliseconds for an ISO time; a time without a zone is UTC (the agent server's). */
+function when(iso: unknown): number {
+  if (typeof iso !== "string") return NaN;
+  return Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(iso) ? iso : `${iso}Z`);
+}
+
+type Entry =
+  | { kind: "event"; at: number; event: CachedEvent["event"]; index: number }
+  | { kind: "message"; at: number; message: OwnerMessage; key: number };
+
+/** Agent events and the owner's messages in one timeline, ordered by time. */
+function timeline(visible: CachedEvent["event"][], messages: OwnerMessage[]): Entry[] {
+  const entries: Entry[] = visible.map((event, index) => ({ kind: "event", at: when(event.timestamp), event, index }));
+  messages.forEach((message, key) => entries.push({ kind: "message", at: when(message.created_at), message, key }));
+  // Stable: anything without a usable time keeps its place relative to its own kind.
+  return entries
+    .map((entry, order) => ({ entry, order }))
+    .sort((a, b) => (Number.isNaN(a.entry.at) || Number.isNaN(b.entry.at) ? a.order - b.order : a.entry.at - b.entry.at || a.order - b.order))
+    .map(({ entry }) => entry);
+}
 
 export function ThreadView({ threadId, onAuthLost }: { threadId: string; onAuthLost: () => void }) {
   const [thread, setThread] = useState<Thread | null>(null);
@@ -42,6 +63,7 @@ export function ThreadView({ threadId, onAuthLost }: { threadId: string; onAuthL
 
   const all = useMemo(() => events.map((e) => e.event), [events]);
   const visible = useMemo(() => all.filter((e) => shouldRenderEvent(e as never)), [all]);
+  const entries = useMemo(() => timeline(visible, thread?.messages ?? []), [visible, thread?.messages]);
 
   const send = (e: FormEvent) => {
     e.preventDefault();
@@ -50,7 +72,10 @@ export function ThreadView({ threadId, onAuthLost }: { threadId: string; onAuthL
     api.message(threadId, text)
       .then((r) => {
         setText("");
-        setNotice(r.result === "queued" ? "queued — will be sent as a follow-up" : "");
+        setNotice(r.result !== "queued" ? ""
+          : thread?.state === "running" ? "queued — will be sent to the agent shortly"
+          : "queued — will be sent as a follow-up");
+        return api.thread(threadId).then((t) => setThread((prev) => ({ ...prev, ...t })));
       })
       .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setNotice(err.message); })
       .finally(() => setSending(false));
@@ -81,9 +106,17 @@ export function ThreadView({ threadId, onAuthLost }: { threadId: string; onAuthL
       {thread.reason && <div className="bg-amber-950 px-4 py-1 text-sm text-amber-200">{thread.reason}</div>}
       <div className="flex-1 space-y-2 overflow-y-auto p-4">
         {thread.instruction && <div className="rounded bg-violet-950 p-2">{thread.instruction}</div>}
-        {visible.map((event, i) => (
-          <EventMessage key={String(event.id)} event={event as never} messages={all as never}
-            isLastMessage={i === visible.length - 1} isInLast10Actions={i >= visible.length - 10} />
+        {entries.map((entry) => entry.kind === "event" ? (
+          <EventMessage key={String(entry.event.id)} event={entry.event as never} messages={all as never}
+            isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />
+        ) : (
+          <div key={`m-${entry.key}`} data-testid="owner-message" className="ml-auto max-w-[80%] rounded bg-violet-900 p-2">
+            <div className="whitespace-pre-wrap">{entry.message.text}</div>
+            <div className="mt-1 text-right text-xs text-neutral-400">
+              {new Date(when(entry.message.created_at)).toLocaleString()}
+              {!entry.message.delivered && <span className="ml-2 rounded bg-amber-900 px-1 text-amber-200">queued</span>}
+            </div>
+          </div>
         ))}
       </div>
       {thread.readonly ? (

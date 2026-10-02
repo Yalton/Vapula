@@ -187,7 +187,11 @@ class Store:
 
     def mark_delivered(self, message_id, attempt_id):
         with closing(self._connect()) as db, db:
+            row = db.execute("SELECT thread_id FROM messages WHERE id = ?", (message_id,)).fetchone()
             db.execute("UPDATE messages SET attempt_id = ? WHERE id = ?", (attempt_id, message_id))
+            if row:  # a version bump tells streaming clients the message was delivered
+                v = self._bump(db)
+                db.execute("UPDATE threads SET version = ? WHERE id = ?", (v, row["thread_id"]))
 
     def messages(self, thread_id):
         return self._rows("SELECT * FROM messages WHERE thread_id = ? ORDER BY id", (thread_id,))

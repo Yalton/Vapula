@@ -46,6 +46,23 @@ class GiteaTests(unittest.TestCase):
         self.assertEqual(caught.exception.status, 500)
         self.assertNotIn("SECRET", str(caught.exception))
 
+    def test_a_token_straddling_the_detail_limit_is_still_redacted(self):
+        body = ("x" * 297 + "SECRET").encode()  # the token crosses byte 300
+        err = urllib.error.HTTPError("u", 500, "x", {}, io.BytesIO(body))
+        with patch("urllib.request.urlopen", side_effect=err):
+            with self.assertRaises(gitea.GiteaError) as caught:
+                self.client.request("/user")
+        self.assertNotIn("SEC", str(caught.exception))
+
+    def test_an_empty_token_does_not_mangle_error_detail(self):
+        client = gitea.Client("https://git.example", "")
+        err = urllib.error.HTTPError("u", 500, "x", {}, io.BytesIO(b"boom"))
+        with patch("urllib.request.urlopen", side_effect=err):
+            with self.assertRaises(gitea.GiteaError) as caught:
+                client.request("/user")
+        self.assertIn(": boom", str(caught.exception))
+        self.assertNotIn("[redacted]", str(caught.exception))
+
     def test_fetch_file_decodes_and_tolerates_absence(self):
         content = base64.b64encode(b'{"tier": "local"}').decode()
         with patch("urllib.request.urlopen", return_value=reply({"encoding": "base64", "content": content})):

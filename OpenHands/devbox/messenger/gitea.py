@@ -32,7 +32,10 @@ class Client:
                 body = resp.read().decode()
                 return json.loads(body) if body else None
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")[:300].replace(self.token, "[redacted]")
+            detail = exc.read().decode(errors="replace")
+            if self.token:
+                detail = detail.replace(self.token, "[redacted]")  # before truncation can split it
+            detail = detail[:300]
             raise GiteaError(exc.code, f"{method} {path}: {detail}") from None
         except urllib.error.URLError as exc:
             raise GiteaError(0, f"{method} {path}: {exc.reason}") from None

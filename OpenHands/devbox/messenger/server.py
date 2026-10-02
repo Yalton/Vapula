@@ -125,6 +125,8 @@ class App:
             password = json.loads(body or b"{}").get("password") or ""
         except (ValueError, AttributeError):
             password = ""
+        if not isinstance(password, str):
+            password = ""  # a non-string is simply a wrong password
         with self.login_lock:
             ok = config.check_password(self.cfg.password_scrypt, password)
             if not ok:
@@ -167,10 +169,15 @@ class App:
         row = self.store.thread(thread_id)
         if row is None:
             return self._json(404, {"error": "no such thread"})
+        return self._json(200, self._thread_data(row))
+
+    def _thread_data(self, row):
+        """A public thread with the owner's messages; attempt ids stay private."""
         data = public_thread(row)
-        data["messages"] = [{"text": m["text"], "created_at": m["created_at"]}
-                            for m in self.store.messages(thread_id)]
-        return self._json(200, data)
+        data["messages"] = [{"text": m["text"], "created_at": m["created_at"],
+                             "delivered": m["attempt_id"] is not None}
+                            for m in self.store.messages(row["id"])]
+        return data
 
     def _events(self, thread_id, payload=None, query=None):
         if self.store.thread(thread_id) is None:
@@ -223,7 +230,7 @@ class App:
             row = self.store.thread(thread_id)
             if row["version"] != version:
                 version = row["version"]
-                write({"type": "thread", "thread": public_thread(row)})
+                write({"type": "thread", "thread": self._thread_data(row)})
             if time.monotonic() - last_ping > 15:
                 write(None)
                 last_ping = time.monotonic()
