@@ -155,6 +155,34 @@ class RecoveryTests(unittest.TestCase):
 
         self.assertTrue(candidate.detail.startswith("git diff --check failed"))
 
+    def test_generated_worker_files_are_rejected_before_publication(self):
+        worker, start, remote = self._worker()
+        (worker / "src" / "__pycache__").mkdir(parents=True)
+        (worker / "src" / "__pycache__" / "module.cpython-313.pyc").write_bytes(b"bytecode")
+        (worker / "src" / "package.egg-info").mkdir()
+        (worker / "src" / "package.egg-info" / "PKG-INFO").write_text("metadata\n")
+        (worker / "src" / "module.py").write_text("VALUE = 1\n")
+
+        candidate = self._import(worker, start, remote)
+
+        self.assertTrue(recovery.publication_rejected(candidate))
+        self.assertIn("__pycache__", candidate.detail)
+        self.assertIn(".egg-info", candidate.detail)
+
+    def test_ignored_generated_files_do_not_block_source_changes(self):
+        worker, start, remote = self._worker()
+        (worker / ".gitignore").write_text("__pycache__/\n*.egg-info/\n")
+        (worker / "src" / "__pycache__").mkdir(parents=True)
+        (worker / "src" / "__pycache__" / "module.pyc").write_bytes(b"bytecode")
+        (worker / "src" / "package.egg-info").mkdir()
+        (worker / "src" / "package.egg-info" / "PKG-INFO").write_text("metadata\n")
+        (worker / "src" / "module.py").write_text("VALUE = 1\n")
+
+        candidate = self._import(worker, start, remote)
+
+        self.assertFalse(recovery.publication_rejected(candidate))
+        self.assertEqual(candidate.detail, "candidate changes found")
+
     def test_unreadable_worker_directory_fails_import_instead_of_dropping_files(self):
         worker, start, remote = self._worker()
         hidden = worker / "src"
@@ -259,6 +287,16 @@ class RecoveryTests(unittest.TestCase):
         result = recovery.verify(candidate, "python verify.py")
         self.assertFalse(result.passed)
         self.assertIn("proof failed", result.detail)
+
+    @patch.object(recovery.isolation, "verify", return_value=(True, "Ran 0 tests in 0.000s\n\nOK"))
+    def test_verification_rejects_zero_test_unittest_success(self, verify):
+        candidate = recovery.Candidate(self.repo, "head", True, "candidate")
+
+        result = recovery.verify(candidate, "PYTHONPATH=src python -m unittest discover -s tests -v")
+
+        self.assertFalse(result.passed)
+        self.assertIn("discovered zero tests", result.detail)
+        verify.assert_called_once()
 
     def test_verification_runs_compound_shell_checks(self):
         (self.repo / "project.godot").write_text("[application]\n")

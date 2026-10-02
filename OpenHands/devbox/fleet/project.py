@@ -8,13 +8,14 @@ configured for a state of the code it no longer has.
 from __future__ import annotations
 
 import json
+import tomllib
 
 CONFIG_PATH = ".fleet.json"
 
 DEFAULTS = {
     "integration_branch": "integration",
     "tier": "local",
-    "ladder": ["local", "local-coder", "frontier"],
+    "ladder": ["local", "frontier"],
     # The controller, not a candidate-authored test, decides publication.  A
     # repository may override this with its documented CI-equivalent command.
     "verify_command": "python -m unittest discover -s tests -v",
@@ -27,6 +28,43 @@ DEFAULTS = {
     "broker_budget": 3_000_000,
     "broker_deadline_seconds": 7_200,
 }
+
+
+def enrollment_problem(fetch) -> str | None:
+    """Return a pre-dispatch configuration error, without running a worker."""
+    raw = fetch(CONFIG_PATH)
+    declared = {}
+    if raw:
+        try:
+            declared = json.loads(raw)
+        except ValueError:
+            return ".fleet.json is not valid JSON; fix it before dispatch"
+        if not isinstance(declared, dict):
+            return ".fleet.json must contain a JSON object"
+        command = declared.get("verify_command", DEFAULTS["verify_command"])
+        if not isinstance(command, str) or not command.strip():
+            return ".fleet.json verify_command must be a non-empty string"
+
+    pyproject = fetch("pyproject.toml")
+    if not pyproject:
+        return None
+    try:
+        manifest = tomllib.loads(pyproject)
+    except tomllib.TOMLDecodeError:
+        return "pyproject.toml is invalid; fix it before dispatch"
+    def table(value):
+        return value if isinstance(value, dict) else {}
+
+    setuptools = table(table(manifest.get("tool")).get("setuptools"))
+    package_find = table(table(setuptools.get("packages")).get("find"))
+    package_dir = table(setuptools.get("package-dir"))
+    where = package_find.get("where", [])
+    src_layout = ((isinstance(where, list) and "src" in where)
+                  or package_dir.get("") == "src")
+    if src_layout and declared.get("verify_command") in (None, DEFAULTS["verify_command"]):
+        return ("src-layout project needs an explicit .fleet.json verify_command "
+                "that exposes or installs the package in the isolated verifier")
+    return None
 
 
 def config(repo, fetch):
@@ -47,6 +85,14 @@ def config(repo, fetch):
         return dict(DEFAULTS)
     merged = dict(DEFAULTS)
     merged.update({k: v for k, v in declared.items() if k in DEFAULTS})
+    allowed_tiers = {"local", "frontier"}
+    if not isinstance(merged["tier"], str) or merged["tier"] not in allowed_tiers:
+        merged["tier"] = DEFAULTS["tier"]
+    if (not isinstance(merged["ladder"], list)
+            or not merged["ladder"]
+            or any(not isinstance(tier, str) or tier not in allowed_tiers for tier in merged["ladder"])
+            or len(set(merged["ladder"])) != len(merged["ladder"])):
+        merged["ladder"] = list(DEFAULTS["ladder"])
     # Catalog metadata is optional and must never make a worker launch fail.
     # Keep only meaningful tags: the scanner later compares these to task text.
     if not isinstance(merged["module_tags"], list):

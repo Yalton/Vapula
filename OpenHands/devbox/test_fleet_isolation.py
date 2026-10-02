@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,6 +42,8 @@ class IsolationTests(unittest.TestCase):
         self.assertIn("OH_SESSION_API_KEYS_0=" + worker.key, launch)
         self.assertIn("SESSION_API_KEY=" + worker.key, launch)
         self.assertNotIn("LOCAL_BACKEND_API_KEY", " ".join(launch))
+        self.assertNotIn("--import-modules", " ".join(launch))
+        self.assertNotIn("OH_EXTRA_PYTHON_PATH", " ".join(launch))
         self.assertEqual(worker.conversation, "conversation-1")
         created = request.call_args_list[1].args[4]
         self.assertEqual(created["workspace"]["working_dir"], "/workspace")
@@ -99,9 +102,11 @@ class IsolationTests(unittest.TestCase):
 
     @patch("fleet.isolation.subprocess.run")
     def test_verifier_is_networkless_and_receives_a_snapshot(self, run):
-        run.return_value.returncode = 0
-        run.return_value.stdout = "ok\n"
-        run.return_value.stderr = ""
+        def docker_result(args, **_kwargs):
+            if len(args) > 1 and args[1] == "inspect":
+                return subprocess.CompletedProcess(args, 1, "", "No such object")
+            return subprocess.CompletedProcess(args, 0, "ok\n", "")
+        run.side_effect = docker_result
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "source"
             source.mkdir()

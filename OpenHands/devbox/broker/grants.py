@@ -18,7 +18,10 @@ from pathlib import Path
 
 from fleet.subscription import write_json_atomically
 
-WORKER_NAME = re.compile(r"^fleet-worker-[0-9a-f]{16}$")
+WORKER_NAME = re.compile(
+    r"(?:fleet-worker-[0-9a-f]{16}|"
+    r"fleet-canvas-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+)
 PROVIDERS = ("claude", "codex")
 MAX_CONCURRENT = 4
 
@@ -63,7 +66,7 @@ class GrantTable:
         self._by_worker: dict[str, str] = {}
 
     def register(self, worker, provider, token_budget, deadline_seconds) -> str:
-        if not isinstance(worker, str) or not WORKER_NAME.match(worker):
+        if not isinstance(worker, str) or not WORKER_NAME.fullmatch(worker):
             raise ValueError("invalid worker name")
         if provider not in PROVIDERS:
             raise ValueError("unknown provider")
@@ -132,7 +135,7 @@ class GrantTable:
                 "requests": grant.requests, "denied": grant.denied}
 
     def revoke(self, worker) -> dict:
-        if not isinstance(worker, str) or not WORKER_NAME.match(worker):
+        if not isinstance(worker, str) or not WORKER_NAME.fullmatch(worker):
             return {}
         with self._lock:
             digest = self._by_worker.pop(worker, None)

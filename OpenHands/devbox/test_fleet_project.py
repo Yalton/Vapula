@@ -18,16 +18,22 @@ class ConfigTests(unittest.TestCase):
 
         self.assertEqual(result["integration_branch"], "integration")
         self.assertEqual(result["tier"], "local")
-        self.assertEqual(result["ladder"], ["local", "local-coder", "frontier"])
+        self.assertEqual(result["ladder"], ["local", "frontier"])
 
     def test_declared_values_override_the_defaults(self):
-        raw = json.dumps({"tier": "claude", "integration_branch": "staging"})
+        raw = json.dumps({"tier": "frontier", "integration_branch": "staging"})
 
         result = project.config("o/r", lambda path: raw)
 
-        self.assertEqual(result["tier"], "claude")
+        self.assertEqual(result["tier"], "frontier")
         self.assertEqual(result["integration_branch"], "staging")
-        self.assertEqual(result["ladder"], ["local", "local-coder", "frontier"])
+        self.assertEqual(result["ladder"], ["local", "frontier"])
+
+    def test_legacy_tiers_are_rejected_from_project_configuration(self):
+        result = project.config("o/r", lambda path: json.dumps({"tier": "claude", "ladder": ["local", "local-coder", "frontier"]}))
+
+        self.assertEqual(result["tier"], "local")
+        self.assertEqual(result["ladder"], ["local", "frontier"])
 
     def test_unparseable_config_falls_back_to_defaults_rather_than_failing(self):
         result = project.config("o/r", lambda path: "{not json")
@@ -40,6 +46,29 @@ class ConfigTests(unittest.TestCase):
         project.config("o/r", lambda path: seen.append(path) or None)
 
         self.assertEqual(seen, [".fleet.json"])
+
+
+class EnrollmentTests(unittest.TestCase):
+    SRC_MANIFEST = '[build-system]\nrequires = ["setuptools"]\n[tool.setuptools.packages.find]\nwhere = ["src"]\n'
+
+    def fetch(self, files):
+        return lambda path: files.get(path)
+
+    def test_src_layout_without_explicit_verifier_is_blocked_before_dispatch(self):
+        problem = project.enrollment_problem(self.fetch({"pyproject.toml": self.SRC_MANIFEST}))
+        self.assertIn("src-layout", problem)
+        self.assertIn(".fleet.json", problem)
+
+    def test_explicit_src_layout_verifier_allows_enrollment(self):
+        files = {"pyproject.toml": self.SRC_MANIFEST,
+                 ".fleet.json": json.dumps({"verify_command":
+                                             "PYTHONPATH=src python -m unittest discover -s tests -v"})}
+        self.assertIsNone(project.enrollment_problem(self.fetch(files)))
+
+    def test_invalid_project_configuration_is_actionable(self):
+        self.assertIn("valid JSON", project.enrollment_problem(self.fetch({".fleet.json": "{"})))
+        self.assertIn("non-empty", project.enrollment_problem(
+            self.fetch({".fleet.json": json.dumps({"verify_command": ""})})))
 
 
 class ReusableModuleConfigTests(unittest.TestCase):

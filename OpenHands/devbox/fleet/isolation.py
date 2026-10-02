@@ -144,6 +144,18 @@ def make_worker_writable(workspace: Path) -> None:
     workspace.chmod(workspace.stat().st_mode | 0o070)
 
 
+def reclaim_candidate(workspace: str | Path) -> None:
+    """Return a terminal worker checkout to the controller's ownership."""
+    root = Path(workspace).resolve()
+    foreign = any(path.stat(follow_symlinks=False).st_uid != os.getuid()
+                  for directory, directories, files in os.walk(root)
+                  for path in [Path(directory) / name for name in [*directories, *files]])
+    if foreign:
+        subprocess.run(["sudo", "chown", "-h", "-R", "-P",
+                        f"{os.getuid()}:{os.getgid()}", str(root)],
+                       text=True, capture_output=True, check=True)
+
+
 def _endpoint(container: str) -> str:
     ports = json.loads(_run(["inspect", container, "--format", "{{json .NetworkSettings.Ports}}"]).stdout)
     binding = ports.get("8000/tcp")
@@ -152,16 +164,29 @@ def _endpoint(container: str) -> str:
     return f"http://127.0.0.1:{binding[0]['HostPort']}"
 
 
-def _request(endpoint: str, key: str, path: str, method: str = "GET", payload=None):
+def _request(endpoint: str, key: str, path: str, method: str = "GET", payload=None, timeout: float = 15):
     body = json.dumps(payload).encode() if payload is not None else None
     request = urllib.request.Request(endpoint + path, data=body, method=method,
                                      headers={"X-Session-API-Key": key,
                                               "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read().decode())
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"worker API {method} {path} -> {exc.code}: {exc.read().decode()}") from exc
+
+
+def server_launch_args(name: str, checkout: Path, key: str,
+                       env: dict[str, str] | None = None) -> list[str]:
+    """One launch contract for workers and deployment readiness checks."""
+    extra = [arg for item in sorted((env or {}).items()) for arg in ("--env", f"{item[0]}={item[1]}")]
+    return _hardening_args(name, checkout, network=WORKER_NETWORK, detached=True) + [
+        "--publish", "127.0.0.1::8000",
+        *extra, "--env", f"OH_SESSION_API_KEYS_0={key}", "--env", f"SESSION_API_KEY={key}",
+        "--entrypoint", "/bin/sh", IMAGE, "-c",
+        "umask 0007; git config --global --add safe.directory /workspace; "
+        "exec openhands-agent-server --host 0.0.0.0 --port 8000",
+    ]
 
 
 def start_worker(workspace: str | Path, payload: dict, *, name: str | None = None,
@@ -175,16 +200,7 @@ def start_worker(workspace: str | Path, payload: dict, *, name: str | None = Non
     if not checkout.is_dir():
         raise RuntimeError(f"candidate workspace does not exist: {checkout}")
     name, key = name or _name("worker"), secrets.token_urlsafe(32)
-    extra = [arg for item in sorted((env or {}).items()) for arg in ("--env", f"{item[0]}={item[1]}")]
-    # The entrypoint below replaces the image's own, so the key must use the
-    # names openhands-agent-server itself reads; without one it skips auth.
-    args = _hardening_args(name, checkout, network=WORKER_NETWORK, detached=True) + [
-        "--publish", "127.0.0.1::8000",
-        "--env", f"OH_SESSION_API_KEYS_0={key}", "--env", f"SESSION_API_KEY={key}", *extra,
-        "--entrypoint", "/bin/sh", IMAGE, "-c",
-        "umask 0007; git config --global --add safe.directory /workspace; "
-        "exec openhands-agent-server --host 0.0.0.0 --port 8000",
-    ]
+    args = server_launch_args(name, checkout, key, env)
     _run(args)
     try:
         endpoint = _endpoint(name)
@@ -238,7 +254,22 @@ def running_workers() -> set[str]:
 
 
 def stop_worker(container: str) -> None:
-    subprocess.run([DOCKER, "rm", "--force", container], text=True, capture_output=True, check=False)
+    """Prove the exact worker container is gone before its claim may be reused."""
+    subprocess.run([DOCKER, "rm", "--force", container],
+                   text=True, capture_output=True, check=False, timeout=20)
+    deadline = time.monotonic() + 10
+    while True:
+        check = subprocess.run([DOCKER, "inspect", container],
+                               text=True, capture_output=True, check=False, timeout=10)
+        detail = check.stderr.lower()
+        if check.returncode != 0 and ("no such object" in detail or
+                                      "no such container" in detail):
+            return
+        if check.returncode != 0:
+            raise RuntimeError(f"could not prove worker {container} stopped: {check.stderr[:200]}")
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"worker {container} remains after forced removal")
+        time.sleep(0.2)
 
 
 def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None = None) -> tuple[bool, str]:

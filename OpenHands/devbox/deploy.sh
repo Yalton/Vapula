@@ -11,7 +11,7 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Derived, never hardcoded: a list written by hand silently omits a module the
 # scanner imports, and the scan then dies in the container while every local
 # test passes. fleet/merge.py and fleet/project.py were both missed this way.
-files=("agent-fleet-scan.py")
+files=("agent-fleet-scan.py" "agent-fleet-watchdog.py")
 while IFS= read -r module; do
   files+=("${module#"$SRC"/}")
 done < <(find "$SRC/fleet" -name '*.py' -type f | sort)
@@ -90,6 +90,7 @@ icc="$(ssh "$HOST" "docker network inspect -f '{{index .Options \"com.docker.net
 tar -C "$SRC" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar -C /tmp -xf - \
   && image=\$(docker build -q -t fleet-worker:latest /tmp/worker-image) \
   && rm -rf /tmp/worker-image \
+  && FLEET_AGENT_IMAGE=\$image PYTHONPATH=${DEST} python3 -m fleet.image_smoke \
   && umask 077 && mkdir -p \$HOME/.config/agent-fleet \
   && echo FLEET_AGENT_IMAGE=\$image > \$HOME/.config/agent-fleet/worker-image.env"
 
@@ -119,6 +120,30 @@ else
   fi
 fi
 
+# Canvas Fleet page. fleet-view writes Canvas already mounts /projects; the
+# registry holds worker keys and remains controller-only.
+ssh "$HOST" "sudo install -d -o \$(id -u) -g \$(id -g) -m 0700 \$HOME/agent-fleet/view \
+  && sudo install -d -o \$(id -u) -g \$(id -g) -m 0755 \$HOME/openhands/projects/.fleet-view"
+scp "$SRC/fleet-view.service" "$HOST:/tmp/fleet-view.service"
+ssh "$HOST" "install -m 0644 /tmp/fleet-view.service \$HOME/.config/systemd/user/fleet-view.service \
+  && rm -f /tmp/fleet-view.service \
+  && systemctl --user daemon-reload \
+  && systemctl --user enable fleet-view.service \
+  && systemctl --user restart fleet-view.service"
+
+# Canvas installs extensions only through its API. The session key is piped
+# to curl on stdin (-H @-), never exposed in a process command line.
+if [[ -d "$SRC/canvas-extension/fleet" ]]; then
+tar -C "$SRC/canvas-extension" -cf - fleet | ssh "$HOST" \
+  "docker exec -i openhands-agent-canvas sh -c 'rm -rf /tmp/fleet-extension && mkdir -p /tmp/fleet-extension && tar -C /tmp/fleet-extension -xf -'"
+ssh "$HOST" 'header() { printf "X-Session-API-Key: %s\n" "$(docker exec openhands-agent-canvas cat /home/openhands/.openhands/agent-canvas/api-key.txt)"; }
+  header | curl -fsS -o /dev/null -H @- -H "Content-Type: application/json" -X POST -d "{\"source\":\"/tmp/fleet-extension/fleet\",\"force\":true}" http://127.0.0.1:8000/api/canvas-extensions/install &&
+  header | curl -fsS -o /dev/null -H @- -H "Content-Type: application/json" -X PATCH -d "{\"enabled\":true}" http://127.0.0.1:8000/api/canvas-extensions/installed/fleet &&
+  rm -rf /tmp/fleet-extension'
+else
+  echo "Canvas extension source absent; preserving the installed Fleet extension"
+fi
+
 # Keep the host timer and the mounted scanner in lockstep.  The unit runs the
 # scanner in the Canvas container, where its Beads database and subscription
 # credential homes are actually mounted. Enabled last: image and broker exist.
@@ -129,4 +154,11 @@ ssh "$HOST" "install -m 0644 /tmp/agent-fleet-scan.service \$HOME/.config/system
   && rm -f /tmp/agent-fleet-scan.service /tmp/agent-fleet-scan.timer \
   && systemctl --user daemon-reload \
   && systemctl --user enable --now agent-fleet-scan.timer"
+scp "$SRC/agent-fleet-watchdog.service" "$HOST:/tmp/agent-fleet-watchdog.service"
+scp "$SRC/agent-fleet-watchdog.timer" "$HOST:/tmp/agent-fleet-watchdog.timer"
+ssh "$HOST" "install -m 0644 /tmp/agent-fleet-watchdog.service \$HOME/.config/systemd/user/agent-fleet-watchdog.service \
+ && install -m 0644 /tmp/agent-fleet-watchdog.timer \$HOME/.config/systemd/user/agent-fleet-watchdog.timer \
+ && rm -f /tmp/agent-fleet-watchdog.service /tmp/agent-fleet-watchdog.timer \
+ && systemctl --user daemon-reload \
+ && systemctl --user enable --now agent-fleet-watchdog.timer"
 echo "deploy OK"

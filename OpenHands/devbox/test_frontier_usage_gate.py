@@ -25,20 +25,20 @@ class ScannerUsageGateTests(unittest.TestCase):
         broker.assert_called_once_with()
         self.assertEqual(lines, ["usage: claude 5h 12% / 7d 41%; codex unknown"])
 
-    def test_frontier_tier_is_terminal_outside_ladder_and_claude_is_opus(self):
-        self.assertIsNone(scan.next_tier("claude", ["local", "local-coder", "frontier"]))
-        self.assertIsNone(scan.next_tier("frontier", ["local", "local-coder"]))
-        self.assertEqual(scan.next_tier("typo", ["local", "local-coder"]), "local")
-        self.assertEqual(scan.agent_settings("claude")["acp_model"], "opus")
+    def test_frontier_is_terminal_and_provider_selection_is_internal(self):
+        self.assertIsNone(scan.next_tier("frontier", ["local", "frontier"]))
+        self.assertEqual(scan.next_tier("typo", ["local", "frontier"]), "local")
+        self.assertEqual(scan.agent_settings("frontier", {"claude": {"five_hour": 1, "seven_day": 1}, "codex": None})["acp_model"], "opus")
 
     def test_ensure_tier_labels_only_creates_missing_labels(self):
         created = []
         def gitea(path, token, method="GET", payload=None):
-            if method == "GET": return [{"name": "tier:codex"}]
+            if method == "GET": return [{"name": "tier:frontier"}]
             created.append(payload); return {}
         with patch.object(scan, "gitea", side_effect=gitea):
-            self.assertEqual(scan.ensure_tier_labels("o/r", "token"), 2)
-        self.assertEqual({item["name"] for item in created}, {"tier:claude", "tier:frontier"})
+            self.assertEqual(scan.ensure_tier_labels("o/r", "token"), 3)
+        self.assertEqual({item["name"] for item in created},
+                         {"tier:local", "agent-stuck", "agent-blocked"})
 
     def test_frontier_ci_fix_launches_the_resolved_provider_with_a_broker_grant(self):
         pull = {"number": 7, "head": {"ref": "fix/issue-7", "sha": "abc"}, "base": {"ref": "integration"}}

@@ -1,3 +1,196 @@
+# Fleet handoff — 2026-09-26 — Canvas Fleet page, mid-build — read this first
+
+## What is being built (bead `lads-mcj`)
+
+The user wants to watch fleet agents in the OpenHands Canvas UI, **watch only**
+(no pausing or messaging workers from Canvas). The design was agreed section by
+section, and the spec and plan are approved:
+
+- Spec: `docs/superpowers/specs/2026-09-26-fleet-canvas-view-design.md`
+- Plan: `docs/superpowers/plans/2026-09-26-fleet-canvas-view.md`
+
+Both files are committed on the feature branch. Copies also sit untracked in
+this checkout. In short:
+
+- The scanner records each worker in a controller-only registry
+  (`~/agent-fleet/view/registry.json`, 0600).
+- A new host service, `fleet-view`, polls each worker's API and writes
+  redacted JSON to `~/openhands/projects/.fleet-view/`, which Canvas sees as
+  `/projects/.fleet-view`.
+- A Canvas extension "Fleet" page reads that JSON through Canvas's file API.
+
+A spike on 2026-09-26 proved that Canvas 1.17 renders extension pages and can
+read files this way. The spike extension was uninstalled afterwards.
+
+## Where the work is
+
+- Worktree: `.claude/worktrees/fleet-canvas-view`, branch
+  `feat/fleet-canvas-view`, based on master `4eb6255`. The branch is local only.
+- The user authorized commits **on this branch only**. No push, merge or PR
+  without asking.
+- `.claude/worktrees/` is ignored via `.git/info/exclude`.
+- Execution method: **subagent-driven development** (the superpowers skill),
+  which the user chose. The ledger, with every ruling, deferred minor finding,
+  task brief, report and review diff, is in the worktree at
+  `.superpowers/sdd/2026-09-26-fleet-canvas-view/progress.md` (git-ignored).
+  **Read the ledger first.**
+
+| Task | State |
+|---|---|
+| 0 Branch and baseline | done (358 tests) |
+| 1 `fleet/view_registry.py` | done, reviewed clean (`b1a4f75`) |
+| 2 `fleet/view_events.py` (steps + redaction) | done, 1 fix round, reviewed clean (`61c86d1..f0fa3d4`) |
+| 3 `fleet/view.py` (fleet-view loop) | committed `49c6a86`; **fix round 1 interrupted** |
+| 4 Scanner wiring (`start_isolated` / `stop_and_revoke`) | not started |
+| 5 Canvas extension `canvas-extension/fleet/` | not started |
+| 6 `fleet-view.service` + `deploy.sh` | not started |
+| 7 Deploy + Playwright live check | not started; **ask the user before deploying** |
+
+## Exactly where it stopped
+
+The Task 3 review found three operational bugs. All three were in the plan
+itself, and I ruled they get fixed:
+
+- A Docker failure falsely marks live workers stopped.
+- One hung worker stalls the whole page.
+- One malformed response aborts the cycle for every worker.
+
+Nine fix items went to the implementer. They are recorded as the Task 3
+`Ruling:` lines in the ledger:
+
+1. A strict `docker_running()`. When Docker's state is unknown, stop nobody.
+2. A 4 s request timeout for view polls. Status is read via `_request`.
+3. Per-worker `except Exception`, `.get()` on registry entries, and hardening
+   against non-dict responses and unhashable ids.
+4. Tests that honour paging, `timestamp__gte` and the event trim.
+5. One final poll when `stopped_at` is first seen.
+6. Fetch status before appending events.
+7. Unlink pruned stream files after `index.json` is written.
+8. Set the view dir and `workers/` to 0755.
+9. Clamp the poll interval to at least 1 s.
+
+Both the implementer and the reviewer then hit the API session limit. The
+worktree has **uncommitted** partial work:
+
+- `fleet/isolation.py`: optional `timeout` kwarg on `_request` (done).
+- `test_fleet_isolation.py`: a test for that.
+- `test_fleet_view.py`: the new tests are written and **RED** (4 fail,
+  3 error, as expected). `fleet/view.py` has **not** been changed yet.
+
+To resume:
+
+1. Dispatch a fresh implementer to finish fix round 1: make those tests pass
+   in `fleet/view.py`, run the full suite, and commit as
+   `fix: keep fleet-view accurate when Docker or a worker misbehaves`.
+2. Run a scoped re-review over `49c6a86..HEAD`.
+3. Continue Tasks 4–7.
+
+For each task, run the skill's `scripts/task-brief` and `scripts/review-package`
+against the plan in the worktree.
+
+Checked live: Canvas agent-server 1.46 `events/search` accepts
+`sort_order=TIMESTAMP` with a naive `timestamp__gte`, returns events oldest
+first, and pages with `next_page_id`.
+
+## Beads filed this session
+
+- `lads-1vw`: the worker prompt leaks host paths and `bd` commands. The source
+  is likely `spawn()`, which builds `memory_step`.
+- `lads-6va`: worker conversation state lives inside the candidate checkout.
+- `lads-wcp`: show live broker token use per running worker.
+
+## Still waiting on the user
+
+`lads-jug` (P0), the old Canvas "Agent fleet scan" automation, is still running
+every 15 minutes. It showed failures in the Canvas sidebar on 2026-09-26.
+Details are in the section below.
+
+---
+
+# Fleet handoff — 2026-09-25 (evening)
+
+## Stop points needing a decision (do these before anything else)
+
+1. **Old Canvas automation is still a second scheduler** — bead `lads-jug` (P0).
+   Canvas automation "Agent fleet scan" (cron every 15 min) still runs the
+   pre-migration scanner `~/.openhands/agent-fleet-scan.py` (dated 2026-09-21)
+   with its own Beads queue under `~/.openhands/beads`. Since 2026-09-22 it ran
+   356 times (313 completed), started Canvas conversations on 2026-09-24, and
+   its latest runs time out. It can double-claim issues the real host controller
+   works (Allstotle included). **Not yet disabled — waiting on the user.**
+   - Disable in the Canvas UI: Automate → "Agent fleet scan" → off. Or set
+     `enabled = 0` for id `427816ee7f4840cda5c7a283780d7661` in
+     `~/.openhands/automation/automations.db` and restart Canvas.
+   - Then check: no new "Agent fleet scan" conversations; Allstotle issues have
+     no duplicate claims or PRs (Gitea issue comments, open PRs).
+
+2. **Fleet work is not visible in the Canvas UI** — bead `lads-mcj` (P1).
+   The user expected to watch agents in Canvas. Since the isolation work
+   (2026-09-21/22), each worker is a standalone `openhands-agent-server`
+   container started by the host controller — still OpenHands, but not a Canvas
+   conversation, so Canvas shows nothing. This consequence was never called out
+   to the user when the isolation direction was agreed; that was a miss.
+   Decide with the user how they want to see work, e.g.:
+   - register/mirror worker conversations into Canvas (read-only view),
+   - a `fleet status` command or small page (issues, workers, phase, usage),
+   - phase comments on the Gitea issue.
+
+## How to see what the fleet is doing today (until lads-mcj is done)
+
+```sh
+# Scanner decisions (claims, publishes, merges, capacity):
+ssh yalt@192.168.1.154 'journalctl --user -u agent-fleet-scan.service --since "-2h" -o cat | grep -vE "^\[phase\]"'
+# Live worker containers:
+ssh yalt@192.168.1.154 'docker ps --filter name=fleet-worker-'
+# One worker's agent log:
+ssh yalt@192.168.1.154 'docker logs --tail 50 fleet-worker-XXXX'
+# Claude/Codex traffic per worker (tokens, status):
+ssh yalt@192.168.1.154 'journalctl --user -u fleet-broker.service --since "-2h" -o cat'
+# Subscription windows:
+ssh yalt@192.168.1.154 'cd ~/agent-fleet/controller && python3 -c "from fleet import broker_client as b; print(b.status())"'
+```
+Results also land in Gitea: PRs into `integration`, then one review PR to
+`master` when a chain completes.
+
+## Allstotle (the real project) — in progress
+
+- Repo: `yalt/Allstotle` (private), local clone
+  `/home/user/Documents/Projects/Tech/web/Allstotle`. Spec:
+  `learning_os_spec_v2.md`. Scaffold commit `da8881e` (package `learning_os`,
+  CI, `.fleet.json`, ladder local → local-coder → frontier).
+- 14 issues (#1–#14) published with Gitea dependencies and tier labels
+  (M1 loop + M2 FSRS; 9 are `tier:claude`). User accepted that this builds M1
+  before the spec's own M-1/M0 manual validation.
+- State at 14:52 CDT: #7 (LLM adapter, Claude) verified and merged as PR #15.
+  #1 (storage, local) returned unchanged once and is re-running on the local
+  tier. Claude's 5-hour window hit 100% (weekly 14%), so Claude issues wait for
+  the window to fall under 70%; Codex weekly 98%.
+
+## Credential broker — done and merged
+
+Merged to master as PR #2 (`7b4d11a`) and deployed. Canvas no longer mounts the
+old Claude/Codex homes (PR #3, `4eb6255`; backup
+`~/openhands/compose.yaml.bak-20260925` on devhost). The old home directories
+still exist on disk. Details, operating commands, and proof are in the
+2026-09-25 section below. Parked: budget-cap E2E (`lads-ia4`).
+
+## Open beads (local stealth workspace, `bd list --status open`)
+
+`lads-jug` (P0) old Canvas automation · `lads-mcj` (P1) Canvas visibility ·
+`lads-ia4` cap E2E · `lads-dna` broker→Headroom path · smaller hardening:
+`lads-ni0 lads-746 lads-1nm lads-6gw lads-8kq lads-9i3 lads-9ng lads-qcz
+lads-e4d lads-ehx`.
+
+## Working-tree notes
+
+- LocalAIDevStack is on `master`, in sync with origin; only `.claude/`
+  headroom markers and `.serena/` are dirty (unrelated, never commit).
+- SDD ledger for the broker plan (rulings, reviews):
+  `.superpowers/sdd/2026-09-23-fleet-credential-broker/progress.md`
+  (git-ignored; delete once lads-ia4 is done).
+
+---
+
 # Fleet handoff — 2026-09-25 — credential broker deployed; frontier tiers enabled
 
 ## Current status
@@ -417,3 +610,31 @@ Preserve unrelated user changes:
 
 Relevant fleet changes are also uncommitted. Do not use destructive Git cleanup
 commands.
+# Fleet handoff — 2026-09-29 — paused at user request — read first
+
+The user explicitly paused work because context was filling. Do not resume implementation, deployment, or external writes until they ask. This section supersedes older entries below. The workflow ledger is session `01a0dfae-1576-7201-82b2-e4e021198113`, epoch 28; its pending work must be reconciled on resume. Durable local tasks are Beads `lads-4wy` (permanent fleet stalls) and `lads-0ck` (independent watchdog). The user explicitly approved (a) progress mirrored into **normal Canvas conversations** for isolated per-ticket workers and (b) creation of a private `openhands-bot/agent-fleet-ops` repository for one watchdog issue. Neither has been implemented yet.
+
+## What is live and proven
+
+- Allstotle #9 recovered after a failed first local merge-conflict attempt. The first Canvas worker hit `MaxIterationsReached` and damaged `storage.py`; no candidate was published. After a read-only Astra diagnosis, a coordinated shared-Canvas restart fenced that worker: all 104 conversations were non-running beforehand, old container PID exited, Canvas restarted with history intact. A stale live-worker pointer was cleared in Beads, while the old conversation ID stayed in notes.
+- One expert-guided bounded retry ran in fresh workspace `/home/user/openhands/projects/yalt-Allstotle-pr-25-conflict-2`, Canvas conversation `efa0b794-00df-475e-a03e-9daf33f72b17`. It finished naturally. Controller imported into a trusted checkout, ran the actual isolated verifier, and pushed PR #25 head `02b793cd781a5f5526a2bee72848ccb39fb075c9`, a two-parent commit of PR head `cdc1239913731491aa85b33778a45a84196b9266` and integration base `b26934e798e6e8e3540672e2dcb0675654b6f6d3`. Both current-head CI contexts passed; PR #25 merged; Gitea #9 and Bead `fleet-x2y` closed.
+- #10 is now ready but unclaimed due the configured **frontier capacity** gate. #12 is still `quiescence-blocked` after `MaxIterationsReached`; #13 is blocked by #12. Do not silently retry #12 in shared Canvas. Scanner timer remains active, last observed scanner service success. No per-ticket isolation is live yet.
+- Deployed scanner has successful-run heartbeat at `/home/user/.local/state/agent-fleet/last-successful-scan` and the one bounded conflict retry/prompt. Production source `/home/user/agent-fleet/controller/agent-fleet-scan.py`. Backups `agent-fleet-scan.py.pre-heartbeat-20260929` and `.pre-conflict-retry-20260929` in that directory.
+
+## Local work not yet complete
+
+- Worktree: `.claude/worktrees/fleet-canvas-view/OpenHands/devhost` (many pre-existing dirty files; preserve them). `agent-fleet-watchdog.py`, `.service`, `.timer`, and `test_agent_fleet_watchdog.py` are new. The watchdog script was copied to the host for `--dry-run` only; its systemd timer/service were **not installed or enabled**, and no ops repo or issue was created. Latest local watchdog edits after the last host copy are not deployed.
+- Host dry-run, before the latest fixes, correctly named #10 ready/unclaimed, #12 stalled, #13 blocked, plus old tetris-lab and agent-testbed stalls. Focused tests most recently passed: 20 tests from `test_agent_fleet_scan.IssueHealthTests` plus `test_agent_fleet_watchdog.py`. `systemd-analyze verify` passed for new units. `bd list --limit 0` and `bd ready --limit 0` were tested against installed host CLI.
+- Astra high-risk review identified four watchdog defects: incomplete Gitea issue pagination could duplicate the ops issue; Beads reads silently truncated at defaults; deep blocked descendants were missed; repeated retry metadata updates could mask a stall. Local patches now add persisted issue identity plus fail-closed search, `--limit 0`, transitive blockers, `agent-stuck` recognition, and `phase_started_at` tracked by scanner. Added focused tests. These corrections have **not had scoped Astra re-review or deployment**.
+- A full `python3 -m unittest discover -q` returned exit 1 after the corrections. A rerun filtered for failures also exited 1, but tool output was compressed before the failure details could be read. The next step is to isolate and fix those failures; do not claim the full suite passes. No command is currently known to be running.
+
+## Resume sequence
+
+1. Inspect the workflow ledger and `bd show lads-4wy lads-0ck`; honor the pause until user explicitly resumes. Read this section, then inspect the actual local diff and failing full-suite cases without rewriting unrelated dirty files. Fix the full-suite regression, rerun focused/combined checks, and request a **scoped re-review** of Astra's four findings.
+2. Implement per-ticket process isolation with a normal Canvas-list conversation that **mirrors progress** (user's explicit choice). Keep one ticket's tools out of the shared Canvas process. Establish a production-path fixture, then safely fence/retry #12; prove timeout cannot become a permanent silent stall. Do not promise full native tool-by-tool Canvas interaction: user chose a progress mirror.
+3. Create the explicitly approved private `openhands-bot/agent-fleet-ops` Gitea repo. Install/enable the independent watchdog service/timer, use one ongoing ops issue, and prove stopped-scanner alert, stale/blocked chain, idempotence, and healthy recovery through the real service/API. Keep its messages stable across repeated checks (no five-minute comment spam).
+4. Run combined checks, one coherent high-risk review of the isolation/live batch, fix required findings, deploy safely, verify timer/scanner/Canvas/Gitea states, and close only actually completed Beads. Update workflow ledger at transitions, not just at final.
+
+No git commits, pushes, or merges of this local controller work were done in this turn. `bd prime` says stealth/no git operations. The Gitea PR merge above is the controller's authorized Allstotle ticket publication, not a controller repo commit.
+
+---

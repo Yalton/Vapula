@@ -36,11 +36,12 @@ import signal
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import beads, broker_client, isolation, merge, project, recovery, subscription, sync, usage
+from fleet import beads, broker_client, isolation, merge, native_canvas, project, recovery, subscription, sync, usage, view_registry
 
 # Configuration comes from the environment when present, so the same script runs
 # unchanged as a host systemd timer and inside an automation sandbox, where
@@ -108,8 +109,16 @@ PHASE_CI_RUNNING = "ci-running"
 PHASE_VERIFYING = "verifying"
 PHASE_AWAITING_CI = "awaiting-ci"
 PHASE_STUCK = "stuck"
+PHASE_QUIESCENCE_PENDING = "quiescence-pending"
+PHASE_QUIESCENCE_BLOCKED = "quiescence-blocked"
+QUIESCENCE_MAX_CHECKS = 2
+QUIESCENCE_MIN_SECONDS = 120
 PHASE_REPAIR_PREPARING = "repair-preparing"
 PHASE_REPAIR_PREPARED = "repair-prepared"
+PHASE_CONFLICT_PREPARING = "conflict-preparing"
+PHASE_CONFLICT_RUNNING = "conflict-running"
+PHASE_CONFLICT_VERIFYING = "conflict-verifying"
+MAX_CONFLICT_REPAIRS = 2  # one expert-guided retry after a fenced failed attempt
 
 # Beads gives each repository a small persistent memory that outlives any one
 # conversation. Deliberately scoped to memory only: claiming stays in Gitea, and
@@ -167,6 +176,7 @@ STATE_DIR = Path(os.environ.get("FLEET_STATE_DIR") or _default_state_dir())
 # one cycle. Runs that spawned work are never queued.
 PENDING_DELETE = "pending-delete.json"
 SCAN_LOCK = "scanner.lock"
+SCAN_HEARTBEAT = "last-successful-scan"
 
 # Canvas materialises a fresh workspace per automation run, builds a ~500 MB
 # virtualenv in it, and never removes it. At a 15-minute cron that is roughly
@@ -352,7 +362,7 @@ def ingest_discoveries(workspace, repo, token):
             raise RuntimeError(f"invalid {DISCOVERIES_FILE}: invalid entry")
         title, body = row["title"].strip(), row.get("body", "")
         tier = row.get("tier", "frontier")
-        if not title or len(title) > 120 or not isinstance(body, str) or len(body) > 4000 or tier not in {"local", "claude", "codex", "frontier"}:
+        if not title or len(title) > 120 or not isinstance(body, str) or len(body) > 4000 or tier not in {"local", "frontier"}:
             raise RuntimeError(f"invalid {DISCOVERIES_FILE}: invalid entry")
         normalized.append({"title": title, "body": body.strip(), "tier": tier})
     labels = {label.get("name"): label.get("id") for label in (gitea(f"/repos/{repo}/labels?limit=100", token) or [])}
@@ -659,7 +669,9 @@ def attempts_key(tier):
 def current_tier(bead):
     for label in bead.get("labels") or []:
         if label.startswith("tier:"):
-            return label.split(":", 1)[1]
+            tier = label.split(":", 1)[1]
+            return {"local": "local", "frontier": "frontier", "claude": "frontier",
+                    "codex": "frontier", "local-coder": "local"}.get(tier, "local")
     return "local"
 
 
@@ -771,13 +783,10 @@ def merge_ready_pulls(repo, branch, bot, token):
         merged += 1
         print(f"  {repo}!{pull['number']}: green, merged into {branch}")
 
-        found = ISSUE_REF.search(pull.get("body") or "")
-        if not found:
+        issue_number = pull_issue_number(pull)
+        if issue_number is None:
             continue
-        bead = index.get(f"gitea-{repo}#{int(found.group(1))}")
-        if bead and bead.get("status") != "closed":
-            beads.close(bead["id"])
-            print(f"    closed {bead['id']}; dependents unblock on the next scan")
+        complete_merged_pull(repo, pull, index, token)
     return merged
 
 
@@ -817,6 +826,132 @@ def handle_unmergeable_pull(repo, pull, bead, token):
     print(f"  {metadata['repo']}#{metadata['issue']}: merge conflict stuck ({reason})")
 
 
+CONFLICT_PROMPT = """Resolve the already-prepared merge conflict for {repo} issue #{issue}.
+This checkout merges PR #{pr} head {head} with integration base {base}.
+Work only in /workspace. Do not clone, commit, push, change remotes, or open a PR.
+Resolve conflict markers while preserving the intended behavior of both parents.
+Run {verify_command} and report its result. The controller will independently
+verify and create a two-parent merge commit on the existing pull request.
+"""
+
+
+CONFLICT_PROMPT += """
+The controller found these unmerged paths: {conflict_paths}.
+Use GIT_PAGER=cat for Git commands; do not open an interactive pager.
+For each unmerged path, inspect git show :2:path and git show :3:path before editing.
+Preserve both parents' public behavior, imports, and tests. Resolve only the
+unmerged paths; never reset, replace wholesale, or discard a parent version.
+After the first edit, run {verify_command} promptly. Fix failures, then rerun it.
+Check git diff --check and confirm git ls-files -u prints nothing. If a behavior
+cannot be preserved, stop and explain instead of fabricating a clean result.
+"""
+
+
+def unmerged_paths(workspace):
+    return subprocess.run(
+        ["git", "-C", workspace, "diff", "--name-only", "--diff-filter=U"],
+        capture_output=True, text=True, check=True, timeout=15,
+    ).stdout.strip()
+
+
+def recover_merge_conflicts(repos, bot, token, max_spawn, used):
+    """Launch one bounded repair for a green, repeatedly conflicting bot PR."""
+    spawned = 0
+    index = beads.index_by_external_ref()
+    for repo in repos:
+        for pr in gitea(f"/repos/{repo}/pulls?state=open&limit=50", token) or []:
+            if spawned >= max_spawn:
+                return spawned
+            if (pr.get("user") or {}).get("login") != bot or pr.get("mergeable") is not False:
+                continue
+            issue = pull_issue_number(pr)
+            bead = index.get(f"gitea-{repo}#{issue}") if issue is not None else None
+            metadata = (bead or {}).get("metadata") or {}
+            if not bead or bead.get("status") != "in_progress":
+                continue
+            if metadata.get("phase") != PHASE_STUCK or metadata.get("publication_state") != "merge-conflict":
+                continue
+            head = (pr.get("head") or {}).get("sha")
+            base = (pr.get("base") or {}).get("sha")
+            branch = (pr.get("head") or {}).get("ref")
+            if not all((head, base, branch)) or metadata.get("merge_conflict_sha") != head:
+                continue
+            status = gitea(f"/repos/{repo}/commits/{head}/status", token) or {}
+            if merge.check_state(status.get("statuses") or []) != "green":
+                continue
+            attempts = int(metadata.get("conflict_attempts") or 0)
+            if attempts >= MAX_CONFLICT_REPAIRS:
+                continue
+            tier = current_tier(bead)
+            resolved = usage.choose_provider(used) if tier == "frontier" else tier
+            if resolved is None:
+                # A conflict-only local fallback is explicitly allowed. Keep
+                # the issue's frontier label; this one repair attempt is local.
+                resolved = "local"
+                print(f"  {repo}#{issue}: frontier capacity unavailable; "
+                      "using local model for bounded conflict repair")
+            workspace = str(WORKSPACE_ROOT / f"{repo.replace('/', '-')}-pr-{pr['number']}-conflict-{attempts + 1}")
+            try:
+                recovery.prepare_conflict(workspace, repo_url(repo), branch, head, base, token=token)
+            except Exception as exc:  # noqa: BLE001 - retry preparation next scan
+                print(f"  {repo}#{issue}: conflict preparation deferred ({one_line(exc, token)})",
+                      file=sys.stderr)
+                continue
+            settings = project_settings(repo, token)
+            conflict_paths = unmerged_paths(workspace)
+            names = []
+            def preparing():
+                native = native_canvas.is_native(names[-1])
+                set_phase(bead, PHASE_CONFLICT_PREPARING, conflict_attempts=attempts + 1,
+                          conflict_pr=pr["number"], conflict_head_sha=head, conflict_base_sha=base,
+                          candidate_workspace=workspace, candidate_branch=branch,
+                          attempt_kind="conflict", conflict_repair_tier=resolved,
+                          worker_container=names[-1],
+                          conflict_wait_reason="",
+                          **({"worker_endpoint": native_canvas.CANVAS_URL,
+                              "worker_key": "native",
+                              "conflict_conversation_id": native_canvas.conversation_id(names[-1])}
+                             if native else {}),
+                          publication_state="conflict-preparing")
+            try:
+                worker = start_isolated(
+                    workspace, CONFLICT_PROMPT.format(repo=repo, issue=issue, pr=pr["number"],
+                head=head, base=base, conflict_paths=conflict_paths,
+                verify_command=settings["verify_command"]),
+                    resolved, used, 80, settings, on_worker=names.append, on_launch=preparing,
+                    view={"repo": repo, "issue": issue, "title": metadata.get("issue_title", ""),
+                          "bead": bead["id"], "attempt": "merge-conflict"})
+            except Exception as exc:  # noqa: BLE001 - preparing phase fences ambiguous launch
+                print(f"  {repo}#{issue}: conflict launch deferred ({one_line(exc, token)})",
+                      file=sys.stderr)
+                continue
+            set_phase(bead, PHASE_CONFLICT_RUNNING,
+                      **isolation.metadata(worker, "conflict_conversation_id"),
+                      publication_state="conflict-running")
+            if STUCK_LABEL in (bead.get("labels") or []):
+                beads.set_labels(bead["id"], [label for label in bead["labels"]
+                                               if label != STUCK_LABEL])
+            spawned += 1
+            print(f"  {repo}#{issue}: launched bounded conflict repair for PR #{pr['number']}")
+    return spawned
+
+
+def complete_merged_pull(repo, pull, index, token):
+    """Settle both records for one proven merge, including a prior partial close."""
+    issue_number = pull_issue_number(pull)
+    bead = index.get(f"gitea-{repo}#{issue_number}") if issue_number is not None else None
+    if bead is None:
+        return False
+    issue = gitea(f"/repos/{repo}/issues/{issue_number}", token)
+    if issue.get("state") != "closed":
+        gitea(f"/repos/{repo}/issues/{issue_number}", token, "PATCH", {"state": "closed"})
+    if bead.get("status") != "closed":
+        beads.set_metadata(bead["id"], completion_pr=pull["number"])
+        beads.close(bead["id"])
+        print(f"  {repo}!{pull['number']}: completed #{issue_number} and {bead['id']}")
+    return True
+
+
 def reconcile_merged_pulls(repo, branch, bot, token):
     """Close beads after an interrupted merge/close sequence.
 
@@ -837,11 +972,18 @@ def reconcile_merged_pulls(repo, branch, bot, token):
         # integration proves that this Bead was actually completed.
         if not merge_sha or not recovery.is_ancestor(repo_url(repo), merge_sha, branch, token=token):
             continue
-        found = ISSUE_REF.search(pull.get("body") or "")
-        bead = index.get(f"gitea-{repo}#{int(found.group(1))}") if found else None
-        if bead and bead.get("status") != "closed":
-            beads.close(bead["id"])
-            print(f"  {repo}!{pull['number']}: prior merge reconciled; closed {bead['id']}")
+        complete_merged_pull(repo, pull, index, token)
+
+
+def reconcile_known_merges(repos, bot, token):
+    """Repair completed work before any retained worker can publish again."""
+    for repo in sorted(known_repos() & set(repos)):
+        try:
+            settings = project_settings(repo, token)
+            reconcile_merged_pulls(repo, settings["integration_branch"], bot, token)
+        except Exception as exc:
+            view_registry.record_alert(f"Could not reconcile merged pulls for {repo}: {exc}")
+            raise
 
 
 def fetch_file(repo, path, token):
@@ -855,9 +997,101 @@ def fetch_file(repo, path, token):
     return base64.b64decode(found["content"]).decode()
 
 
+def preflight_missing(exc):
+    """Recognize a missing Gitea resource through the HTTP wrapper."""
+    cause = exc if isinstance(exc, urllib.error.HTTPError) else exc.__cause__
+    return isinstance(cause, urllib.error.HTTPError) and cause.code == 404
+
+
+def fetch_file_for_preflight(repo, path, token, ref=None):
+    """Only a confirmed missing file is absence; outages cannot release holds."""
+    try:
+        suffix = f"?{urllib.parse.urlencode({'ref': ref})}" if ref else ""
+        found = gitea(f"/repos/{repo}/contents/{path}{suffix}", token)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+    except RuntimeError as exc:
+        # _request wraps HTTP failures; only a proven missing file is optional.
+        if preflight_missing(exc):
+            return None
+        raise
+    if not found or found.get("encoding") != "base64":
+        raise ValueError("unexpected Gitea content response")
+    return base64.b64decode(found["content"]).decode()
+
+
+def preflight_problem(repo, token):
+    """Inspect configuration authority and the branch workers will use."""
+    config_raw = fetch_file_for_preflight(repo, project.CONFIG_PATH, token)
+    settings = project.config(repo, lambda _path: config_raw)
+    branch = settings["integration_branch"]
+    if not isinstance(branch, str) or not branch:
+        raise ValueError("invalid integration branch")
+    try:
+        gitea(f"/repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}", token)
+        manifest_ref = branch
+    except (urllib.error.HTTPError, RuntimeError) as exc:
+        if not preflight_missing(exc):
+            raise
+        # First enrollment creates this branch from the default branch later.
+        manifest_ref = None
+
+    def fetch(path):
+        if path == project.CONFIG_PATH:
+            return config_raw
+        return fetch_file_for_preflight(repo, path, token, ref=manifest_ref)
+
+    return project.enrollment_problem(fetch)
+
+
 def project_settings(repo, token):
     """Configuration for *repo*, read from its own .fleet.json."""
     return project.config(repo, lambda path: fetch_file(repo, path, token))
+
+
+def preflight_enrolled_repos(repos, token):
+    """Hold misconfigured unclaimed tickets before spending a worker attempt."""
+    problems = {}
+    for bead in beads.list_all():
+        if bead.get("status") != "open":
+            continue
+        metadata = bead.get("metadata") or {}
+        repo = metadata.get("repo")
+        if repo not in repos:
+            continue
+        if repo not in problems:
+            try:
+                problems[repo] = preflight_problem(repo, token)
+            except Exception as exc:  # noqa: BLE001 - hold this repo, scan the others
+                problems[repo] = ("cannot inspect enrollment configuration "
+                                  f"({exc.__class__.__name__}); retry next scan")
+        problem = problems[repo]
+        previous = metadata.get("preflight_blocked")
+        labels = bead.get("labels") or []
+        # Preflight owns only otherwise-unclaimed tickets. An independent hold
+        # must survive both bad configuration and subsequent recovery.
+        independent_hold = (metadata.get("phase") == PHASE_STUCK and
+                            not previous) or (STUCK_LABEL in labels and not previous)
+        if independent_hold:
+            continue
+        if previous and metadata.get("stuck_reason") not in (None, "", previous):
+            beads.set_metadata(bead["id"], preflight_blocked="")
+            continue
+        if problem:
+            if previous != problem:
+                beads.set_metadata(bead["id"], phase=PHASE_STUCK,
+                                   preflight_blocked=problem, stuck_reason=problem)
+                print(f"  {repo}#{metadata.get('issue')}: enrollment held ({problem})")
+            if STUCK_LABEL not in labels:
+                beads.set_labels(bead["id"], [*labels, STUCK_LABEL])
+        elif previous:
+            if STUCK_LABEL in labels:
+                beads.set_labels(bead["id"], [label for label in labels if label != STUCK_LABEL])
+            beads.set_metadata(bead["id"], phase="queued", preflight_blocked="",
+                               stuck_reason="")
+            print(f"  {repo}#{metadata.get('issue')}: enrollment configuration restored")
 
 
 def ensure_integration_branch(repo, branch, token):
@@ -877,20 +1111,22 @@ def ensure_integration_branch(repo, branch, token):
     print(f"  {repo}: created {branch} from {default}")
 
 
-TIER_LABELS = {"tier:claude": "d97706", "tier:codex": "0ea5e9", "tier:frontier": "7c3aed"}
+TIER_LABELS = {"tier:local": "2da44e", "tier:frontier": "7c3aed"}
+HEALTH_LABELS = {"agent-stuck": "d73a49", "agent-blocked": "d29922"}
 
 
 def ensure_tier_labels(repo, token):
-    """Create missing hand-selectable tier labels and return their count."""
+    """Create missing tier and controller-health labels; return their count."""
     existing = {label.get("name") for label in gitea(f"/repos/{repo}/labels?limit=100", token) or []}
     created = 0
-    for name, color in TIER_LABELS.items():
+    for name, color in {**TIER_LABELS, **HEALTH_LABELS}.items():
         if name not in existing:
             gitea(f"/repos/{repo}/labels", token, "POST", {"name": name, "color": color,
-                  "description": f"Run this issue on the {name.split(':', 1)[1]} tier"})
+                  "description": (f"Run this issue on the {name.split(':', 1)[1]} tier"
+                                  if name.startswith("tier:") else "Fleet health status")})
             created += 1
     if created:
-        print(f"  {repo}: created {created} tier label(s)")
+        print(f"  {repo}: created {created} fleet label(s)")
     return created
 
 
@@ -935,8 +1171,28 @@ def isolated_worker_payload(prompt, tier, used, max_iterations):
     }
 
 
+def record_view(worker, tier, broker_token, view):
+    """Tell the Canvas fleet view about a launched worker; never fails a launch."""
+    if native_canvas.is_native(getattr(worker, "container", "")):
+        return worker  # Native conversations appear in Canvas's regular list.
+    if view is not None:
+        try:
+            public_tier = "frontier" if tier in usage.PROVIDERS else "local"
+            view_registry.record(worker, tier=public_tier, broker_token=broker_token, **view)
+        except Exception as exc:  # noqa: BLE001 - visibility must not block a scan
+            print(f"  fleet view: could not record {worker.container} ({exc})", file=sys.stderr)
+    return worker
+
+
+def note_view_stopped(container, usage):
+    try:
+        view_registry.stopped(container, usage)
+    except Exception as exc:  # noqa: BLE001 - visibility must not block a stop
+        print(f"  fleet view: could not mark {container} stopped ({exc})", file=sys.stderr)
+
+
 def start_isolated(workdir, prompt, tier, used, max_iterations, settings, on_launch=None,
-                   on_worker=None):
+                   on_worker=None, view=None):
     """Launch one worker, minting a broker grant first for subscription tiers.
 
     No grant, no launch: a broker that is down or logged out fails the frontier
@@ -951,11 +1207,22 @@ def start_isolated(workdir, prompt, tier, used, max_iterations, settings, on_lau
     container holding the grant on record for recovery to stop and revoke.
     """
     body = isolated_worker_payload(prompt, tier, used, max_iterations)
+    native = os.environ.get("FLEET_WORKER_BACKEND") == "canvas"
     if tier not in usage.PROVIDERS:
+        if native:
+            name = native_canvas.new_name()
+            if on_worker:
+                on_worker(name)
+            if on_launch:
+                on_launch()
+            return native_canvas.start(workdir, body, tier, name=name, view=view)
+        name = isolation.new_worker_name()
+        if on_worker:
+            on_worker(name)
         if on_launch:
             on_launch()
-        return isolation.start_worker(workdir, body)
-    name = isolation.new_worker_name()
+        return record_view(isolation.start_worker(workdir, body, name=name), tier, "", view)
+    name = native_canvas.new_name() if native else isolation.new_worker_name()
     token = broker_client.register(name, tier, settings["broker_budget"],
                                    settings["broker_deadline_seconds"])
     try:
@@ -963,8 +1230,9 @@ def start_isolated(workdir, prompt, tier, used, max_iterations, settings, on_lau
             on_worker(name)
         if on_launch:
             on_launch()
-        return isolation.start_worker(workdir, body, name=name,
-                                      env=broker_client.worker_env(tier, token))
+        env = broker_client.worker_env(tier, token)
+        worker = (native_canvas.start(workdir, body, tier, name=name, env=env, view=view)
+                  if native else isolation.start_worker(workdir, body, name=name, env=env))
     except BaseException as exc:
         try:
             broker_client.revoke(name)
@@ -974,6 +1242,7 @@ def start_isolated(workdir, prompt, tier, used, max_iterations, settings, on_lau
         if token in str(exc):
             raise RuntimeError(str(exc).replace(token, "[redacted]")) from None
         raise
+    return record_view(worker, tier, token, view)
 
 
 def one_line(exc, token):
@@ -987,17 +1256,126 @@ def launched_container(name):
     return isolation.Worker(name, "", "", "")
 
 
+def worker_terminal_status(worker):
+    return (native_canvas.terminal_status(worker) if native_canvas.is_native(worker.container)
+            else isolation.terminal_status(worker))
+
+
+def stop_worker(name):
+    if native_canvas.is_native(name):
+        native_canvas.stop(name)
+    else:
+        isolation.stop_worker(name)
+
+
 def stop_and_revoke(bead, worker):
     """Stop a worker and end its broker grant, recording what it spent."""
-    isolation.stop_worker(worker.container)
+    stop_error = None
+    try:
+        stop_worker(worker.container)
+    except RuntimeError as exc:
+        stop_error = exc  # Revoke grant, but never import an unquiesced checkout.
     try:
         spent = broker_client.revoke(worker.container)
     except (broker_client.BrokerUnavailable, RuntimeError) as exc:
         # A down broker holds no grants; its usage record stays on disk.
         print(f"  broker: could not revoke {worker.container} ({exc})", file=sys.stderr)
+        note_view_stopped(worker.container, None)
+        if stop_error:
+            raise stop_error
         return
+    note_view_stopped(worker.container, spent or None)
     if bead is not None and spent and spent.get("requests"):
         beads.set_metadata(bead["id"], broker_usage=spent)
+    if stop_error:
+        raise stop_error
+
+
+def quarantine_native_worker(bead, worker, status, token, key):
+    """Retain an unproven Canvas candidate and expose the stall in Canvas.
+
+    An ERROR/PAUSED status is not tool-thread drainage. A deadline changes
+    visibility and scheduling state only; it never authorizes import/requeue.
+    """
+    metadata = bead.get("metadata") or {}
+    phase_name = metadata.get("phase")
+    now = datetime.now(timezone.utc).timestamp()
+    first_seen = float(metadata.get("quiescence_first_seen") or now)
+    checks = int(metadata.get("quiescence_checks") or 0)
+    reason = metadata.get("quiescence_reason")
+    if not reason:
+        try:
+            code = native_canvas.error_code(worker.container) if status == "ERROR" else None
+        except Exception:
+            code = None
+        reason = f"Canvas {status or 'running'}" + (f" ({code})" if code else "")
+    if phase_name not in {PHASE_QUIESCENCE_PENDING, PHASE_QUIESCENCE_BLOCKED}:
+        beads.set_metadata(
+            bead["id"], phase=PHASE_QUIESCENCE_PENDING,
+            quiescence_first_seen=first_seen, quiescence_checks=0,
+            quiescence_reason=reason, intervention_notice="pending",
+            broker_revocation="pending" if current_tier(bead) == "frontier" else "not-required",
+        )
+    if phase_name != PHASE_QUIESCENCE_BLOCKED:
+        checks += 1
+        try:
+            native_canvas.stop(worker.container)
+            stop_result = "returned without unproven stop"
+        except Exception as exc:  # noqa: BLE001 - fail closed on uncertain stop
+            stop_result = str(exc).replace(token, "[redacted]").replace(key, "[redacted]")[:300]
+        revocation = "not-required"
+        if current_tier(bead) == "frontier":
+            try:
+                broker_client.revoke(worker.container)
+                revocation = "confirmed"
+            except (broker_client.BrokerUnavailable, RuntimeError) as exc:
+                revocation = "failed: " + subscription.redact(exc)[:200]
+        blocked = checks >= QUIESCENCE_MAX_CHECKS and now - first_seen >= QUIESCENCE_MIN_SECONDS
+        phase_name = PHASE_QUIESCENCE_BLOCKED if blocked else PHASE_QUIESCENCE_PENDING
+        beads.set_metadata(
+            bead["id"], phase=phase_name, quiescence_checks=checks,
+            quiescence_stop_result=stop_result, broker_revocation=revocation,
+        )
+        if blocked:
+            try:
+                view_registry.record_alert(
+                    f"{metadata['repo']}#{metadata['issue']}: Canvas worker not proven quiescent; "
+                    f"candidate retained, operator intervention required"
+                )
+            except Exception:
+                pass  # Beads and normal Canvas notice remain the primary record.
+    else:
+        revocation = metadata.get("broker_revocation") or "unknown"
+        if current_tier(bead) == "frontier" and revocation != "confirmed":
+            try:
+                broker_client.revoke(worker.container)
+                revocation = "confirmed"
+            except (broker_client.BrokerUnavailable, RuntimeError) as exc:
+                revocation = "failed: " + subscription.redact(exc)[:200]
+            beads.set_metadata(bead["id"], broker_revocation=revocation)
+
+    if phase_name == PHASE_QUIESCENCE_BLOCKED and STUCK_LABEL not in (bead.get("labels") or []):
+        labels = list(dict.fromkeys([*(bead.get("labels") or []), STUCK_LABEL]))
+        beads.set_labels(bead["id"], labels)
+
+    if metadata.get("intervention_notice") != "delivered":
+        marker = f"[fleet-intervention:{bead['id']}:{worker.conversation}]"
+        title = f"{metadata['repo']} #{metadata['issue']}: {metadata.get('issue_title') or 'ticket'}"
+        notice = (
+            f"Controller notice: {reason}. This worker is not proven quiescent. "
+            f"The ticket claim and candidate checkout are retained; no replacement, "
+            f"import, or publication will run automatically. Broker grant revocation: "
+            f"{revocation}. An operator must prove the worker and tool actions have "
+            f"stopped, then inspect the candidate before resuming recovery. "
+            f"Current controller phase: {phase_name}."
+        )
+        try:
+            native_canvas.ensure_intervention_notice(worker.container, title, notice, marker)
+            beads.set_metadata(bead["id"], intervention_notice="delivered")
+        except Exception as exc:  # noqa: BLE001 - retry next scan, never resume worker
+            detail = str(exc).replace(token, "[redacted]").replace(key, "[redacted]")[:300]
+            beads.set_metadata(bead["id"], intervention_notice="pending", notice_error=detail)
+    return True
 
 
 def reap_orphan_workers(dry_run=False):
@@ -1010,6 +1388,8 @@ def reap_orphan_workers(dry_run=False):
     recorded there and its worker_container cleared so it is never revisited.
     """
     running = isolation.running_workers()
+    if os.environ.get("FLEET_WORKER_BACKEND") == "canvas":
+        running |= native_canvas.running_workers()
     if not running:
         return
     try:
@@ -1040,7 +1420,45 @@ def reap_orphan_workers(dry_run=False):
         except ScanTimeout:
             raise
         except Exception as exc:  # noqa: BLE001 - one worker must not abort the scan
+            if native_canvas.is_native(name):
+                view_registry.record_alert(f"Native Canvas worker {name} not quiescent: {exc}")
             print(f"  could not stop orphan worker {name} ({exc})", file=sys.stderr)
+
+
+def active_conversation_key(metadata):
+    """Resolve the conversation owned by the current worker, not an old attempt."""
+    name = metadata.get("worker_container") or ""
+    if native_canvas.is_native(name):
+        current = native_canvas.conversation_id(name)
+        for key in ("conflict_conversation_id", "ci_conversation_id",
+                    "repair_conversation_id", "conversation_id"):
+            if metadata.get(key) == current:
+                return key
+        return None  # Native worker identity is authoritative; never use a stale handle.
+    if metadata.get("attempt_kind") == "conflict" and metadata.get("conflict_conversation_id"):
+        return "conflict_conversation_id"
+    if metadata.get("attempt_kind") == "repair" and metadata.get("repair_conversation_id"):
+        return "repair_conversation_id"
+    if metadata.get("attempt_kind") == "ci" and metadata.get("ci_conversation_id"):
+        return "ci_conversation_id"
+    if metadata.get("attempt_kind") == "normal" and metadata.get("conversation_id"):
+        return "conversation_id"
+    if metadata.get("repair_conversation_id"):
+        return "repair_conversation_id"
+    if metadata.get("ci_conversation_id"):
+        return "ci_conversation_id"
+    return "conversation_id"
+
+
+def retained_repair_owns(metadata):
+    """A claimed candidate must not enter ordinary reopen or CI dispatch paths."""
+    if not metadata.get("candidate_workspace"):
+        return False
+    phase = metadata.get("phase")
+    return (phase in {"worker-failed", "ci-failed", "verification-failed",
+                      PHASE_REPAIR_PREPARING, PHASE_REPAIR_PREPARED, PHASE_STUCK}
+            or (metadata.get("attempt_kind") == "repair"
+                and phase in {PHASE_RUNNING, PHASE_VERIFYING, PHASE_CI_RUNNING}))
 
 
 def reconcile(token, key):
@@ -1054,12 +1472,25 @@ def reconcile(token, key):
         if bead.get("status") != "in_progress":
             continue
         metadata = bead.get("metadata") or {}
+        if retained_repair_owns(metadata):
+            continue  # recover_ci_candidates owns the same claimed checkout.
+        if metadata.get("phase") == PHASE_CONFLICT_VERIFYING:
+            # The worker was already stopped and the verified merge commit is
+            # retained in a trusted checkout. Replay publication independently
+            # of the old Canvas conversation's later status.
+            continue
         if metadata.get("phase") == PHASE_RETRY_PENDING:
             requeue_unchanged_normal_worker(bead, token)
             continue
         repo, number = metadata.get("repo"), metadata.get("issue")
-        conversation = metadata.get("conversation_id")
+        conversation = metadata.get(active_conversation_key(metadata))
         if metadata.get("phase") == "preparing" and not conversation:
+            if native_canvas.is_native(metadata.get("worker_container") or ""):
+                # A lost launch reply may conceal a running agent. Keep its
+                # candidate owned until an operator can inspect it.
+                view_registry.record_alert(
+                    f"{repo}#{number}: native Canvas launch uncertain; claim and candidate retained")
+                continue
             # The launch may have got as far as `docker run`: that container
             # holds a live grant and would duplicate the reopened work.
             if metadata.get("worker_container"):
@@ -1071,6 +1502,29 @@ def reconcile(token, key):
         if not (repo and number and conversation):
             continue
         try:
+            native_worker = isolation.from_metadata(metadata, active_conversation_key(metadata))
+            if native_worker and native_canvas.is_native(native_worker.container):
+                native_status = worker_terminal_status(native_worker)
+                if metadata.get("phase") in {PHASE_QUIESCENCE_PENDING, PHASE_QUIESCENCE_BLOCKED}:
+                    if native_status != "FINISHED":
+                        quarantine_native_worker(bead, native_worker, native_status, token, key)
+                        continue
+                    # Only the same identified run's natural FINISHED state
+                    # satisfies the existing stop contract. An ERROR/PAUSED
+                    # state never authorizes importing its shared checkout.
+                    native_canvas.stop(native_worker.container)
+                    resumed_phase = (PHASE_CONFLICT_RUNNING if metadata.get("attempt_kind") == "conflict"
+                                     else PHASE_CI_RUNNING if metadata.get("attempt_kind") == "ci"
+                                     else PHASE_RUNNING)
+                    set_phase(bead, resumed_phase, quiescence_released="natural-finish")
+                    if STUCK_LABEL in (bead.get("labels") or []):
+                        beads.set_labels(bead["id"], [label for label in bead["labels"]
+                                                       if label != STUCK_LABEL])
+                    metadata = {**metadata, "phase": resumed_phase}
+                    bead = {**bead, "metadata": metadata}
+                if native_status in {"ERROR", "PAUSED", "STOPPED", "FAILED"}:
+                    quarantine_native_worker(bead, native_worker, native_status, token, key)
+                    continue
             # Controller-owned finalization runs before the legacy reopen path.
             # A terminal worker is allowed to leave a passing, uncommitted
             # candidate, so no PR is not evidence that it failed.
@@ -1078,12 +1532,12 @@ def reconcile(token, key):
                 continue
             if has_open_pr(repo, number, token):
                 continue
-            worker = isolation.from_metadata(metadata, "conversation_id")
+            worker = isolation.from_metadata(metadata, active_conversation_key(metadata))
             if not worker:
                 print(f"  {repo}#{number}: legacy worker has no isolated lifecycle metadata; claim retained",
                       file=sys.stderr)
                 continue
-            status = isolation.terminal_status(worker)
+            status = worker_terminal_status(worker)
             if not status:
                 continue  # running, or ambiguous: never duplicate work
             stop_and_revoke(bead, worker)
@@ -1102,6 +1556,11 @@ def reconcile(token, key):
         except ScanTimeout:
             raise
         except Exception as exc:  # noqa: BLE001 - one bad bead must not abort the scan
+            try:
+                alert = str(exc).replace(token, "[redacted]").replace(key, "[redacted]")
+                view_registry.record_alert(f"Controller could not reconcile {repo}#{number}: {alert}")
+            except Exception:  # alert visibility must not block reconciliation
+                pass
             print(f"could not reconcile {bead['id']} ({exc}); claim retained", file=sys.stderr)
 
 
@@ -1113,23 +1572,30 @@ def dispatch(token, key, bot, max_spawn, dry_run, used=None):
     code here. A claim that cannot be turned into a running worker is handed back
     immediately rather than left in_progress with nothing working it.
     """
+    used = provider_usage() if used is None else used
+    exclude = usage.unavailable_tiers(used) + ["tier:claude", "tier:codex", "tier:local-coder", STUCK_LABEL]
     if dry_run:
         # Read-only: claiming here would leave beads in_progress with no worker
         # behind them, which is the opposite of what a dry run is for.
-        candidates = beads.ready()[:max_spawn]
+        candidates = beads.ready()
+        admitted = 0
         for bead in candidates:
             metadata = bead.get("metadata") or {}
-            print(f"  {metadata.get('repo')}#{metadata.get('issue')}: would spawn")
-        return len(candidates)
+            if any(label in exclude for label in bead.get("labels") or []):
+                print(f"  {metadata.get('repo')}#{metadata.get('issue')}: held by capacity/policy gate")
+            elif admitted < max_spawn:
+                print(f"  {metadata.get('repo')}#{metadata.get('issue')}: would spawn")
+                admitted += 1
+        return admitted
 
     # Capacity is decided before claiming, never after: an issue whose tier has
     # no window left is simply not claimable this scan, so there is no claim to
     # unwind and it becomes claimable again when the window resets.
-    used = provider_usage() if used is None else used
     # A stuck bead has failed at every tier its project allows. Re-claiming it
     # is a treadmill that burns a GPU and never finishes, so it leaves the queue
     # until a human intervenes.
-    exclude = usage.unavailable_tiers(used) + [STUCK_LABEL]
+    # Exclude old persisted labels until sync rewrites them.  This closes the
+    # migration window where a legacy provider label bypasses frontier capacity.
     if exclude:
         print(f"  no capacity for {', '.join(exclude)}; excluded from this scan")
 
@@ -1168,9 +1634,15 @@ def dispatch(token, key, bot, max_spawn, dry_run, used=None):
                 repo, issue, bot, token, key, False, base=settings["integration_branch"],
                 tier=current_tier(bead), used=used,
                 on_worker=lambda name, bead_id=bead["id"]: beads.set_metadata(
-                    bead_id, worker_container=name))
+                    bead_id, worker_container=name),
+                view={"repo": repo, "issue": number, "title": issue.get("title", ""),
+                      "bead": bead["id"], "attempt": "normal"})
         except ScanTimeout:
             raise
+        except native_canvas.AmbiguousLaunch as exc:
+            view_registry.record_alert(f"{repo}#{number}: {exc}; claim and candidate retained")
+            print(f"  {repo}#{number}: {exc}; claim retained", file=sys.stderr)
+            break
         except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
             beads.reopen(bead["id"])
             print(f"  {repo}#{number}: launch failed ({exc}); bead reopened", file=sys.stderr)
@@ -1258,6 +1730,142 @@ def blockers(repo, number, token):
     return [dep["number"] for dep in found]
 
 
+def project_issue_health(repos, token):
+    """Mirror controller stalls onto Gitea, where the owner sees the queue.
+
+    Only our two health labels are touched. A failed API call is retried on the
+    next scan; it must not prevent other tickets from progressing.
+    """
+    tracked = [bead for bead in beads.list_all()
+               if (bead.get("metadata") or {}).get("repo") in repos
+               and bead.get("status") != "closed"]
+    by_issue = {(b["metadata"]["repo"], int(b["metadata"]["issue"])): b
+                for b in tracked if (b.get("metadata") or {}).get("issue")}
+    stuck = {ref for ref, bead in by_issue.items()
+             if (bead.get("metadata") or {}).get("phase") in
+             {PHASE_STUCK, PHASE_QUIESCENCE_BLOCKED}
+             or STUCK_LABEL in (bead.get("labels") or [])}
+    label_ids = {}
+    for repo in repos:
+        label_ids[repo] = {label["name"]: label["id"] for label in
+                           (gitea(f"/repos/{repo}/labels?limit=100", token) or [])}
+    for (repo, number), bead in by_issue.items():
+        try:
+            issue = gitea(f"/repos/{repo}/issues/{number}", token)
+            if issue.get("state") != "open":
+                continue
+            current = {label["name"] for label in issue.get("labels") or []}
+            required = {STUCK_LABEL} if (repo, number) in stuck else set()
+            if not required:
+                # A dependency is blocked when any tracked upstream issue is
+                # stuck, even through another waiting prerequisite.
+                seen = {number}
+                pending = list(blockers(repo, number, token))
+                while pending:
+                    upstream = int(pending.pop())
+                    if upstream in seen:
+                        continue
+                    seen.add(upstream)
+                    if (repo, upstream) in stuck:
+                        required.add("agent-blocked")
+                        break
+                    if (repo, upstream) in by_issue:
+                        pending.extend(blockers(repo, upstream, token))
+            for name in HEALTH_LABELS:
+                label_id = label_ids[repo].get(name)
+                if label_id is None:
+                    raise RuntimeError(f"missing fleet health label {name} in {repo}")
+                path = f"/repos/{repo}/issues/{number}/labels"
+                if name in required and name not in current:
+                    gitea(path, token, "POST", {"labels": [label_id]})
+                elif name not in required and name in current:
+                    gitea(f"{path}/{label_id}", token, "DELETE")
+            if STUCK_LABEL in required:
+                project_stall_notice(repo, number, bead, token)
+            elif (bead.get("metadata") or {}).get("health_comment_id"):
+                clear_stall_notice(repo, bead, token)
+        except Exception as exc:  # noqa: BLE001 - retry next scan
+            print(f"  {repo}#{number}: health projection failed ({one_line(exc, token)})",
+                  file=sys.stderr)
+
+
+def project_stall_notice(repo, number, bead, token):
+    """Keep one crash-safe, updatable issue comment for a stalled ticket."""
+    metadata = bead.get("metadata") or {}
+    marker = f"[fleet-health:{bead['id']}]"
+    reason = (metadata.get("quiescence_reason") or metadata.get("conflict_wait_reason")
+              or metadata.get("stuck_reason")
+              or metadata.get("repair_stuck_reason") or "controller intervention required")
+    conversation = metadata.get("conversation_id")
+    if conversation and native_canvas.is_native(metadata.get("worker_container") or ""):
+        conversation = native_canvas.conversation_id(metadata["worker_container"])
+    canvas_base = os.environ.get("FLEET_CANVAS_PUBLIC_URL", native_canvas.CANVAS_URL).rstrip("/")
+    canvas_link = (f"\nCanvas conversation: {canvas_base}/canvas/conversations/{conversation}"
+                   if conversation else "")
+    first_seen = metadata.get("quiescence_first_seen")
+    since = (f"\nFirst detected: {datetime.fromtimestamp(float(first_seen), timezone.utc).isoformat()}"
+             if first_seen else "")
+    action = ("Do not restart this shared-Canvas ticket until its tool processes are proven "
+              "drained or fenced; inspect the retained candidate before release."
+              if metadata.get("phase") == PHASE_QUIESCENCE_BLOCKED else
+              "Controller will attempt bounded repair; intervene if that repair is exhausted.")
+    body = (f"{marker}\nFleet status: **stalled** — {reason}.{since}{canvas_link}\n"
+            f"Required action: {action}")
+    comment_id = metadata.get("health_comment_id")
+    if comment_id:
+        existing = gitea(f"/repos/{repo}/issues/comments/{comment_id}", token)
+        if existing.get("body") != body:
+            gitea(f"/repos/{repo}/issues/comments/{comment_id}", token, "PATCH", {"body": body})
+        return
+    seen = set()
+    for page in range(1, MAX_COMMENT_PAGES + 1):
+        comments = gitea(f"/repos/{repo}/issues/{number}/comments?limit=50&page={page}", token) or []
+        fresh = [comment for comment in comments
+                 if (comment.get("id"), comment.get("body")) not in seen]
+        found = next((comment for comment in fresh if marker in (comment.get("body") or "")), None)
+        if found:
+            comment_id = found["id"]
+            if found.get("body") != body:
+                gitea(f"/repos/{repo}/issues/comments/{comment_id}", token, "PATCH", {"body": body})
+            break
+        if len(comments) < 50:
+            created = gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
+                             {"body": body})
+            comment_id = created["id"]
+            break
+        if not fresh:
+            # This Gitea deployment may repeat page one for every page. A
+            # prior POST whose metadata write crashed can be hidden beyond
+            # those 50 comments, so absence is not proven. Try a larger
+            # bounded read for the marker, but never POST on incomplete data.
+            expanded = gitea(f"/repos/{repo}/issues/{number}/comments?limit=1000&page=1",
+                              token) or []
+            found = next((comment for comment in expanded
+                          if marker in (comment.get("body") or "")), None)
+            if found:
+                comment_id = found["id"]
+                if found.get("body") != body:
+                    gitea(f"/repos/{repo}/issues/comments/{comment_id}", token, "PATCH",
+                          {"body": body})
+                break
+            raise RuntimeError("Gitea repeated a full comment page; notice absence unproven")
+        seen.update((comment.get("id"), comment.get("body")) for comment in fresh)
+    else:
+        # A server returning 20 distinct full pages may hide an older notice;
+        # never create a second one without proving that it is absent.
+        raise RuntimeError("health comment search exceeded bounded Gitea pages")
+    beads.set_metadata(bead["id"], health_comment_id=comment_id)
+
+
+def clear_stall_notice(repo, bead, token):
+    """Retain the audit marker but make a recovered ticket visibly healthy."""
+    comment_id = bead["metadata"]["health_comment_id"]
+    body = f"[fleet-health:{bead['id']}]\nFleet status: **recovered**."
+    existing = gitea(f"/repos/{repo}/issues/comments/{comment_id}", token)
+    if existing.get("body") != body:
+        gitea(f"/repos/{repo}/issues/comments/{comment_id}", token, "PATCH", {"body": body})
+
+
 
 def prune_automation_workspaces(keep=None):
     """Delete the workspaces left by earlier automation runs.
@@ -1338,14 +1946,35 @@ def record_ci_fix_attempt(repo, number, token):
     )
 
 
+_PHASE_START_CACHE = {}
+
+
 def set_phase(bead, phase, **fields):
     """Persist controller lifecycle facts without replacing legacy metadata."""
+    metadata = bead.get("metadata") or {}
+    cached = _PHASE_START_CACHE.get(bead["id"])
+    if cached and cached[0] is bead and cached[1] == phase:
+        started = cached[2]
+    elif metadata.get("phase") == phase:
+        started = metadata.get("phase_started_at")
+    else:
+        started = datetime.now(timezone.utc).isoformat()
+    _PHASE_START_CACHE[bead["id"]] = (bead, phase, started)
+    if started:
+        fields.setdefault("phase_started_at", started)
     beads.set_metadata(bead["id"], phase=phase, **fields)
 
 
 def pull_issue_number(pull):
-    """The Bead is keyed by the issue a pull closes, never its PR number."""
-    found = ISSUE_REF.search(pull.get("body") or "")
+    """Resolve the issue from the controlled branch or the PR closing text."""
+    branch = re.fullmatch(r"fix/issue-(\d+)", (pull.get("head") or {}).get("ref") or "")
+    closing = re.search(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b",
+                        pull.get("body") or "", re.IGNORECASE)
+    if branch and closing and branch.group(1) != closing.group(1):
+        return None
+    if branch:
+        return int(branch.group(1))
+    found = closing or ISSUE_REF.search(pull.get("body") or "")
     return int(found.group(1)) if found else None
 
 
@@ -1357,8 +1986,12 @@ def ci_phase_allows_retry(bead, pull):
     candidate, rather than a stale head, is what failed.
     """
     metadata = bead.get("metadata") or {}
+    if retained_repair_owns(metadata):
+        return False
     phase = metadata.get("phase")
-    if phase in {PHASE_CI_RUNNING, PHASE_VERIFYING, PHASE_STUCK}:
+    if phase in {PHASE_CI_RUNNING, PHASE_VERIFYING, PHASE_STUCK,
+                 PHASE_CONFLICT_PREPARING, PHASE_CONFLICT_RUNNING, PHASE_CONFLICT_VERIFYING,
+                 PHASE_QUIESCENCE_PENDING, PHASE_QUIESCENCE_BLOCKED}:
         return False
     if phase == PHASE_AWAITING_CI:
         return metadata.get("candidate_commit") == (pull.get("head") or {}).get("sha")
@@ -1456,6 +2089,42 @@ def mark_repair_stuck(bead, token, reason):
     print(f"  {metadata['repo']}#{metadata['issue']}: retained repair stuck ({reason})")
 
 
+def queue_retained_repair(bead, token, reason):
+    """Count a failed candidate once and retain it for an in-place tiered repair."""
+    metadata = bead.get("metadata") or {}
+    conversation = metadata.get(active_conversation_key(metadata))
+    tier = (metadata.get("repair_tier") if metadata.get("attempt_kind") == "repair"
+            else metadata.get("worker_tier") if metadata.get("attempt_kind") == "normal"
+            else metadata.get("ci_attempt_tier")) or current_tier(bead)
+    count_key = attempts_key(tier)
+    attempts = int(metadata.get(count_key) or 0)
+    if metadata.get("retained_failure_for") != conversation:
+        attempts += 1
+    set_phase(bead, "verification-failed", recovery_result=reason[-2000:],
+              retained_failure_for=conversation, **{count_key: attempts})
+    updated = {**bead, "metadata": {**metadata, "phase": "verification-failed",
+                                      "recovery_result": reason[-2000:], count_key: attempts}}
+    advance_retained_tier(updated, token)
+
+
+def advance_retained_tier(bead, token):
+    """Replay an interrupted promotion before launching another repair."""
+    metadata = bead.get("metadata") or {}
+    tier = current_tier(bead)
+    attempts = int(metadata.get(attempts_key(tier)) or 0)
+    if attempts < MAX_ATTEMPTS_PER_TIER:
+        return False
+    settings = project_settings(metadata["repo"], token)
+    promoted = next_tier(tier, settings["ladder"])
+    if promoted:
+        beads.set_labels(bead["id"], [f"tier:{promoted}"])
+        print(f"  {metadata['repo']}#{metadata['issue']}: retained repair escalated {tier} -> {promoted}")
+    else:
+        reason = metadata.get("recovery_result") or "verification failed"
+        mark_repair_stuck(bead, token, f"{tier} exhausted after {attempts} attempts: {reason[-1000:]}")
+    return True
+
+
 def finalize_terminal_candidate(bead, token, key):
     """Finalize either worker kind exactly once; return whether it was handled.
 
@@ -1467,14 +2136,15 @@ def finalize_terminal_candidate(bead, token, key):
     if bead.get("status") != "in_progress" or metadata.get("phase") not in {
             PHASE_RUNNING, PHASE_CI_RUNNING, PHASE_VERIFYING, "worker-failed", "ci-failed"}:
         return False
-    ci = metadata.get("attempt_kind") == "ci"
-    normal = metadata.get("attempt_kind") == "normal"
+    origin_kind = (metadata.get("repair_origin_kind") if metadata.get("attempt_kind") == "repair"
+                   else metadata.get("attempt_kind"))
+    ci = origin_kind == "ci"
+    normal = origin_kind == "normal"
     if not (ci or normal):
         return False
     # A retained candidate remains a normal attempt, but its replacement worker
     # has its own durable conversation handle.
-    conversation_key = ("repair_conversation_id" if metadata.get("repair_conversation_id")
-                        else "ci_conversation_id" if ci else "conversation_id")
+    conversation_key = active_conversation_key(metadata)
     conversation = metadata.get(conversation_key)
     workspace = metadata.get("candidate_workspace")
     branch = metadata.get("candidate_branch")
@@ -1484,10 +2154,11 @@ def finalize_terminal_candidate(bead, token, key):
     if not worker:
         print(f"could not finalize {bead['id']}: isolated worker metadata is incomplete", file=sys.stderr)
         return False
-    status = isolation.terminal_status(worker)
+    status = worker_terminal_status(worker)
     if not status:
         return True
     stop_and_revoke(bead, worker)
+    isolation.reclaim_candidate(workspace)
     try:
         discovered = ingest_discoveries(workspace, metadata["repo"], token)
         if discovered:
@@ -1503,24 +2174,18 @@ def finalize_terminal_candidate(bead, token, key):
             # An unchanged normal worker has no candidate state to preserve.
             # Return it via a durable retry transition; changed-but-invalid
             # candidates still take the retained-candidate path below.
-            if normal and metadata.get("phase") == PHASE_RUNNING and Path(workspace).is_dir():
+            if (metadata.get("attempt_kind") == "normal"
+                    and metadata.get("phase") == PHASE_RUNNING and Path(workspace).is_dir()):
                 return requeue_unchanged_normal_worker(bead, token)
-            set_phase(bead, "verification-failed", recovery_result="no candidate")
+            queue_retained_repair(bead, token, "no candidate")
             return True
-        if candidate.detail.startswith("git diff --check failed"):
-            if metadata.get("repair_conversation_id"):
-                mark_repair_stuck(bead, token, candidate.detail if candidate else "no candidate")
-                return True
-            set_phase(bead, "verification-failed", recovery_result=(candidate.detail if candidate else "no candidate")[-2000:])
+        if recovery.publication_rejected(candidate):
+            queue_retained_repair(bead, token, candidate.detail)
             return True
         set_phase(bead, PHASE_VERIFYING, candidate_head=candidate.head)
         verification = recovery.verify(candidate, project_settings(metadata["repo"], token)["verify_command"])
         if not verification.passed:
-            if metadata.get("repair_conversation_id"):
-                mark_repair_stuck(bead, token, verification.detail[-2000:])
-                return True
-            set_phase(bead, "ci-failed" if ci else "worker-failed",
-                      recovery_result=verification.detail[-2000:])
+            queue_retained_repair(bead, token, verification.detail)
             # A controller failure must never discard the only candidate by
             # reopening and preparing the same workspace for another worker.
             return True
@@ -1542,16 +2207,120 @@ def finalize_terminal_candidate(bead, token, key):
         print(f"  {metadata['repo']}#{metadata['issue']}: verified and published {commit[:12]}")
         return True
     except Exception as exc:  # noqa: BLE001 - candidate metadata permits safe replay
+        detail = str(exc).replace(token, "[redacted]")[-2000:]
         set_phase(bead, PHASE_CI_RUNNING if ci else PHASE_RUNNING,
-                  recovery_result=str(exc).replace(token, "[redacted]")[-2000:])
-        print(f"could not finalize {bead['id']} ({str(exc).replace(token, '[redacted]')})", file=sys.stderr)
+                  recovery_result=detail)
+        try:
+            view_registry.record_alert(f"Could not publish {metadata['repo']}#{metadata['issue']}: {detail}")
+        except Exception:
+            pass  # Visibility failure must not discard the retained candidate.
+        print(f"could not finalize {bead['id']} ({detail})", file=sys.stderr)
         return True
+
+
+def finalize_conflict_candidate(bead, token):
+    """Verify and non-force push a two-parent repair onto the same PR branch."""
+    metadata = bead.get("metadata") or {}
+    if metadata.get("phase") not in {PHASE_CONFLICT_RUNNING, PHASE_CONFLICT_VERIFYING}:
+        return False
+    repo, number = metadata["repo"], metadata["issue"]
+    branch, head, base = (metadata.get(name) for name in
+                          ("candidate_branch", "conflict_head_sha", "conflict_base_sha"))
+    workspace = metadata.get("candidate_workspace")
+    if not all((branch, head, base, workspace, metadata.get("conflict_pr"))):
+        mark_repair_stuck(bead, token, "conflict repair lost its exact PR identity or checkout")
+        return True
+    try:
+        worker = isolation.from_metadata(metadata, "conflict_conversation_id")
+        if metadata["phase"] == PHASE_CONFLICT_RUNNING:
+            if not worker:
+                mark_repair_stuck(bead, token, "conflict worker identity is incomplete")
+                return True
+            status = worker_terminal_status(worker)
+            if not status:
+                return True
+            if status != "FINISHED":
+                # Native ERROR/PAUSED is quarantined by reconcile; no candidate
+                # import is permitted from an unfenced shared Canvas process.
+                return True
+            stop_and_revoke(bead, worker)
+            isolation.reclaim_candidate(workspace)
+            trusted = Path(workspace).with_name(Path(workspace).name + "-controller")
+            candidate = recovery.import_candidate(workspace, trusted, repo_url(repo), branch,
+                                                  token=token, starting_sha=head)
+            if not candidate or recovery.publication_rejected(candidate):
+                mark_repair_stuck(bead, token, "conflict worker left no valid resolution")
+                return True
+            verification = recovery.verify(candidate, project_settings(repo, token)["verify_command"])
+            if not verification.passed:
+                mark_repair_stuck(bead, token, "conflict resolution failed verification: "
+                                  + verification.detail[-1200:])
+                return True
+            commit = recovery.commit_conflict(candidate, head, base,
+                                              f"Resolve integration conflict for issue {number}")
+            set_phase(bead, PHASE_CONFLICT_VERIFYING, candidate_commit=commit,
+                      conflict_trusted_workspace=str(trusted), publication_state="conflict-committed")
+            metadata = {**metadata, "candidate_commit": commit,
+                        "conflict_trusted_workspace": str(trusted)}
+        commit = metadata["candidate_commit"]
+        pr = gitea(f"/repos/{repo}/pulls/{metadata['conflict_pr']}", token)
+        current_head = (pr.get("head") or {}).get("sha")
+        current_base = (pr.get("base") or {}).get("sha")
+        if current_head == commit:
+            set_phase(bead, PHASE_AWAITING_CI, publication_state="conflict-pushed")
+            if STUCK_LABEL in (bead.get("labels") or []):
+                beads.set_labels(bead["id"], [label for label in bead["labels"]
+                                               if label != STUCK_LABEL])
+            return True
+        if current_head != head or current_base != base:
+            mark_repair_stuck(bead, token, "PR head or integration base moved during conflict repair")
+            return True
+        trusted = Path(metadata["conflict_trusted_workspace"])
+        if not trusted.is_dir():
+            mark_repair_stuck(bead, token, "committed conflict checkout missing before publication")
+            return True
+        if recovery._git(trusted, "rev-parse", "HEAD").stdout.strip() != commit:
+            mark_repair_stuck(bead, token, "committed conflict checkout changed before publication")
+            return True
+        recovery.push(trusted, branch, token=token)
+        set_phase(bead, PHASE_AWAITING_CI, publication_state="conflict-pushed")
+        if STUCK_LABEL in (bead.get("labels") or []):
+            beads.set_labels(bead["id"], [label for label in bead["labels"]
+                                           if label != STUCK_LABEL])
+        print(f"  {repo}#{number}: resolved PR #{metadata['conflict_pr']} with merge {commit[:12]}")
+    except Exception as exc:  # noqa: BLE001 - retained commit can replay next scan
+        detail = one_line(exc, token)
+        failures = int(metadata.get("conflict_finalize_failures") or 0) + 1
+        beads.set_metadata(bead["id"], conflict_finalize_failures=failures,
+                           stuck_reason=f"conflict finalization retrying: {detail}")
+        if failures >= 3 and STUCK_LABEL not in (bead.get("labels") or []):
+            beads.set_labels(bead["id"], [*(bead.get("labels") or []), STUCK_LABEL])
+        print(f"  {repo}#{number}: conflict finalization deferred ({detail}); "
+              f"retry {failures}", file=sys.stderr)
+    return True
 
 
 def recover_ci_candidates(token, key):
     for bead in beads.list_all():
         metadata = bead.get("metadata") or {}
         if bead.get("status") != "in_progress":
+            continue
+        if metadata.get("phase") == PHASE_CONFLICT_PREPARING:
+            name = metadata.get("worker_container") or ""
+            if native_canvas.is_native(name):
+                worker = isolation.Worker(name, native_canvas.CANVAS_URL, "native",
+                                          native_canvas.conversation_id(name))
+                # A POST may have launched an agent despite the missing reply.
+                # Treat it like any other unproven shared-Canvas execution.
+                quarantine_native_worker(bead, worker, None, token, key)
+            else:
+                if name:
+                    stop_and_revoke(bead, launched_container(name))
+                mark_repair_stuck(bead, token,
+                                  "conflict launch interrupted before conversation ID persisted")
+            continue
+        if metadata.get("phase") in {PHASE_CONFLICT_RUNNING, PHASE_CONFLICT_VERIFYING}:
+            finalize_conflict_candidate(bead, token)
             continue
         if metadata.get("phase") == PHASE_REPAIR_PREPARING:
             # Canvas creation has no documented idempotency key. Replaying an
@@ -1564,7 +2333,10 @@ def recover_ci_candidates(token, key):
         if metadata.get("phase") == PHASE_REPAIR_PREPARED:
             mark_repair_stuck(bead, token, "legacy Canvas repair cannot be resumed as an isolated worker")
             continue
-        if bead.get("status") == "in_progress" and metadata.get("phase") == "verification-failed":
+        if metadata.get("phase") in {"worker-failed", "ci-failed"}:
+            queue_retained_repair(bead, token, metadata.get("recovery_result") or "verification failed")
+            continue
+        if metadata.get("phase") == "verification-failed":
             repair_retained_candidate(bead, token, key)
             continue
         finalize_terminal_candidate(bead, token, key)
@@ -1577,21 +2349,32 @@ def repair_retained_candidate(bead, token, key):
     """
     metadata = bead.get("metadata") or {}
     workspace = metadata.get("candidate_workspace")
-    if not workspace or metadata.get("repair_conversation_id"):
+    if metadata.get("phase") != "verification-failed" or not workspace:
+        return
+    if advance_retained_tier(bead, token):
         return
     settings = project_settings(metadata["repo"], token)
+    issue = prepare_retained_repair(bead, token)
+    if issue is None:
+        return
     prompt = f"""Repair the retained candidate for issue #{metadata['issue']}.
-Work only in {workspace}; do not clone, commit, push, alter remotes, or open a PR.
+Original issue: {issue.get('title', metadata.get('issue_title', ''))}
+{issue.get('body', '')}
+Work only in /workspace; do not clone, commit, push, alter remotes, or open a PR.
 Controller verification failed with:
 {metadata.get('recovery_result', '')[-2000:]}
-Fix that exact defect, then run: {settings['verify_command']}
+Fix the verification defect AND satisfy the original issue requirements, then run: {settings['verify_command']}
 Report the result. The controller will verify and publish the existing candidate."""
     # Resolve frontier exactly as spawn does: a worker launches as one provider.
-    tier = current_tier(bead)
+    logical_tier = current_tier(bead)
+    tier = logical_tier
     used = None
     if tier == "frontier":
         used = provider_usage()
-        tier = usage.choose_provider(used) or "local"
+        tier = usage.choose_provider(used)
+        if tier is None:
+            print(f"  {metadata['repo']}#{metadata['issue']}: retained repair blocked; frontier usage unavailable")
+            return None
     launched, names = [], []
 
     def preparing():
@@ -1599,13 +2382,20 @@ Report the result. The controller will verify and publish the existing candidate
         # The container name is recorded in the same write, before it starts.
         set_phase(bead, PHASE_REPAIR_PREPARING,
                   repair_attempts=int(metadata.get("repair_attempts") or 0) + 1,
-                  publication_state="repair-preparing",
+                  publication_state="repair-preparing", attempt_kind="repair",
+                  repair_origin_kind=(metadata.get("repair_origin_kind")
+                                      if metadata.get("attempt_kind") == "repair"
+                                      else metadata.get("attempt_kind")),
+                  repair_tier=logical_tier,
                   **({"worker_container": names[-1]} if names else {}))
         launched.append(True)
 
     try:
         worker = start_isolated(workspace, prompt, tier, used, 40, settings, on_launch=preparing,
-                                on_worker=names.append)
+                                on_worker=names.append,
+                                view={"repo": metadata["repo"], "issue": metadata["issue"],
+                                      "title": metadata.get("issue_title", ""),
+                                      "bead": bead["id"], "attempt": "repair"})
     except Exception as exc:  # noqa: BLE001 - one repair must not abort the scan
         if launched:
             # The worker may have been half-started: leave PREPARING for the
@@ -1618,8 +2408,24 @@ Report the result. The controller will verify and publish the existing candidate
                   f"({one_line(exc, token)}); will retry", file=sys.stderr)
         return
     set_phase(bead, PHASE_REPAIR_PREPARED, original_conversation_id=metadata.get("conversation_id"),
+              attempt_kind="repair", repair_tier=logical_tier,
+              repair_origin_kind=(metadata.get("repair_origin_kind")
+                                  if metadata.get("attempt_kind") == "repair"
+                                  else metadata.get("attempt_kind")),
               **isolation.metadata(worker, "repair_conversation_id"), publication_state="repair-prepared")
     set_phase(bead, PHASE_RUNNING, publication_state="repair-running")
+
+
+def prepare_retained_repair(bead, token):
+    """Check retained checkout and expose it to the unprivileged isolated UID."""
+    metadata = bead.get("metadata") or {}
+    workspace = Path(metadata["candidate_workspace"])
+    if not workspace.is_dir():
+        mark_repair_stuck(bead, token, "retained candidate workspace is missing")
+        return None
+    issue = gitea(f"/repos/{metadata['repo']}/issues/{metadata['issue']}", token)
+    isolation.make_worker_writable(workspace)
+    return issue
 
 
 def failing_bot_prs(repo, bot, token):
@@ -1684,6 +2490,11 @@ Issue body:
    Read the modules you are about to build on before you use them. Another agent
    wrote them and its assumptions are not yours: check how a store is loaded and
    saved before calling it, rather than inferring a contract from method names.
+3. Keep this issue's requested deliverable as your task throughout. Within your
+first 20 tool actions, add an issue-specific failing test and begin the smallest
+production edit. Do not repeatedly rediscover the same files or treat reading
+the spec as the deliverable. If an essential contract is unavailable, report
+the exact blocker and finish instead of consuming the iteration budget.
 5. Make the change the issue asks for, and add the tests it asks for.
 6. Run the project's own verification command: {verify_command}
    All tests must pass. Fix and re-run until they do.
@@ -1696,7 +2507,7 @@ Write only inside {workdir}. Do not modify anything else.
 
 
 def spawn_ci_fix(repo, pr, status, bot, token, key, dry_run, *, tier="local", attempt=0,
-                 used=None, on_launch=None, on_worker=None):
+                 used=None, on_launch=None, on_worker=None, view=None):
     number = pr["number"]
     branch = (pr.get("head") or {}).get("ref", "")
     base = (pr.get("base") or {}).get("ref", "master")
@@ -1725,7 +2536,7 @@ def spawn_ci_fix(repo, pr, status, bot, token, key, dry_run, *, tier="local", at
     )
     settings = project_settings(repo, token)
     return (start_isolated(workdir, prompt, resolved_tier, used, CI_FIX_MAX_ITERATIONS, settings,
-                           on_launch=on_launch, on_worker=on_worker),
+                           on_launch=on_launch, on_worker=on_worker, view=view),
             workdir, starting_sha)
 
 
@@ -1820,7 +2631,7 @@ def agent_settings(tier, used=None):
     return {
         "agent_kind": "openhands",
         "agent": "CodeActAgent",
-        "llm": {"model": CODER_MODEL if tier == "local-coder" else MODEL,
+        "llm": {"model": MODEL,
                 "base_url": LLM_BASE_URL, "api_key": "headroom-local"},
         # Condense on tokens. The default triggers only at 240 events, which
         # never happens before ollama's 32K window is blown and the request
@@ -1831,7 +2642,7 @@ def agent_settings(tier, used=None):
 
 
 def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local", used=None,
-          on_worker=None):
+          on_worker=None, view=None):
     number = issue["number"]
     workdir = str(WORKSPACE_ROOT / f"{repo.replace('/', '-')}-issue-{number}")
     base = base or gitea(f"/repos/{repo}", token)["default_branch"]
@@ -1880,14 +2691,17 @@ def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local", used=N
     # the proxy environment must agree on which vendor is being called.
     resolved_tier = tier
     if resolved_tier == "frontier":
-        resolved_tier = usage.choose_provider(used or {}) or "local"
+        resolved_tier = usage.choose_provider(used or {})
+        if resolved_tier is None:
+            raise RuntimeError("frontier usage unavailable")
     # Spending an unmeasured provider's one blind run is what produces its first
     # usage figure. Record it here, where a worker is actually about to run, so
     # a scan that merely considered the provider does not burn the allowance.
     if resolved_tier in usage.PROVIDERS and (used or {}).get(resolved_tier) is None:
         # Direct polling has no blind-run bootstrap.
         pass
-    return (start_isolated(workdir, prompt, resolved_tier, used, 100, settings, on_worker=on_worker),
+    return (start_isolated(workdir, prompt, resolved_tier, used, 100, settings, on_worker=on_worker,
+                           view=view),
             workdir, starting_sha)
 
 
@@ -1905,7 +2719,7 @@ def remediate_ci_failures(repos, bot, token, key, dry_run, max_spawn, used):
                 continue
             metadata = bead.get("metadata") or {}
             phase_name = metadata.get("phase")
-            if phase_name in {PHASE_CI_RUNNING, PHASE_VERIFYING}:
+            if phase_name in {PHASE_CI_RUNNING, PHASE_VERIFYING, "ci-preparing"}:
                 print(f"  {repo}#{issue_number}: CI repair already {phase_name}")
                 continue
             if phase_name == PHASE_AWAITING_CI:
@@ -1935,13 +2749,33 @@ def remediate_ci_failures(repos, bot, token, key, dry_run, max_spawn, used):
             # The attempt marker is posted once the launch is certain (after any
             # broker grant), so a refused launch does not consume a CI attempt.
             record = None if dry_run else (lambda: record_ci_fix_attempt(repo, pr_number, token))
-            name_worker = None if dry_run else (
-                lambda name, bead_id=bead["id"]: beads.set_metadata(bead_id, worker_container=name))
+            launch_recorded = [False]
+
+            def name_worker(name, bead_id=bead["id"]):
+                beads.set_metadata(
+                    bead_id, worker_container=name, phase="ci-preparing",
+                    candidate_workspace=str(WORKSPACE_ROOT / f"{repo.replace('/', '-')}-pr-{pr_number}-cifix-{attempts + 1}"),
+                    candidate_branch=(pr.get("head") or {}).get("ref", ""),
+                    destination_branch=(pr.get("base") or {}).get("ref", ""),
+                )
+                launch_recorded[0] = True
             try:
                 spawned_fix = spawn_ci_fix(repo, pr, status, bot, token, key, dry_run,
                                            tier=tier, attempt=attempts + 1, used=used,
-                                           on_launch=record, on_worker=name_worker)
+                                      on_launch=record, on_worker=None if dry_run else name_worker,
+                                           view=None if dry_run else {
+                                               "repo": repo, "issue": issue_number,
+                                               "title": metadata.get("issue_title", ""),
+                                               "bead": bead["id"], "attempt": "ci"})
+            except native_canvas.AmbiguousLaunch as exc:
+                view_registry.record_alert(
+                    f"{repo}#{issue_number}: CI repair launch uncertain: {exc}; claim retained")
+                print(f"  {repo}#{issue_number}: CI repair launch uncertain ({exc}); claim retained",
+                      file=sys.stderr)
+                continue
             except Exception as exc:  # noqa: BLE001 - one PR must not stop the scan
+                if launch_recorded[0]:
+                    beads.set_metadata(bead["id"], phase="ci-failed", worker_container="")
                 print(f"  {repo}#{issue_number}: CI repair launch failed ({one_line(exc, token)})",
                       file=sys.stderr)
                 continue
@@ -1952,6 +2786,7 @@ def remediate_ci_failures(repos, bot, token, key, dry_run, max_spawn, used):
                           candidate_branch=(pr.get("head") or {}).get("ref", ""),
                           destination_branch=(pr.get("base") or {}).get("ref", ""),
                           ci_attempts=attempts + 1, ci_tier=tier,
+                          ci_attempt_tier=current_tier(bead),
                           attempt_kind="ci",
                           publication_state="prepared")
                 set_phase(bead, PHASE_CI_RUNNING, publication_state="running")
@@ -2014,12 +2849,19 @@ def _main():
     # back anything whose worker died, before new work is claimed.
     if not args.dry_run:
         phase("sync")
+        sync_all_safely(repos, token)
+        # Include tickets enrolled by this scan before projecting health.
         for repo in sorted(enrolled_repos() & set(repos)):
             try:
                 ensure_tier_labels(repo, token)
             except Exception as exc:  # labels are useful but must not halt a scan
                 print(f"  {repo}: could not ensure tier labels ({exc})", file=sys.stderr)
-        sync_all_safely(repos, token)
+        phase("enrollment-preflight")
+        preflight_enrolled_repos(set(repos), token)
+        # A merge may have happened outside this controller. Settle it before
+        # considering any retained candidate for publication again.
+        phase("merged-reconcile")
+        reconcile_known_merges(repos, bot, token)
         phase("reconcile")
         reconcile(token, key)
         recover_ci_candidates(token, key)
@@ -2037,16 +2879,21 @@ def _main():
             try:
                 settings = project_settings(repo, token)
                 ensure_integration_branch(repo, settings["integration_branch"], token)
-                reconcile_merged_pulls(repo, settings["integration_branch"], bot, token)
                 merge_ready_pulls(repo, settings["integration_branch"], bot, token)
             except Exception as exc:  # noqa: BLE001 - one repo must not stop the scan
                 print(f"  {repo}: integration phase failed ({exc})", file=sys.stderr)
 
     spawned = 0
-
-    phase("ci-remediation")
     used = provider_usage()
-    spawned += remediate_ci_failures(repos, bot, token, key, args.dry_run, args.max_spawn, used)
+    if not args.dry_run:
+        phase("conflict-recovery")
+        spawned += recover_merge_conflicts(sorted(enrolled_repos() & set(repos)), bot,
+                                           token, args.max_spawn, used)
+        phase("issue-health")
+        project_issue_health(sorted(enrolled_repos() & set(repos)), token)
+    phase("ci-remediation")
+    spawned += remediate_ci_failures(repos, bot, token, key, args.dry_run,
+                                    args.max_spawn - spawned, used)
 
     # Dependency ordering lives in the queue, not here: bd only returns a bead
     # whose blockers are all closed, and claims it in the same transaction.
@@ -2078,6 +2925,8 @@ def _main():
     print(f"spawned {spawned} agent(s)")
     # Non-zero so a broken queue is visible to anything that checks, rather than
     # reading as a quiet scan that found nothing to do.
+    if not args.dry_run and not queue_failed:
+        (STATE_DIR / SCAN_HEARTBEAT).touch()
     return 1 if queue_failed else 0
 
 

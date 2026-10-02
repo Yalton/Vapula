@@ -152,7 +152,7 @@ class TierLabelTests(unittest.TestCase):
         sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:claude"])],
                        lambda n: [], existing=existing)
 
-        self.assertEqual(self.labelled, [("bead-1", ["tier:claude"])])
+        self.assertEqual(self.labelled, [("bead-1", ["tier:frontier"])])
 
     def test_a_bead_escalation_has_already_moved_is_never_dragged_back(self):
         """Escalation owns the tier once it has set one. Re-reading Gitea every

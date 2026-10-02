@@ -1,0 +1,11 @@
+[Unit]
+Description=Check fleet health independently of scanner
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=agent-fleet-watchdog.service
+
+[Install]
+WantedBy=timers.target

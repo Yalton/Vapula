@@ -78,6 +78,11 @@ class DeployTests(unittest.TestCase):
         timer = self.index(log, "enable --now agent-fleet-scan.timer")
         self.assertLess(build, broker)
         self.assertLess(broker, timer)
+        self.assertIn("python3 -m fleet.image_smoke", log[build])
+        self.assertLess(log[build].index("docker build"),
+                        log[build].index("python3 -m fleet.image_smoke"))
+        self.assertLess(log[build].index("python3 -m fleet.image_smoke"),
+                        log[build].index("worker-image.env"))
 
     def test_isolated_worker_network_is_created_before_the_image_and_scan_timer(self):
         _, log = self.deploy()
@@ -99,6 +104,32 @@ class DeployTests(unittest.TestCase):
         self.assertFalse(any("restart fleet-broker.service" in line for line in log))
         self.assertFalse(any("docker ps" in line for line in log))
         self.assertIn("broker unchanged", result.stdout)
+
+    def test_fleet_view_dirs_then_service_then_extension(self):
+        result, log = self.deploy()
+        dirs = self.index(log, "agent-fleet/view")
+        service = self.index(log, "restart fleet-view.service")
+        self.assertIn("-m 0700", log[dirs])
+        self.assertIn(".fleet-view", log[dirs])
+        self.assertLess(self.index(log, "enable --now fleet-broker.service"), service)
+        self.assertLess(dirs, service)
+        installs = [i for i, line in enumerate(log) if "canvas-extensions/install" in line]
+        if installs:
+            self.assertLess(service, installs[0])
+            self.assertIn("installed/fleet", log[installs[0]])
+        else:
+            self.assertIn("extension source absent", result.stdout)
+
+    def test_extension_install_keeps_the_canvas_key_off_command_lines(self):
+        result, log = self.deploy()
+        matches = [line for line in log if "canvas-extensions/install" in line]
+        if not matches:
+            self.assertIn("extension source absent", result.stdout)
+            return
+        line = matches[0]
+        self.assertIn("-H @-", line)
+        self.assertIn('printf "X-Session-API-Key: %s', line)
+        self.assertIn("rm -rf /tmp/fleet-extension", line)
 
     def test_first_install_starts_without_a_restart(self):
         result, log = self.deploy(active="no", before="a", after="b")

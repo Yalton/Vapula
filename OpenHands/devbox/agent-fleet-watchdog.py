@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Independently report fleet scanner and ticket stalls to one Gitea ops issue."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fleet import view_registry
+
+
+MARKER = "<!-- agent-fleet-watchdog -->"
+ACTIVE_PHASES = {
+    "running", "ci-running", "verifying", "awaiting-ci", "conflict-running",
+    "conflict-verifying", "conflict-preparing", "repair-preparing", "repair-prepared",
+    "retry-pending", "preparing", "ci-preparing", "verification-failed",
+}
+BLOCKED_PHASES = {
+    "stuck", "quiescence-pending", "quiescence-blocked",
+    "worker-failed", "ci-failed",
+}
+
+
+def systemd_property(unit: str, name: str) -> str:
+    result = subprocess.run(
+        ["systemctl", "--user", "show", unit, "--property", name, "--value"],
+        capture_output=True, text=True, check=True, timeout=15,
+    )
+    return result.stdout.strip()
+
+
+def bead_rows(command: str = "list") -> list[dict]:
+    bd = os.environ.get("BD_BIN", str(Path.home() / ".local/bin/bd"))
+    db = os.environ.get("FLEET_BEADS_DIR", str(Path.home() / "agent-fleet/beads/fleet"))
+    result = subprocess.run(
+        [bd, "-C", db, command, "--json", "--limit", "0",
+         *(["--all"] if command == "list" else [])],
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+    return json.loads(result.stdout)
+
+
+def detect(now: float | None = None) -> list[str]:
+    now = time.time() if now is None else now
+    problems = []
+    try:
+        timer = systemd_property("agent-fleet-scan.timer", "ActiveState")
+        if timer != "active":
+            problems.append(f"Scanner timer is {timer or 'unavailable'}")
+        service = systemd_property("agent-fleet-scan.service", "Result")
+        if service not in {"success", ""}:
+            problems.append(f"Scanner service result is {service}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        problems.append(f"Cannot inspect scanner service: {type(exc).__name__}")
+
+    state = Path(os.environ.get("FLEET_STATE_DIR", str(Path.home() / ".local/state/agent-fleet")))
+    heartbeat = state / "last-successful-scan"
+    max_scan_age = int(os.environ.get("FLEET_SCAN_STALE_SECONDS", "2700"))
+    try:
+        age = max(0, int(now - heartbeat.stat().st_mtime))
+        if age > max_scan_age:
+            problems.append(f"No successful scanner run for over {max_scan_age // 60} minutes")
+    except FileNotFoundError:
+        problems.append("No successful scanner heartbeat exists")
+
+    max_ticket_age = int(os.environ.get("FLEET_TICKET_STALE_SECONDS", "7200"))
+    try:
+        rows = bead_rows()
+        roots = {
+            bead["id"] for bead in rows
+            if bead.get("status") != "closed"
+            and ((bead.get("metadata") or {}).get("phase") in BLOCKED_PHASES
+                 or "agent-stuck" in (bead.get("labels") or []))
+        }
+        causes = {bead_id: {bead_id} for bead_id in roots}
+        changed = True
+        while changed:
+            changed = False
+            for bead in rows:
+                if bead.get("status") == "closed":
+                    continue
+                parents = [dep.get("depends_on_id") for dep in bead.get("dependencies") or []
+                           if dep.get("type") == "blocks"]
+                inherited = set().union(*(causes.get(parent, set()) for parent in parents))
+                updated = causes.get(bead["id"], set()) | inherited
+                if updated != causes.get(bead["id"], set()):
+                    causes[bead["id"]] = updated
+                    changed = True
+        for bead in rows:
+            if bead.get("status") == "closed":
+                continue
+            meta = bead.get("metadata") or {}
+            phase = meta.get("phase", "")
+            ref = bead.get("external_ref") or bead.get("id", "unknown")
+            blocked_by = sorted(causes.get(bead["id"], set()) - {bead["id"]})
+            if blocked_by:
+                problems.append(f"{ref}: blocked by stalled {', '.join(blocked_by)}")
+            if bead["id"] in roots and phase not in BLOCKED_PHASES:
+                problems.append(f"{ref}: agent-stuck label despite {phase or 'unknown'} phase")
+            if phase not in ACTIVE_PHASES | BLOCKED_PHASES:
+                continue
+            if phase in BLOCKED_PHASES:
+                problems.append(f"{ref}: {phase} (needs intervention)")
+                continue
+            stamp = meta.get("phase_started_at") or bead.get("created_at")
+            if not stamp:
+                problems.append(f"{ref}: {phase} has no progress timestamp")
+                continue
+            updated = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+            age = max(0, int(now - updated))
+            if age > max_ticket_age:
+                problems.append(f"{ref}: {phase} unchanged for over {max_ticket_age // 60} minutes")
+        for bead in bead_rows("ready"):
+            stamp = bead.get("updated_at") or bead.get("created_at")
+            if not stamp:
+                continue
+            updated = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+            if now - updated > max_ticket_age:
+                ref = bead.get("external_ref") or bead.get("id", "unknown")
+                problems.append(f"{ref}: ready but unclaimed for over {max_ticket_age // 60} minutes")
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+        problems.append(f"Cannot inspect fleet queue: {type(exc).__name__}")
+    return sorted(set(problems))
+
+
+def gitea(method: str, path: str, token: str, payload: dict | None = None):
+    base = os.environ.get("GITEA_URL", "https://gitea.example").rstrip("/")
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(
+        f"{base}/api/v1{path}", data=data, method=method,
+        headers={"Authorization": f"token {token}", "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=20) as response:
+        content = response.read()
+    return json.loads(content) if content else None
+
+
+def publish(repo: str, token: str, problems: list[str]) -> str:
+    if not repo or "/" not in repo:
+        raise ValueError("FLEET_OPS_REPO must identify an accessible owner/repository")
+    repo_path = "/repos/" + urllib.parse.quote(repo, safe="/")
+    issue = None
+    state_dir = Path(os.environ.get("FLEET_STATE_DIR", str(Path.home() / ".local/state/agent-fleet")))
+    issue_file = Path(os.environ.get("FLEET_OPS_ISSUE_FILE", str(state_dir / "ops-issue.json")))
+    try:
+        saved = json.loads(issue_file.read_text())
+        if saved.get("repo") == repo:
+            try:
+                candidate = gitea("GET", f"{repo_path}/issues/{int(saved['number'])}", token)
+                if MARKER in (candidate.get("body") or ""):
+                    issue = candidate
+            except urllib.error.HTTPError as exc:
+                if exc.code != 404:
+                    raise
+    except FileNotFoundError:
+        pass
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+        pass
+    seen_pages = set()
+    for page in range(1, 11):
+        if issue is not None:
+            break
+        rows = gitea("GET", f"{repo_path}/issues?state=all&limit=50&page={page}", token) or []
+        issue = next((row for row in rows if MARKER in (row.get("body") or "")), None)
+        signature = tuple(row.get("number") for row in rows)
+        if signature in seen_pages and rows:
+            raise RuntimeError("Gitea issue pagination repeated; refusing duplicate alert")
+        seen_pages.add(signature)
+        if issue or len(rows) < 50:
+            break
+    else:
+        raise RuntimeError("Gitea issue search incomplete; refusing duplicate alert")
+
+    def remember(number: int) -> None:
+        issue_file.parent.mkdir(parents=True, exist_ok=True)
+        temporary = issue_file.with_suffix(issue_file.suffix + ".tmp")
+        temporary.write_text(json.dumps({"repo": repo, "number": number}))
+        os.replace(temporary, issue_file)
+
+    status = "ALERT" if problems else "HEALTHY"
+    details = "\n".join(f"- {problem}" for problem in problems) if problems else "- Scanner and tracked ticket progress are within bounds."
+    body = f"{MARKER}\nFleet controller: {status}\n\n{details}\n\nChecked by the independent watchdog."
+    if issue is None:
+        if not problems:
+            return "healthy; no ops issue needed"
+        issue = gitea("POST", f"{repo_path}/issues", token,
+                      {"title": "Fleet controller health", "body": body})
+        remember(issue["number"])
+        return f"created ops issue #{issue['number']}: {status}"
+    remember(issue["number"])
+    if issue.get("body") == body and issue.get("state", "open") == "open":
+        return f"ops issue #{issue['number']} unchanged: {status}"
+    number = issue["number"]
+    gitea("PATCH", f"{repo_path}/issues/{number}", token,
+          {"body": body, "state": "open"})
+    gitea("POST", f"{repo_path}/issues/{number}/comments", token,
+          {"body": f"Watchdog state changed to {status}.\n\n{details}"})
+    return f"updated ops issue #{number}: {status}"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    problems = detect()
+    if args.dry_run:
+        print(json.dumps({"problems": problems}))
+        return 0
+    repo = os.environ.get("FLEET_OPS_REPO", "")
+    token_file = Path(os.environ.get("FLEET_GITEA_TOKEN_FILE", str(Path.home() / ".config/agent-fleet/gitea-token")))
+    try:
+        token = token_file.read_text().strip()
+        result = publish(repo, token, problems)
+    except Exception as exc:
+        # Gitea is also the normal alert sink. Keep a bounded local alert
+        # visible to fleet-view when that sink or its credential is unavailable.
+        view_registry.record_alert(
+            f"Watchdog could not publish to Gitea ({type(exc).__name__}); "
+            f"{len(problems)} problem(s) detected"
+        )
+        raise
+    print(result)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(f"WATCHDOG FAILED: {exc}", file=sys.stderr)
+        sys.exit(1)

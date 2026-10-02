@@ -1,0 +1,14 @@
+[Unit]
+Description=Independently check fleet scanner and ticket progress
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=FLEET_STATE_DIR=%h/.local/state/agent-fleet
+Environment=FLEET_BEADS_DIR=%h/agent-fleet/beads/fleet
+Environment=BD_BIN=%h/.local/bin/bd
+Environment=FLEET_OPS_REPO=openhands-bot/agent-fleet-ops
+ExecStart=/usr/bin/python3 -u %h/agent-fleet/controller/agent-fleet-watchdog.py
+StandardOutput=journal
+StandardError=journal

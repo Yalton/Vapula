@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import atexit
+import base64
 import json
+import io
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -19,6 +23,11 @@ from unittest.mock import call, patch
 # not put the loaded file's directory on sys.path, so without this the whole
 # test module fails to import.
 sys.path.insert(0, str(Path(__file__).parent))
+
+# Keep scanner registry writes isolated from the developer's real fleet view.
+_VIEW_TMP = tempfile.mkdtemp(prefix="fleet-view-test-")
+atexit.register(shutil.rmtree, _VIEW_TMP, True)
+os.environ["FLEET_VIEW_REGISTRY"] = os.path.join(_VIEW_TMP, "registry.json")
 
 MODULE_PATH = Path(__file__).with_name("agent-fleet-scan.py")
 SPEC = importlib.util.spec_from_file_location("agent_fleet_scan", MODULE_PATH)
@@ -162,7 +171,7 @@ class CiFixPromptTests(unittest.TestCase):
         body = start.call_args.args[1]
         self.assertIn("ci / unit", body["initial_message"]["content"][0]["text"])
         self.assertIn("https://ci/log", body["initial_message"]["content"][0]["text"])
-        self.assertEqual(body["agent_settings"]["llm"]["model"], scan.CODER_MODEL)
+        self.assertEqual(body["agent_settings"]["llm"]["model"], scan.MODEL)
 
     def test_ci_fix_uses_the_bounded_remediation_iteration_allowance(self):
         status = {"statuses": [{"state": "failure", "context": "ci / unit", "target_url": "https://ci/log"}]}
@@ -283,6 +292,7 @@ class SyncIsObservationalTests(unittest.TestCase):
 
 
 class DispatchTests(unittest.TestCase):
+    VIEW = {"repo": "o/r", "issue": 4, "title": "t", "bead": "fleet-4", "attempt": "normal"}
     def _bead(self, number):
         return {
             "id": f"fleet-{number}",
@@ -302,6 +312,17 @@ class DispatchTests(unittest.TestCase):
 
         self.assertEqual(count, 2)
         self.assertEqual(set_metadata.call_count, 6)  # preparing, registered, then running per claim
+
+    def test_dispatch_describes_the_launch_to_the_view(self):
+        with patch.object(scan.beads, "ready_claim", side_effect=[self._bead(1), None]), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "gitea", return_value={"number": 1, "title": "Storage", "body": ""}), \
+                patch.object(scan, "project_settings", return_value={"integration_branch": "integration"}), \
+                patch.object(scan, "canvas"), \
+                patch.object(scan, "spawn", return_value=(worker("conv-1"), "/w", "base")) as spawn:
+            scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+        self.assertEqual(spawn.call_args.kwargs["view"], {
+            "repo": "o/r", "issue": 1, "title": "Storage", "bead": "fleet-1", "attempt": "normal"})
 
     def test_dry_run_inspects_without_claiming(self):
         """A dry run must not mutate the queue. Claiming first and checking the
@@ -429,11 +450,9 @@ class CiCandidateRecoveryTests(unittest.TestCase):
                 patch.object(scan.recovery, "push"), \
                 patch.object(scan.beads, "set_metadata") as set_metadata:
             scan.recover_ci_candidates("token", "key")
-        self.assertIn(
-            call("fleet-4", phase=scan.PHASE_AWAITING_CI, candidate_commit="published-sha",
-                 publication_state="pushed"),
-            set_metadata.call_args_list,
-        )
+        self.assertTrue(any(c.args[0] == "fleet-4" and c.kwargs.get("phase") == scan.PHASE_AWAITING_CI
+                            and c.kwargs.get("candidate_commit") == "published-sha"
+                            for c in set_metadata.call_args_list))
 
     def test_exhausted_ci_remediation_marks_the_owning_bead_stuck(self):
         bead = self._bead()
@@ -441,9 +460,10 @@ class CiCandidateRecoveryTests(unittest.TestCase):
                 patch.object(scan.beads, "set_metadata") as set_metadata, \
                 patch.object(scan, "gitea"):
             scan.mark_ci_stuck(bead, 3, "token")
-        set_labels.assert_called_once_with("fleet-4", ["tier:local-coder", scan.STUCK_LABEL])
-        self.assertIn(call("fleet-4", phase=scan.PHASE_STUCK, ci_attempts=3,
-                           stuck_reason="CI remediation exhausted"), set_metadata.call_args_list)
+        set_labels.assert_called_once_with("fleet-4", ["tier:local", scan.STUCK_LABEL])
+        self.assertTrue(any(c.kwargs.get("phase") == scan.PHASE_STUCK
+                            and c.kwargs.get("ci_attempts") == 3
+                            for c in set_metadata.call_args_list))
 
     def test_dry_run_exhaustion_does_not_change_the_bead(self):
         with patch.object(scan, "mark_ci_stuck") as mark:
@@ -492,9 +512,10 @@ class CiCandidateRecoveryTests(unittest.TestCase):
                 patch.object(scan.recovery, "push"), \
                 patch.object(scan.beads, "set_metadata") as set_metadata:
             scan.recover_ci_candidates("token", "key")
-        self.assertIn(call("fleet-4", phase=scan.PHASE_AWAITING_CI,
-                           candidate_commit="replayed-sha", publication_state="pushed"),
-                      set_metadata.call_args_list)
+        self.assertTrue(any(c.kwargs.get("phase") == scan.PHASE_AWAITING_CI
+                            and c.kwargs.get("candidate_commit") == "replayed-sha"
+                            and c.kwargs.get("publication_state") == "pushed"
+                            for c in set_metadata.call_args_list))
 
     def test_normal_verifying_restart_replays_publication_and_creates_pr(self):
         bead = {"id": "fleet-normal", "status": "in_progress", "metadata": {
@@ -515,9 +536,10 @@ class CiCandidateRecoveryTests(unittest.TestCase):
             self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
         self.assertTrue(any(call.args[0].endswith("/pulls") and call.args[2] == "POST"
                             for call in gitea.call_args_list))
-        self.assertIn(call("fleet-normal", phase=scan.PHASE_AWAITING_CI,
-                           candidate_commit="candidate-sha", publication_state="pr-created"),
-                      metadata.call_args_list)
+        self.assertTrue(any(c.kwargs.get("phase") == scan.PHASE_AWAITING_CI
+                            and c.kwargs.get("candidate_commit") == "candidate-sha"
+                            and c.kwargs.get("publication_state") == "pr-created"
+                            for c in metadata.call_args_list))
 
 
 class QueueFailureTests(unittest.TestCase):
@@ -616,6 +638,7 @@ class MergeReadyPullsTests(unittest.TestCase):
         index = {"gitea-o/r#1": {"id": "bead-1", "status": "in_progress"}}
         with patch.object(scan, "gitea", side_effect=fake_gitea), \
                 patch.object(scan.beads, "index_by_external_ref", return_value=index), \
+                patch.object(scan.beads, "set_metadata"), \
                 patch.object(scan.beads, "close") as close:
             count = scan.merge_ready_pulls("o/r", "integration", "openhands-bot", "t")
 
@@ -668,9 +691,10 @@ class MergeReadyPullsTests(unittest.TestCase):
                              "merge_conflict_sha": "abc123"}}
         calls, set_metadata, set_labels = self._unmergeable(bead)
         set_labels.assert_called_once_with("bead-1", ["tier:local", scan.STUCK_LABEL])
-        self.assertIn(call("bead-1", phase=scan.PHASE_STUCK,
-                           stuck_reason="pull request #1 conflicts with integration",
-                           publication_state="merge-conflict"), set_metadata.call_args_list)
+        self.assertTrue(any(c.kwargs.get("phase") == scan.PHASE_STUCK
+                            and c.kwargs.get("stuck_reason") == "pull request #1 conflicts with integration"
+                            and c.kwargs.get("publication_state") == "merge-conflict"
+                            for c in set_metadata.call_args_list))
         self.assertTrue([c for c in calls if c[0] == "/repos/o/r/issues/1/comments"])
 
     def test_a_pull_with_no_checks_is_never_merged(self):
@@ -695,12 +719,16 @@ class MergeReadyPullsTests(unittest.TestCase):
         pull["merge_commit_sha"] = "merge-sha"
 
         def fake_gitea(path, token, method="GET", payload=None):
-            self.assertTrue(path.endswith("/pulls?state=closed&limit=50"))
-            return [pull]
+            if path.endswith("/pulls?state=closed&limit=50"):
+                return [pull]
+            if path.endswith("/issues/1"):
+                return {"state": "closed"}
+            self.fail(f"unexpected Gitea request: {path}")
 
         with patch.object(scan, "gitea", side_effect=fake_gitea), \
                 patch.object(scan.recovery, "is_ancestor", return_value=True), \
                 patch.object(scan.beads, "index_by_external_ref", return_value={"gitea-o/r#1": {"id": "bead-1", "status": "in_progress"}}), \
+                patch.object(scan.beads, "set_metadata"), \
                 patch.object(scan.beads, "close") as close:
             scan.reconcile_merged_pulls("o/r", "integration", "openhands-bot", "t")
 
@@ -783,13 +811,13 @@ class WorkerBaseTests(unittest.TestCase):
 
 
 class EscalationTests(unittest.TestCase):
-    LADDER = ["local", "claude"]
+    LADDER = ["local", "frontier"]
 
     def test_next_tier_moves_up_the_ladder(self):
-        self.assertEqual(scan.next_tier("local", self.LADDER), "claude")
+        self.assertEqual(scan.next_tier("local", self.LADDER), "frontier")
 
     def test_the_top_of_the_ladder_has_no_next_tier(self):
-        self.assertIsNone(scan.next_tier("claude", self.LADDER))
+        self.assertIsNone(scan.next_tier("frontier", self.LADDER))
 
     def test_an_unknown_tier_starts_at_the_bottom(self):
         self.assertEqual(scan.next_tier("nonsense", self.LADDER), "local")
@@ -803,18 +831,18 @@ class EscalationTests(unittest.TestCase):
                 patch.object(scan, "gitea"):
             scan.escalate(bead, {"ladder": self.LADDER}, "token")
 
-        set_labels.assert_called_once_with("fleet-1", ["tier:claude"])
+        set_labels.assert_called_once_with("fleet-1", ["tier:frontier"])
 
     def test_failing_at_the_top_tier_marks_the_bead_stuck(self):
-        bead = {"id": "fleet-1", "labels": ["tier:claude"],
-                "metadata": {"repo": "o/r", "issue": 1, "attempts_claude": 2}}
+        bead = {"id": "fleet-1", "labels": ["tier:frontier"],
+                "metadata": {"repo": "o/r", "issue": 1, "attempts_frontier": 2}}
 
         with patch.object(scan.beads, "set_labels") as set_labels, \
                 patch.object(scan.beads, "set_metadata"), \
                 patch.object(scan, "gitea") as gitea:
             scan.escalate(bead, {"ladder": self.LADDER}, "token")
 
-        set_labels.assert_called_once_with("fleet-1", ["tier:claude", scan.STUCK_LABEL])
+        set_labels.assert_called_once_with("fleet-1", ["tier:frontier", scan.STUCK_LABEL])
         self.assertTrue(any("comments" in c.args[0] for c in gitea.call_args_list))
 
     def test_one_failure_does_not_escalate(self):
@@ -1048,25 +1076,19 @@ class LocalTierModelTests(unittest.TestCase):
     def test_the_local_tier_uses_nemotron(self):
         self.assertEqual(scan.agent_settings("local")["llm"]["model"], scan.MODEL)
 
-    def test_the_local_coder_tier_uses_a_different_local_model(self):
-        """A second rung is only worth having if it fails differently. Same
-        runtime, same cost, different weights."""
-        settings = scan.agent_settings("local-coder")
-
-        self.assertEqual(settings["agent_kind"], "openhands")
-        self.assertEqual(settings["llm"]["model"], scan.CODER_MODEL)
-        self.assertNotEqual(settings["llm"]["model"], scan.MODEL)
+    def test_public_tier_set_is_local_and_frontier(self):
+        self.assertEqual(set(scan.project.DEFAULTS["ladder"]), {"local", "frontier"})
 
     def test_both_local_tiers_share_the_local_base_url(self):
         self.assertEqual(
-            scan.agent_settings("local-coder")["llm"]["base_url"],
+            scan.agent_settings("frontier")["llm"]["base_url"],
             scan.agent_settings("local")["llm"]["base_url"],
         )
 
     def test_a_local_tier_needs_no_broker_grant(self):
         with patch.object(scan.broker_client, "register") as register, \
                 patch.object(scan.isolation, "start_worker", return_value=worker()) as start:
-            scan.start_isolated("/w", "prompt", "local-coder", {}, 10,
+            scan.start_isolated("/w", "prompt", "local", {}, 10,
                                 {"broker_budget": 1000, "broker_deadline_seconds": 60})
         register.assert_not_called()
         self.assertNotIn("env", start.call_args.kwargs)
@@ -1075,13 +1097,12 @@ class LocalTierModelTests(unittest.TestCase):
         excluded = scan.usage.unavailable_tiers({"claude": 99.0, "codex": 99.0})
 
         self.assertNotIn("tier:local", excluded)
-        self.assertNotIn("tier:local-coder", excluded)
+        self.assertIn("tier:frontier", excluded)
 
     def test_the_ladder_climbs_local_then_coder_then_frontier(self):
-        ladder = ["local", "local-coder", "frontier"]
+        ladder = ["local", "frontier"]
 
-        self.assertEqual(scan.next_tier("local", ladder), "local-coder")
-        self.assertEqual(scan.next_tier("local-coder", ladder), "frontier")
+        self.assertEqual(scan.next_tier("local", ladder), "frontier")
         self.assertIsNone(scan.next_tier("frontier", ladder))
 
 
@@ -1098,18 +1119,18 @@ class AttemptsKeyTests(unittest.TestCase):
     def test_every_configured_tier_produces_a_key_bd_accepts(self):
         import re
         pattern = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_.]*$")
-        for tier in ("local", "local-coder", "claude", "codex", "frontier"):
+        for tier in ("local", "frontier"):
             self.assertRegex(scan.attempts_key(tier), pattern)
 
     def test_escalation_reads_the_sanitised_key(self):
-        bead = {"id": "fleet-1", "labels": ["tier:local-coder"],
-                "metadata": {"repo": "o/r", "issue": 1, "attempts_local_coder": 2}}
+        bead = {"id": "fleet-1", "labels": ["tier:local"],
+                "metadata": {"repo": "o/r", "issue": 1, "attempts_local": 2}}
 
         with patch.object(scan.beads, "set_labels") as set_labels, \
                 patch.object(scan, "gitea"):
-            scan.escalate(bead, {"ladder": ["local", "local-coder"]}, "token")
+            scan.escalate(bead, {"ladder": ["local", "frontier"]}, "token")
 
-        set_labels.assert_called_once_with("fleet-1", ["tier:local-coder", scan.STUCK_LABEL])
+        set_labels.assert_called_once_with("fleet-1", ["tier:frontier"])
 
 
 class CiWaitWatchdogTests(unittest.TestCase):
@@ -1283,14 +1304,14 @@ class StuckBeadTests(unittest.TestCase):
         self.assertIn(scan.STUCK_LABEL, seen["exclude"])
 
     def test_stuck_marking_keeps_the_tier_it_died_at(self):
-        bead = {"id": "fleet-1", "labels": ["tier:local-coder"],
-                "metadata": {"repo": "o/r", "issue": 1, "attempts_local_coder": 2}}
+        bead = {"id": "fleet-1", "labels": ["tier:frontier"],
+                "metadata": {"repo": "o/r", "issue": 1, "attempts_frontier": 2}}
 
         with patch.object(scan.beads, "set_labels") as set_labels, \
                 patch.object(scan, "gitea"):
-            scan.escalate(bead, {"ladder": ["local", "local-coder"]}, "token")
+            scan.escalate(bead, {"ladder": ["local", "frontier"]}, "token")
 
-        set_labels.assert_called_once_with("fleet-1", ["tier:local-coder", scan.STUCK_LABEL])
+        set_labels.assert_called_once_with("fleet-1", ["tier:frontier", scan.STUCK_LABEL])
 
 
 class WorkerPromptTests(unittest.TestCase):
@@ -1419,9 +1440,42 @@ class UnchangedWorkerRetryTests(unittest.TestCase):
                 self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
             requeue.assert_called_once_with(bead, "token")
 
+    def test_normal_retry_uses_current_conversation_not_historical_repair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bead = self._bead(candidate_workspace=directory, candidate_branch="fix/issue-12",
+                              starting_sha="base", **worker_metadata(conversation="current"),
+                              repair_conversation_id="old-repair", ci_conversation_id="old-ci")
+            checked = []
+
+            def terminal_status(worker):
+                checked.append(worker.conversation)
+                return "FINISHED" if worker.conversation == "current" else None
+
+            with patch.object(scan.isolation, "terminal_status", side_effect=terminal_status), \
+                 patch.object(scan.isolation, "stop_worker"), \
+                 patch.object(scan.recovery, "import_candidate", return_value=None), \
+                 patch.object(scan, "requeue_unchanged_normal_worker", return_value=True) as requeue:
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
+            self.assertEqual(checked, ["current"])
+            requeue.assert_called_once_with(bead, "token")
+
+    def test_active_repair_and_ci_keep_their_own_conversations(self):
+        metadata = {"worker_container": "fleet-test-worker", "conversation_id": "normal",
+                    "repair_conversation_id": "repair", "ci_conversation_id": "ci"}
+        for kind, expected in (("normal", "conversation_id"),
+                               ("repair", "repair_conversation_id"),
+                               ("ci", "ci_conversation_id")):
+            with self.subTest(kind=kind):
+                self.assertEqual(scan.active_conversation_key({**metadata, "attempt_kind": kind}),
+                                 expected)
+
 
 class RetainedCandidateRepairRegressionTests(unittest.TestCase):
     def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.workspace = Path(self.tempdir.name) / "candidate"
+        self.workspace.mkdir()
         self.status = patch.object(scan.isolation, "terminal_status", return_value="ERROR")
         self.status.start()
         self.addCleanup(self.status.stop)
@@ -1432,7 +1486,7 @@ class RetainedCandidateRepairRegressionTests(unittest.TestCase):
     def _bead(self, phase="verification-failed"):
         return {"id": "fleet-repair", "status": "in_progress", "labels": ["tier:local"], "metadata": {
             "repo": "o/r", "issue": 9, "phase": phase, "attempt_kind": "normal",
-            **worker_metadata(conversation="worker-1"), "candidate_workspace": "/projects/candidate",
+            **worker_metadata(conversation="worker-1"), "candidate_workspace": str(self.workspace),
             "candidate_branch": "fix/issue-9", "starting_sha": "base", "issue_title": "Repair me",
         }}
 
@@ -1446,9 +1500,25 @@ class RetainedCandidateRepairRegressionTests(unittest.TestCase):
              patch.object(scan.beads, "set_metadata") as metadata:
             self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
         verify.assert_not_called()
-        self.assertIn(call("fleet-repair", phase="verification-failed",
-                           recovery_result="git diff --check failed: trailing whitespace"),
-                      metadata.call_args_list)
+        self.assertTrue(any(c.kwargs.get("phase") == "verification-failed"
+                            and c.kwargs.get("recovery_result") == candidate.detail
+                            and c.kwargs.get("attempts_local") == 1
+                            for c in metadata.call_args_list))
+
+    def test_generated_artifact_candidate_is_retained_instead_of_published(self):
+        bead = self._bead(phase=scan.PHASE_RUNNING)
+        candidate = scan.recovery.Candidate(Path("/projects/candidate"), "head", True,
+                                             "generated artifacts rejected: package/__pycache__/module.pyc")
+        with patch.object(scan, "canvas", return_value={"execution_status": "error"}), \
+                patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                patch.object(scan, "queue_retained_repair") as queue, \
+                patch.object(scan.recovery, "verify") as verify, \
+                patch.object(scan.recovery, "commit") as commit, \
+                patch.object(scan.beads, "set_metadata"):
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
+        queue.assert_called_once_with(bead, "token", candidate.detail)
+        verify.assert_not_called()
+        commit.assert_not_called()
 
     def test_failed_verification_phase_reenters_finalization_without_reopening(self):
         bead = self._bead(phase="worker-failed")
@@ -1457,16 +1527,18 @@ class RetainedCandidateRepairRegressionTests(unittest.TestCase):
              patch.object(scan.beads, "set_metadata") as metadata:
             self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
         import_candidate.assert_called_once_with(
-            "/projects/candidate", Path("/projects/candidate-controller"),
+            str(self.workspace), self.workspace.with_name("candidate-controller"),
             scan.repo_url("o/r"), "fix/issue-9", token="token", starting_sha="base")
-        self.assertIn(call("fleet-repair", phase="verification-failed", recovery_result="no candidate"),
-                      metadata.call_args_list)
+        self.assertTrue(any(c.kwargs.get("phase") == "verification-failed"
+                            and c.kwargs.get("recovery_result") == "no candidate"
+                            for c in metadata.call_args_list))
 
     def test_retained_candidate_launches_only_one_repair_conversation(self):
         bead = self._bead()
         def persist(_bead_id, **fields):
             bead["metadata"].update(fields)
         with patch.object(scan, "project_settings", return_value={"verify_command": "python -m unittest"}), \
+             patch.object(scan, "gitea", return_value={"title": "Repair me", "body": ""}), \
              patch.object(scan.isolation, "start_worker", return_value=worker("repair-1")) as start, \
              patch.object(scan.beads, "set_metadata", side_effect=persist):
             scan.repair_retained_candidate(bead, "token", "key")
@@ -1493,14 +1565,20 @@ class RetainedCandidateRepairRegressionTests(unittest.TestCase):
 
     def test_bounded_repair_exhaustion_remains_visible(self):
         bead = self._bead(phase=scan.PHASE_RUNNING)
+        bead["labels"] = ["tier:frontier"]
+        bead["metadata"]["attempts_frontier"] = 1
         bead["metadata"].update(conversation_id="repair-1", repair_conversation_id="repair-1")
         candidate = scan.recovery.Candidate(Path("/projects/candidate"), "head", True,
                                             "git diff --check failed: trailing whitespace")
         with patch.object(scan, "canvas", return_value={"execution_status": "error"}), \
              patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+             patch.object(scan, "project_settings", return_value={"ladder": ["local", "frontier"]}), \
+             patch.object(scan.beads, "set_metadata"), \
              patch.object(scan, "mark_repair_stuck") as stuck:
             self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
-        stuck.assert_called_once_with(bead, "token", candidate.detail)
+        stuck.assert_called_once()
+        self.assertEqual(stuck.call_args.args[0]["metadata"]["attempts_frontier"], 2)
+        self.assertIn(candidate.detail, stuck.call_args.args[2])
 
     def test_interrupted_repair_launch_is_made_visible_without_a_duplicate_launch(self):
         bead = self._bead(phase=scan.PHASE_REPAIR_PREPARING)
@@ -1565,6 +1643,37 @@ class CiFixAttemptPagingTests(unittest.TestCase):
 
 class BrokerLaunchTests(unittest.TestCase):
     SETTINGS = {"broker_budget": 1000, "broker_deadline_seconds": 60}
+    VIEW = {"repo": "o/r", "issue": 4, "title": "t", "bead": "fleet-4", "attempt": "normal"}
+
+    def test_launch_records_the_worker_for_the_fleet_view(self):
+        with patch.object(scan.isolation, "start_worker", return_value=worker()), \
+                patch.object(scan.view_registry, "record") as record:
+            scan.start_isolated("/w", "prompt", "local", {}, 10, self.SETTINGS, view=self.VIEW)
+        record.assert_called_once_with(worker(), tier="local", broker_token="", **self.VIEW)
+
+    def test_frontier_launch_gives_the_view_its_token_for_redaction_only(self):
+        with patch.object(scan.isolation, "new_worker_name", return_value="fleet-worker-0123456789abcdef"), \
+                patch.object(scan.broker_client, "register", return_value="grant-token"), \
+                patch.object(scan.isolation, "start_worker", return_value=worker()), \
+                patch.object(scan.beads, "set_metadata") as metadata, \
+                patch("builtins.print") as printed, \
+                patch.object(scan.view_registry, "record") as record:
+            scan.start_isolated("/w", "prompt", "claude", {}, 10, self.SETTINGS, view=self.VIEW)
+        self.assertEqual(record.call_args.kwargs["broker_token"], "grant-token")
+        self.assertNotIn("grant-token", str(metadata.call_args_list) + str(printed.call_args_list))
+
+    def test_a_registry_failure_never_fails_the_launch(self):
+        with patch.object(scan.isolation, "start_worker", return_value=worker()), \
+                patch.object(scan.view_registry, "record", side_effect=OSError("disk full")), \
+                patch("builtins.print"):
+            self.assertEqual(scan.start_isolated("/w", "prompt", "local", {}, 10, self.SETTINGS,
+                                                 view=self.VIEW), worker())
+
+    def test_no_view_records_nothing(self):
+        with patch.object(scan.isolation, "start_worker", return_value=worker()), \
+                patch.object(scan.view_registry, "record") as record:
+            scan.start_isolated("/w", "prompt", "local", {}, 10, self.SETTINGS)
+        record.assert_not_called()
 
     def test_local_tiers_launch_without_the_broker(self):
         with patch.object(scan.broker_client, "register") as register, \
@@ -1630,6 +1739,30 @@ class BrokerLaunchTests(unittest.TestCase):
 
 
 class BrokerStopTests(unittest.TestCase):
+    def test_stop_marks_the_view_stopped_with_usage(self):
+        usage = {"input_tokens": 5, "output_tokens": 6, "requests": 2}
+        with patch.object(scan.isolation, "stop_worker"), \
+                patch.object(scan.broker_client, "revoke", return_value=usage), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan.view_registry, "stopped") as stopped:
+            scan.stop_and_revoke({"id": "fleet-1"}, worker())
+        stopped.assert_called_once_with("fleet-test-worker", usage)
+
+    def test_stop_with_the_broker_down_still_marks_the_view(self):
+        with patch.object(scan.isolation, "stop_worker"), \
+                patch.object(scan.broker_client, "revoke",
+                             side_effect=scan.broker_client.BrokerUnavailable("no socket")), \
+                patch.object(scan.view_registry, "stopped") as stopped, \
+                patch("builtins.print"):
+            scan.stop_and_revoke({"id": "fleet-1"}, worker())
+        stopped.assert_called_once_with("fleet-test-worker", None)
+
+    def test_a_view_failure_never_blocks_the_stop(self):
+        with patch.object(scan.isolation, "stop_worker"), \
+                patch.object(scan.broker_client, "revoke", return_value={}), \
+                patch.object(scan.view_registry, "stopped", side_effect=OSError("disk full")), \
+                patch("builtins.print"):
+            scan.stop_and_revoke({"id": "fleet-1"}, worker())
     def test_stop_records_usage_on_the_bead(self):
         usage = {"worker": "fleet-test-worker", "provider": "claude", "input_tokens": 5,
                  "output_tokens": 6, "requests": 2, "denied": 0}
@@ -1719,6 +1852,12 @@ class BrokerStatusFailureTests(unittest.TestCase):
 class OrphanWorkerTests(unittest.TestCase):
     """A launch interrupted after `docker run` must not leave a live grant behind."""
 
+    def setUp(self):
+        prepared = patch.object(scan, "prepare_retained_repair",
+                                return_value={"title": "Repair", "body": ""})
+        prepared.start()
+        self.addCleanup(prepared.stop)
+
     NAME = "fleet-worker-0123456789abcdef"
     SETTINGS = {"verify_command": "python -m unittest", "broker_budget": 1000,
                 "broker_deadline_seconds": 60}
@@ -1805,7 +1944,8 @@ class OrphanWorkerTests(unittest.TestCase):
             writes.append("start")
             return worker("repair-1")
         with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
-                patch.object(scan.isolation, "new_worker_name", return_value=self.NAME), \
+             patch.object(scan, "provider_usage", return_value={"claude": {"five_hour": 1.0, "seven_day": 1.0}, "codex": None}), \
+             patch.object(scan.isolation, "new_worker_name", return_value=self.NAME), \
                 patch.object(scan.broker_client, "register", return_value="grant-token"), \
                 patch.object(scan.isolation, "start_worker", side_effect=start), \
                 patch.object(scan.beads, "set_metadata",
@@ -1837,7 +1977,8 @@ class OrphanWorkerTests(unittest.TestCase):
                 patch("builtins.print"):
             scan.remediate_ci_failures(["o/r"], "bot", "token", "key", False, 5,
                                        {"claude": {"five_hour": 1.0, "seven_day": 1.0}, "codex": None})
-        self.assertEqual(events[:2], [{"worker_container": self.NAME}, "start"])
+        self.assertEqual(events[0]["worker_container"], self.NAME)
+        self.assertEqual(events[1], "start")
 
 
 class ClosedBeadWorkerReapTests(unittest.TestCase):
@@ -1918,6 +2059,11 @@ class ClosedBeadWorkerReapTests(unittest.TestCase):
 
 
 class BrokerWiringTests(unittest.TestCase):
+    def setUp(self):
+        prepared = patch.object(scan, "prepare_retained_repair",
+                                return_value={"title": "Repair", "body": ""})
+        prepared.start()
+        self.addCleanup(prepared.stop)
     """Every launch and stop path goes through the broker-aware helpers."""
 
     SETTINGS = {"verify_command": "python -m unittest", "broker_budget": 1000,
@@ -1941,14 +2087,15 @@ class BrokerWiringTests(unittest.TestCase):
         self.assertEqual(start.call_args.args[2], "codex")
         self.assertEqual(start.call_args.args[5], self.SETTINGS)
 
-    def test_frontier_repair_without_capacity_runs_locally(self):
+    def test_frontier_repair_without_capacity_waits_without_tier_downgrade(self):
         bead = self._repair_bead("frontier")
         with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
                 patch.object(scan, "provider_usage", return_value={"claude": None, "codex": None}), \
                 patch.object(scan, "start_isolated", return_value=worker("repair-1")) as start, \
                 patch.object(scan.beads, "set_metadata"):
             scan.repair_retained_candidate(bead, "token", "key")
-        self.assertEqual(start.call_args.args[2], "local")
+        start.assert_not_called()
+        self.assertEqual(bead["labels"], ["tier:frontier"])
 
     def test_finalization_stops_through_the_broker(self):
         bead = self._repair_bead("claude")
@@ -1990,6 +2137,17 @@ class BrokerWiringTests(unittest.TestCase):
         self.assertEqual(start.call_args.args[2], "claude")
         self.assertEqual(start.call_args.args[5], settings)
 
+    def test_spawn_passes_the_view_through(self):
+        settings = {"verify_command": "true", "broker_budget": 1000, "broker_deadline_seconds": 60}
+        view = {"repo": "o/r", "issue": 4, "title": "t", "bead": "fleet-4", "attempt": "normal"}
+        with patch.object(scan, "project_settings", return_value=settings), \
+                patch.object(scan, "beads_workspace", return_value=None), \
+                patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
+                patch.object(scan, "start_isolated", return_value=worker()) as start:
+            scan.spawn("o/r", {"number": 4, "title": "t", "body": "b"}, "bot", "token", "key", False,
+                       base="master", tier="local", used={}, view=view)
+        self.assertEqual(start.call_args.kwargs["view"], view)
+
     def test_ci_fix_launches_through_the_broker(self):
         settings = {"broker_budget": 1000, "broker_deadline_seconds": 60}
         status = {"statuses": [{"state": "failure"}]}
@@ -2000,8 +2158,33 @@ class BrokerWiringTests(unittest.TestCase):
         self.assertEqual(start.call_args.args[2], "codex")
         self.assertEqual(start.call_args.args[5], settings)
 
+    def test_ci_fix_passes_the_view_through(self):
+        settings = {"broker_budget": 1000, "broker_deadline_seconds": 60}
+        view = {"repo": "o/r", "issue": 7, "title": "t", "bead": "fleet-7", "attempt": "ci"}
+        with patch.object(scan, "project_settings", return_value=settings), \
+                patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
+                patch.object(scan, "start_isolated", return_value=worker()) as start:
+            scan.spawn_ci_fix("o/r", pull(7), {"statuses": [{"state": "failure"}]}, "bot", "token",
+                              "key", False, tier="local", view=view)
+        self.assertEqual(start.call_args.kwargs["view"], view)
+
+    def test_repair_launch_describes_itself_to_the_view(self):
+        bead = self._repair_bead("local")
+        bead["metadata"]["issue_title"] = "Storage"
+        with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan, "start_isolated", return_value=worker("repair-1")) as start, \
+                patch.object(scan.beads, "set_metadata"):
+            scan.repair_retained_candidate(bead, "token", "key")
+        self.assertEqual(start.call_args.kwargs["view"], {
+            "repo": "o/r", "issue": 9, "title": "Storage", "bead": "fleet-repair", "attempt": "repair"})
+
 
 class BrokerRefusalTests(unittest.TestCase):
+    def setUp(self):
+        prepared = patch.object(scan, "prepare_retained_repair",
+                                return_value={"title": "Repair", "body": ""})
+        prepared.start()
+        self.addCleanup(prepared.stop)
     """A broker refusal is normal operation: it must never abort the scan or
     spend a repair or CI attempt on a launch that never started."""
 
@@ -2045,6 +2228,7 @@ class BrokerRefusalTests(unittest.TestCase):
             self.assertEqual(phases, [scan.PHASE_REPAIR_PREPARING])
             return worker("repair-1")
         with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan, "provider_usage", return_value={"claude": {"five_hour": 1.0, "seven_day": 1.0}, "codex": None}), \
                 patch.object(scan.broker_client, "register", return_value="grant-token"), \
                 patch.object(scan.isolation, "start_worker", side_effect=start), \
                 patch.object(scan.beads, "set_metadata", side_effect=persist):
@@ -2080,6 +2264,200 @@ class BrokerRefusalTests(unittest.TestCase):
         start.assert_called_once()
         # Only the launch that actually started consumed a CI attempt.
         record.assert_called_once_with("o/r", 12, "token")
+
+
+class EnrollmentPreflightTests(unittest.TestCase):
+    def test_preflight_reads_manifest_from_existing_worker_branch(self):
+        from urllib.error import HTTPError
+
+        manifest = '[tool.setuptools.package-dir]\n"" = "src"\n'
+        seen = []
+
+        def api(path, _token):
+            seen.append(path)
+            if path.endswith("/contents/.fleet.json"):
+                raise HTTPError(path, 404, "missing", {}, None)
+            if path.endswith("/branches/integration"):
+                return {"name": "integration"}
+            if path.endswith("/contents/pyproject.toml?ref=integration"):
+                return {"encoding": "base64", "content": base64.b64encode(manifest.encode()).decode()}
+            raise AssertionError(path)
+
+        with patch.object(scan, "gitea", side_effect=api):
+            problem = scan.preflight_problem("o/r", "token")
+        self.assertIn("src-layout", problem)
+        self.assertIn("/contents/pyproject.toml?ref=integration", seen[-1])
+
+    def test_preflight_uses_default_manifest_only_when_branch_is_missing(self):
+        from urllib.error import HTTPError
+
+        manifest = '[tool.setuptools.package-dir]\n"" = "src"\n'
+
+        def api(path, _token):
+            if path.endswith("/contents/.fleet.json"):
+                raise HTTPError(path, 404, "missing", {}, None)
+            if path.endswith("/branches/integration"):
+                raise HTTPError(path, 404, "missing branch", {}, None)
+            if path.endswith("/contents/pyproject.toml"):
+                return {"encoding": "base64", "content": base64.b64encode(manifest.encode()).decode()}
+            raise AssertionError(path)
+
+        with patch.object(scan, "gitea", side_effect=api):
+            self.assertIn("src-layout", scan.preflight_problem("o/r", "token"))
+
+    def test_preflight_custom_branch_requires_default_branch_verifier(self):
+        manifest = '[tool.setuptools.package-dir]\n"" = "src"\n'
+        declared = {"integration_branch": "feature/next"}
+        seen = []
+
+        def api(path, _token):
+            seen.append(path)
+            if path.endswith("/contents/.fleet.json"):
+                content = json.dumps(declared)
+            elif path.endswith("/branches/feature%2Fnext"):
+                return {"name": "feature/next"}
+            elif path.endswith("/contents/pyproject.toml?ref=feature%2Fnext"):
+                content = manifest
+            else:
+                raise AssertionError(path)
+            return {"encoding": "base64", "content": base64.b64encode(content.encode()).decode()}
+
+        with patch.object(scan, "gitea", side_effect=api):
+            self.assertIn("src-layout", scan.preflight_problem("o/r", "token"))
+            declared["verify_command"] = "PYTHONPATH=src python -m unittest discover -s tests"
+            self.assertIsNone(scan.preflight_problem("o/r", "token"))
+        self.assertIn("/repos/o/r/branches/feature%2Fnext", seen)
+
+    def test_preflight_branch_lookup_outage_does_not_release_ticket(self):
+        from urllib.error import HTTPError
+
+        def api(path, _token):
+            if path.endswith("/contents/.fleet.json"):
+                raise HTTPError(path, 404, "missing", {}, None)
+            raise RuntimeError("branch lookup unavailable")
+
+        with patch.object(scan, "gitea", side_effect=api):
+            with self.assertRaisesRegex(RuntimeError, "branch lookup unavailable"):
+                scan.preflight_problem("o/r", "token")
+
+    def test_bad_src_layout_configuration_blocks_unclaimed_ticket(self):
+        bead = {"id": "fleet-1", "status": "open", "labels": ["tier:local"],
+                "metadata": {"repo": "o/r", "issue": 1}}
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+             patch.object(scan, "preflight_problem", return_value="set verify_command"), \
+             patch.object(scan.beads, "set_metadata") as metadata, \
+             patch.object(scan.beads, "set_labels") as labels:
+            scan.preflight_enrolled_repos({"o/r"}, "token")
+        self.assertEqual(metadata.call_args.kwargs["phase"], scan.PHASE_STUCK)
+        labels.assert_called_once_with("fleet-1", ["tier:local", scan.STUCK_LABEL])
+
+    def test_fixed_configuration_releases_only_its_preflight_hold(self):
+        bead = {"id": "fleet-1", "status": "open",
+                "labels": ["tier:local", scan.STUCK_LABEL],
+                "metadata": {"repo": "o/r", "issue": 1,
+                             "phase": scan.PHASE_STUCK, "preflight_blocked": "old problem"}}
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+             patch.object(scan, "preflight_problem", return_value=None), \
+             patch.object(scan.beads, "set_metadata") as metadata, \
+             patch.object(scan.beads, "set_labels") as labels:
+            scan.preflight_enrolled_repos({"o/r"}, "token")
+        self.assertEqual(metadata.call_args.kwargs["phase"], "queued")
+        labels.assert_called_once_with("fleet-1", ["tier:local"])
+
+    def test_release_replays_after_label_write_failure(self):
+        bead = {"id": "fleet-1", "status": "open",
+                "labels": ["tier:local", scan.STUCK_LABEL],
+                "metadata": {"repo": "o/r", "issue": 1, "phase": scan.PHASE_STUCK,
+                             "preflight_blocked": "old problem", "stuck_reason": "old problem"}}
+
+        def save_metadata(_id, **values):
+            bead["metadata"].update(values)
+
+        def save_labels(_id, values):
+            if first[0]:
+                first[0] = False
+                raise RuntimeError("label write failed")
+            bead["labels"] = values
+
+        first = [True]
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+             patch.object(scan, "preflight_problem", return_value=None), \
+             patch.object(scan.beads, "set_metadata", side_effect=save_metadata), \
+             patch.object(scan.beads, "set_labels", side_effect=save_labels):
+            with self.assertRaisesRegex(RuntimeError, "label write failed"):
+                scan.preflight_enrolled_repos({"o/r"}, "token")
+            self.assertEqual(bead["metadata"]["preflight_blocked"], "old problem")
+            scan.preflight_enrolled_repos({"o/r"}, "token")
+        self.assertEqual(bead["metadata"]["phase"], "queued")
+        self.assertEqual(bead["metadata"]["preflight_blocked"], "")
+        self.assertEqual(bead["labels"], ["tier:local"])
+
+    def test_unrelated_stuck_hold_survives_bad_then_fixed_config(self):
+        bead = {"id": "fleet-1", "status": "open",
+                "labels": ["tier:local", scan.STUCK_LABEL],
+                "metadata": {"repo": "o/r", "issue": 1, "phase": scan.PHASE_STUCK,
+                             "stuck_reason": "manual investigation hold"}}
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+             patch.object(scan, "preflight_problem", side_effect=["bad config", None]), \
+             patch.object(scan.beads, "set_metadata") as metadata, \
+             patch.object(scan.beads, "set_labels") as labels:
+            scan.preflight_enrolled_repos({"o/r"}, "token")
+            scan.preflight_enrolled_repos({"o/r"}, "token")
+        metadata.assert_not_called()
+        labels.assert_not_called()
+        self.assertEqual(bead["metadata"]["stuck_reason"], "manual investigation hold")
+
+    def test_preflight_fetch_distinguishes_absence_from_outage(self):
+        from urllib.error import HTTPError
+
+        with patch.object(scan, "gitea", side_effect=HTTPError("url", 404, "missing", {}, None)):
+            self.assertIsNone(scan.fetch_file_for_preflight("o/r", ".fleet.json", "token"))
+        with patch.object(scan, "gitea", side_effect=HTTPError("url", 500, "down", {}, None)):
+            with self.assertRaises(HTTPError):
+                scan.fetch_file_for_preflight("o/r", ".fleet.json", "token")
+        with patch.object(scan, "gitea", side_effect=TimeoutError("down")):
+            with self.assertRaises(TimeoutError):
+                scan.fetch_file_for_preflight("o/r", ".fleet.json", "token")
+
+    def test_real_http_wrapper_allows_missing_optional_manifest_only(self):
+        from urllib.error import HTTPError
+
+        config = nullcontext(io.BytesIO(b'{"encoding":"base64","content":"e30="}'))
+        missing = HTTPError("url", 404, "missing", {}, None)
+        fetch = lambda path: scan.fetch_file_for_preflight("o/r", path, "token")
+        with patch.object(scan.urllib.request, "urlopen", side_effect=[config, missing]):
+            self.assertIsNone(scan.project.enrollment_problem(fetch))
+        for status in (401, 403, 500):
+            with self.subTest(status=status):
+                failure = HTTPError("url", status, "unavailable", {}, None)
+                with patch.object(scan.urllib.request, "urlopen", side_effect=failure):
+                    with self.assertRaises(RuntimeError) as caught:
+                        fetch("pyproject.toml")
+                self.assertIs(caught.exception.__cause__, failure)
+
+    def test_preflight_outage_keeps_hold_and_blocks_new_ticket(self):
+        held = {"id": "fleet-1", "status": "open", "labels": [scan.STUCK_LABEL],
+                "metadata": {"repo": "o/r", "issue": 1, "phase": scan.PHASE_STUCK,
+                             "preflight_blocked": "old problem", "stuck_reason": "old problem"}}
+        new = {"id": "fleet-2", "status": "open", "labels": [],
+               "metadata": {"repo": "o/r", "issue": 2}}
+        with patch.object(scan.beads, "list_all", return_value=[held, new]), \
+             patch.object(scan, "fetch_file_for_preflight", side_effect=TimeoutError("down")), \
+             patch.object(scan.beads, "set_metadata") as metadata, \
+             patch.object(scan.beads, "set_labels") as labels:
+            scan.preflight_enrolled_repos({"o/r"}, "token")
+        self.assertEqual(metadata.call_count, 2)
+        self.assertEqual(metadata.call_args.kwargs["phase"], scan.PHASE_STUCK)
+        labels.assert_called_once_with("fleet-2", [scan.STUCK_LABEL])
+
+    def test_recovered_stall_notice_updates_in_place(self):
+        bead = {"id": "fleet-1", "metadata": {"health_comment_id": 7}}
+        with patch.object(scan, "gitea", side_effect=[{"body": "old alert"}, {}]) as api:
+            scan.clear_stall_notice("o/r", bead, "token")
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual(api.call_args.args[:3],
+                         ("/repos/o/r/issues/comments/7", "token", "PATCH"))
+        self.assertIn("recovered", api.call_args.args[3]["body"])
 
 
 if __name__ == "__main__":

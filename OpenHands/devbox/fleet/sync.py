@@ -20,12 +20,27 @@ def tier_label(issue):
     for label in issue.get("labels") or []:
         name = label.get("name") if isinstance(label, dict) else label
         if name and name.startswith("tier:"):
-            return name
+            return {"tier:claude": "tier:frontier", "tier:codex": "tier:frontier",
+                    "tier:local-coder": "tier:local"}.get(name, name)
     return None
 
 
 def _has_tier(bead):
     return any(str(l).startswith("tier:") for l in (bead.get("labels") or []))
+
+
+def _has_legacy_tier(bead):
+    return any(str(label) in {"tier:claude", "tier:codex", "tier:local-coder"}
+               for label in (bead.get("labels") or []))
+
+
+def _canonical_bead_tier(bead):
+    for label in bead.get("labels") or []:
+        name = str(label)
+        if name.startswith("tier:"):
+            return {"tier:claude": "tier:frontier", "tier:codex": "tier:frontier",
+                    "tier:local-coder": "tier:local"}.get(name, name)
+    return None
 
 
 def sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
@@ -48,8 +63,9 @@ def sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
             # A tier declared after the bead existed still takes effect, but a
             # tier escalation has already set is never overwritten: re-reading
             # Gitea every scan would undo every escalation on the next pass.
-            if declared and not _has_tier(known):
-                beads.set_labels(known["id"], [declared])
+            desired_tier = declared or _canonical_bead_tier(known)
+            if desired_tier and (not _has_tier(known) or _has_legacy_tier(known)):
+                beads.set_labels(known["id"], [desired_tier])
             continue
         ids[ref] = beads.create(
             issue["title"],

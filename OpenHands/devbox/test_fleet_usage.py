@@ -25,5 +25,5 @@ class UsageTests(unittest.TestCase):
     def test_session_blocked_claude_does_not_win(self):
         self.assertEqual(usage.choose_provider({"claude": window(90, 1), "codex": window(0, 60)}), "codex")
     def test_excludes_frontier_only_when_both_unavailable(self):
-        self.assertEqual(usage.unavailable_tiers({"claude": window(0, 75), "codex": window(0, 10)}), ["tier:claude"])
-        self.assertEqual(usage.unavailable_tiers({"claude": None, "codex": window(0, 70)}), ["tier:claude", "tier:codex", "tier:frontier"])
+        self.assertEqual(usage.unavailable_tiers({"claude": window(0, 75), "codex": window(0, 10)}), [])
+        self.assertEqual(usage.unavailable_tiers({"claude": None, "codex": window(0, 70)}), ["tier:frontier"])

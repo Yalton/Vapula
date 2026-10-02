@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import base64
 import os
+import re
 import tempfile
 from urllib.parse import urlsplit
 from pathlib import Path
@@ -35,6 +36,7 @@ class Verification:
 
 
 VERIFY_TIMEOUT_SECONDS = int(os.environ.get("FLEET_VERIFY_TIMEOUT", "300"))
+_ZERO_UNITTESTS = re.compile(r"\bRan\s+0\s+tests?\b")
 
 
 def _worker_runtime_path(path: Path) -> bool:
@@ -111,16 +113,36 @@ def inspect_trusted(workdir: str | Path) -> Candidate | None:
     head = _git(workspace, "rev-parse", "HEAD").stdout.strip()
     if _git(workspace, "diff", "--cached", "--quiet", check=False).returncode == 0:
         return None
+    changed_paths = _git(workspace, "diff", "--cached", "--name-only",
+                         "--diff-filter=ACMRT", "-z").stdout.split("\0")
+    generated = [name for name in changed_paths if name and _generated_artifact(name)]
+    if generated:
+        names = ", ".join(sorted(generated)[:10])
+        return Candidate(workspace, head, True, f"generated artifacts rejected: {names}")
     checked = _git(workspace, "diff", "--cached", "--check", check=False)
     if checked.returncode:
         return Candidate(workspace, head, True, f"git diff --check failed: {checked.stdout}{checked.stderr}".strip())
     return Candidate(workspace, head, True, "candidate changes found")
 
 
+def _generated_artifact(name: str) -> bool:
+    parts = Path(name).parts
+    return (any(part == "__pycache__" or part.endswith(".egg-info") for part in parts)
+            or name.endswith((".pyc", ".pyo")))
+
+
+def publication_rejected(candidate: Candidate) -> bool:
+    return candidate.detail.startswith(("git diff --check failed", "generated artifacts rejected:"))
+
+
 def verify(candidate: Candidate, command: str) -> Verification:
     """Verify a frozen candidate copy in a fresh no-network container."""
     passed, detail = isolation.verify(candidate.workspace, command,
                                       timeout_seconds=VERIFY_TIMEOUT_SECONDS)
+    # ``unittest discover`` exits successfully when it finds no tests. That
+    # cannot be accepted as evidence that a candidate is fit to publish.
+    if passed and "unittest" in command and _ZERO_UNITTESTS.search(detail):
+        return Verification(False, f"verification rejected: unittest discovered zero tests\n{detail}".strip())
     return Verification(passed, detail)
 
 
@@ -297,6 +319,43 @@ def push(workspace: Path, branch: str, *, token: str) -> None:
     _git(workspace, "push", "origin", f"HEAD:{branch}", token=token)
 
 
+def prepare_conflict(workdir: str | Path, clean_url: str, branch: str,
+                     head_sha: str, base_sha: str, *, token: str) -> Path:
+    """Create a credential-free worktree with the exact conflicting merge.
+
+    The worker may resolve files but never owns the eventual Git commit.
+    """
+    workspace, actual_head = prepare(workdir, clean_url, branch, token=token, source=head_sha)
+    if actual_head != head_sha:
+        raise RuntimeError("pull request head changed while preparing conflict repair")
+    if _git(workspace, "cat-file", "-e", f"{base_sha}^{{commit}}", check=False).returncode:
+        raise RuntimeError("integration base commit unavailable in clean clone")
+    result = _git(workspace, "merge", "--no-commit", "--no-ff", base_sha, check=False)
+    if result.returncode and not _git(workspace, "ls-files", "-u").stdout:
+        raise RuntimeError(f"could not prepare conflict: {result.stderr[-500:]}")
+    isolation.make_worker_writable(workspace)
+    return workspace
+
+
+def commit_conflict(candidate: Candidate, head_sha: str, base_sha: str,
+                    message: str) -> str:
+    """Publishable two-parent commit from a verified controller-owned tree."""
+    workspace = candidate.workspace
+    if _git(workspace, "rev-parse", "HEAD").stdout.strip() != head_sha:
+        raise RuntimeError("conflict repair candidate is not based on recorded PR head")
+    _git(workspace, "add", "-A")
+    if _git(workspace, "diff", "--cached", "--check", check=False).returncode:
+        raise RuntimeError("conflict repair candidate has whitespace errors")
+    tree = _git(workspace, "write-tree").stdout.strip()
+    commit_sha = _git(workspace, "commit-tree", tree, "-p", head_sha, "-p", base_sha,
+                      "-m", message).stdout.strip()
+    _git(workspace, "reset", "--hard", commit_sha)
+    parents = _git(workspace, "rev-list", "--parents", "-n", "1", "HEAD").stdout.split()
+    if parents != [commit_sha, head_sha, base_sha]:
+        raise RuntimeError("conflict repair merge ancestry was not preserved")
+    return commit_sha
+
+
 def is_ancestor(clean_url: str, ancestor: str, descendant_ref: str, *, token: str) -> bool:
     """Prove a historical commit is reachable from a live branch tip.
 
@@ -307,11 +366,18 @@ def is_ancestor(clean_url: str, ancestor: str, descendant_ref: str, *, token: st
         workspace = Path(directory)
         subprocess.run(["git", "init", "-q", str(workspace)], check=True,
                        capture_output=True, text=True)
-        try:
-            _git(workspace, "fetch", "--no-tags", clean_url,
-                 f"{descendant_ref}:refs/fleet/tip",
-                 f"{ancestor}:refs/fleet/ancestor", token=token, remote_url=clean_url)
-        except subprocess.CalledProcessError:
+        # Fetching a historical SHA can fail even when that SHA is simply no
+        # longer reachable. Fetch the live branch first: transport failures
+        # then remain errors, while an absent ancestor is a proven non-match.
+        _git(workspace, "fetch", "--no-tags", clean_url,
+             f"{descendant_ref}:refs/fleet/tip", token=token, remote_url=clean_url)
+        present = _git(workspace, "cat-file", "-e", f"{ancestor}^{{commit}}",
+                       check=False)
+        if present.returncode != 0:
             return False
-        return _git(workspace, "merge-base", "--is-ancestor", "refs/fleet/ancestor",
-                    "refs/fleet/tip", check=False).returncode == 0
+        result = _git(workspace, "merge-base", "--is-ancestor", ancestor,
+                      "refs/fleet/tip", check=False)
+        if result.returncode not in (0, 1):
+            raise subprocess.CalledProcessError(result.returncode, result.args,
+                                                result.stdout, result.stderr)
+        return result.returncode == 0

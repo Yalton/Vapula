@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 
 PROVIDERS = ("claude", "codex")
-LOCAL_TIERS = ("local", "local-coder")
+LOCAL_TIERS = ("local",)
 THRESHOLD = float(os.environ.get("FLEET_USAGE_THRESHOLD", "70"))
 
 
@@ -26,7 +26,5 @@ def choose_provider(used, allowed=PROVIDERS, threshold=None):
 
 
 def unavailable_tiers(used, threshold=None):
-    excluded = [f"tier:{name}" for name in PROVIDERS if not available(name, used.get(name), threshold)]
-    if choose_provider(used, threshold=threshold) is None:
-        excluded.append("tier:frontier")
-    return excluded
+    # Providers are an implementation detail of the one public frontier tier.
+    return ["tier:frontier"] if choose_provider(used, threshold=threshold) is None else []
