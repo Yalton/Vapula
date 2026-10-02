@@ -1735,6 +1735,7 @@ git commit -m "feat: launch direct tasks immediately from the messenger"
   - `engine.ASSUMPTIONS = ".fleet-assumptions.md"`, `engine.ASSUMPTION_LIMIT = 4000`
   - `engine.extract_assumptions(workspace: Path) -> str` reads and deletes the file; returns quoted text capped at `ASSUMPTION_LIMIT`, or `""`
   - `engine.pr_body(thread: dict, assumptions: str) -> str`
+  - `Engine.worker(attempt: dict) -> isolation.Worker` (public; the poller uses it)
   - `Engine._fail_attempt(thread, attempt, reason)`: retry once (`retries_used` 0 → 1, state `queued`), otherwise `stalled`
 
 - [ ] **Step 1: Write the failing tests**
@@ -1917,14 +1918,14 @@ def _only_head(workspace, starting_sha):
 Methods on `Engine`:
 
 ```python
-    def _worker(self, attempt):
+    def worker(self, attempt):
         return isolation.Worker(attempt["container"], attempt["endpoint"], attempt["key"],
                                 attempt["conversation"])
 
     # running -> publishing
     def _on_running(self, thread):
         attempt = self.store.current_attempt(thread["id"])
-        status = isolation.terminal_status(self._worker(attempt))
+        status = isolation.terminal_status(self.worker(attempt))
         if not status:
             return
         launch.stop_and_revoke(attempt["container"])
@@ -2020,6 +2021,7 @@ git commit -m "feat: verify and publish finished direct tasks as pull requests"
 from __future__ import annotations
 
 import sys
+from datetime import datetime, timezone
 import tempfile
 import unittest
 from pathlib import Path
@@ -2040,7 +2042,8 @@ class CiTests(unittest.TestCase):
         self.store = Store(self.root / "m.db")
         self.git = MagicMock()
         self.git.settings.return_value = {"integration_branch": "integration", "verify_command": "t"}
-        self.clock = [10_000.0]
+        # The fake PR below was created at 2026-10-02T00:00:00Z; start the clock there.
+        self.clock = [datetime(2026, 10, 2, tzinfo=timezone.utc).timestamp()]
         cap = MagicMock()
         cap.decide.return_value = (None, "held for test")  # follow-ups stay queued
         self.eng = engine.Engine(self.store, CFG, self.git, cap, workspace_root=self.root,
@@ -2249,7 +2252,7 @@ Methods on `Engine`:
         message_id = self.store.add_message(thread_id, text)
         if thread["state"] == "running":
             attempt = self.store.current_attempt(thread_id)
-            worker_events.send_message(self._worker(attempt), text)
+            worker_events.send_message(self.worker(attempt), text)
             self.store.mark_delivered(message_id, attempt["id"])
 
     def retry(self, thread_id):
@@ -2882,7 +2885,7 @@ def main():
         for thread in store.open_direct():
             attempt = store.current_attempt(thread["id"])
             if thread["state"] == "running" and attempt and attempt["key"]:
-                live.append((thread["id"], eng._worker(attempt)))
+                live.append((thread["id"], eng.worker(attempt)))
         worker_events.poll_once(store, live)
 
     last_reap = [time.monotonic()]
@@ -2906,7 +2909,7 @@ if __name__ == "__main__":
     main()
 ```
 
-`Engine._worker` is used from `__main__`; rename it to `Engine.worker(attempt)` (public) in `engine.py` and update the callers in Tasks 7–8.
+`Engine.worker(attempt)` (public since Task 7) builds the worker handle used by the poller.
 
 - [ ] **Step 4: Run tests**
 
@@ -2937,8 +2940,7 @@ Expected: `401`, then `{"ok": true}`, then the one-contact list.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add messenger/server.py messenger/__main__.py messenger/engine.py test_messenger_server.py \
-  test_messenger_engine_publish.py test_messenger_engine_ci.py
+git add messenger/server.py messenger/__main__.py test_messenger_server.py
 git commit -m "feat: serve the messenger API with login and live event streams"
 ```
 
