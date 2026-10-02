@@ -22,8 +22,8 @@ export function App() {
   return (
     <div className="grid h-screen grid-cols-[14rem_22rem_1fr] bg-neutral-950 text-neutral-100">
       <Contacts contacts={contacts} selected={contact} onSelect={(c) => { setContact(c); setThread(null); }} />
-      {contact && <Threads contact={contact} selected={thread} onSelect={setThread} />}
-      {thread ? <ThreadView key={thread.id} threadId={thread.id} /> : <div className="p-6 text-neutral-500">Pick a thread</div>}
+      {contact && <Threads contact={contact} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />}
+      {thread ? <ThreadView key={thread.id} threadId={thread.id} onAuthLost={() => setAuthed(false)} /> : <div className="p-6 text-neutral-500">Pick a thread</div>}
     </div>
   );
 }

@@ -30,12 +30,22 @@ export const api = {
   retry: (id: string) => call(`/api/threads/${id}/retry`, { method: "POST", body: "{}" }),
 };
 
-export function stream(id: string, after: number, onEvent: (e: CachedEvent) => void, onThread: (t: Thread) => void) {
+export const isAuthLost = (err: unknown) => err instanceof Error && err.message === "login";
+
+export function stream(
+  id: string, after: number,
+  onEvent: (e: CachedEvent) => void, onThread: (t: Thread) => void,
+  onConnection: (connected: boolean) => void = () => {},
+) {
   const source = new EventSource(`/api/threads/${id}/stream?after=${after}`);
+  source.onopen = () => onConnection(true);
+  source.onerror = () => onConnection(false);
   source.onmessage = (msg) => {
-    const data = JSON.parse(msg.data);
-    if (data.type === "event") onEvent({ seq: data.seq, event: data.event });
-    if (data.type === "thread") onThread(data.thread);
+    let data: { type?: string; seq?: number; event?: CachedEvent["event"]; thread?: Thread };
+    try { data = JSON.parse(msg.data); } catch { return; }  // ignore bad frames
+    onConnection(true);
+    if (data.type === "event" && data.event && typeof data.seq === "number") onEvent({ seq: data.seq, event: data.event });
+    if (data.type === "thread" && data.thread) onThread(data.thread);
   };
   return () => source.close();
 }

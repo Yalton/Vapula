@@ -18,6 +18,37 @@ from messenger import config  # noqa: E402
 (root / "token").write_text("dummy-token\n")
 (root / "messenger.db").unlink(missing_ok=True)
 (root / "ws").mkdir(exist_ok=True)
+
+# Pre-seed the store (agent-server event shapes) so the UI tests exercise the real renderer.
+from messenger.store import Store  # noqa: E402
+
+TS = "2026-10-01T10:00:0%dZ"
+text = lambda t: [{"type": "text", "text": t}]
+store = Store(root / "messenger.db")
+seeded = store.create_direct("local", "yalt/agent-integration-lab", "Seeded direct task")
+store.set_state(seeded, "stalled", "seeded stall reason")
+store.add_events(seeded, [
+    {"id": "ev-msg", "timestamp": TS % 1, "source": "agent", "kind": "MessageEvent",
+     "llm_message": {"role": "assistant", "content": text("seeded-agent-text")},
+     "activated_skills": [], "extended_content": []},
+    {"id": "ev-act", "timestamp": TS % 2, "source": "agent", "kind": "ActionEvent",
+     "thought": text("run it"), "thinking_blocks": [], "reasoning_content": None,
+     "action": {"kind": "TerminalAction", "command": "echo seeded-command", "is_input": False,
+                "timeout": None, "reset": False},
+     "tool_name": "terminal", "tool_call_id": "call-1",
+     "tool_call": {"id": "call-1", "name": "terminal",
+                   "arguments": "{\"command\": \"echo seeded-command\"}", "origin": "completion"},
+     "llm_response_id": "resp-1", "security_risk": "LOW", "summary": None},
+    {"id": "ev-obs", "timestamp": TS % 3, "source": "environment", "kind": "ObservationEvent",
+     "tool_name": "terminal", "tool_call_id": "call-1", "action_id": "ev-act",
+     "observation": {"kind": "TerminalObservation", "content": text("seeded-output"),
+                     "command": "echo seeded-command", "exit_code": 0, "is_error": False,
+                     "timeout": False, "metadata": {}}},
+])
+store.upsert_ticket("t-seeded", contact_tier="local", repo="yalt/agent-integration-lab",
+                    title="Seeded ticket", issue=7, container="fleet-worker-seeded",
+                    started_at="2026-10-01T09:00:00Z", stopped_at="2026-10-01T09:30:00Z")
+
 os.environ.update({
     "FLEET_MESSENGER_CONFIG": str(root / "messenger.json"),
     "FLEET_MESSENGER_DB": str(root / "messenger.db"),

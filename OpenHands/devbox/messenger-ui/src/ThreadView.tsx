@@ -1,17 +1,24 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { EventMessage, shouldRenderEvent } from "#/components/conversation-events/chat";
-import { api, CachedEvent, stream, Thread } from "./api";
+import { api, CachedEvent, isAuthLost, stream, Thread } from "./api";
 
-export function ThreadView({ threadId }: { threadId: string }) {
+export function ThreadView({ threadId, onAuthLost }: { threadId: string; onAuthLost: () => void }) {
   const [thread, setThread] = useState<Thread | null>(null);
   const [events, setEvents] = useState<CachedEvent[]>([]);
   const [text, setText] = useState("");
   const [notice, setNotice] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [sending, setSending] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState("");
+  const [disconnected, setDisconnected] = useState(false);
 
   useEffect(() => {
     let closed = false, close = () => {};
     (async () => {
       const first = await api.thread(threadId);
+      if (closed) return;
+      setThread(first);
       let after = 0, all: CachedEvent[] = [];
       for (;;) {
         const page = await api.events(threadId, after);
@@ -20,12 +27,16 @@ export function ThreadView({ threadId }: { threadId: string }) {
         after = page.next;
       }
       if (closed) return;
-      setThread(first);
       setEvents(all);
       close = stream(threadId, after,
         (e) => setEvents((prev) => (prev.some((p) => p.seq === e.seq) ? prev : [...prev, e])),
-        (t) => setThread((prev) => ({ ...prev, ...t })));
-    })().catch(() => {});
+        (t) => setThread((prev) => ({ ...prev, ...t })),
+        (connected) => setDisconnected(!connected));
+    })().catch((err) => {
+      if (closed) return;
+      if (isAuthLost(err)) onAuthLost();
+      else setLoadError(`Could not load thread: ${err.message}`);
+    });
     return () => { closed = true; close(); };
   }, [threadId]);
 
@@ -35,23 +46,38 @@ export function ThreadView({ threadId }: { threadId: string }) {
   const send = (e: FormEvent) => {
     e.preventDefault();
     if (!text.trim()) return;
+    setSending(true);
     api.message(threadId, text)
       .then((r) => {
         setText("");
         setNotice(r.result === "queued" ? "queued — will be sent as a follow-up" : "");
       })
-      .catch((err) => setNotice(err.message));
+      .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setNotice(err.message); })
+      .finally(() => setSending(false));
   };
 
-  if (!thread) return null;
+  const retry = () => {
+    setRetrying(true);
+    setRetryError("");
+    api.retry(threadId)
+      .then(() => api.thread(threadId))
+      .then((t) => setThread((prev) => ({ ...prev, ...t })))
+      .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setRetryError(err.message); })
+      .finally(() => setRetrying(false));
+  };
+
+  if (!thread) return loadError ? <div className="p-6 text-red-400" role="alert">{loadError}</div> : null;
   return (
     <main className="flex h-screen flex-col">
       <header className="flex items-center gap-3 border-b border-neutral-800 px-4 py-2">
         <span className="font-medium">{thread.repo}</span>
         <span className="rounded bg-neutral-800 px-2 text-xs" data-testid="state">{thread.state}</span>
         {thread.pr_url && <a className="text-violet-400" href={thread.pr_url} target="_blank" rel="noreferrer">PR #{thread.pr_number}</a>}
-        {thread.state === "stalled" && <button onClick={() => api.retry(threadId)} className="ml-auto rounded bg-neutral-800 px-2">Retry</button>}
+        {thread.state === "stalled" && <button onClick={retry} disabled={retrying} className="ml-auto rounded bg-neutral-800 px-2 disabled:opacity-50">{retrying ? "Retrying…" : "Retry"}</button>}
+        {retryError && <span className="text-sm text-red-400" role="alert">{retryError}</span>}
       </header>
+      {loadError && <div className="px-4 py-1 text-sm text-red-400" role="alert">{loadError}</div>}
+      {disconnected && <div className="px-4 py-1 text-sm text-amber-300">disconnected — reconnecting</div>}
       {thread.reason && <div className="bg-amber-950 px-4 py-1 text-sm text-amber-200">{thread.reason}</div>}
       <div className="flex-1 space-y-2 overflow-y-auto p-4">
         {thread.instruction && <div className="rounded bg-violet-950 p-2">{thread.instruction}</div>}
@@ -65,9 +91,9 @@ export function ThreadView({ threadId }: { threadId: string }) {
       ) : (
         <form onSubmit={send} className="flex flex-wrap gap-2 border-t border-neutral-800 p-3">
           {notice && <p className="w-full text-sm text-amber-300">{notice}</p>}
-          <input aria-label="Message" value={text} onChange={(e) => setText(e.target.value)}
+          <input aria-label="Message" value={text} onChange={(e) => setText(e.target.value)} maxLength={8000}
             className="flex-1 rounded bg-neutral-800 px-3 py-2" placeholder="Steer or follow up (optional)" />
-          <button className="rounded bg-violet-700 px-3">Send</button>
+          <button disabled={sending} className="rounded bg-violet-700 px-3 disabled:opacity-50">Send</button>
         </form>
       )}
     </main>
