@@ -6,6 +6,7 @@ effect before the next one, so a restart resumes rather than repeats.
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -15,6 +16,41 @@ from messenger.prompts import direct_prompt
 from messenger.store import now
 
 MAX_ITERATIONS = 100
+ASSUMPTIONS = ".fleet-assumptions.md"
+ASSUMPTION_LIMIT = 4000
+
+
+def extract_assumptions(workspace):
+    """Take the agent's assumptions out of the candidate, quoted and capped.
+
+    The file is worker-authored, so it is quoted line by line: it cannot add
+    headings or break out of its section of the controller's PR body.
+    """
+    path = Path(workspace) / ASSUMPTIONS
+    if not path.is_file() or path.is_symlink():
+        path.unlink(missing_ok=True)
+        return ""
+    text = path.read_text(errors="replace")[:ASSUMPTION_LIMIT]
+    path.unlink()
+    return "\n".join(f"> {line}" for line in text.strip().splitlines())
+
+
+def pr_body(thread, assumptions):
+    parts = [f"Requested in Fleet Messenger thread `{thread['id']}`.", "", "**Task**", "",
+             "\n".join(f"> {line}" for line in thread["instruction"].splitlines()), ""]
+    if assumptions:
+        parts += ["**Assumptions the agent made**", "", assumptions, ""]
+    parts.append("Verified by the fleet controller in an isolated, network-less container.")
+    return "\n".join(parts)
+
+
+def _only_head(workspace, starting_sha):
+    """True when the trusted checkout holds nothing beyond *starting_sha*."""
+    status = subprocess.run(["git", "-C", str(workspace), "status", "--porcelain=v1"],
+                            capture_output=True, text=True, check=True).stdout.strip()
+    head = subprocess.run(["git", "-C", str(workspace), "rev-parse", "HEAD"],
+                          capture_output=True, text=True, check=False).stdout.strip()
+    return not status and head == starting_sha
 
 
 class Engine:
@@ -118,3 +154,65 @@ class Engine:
     def _delivered(self, thread):
         """Messages already given to earlier attempts; a follow-up repeats them."""
         return [m for m in self.store.messages(thread["id"]) if m["attempt_id"] is not None]
+
+    def worker(self, attempt):
+        return isolation.Worker(attempt["container"], attempt["endpoint"], attempt["key"],
+                                attempt["conversation"])
+
+    # running -> publishing
+    def _on_running(self, thread):
+        attempt = self.store.current_attempt(thread["id"])
+        status = isolation.terminal_status(self.worker(attempt))
+        if not status:
+            return
+        # StopFailed propagates to step(): an unquiesced checkout is never imported.
+        launch.stop_and_revoke(attempt["container"])
+        isolation.reclaim_candidate(attempt["workspace"])
+        self.store.update_attempt(attempt["id"], status=status, finished_at=now())
+        self.store.set_state(thread["id"], "publishing")
+
+    # publishing -> awaiting-ci (resumable by stage)
+    def _on_publishing(self, thread):
+        attempt = self.store.current_attempt(thread["id"])
+        repo, branch = thread["repo"], attempt["branch"]
+        settings = self.git.settings(repo)
+        trusted = Path(attempt["workspace"] + "-controller")
+        if attempt["stage"] == "launched":
+            candidate = recovery.import_candidate(attempt["workspace"], trusted, self.git.clone_url(repo),
+                                                  branch, token=self.token,
+                                                  starting_sha=attempt["starting_sha"])
+            if not candidate or not candidate.changed:
+                return self._fail_attempt(thread, attempt, "the agent finished with no change")
+            if recovery.publication_rejected(candidate):
+                return self._fail_attempt(thread, attempt, self._clean(candidate.detail, 300))
+            assumptions = extract_assumptions(candidate.workspace)
+            if _only_head(candidate.workspace, attempt["starting_sha"]):
+                return self._fail_attempt(thread, attempt, "the agent finished with no change")
+            verification = recovery.verify(candidate, settings["verify_command"])
+            if not verification.passed:
+                return self._fail_attempt(thread, attempt, "verification failed: "
+                                          + self._clean(verification.detail, 300))
+            sha = recovery.commit(candidate, f"{thread['instruction'].splitlines()[0][:60]} (fleet {thread['id']})")
+            (trusted / ".fleet-pr-body.md").write_text(pr_body(thread, assumptions))
+            self.store.update_attempt(attempt["id"], stage="committed", commit_sha=sha)
+            attempt = self.store.attempt(attempt["id"])
+        if attempt["stage"] == "committed":
+            recovery.push(trusted, branch, token=self.token)
+            self.store.update_attempt(attempt["id"], stage="pushed")
+            attempt = self.store.attempt(attempt["id"])
+        if attempt["stage"] == "pushed":
+            body_file = trusted / ".fleet-pr-body.md"
+            body = body_file.read_text() if body_file.is_file() else pr_body(thread, "")
+            pull = self.git.open_pull(repo, head=branch, base=settings["integration_branch"],
+                                      title=thread["instruction"].splitlines()[0][:80], body=body)
+            self.store.update_attempt(attempt["id"], stage="pr")
+            self.store.set_state(thread["id"], "awaiting-ci", pr_number=pull["number"],
+                                 pr_url=pull.get("html_url") or "")
+
+    def _fail_attempt(self, thread, attempt, reason):
+        self.store.update_attempt(attempt["id"], detail=reason, finished_at=attempt["finished_at"] or now())
+        if thread["retries_used"] < 1:
+            self.store.set_state(thread["id"], "queued", f"retrying: {reason}",
+                                 retries_used=thread["retries_used"] + 1)
+        else:
+            self.store.set_state(thread["id"], "stalled", reason)
