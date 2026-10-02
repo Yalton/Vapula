@@ -84,9 +84,18 @@ class CiTests(unittest.TestCase):
         self.store.update_attempt(self.aid, container="fleet-direct-a", endpoint="http://e", key="k",
                                   conversation="c", finished_at=None)
         with patch("messenger.worker_events.send_message") as send:
-            self.eng.post_message(self.tid, "use pytest")
+            self.assertEqual(self.eng.post_message(self.tid, "use pytest"), "delivered")
         self.assertEqual(send.call_args.args[1], "use pytest")
         self.assertEqual(self.store.pending_messages(self.tid), [])
+
+    def test_send_failure_leaves_message_pending_and_returns_queued(self):
+        self.store.set_state(self.tid, "running")
+        self.store.update_attempt(self.aid, container="fleet-direct-a", endpoint="http://e", key="k",
+                                  conversation="c", finished_at=None)
+        with patch("messenger.worker_events.send_message", side_effect=RuntimeError("down T")):
+            result = self.eng.post_message(self.tid, "use pytest")
+        self.assertEqual(result, "queued")
+        self.assertEqual(len(self.store.pending_messages(self.tid)), 1)
 
     def test_message_during_awaiting_ci_becomes_follow_up_after_merge(self):
         with patch("messenger.worker_events.send_message") as send:
@@ -116,10 +125,41 @@ class CiTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.eng.post_message(self.tid, "   ")
 
-    def test_retry_moves_stalled_to_queued(self):
+    def test_retry_with_pr_uses_fresh_branch_and_closes_old_pull(self):
         self.store.set_state(self.tid, "stalled", "CI failed")
+        self.git.close_pull.side_effect = RuntimeError("boom T")  # must not block the requeue
+        self.eng.retry(self.tid)
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["followups"]), ("queued", 1))
+        self.assertEqual((thread["pr_number"], thread["pr_url"]), (None, None))
+        self.assertEqual(self.git.close_pull.call_args.args[:2], ("o/r", 9))
+        self.assertIn(self.tid, self.git.close_pull.call_args.args[2])
+        self.assertEqual(self.eng._branch(thread), f"direct/{self.tid}-2")
+
+    def test_message_on_stalled_pr_thread_gets_fresh_branch(self):
+        self.store.set_state(self.tid, "stalled", "CI failed", pr_number=9)
+        self.eng.post_message(self.tid, "again")
+        self.eng.tick()
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["followups"], thread["pr_number"]), (1, None))
+        self.git.close_pull.assert_called_once()
+
+    def test_post_message_waits_for_engine_lock(self):
+        import threading
+        done = threading.Event()
+        self.eng.lock.acquire()
+        worker = threading.Thread(target=lambda: (self.eng.post_message(self.tid, "hi"), done.set()))
+        worker.start()
+        self.assertFalse(done.wait(0.3))
+        self.eng.lock.release()
+        worker.join(5)
+        self.assertTrue(done.is_set())
+
+    def test_retry_moves_stalled_to_queued(self):
+        self.store.set_state(self.tid, "stalled", "CI failed", pr_number=None)
         self.eng.retry(self.tid)
         self.assertEqual(self.store.thread(self.tid)["state"], "queued")
+        self.assertEqual(self.store.thread(self.tid)["followups"], 0)
 
 
 class RecoveryTests(unittest.TestCase):
@@ -148,10 +188,22 @@ class RecoveryTests(unittest.TestCase):
     def test_starting_with_container_is_watched_as_running(self):
         tid = self.store.create_direct("local", "o/r", "x")
         aid = self.store.new_attempt(tid, "b", str(self.root / "w"), "local")
-        self.store.update_attempt(aid, container="fleet-direct-a")
+        self.store.update_attempt(aid, container="fleet-direct-a", endpoint="http://e", key="k",
+                                  conversation="c")
         self.store.set_state(tid, "starting")
         self.eng.recover()
         self.assertEqual(self.store.thread(tid)["state"], "running")
+
+    def test_starting_with_half_recorded_container_is_interrupted_and_kept_for_reaping(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        aid = self.store.new_attempt(tid, "b", str(self.root / "w"), "local")
+        self.store.update_attempt(aid, container="fleet-direct-half")  # no endpoint/conversation
+        self.store.set_state(tid, "starting")
+        self.eng.recover()
+        attempt = self.store.attempt(aid)
+        self.assertEqual(self.store.thread(tid)["state"], "queued")
+        self.assertEqual((attempt["status"], attempt["container"]), ("interrupted", "fleet-direct-half"))
+        self.assertIsNotNone(attempt["finished_at"])
 
     def test_resume_publishing_after_push_opens_pr_without_repushing(self):
         tid = self.store.create_direct("local", "o/r", "x")

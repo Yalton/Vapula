@@ -90,5 +90,9 @@ class Client:
     def merge(self, repo, number):
         self.request(f"/repos/{repo}/pulls/{number}/merge", "POST", {"Do": "merge"})
 
+    def close_pull(self, repo, number, comment):
+        self.request(f"/repos/{repo}/issues/{number}/comments", "POST", {"body": comment})
+        self.request(f"/repos/{repo}/pulls/{number}", "PATCH", {"state": "closed"})
+
     def clone_url(self, repo):
         return f"https://{self.base.split('//', 1)[1]}/{repo}.git"

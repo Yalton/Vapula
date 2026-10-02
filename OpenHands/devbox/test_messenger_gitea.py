@@ -67,6 +67,14 @@ class GiteaTests(unittest.TestCase):
         with patch.object(self.client, "request", return_value={"statuses": [{"status": "success"}]}):
             self.assertEqual(self.client.check_state("o/r", "abc"), "green")
 
+    def test_close_pull_comments_then_closes(self):
+        with patch.object(self.client, "request") as req:
+            self.client.close_pull("o/r", 9, "superseded")
+        self.assertEqual(req.call_args_list[0].args,
+                         ("/repos/o/r/issues/9/comments", "POST", {"body": "superseded"}))
+        self.assertEqual(req.call_args_list[1].args,
+                         ("/repos/o/r/pulls/9", "PATCH", {"state": "closed"}))
+
     def test_can_write_reads_push_permission(self):
         with patch.object(self.client, "request", return_value={"permissions": {"push": True}}):
             self.assertTrue(self.client.can_write("o/r"))

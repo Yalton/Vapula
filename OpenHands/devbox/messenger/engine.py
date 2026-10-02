@@ -9,6 +9,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -72,6 +73,7 @@ class Engine:
     def __init__(self, store, cfg, gitea_client, capacity, *, workspace_root, token, clock=time.time):
         self.store, self.cfg, self.git, self.capacity = store, cfg, gitea_client, capacity
         self.workspace_root, self.token, self.clock = Path(workspace_root), token, clock
+        self.lock = threading.RLock()  # serializes the engine thread with post_message/retry
 
     def _clean(self, exc, limit=500):
         """Error text safe to store or log: the Gitea token never leaves the engine."""
@@ -258,22 +260,45 @@ class Engine:
             self.store.set_state(thread["id"], "merged")
 
     def post_message(self, thread_id, text):
-        thread = self.store.thread(thread_id)
-        if thread is None or thread["kind"] != "direct":
-            raise PermissionError("ticket threads are read-only; use the Gitea issue")
-        text = (text or "").strip()
-        if not text or len(text) > MESSAGE_LIMIT:
-            raise ValueError(f"message must be 1-{MESSAGE_LIMIT} characters")
-        message_id = self.store.add_message(thread_id, text)
-        if thread["state"] == "running":
+        with self.lock:
+            thread = self.store.thread(thread_id)
+            if thread is None or thread["kind"] != "direct":
+                raise PermissionError("ticket threads are read-only; use the Gitea issue")
+            text = (text or "").strip()
+            if not text or len(text) > MESSAGE_LIMIT:
+                raise ValueError(f"message must be 1-{MESSAGE_LIMIT} characters")
+            message_id = self.store.add_message(thread_id, text)
+            if thread["state"] != "running":
+                return "queued"
             attempt = self.store.current_attempt(thread_id)
-            worker_events.send_message(self.worker(attempt), text)
+            try:
+                worker_events.send_message(self.worker(attempt), text)
+            except Exception as exc:  # noqa: BLE001 - the message stays pending for the next attempt
+                print(f"messenger: {thread_id} could not deliver a message: {self._clean(exc)}",
+                      file=sys.stderr)
+                return "queued"
             self.store.mark_delivered(message_id, attempt["id"])
+            return "delivered"
 
     def retry(self, thread_id):
-        thread = self.store.thread(thread_id)
-        if thread and thread["kind"] == "direct" and thread["state"] == "stalled":
-            self.store.set_state(thread_id, "queued", "retry requested")
+        with self.lock:
+            thread = self.store.thread(thread_id)
+            if thread and thread["kind"] == "direct" and thread["state"] == "stalled":
+                self._requeue_stalled(thread, "retry requested")
+
+    def _requeue_stalled(self, thread, reason):
+        """Requeue a stalled thread; one that already has a PR gets a fresh branch."""
+        if not thread["pr_number"]:
+            self.store.set_state(thread["id"], "queued", reason)
+            return
+        try:
+            self.git.close_pull(thread["repo"], thread["pr_number"],
+                                f"Superseded by a new attempt in Fleet Messenger thread {thread['id']}.")
+        except Exception as exc:  # noqa: BLE001 - never block the requeue
+            print(f"messenger: {thread['id']} could not close pull request #{thread['pr_number']}: "
+                  f"{self._clean(exc)}", file=sys.stderr)
+        self.store.set_state(thread["id"], "queued", reason, followups=thread["followups"] + 1,
+                             pr_number=None, pr_url=None)
 
     def _start_follow_ups(self):
         for thread in self.store.direct_threads_in({"merged", "stalled"}):
@@ -283,24 +308,28 @@ class Engine:
                 self.store.set_state(thread["id"], "queued", "follow-up requested",
                                      followups=thread["followups"] + 1, retries_used=0)
             else:
-                self.store.set_state(thread["id"], "queued", "new instructions received")
+                self._requeue_stalled(thread, "new instructions received")
 
     def tick(self):
-        self._start_follow_ups()
-        for thread in self.store.open_direct():
-            self.step(thread)
+        with self.lock:
+            self._start_follow_ups()
+            for thread in self.store.open_direct():
+                self.step(thread)
 
     def recover(self):
         """Resume every unfinished thread after a restart; never drop a candidate."""
-        for thread in self.store.open_direct():
-            attempt = self.store.current_attempt(thread["id"])
-            if thread["state"] == "starting":
-                if attempt and attempt["container"]:
-                    self.store.set_state(thread["id"], "running")
-                else:
-                    if attempt:
-                        self.store.update_attempt(attempt["id"], status="interrupted", finished_at=now())
-                    self.store.set_state(thread["id"], "queued", "restarted before launch")
+        with self.lock:
+            for thread in self.store.open_direct():
+                attempt = self.store.current_attempt(thread["id"])
+                if thread["state"] == "starting":
+                    if attempt and attempt["container"] and attempt["endpoint"] and attempt["conversation"]:
+                        self.store.set_state(thread["id"], "running")
+                    else:
+                        # Keep any container name: the reaper stops a half-started worker.
+                        if attempt:
+                            self.store.update_attempt(attempt["id"], status="interrupted",
+                                                      finished_at=now())
+                        self.store.set_state(thread["id"], "queued", "restarted before launch")
 
     def reap_orphans(self):
         owned = self.store.live_containers()
