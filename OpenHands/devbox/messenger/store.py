@@ -1,0 +1,196 @@
+"""The messenger's own state: direct threads, attempts, messages, cached events.
+
+Kept out of Beads on purpose: Beads is embedded Dolt, and a second writer
+contends with the scanner. Every method opens its own short connection, so
+the engine, poller, and HTTP threads never share one.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+
+FINAL = {"merged", "stalled", "failed"}
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+INSERT OR IGNORE INTO meta VALUES ('version', 0);
+CREATE TABLE IF NOT EXISTS threads (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, contact TEXT, tier TEXT, repo TEXT NOT NULL,
+  instruction TEXT, title TEXT, issue INTEGER, container TEXT,
+  state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', retries_used INTEGER NOT NULL DEFAULT 0,
+  followups INTEGER NOT NULL DEFAULT 0, pr_number INTEGER, pr_url TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS attempts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, branch TEXT NOT NULL,
+  workspace TEXT NOT NULL, provider TEXT NOT NULL, container TEXT NOT NULL DEFAULT '',
+  endpoint TEXT NOT NULL DEFAULT '', key TEXT NOT NULL DEFAULT '', conversation TEXT NOT NULL DEFAULT '',
+  starting_sha TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT '', commit_sha TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+  finished_at TEXT);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, text TEXT NOT NULL,
+  created_at TEXT NOT NULL, attempt_id INTEGER);
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, event_id TEXT NOT NULL,
+  timestamp TEXT, body TEXT NOT NULL, UNIQUE (thread_id, event_id));
+CREATE INDEX IF NOT EXISTS events_thread ON events (thread_id, seq);
+"""
+ATTEMPT_FIELDS = {"container", "endpoint", "key", "conversation", "starting_sha", "stage",
+                  "commit_sha", "status", "detail", "finished_at"}
+THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups"}
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class Store:
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with closing(self._connect()) as db, db:
+            db.executescript(SCHEMA)
+        self.path.chmod(0o600)
+
+    def _connect(self):
+        db = sqlite3.connect(self.path, timeout=30)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA journal_mode=WAL")
+        return db
+
+    def _bump(self, db) -> int:
+        db.execute("UPDATE meta SET v = v + 1 WHERE k = 'version'")
+        return db.execute("SELECT v FROM meta WHERE k = 'version'").fetchone()[0]
+
+    def _rows(self, sql, args=()):
+        with closing(self._connect()) as db:
+            return [dict(r) for r in db.execute(sql, args).fetchall()]
+
+    def create_direct(self, contact, repo, instruction):
+        tid = f"d-{secrets.token_hex(6)}"
+        with closing(self._connect()) as db, db:
+            v, at = self._bump(db), now()
+            db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, created_at,"
+                       " updated_at, version) VALUES (?, 'direct', ?, ?, ?, 'queued', ?, ?, ?)",
+                       (tid, contact, repo, instruction, at, at, v))
+        return tid
+
+    def upsert_ticket(self, thread_id, *, contact_tier, repo, title, issue, container,
+                      started_at, stopped_at):
+        state = "finished" if stopped_at else "running"
+        with closing(self._connect()) as db, db:
+            current = db.execute("SELECT state FROM threads WHERE id = ?", (thread_id,)).fetchone()
+            if current and current["state"] == state:
+                return
+            v = self._bump(db)
+            db.execute("INSERT INTO threads (id, kind, tier, repo, title, issue, container, state,"
+                       " created_at, updated_at, version) VALUES (?, 'ticket', ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                       " ON CONFLICT(id) DO UPDATE SET state = excluded.state,"
+                       " updated_at = excluded.updated_at, version = excluded.version",
+                       (thread_id, contact_tier, repo, title, issue, container, state,
+                        started_at, stopped_at or started_at, v))
+
+    def thread(self, thread_id):
+        rows = self._rows("SELECT * FROM threads WHERE id = ?", (thread_id,))
+        return rows[0] if rows else None
+
+    def threads_for(self, contact_id, ticket_tiers):
+        tiers = sorted(ticket_tiers)
+        marks = ",".join("?" for _ in tiers) or "NULL"
+        return self._rows(f"SELECT * FROM threads WHERE (kind = 'direct' AND contact = ?)"
+                          f" OR (kind = 'ticket' AND tier IN ({marks}))"
+                          f" ORDER BY updated_at DESC, id", (contact_id, *tiers))
+
+    def open_direct(self):
+        return self._rows("SELECT * FROM threads WHERE kind = 'direct' AND state NOT IN"
+                          " ('merged', 'stalled', 'failed') ORDER BY created_at, id")
+
+    def set_state(self, thread_id, state, reason="", **fields):
+        unknown = set(fields) - THREAD_FIELDS
+        if unknown:
+            raise ValueError(f"unknown thread fields: {sorted(unknown)}")
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        with closing(self._connect()) as db, db:
+            v = self._bump(db)
+            db.execute(f"UPDATE threads SET state = ?, reason = ?, updated_at = ?, version = ?"
+                       f"{', ' + sets if sets else ''} WHERE id = ?",
+                       (state, reason, now(), v, *fields.values(), thread_id))
+
+    def new_attempt(self, thread_id, branch, workspace, provider):
+        with closing(self._connect()) as db, db:
+            cur = db.execute("INSERT INTO attempts (thread_id, branch, workspace, provider, created_at)"
+                             " VALUES (?, ?, ?, ?, ?)", (thread_id, branch, workspace, provider, now()))
+            return cur.lastrowid
+
+    def attempt(self, attempt_id):
+        rows = self._rows("SELECT * FROM attempts WHERE id = ?", (attempt_id,))
+        return rows[0] if rows else None
+
+    def current_attempt(self, thread_id):
+        rows = self._rows("SELECT * FROM attempts WHERE thread_id = ? ORDER BY id DESC LIMIT 1",
+                          (thread_id,))
+        return rows[0] if rows else None
+
+    def update_attempt(self, attempt_id, **fields):
+        unknown = set(fields) - ATTEMPT_FIELDS
+        if unknown:
+            raise ValueError(f"unknown attempt fields: {sorted(unknown)}")
+        if not fields:
+            return
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        with closing(self._connect()) as db, db:
+            db.execute(f"UPDATE attempts SET {sets} WHERE id = ?", (*fields.values(), attempt_id))
+
+    def live_containers(self):
+        return {r["container"] for r in self._rows(
+            "SELECT container FROM attempts WHERE finished_at IS NULL AND container != ''")}
+
+    def add_message(self, thread_id, text):
+        with closing(self._connect()) as db, db:
+            cur = db.execute("INSERT INTO messages (thread_id, text, created_at) VALUES (?, ?, ?)",
+                             (thread_id, text, now()))
+            v = self._bump(db)
+            db.execute("UPDATE threads SET updated_at = ?, version = ? WHERE id = ?", (now(), v, thread_id))
+            return cur.lastrowid
+
+    def pending_messages(self, thread_id):
+        return self._rows("SELECT * FROM messages WHERE thread_id = ? AND attempt_id IS NULL ORDER BY id",
+                          (thread_id,))
+
+    def mark_delivered(self, message_id, attempt_id):
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE messages SET attempt_id = ? WHERE id = ?", (attempt_id, message_id))
+
+    def messages(self, thread_id):
+        return self._rows("SELECT * FROM messages WHERE thread_id = ? ORDER BY id", (thread_id,))
+
+    def add_events(self, thread_id, events):
+        added = 0
+        with closing(self._connect()) as db, db:
+            for event in events:
+                if not isinstance(event, dict) or not isinstance(event.get("id"), str):
+                    continue
+                cur = db.execute("INSERT OR IGNORE INTO events (thread_id, event_id, timestamp, body)"
+                                 " VALUES (?, ?, ?, ?)",
+                                 (thread_id, event["id"], event.get("timestamp"), json.dumps(event)))
+                added += cur.rowcount
+            if added:
+                v = self._bump(db)
+                db.execute("UPDATE threads SET version = ? WHERE id = ?", (v, thread_id))
+        return added
+
+    def events(self, thread_id, after=0, limit=500):
+        return [{"seq": r["seq"], "event": json.loads(r["body"])} for r in self._rows(
+            "SELECT seq, body FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+            (thread_id, after, limit))]
+
+    def last_event_timestamp(self, thread_id):
+        rows = self._rows("SELECT MAX(timestamp) AS t FROM events WHERE thread_id = ?", (thread_id,))
+        return rows[0]["t"] if rows else None
+
+    def changes_since(self, seq):
+        return self._rows("SELECT * FROM threads WHERE version > ? ORDER BY version", (seq,))

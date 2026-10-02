@@ -1,0 +1,79 @@
+"""Messenger SQLite store."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from messenger.store import Store
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.dir.name) / "m.db")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_direct_thread_lifecycle(self):
+        tid = self.store.create_direct("claude", "yalt/lab", "add a flag")
+        self.assertRegex(tid, r"^d-[0-9a-f]{12}$")
+        self.assertEqual(self.store.thread(tid)["state"], "queued")
+        self.assertEqual([t["id"] for t in self.store.open_direct()], [tid])
+        self.store.set_state(tid, "merged", pr_number=4)
+        self.assertEqual(self.store.thread(tid)["pr_number"], 4)
+        self.assertEqual(self.store.open_direct(), [])
+
+    def test_attempts_and_live_containers(self):
+        tid = self.store.create_direct("local", "yalt/lab", "x")
+        aid = self.store.new_attempt(tid, f"direct/{tid}", "/w", "local")
+        self.store.update_attempt(aid, container="fleet-direct-a", key="k")
+        self.assertEqual(self.store.live_containers(), {"fleet-direct-a"})
+        self.assertEqual(self.store.current_attempt(tid)["id"], aid)
+        self.store.update_attempt(aid, finished_at="now")
+        self.assertEqual(self.store.live_containers(), set())
+
+    def test_messages_pending_until_delivered(self):
+        tid = self.store.create_direct("local", "yalt/lab", "x")
+        mid = self.store.add_message(tid, "use pytest")
+        self.assertEqual([m["text"] for m in self.store.pending_messages(tid)], ["use pytest"])
+        aid = self.store.new_attempt(tid, "b", "/w", "local")
+        self.store.mark_delivered(mid, aid)
+        self.assertEqual(self.store.pending_messages(tid), [])
+        self.assertEqual(len(self.store.messages(tid)), 1)
+
+    def test_events_are_deduplicated_and_ordered(self):
+        tid = self.store.create_direct("local", "yalt/lab", "x")
+        new = self.store.add_events(tid, [{"id": "a", "timestamp": "t1"}, {"id": "b", "timestamp": "t2"},
+                                          {"no": "id"}])
+        self.assertEqual(new, 2)
+        self.assertEqual(self.store.add_events(tid, [{"id": "b", "timestamp": "t2"}]), 0)
+        rows = self.store.events(tid)
+        self.assertEqual([r["event"]["id"] for r in rows], ["a", "b"])
+        self.assertEqual([r["event"]["id"] for r in self.store.events(tid, after=rows[0]["seq"])], ["b"])
+        self.assertEqual(self.store.last_event_timestamp(tid), "t2")
+
+    def test_threads_for_contact_mixes_direct_and_tickets(self):
+        tid = self.store.create_direct("local", "yalt/lab", "x")
+        self.store.upsert_ticket("t-fleet-worker-1", contact_tier="local", repo="yalt/lab", title="Fix",
+                                 issue=3, container="fleet-worker-1", started_at="s", stopped_at=None)
+        self.store.upsert_ticket("t-fleet-worker-2", contact_tier="frontier", repo="yalt/lab", title="F2",
+                                 issue=4, container="fleet-worker-2", started_at="s", stopped_at=None)
+        ids = {t["id"] for t in self.store.threads_for("local", {"local"})}
+        self.assertEqual(ids, {tid, "t-fleet-worker-1"})
+        ticket = self.store.thread("t-fleet-worker-1")
+        self.assertEqual((ticket["kind"], ticket["state"]), ("ticket", "running"))
+        self.store.upsert_ticket("t-fleet-worker-1", contact_tier="local", repo="yalt/lab", title="Fix",
+                                 issue=3, container="fleet-worker-1", started_at="s", stopped_at="e")
+        self.assertEqual(self.store.thread("t-fleet-worker-1")["state"], "finished")
+
+    def test_changes_since_tracks_versions(self):
+        tid = self.store.create_direct("local", "yalt/lab", "x")
+        mark = self.store.thread(tid)["version"]
+        self.assertEqual(self.store.changes_since(mark), [])
+        self.store.set_state(tid, "starting")
+        self.assertEqual([t["id"] for t in self.store.changes_since(mark)], [tid])
