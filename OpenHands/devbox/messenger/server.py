@@ -24,6 +24,7 @@ PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction
                  "pr_number", "pr_url", "followups", "repo_created", "created_at", "updated_at")
 COOKIE = "fm_session"
 MAX_BODY = 65536
+KEEPALIVE_SECONDS = 5
 
 
 class RequestError(Exception):
@@ -228,8 +229,14 @@ class App:
 
     # -- streaming (used by serve)
     def stream(self, thread_id, after, write, alive):
-        """Push new events and thread changes until *alive()* is false."""
+        """Push new events and thread changes until *alive()* is false.
+
+        A keepalive goes out at once and then every KEEPALIVE_SECONDS: Firefox
+        closes an EventSource for good (no reconnect) after about 15 s without
+        a byte, which an idle thread would otherwise reach.
+        """
         version = self.store.thread(thread_id)["version"]
+        write(None)
         last_ping = time.monotonic()
         while alive():
             for item in self.store.events(thread_id, after=after):
@@ -239,7 +246,7 @@ class App:
             if row["version"] != version:
                 version = row["version"]
                 write({"type": "thread", "thread": self._thread_data(row)})
-            if time.monotonic() - last_ping > 15:
+            if time.monotonic() - last_ping > KEEPALIVE_SECONDS:
                 write(None)
                 last_ping = time.monotonic()
             time.sleep(1)

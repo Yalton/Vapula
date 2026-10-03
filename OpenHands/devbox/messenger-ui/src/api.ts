@@ -38,15 +38,36 @@ export function stream(
   onEvent: (e: CachedEvent) => void, onThread: (t: Thread) => void,
   onConnection: (connected: boolean) => void = () => {},
 ) {
-  const source = new EventSource(`/api/threads/${id}/stream?after=${after}`);
-  source.onopen = () => onConnection(true);
-  source.onerror = () => onConnection(false);
-  source.onmessage = (msg) => {
-    let data: { type?: string; seq?: number; event?: CachedEvent["event"]; thread?: Thread };
-    try { data = JSON.parse(msg.data); } catch { return; }  // ignore bad frames
-    onConnection(true);
-    if (data.type === "event" && data.event && typeof data.seq === "number") onEvent({ seq: data.seq, event: data.event });
-    if (data.type === "thread" && data.thread) onThread(data.thread);
+  // Firefox sometimes gives up on an EventSource for good (readyState CLOSED,
+  // no automatic retry). Reopen it ourselves from the last event we saw.
+  let last = after;
+  let source: EventSource | null = null;
+  let retry: ReturnType<typeof setTimeout> | null = null;
+  let stopped = false;
+  const open = () => {
+    source = new EventSource(`/api/threads/${id}/stream?after=${last}`);
+    source.onopen = () => onConnection(true);
+    source.onerror = () => {
+      onConnection(false);
+      if (source && source.readyState === EventSource.CLOSED && !stopped && retry === null) {
+        retry = setTimeout(() => { retry = null; if (!stopped) open(); }, 3000);
+      }
+    };
+    source.onmessage = (msg) => {
+      let data: { type?: string; seq?: number; event?: CachedEvent["event"]; thread?: Thread };
+      try { data = JSON.parse(msg.data); } catch { return; }  // ignore bad frames
+      onConnection(true);
+      if (data.type === "event" && data.event && typeof data.seq === "number") {
+        last = Math.max(last, data.seq);
+        onEvent({ seq: data.seq, event: data.event });
+      }
+      if (data.type === "thread" && data.thread) onThread(data.thread);
+    };
   };
-  return () => source.close();
+  open();
+  return () => {
+    stopped = true;
+    if (retry !== null) clearTimeout(retry);
+    source?.close();
+  };
 }

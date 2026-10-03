@@ -115,7 +115,7 @@ class GiteaTests(unittest.TestCase):
         path, method, body = req.call_args.args
         self.assertEqual((path, method), ("/orgs/fleet/repos", "POST"))
         self.assertEqual(body, {"name": "calc-ab12", "description": "A calculator", "private": True,
-                                "auto_init": True, "default_branch": "main"})
+                                "auto_init": True, "default_branch": "main", "gitignores": "Python"})
 
     def test_rename_and_describe(self):
         with patch.object(self.client, "request", return_value={"full_name": "fleet/py-calculator"}) as req:
