@@ -15,7 +15,12 @@ from fleet import broker_client, isolation, usage
 # Chosen on measurement, 2026-09-10: fastest of five models on the same issue
 # (59s), second-lowest prompt tokens, and 524,288 tokens of fully resident
 # context against 131,072 for the next best. See devhost-agents-runbook.md.
-MODEL = "openai/hf.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF:Q4_0"
+# The `nemotron-lightning:128k` tag is the same weights with num_ctx 131072 set
+# in its Modelfile; the plain tag runs at ollama's default window, because the
+# OpenAI-compatible API cannot request one. Switched 2026-10-03 after a spike:
+# 3/3 verified on the calculator task, fewer calls and tokens, and it stays
+# fully resident on the 4090 (18.2 of 18.2 GiB in VRAM).
+MODEL = "openai/nemotron-lightning:128k"
 LLM_BASE_URL = "http://172.17.0.1:8787/v1"
 
 
