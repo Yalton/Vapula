@@ -134,8 +134,10 @@ attempt (one retry, then `stalled`). The thread reason says
 - Agent-suggested names and descriptions are untrusted input: validated,
   size-limited, and never used in a shell or a path.
 - Direct pushes to `main` happen only for threads with `repo_created`.
-- The scanner never sees `fleet/` repositories as work: they carry no `agent`
-  label, and the bot's scanner token cannot read the org.
+- The scanner never sees `fleet/` repositories as work: `tracked_repos` skips
+  every repository whose owner is the messenger's org by name
+  (`FLEET_MESSENGER_ORG`, default `fleet`, compared case-insensitively),
+  whatever its token can read; they also carry no `agent` label.
 
 ## Testing
 

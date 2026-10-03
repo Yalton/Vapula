@@ -53,6 +53,9 @@ CANVAS = os.environ.get("CANVAS_URL", "http://127.0.0.1:8000")
 TOKEN_FILE = Path.home() / ".config" / "agent-fleet" / "gitea-token"
 WORKSPACE_ROOT = Path(os.environ.get("FLEET_WORKSPACE_ROOT", "/projects"))
 LABEL = "agent"
+# Fleet Messenger's own org: its repositories land on main without review, so
+# they are never fleet work even when the scanner's token can see them.
+MESSENGER_ORG = os.environ.get("FLEET_MESSENGER_ORG", "fleet")
 DISCOVERIES_FILE = ".fleet-discoveries.json"
 
 # The second local rung. A rung is only worth having if it fails differently, so
@@ -492,13 +495,15 @@ def prepare_worker_workspace(workdir, repo, branch, bot, token, base=None):
 
 def tracked_repos(token):
     """Every repository the bot collaborates on. Access *is* the fleet's repo set:
-    add the bot to a repo and it is tracked; remove it and it is not."""
+    add the bot to a repo and it is tracked; remove it and it is not. The
+    messenger's org is the exception: it is skipped by name."""
     repos, page = [], 1
     while True:
         batch = gitea(f"/user/repos?limit=50&page={page}", token)
         if not batch:
             break
-        repos.extend(r["full_name"] for r in batch)
+        repos.extend(r["full_name"] for r in batch
+                     if r["full_name"].split("/", 1)[0].lower() != MESSENGER_ORG.lower())
         if len(batch) < 50:
             break
         page += 1

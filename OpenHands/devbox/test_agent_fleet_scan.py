@@ -1093,6 +1093,19 @@ class EnrolledReposTests(unittest.TestCase):
             self.assertEqual(scan.enrolled_repos(), set())
 
 
+class TrackedReposTests(unittest.TestCase):
+    def test_the_messenger_org_is_never_tracked(self):
+        """Repositories the messenger creates land on their own main; the
+        scanner must never treat them as fleet work, whatever the token sees."""
+        listing = [{"full_name": "owner/game"}, {"full_name": "fleet/x"},
+                   {"full_name": "Fleet/y"}, {"full_name": "fleetwood/z"}]
+        with patch.object(scan, "gitea", return_value=listing):
+            self.assertEqual(scan.tracked_repos("t"), ["owner/game", "fleetwood/z"])
+
+    def test_the_org_name_follows_the_environment_default(self):
+        self.assertEqual(scan.MESSENGER_ORG, os.environ.get("FLEET_MESSENGER_ORG", "fleet"))
+
+
 class UnclaimableDiagnosticTests(unittest.TestCase):
     def test_ready_but_unclaimable_beads_are_named(self):
         """A stale assignee makes bd ready list a bead that bd ready --claim
