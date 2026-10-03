@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +23,8 @@ open(log, "a").write(json.dumps(sys.argv[1:]) + "\\n")
 if "--fail" in open(os.environ["FAKE_BD_MODE"]).read():
     sys.stderr.write("boom"); sys.exit(1)
 n = sum(1 for _ in open(log))
+if "where" in sys.argv:
+    print(json.dumps({"path": os.path.join(sys.argv[sys.argv.index("-C") + 1], ".beads")}))
 if "list" in sys.argv:
     ref = sys.argv[sys.argv.index("--external-ref") + 1]
     print(json.dumps([{"id": f"msg-{i}", "issue_type": "epic"}
@@ -53,7 +57,7 @@ class MirrorTests(unittest.TestCase):
         first = self.m.create_child("Core", "add()", parent, None)
         second = self.m.create_child("CLI", "argv", parent, first)
         self.m.close(first, "verified c0ffee")
-        calls = self.calls()
+        calls = [call for call in self.calls() if "where" not in call]
         self.assertIn("init", calls[0]); self.assertIn("--init-if-missing", calls[0])
         # init doesn't use -C (real bd doesn't allow -C with init for non-existent projects),
         # but all other calls do
@@ -82,3 +86,30 @@ class MirrorTests(unittest.TestCase):
         self.mode.write_text("--fail")
         with self.assertRaises(RuntimeError):
             self.m.create_parent("x", "d-1")
+
+    @unittest.skipUnless(shutil.which("bd") and shutil.which("git"), "real bd and git required")
+    def test_real_bd_uses_own_workspace_below_ancestor_workspace(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ancestor = Path(temp)
+            subprocess.run(["git", "init", "-q", str(ancestor)], check=True)
+            subprocess.run(["bd", "init", "--prefix", "ancestor", "--non-interactive",
+                            "--init-if-missing", "--stealth"], cwd=ancestor, check=True,
+                           capture_output=True, text=True)
+            mirror_dir = ancestor / "fleet" / "messenger"
+            mirror = BeadsMirror(mirror_dir)
+            mirror.ensure()
+            self.assertTrue((mirror_dir / ".git").exists())
+            where = json.loads(subprocess.check_output(
+                ["bd", "-C", str(mirror_dir), "where", "--json"], text=True))
+            self.assertEqual(Path(where["path"]).resolve(), (mirror_dir / ".beads").resolve())
+            parent = mirror.create_parent("Calculator", "d-real")
+            first = mirror.create_child("Core", "Implement core", parent, None)
+            second = mirror.create_child("CLI", "Add CLI", parent, first)
+            mirror.ensure()
+            self.assertEqual(mirror.create_parent("Calculator", "d-real"), parent)
+            local = json.loads(subprocess.check_output(
+                ["bd", "-C", str(mirror_dir), "list", "--all", "--json"], text=True))
+            inherited = json.loads(subprocess.check_output(
+                ["bd", "-C", str(ancestor), "list", "--all", "--json"], text=True))
+            self.assertEqual({item["id"] for item in local}, {parent, first, second})
+            self.assertEqual(inherited, [])

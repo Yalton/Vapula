@@ -30,7 +30,17 @@ class BeadsMirror:
 
     def ensure(self):
         self.db_dir.mkdir(parents=True, exist_ok=True)
-        self._run("init", "--prefix", "msg", "--non-interactive", "--init-if-missing", _cwd=str(self.db_dir))
+        # bd discovers workspaces through Git. An ancestor can have a different
+        # workspace, so establish a boundary at the Messenger-owned directory.
+        if not (self.db_dir / ".git").exists():
+            subprocess.run(["git", "init", "-q", str(self.db_dir)],
+                           capture_output=True, text=True, timeout=self.timeout, check=True)
+        self._run("init", "--prefix", "msg", "--non-interactive", "--init-if-missing",
+                  "--stealth", _cwd=str(self.db_dir))
+        location = json.loads(self._run("where", "--json"))["path"]
+        expected = (self.db_dir / ".beads").resolve()
+        if Path(location).resolve() != expected:
+            raise RuntimeError(f"bd workspace resolved to {location}, expected {expected}")
 
     def create_parent(self, title, thread_id):
         ref = f"messenger-{thread_id}"
