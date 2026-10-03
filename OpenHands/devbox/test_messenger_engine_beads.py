@@ -129,6 +129,18 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual((planning["status"], planning["bead_seq"]), ("FINISHED", 0))
         self.assertIsNotNone(planning["finished_at"])
 
+    def test_planner_stores_and_mirrors_every_bead_above_eight(self):
+        self.mirror.create_child.side_effect = [f"msg-{i}" for i in range(1, 12)]
+        self.plan_until_finished({"beads": [B(i) for i in range(1, 12)]})
+        self.assertEqual(self.store.thread(self.tid)["state"], "queued")
+        self.assertEqual(self.store.thread(self.tid)["bead_seq"], 1)
+        stored = self.store.plan(self.tid, 0)
+        self.assertEqual([item["title"] for item in stored],
+                         [f"Step {i}" for i in range(1, 12)])
+        self.assertEqual(stored[-1]["bd_id"], "msg-11")
+        self.assertEqual(self.mirror.create_child.call_count, 11)
+        self.assertEqual(self.mirror.create_child.call_args_list[-1].args[3], "msg-10")
+
     def test_invalid_plan_falls_back_to_one_bead_with_a_note(self):
         self.plan_until_finished("not json")
         thread = self.store.thread(self.tid)

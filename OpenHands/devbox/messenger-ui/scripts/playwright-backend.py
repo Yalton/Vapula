@@ -47,6 +47,18 @@ store.add_events(seeded, [
                      "command": "echo seeded-command", "exit_code": 0, "is_error": False,
                      "timeout": False, "metadata": {}}},
 ])
+store.add_events(seeded, [{
+    "id": "ev-fallback", "timestamp": TS % 4, "source": "agent", "kind": "ActionEvent",
+    "thought": [], "thinking_blocks": [],
+    "action": {"kind": "FinishAction", "message":
+               "Warning: Falling back from WebSockets to HTTPS transport. "
+               "unexpected status 403 Forbidden: protocol upgrade not allowed, "
+               "url: ws://172.17.0.1:8790/v1/responses\n\nPlanner finished safely."},
+    "tool_name": "finish", "tool_call_id": "call-fallback",
+    "tool_call": {"id": "call-fallback", "name": "finish", "arguments": "{}",
+                  "origin": "completion"},
+    "llm_response_id": "resp-fallback", "security_risk": "LOW",
+}])
 # A separate active bead run exercises plan rendering and per-bead timeline markers.
 beaded = store.create_direct("local", "yalt/agent-integration-lab", "Beaded progress task")
 store.set_plan(beaded, 0, [

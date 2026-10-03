@@ -11,7 +11,6 @@ from pathlib import Path
 PLAN_FILE = ".fleet-plan.json"
 BEAD_FILE = ".fleet-bead.json"
 LIMIT = 16384
-MAX_BEADS = 8
 FIELDS = {"title": 80, "description": 2000, "acceptance": 1000}
 
 
@@ -73,9 +72,8 @@ def read_plan(workspace):
     beads = data.get("beads") if isinstance(data, dict) else None
     if not isinstance(beads, list) or not beads:
         return None, f"{PLAN_FILE} has no beads"
+    # The byte limit bounds untrusted plans without silently dropping work.
     note = ""
-    if len(beads) > MAX_BEADS:
-        beads, note = beads[:MAX_BEADS], f"the plan had {len(beads)} beads; kept the first {MAX_BEADS}"
     cleaned = []
     for i, item in enumerate(beads, 1):
         if not isinstance(item, dict):

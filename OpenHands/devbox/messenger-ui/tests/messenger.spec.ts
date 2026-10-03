@@ -18,6 +18,30 @@ async function signIn(page: import("@playwright/test").Page) {
   await expect(page.getByRole("button", { name: /Local/ })).toBeVisible();
 }
 
+test("planning shows activity before a bead plan is available", async ({ page }) => {
+  await signIn(page);
+  const threads = await page.evaluate(async () =>
+    (await fetch("/api/contacts/local/threads")).json());
+  const thread = threads.find((item: { instruction: string }) =>
+    item.instruction === "Beaded progress task");
+  await page.route(`**/api/threads/${thread.id}`, (route) =>
+    route.fulfill({ json: { ...thread, state: "planning", beads: [], bead_plans: [], messages: [] } }));
+  await page.route(`**/api/threads/${thread.id}/events?*`, (route) =>
+    route.fulfill({ json: { items: [], next: 0 } }));
+  await page.route(`**/api/threads/${thread.id}/stream?*`, (route) =>
+    route.fulfill({ status: 200, contentType: "text/event-stream", body: ": idle\n\n" }));
+  await page.getByRole("button", { name: /Beaded progress task/ }).click();
+  await expect(page.getByRole("status", { name: "Planning in progress" })).toBeVisible();
+  await expect(page.getByRole("progressbar", { name: "Planning in progress" })).toBeVisible();
+});
+
+test("known HTTPS fallback notice does not obscure a finished message", async ({ page }) => {
+  await signIn(page);
+  await page.getByRole("button", { name: /Seeded direct task/ }).click();
+  await expect(page.getByText("Planner finished safely.")).toBeVisible();
+  await expect(page.getByText(/Falling back from WebSockets/)).toHaveCount(0);
+});
+
 test("seeded direct thread renders agent events, stalled reason, retry, and queues a message", async ({ page }) => {
   await signIn(page);
   await page.getByRole("button", { name: /Seeded direct task/ }).click();

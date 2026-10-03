@@ -68,8 +68,9 @@ PLANNING_PROMPT = """You are planning work on the repository {repo}, checked out
 Task from the owner:
 {instruction}
 {follow_ups}
-Break the task into 1 to 8 small, ordered steps ("beads"). Each bead must be doable by a small
-coding model in one short session, must leave the project working, and must be checkable.
+Break the task into as many small, ordered steps ("beads") as it needs. Do not split work
+arbitrarily. Each bead must be doable by a small coding model in one short session, must leave
+the project working, and must be checkable.
 Read the repository first. Do not change any project file. Never ask the owner a question.
 
 Write the plan to `{plan_file}` at the repository root as JSON, then finish:

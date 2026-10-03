@@ -35,11 +35,12 @@ class ReadPlanTests(unittest.TestCase):
         self.assertEqual(note, "")
         self.assertFalse((self.root / plan.PLAN_FILE).exists())
 
-    def test_more_than_eight_beads_are_truncated(self):
+    def test_more_than_eight_beads_are_preserved(self):
         self.write({"beads": [bead(i) for i in range(1, 12)]})
         beads, note = plan.read_plan(self.root)
-        self.assertEqual(len(beads), 8)
-        self.assertIn("first 8", note)
+        self.assertEqual(len(beads), 11)
+        self.assertEqual(beads[-1]["title"], "Step 11")
+        self.assertEqual(note, "")
 
     def test_read_plan_rejects_bad_input(self):
         cases = {"missing": None, "not json": "{", "not object": [1], "no beads": {"beads": []},
@@ -145,8 +146,9 @@ class PromptTests(unittest.TestCase):
     def test_planning_prompt(self):
         text = prompts.planning_prompt(repo="fleet/x", instruction="Make a calculator", follow_ups=[],
                                        existing_work=False)
-        for needle in (plan.PLAN_FILE, "1 to 8", "Do not change", "acceptance", "Never ask"):
+        for needle in (plan.PLAN_FILE, "as many small", "Do not change", "acceptance", "Never ask"):
             self.assertIn(needle, text)
+        self.assertNotIn("1 to 8", text)
 
     def test_bead_prompt(self):
         text = prompts.bead_prompt(repo="fleet/x", task_line="Make a calculator", bead=bead(2), n=2, total=3,

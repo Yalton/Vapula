@@ -55,10 +55,10 @@ bead in turn.
 4. Plan file: `{"beads": [{"title": str, "description": str, "acceptance": str}, ...]}`.
    Read with the same untrusted-file rules as `.fleet-repo.json` (size limit
    16 KiB, no symlinks, regular file only, removed after reading, never
-   committed). Valid when it holds 1 to 8 beads, each with a non-empty title
+   committed). Valid when it holds one or more beads, each with a non-empty title
    (at most 80 characters), description (at most 2,000) and acceptance (at most
-   1,000). More than 8 beads: the first 8 are kept and the thread notes it.
-   Control characters are stripped.
+   1,000). Every valid bead within the file-size limit is kept. Control
+   characters are stripped.
 5. Invalid, missing, or planner error: a single bead with the owner's
    instruction as its description and "the project's verification command
    passes" as its acceptance. The thread notes why.

@@ -12,6 +12,18 @@ type Entry =
   | { kind: "event"; at: number; event: CachedEvent["event"]; series: number; bead_seq: number; index: number; sectionStart?: boolean }
   | { kind: "message"; at: number; message: OwnerMessage; key: number };
 
+const benignFallback = /^Warning: Falling back from WebSockets to HTTPS transport\. unexpected status 403 Forbidden: protocol upgrade not allowed, url: wss?:\/\/[^\s]+\/v1\/responses\s*/;
+
+/** Keep the stored event intact; omit a known broker transport notice from the UI. */
+function displayEvent(event: CachedEvent["event"]): CachedEvent["event"] {
+  const action = event.action;
+  if (event.kind !== "ActionEvent" || !action || typeof action !== "object") return event;
+  const details = action as Record<string, unknown>;
+  if (details.kind !== "FinishAction" || typeof details.message !== "string") return event;
+  const message = details.message.replace(benignFallback, "");
+  return message === details.message ? event : { ...event, action: { ...details, message } };
+}
+
 /** Agent events and the owner's messages in one timeline, ordered by time. */
 function timeline(visible: CachedEvent[], messages: OwnerMessage[]): Entry[] {
   const entries: Entry[] = visible.map(({ event, series, bead_seq }, index) => ({ kind: "event", at: when(event.timestamp), event, series, bead_seq, index }));
@@ -68,8 +80,9 @@ export function ThreadView({ threadId, onAuthLost }: { threadId: string; onAuthL
     return () => { closed = true; close(); };
   }, [threadId]);
 
-  const all = useMemo(() => events.map((e) => e.event), [events]);
-  const visible = useMemo(() => events.filter((e) => shouldRenderEvent(e.event as never)), [events]);
+  const displayEvents = useMemo(() => events.map((e) => ({ ...e, event: displayEvent(e.event) })), [events]);
+  const all = useMemo(() => displayEvents.map((e) => e.event), [displayEvents]);
+  const visible = useMemo(() => displayEvents.filter((e) => shouldRenderEvent(e.event as never)), [displayEvents]);
   const entries = useMemo(() => timeline(visible, thread?.messages ?? []), [visible, thread?.messages]);
 
   const send = (e: FormEvent) => {
@@ -98,7 +111,8 @@ export function ThreadView({ threadId, onAuthLost }: { threadId: string; onAuthL
       .finally(() => setRetrying(false));
   };
 
-  if (!thread) return loadError ? <div className="p-6 text-red-400" role="alert">{loadError}</div> : null;
+  if (!thread) return loadError ? <div className="p-6 text-red-400" role="alert">{loadError}</div>
+    : <div className="p-6 text-sm text-neutral-400" role="status">Loading task…</div>;
   return (
     <main className="flex h-screen flex-col">
       <header className="flex items-center gap-3 border-b border-neutral-800 px-4 py-2">
@@ -114,6 +128,12 @@ export function ThreadView({ threadId, onAuthLost }: { threadId: string; onAuthL
       {thread.reason && <div className="bg-amber-950 px-4 py-1 text-sm text-amber-200">{thread.reason}</div>}
       <div className="flex-1 space-y-2 overflow-y-auto p-4">
         {thread.instruction && <div className="rounded bg-violet-950 p-2">{thread.instruction}</div>}
+        {thread.state === "planning" && <section className="rounded border border-violet-800 bg-violet-950/30 p-3" role="status" aria-label="Planning in progress">
+          <div className="mb-2 text-sm">Planning your task… <span className="text-neutral-400">Reading the repository and drafting steps can take a few minutes.</span></div>
+          <div className="h-1.5 overflow-hidden rounded bg-neutral-800" role="progressbar" aria-label="Planning in progress">
+            <div className="planning-progress h-full w-1/3 rounded bg-violet-500" />
+          </div>
+        </section>}
         {thread.beads?.length > 0 && <section aria-label="Bead plan" className="rounded border border-neutral-700 p-3">
           <h2 className="mb-2 text-sm font-medium">Plan{thread.planner ? ` · planned by ${thread.planner === "local" ? "Local/fallback" : thread.planner === "claude" ? "Claude" : thread.planner === "codex" ? "Codex" : thread.planner}` : ""}</h2>
           <ol className="space-y-1">{thread.beads.map((bead) => {
