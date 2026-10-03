@@ -166,3 +166,16 @@ class StoreTests(unittest.TestCase):
         self.store.update_attempt(first, stage="pushed")
         self.assertTrue(self.store.has_pushed_attempt(tid))
         self.assertFalse(self.store.has_pushed_attempt(self.store.create_direct("local", "o/r", "x")))
+
+    def test_old_row_survives_migration_as_not_created(self):
+        import sqlite3
+        path = Path(self.dir.name) / "old-row.db"
+        db = sqlite3.connect(path)
+        db.executescript(SCHEMA_WITHOUT_REPO_CREATED)
+        db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, created_at,"
+                   " updated_at, version) VALUES ('d-old', 'direct', 'local', 'o/r', 'x', 'merged',"
+                   " 't', 't', 1)")
+        db.commit()
+        db.close()
+        thread = store_module.Store(path).thread("d-old")
+        self.assertEqual((thread["repo"], thread["state"], thread["repo_created"]), ("o/r", "merged", 0))
