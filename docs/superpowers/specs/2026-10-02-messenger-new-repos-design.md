@@ -69,9 +69,11 @@ The agent may write `.fleet-repo.json` at the repository root:
 `{"name": "py-calculator", "description": "A command-line calculator"}`.
 The prompt for new-repository threads says so.
 
-Before pushing, the engine reads the file with the same limits as
+Before committing, the engine reads the file with the same limits as
 `.fleet-assumptions.md` (bounded read, symlinks and directories removed and
-ignored) and deletes it so it is never committed. A suggested name is used
+ignored) and deletes it so it is never committed. After the push succeeds,
+the engine applies the suggestion; renaming after the push keeps the push on
+the URL the trusted clone was made from. A suggested name is used
 when it matches `^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$` and no repository of
 that name exists in the org; the engine then renames the repository and
 updates `repo`. A description up to 200 characters is set on the repository.
