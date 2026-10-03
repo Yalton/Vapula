@@ -32,7 +32,7 @@ GIVE_UP_AFTER_SECONDS = 1800  # ...and only once this long has passed since the 
 MERGEABILITY_CONFIRM_SECONDS = 120
 REPO_REQUEST = ".fleet-repo-request.json"
 NAME_ATTEMPTS = 3
-PUSH_REJECTED = ("rejected", "non-fast-forward", "fetch first")
+PUSH_REJECTED = ("[rejected]", "non-fast-forward", "fetch first")
 RETRY_REQUESTED = "retry requested"
 TERMINAL = {"FINISHED", "STOPPED", "PAUSED", "ERROR", "FAILED"}
 GONE = "GONE"  # the worker's API is unreachable and Docker no longer runs it
@@ -178,22 +178,31 @@ class Engine:
             self.store.set_state(thread["id"], thread["state"], reason)
 
     def _ensure_repo(self, thread):
-        """Create the private repository of a thread that named none; idempotent."""
+        """Create the private repository of a thread that named none; idempotent.
+
+        The description marks the repository as this thread's, so a restart after
+        a lost response adopts it instead of creating a second one.
+        """
         if thread["repo"]:
             return thread
         org = self.cfg.new_repo_org
+        marker = f"fleet thread {thread['id']}"
+        last = ""
         for attempt in range(NAME_ATTEMPTS):
             suffix = thread["id"][2:6] if attempt == 0 else secrets.token_hex(2)
             name = naming.provisional_name(thread["instruction"], suffix)
             try:
-                self.git.create_org_repo(org, name, "")
+                self.git.create_org_repo(org, name, marker)
             except GiteaError as exc:
-                if exc.status == 409:
+                if exc.status != 409:
+                    raise
+                last = self._clean(exc, 200)
+                existing = self.git.request(f"/repos/{org}/{name}")
+                if not isinstance(existing, dict) or existing.get("description") != marker:
                     continue
-                raise
             self.store.set_repo(thread["id"], f"{org}/{name}", created=True)
             return self.store.thread(thread["id"])
-        raise RuntimeError("could not find a free repository name")
+        raise RuntimeError(f"could not find a free repository name: {last}")
 
     # queued -> starting -> running
     def _on_queued(self, thread):
@@ -388,9 +397,10 @@ class Engine:
             except subprocess.CalledProcessError as exc:
                 text = f"{exc.stderr or ''}{exc.output or ''}"
                 if thread["repo_created"] and any(word in text for word in PUSH_REJECTED):
-                    self.store.set_state(thread["id"], "stalled",
-                                         "main changed while the agent worked; "
-                                         "retry to start again from the current main")
+                    reason = ("main changed while the agent worked; "
+                              "retry to start again from the current main")
+                    self.store.update_attempt(attempt["id"], detail=reason)
+                    self.store.set_state(thread["id"], "stalled", reason)
                     return
                 raise
             self.store.update_attempt(attempt["id"], stage="pushed")
@@ -422,18 +432,29 @@ class Engine:
             return ""
         repo = thread["repo"]
         org, current = repo.split("/", 1)
-        try:
-            if name and name != current:
-                if self.git.repo_exists(f"{org}/{name}"):
-                    return f"suggested name {name} already exists; kept {current}"
-                self.git.rename_repo(repo, name)
-                repo = f"{org}/{name}"
-                self.store.set_repo(thread["id"], repo, created=True)
-            if description:
+        notes = []
+        if name and name != current:
+            try:
+                target = f"{org}/{name}"
+                if self.git.repo_exists(target):
+                    now_named = self.git.request(f"/repos/{repo}")
+                    if isinstance(now_named, dict) and now_named.get("full_name") == target:
+                        repo = target  # a rename whose response was lost already happened
+                        self.store.set_repo(thread["id"], repo, created=True)
+                    else:
+                        notes.append(f"suggested name {name} already exists; kept {current}")
+                else:
+                    self.git.rename_repo(repo, name)
+                    repo = target
+                    self.store.set_repo(thread["id"], repo, created=True)
+            except Exception as exc:  # noqa: BLE001 - naming never blocks the result
+                notes.append(f"could not rename the repository: {self._clean(exc, 200)}")
+        if description:
+            try:
                 self.git.set_description(repo, description)
-        except Exception as exc:  # noqa: BLE001 - naming never blocks the result
-            return f"could not rename or describe the repository: {self._clean(exc, 200)}"
-        return note
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"could not set the repository description: {self._clean(exc, 200)}")
+        return "; ".join(notes) if notes else note
 
     def _fail_attempt(self, thread, attempt, reason):
         self.store.update_attempt(attempt["id"], detail=reason, finished_at=attempt["finished_at"] or now())

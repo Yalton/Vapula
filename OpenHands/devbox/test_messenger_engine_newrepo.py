@@ -83,6 +83,42 @@ class NewRepoTests(unittest.TestCase):
         self.assertIn("403", thread["reason"])
 
 
+    def test_lost_create_response_adopts_the_repo_instead_of_making_a_second(self):
+        marker = f"fleet thread {self.tid}"
+        self.git.create_org_repo.side_effect = GiteaError(0, "timeout")
+        self.eng.step(self.store.thread(self.tid))
+        self.assertEqual(self.store.thread(self.tid)["repo"], "")
+        first = self.git.create_org_repo.call_args.args[1]
+        self.assertEqual(self.git.create_org_repo.call_args.args[2], marker)
+        self.git.create_org_repo.reset_mock()
+        self.git.create_org_repo.side_effect = GiteaError(409, "exists")
+        self.git.request.return_value = {"description": marker}
+        self.launch()
+        self.git.create_org_repo.assert_called_once()
+        self.assertEqual(self.git.create_org_repo.call_args.args[1], first)
+        self.git.request.assert_called_with(f"/repos/fleet/{first}")
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["repo"], thread["repo_created"]), (f"fleet/{first}", 1))
+
+    def test_409_with_foreign_description_tries_the_next_suffix(self):
+        self.git.create_org_repo.side_effect = [GiteaError(409, "exists"), {"full_name": "x"}]
+        self.git.request.return_value = {"description": "someone else's"}
+        self.launch()
+        self.assertEqual(self.git.create_org_repo.call_count, 2)
+        first, second = [c.args[1] for c in self.git.create_org_repo.call_args_list]
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.store.thread(self.tid)["repo"], f"fleet/{second}")
+
+    def test_three_collisions_report_the_last_409(self):
+        self.git.create_org_repo.side_effect = GiteaError(409, "name taken here")
+        self.git.request.return_value = {"description": "other"}
+        self.eng.step(self.store.thread(self.tid))
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["repo"], "")
+        self.assertIn("name taken here", thread["reason"])
+        self.assertEqual(self.git.create_org_repo.call_count, 3)
+
+
 class NewRepoPublishTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -197,3 +233,75 @@ class NewRepoPublishTests(unittest.TestCase):
         self.assertEqual(prep.call_args.args[2], "main")
         self.assertEqual(prep.call_args.kwargs["source"], "main")
         self.git.create_org_repo.assert_not_called()
+
+    def test_hook_declined_push_is_not_treated_as_main_changed(self):
+        self.change()
+        declined = subprocess.CalledProcessError(1, ["git", "push"], output="",
+                                                 stderr="! [remote rejected] main (pre-receive hook declined)")
+        self.publish(push_error=declined)
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["state"], "publishing")
+        self.assertNotIn("main changed", thread["reason"])
+
+    def test_push_rejection_is_recorded_on_the_attempt(self):
+        self.change()
+        rejected = subprocess.CalledProcessError(1, ["git", "push"], output="",
+                                                 stderr="! [rejected] HEAD -> main (fetch first)")
+        self.publish(push_error=rejected)
+        self.assertIn("main changed", self.store.attempt(self.aid)["detail"])
+
+    def test_rename_whose_response_was_lost_is_adopted(self):
+        self.git.repo_exists.return_value = True
+        self.git.request.return_value = {"full_name": "fleet/py-calculator"}
+        self.change({"name": "py-calculator", "description": "A calculator"})
+        self.publish()
+        self.git.rename_repo.assert_not_called()
+        self.git.set_description.assert_called_once_with("fleet/py-calculator", "A calculator")
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["repo"]), ("merged", "fleet/py-calculator"))
+
+    def test_description_is_set_even_when_the_name_is_taken(self):
+        self.git.repo_exists.return_value = True
+        self.git.request.return_value = {"full_name": "fleet/other"}
+        self.change({"name": "py-calculator", "description": "A calculator"})
+        self.publish()
+        self.git.set_description.assert_called_once_with("fleet/make-a-calculator-ab12", "A calculator")
+
+    def test_description_is_set_even_when_the_name_is_invalid(self):
+        self.change({"name": "../evil", "description": "A calculator"})
+        self.publish()
+        self.git.set_description.assert_called_once_with("fleet/make-a-calculator-ab12", "A calculator")
+
+    def test_rename_and_description_failures_have_separate_notes(self):
+        self.git.rename_repo.side_effect = GiteaError(500, "boom")
+        self.git.set_description.side_effect = GiteaError(500, "nope")
+        self.change({"name": "py-calculator", "description": "A calculator"})
+        self.publish()
+        reason = self.store.thread(self.tid)["reason"]
+        self.assertIn("could not rename the repository", reason)
+        self.assertIn("could not set the repository description", reason)
+
+    def test_resume_from_committed_pushes_once_and_merges(self):
+        self.change()
+        self.store.update_attempt(self.aid, stage="committed")
+        candidate_import = MagicMock()
+        with patch("fleet.recovery.import_candidate", candidate_import), \
+             patch("fleet.recovery.verify") as verify, patch("fleet.recovery.commit") as commit, \
+             patch("fleet.recovery.push") as push:
+            self.eng.step(self.store.thread(self.tid))
+        push.assert_called_once_with(self.trusted, "main", token="T")
+        candidate_import.assert_not_called()
+        verify.assert_not_called()
+        commit.assert_not_called()
+        self.assertEqual(self.store.thread(self.tid)["state"], "merged")
+
+    def test_resume_from_pushed_applies_the_request_without_pushing(self):
+        (self.trusted / engine.REPO_REQUEST).write_text(json.dumps(
+            {"name": "py-calculator", "description": "A calculator", "note": ""}))
+        self.store.update_attempt(self.aid, stage="pushed")
+        with patch("fleet.recovery.import_candidate") as imp, patch("fleet.recovery.push") as push:
+            self.eng.step(self.store.thread(self.tid))
+        push.assert_not_called()
+        imp.assert_not_called()
+        self.git.rename_repo.assert_called_once_with("fleet/make-a-calculator-ab12", "py-calculator")
+        self.assertEqual(self.store.thread(self.tid)["state"], "merged")

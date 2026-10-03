@@ -76,8 +76,6 @@ def read_request(workspace):
     if not isinstance(data, dict):
         return None, None, f"{REQUEST_FILE} must be a JSON object"
     name = data.get("name")
-    if not valid_name(name):
-        return None, None, f"suggested name {str(name)[:60]!r} is not a valid repository name"
     description = data.get("description")
     if isinstance(description, str):
         # Strip control characters, keep only printable text
@@ -85,4 +83,6 @@ def read_request(workspace):
         description = description[:DESCRIPTION_LIMIT]
     else:
         description = None
+    if not valid_name(name):
+        return None, description, f"suggested name {str(name)[:60]!r} is not a valid repository name"
     return name, description, ""
