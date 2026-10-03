@@ -598,7 +598,7 @@ class Engine:
         try:
             self.store.add_events(thread["id"], worker_events.fetch_events(
                 self.worker(attempt), self.store.last_event_timestamp(thread["id"])),
-                bead_seq=thread["bead_seq"])
+                bead_seq=attempt["bead_seq"], series=attempt["series"])
         except Exception as exc:  # noqa: BLE001 - never blocks the stop
             print(f"messenger: {thread['id']} final events unavailable: {self._clean(exc)}",
                   file=sys.stderr)

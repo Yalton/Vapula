@@ -71,7 +71,7 @@ for seq, bead_seq in enumerate((0, 1, 2), 4):
         "id": f"followup-event-{seq}", "timestamp": TS % seq, "source": "agent", "kind": "MessageEvent",
         "llm_message": {"role": "assistant", "content": text(f"followup-progress-{seq}")},
         "activated_skills": [], "extended_content": [],
-    }], bead_seq=bead_seq)
+    }], bead_seq=bead_seq, series=1)
 stalled_beads = store.create_direct("local", "yalt/agent-integration-lab", "Stalled bead task")
 store.set_plan(stalled_beads, 0, [
     {"title": "Recovery core", "description": "core", "acceptance": "passes"},

@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS attempts (
   endpoint TEXT NOT NULL DEFAULT '', key TEXT NOT NULL DEFAULT '', conversation TEXT NOT NULL DEFAULT '',
   starting_sha TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT '', commit_sha TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
-  finished_at TEXT, bead_seq INTEGER NOT NULL DEFAULT 0);
+  finished_at TEXT, bead_seq INTEGER NOT NULL DEFAULT 0,
+  series INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, text TEXT NOT NULL,
   created_at TEXT NOT NULL, attempt_id INTEGER);
@@ -56,7 +57,7 @@ BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 MIGRATIONS = {
     "threads": {"repo_created": "INTEGER NOT NULL DEFAULT 0", "planner": "TEXT NOT NULL DEFAULT ''",
                 "bead_seq": "INTEGER NOT NULL DEFAULT 0"},
-    "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0"},
+    "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0"},
 }
 
@@ -209,8 +210,10 @@ class Store:
     def new_attempt(self, thread_id, branch, workspace, provider, bead_seq=0):
         with closing(self._connect()) as db, db:
             cur = db.execute("INSERT INTO attempts (thread_id, branch, workspace, provider, created_at,"
-                             " bead_seq) VALUES (?, ?, ?, ?, ?, ?)",
-                             (thread_id, branch, workspace, provider, now(), bead_seq))
+                             " bead_seq, series) SELECT ?, ?, ?, ?, ?, ?, followups FROM threads WHERE id = ?",
+                             (thread_id, branch, workspace, provider, now(), bead_seq, thread_id))
+            if cur.rowcount != 1:
+                raise KeyError(thread_id)
             return cur.lastrowid
 
     def attempt_count(self, thread_id, bead_seq):
@@ -271,11 +274,9 @@ class Store:
     def messages(self, thread_id):
         return self._rows("SELECT * FROM messages WHERE thread_id = ? ORDER BY id", (thread_id,))
 
-    def add_events(self, thread_id, events, bead_seq=0):
+    def add_events(self, thread_id, events, bead_seq=0, series=0):
         added = 0
         with closing(self._connect()) as db, db:
-            thread = db.execute("SELECT followups FROM threads WHERE id = ?", (thread_id,)).fetchone()
-            series = thread["followups"] if thread else 0
             for event in events:
                 if not isinstance(event, dict) or not isinstance(event.get("id"), str):
                     continue

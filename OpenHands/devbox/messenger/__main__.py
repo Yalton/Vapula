@@ -55,11 +55,13 @@ def main():
 
     def poll():
         live = tickets.sync(store)
+        series_by_thread = {}
         for thread in store.open_direct():
             attempt = store.current_attempt(thread["id"])
             if thread["state"] in {"planning", "running"} and attempt and attempt["key"]:
-                live.append((thread["id"], eng.worker(attempt), thread["bead_seq"]))
-        worker_events.poll_once(store, live)
+                live.append((thread["id"], eng.worker(attempt), attempt["bead_seq"]))
+                series_by_thread[thread["id"]] = attempt["series"]
+        worker_events.poll_once(store, live, series_by_thread=series_by_thread)
 
     last_reap = [time.monotonic()]
 

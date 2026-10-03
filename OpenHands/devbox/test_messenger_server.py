@@ -172,7 +172,7 @@ class ServerTests(unittest.TestCase):
         self.store.set_state(tid, "running", followups=0, bead_seq=1)
         self.store.add_events(tid, [{"id": "series-one"}], bead_seq=1)
         self.store.set_state(tid, "running", followups=1, bead_seq=1)
-        self.store.add_events(tid, [{"id": "series-two"}], bead_seq=1)
+        self.store.add_events(tid, [{"id": "series-two"}], bead_seq=1, series=1)
         _, body = self.json("GET", f"/api/threads/{tid}")
         self.assertEqual([(p["series"], p["beads"][0]["title"]) for p in body["bead_plans"]],
                          [(0, "First pass"), (1, "Follow-up pass")])

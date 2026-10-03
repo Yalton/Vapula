@@ -22,7 +22,7 @@ test("seeded direct thread renders agent events, stalled reason, retry, and queu
   await signIn(page);
   await page.getByRole("button", { name: /Seeded direct task/ }).click();
   await expect(page.getByText("seeded-agent-text")).toBeVisible();
-  await expect(page.getByText("Planning", { exact: true })).toHaveCount(0);
+  await expect(page.getByText(/^Planning · series/)).toHaveCount(0);
   await expect(page.getByText(/Bead \d+\/\d+:/)).toHaveCount(0);
   await expect(page.getByText("echo seeded-command").first()).toBeVisible();
   await expect(page.getByText("seeded stall reason").first()).toBeVisible();

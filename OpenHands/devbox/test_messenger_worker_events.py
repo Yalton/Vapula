@@ -48,6 +48,19 @@ class WorkerEventsTests(unittest.TestCase):
             self.assertEqual(worker_events.poll_once(self.store, [(self.tid, W, 2)]), 0)
         self.assertEqual([(r["event"]["id"], r["bead_seq"]) for r in self.store.events(self.tid)], [("e1", 2)])
 
+    def test_delayed_worker_events_keep_the_captured_series(self):
+        attempt_id = self.store.new_attempt(self.tid, "b", "/w", "local", bead_seq=2)
+        captured_series = self.store.attempt(attempt_id)["series"]
+
+        def delayed_fetch(_worker, _since):
+            self.store.set_state(self.tid, "queued", followups=1)
+            return [{"id": "old-series", "timestamp": "t1"}]
+
+        with patch("messenger.worker_events.fetch_events", side_effect=delayed_fetch):
+            self.assertEqual(worker_events.poll_once(
+                self.store, [(self.tid, W, 2)], series_by_thread={self.tid: captured_series}), 1)
+        self.assertEqual(self.store.events(self.tid)[0]["series"], 0)
+
     def test_send_message_posts_user_text_and_tolerates_429(self):
         with patch("fleet.isolation._request") as req:
             worker_events.send_message(W, "use pytest")

@@ -81,9 +81,13 @@ class StoreTests(unittest.TestCase):
 
     def test_events_keep_the_plan_series_where_they_were_recorded(self):
         tid = self.store.create_direct("local", "o/r", "x")
-        self.store.add_events(tid, [{"id": "first"}], bead_seq=1)
+        first_attempt = self.store.new_attempt(tid, "b", "/w1", "local", bead_seq=1)
         self.store.set_state(tid, "running", followups=1)
-        self.store.add_events(tid, [{"id": "second"}], bead_seq=1)
+        second_attempt = self.store.new_attempt(tid, "b", "/w2", "local", bead_seq=1)
+        self.assertEqual((self.store.attempt(first_attempt)["series"],
+                          self.store.attempt(second_attempt)["series"]), (0, 1))
+        self.store.add_events(tid, [{"id": "first"}], bead_seq=1, series=0)
+        self.store.add_events(tid, [{"id": "second"}], bead_seq=1, series=1)
         self.assertEqual([(e["event"]["id"], e["series"]) for e in self.store.events(tid)],
                          [("first", 0), ("second", 1)])
 
