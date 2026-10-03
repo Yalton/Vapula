@@ -258,7 +258,9 @@ def prepare(workdir: str | Path, clean_url: str, branch: str, *, token: str,
     # Git stores only `clean_url` in .git/config.
     parent = workspace.parent
     parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "clone", clean_url, str(workspace)], check=True,
+    # Local clones hardlink Git objects by default. Worker write access would
+    # then also grant write access to the controller's verified repository.
+    subprocess.run(["git", "clone", "--no-local", clean_url, str(workspace)], check=True,
                    capture_output=True, text=True,
                    env=_credential_env(token, clean_url))
     source_ref = source or f"origin/{branch}"

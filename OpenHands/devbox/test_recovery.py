@@ -49,6 +49,30 @@ class RecoveryTests(unittest.TestCase):
         return recovery.import_candidate(worker, Path(self.tempdir.name) / "trusted", remote,
                                          "fix/issue-1", token="", starting_sha=starting_sha)
 
+    def test_local_worker_clone_cannot_modify_source_git_objects(self):
+        source_head = subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        worker, _ = recovery.prepare(
+            Path(self.tempdir.name) / "worker", str(self.repo), "fix/issue-1",
+            token="", source=source_head,
+        )
+        source_objects = [p for p in (self.repo / ".git" / "objects").rglob("*") if p.is_file()]
+        worker_objects = [p for p in (worker / ".git" / "objects").rglob("*") if p.is_file()]
+        self.assertTrue(source_objects)
+        self.assertTrue(worker_objects)
+        source_inodes = {(p.stat().st_dev, p.stat().st_ino) for p in source_objects}
+        self.assertTrue(all((p.stat().st_dev, p.stat().st_ino) not in source_inodes
+                            for p in worker_objects))
+        worker_objects[0].chmod(worker_objects[0].stat().st_mode | 0o200)
+        worker_objects[0].write_bytes(b"worker damaged its own git object")
+        content = subprocess.run(
+            ["git", "-C", str(self.repo), "show", "HEAD:work.txt"],
+            check=True, capture_output=True, text=True,
+        ).stdout
+        self.assertEqual(content, "base\n")
+
     def test_dirty_workspace_is_a_recoverable_candidate(self):
         worker, start, remote = self._worker()
         (worker / "work.txt").write_text("candidate\n")
