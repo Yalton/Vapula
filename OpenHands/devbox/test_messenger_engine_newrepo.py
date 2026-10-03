@@ -265,6 +265,27 @@ class NewRepoPublishTests(unittest.TestCase):
         self.publish(verified=False, detail="verification rejected: unittest discovered zero tests")
         self.assertIn("no tests found", self.store.thread(self.tid)["reason"])
 
+    def test_tests_in_the_wrong_place_get_an_actionable_reason(self):
+        details = ["\n----\nRan 0 tests in 0.000s\n\nNO TESTS RAN\n",
+                   "  File \"loader.py\", line 315\nImportError: Start directory is not importable: 'tests'\n"]
+        for detail in details:
+            with self.subTest(detail=detail[-30:]):
+                self.store.set_state(self.tid, "publishing", retries_used=0)
+                self.store.update_attempt(self.aid, stage="launched")
+                self.change()
+                self.publish(verified=False, detail=detail)
+                reason = self.store.thread(self.tid)["reason"]
+                self.assertIn("no tests found by `python -m unittest discover -s tests -v`", reason)
+                self.assertIn("tests/test_*.py", reason)
+
+    def test_new_repo_prompt_states_the_test_layout(self):
+        from messenger import prompts
+        text = prompts.direct_prompt(repo="fleet/x", instruction="make it", follow_ups=[],
+                                     verify_command="python -m unittest discover -s tests -v", new_repo=True)
+        self.assertIn("top-level `tests/` directory", text)
+        self.assertIn("tests/test_*.py", text)
+        self.assertIn("run exactly", text)
+
     def test_follow_up_on_created_repo_starts_from_main(self):
         self.store.set_state(self.tid, "merged")
         self.store.add_message(self.tid, "add a square root button")

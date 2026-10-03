@@ -228,6 +228,13 @@ class CiTests(unittest.TestCase):
         self.assertEqual(self.store.thread(self.tid)["state"], "queued")
         self.assertEqual(self.store.thread(self.tid)["followups"], 0)
 
+    def test_owner_retry_restores_the_automatic_retry(self):
+        # An owner's Retry gets the same two attempts as a new task.
+        self.store.set_state(self.tid, "stalled", "verification failed", pr_number=None, retries_used=1)
+        self.eng.retry(self.tid)
+        self.eng.tick()
+        self.assertEqual(self.store.thread(self.tid)["retries_used"], 0)
+
     def test_retry_of_an_open_thread_does_nothing(self):
         self.eng.retry(self.tid)
         thread = self.store.thread(self.tid)

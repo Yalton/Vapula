@@ -29,6 +29,8 @@ EXISTING_WORK = ("This repository was created for this task and already holds ea
                  "Build on it; do not start over.")
 
 NEW_REPO_NOTE = """{opening}
+Put the tests in a top-level `tests/` directory as `tests/test_*.py` files, and as your last step
+run exactly the verification command above from /workspace; the controller runs that same command.
 If you want a better repository name than {repo}, write `{request}` at the repository root:
 {{"name": "short-lowercase-name", "description": "one sentence"}}. Names use lowercase letters,
 digits and dashes, 3-50 characters.

@@ -37,6 +37,8 @@ PR_BODY = ".fleet-pr-body.md"  # pre-upgrade location, inside the checkout
 NAME_ATTEMPTS = 3
 PUSH_REJECTED = ("[rejected]", "non-fast-forward", "fetch first")
 RETRY_REQUESTED = "retry requested"
+# Verifier output meaning the agent's tests were not where the verify command looks.
+NO_TESTS_SIGNS = ("discovered zero tests", "Ran 0 tests", "NO TESTS RAN", "Start directory is not importable")
 TERMINAL = {"FINISHED", "STOPPED", "PAUSED", "ERROR", "FAILED"}
 GONE = "GONE"  # the worker's API is unreachable and Docker no longer runs it
 
@@ -452,10 +454,8 @@ class Engine:
                 return self._fail_attempt(thread, attempt, "the agent finished with no change")
             verification = recovery.verify(candidate, settings["verify_command"])
             if not verification.passed:
-                reason = ("no tests found: add tests the project's verification command can run"
-                          if "discovered zero tests" in verification.detail
-                          else "verification failed: " + self._clean(verification.detail, 300))
-                return self._fail_attempt(thread, attempt, reason)
+                return self._fail_attempt(thread, attempt,
+                                          self._verification_reason(verification.detail, settings))
             subject = neutralize(thread["instruction"].splitlines()[0][:60])
             sha = recovery.commit(candidate, f"{subject} (fleet {thread['id']})")
             _write_private(pr_body_path(trusted), pr_body(thread, assumptions))
@@ -530,6 +530,13 @@ class Engine:
             except Exception as exc:  # noqa: BLE001
                 notes.append(f"could not set the repository description: {self._clean(exc, 200)}")
         return "; ".join(notes) if notes else note
+
+    def _verification_reason(self, detail, settings):
+        """Why verification refused a candidate, in words the agent can act on next time."""
+        if any(sign in detail for sign in NO_TESTS_SIGNS):
+            return (f"no tests found by `{settings['verify_command']}`: put test files in "
+                    "tests/test_*.py at the repository root")
+        return "verification failed: " + self._clean(detail, 300)
 
     def _fail_attempt(self, thread, attempt, reason):
         self.store.update_attempt(attempt["id"], detail=reason, finished_at=attempt["finished_at"] or now())
@@ -609,8 +616,9 @@ class Engine:
 
     def _requeue_stalled(self, thread, reason):
         """Requeue a stalled thread; one that already has a PR gets a fresh branch."""
+        # The owner asked for this attempt: it gets the automatic retry a new task gets.
         if not thread["pr_number"]:
-            self.store.set_state(thread["id"], "queued", reason)
+            self.store.set_state(thread["id"], "queued", reason, retries_used=0)
             return
         try:
             self.git.close_pull(thread["repo"], thread["pr_number"],
@@ -619,7 +627,7 @@ class Engine:
             print(f"messenger: {thread['id']} could not close pull request #{thread['pr_number']}: "
                   f"{self._clean(exc)}", file=sys.stderr)
         self.store.set_state(thread["id"], "queued", reason, followups=thread["followups"] + 1,
-                             pr_number=None, pr_url=None)
+                             pr_number=None, pr_url=None, retries_used=0)
 
     def _start_follow_ups(self):
         for thread in self.store.direct_threads_in({"merged", "stalled"}):
