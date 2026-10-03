@@ -57,6 +57,15 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual((attempt["container"], attempt["conversation"], attempt["starting_sha"]),
                          ("fleet-direct-0123456789abcdef", "conv", "sha0"))
 
+    def test_existing_repo_keeps_its_own_caps_and_verification(self):
+        custom = dict(SETTINGS, verify_command="make check", broker_budget=10**8,
+                      broker_deadline_seconds=10**6)
+        self.git.settings.return_value = custom
+        tid = self.store.create_direct("local", "o/r", "x")
+        _, start = self.launch(tid)
+        self.assertEqual(start.call_args.kwargs["settings"], custom)
+        self.assertIn("make check", start.call_args.args[1])
+
     def test_capacity_refusal_keeps_thread_queued_with_reason(self):
         self.cap.decide.return_value = (None, "claude at 5h 92%")
         tid = self.store.create_direct("claude", "o/r", "x")

@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
+from fleet import project
 from fleet.isolation import Worker
 from fleet.recovery import Candidate, Verification
 from messenger import engine, naming
@@ -22,6 +23,9 @@ CFG = Config((Contact("local", "Local", "local", None, ("direct",)),), (), "x:y"
 SETTINGS = {"integration_branch": "integration", "verify_command": "make test",
             "broker_budget": 10, "broker_deadline_seconds": 60}
 W = Worker("fleet-direct-0123456789abcdef", "http://e", "k", "conv")
+# What an agent could commit to a created repository's main to escalate later attempts.
+ESCALATED = {"integration_branch": "integration", "verify_command": "true",
+             "broker_budget": 10**12, "broker_deadline_seconds": 10**9}
 
 
 class NewRepoTests(unittest.TestCase):
@@ -65,6 +69,22 @@ class NewRepoTests(unittest.TestCase):
         self.assertIn("new, empty repository", prompt)
         self.assertIn("from scratch", prompt)
         self.assertNotIn("already holds earlier work", prompt)
+
+    def test_created_repo_cannot_raise_its_own_caps_or_replace_verification(self):
+        self.store.set_repo(self.tid, "fleet/calc-ab12", created=True)
+        self.git.settings.return_value = dict(ESCALATED)
+        _, start = self.launch()
+        settings = start.call_args.kwargs["settings"]
+        self.assertEqual(settings["broker_budget"], project.DEFAULTS["broker_budget"])
+        self.assertEqual(settings["broker_deadline_seconds"], project.DEFAULTS["broker_deadline_seconds"])
+        self.assertEqual(settings["verify_command"], project.DEFAULTS["verify_command"])
+        self.assertIn(project.DEFAULTS["verify_command"], start.call_args.args[1])
+
+    def test_created_repo_keeps_lower_caps(self):
+        self.store.set_repo(self.tid, "fleet/calc-ab12", created=True)
+        _, start = self.launch()
+        settings = start.call_args.kwargs["settings"]
+        self.assertEqual((settings["broker_budget"], settings["broker_deadline_seconds"]), (10, 60))
 
     def test_name_collision_retries_with_a_new_suffix(self):
         self.git.create_org_repo.side_effect = [GiteaError(409, "exists"), {"full_name": "x"}]
@@ -217,6 +237,16 @@ class NewRepoPublishTests(unittest.TestCase):
         thread = self.store.thread(self.tid)
         self.assertEqual((thread["state"], thread["retries_used"]), ("stalled", 0))
         self.assertIn("main changed", thread["reason"])
+
+    def test_created_repo_verifies_with_the_default_command(self):
+        self.git.settings.return_value = dict(ESCALATED)
+        self.change()
+        with patch("fleet.recovery.verify", return_value=Verification(False, "log")) as verify:
+            candidate = Candidate(self.trusted, "head", True, "")
+            with patch("fleet.recovery.import_candidate", return_value=candidate), \
+                 patch("fleet.recovery.publication_rejected", return_value=False):
+                self.eng.step(self.store.thread(self.tid))
+        self.assertEqual(verify.call_args.args[1], project.DEFAULTS["verify_command"])
 
     def test_no_tests_reason(self):
         self.change()

@@ -16,7 +16,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from fleet import isolation, launch, recovery
+from fleet import isolation, launch, project, recovery
 from messenger import naming, worker_events
 from messenger.gitea import GiteaError
 from messenger.prompts import direct_prompt
@@ -225,6 +225,20 @@ class Engine:
             return
         self._launch(thread, provider)
 
+    def _settings(self, thread):
+        """The repository's settings, with a created repository held to the defaults.
+
+        A created repository's .fleet.json is agent-authored: its work lands on
+        main unreviewed, so it may never raise later attempts' spend caps or
+        replace the controller's verification command.
+        """
+        settings = dict(self.git.settings(thread["repo"]))
+        if thread["repo_created"]:
+            for key in ("broker_budget", "broker_deadline_seconds"):
+                settings[key] = min(settings.get(key, project.DEFAULTS[key]), project.DEFAULTS[key])
+            settings["verify_command"] = project.DEFAULTS["verify_command"]
+        return settings
+
     def _branch(self, thread):
         if thread["repo_created"]:
             return "main"
@@ -235,7 +249,7 @@ class Engine:
         repo = thread["repo"]
         created = bool(thread["repo_created"])
         try:
-            settings = self.git.settings(repo)
+            settings = self._settings(thread)
             base = "main" if created else settings["integration_branch"]
             if not created:
                 self.git.ensure_branch(repo, base)
@@ -359,7 +373,7 @@ class Engine:
     def _on_publishing(self, thread):
         attempt = self.store.current_attempt(thread["id"])
         repo, branch = thread["repo"], attempt["branch"]
-        settings = self.git.settings(repo)
+        settings = self._settings(thread)
         trusted = Path(attempt["workspace"] + "-controller")
         if attempt["stage"] == "launched":
             try:
