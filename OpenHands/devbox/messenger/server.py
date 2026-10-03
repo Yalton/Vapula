@@ -157,7 +157,10 @@ class App:
         if "direct" not in contact.modes:
             return self._json(403, {"error": f"{contact.name} only works tickets"})
         payload = payload if isinstance(payload, dict) else {}
-        repo = (payload.get("repo") or "").strip()
+        if "repo" in payload and not isinstance(payload["repo"], str):
+            # A falsy non-string must never read as "create a new repository".
+            return self._json(400, {"error": "repository must be a string"})
+        repo = payload.get("repo", "").strip()
         instruction = (payload.get("instruction") or "").strip()
         if repo:
             if not config.REPO.match(repo):

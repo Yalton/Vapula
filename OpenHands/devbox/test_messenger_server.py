@@ -99,6 +99,15 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.json("POST", "/api/contacts/local/threads",
                                    {"repo": "not a repo", "instruction": "x"})[0], 400)
 
+    def test_non_string_repo_is_400_not_a_new_repository(self):
+        for repo in (None, 0, False, [], {}, 7, ["o/r"]):
+            with self.subTest(repo=repo):
+                status, body = self.json("POST", "/api/contacts/local/threads",
+                                         {"repo": repo, "instruction": "x"})
+                self.assertEqual(status, 400)
+                self.assertIn("repository", body["error"])
+        self.assertEqual(self.store.open_direct(), [])
+
     def test_create_rejects_bad_requests(self):
         cases = [("/api/contacts/frontier/threads", {"repo": "o/r", "instruction": "x"}, 403),
                  ("/api/contacts/local/threads", {"repo": "o/r", "instruction": ""}, 400),
