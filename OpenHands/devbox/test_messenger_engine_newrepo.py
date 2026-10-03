@@ -63,7 +63,7 @@ class NewRepoTests(unittest.TestCase):
                          (f"fleet/{name}", 1, "running"))
         self.assertEqual(prep.call_args.args[2], "main")
         self.assertEqual(prep.call_args.kwargs["source"], "main")
-        self.git.ensure_branch.assert_not_called()
+        self.git.ensure_branch.assert_called_once_with(f"fleet/{name}", "main")
         prompt = start.call_args.args[1]
         self.assertIn(naming.REQUEST_FILE, prompt)
         self.assertIn("new, empty repository", prompt)
@@ -79,6 +79,18 @@ class NewRepoTests(unittest.TestCase):
         self.assertEqual(settings["broker_deadline_seconds"], project.DEFAULTS["broker_deadline_seconds"])
         self.assertEqual(settings["verify_command"], project.DEFAULTS["verify_command"])
         self.assertIn(project.DEFAULTS["verify_command"], start.call_args.args[1])
+
+    def test_deleted_created_repo_fails_instead_of_relaunching(self):
+        self.store.set_repo(self.tid, "fleet/calc-ab12", created=True)
+        self.git.ensure_branch.side_effect = GiteaError(404, "not found")
+        self.git.repo_exists.return_value = False
+        prep, start = self.launch()
+        prep.assert_not_called()
+        start.assert_not_called()
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["state"], "failed")
+        self.assertIn("no longer exists", thread["reason"])
+        self.assertIsNone(self.store.current_attempt(self.tid))
 
     def test_created_repo_keeps_lower_caps(self):
         self.store.set_repo(self.tid, "fleet/calc-ab12", created=True)

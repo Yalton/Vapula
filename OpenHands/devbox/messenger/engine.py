@@ -251,8 +251,9 @@ class Engine:
         try:
             settings = self._settings(thread)
             base = "main" if created else settings["integration_branch"]
-            if not created:
-                self.git.ensure_branch(repo, base)
+            # For a created repository this is also the existence check: its
+            # settings read falls back to defaults when the repository is gone.
+            self.git.ensure_branch(repo, base)
         except Exception as exc:
             if getattr(exc, "status", None) == 404 and not self.git.repo_exists(repo):
                 self.store.set_state(thread["id"], "failed", f"repository {repo} no longer exists in Gitea")
