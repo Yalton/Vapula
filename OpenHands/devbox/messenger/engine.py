@@ -22,7 +22,7 @@ from fleet import isolation, launch, project, recovery
 from messenger import naming, plan, tidy, worker_events
 from messenger.config import Contact
 from messenger.gitea import GiteaError
-from messenger.prompts import direct_prompt, planning_prompt
+from messenger.prompts import bead_prompt, direct_prompt, planning_prompt
 from messenger.store import now
 
 MAX_ITERATIONS = 100
@@ -136,6 +136,31 @@ def read_bookkeeping(trusted, path, legacy):
     mid-publish when the messenger was upgraded."""
     text = _read_regular(path)
     return text if text is not None or os.path.lexists(path) else _read_regular(Path(trusted) / legacy)
+
+
+def assumptions_path(thread_repo):
+    """Every bead's assumptions for one series, kept beside the thread repository."""
+    thread_repo = Path(thread_repo)
+    return thread_repo.parent / f"{thread_repo.name}.assumptions.md"
+
+
+def _git(path, *args):
+    """Git in a controller-owned repository (never a worker checkout); raises with its stderr."""
+    try:
+        return subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True,
+                              check=True).stdout.strip()
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"git {args[0]} failed: {(exc.stderr or '')[-300:]}") from exc
+
+
+def _remove_tree(path):
+    """Remove whatever is at *path*, never following a link there."""
+    path = Path(path)
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        recovery.make_writable(path)
+        shutil.rmtree(path)
 
 
 def _no_change(workspace, starting_sha):
@@ -331,26 +356,44 @@ class Engine:
         if target is None:
             return
         settings, base, branch = target
-        workdir = self.workspace_root / f"{repo.replace('/', '-')}-{thread['id']}-{thread['followups'] + 1}"
         previous = self.store.current_attempt(thread["id"])
         # Tell a retry why its predecessor was refused; launch failures say nothing useful to an agent.
         previous_failure = (previous["detail"] if previous and previous["detail"] and not previous["commit_sha"]
                             and previous["status"] != "launch-failed" else "")
-        attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), provider)
+        bead = self._current_bead(thread)
+        if bead is None:
+            n = 0
+            workdir = self.workspace_root / f"{repo.replace('/', '-')}-{thread['id']}-{thread['followups'] + 1}"
+            clone, source = self.git.clone_url(repo), base
+        else:
+            # A fresh worker per bead, on the thread repository's latest verified commit.
+            n, beads = bead
+            count = self.store.attempt_count(thread["id"], n) + 1
+            workdir = self.workspace_root / f"{thread['id']}-{thread['followups'] + 1}-bead{n}-{count}"
+            thread_repo = self.thread_repo(thread)
+            clone, source = str(thread_repo), self._head(thread_repo)
+            if previous and previous["bead_seq"] != n:
+                previous_failure = ""  # another bead's (or the planner's) outcome
+        attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), provider, bead_seq=n)
         self.store.set_state(thread["id"], "starting")
         name = isolation.new_direct_name()
         try:
-            _, starting_sha = recovery.prepare(workdir, self.git.clone_url(repo), branch,
-                                               token=self.token, source=base)
+            _, starting_sha = recovery.prepare(workdir, clone, branch, token=self.token, source=source)
             self.store.update_attempt(attempt_id, starting_sha=starting_sha)
             pending = self.store.pending_messages(thread["id"])
-            prompt = direct_prompt(repo=repo, instruction=thread["instruction"],
-                                   follow_ups=[m["text"] for m in self._delivered(thread)] +
-                                              [m["text"] for m in pending],
-                                   verify_command=settings["verify_command"], new_repo=created,
-                                   existing_work=created and (thread["followups"] > 0 or
-                                                              self.store.has_pushed_attempt(thread["id"])),
-                                   previous_failure=previous_failure)
+            follow_ups = [m["text"] for m in self._delivered(thread)] + [m["text"] for m in pending]
+            if bead is None:
+                prompt = direct_prompt(repo=repo, instruction=thread["instruction"], follow_ups=follow_ups,
+                                       verify_command=settings["verify_command"], new_repo=created,
+                                       existing_work=created and (thread["followups"] > 0 or
+                                                                  self.store.has_pushed_attempt(thread["id"])),
+                                       previous_failure=previous_failure)
+            else:
+                prompt = bead_prompt(repo=repo, task_line=thread["instruction"].splitlines()[0],
+                                     bead=beads[n - 1], n=n, total=len(beads),
+                                     done_titles=[b["title"] for b in beads if b["state"] == "done"],
+                                     verify_command=settings["verify_command"], new_repo=created,
+                                     follow_ups=follow_ups, previous_failure=previous_failure)
             worker, _ = launch.start(str(workdir), prompt, provider, used=None,
                                      max_iterations=MAX_ITERATIONS, settings=settings, name=name,
                                      on_worker=lambda n: self.store.update_attempt(attempt_id, container=n))
@@ -390,11 +433,29 @@ class Engine:
         return subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True,
                               text=True, check=True).stdout.strip()
 
+    def _current_bead(self, thread):
+        """(n, the series' beads) for a beaded thread building bead n, else None."""
+        if not self.beaded(thread) or thread["bead_seq"] < 1:
+            return None
+        beads = self.store.plan(thread["id"], thread["followups"])
+        if thread["bead_seq"] > len(beads):
+            raise RuntimeError(f"bead {thread['bead_seq']} is not in the plan of {len(beads)}")
+        return thread["bead_seq"], beads
+
     def _ensure_thread_repo(self, thread, base, branch):
-        """Clone the thread repository from Gitea once per series; return its HEAD."""
+        """Clone the thread repository from Gitea once per series; return its HEAD.
+
+        The clone is made beside its final path and renamed into place only once
+        complete, so a failed or interrupted clone never passes for the thread
+        repository; the next call starts it afresh.
+        """
         path = self.thread_repo(thread)
         if not (path / ".git").exists():
-            recovery.prepare(path, self.git.clone_url(thread["repo"]), branch, token=self.token, source=base)
+            tmp = Path(f"{path}.tmp")
+            _remove_tree(tmp)
+            recovery.prepare(tmp, self.git.clone_url(thread["repo"]), branch, token=self.token, source=base)
+            _remove_tree(path)  # a leftover without .git
+            os.rename(tmp, path)
         return self._head(path)
 
     def _start_planning(self, thread):
@@ -560,7 +621,11 @@ class Engine:
         attempt = self.store.current_attempt(thread["id"])
         repo, branch = thread["repo"], attempt["branch"]
         settings = self._settings(thread)
-        trusted = Path(attempt["workspace"] + "-controller")
+        beaded = self.beaded(thread) and attempt["bead_seq"] >= 1
+        # A beaded thread lands from its thread repository, which holds one commit per bead.
+        trusted = self.thread_repo(thread) if beaded else Path(attempt["workspace"] + "-controller")
+        if attempt["stage"] == "launched" and beaded:
+            return self._publish_bead(thread, attempt, settings)
         if attempt["stage"] == "launched":
             try:
                 candidate = recovery.import_candidate(attempt["workspace"], trusted, self.git.clone_url(repo),
@@ -625,6 +690,86 @@ class Engine:
             self.store.set_state(thread["id"], "awaiting-ci", pr_number=pull["number"],
                                  pr_url=pull.get("html_url") or "")
 
+    def _publish_bead(self, thread, attempt, settings):
+        """Verify one bead's candidate and commit it into the thread repository, then advance.
+
+        The same gates as a single-session task run on the whole tree at this
+        bead, so a bead that breaks earlier beads' tests is never committed.
+        """
+        tid, series, n = thread["id"], thread["followups"], attempt["bead_seq"]
+        beads = self.store.plan(tid, series)
+        total, bead = len(beads), beads[n - 1]
+        thread_repo = self.thread_repo(thread)
+        trusted = Path(attempt["workspace"] + "-controller")
+        start = attempt["starting_sha"]
+        assumptions, request = "", None
+        if attempt["commit_sha"] and self._head(thread_repo) == attempt["commit_sha"]:
+            # Committed and fast-forwarded before a crash: record it, never redo it.
+            sha = attempt["commit_sha"]
+            self.store.update_bead(tid, series, n, state="done", commit_sha=sha)
+            note = self._close_mirrored(bead, f"verified {sha[:12]}")
+        else:
+            try:
+                candidate = recovery.import_candidate(attempt["workspace"], trusted, str(thread_repo),
+                                                      attempt["branch"], token=self.token, starting_sha=start)
+                if candidate and candidate.changed and candidate.detail.startswith(tidy.CHECK_PREFIX):
+                    tidy.strip_whitespace(candidate.workspace, start)
+                    candidate = recovery.inspect_trusted(candidate.workspace)
+                rejected = bool(candidate and candidate.changed and recovery.publication_rejected(candidate))
+            except Exception as exc:  # noqa: BLE001 - an unimportable candidate is a failed attempt
+                return self._fail_attempt(thread, attempt,
+                                          f"the candidate could not be imported: {self._clean(exc, 300)}")
+            if rejected:
+                return self._fail_attempt(thread, attempt, tidy.summarize(self._clean(candidate.detail, 4000)))
+            workspace = candidate.workspace if candidate else trusted
+            done_already, why = plan.read_bead_note(workspace)
+            assumptions = extract_assumptions(workspace)
+            request = naming.read_request(workspace) if thread["repo_created"] else None
+            if not candidate or not candidate.changed or _no_change(workspace, start):
+                if not done_already:
+                    return self._fail_attempt(thread, attempt, "the agent finished with no change")
+                self.store.update_bead(tid, series, n, state="done", note=why)
+                note = self._close_mirrored(bead, why or "done already")
+            else:
+                verification = recovery.verify(candidate, settings["verify_command"])
+                if not verification.passed:
+                    return self._fail_attempt(thread, attempt,
+                                              self._verification_reason(verification.detail, settings))
+                sha = recovery.commit(candidate, f"{neutralize(bead['title'])} (fleet {tid}, bead {n}/{total})")
+                self.store.update_attempt(attempt["id"], commit_sha=sha)
+                # Both paths are controller-owned and local: no credential, no worker git.
+                _git(thread_repo, "fetch", str(trusted), "HEAD")
+                _git(thread_repo, "merge", "--ff-only", "FETCH_HEAD")
+                self.store.update_bead(tid, series, n, state="done", commit_sha=sha)
+                note = self._close_mirrored(bead, f"verified {sha[:12]}")
+        if assumptions:
+            previous = _read_regular(assumptions_path(thread_repo)) or ""
+            _write_private(assumptions_path(thread_repo), f"{previous}> Bead {n}:\n{assumptions}\n\n")
+        if request is not None and request[0]:
+            name, description, request_note = request
+            _write_private(repo_request_path(thread_repo), json.dumps(
+                {"name": name, "description": description, "note": request_note}))
+        if n < total:
+            self.store.set_state(tid, "queued", note, bead_seq=n + 1, retries_used=0)
+            return
+        # The last bead: the thread repository is ready to land (Task 6 stages).
+        collected = (_read_regular(assumptions_path(thread_repo)) or "").strip()
+        body = (pr_body(thread, collected) + "\n\n**Beads**\n\n" +
+                "\n".join(f"{i}. {neutralize(b['title'])}" for i, b in enumerate(beads, 1)))
+        _write_private(pr_body_path(thread_repo), body)
+        self.store.update_attempt(attempt["id"], stage="committed", commit_sha=self._head(thread_repo))
+        self.store.set_state(tid, "publishing", note, bead_seq=total + 1)
+
+    def _close_mirrored(self, bead, reason):
+        """Close the bead's bd mirror; return a note on failure, which never blocks the thread."""
+        if self.mirror is None or not bead["bd_id"]:
+            return ""
+        try:
+            self.mirror.close(bead["bd_id"], reason)
+        except Exception as exc:  # noqa: BLE001 - the store is the source of truth; bd is a mirror
+            return f"beads mirror failed: {self._clean(exc, 200)}"
+        return ""
+
     def _apply_name(self, thread, trusted):
         """Rename a created repository to the agent's suggestion; return a note."""
         text = read_bookkeeping(trusted, repo_request_path(trusted), REPO_REQUEST)
@@ -670,6 +815,8 @@ class Engine:
         return "verification failed: " + self._clean(detail, 300)
 
     def _fail_attempt(self, thread, attempt, reason):
+        if self.beaded(thread) and attempt["bead_seq"] >= 1:
+            reason = f"bead {attempt['bead_seq']}/{len(self.store.plan(thread['id'], thread['followups']))}: {reason}"
         self.store.update_attempt(attempt["id"], detail=reason, finished_at=attempt["finished_at"] or now())
         if thread["retries_used"] < 1:
             self.store.set_state(thread["id"], "queued", f"retrying: {reason}",

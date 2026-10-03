@@ -212,6 +212,11 @@ class Store:
                              (thread_id, branch, workspace, provider, now(), bead_seq))
             return cur.lastrowid
 
+    def attempt_count(self, thread_id, bead_seq):
+        """How many attempts the thread has made at *bead_seq*, in any series."""
+        return self._rows("SELECT COUNT(*) AS n FROM attempts WHERE thread_id = ? AND bead_seq = ?",
+                          (thread_id, bead_seq))[0]["n"]
+
     def attempt(self, attempt_id):
         rows = self._rows("SELECT * FROM attempts WHERE id = ?", (attempt_id,))
         return rows[0] if rows else None
