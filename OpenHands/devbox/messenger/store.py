@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS threads (
   instruction TEXT, title TEXT, issue INTEGER, container TEXT,
   state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', retries_used INTEGER NOT NULL DEFAULT 0,
   followups INTEGER NOT NULL DEFAULT 0, pr_number INTEGER, pr_url TEXT,
+  repo_created INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS attempts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, branch TEXT NOT NULL,
@@ -58,6 +59,9 @@ class Store:
             os.close(os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600))
         with closing(self._connect()) as db, db:
             db.executescript(SCHEMA)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
+            if "repo_created" not in columns:
+                db.execute("ALTER TABLE threads ADD COLUMN repo_created INTEGER NOT NULL DEFAULT 0")
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=30)
@@ -141,6 +145,15 @@ class Store:
             db.execute("UPDATE threads SET reason = ?, updated_at = ?, version = ? WHERE id = ?"
                        " AND state = 'stalled'", (reason, now(), v, thread_id))
             return True
+
+    def set_repo(self, thread_id, repo, *, created):
+        with closing(self._connect()) as db, db:
+            if db.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone() is None:
+                raise KeyError(thread_id)
+            v = self._bump(db)
+            db.execute("UPDATE threads SET repo = ?, repo_created = MAX(repo_created, ?),"
+                       " updated_at = ?, version = ? WHERE id = ?",
+                       (repo, 1 if created else 0, now(), v, thread_id))
 
     def new_attempt(self, thread_id, branch, workspace, provider):
         with closing(self._connect()) as db, db:

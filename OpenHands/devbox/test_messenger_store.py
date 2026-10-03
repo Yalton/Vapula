@@ -8,7 +8,13 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+from messenger import store as store_module
 from messenger.store import Store
+
+SCHEMA_WITHOUT_REPO_CREATED = store_module.SCHEMA.replace(
+    "  followups INTEGER NOT NULL DEFAULT 0, pr_number INTEGER, pr_url TEXT,\n"
+    "  repo_created INTEGER NOT NULL DEFAULT 0,\n",
+    "  followups INTEGER NOT NULL DEFAULT 0, pr_number INTEGER, pr_url TEXT,\n")
 
 
 class StoreTests(unittest.TestCase):
@@ -124,3 +130,28 @@ class StoreTests(unittest.TestCase):
         self.store.set_state(b, "merged")
         self.assertEqual([t["id"] for t in self.store.direct_threads_in({"merged"})], [b])
         self.assertEqual({t["id"] for t in self.store.direct_threads_in({"merged", "queued"})}, {a, b})
+
+    def test_new_repo_thread_then_set_repo(self):
+        tid = self.store.create_direct("local", "", "make a calculator")
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["repo"], thread["repo_created"]), ("", 0))
+        mark = thread["version"]
+        self.store.set_repo(tid, "fleet/calc-ab12", created=True)
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["repo"], thread["repo_created"]), ("fleet/calc-ab12", 1))
+        self.assertGreater(thread["version"], mark)
+        self.store.set_repo(tid, "fleet/py-calculator", created=False)
+        self.assertEqual(self.store.thread(tid)["repo_created"], 1)
+        with self.assertRaises(KeyError):
+            self.store.set_repo("d-missing", "x/y", created=True)
+
+    def test_existing_database_gains_repo_created(self):
+        import sqlite3
+        path = Path(self.dir.name) / "old.db"
+        db = sqlite3.connect(path)
+        db.executescript(SCHEMA_WITHOUT_REPO_CREATED)
+        db.commit()
+        db.close()
+        store = store_module.Store(path)
+        tid = store.create_direct("local", "", "x")
+        self.assertEqual(store.thread(tid)["repo_created"], 0)

@@ -1,5 +1,4 @@
-"""Messenger configuration: who the contacts are, which repos they may touch,
-and the owner's login hash. Hand-edited; any invalid field refuses startup."""
+"""Messenger configuration: who the contacts are, where new repositories go, and the owner's login hash. Hand-edited; any invalid field refuses startup."""
 
 from __future__ import annotations
 
@@ -16,6 +15,7 @@ TIERS = {"local", "frontier"}
 PROVIDERS = {"claude", "codex"}
 MODES = {"tickets", "direct"}
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+ORG = re.compile(r"^[A-Za-z0-9_.-]+$")
 SCRYPT = {"n": 2**14, "r": 8, "p": 1, "dklen": 32}
 
 
@@ -38,6 +38,7 @@ class Config:
     repos: tuple[str, ...]
     password_scrypt: str
     max_direct_workers: int
+    new_repo_org: str = "fleet"
 
     def contact(self, contact_id):
         return next((c for c in self.contacts if c.id == contact_id), None)
@@ -81,16 +82,19 @@ def load(path: Path | None = None) -> Config:
     ids = [c.id for c in contacts]
     if len(set(ids)) != len(ids):
         raise ConfigError("duplicate contact id")
-    repos = raw.get("repos")
+    repos = raw.get("repos", [])
     if not isinstance(repos, list) or any(not isinstance(r, str) or not REPO.match(r) for r in repos):
         raise ConfigError("repos must be a list of owner/name")
+    org = raw.get("new_repo_org", "fleet")
+    if not isinstance(org, str) or not ORG.match(org):
+        raise ConfigError("new_repo_org must be a Gitea org name")
     workers = raw.get("max_direct_workers", 2)
     if not isinstance(workers, int) or isinstance(workers, bool) or workers < 1:
         raise ConfigError("max_direct_workers must be a positive integer")
     stored = raw.get("password_scrypt")
     if not (isinstance(stored, str) and ":" in stored):
         raise ConfigError("password_scrypt missing; run: python3 -m messenger.passwd")
-    return Config(contacts, tuple(repos), stored, workers)
+    return Config(contacts, tuple(repos), stored, workers, org)
 
 
 def hash_password(password: str) -> str:

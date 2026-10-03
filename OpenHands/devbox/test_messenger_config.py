@@ -65,3 +65,18 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(config.check_password(stored, "wrong"))
         self.assertFalse(config.check_password("garbage", "x"))
         self.assertNotEqual(stored, config.hash_password("correct horse"))  # salted
+
+    def test_repos_optional_and_org_default(self):
+        data = json.loads(json.dumps(self.good))
+        del data["repos"]
+        loaded = config.load(write(data))
+        self.assertEqual(loaded.repos, ())
+        self.assertEqual(loaded.new_repo_org, "fleet")
+        data["new_repo_org"] = "agents"
+        self.assertEqual(config.load(write(data)).new_repo_org, "agents")
+
+    def test_bad_org_rejected(self):
+        data = json.loads(json.dumps(self.good))
+        data["new_repo_org"] = "a/b"
+        with self.assertRaises(config.ConfigError):
+            config.load(write(data))
