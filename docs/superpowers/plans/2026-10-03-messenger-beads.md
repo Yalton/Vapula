@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A Local direct task is first planned into 1–8 beads (by a frontier model through the broker, falling back to Local, then to a single bead), then each bead is done by a fresh Local worker, verified and committed in order, and the thread lands once.
+**Goal:** Local runs on OpenCode (ACP), and a Local direct task is first planned into 1–8 beads (by a frontier model through the broker, falling back to Local, then to a single bead), then each bead is done by a fresh Local worker, verified and committed in order, and the thread lands once.
 
 **Architecture:** A per-series **thread repository** (a controller-owned clone at `<workspace_root>/<thread-id>-<series>-thread`, origin = Gitea) accumulates one verified commit per bead. Planner and bead workers get credential-free checkouts cloned from that local repository. Each bead goes through the existing gates (import, whitespace tidy, artifact check, isolated verifier) in a per-bead trusted clone of the thread repository; a pass is fetched back into the thread repository fast-forward only. Landing pushes the thread repository with the existing publishing stages. Beads are stored in the messenger store and mirrored to a messenger-owned `bd` workspace.
 
@@ -50,6 +50,101 @@ OpenHands/devhost/
   test_messenger_engine_beads.py (NEW), test_messenger_server.py, test_deploy.py,
   messenger-ui/tests/messenger.spec.ts
 ```
+
+---
+
+### Task 0: Local runs on OpenCode (ACP)
+
+Owner decision 2026-10-03 after the harness spike: on a real multi-file Allstotle issue OpenCode via ACP passed 3/3, CodeAct 1/3. Local (messenger direct tasks, scanner tickets, and the beads planner/bead workers built below) moves to OpenCode. Claude and Codex are unchanged.
+
+**Files:**
+- Create: `OpenHands/devhost/worker-image/opencode.json`
+- Modify: `OpenHands/devhost/worker-image/Dockerfile`
+- Modify: `OpenHands/devhost/fleet/launch.py` (`agent_settings` local branch)
+- Modify: `OpenHands/devhost/fleet/image_smoke.py` (assert `opencode` is installed)
+- Test: `OpenHands/devhost/test_fleet_launch.py`, `OpenHands/devhost/test_agent_fleet_scan.py` (update the assertions that read `settings["llm"]` for the local tier)
+
+**Interfaces (produces):**
+- `launch.OPENCODE_MODEL = "fleet/nemotron-lightning:128k"`
+- `launch.agent_settings("local")` (and every non-provider tier, including unknown and spent-frontier fallbacks) returns:
+  `{"agent_kind": "acp", "acp_server": "opencode", "acp_command": ["opencode", "acp"], "acp_model": OPENCODE_MODEL, "acp_prompt_timeout": 1800.0, "acp_startup_timeout": 120.0}`
+- `launch.MODEL` and `launch.LLM_BASE_URL` stay (the scanner imports them; `HEADROOM_OPENAI_BASE` derives from `LLM_BASE_URL`).
+
+- [ ] **Step 1: Update tests to the new contract** (they fail until Step 3):
+
+`test_fleet_launch.py`: replace `test_local_payload_uses_headroom_model` with
+
+```python
+    def test_local_payload_uses_opencode_on_the_local_model(self):
+        payload = launch.worker_payload("do it", "local", None, 100)
+        settings = payload["agent_settings"]
+        self.assertEqual((settings["agent_kind"], settings["acp_server"]), ("acp", "opencode"))
+        self.assertEqual(settings["acp_command"], ["opencode", "acp"])
+        self.assertEqual(settings["acp_model"], launch.OPENCODE_MODEL)
+        self.assertEqual(payload["initial_message"]["content"][0]["text"], "do it")
+```
+
+`test_agent_fleet_scan.py`:
+- `test_the_local_tier_uses_the_openhands_agent` → rename `test_the_local_tier_uses_opencode`; assert `agent_kind == "acp"`, `acp_server == "opencode"`, `acp_model == scan.launch.OPENCODE_MODEL`.
+- `test_an_unknown_tier_falls_back_to_local_rather_than_spending` → assert `scan.agent_settings("nonsense") == scan.agent_settings("local")`.
+- `test_both_local_tiers_share_the_local_base_url` → rename `test_spent_frontier_falls_back_to_the_local_harness`; assert `scan.agent_settings("frontier") == scan.agent_settings("local")` (no usage given means no provider).
+- line ~174 (CI fix body) and ~1183: replace `["llm"]["model"] == scan.MODEL` with `["acp_model"] == scan.launch.OPENCODE_MODEL`.
+- Any other test reading `agent_settings(...)["llm"]` or `["condenser"]` for a local tier: same replacement (grep `\["llm"\]` and `condenser` in tests).
+
+- [ ] **Step 2:** `cd OpenHands/devhost && python3 -m unittest test_fleet_launch test_agent_fleet_scan 2>&1 | tail -3` → failures.
+
+- [ ] **Step 3: Implement.**
+
+`worker-image/opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "autoupdate": false,
+  "share": "disabled",
+  "provider": {
+    "fleet": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Fleet local model (Headroom -> Ollama on mlbox)",
+      "options": { "baseURL": "http://172.17.0.1:8787/v1", "apiKey": "headroom-local" },
+      "models": {
+        "nemotron-lightning:128k": {
+          "name": "Nemotron 3.5 Lightning 128k",
+          "limit": { "context": 131072, "output": 16384 }
+        }
+      }
+    }
+  },
+  "model": "fleet/nemotron-lightning:128k"
+}
+```
+
+`worker-image/Dockerfile`: add `opencode-ai@1.18.23` to the existing `npm install -g` list (keep the other pins), then before `USER openhands`:
+
+```dockerfile
+# OpenCode drives the local model over ACP (`opencode acp`). Its provider points
+# at Headroom on docker0, the same endpoint the CodeAct agent used. The npm
+# package's postinstall fetches the platform binary, so scripts must run.
+COPY opencode.json /etc/opencode/opencode.json
+ENV OPENCODE_CONFIG=/etc/opencode/opencode.json
+```
+
+and update the header comment to "the agent server plus preinstalled ACP adapters (Claude, Codex, OpenCode)".
+
+`fleet/launch.py`: add `OPENCODE_MODEL = "fleet/nemotron-lightning:128k"` under `LLM_BASE_URL` with a comment citing the 2026-10-03 spike (OpenCode 3/3, CodeAct 1/3 on Allstotle #4), and replace the final local `return {...}` in `agent_settings` with the OpenCode dict above. Update the docstring's first line to "The agent configuration for a tier." and its last sentence to say the fallback is the local harness.
+
+`fleet/image_smoke.py`: after the "worker server exited" check, add:
+
+```python
+            version = isolation._run(["exec", name, "opencode", "--version"]).stdout.strip()
+            if not version:
+                raise RuntimeError("worker image has no opencode")
+```
+
+and include `opencode {version}` in the success line.
+
+- [ ] **Step 4:** focused tests then the full suite pass; `docker build worker-image` is exercised by deploy (Task 8), not here.
+- [ ] **Step 5:** commit `feat: run the local tier on OpenCode over ACP`.
 
 ---
 
