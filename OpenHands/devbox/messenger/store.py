@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS threads (
   state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', retries_used INTEGER NOT NULL DEFAULT 0,
   followups INTEGER NOT NULL DEFAULT 0, pr_number INTEGER, pr_url TEXT,
   repo_created INTEGER NOT NULL DEFAULT 0,
+  planner TEXT NOT NULL DEFAULT '', bead_seq INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS attempts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, branch TEXT NOT NULL,
@@ -32,18 +33,31 @@ CREATE TABLE IF NOT EXISTS attempts (
   endpoint TEXT NOT NULL DEFAULT '', key TEXT NOT NULL DEFAULT '', conversation TEXT NOT NULL DEFAULT '',
   starting_sha TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT '', commit_sha TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
-  finished_at TEXT);
+  finished_at TEXT, bead_seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, text TEXT NOT NULL,
   created_at TEXT NOT NULL, attempt_id INTEGER);
 CREATE TABLE IF NOT EXISTS events (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, event_id TEXT NOT NULL,
-  timestamp TEXT, body TEXT NOT NULL, UNIQUE (thread_id, event_id));
+  timestamp TEXT, body TEXT NOT NULL, bead_seq INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (thread_id, event_id));
+CREATE TABLE IF NOT EXISTS beads (
+  thread_id TEXT NOT NULL, series INTEGER NOT NULL, seq INTEGER NOT NULL, bd_id TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL, description TEXT NOT NULL, acceptance TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending', commit_sha TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (thread_id, series, seq));
 CREATE INDEX IF NOT EXISTS events_thread ON events (thread_id, seq);
 """
 ATTEMPT_FIELDS = {"container", "endpoint", "key", "conversation", "starting_sha", "stage",
                   "commit_sha", "status", "detail", "finished_at"}
-THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups"}
+THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq"}
+BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
+MIGRATIONS = {
+    "threads": {"repo_created": "INTEGER NOT NULL DEFAULT 0", "planner": "TEXT NOT NULL DEFAULT ''",
+                "bead_seq": "INTEGER NOT NULL DEFAULT 0"},
+    "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0"},
+    "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0"},
+}
 
 
 def now() -> str:
@@ -59,9 +73,11 @@ class Store:
             os.close(os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600))
         with closing(self._connect()) as db, db:
             db.executescript(SCHEMA)
-            columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
-            if "repo_created" not in columns:
-                db.execute("ALTER TABLE threads ADD COLUMN repo_created INTEGER NOT NULL DEFAULT 0")
+            for table, columns in MIGRATIONS.items():
+                have = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+                for name, decl in columns.items():
+                    if name not in have:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=30)
@@ -135,6 +151,40 @@ class Store:
                        f"{', ' + sets if sets else ''} WHERE id = ?",
                        (state, reason, now(), v, *fields.values(), thread_id))
 
+    def set_plan(self, thread_id, series, beads, planner):
+        with closing(self._connect()) as db, db:
+            if not db.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone():
+                raise KeyError(thread_id)
+            db.execute("DELETE FROM beads WHERE thread_id = ? AND series = ?", (thread_id, series))
+            for seq, bead in enumerate(beads, 1):
+                db.execute("INSERT INTO beads (thread_id, series, seq, title, description, acceptance)"
+                           " VALUES (?, ?, ?, ?, ?, ?)",
+                           (thread_id, series, seq, bead["title"], bead["description"], bead["acceptance"]))
+            v = self._bump(db)
+            db.execute("UPDATE threads SET planner = ?, updated_at = ?, version = ? WHERE id = ?",
+                       (planner, now(), v, thread_id))
+
+    def plan(self, thread_id, series):
+        return self._rows("SELECT * FROM beads WHERE thread_id = ? AND series = ? ORDER BY seq",
+                          (thread_id, series))
+
+    def update_bead(self, thread_id, series, seq, **fields):
+        unknown = set(fields) - BEAD_FIELDS
+        if unknown:
+            raise ValueError(f"unknown bead fields: {sorted(unknown)}")
+        with closing(self._connect()) as db, db:
+            if not fields:
+                found = db.execute("SELECT 1 FROM beads WHERE thread_id = ? AND series = ? AND seq = ?",
+                                   (thread_id, series, seq)).fetchone() is not None
+            else:
+                sets = ", ".join(f"{k} = ?" for k in fields)
+                found = db.execute(f"UPDATE beads SET {sets} WHERE thread_id = ? AND series = ? AND seq = ?",
+                                   (*fields.values(), thread_id, series, seq)).rowcount > 0
+            if not found:
+                raise KeyError((thread_id, series, seq))
+            v = self._bump(db)
+            db.execute("UPDATE threads SET updated_at = ?, version = ? WHERE id = ?", (now(), v, thread_id))
+
     def request_retry(self, thread_id, reason):
         """Mark a stalled direct thread for retry, atomically; False if not stalled."""
         with closing(self._connect()) as db, db:
@@ -155,10 +205,11 @@ class Store:
                        " updated_at = ?, version = ? WHERE id = ?",
                        (repo, 1 if created else 0, now(), v, thread_id))
 
-    def new_attempt(self, thread_id, branch, workspace, provider):
+    def new_attempt(self, thread_id, branch, workspace, provider, bead_seq=0):
         with closing(self._connect()) as db, db:
-            cur = db.execute("INSERT INTO attempts (thread_id, branch, workspace, provider, created_at)"
-                             " VALUES (?, ?, ?, ?, ?)", (thread_id, branch, workspace, provider, now()))
+            cur = db.execute("INSERT INTO attempts (thread_id, branch, workspace, provider, created_at,"
+                             " bead_seq) VALUES (?, ?, ?, ?, ?, ?)",
+                             (thread_id, branch, workspace, provider, now(), bead_seq))
             return cur.lastrowid
 
     def attempt(self, attempt_id):
@@ -214,15 +265,16 @@ class Store:
     def messages(self, thread_id):
         return self._rows("SELECT * FROM messages WHERE thread_id = ? ORDER BY id", (thread_id,))
 
-    def add_events(self, thread_id, events):
+    def add_events(self, thread_id, events, bead_seq=0):
         added = 0
         with closing(self._connect()) as db, db:
             for event in events:
                 if not isinstance(event, dict) or not isinstance(event.get("id"), str):
                     continue
-                cur = db.execute("INSERT OR IGNORE INTO events (thread_id, event_id, timestamp, body)"
-                                 " VALUES (?, ?, ?, ?)",
-                                 (thread_id, event["id"], event.get("timestamp"), json.dumps(event)))
+                cur = db.execute("INSERT OR IGNORE INTO events (thread_id, event_id, timestamp, body,"
+                                 " bead_seq) VALUES (?, ?, ?, ?, ?)",
+                                 (thread_id, event["id"], event.get("timestamp"), json.dumps(event),
+                                  bead_seq))
                 added += cur.rowcount
             if added:
                 v = self._bump(db)
@@ -230,8 +282,9 @@ class Store:
         return added
 
     def events(self, thread_id, after=0, limit=500):
-        return [{"seq": r["seq"], "event": json.loads(r["body"])} for r in self._rows(
-            "SELECT seq, body FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+        return [{"seq": r["seq"], "event": json.loads(r["body"]), "bead_seq": r["bead_seq"]}
+                for r in self._rows(
+            "SELECT seq, body, bead_seq FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?",
             (thread_id, after, limit))]
 
     def last_event_timestamp(self, thread_id):

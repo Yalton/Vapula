@@ -11,7 +11,32 @@ sys.path.insert(0, str(Path(__file__).parent))
 from messenger import store as store_module
 from messenger.store import Store
 
-SCHEMA_WITHOUT_REPO_CREATED = store_module.SCHEMA.replace(
+SCHEMA_WITHOUT_BEADS = """
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+INSERT OR IGNORE INTO meta VALUES ('version', 0);
+CREATE TABLE IF NOT EXISTS threads (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, contact TEXT, tier TEXT, repo TEXT NOT NULL,
+  instruction TEXT, title TEXT, issue INTEGER, container TEXT,
+  state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', retries_used INTEGER NOT NULL DEFAULT 0,
+  followups INTEGER NOT NULL DEFAULT 0, pr_number INTEGER, pr_url TEXT,
+  repo_created INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS attempts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, branch TEXT NOT NULL,
+  workspace TEXT NOT NULL, provider TEXT NOT NULL, container TEXT NOT NULL DEFAULT '',
+  endpoint TEXT NOT NULL DEFAULT '', key TEXT NOT NULL DEFAULT '', conversation TEXT NOT NULL DEFAULT '',
+  starting_sha TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT '', commit_sha TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+  finished_at TEXT);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, text TEXT NOT NULL,
+  created_at TEXT NOT NULL, attempt_id INTEGER);
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, event_id TEXT NOT NULL,
+  timestamp TEXT, body TEXT NOT NULL, UNIQUE (thread_id, event_id));
+CREATE INDEX IF NOT EXISTS events_thread ON events (thread_id, seq);
+"""
+SCHEMA_WITHOUT_REPO_CREATED = SCHEMA_WITHOUT_BEADS.replace(
     "  followups INTEGER NOT NULL DEFAULT 0, pr_number INTEGER, pr_url TEXT,\n"
     "  repo_created INTEGER NOT NULL DEFAULT 0,\n",
     "  followups INTEGER NOT NULL DEFAULT 0, pr_number INTEGER, pr_url TEXT,\n")
@@ -24,6 +49,47 @@ class StoreTests(unittest.TestCase):
 
     def tearDown(self):
         self.dir.cleanup()
+
+    def test_plan_round_trip_and_bead_updates(self):
+        tid = self.store.create_direct("local", "o/r", "make a calculator")
+        beads = [{"title": "Core", "description": "add()", "acceptance": "tests pass"},
+                 {"title": "CLI", "description": "argv", "acceptance": "cli test"}]
+        mark = self.store.thread(tid)["version"]
+        self.store.set_plan(tid, 0, beads, "claude")
+        plan = self.store.plan(tid, 0)
+        self.assertEqual([(b["seq"], b["title"], b["state"]) for b in plan], [(1, "Core", "pending"), (2, "CLI", "pending")])
+        self.assertEqual(self.store.thread(tid)["planner"], "claude")
+        self.assertGreater(self.store.thread(tid)["version"], mark)
+        self.store.update_bead(tid, 0, 1, state="done", commit_sha="abc", bd_id="msg-1")
+        self.assertEqual(self.store.plan(tid, 0)[0]["commit_sha"], "abc")
+        self.store.set_plan(tid, 0, beads[:1], "local")  # replanning a series replaces it
+        self.assertEqual(len(self.store.plan(tid, 0)), 1)
+        self.assertEqual(self.store.plan(tid, 1), [])
+        with self.assertRaises(KeyError):
+            self.store.update_bead(tid, 0, 9, state="done")
+        with self.assertRaises(ValueError):
+            self.store.update_bead(tid, 0, 1, title="x")
+
+    def test_bead_seq_on_threads_attempts_and_events(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.store.set_state(tid, "running", bead_seq=2)
+        self.assertEqual(self.store.thread(tid)["bead_seq"], 2)
+        aid = self.store.new_attempt(tid, "b", "/w", "local", bead_seq=2)
+        self.assertEqual(self.store.attempt(aid)["bead_seq"], 2)
+        self.store.add_events(tid, [{"id": "e1"}], bead_seq=2)
+        self.assertEqual(self.store.events(tid)[0]["bead_seq"], 2)
+
+    def test_existing_database_gains_bead_columns(self):
+        import sqlite3
+        path = Path(self.dir.name) / "old2.db"
+        db = sqlite3.connect(path)
+        db.executescript(SCHEMA_WITHOUT_BEADS)
+        db.execute("INSERT INTO threads (id, kind, repo, state, created_at, updated_at, version)"
+                   " VALUES ('d-old', 'direct', 'o/r', 'merged', 't', 't', 1)")
+        db.commit(); db.close()
+        store = Store(path)
+        self.assertEqual((store.thread("d-old")["bead_seq"], store.thread("d-old")["planner"]), (0, ""))
+        self.assertEqual(store.plan("d-old", 0), [])
 
     def test_direct_thread_lifecycle(self):
         tid = self.store.create_direct("claude", "yalt/lab", "add a flag")
