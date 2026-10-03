@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from messenger import config, tickets
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
-                 "pr_number", "pr_url", "followups", "repo_created", "created_at", "updated_at")
+                 "pr_number", "pr_url", "followups", "repo_created", "planner", "bead_seq", "created_at", "updated_at")
 COOKIE = "fm_session"
 MAX_BODY = 65536
 KEEPALIVE_SECONDS = 5
@@ -53,6 +53,9 @@ def public_thread(row):
     data = {k: row.get(k) for k in PUBLIC_THREAD}
     data["readonly"] = row.get("kind") != "direct"
     data["repo_created"] = bool(row.get("repo_created"))
+    data["planner"] = row.get("planner", "")
+    data["bead_seq"] = row.get("bead_seq", 0)
+    data["beads"] = []
     return data
 
 
@@ -149,7 +152,10 @@ class App:
         if contact is None:
             return self._json(404, {"error": "no such contact"})
         rows = self.store.threads_for(contact_id, tickets.ticket_tiers(contact))
-        return self._json(200, [public_thread(r) for r in rows])
+        return self._json(200, [{**public_thread(r), "beads": [
+            {key: bead[key] for key in ("seq", "title", "state", "note")}
+            for bead in self.store.plan(r["id"], r.get("followups", 0))
+        ]} for r in rows])
 
     def _create(self, contact_id, payload=None, query=None):
         contact = self.cfg.contact(contact_id)
@@ -186,6 +192,8 @@ class App:
         data["messages"] = [{"text": m["text"], "created_at": m["created_at"],
                              "delivered": m["attempt_id"] is not None}
                             for m in self.store.messages(row["id"])]
+        data["beads"] = [{key: bead[key] for key in ("seq", "title", "state", "note")}
+                          for bead in self.store.plan(row["id"], row.get("followups", 0))]
         return data
 
     def _events(self, thread_id, payload=None, query=None):

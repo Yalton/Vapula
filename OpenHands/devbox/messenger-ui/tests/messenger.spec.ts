@@ -49,6 +49,19 @@ test("seeded ticket thread is read-only", async ({ page }) => {
   await expect(page.getByLabel("Message")).toHaveCount(0);
 });
 
+test("seeded bead plan shows planner, checklist, timeline dividers, and list progress", async ({ page }) => {
+  await signIn(page);
+  const row = page.getByRole("button", { name: /Beaded progress task/ });
+  await expect(row).toContainText("running · 2/2");
+  await row.click();
+  await expect(page.getByText("planned by Claude")).toBeVisible();
+  await expect(page.getByText("✓", { exact: true })).toBeVisible();
+  await expect(page.getByText("UI", { exact: true })).toBeVisible();
+  await expect(page.getByText("Planning", { exact: true })).toBeVisible();
+  await expect(page.getByText("Bead 1/2: Core", { exact: true })).toBeVisible();
+  await expect(page.getByText("Bead 2/2: UI", { exact: true })).toBeVisible();
+});
+
 test("an empty repository field starts a new-repository thread", async ({ page }) => {
   await page.goto("/");
   await page.getByLabel("Password").fill("pw");

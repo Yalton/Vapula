@@ -146,6 +146,23 @@ class ServerTests(unittest.TestCase):
                          [("use pytest", True), ("and docs", False)])
         self.assertTrue(all(set(m) == {"text", "created_at", "delivered"} for m in body["messages"]))
 
+    def test_thread_json_includes_current_bead_plan_and_event_sequence(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.store.set_plan(tid, 0, [
+            {"title": "Core", "description": "core", "acceptance": "passes"},
+            {"title": "UI", "description": "ui", "acceptance": "renders"},
+        ], "claude")
+        self.store.set_state(tid, "running", bead_seq=2)
+        self.store.add_events(tid, [{"id": "e1"}], bead_seq=1)
+        _, body = self.json("GET", f"/api/threads/{tid}")
+        self.assertEqual((body["planner"], body["bead_seq"]), ("claude", 2))
+        self.assertEqual(body["beads"], [
+            {"seq": 1, "title": "Core", "state": "pending", "note": ""},
+            {"seq": 2, "title": "UI", "state": "pending", "note": ""},
+        ])
+        _, events = self.json("GET", f"/api/threads/{tid}/events")
+        self.assertEqual(events["items"][0]["bead_seq"], 1)
+
     def test_ticket_threads_are_readonly(self):
         self.store.upsert_ticket("t-w", contact_tier="local", repo="o/r", title="T", issue=1,
                                  container="fleet-worker-w", started_at="s", stopped_at=None)

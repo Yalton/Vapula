@@ -162,6 +162,8 @@ class DeployTests(unittest.TestCase):
         self.assertIn("Restart=on-failure", unit)
         self.assertIn("-m messenger", unit)
         self.assertIn("FLEET_GITEA_TOKEN_FILE=%h/.config/agent-fleet/messenger-gitea-token", unit)
+        self.assertIn("Environment=FLEET_MESSENGER_BEADS_DIR=%h/agent-fleet/beads/messenger", unit)
+        self.assertIn("Environment=BD_BIN=%h/.local/bin/bd", unit)
 
 
 if __name__ == "__main__":

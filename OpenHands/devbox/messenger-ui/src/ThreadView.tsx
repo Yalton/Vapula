@@ -9,18 +9,24 @@ function when(iso: unknown): number {
 }
 
 type Entry =
-  | { kind: "event"; at: number; event: CachedEvent["event"]; index: number }
+  | { kind: "event"; at: number; event: CachedEvent["event"]; bead_seq: number; index: number; sectionStart?: boolean }
   | { kind: "message"; at: number; message: OwnerMessage; key: number };
 
 /** Agent events and the owner's messages in one timeline, ordered by time. */
-function timeline(visible: CachedEvent["event"][], messages: OwnerMessage[]): Entry[] {
-  const entries: Entry[] = visible.map((event, index) => ({ kind: "event", at: when(event.timestamp), event, index }));
+function timeline(visible: CachedEvent[], messages: OwnerMessage[]): Entry[] {
+  const entries: Entry[] = visible.map(({ event, bead_seq }, index) => ({ kind: "event", at: when(event.timestamp), event, bead_seq, index }));
   messages.forEach((message, key) => entries.push({ kind: "message", at: when(message.created_at), message, key }));
   // Stable: anything without a usable time keeps its place relative to its own kind.
+  let previousBeadSeq: number | undefined;
   return entries
     .map((entry, order) => ({ entry, order }))
     .sort((a, b) => (Number.isNaN(a.entry.at) || Number.isNaN(b.entry.at) ? a.order - b.order : a.entry.at - b.entry.at || a.order - b.order))
-    .map(({ entry }) => entry);
+    .map(({ entry }) => {
+      if (entry.kind !== "event") return entry;
+      const sectionStart = entry.bead_seq !== previousBeadSeq;
+      previousBeadSeq = entry.bead_seq;
+      return { ...entry, sectionStart };
+    });
 }
 
 export function ThreadView({ threadId, onAuthLost }: { threadId: string; onAuthLost: () => void }) {
@@ -62,7 +68,7 @@ export function ThreadView({ threadId, onAuthLost }: { threadId: string; onAuthL
   }, [threadId]);
 
   const all = useMemo(() => events.map((e) => e.event), [events]);
-  const visible = useMemo(() => all.filter((e) => shouldRenderEvent(e as never)), [all]);
+  const visible = useMemo(() => events.filter((e) => shouldRenderEvent(e.event as never)), [events]);
   const entries = useMemo(() => timeline(visible, thread?.messages ?? []), [visible, thread?.messages]);
 
   const send = (e: FormEvent) => {
@@ -107,9 +113,22 @@ export function ThreadView({ threadId, onAuthLost }: { threadId: string; onAuthL
       {thread.reason && <div className="bg-amber-950 px-4 py-1 text-sm text-amber-200">{thread.reason}</div>}
       <div className="flex-1 space-y-2 overflow-y-auto p-4">
         {thread.instruction && <div className="rounded bg-violet-950 p-2">{thread.instruction}</div>}
+        {thread.beads?.length > 0 && <section aria-label="Bead plan" className="rounded border border-neutral-700 p-3">
+          <h2 className="mb-2 text-sm font-medium">Plan{thread.planner ? ` · planned by ${thread.planner === "local" ? "Local/fallback" : thread.planner === "claude" ? "Claude" : thread.planner === "codex" ? "Codex" : thread.planner}` : ""}</h2>
+          <ol className="space-y-1">{thread.beads.map((bead) => <li key={bead.seq}>
+            <span className="mr-2" aria-hidden="true">{bead.state === "done" ? "✓" : bead.state === "running" ? "▶" : bead.state === "failed" ? "✗" : "•"}</span>
+            <span>{bead.title}</span>{bead.note && <span className="ml-2 text-sm text-neutral-400">{bead.note}</span>}
+          </li>)}</ol>
+        </section>}
         {entries.map((entry) => entry.kind === "event" ? (
-          <EventMessage key={String(entry.event.id)} event={entry.event as never} messages={all as never}
-            isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />
+          <div key={String(entry.event.id)}>
+            {entry.sectionStart &&
+              <div className="my-3 border-t border-neutral-700 pt-2 text-xs text-neutral-400">
+                {entry.bead_seq === 0 ? "Planning" : `Bead ${entry.bead_seq}/${thread.beads?.length ?? 0}: ${thread.beads?.find((b) => b.seq === entry.bead_seq)?.title ?? ""}`}
+              </div>}
+            <EventMessage event={entry.event as never} messages={all as never}
+              isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />
+          </div>
         ) : (
           <div key={`m-${entry.key}`} data-testid="owner-message" className="ml-auto max-w-[80%] rounded bg-violet-900 p-2">
             <div className="whitespace-pre-wrap">{entry.message.text}</div>

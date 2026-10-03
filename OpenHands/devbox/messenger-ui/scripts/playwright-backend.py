@@ -47,6 +47,20 @@ store.add_events(seeded, [
                      "command": "echo seeded-command", "exit_code": 0, "is_error": False,
                      "timeout": False, "metadata": {}}},
 ])
+# A separate active bead run exercises plan rendering and per-bead timeline markers.
+beaded = store.create_direct("local", "yalt/agent-integration-lab", "Beaded progress task")
+store.set_plan(beaded, 0, [
+    {"title": "Core", "description": "Implement core", "acceptance": "Core passes"},
+    {"title": "UI", "description": "Implement UI", "acceptance": "UI renders"},
+], "claude")
+store.update_bead(beaded, 0, 1, state="done")
+store.set_state(beaded, "running", bead_seq=2)
+for seq, bead_seq in enumerate((0, 1, 2), 1):
+    store.add_events(beaded, [{
+        "id": f"bead-event-{seq}", "timestamp": TS % seq, "source": "agent", "kind": "MessageEvent",
+        "llm_message": {"role": "assistant", "content": text(f"bead-progress-{seq}")},
+        "activated_skills": [], "extended_content": [],
+    }], bead_seq=bead_seq)
 store.upsert_ticket("t-seeded", contact_tier="local", repo="yalt/agent-integration-lab",
                     title="Seeded ticket", issue=7, container="fleet-worker-seeded",
                     started_at="2026-10-01T09:00:00Z", stopped_at="2026-10-01T09:30:00Z")
