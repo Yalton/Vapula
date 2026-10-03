@@ -35,7 +35,7 @@ export function Threads({ contact, selected, onSelect, onAuthLost }:
             <button onClick={() => onSelect(t)}
               className={`block w-full px-3 py-2 text-left ${selected?.id === t.id ? "bg-neutral-800" : ""}`}>
               <div className="truncate">{t.kind === "ticket" ? `#${t.issue ?? ""} ${t.title ?? ""}` : t.instruction}</div>
-              <div className="text-xs text-neutral-500">{t.repo} · {t.state}{t.readonly ? " · ticket" : ""}</div>
+              <div className="text-xs text-neutral-500">{t.repo || "new repository"} · {t.state}{t.readonly ? " · ticket" : ""}</div>
             </button>
           </li>
         ))}

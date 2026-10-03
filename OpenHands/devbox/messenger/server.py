@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from messenger import config, tickets
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
-                 "pr_number", "pr_url", "followups", "created_at", "updated_at")
+                 "pr_number", "pr_url", "followups", "repo_created", "created_at", "updated_at")
 COOKIE = "fm_session"
 MAX_BODY = 65536
 
@@ -51,6 +51,7 @@ def body_length(headers):
 def public_thread(row):
     data = {k: row.get(k) for k in PUBLIC_THREAD}
     data["readonly"] = row.get("kind") != "direct"
+    data["repo_created"] = bool(row.get("repo_created"))
     return data
 
 
@@ -156,9 +157,13 @@ class App:
         if "direct" not in contact.modes:
             return self._json(403, {"error": f"{contact.name} only works tickets"})
         payload = payload if isinstance(payload, dict) else {}
-        repo, instruction = payload.get("repo"), (payload.get("instruction") or "").strip()
-        if repo not in self.cfg.repos or not self.can_write(repo):
-            return self._json(403, {"error": "repository is not on the allowlist or not writable"})
+        repo = (payload.get("repo") or "").strip()
+        instruction = (payload.get("instruction") or "").strip()
+        if repo:
+            if not config.REPO.match(repo):
+                return self._json(400, {"error": "repository must look like owner/name"})
+            if not self.can_write(repo):
+                return self._json(403, {"error": f"the bot cannot write to {repo}"})
         if not instruction or len(instruction) > 8000:
             return self._json(400, {"error": "instruction must be 1-8000 characters"})
         tid = self.store.create_direct(contact_id, repo, instruction)

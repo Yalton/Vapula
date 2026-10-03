@@ -73,9 +73,34 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(body["state"], "queued")
         self.assertTrue(self.wake.is_set())
 
+    def test_empty_repo_creates_a_new_repo_thread(self):
+        for body in ({"repo": "", "instruction": "make a calculator"}, {"instruction": "make a calculator"}):
+            with self.subTest(body=body):
+                status, thread = self.json("POST", "/api/contacts/local/threads", body)
+                self.assertEqual(status, 201)
+                self.assertEqual((thread["repo"], thread["repo_created"]), ("", False))
+
+    def test_any_writable_repo_is_accepted(self):
+        status, _ = self.json("POST", "/api/contacts/local/threads",
+                              {"repo": "someone/else", "instruction": "x"})
+        self.assertEqual(status, 201)
+
+    def test_unwritable_repo_is_refused(self):
+        app = server.App(self.cfg, self.store, self.engine, wake=self.wake, ui_dir=None,
+                         can_write=lambda repo: False)
+        app.sessions = self.app.sessions
+        status, _, body = app.handle("POST", "/api/contacts/local/threads",
+                                     {"Cookie": self.cookie, "Content-Type": "application/json"},
+                                     json.dumps({"repo": "o/r", "instruction": "x"}).encode())
+        self.assertEqual(status, 403)
+        self.assertIn("cannot write to o/r", json.loads(body)["error"])
+
+    def test_malformed_repo_is_400(self):
+        self.assertEqual(self.json("POST", "/api/contacts/local/threads",
+                                   {"repo": "not a repo", "instruction": "x"})[0], 400)
+
     def test_create_rejects_bad_requests(self):
         cases = [("/api/contacts/frontier/threads", {"repo": "o/r", "instruction": "x"}, 403),
-                 ("/api/contacts/local/threads", {"repo": "evil/repo", "instruction": "x"}, 403),
                  ("/api/contacts/local/threads", {"repo": "o/r", "instruction": ""}, 400),
                  ("/api/contacts/nobody/threads", {"repo": "o/r", "instruction": "x"}, 404)]
         for path, body, expected in cases:

@@ -3,7 +3,7 @@ export type Thread = {
   id: string; kind: "direct" | "ticket"; contact: string | null; repo: string; title: string | null;
   issue: number | null;
   instruction: string | null; state: string; reason: string; pr_number: number | null; pr_url: string | null;
-  followups: number; created_at: string; updated_at: string; readonly: boolean;
+  followups: number; repo_created: boolean; created_at: string; updated_at: string; readonly: boolean;
   messages?: OwnerMessage[];
 };
 export type OwnerMessage = { text: string; created_at: string; delivered: boolean };

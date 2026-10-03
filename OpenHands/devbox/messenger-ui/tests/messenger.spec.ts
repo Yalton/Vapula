@@ -48,3 +48,12 @@ test("seeded ticket thread is read-only", async ({ page }) => {
   await expect(page.getByText(/discuss on the Gitea issue/)).toBeVisible();
   await expect(page.getByLabel("Message")).toHaveCount(0);
 });
+
+test("an empty repository field starts a new-repository thread", async ({ page }) => {
+  await page.goto("/");
+  await page.getByLabel("Password").fill("pw");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByLabel("Instruction").fill("Make a calculator in python");
+  await page.getByRole("button", { name: "Send" }).first().click();
+  await expect(page.getByText("new repository").first()).toBeVisible();
+});

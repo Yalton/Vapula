@@ -12,6 +12,7 @@ Environment=FLEET_BROKER_SOCKET=%h/agent-fleet/broker/admin.sock
 Environment=FLEET_BROKER_URL=http://172.17.0.1:8790
 Environment=FLEET_MESSENGER_UI=%h/agent-fleet/messenger-ui
 Environment=FLEET_MESSENGER_PORT=8800
+Environment=FLEET_GITEA_TOKEN_FILE=%h/.config/agent-fleet/messenger-gitea-token
 EnvironmentFile=-%h/.config/agent-fleet/worker-image.env
 ExecStart=/usr/bin/python3 -u -m messenger
 Restart=on-failure

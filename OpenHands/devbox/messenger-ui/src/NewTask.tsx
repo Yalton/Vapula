@@ -15,7 +15,7 @@ export function NewTask({ contact, onCreated }: { contact: Contact; onCreated: (
   };
   return (
     <form onSubmit={submit} className="flex flex-col gap-2 border-b border-neutral-800 p-3">
-      <input aria-label="Repository" placeholder="owner/repo" value={repo} onChange={(e) => setRepo(e.target.value)}
+      <input aria-label="Repository" placeholder="owner/repo — leave empty for a new repository" value={repo} onChange={(e) => setRepo(e.target.value)}
         className="rounded bg-neutral-800 px-2 py-1" />
       <textarea aria-label="Instruction" placeholder={`What should ${contact.name} do?`} value={instruction}
         onChange={(e) => setInstruction(e.target.value)} rows={3} maxLength={8000} className="rounded bg-neutral-800 px-2 py-1" />

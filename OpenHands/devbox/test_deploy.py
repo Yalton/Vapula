@@ -161,6 +161,7 @@ class DeployTests(unittest.TestCase):
         self.assertIn("FLEET_MESSENGER_PORT=8800", unit)
         self.assertIn("Restart=on-failure", unit)
         self.assertIn("-m messenger", unit)
+        self.assertIn("FLEET_GITEA_TOKEN_FILE=%h/.config/agent-fleet/messenger-gitea-token", unit)
 
 
 if __name__ == "__main__":

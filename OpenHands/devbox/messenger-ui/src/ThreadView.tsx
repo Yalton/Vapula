@@ -95,7 +95,8 @@ export function ThreadView({ threadId, onAuthLost }: { threadId: string; onAuthL
   return (
     <main className="flex h-screen flex-col">
       <header className="flex items-center gap-3 border-b border-neutral-800 px-4 py-2">
-        <span className="font-medium">{thread.repo}</span>
+        <span className="font-medium">{thread.repo || "new repository"}</span>
+        {thread.repo_created && thread.repo && <span className="rounded bg-violet-900 px-1 text-xs">new</span>}
         <span className="rounded bg-neutral-800 px-2 text-xs" data-testid="state">{thread.state}</span>
         {thread.pr_url && <a className="text-violet-400" href={thread.pr_url} target="_blank" rel="noreferrer">PR #{thread.pr_number}</a>}
         {thread.state === "stalled" && <button onClick={retry} disabled={retrying} className="ml-auto rounded bg-neutral-800 px-2 disabled:opacity-50">{retrying ? "Retrying…" : "Retry"}</button>}
