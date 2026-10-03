@@ -54,7 +54,8 @@ bead in turn.
    project file; write `.fleet-plan.json` at the repository root and finish.
 4. Plan file: `{"beads": [{"title": str, "description": str, "acceptance": str}, ...]}`.
    Read with the same untrusted-file rules as `.fleet-repo.json` (size limit
-   16 KiB, no symlinks, regular file only, removed after reading, never
+   1 MiB for the complete plan (16 KiB for a single bead note), no symlinks,
+   regular file only, removed after reading, never
    committed). Valid when it holds one or more beads, each with a non-empty title
    (at most 80 characters), description (at most 2,000) and acceptance (at most
    1,000). Every valid bead within the file-size limit is kept. Control

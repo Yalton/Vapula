@@ -10,11 +10,12 @@ from pathlib import Path
 
 PLAN_FILE = ".fleet-plan.json"
 BEAD_FILE = ".fleet-bead.json"
-LIMIT = 16384
+PLAN_LIMIT = 1024 * 1024
+BEAD_LIMIT = 16384
 FIELDS = {"title": 80, "description": 2000, "acceptance": 1000}
 
 
-def _take(path):
+def _take(path, limit):
     """Bytes of a regular file (never through a link), then remove whatever was there."""
     path = Path(path)
     if path.is_symlink() or not path.exists():
@@ -32,8 +33,8 @@ def _take(path):
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
         chunks, size = [], 0
-        while size <= LIMIT:
-            chunk = os.read(fd, LIMIT + 1 - size)
+        while size <= limit:
+            chunk = os.read(fd, limit + 1 - size)
             if not chunk:
                 break
             chunks.append(chunk)
@@ -44,11 +45,11 @@ def _take(path):
         path.unlink(missing_ok=True)
 
 
-def _json(raw):
+def _json(raw, limit):
     if raw is None:
         return None, ""
-    if len(raw) > LIMIT:
-        return None, f"larger than {LIMIT} bytes"
+    if len(raw) > limit:
+        return None, f"larger than {limit} bytes"
     try:
         return json.loads(raw.decode("utf-8")), ""
     except (UnicodeDecodeError, ValueError, RecursionError):
@@ -66,7 +67,7 @@ def _clean(text):
 
 
 def read_plan(workspace):
-    data, problem = _json(_take(Path(workspace) / PLAN_FILE))
+    data, problem = _json(_take(Path(workspace) / PLAN_FILE, PLAN_LIMIT), PLAN_LIMIT)
     if data is None:
         return None, (f"{PLAN_FILE} {problem}" if problem else "")
     beads = data.get("beads") if isinstance(data, dict) else None
@@ -90,7 +91,7 @@ def read_plan(workspace):
 
 
 def read_bead_note(workspace):
-    data, _ = _json(_take(Path(workspace) / BEAD_FILE))
+    data, _ = _json(_take(Path(workspace) / BEAD_FILE, BEAD_LIMIT), BEAD_LIMIT)
     if not isinstance(data, dict) or data.get("done_already") is not True:
         return False, ""
     why = data.get("why")

@@ -42,6 +42,15 @@ class ReadPlanTests(unittest.TestCase):
         self.assertEqual(beads[-1]["title"], "Step 11")
         self.assertEqual(note, "")
 
+    def test_plan_larger_than_old_16k_limit_is_preserved(self):
+        items = [bead(i, description="work " + "x" * 200) for i in range(100)]
+        self.assertGreater(len(json.dumps({"beads": items}).encode("utf-8")), plan.BEAD_LIMIT)
+        self.write({"beads": items})
+        beads, note = plan.read_plan(self.root)
+        self.assertEqual(len(beads), 100)
+        self.assertEqual(beads[-1]["title"], "Step 99")
+        self.assertEqual(note, "")
+
     def test_read_plan_rejects_bad_input(self):
         cases = {"missing": None, "not json": "{", "not object": [1], "no beads": {"beads": []},
                  "missing field": {"beads": [{"title": "x", "description": "y"}]},
@@ -79,12 +88,12 @@ class ReadPlanTests(unittest.TestCase):
         # Create a plan with extra JSON fields to pad to exactly the limit
         base = {"beads": [bead(1)], "meta": ""}
         base_json = json.dumps(base)
-        pad_needed = plan.LIMIT - len(base_json.encode("utf-8"))
+        pad_needed = plan.PLAN_LIMIT - len(base_json.encode("utf-8"))
         if pad_needed > 0:
             base["meta"] = "x" * pad_needed
         actual_json = json.dumps(base)
         # Verify it's at or just under the limit
-        self.assertLessEqual(len(actual_json.encode("utf-8")), plan.LIMIT)
+        self.assertLessEqual(len(actual_json.encode("utf-8")), plan.PLAN_LIMIT)
         self.write(actual_json)
         beads, note = plan.read_plan(self.root)
         self.assertIsNotNone(beads)
@@ -92,7 +101,7 @@ class ReadPlanTests(unittest.TestCase):
 
     def test_plan_past_byte_limit_rejected(self):
         # Create a plan that's definitely past the limit
-        base = {"beads": [{"title": "Step 1", "description": "x" * (plan.LIMIT), "acceptance": "test 1"}]}
+        base = {"beads": [{"title": "Step 1", "description": "x" * (plan.PLAN_LIMIT), "acceptance": "test 1"}]}
         self.write(base)
         beads, note = plan.read_plan(self.root)
         self.assertIsNone(beads)
@@ -131,6 +140,10 @@ class ReadPlanTests(unittest.TestCase):
     def test_bead_note(self):
         self.write({"done_already": True, "why": "bead 1 covered it"}, plan.BEAD_FILE)
         self.assertEqual(plan.read_bead_note(self.root), (True, "bead 1 covered it"))
+        self.assertEqual(plan.read_bead_note(self.root), (False, ""))
+
+    def test_oversized_bead_note_is_rejected(self):
+        self.write({"done_already": True, "why": "x" * plan.BEAD_LIMIT}, plan.BEAD_FILE)
         self.assertEqual(plan.read_bead_note(self.root), (False, ""))
         self.write({"done_already": "yes"}, plan.BEAD_FILE)
         self.assertEqual(plan.read_bead_note(self.root), (False, ""))
