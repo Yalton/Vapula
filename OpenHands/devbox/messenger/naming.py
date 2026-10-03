@@ -9,7 +9,9 @@ through a link, and removed whatever it turns out to be.
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import shutil
 from pathlib import Path
 
@@ -26,7 +28,7 @@ def provisional_name(instruction, suffix):
 
 
 def valid_name(name):
-    return isinstance(name, str) and bool(NAME.match(name))
+    return isinstance(name, str) and bool(NAME.fullmatch(name))
 
 
 def _take(path):
@@ -37,13 +39,28 @@ def _take(path):
     if path.is_dir():
         shutil.rmtree(path, ignore_errors=True)
         return None
-    if not path.is_file():
+    # Open with O_NOFOLLOW to prevent symlink races after the above checks
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (OSError, IOError):
         path.unlink(missing_ok=True)
         return None
-    with path.open("rb") as handle:
-        raw = handle.read(REQUEST_LIMIT + 1)
-    path.unlink()
-    return raw
+    try:
+        # Verify it's a regular file
+        file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode):
+            return None
+        # Read up to REQUEST_LIMIT + 1 bytes
+        raw = b""
+        while len(raw) < REQUEST_LIMIT + 1:
+            chunk = os.read(fd, REQUEST_LIMIT + 1 - len(raw))
+            if not chunk:
+                break
+            raw += chunk
+        return raw
+    finally:
+        os.close(fd)
+        path.unlink(missing_ok=True)
 
 
 def read_request(workspace):
@@ -54,7 +71,7 @@ def read_request(workspace):
         return None, None, f"{REQUEST_FILE} is larger than {REQUEST_LIMIT} bytes"
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None, None, f"{REQUEST_FILE} is not valid JSON"
     if not isinstance(data, dict):
         return None, None, f"{REQUEST_FILE} must be a JSON object"
@@ -62,5 +79,10 @@ def read_request(workspace):
     if not valid_name(name):
         return None, None, f"suggested name {str(name)[:60]!r} is not a valid repository name"
     description = data.get("description")
-    description = description[:DESCRIPTION_LIMIT] if isinstance(description, str) else None
+    if isinstance(description, str):
+        # Strip control characters, keep only printable text
+        description = "".join(ch for ch in description if ch.isprintable())
+        description = description[:DESCRIPTION_LIMIT]
+    else:
+        description = None
     return name, description, ""

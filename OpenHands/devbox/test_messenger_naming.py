@@ -42,7 +42,7 @@ class NamingTests(unittest.TestCase):
     def test_valid_name(self):
         for good in ("py-calculator", "abc", "a1-b2"):
             self.assertTrue(naming.valid_name(good), good)
-        for bad in ("A", "ab", "-abc", "abc-", "a/b", "..", "x" * 51, "has space", 7, None, "Upper"):
+        for bad in ("A", "ab", "-abc", "abc-", "a/b", "..", "x" * 51, "has space", 7, None, "Upper", "abc\n"):
             self.assertFalse(naming.valid_name(bad), bad)
 
     def test_read_request_accepts_and_removes(self):
@@ -59,6 +59,7 @@ class NamingTests(unittest.TestCase):
             "not an object": [1, 2],
             "bad name": {"name": "../evil"},
             "huge": "x" * 10000,
+            "recursion": "[" * 4000,
         }
         for label, data in cases.items():
             with self.subTest(label):
@@ -79,6 +80,22 @@ class NamingTests(unittest.TestCase):
         self.assertEqual(naming.read_request(self.root)[0], None)
         self.assertFalse((self.root / naming.REQUEST_FILE).exists())
 
+    def test_read_request_rejects_fifo(self):
+        # Create a FIFO (named pipe) and verify it's removed without blocking
+        fifo_path = self.root / naming.REQUEST_FILE
+        os.mkfifo(str(fifo_path))
+        # O_NONBLOCK ensures read_request returns immediately instead of blocking
+        name, desc, note = naming.read_request(self.root)
+        self.assertIsNone(name)
+        self.assertFalse(fifo_path.exists())
+
     def test_description_is_capped(self):
         self.write({"name": "abc", "description": "d" * 500})
         self.assertEqual(len(naming.read_request(self.root)[1]), 200)
+
+    def test_description_strips_control_characters(self):
+        self.write({"name": "abc", "description": "hello\nworld\x00test"})
+        _, desc, _ = naming.read_request(self.root)
+        self.assertEqual(desc, "helloworldtest")
+        self.assertNotIn("\n", desc)
+        self.assertNotIn("\x00", desc)
