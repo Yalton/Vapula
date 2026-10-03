@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 from fleet import isolation, launch, project, recovery
-from messenger import naming, worker_events
+from messenger import naming, tidy, worker_events
 from messenger.gitea import GiteaError
 from messenger.prompts import direct_prompt
 from messenger.store import now
@@ -308,6 +308,10 @@ class Engine:
             raise
         branch = self._branch(thread)
         workdir = self.workspace_root / f"{repo.replace('/', '-')}-{thread['id']}-{thread['followups'] + 1}"
+        previous = self.store.current_attempt(thread["id"])
+        # Tell a retry why its predecessor was refused; launch failures say nothing useful to an agent.
+        previous_failure = (previous["detail"] if previous and previous["detail"] and not previous["commit_sha"]
+                            and previous["status"] != "launch-failed" else "")
         attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), provider)
         self.store.set_state(thread["id"], "starting")
         name = isolation.new_direct_name()
@@ -321,7 +325,8 @@ class Engine:
                                               [m["text"] for m in pending],
                                    verify_command=settings["verify_command"], new_repo=created,
                                    existing_work=created and (thread["followups"] > 0 or
-                                                              self.store.has_pushed_attempt(thread["id"])))
+                                                              self.store.has_pushed_attempt(thread["id"])),
+                                   previous_failure=previous_failure)
             worker, _ = launch.start(str(workdir), prompt, provider, used=None,
                                      max_iterations=MAX_ITERATIONS, settings=settings, name=name,
                                      on_worker=lambda n: self.store.update_attempt(attempt_id, container=n))
@@ -428,6 +433,11 @@ class Engine:
                 candidate = recovery.import_candidate(attempt["workspace"], trusted, self.git.clone_url(repo),
                                                       branch, token=self.token,
                                                       starting_sha=attempt["starting_sha"])
+                if (candidate and candidate.changed
+                        and candidate.detail.startswith(tidy.CHECK_PREFIX)):
+                    # Whitespace the agent left behind is fixed here, not held against it.
+                    tidy.strip_whitespace(candidate.workspace, attempt["starting_sha"])
+                    candidate = recovery.inspect_trusted(candidate.workspace)
                 rejected = bool(candidate and candidate.changed and recovery.publication_rejected(candidate))
             except Exception as exc:  # noqa: BLE001 - an unimportable candidate is a failed attempt
                 return self._fail_attempt(thread, attempt,
@@ -435,7 +445,7 @@ class Engine:
             if not candidate or not candidate.changed:
                 return self._fail_attempt(thread, attempt, "the agent finished with no change")
             if rejected:
-                return self._fail_attempt(thread, attempt, self._clean(candidate.detail, 300))
+                return self._fail_attempt(thread, attempt, tidy.summarize(self._clean(candidate.detail, 4000)))
             assumptions = extract_assumptions(candidate.workspace)
             request = naming.read_request(candidate.workspace) if thread["repo_created"] else None
             if _no_change(candidate.workspace, attempt["starting_sha"]):

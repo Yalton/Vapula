@@ -35,9 +35,16 @@ digits and dashes, 3-50 characters.
 """
 
 
+PREVIOUS_FAILURE = """
+The previous attempt was not published because: {reason}
+Avoid repeating that. Do not leave trailing whitespace or whitespace-only lines in files you write.
+"""
+
+
 def direct_prompt(*, repo, instruction, follow_ups, verify_command, new_repo=False,
-                  existing_work=False):
-    """*existing_work*: a created repository that an earlier attempt already pushed to."""
+                  existing_work=False, previous_failure=""):
+    """*existing_work*: a created repository that an earlier attempt already pushed to.
+    *previous_failure*: why the attempt before this one was refused, for a retry."""
     extra = ""
     if follow_ups:
         extra = "\nLater messages from the owner (newest last; they refine the task):\n" + "\n".join(
@@ -49,4 +56,6 @@ def direct_prompt(*, repo, instruction, follow_ups, verify_command, new_repo=Fal
                             "checked out at /workspace.") + "\n" + NEW_REPO_NOTE.format(
                                 opening=EXISTING_WORK if existing_work else EMPTY_REPO,
                                 repo=repo, request=naming.REQUEST_FILE)
+    if previous_failure:
+        text += PREVIOUS_FAILURE.format(reason=previous_failure[:500])
     return text

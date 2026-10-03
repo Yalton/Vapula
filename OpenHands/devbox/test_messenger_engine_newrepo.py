@@ -428,6 +428,48 @@ class NewRepoPublishTests(unittest.TestCase):
         self.git.rename_repo.assert_called_once_with("fleet/make-a-calculator-ab12", "py-calculator")
         self.assertEqual(self.store.thread(self.tid)["state"], "merged")
 
+    def publish_real_check(self):
+        """Publish with the real trusted-checkout inspection and diff check."""
+        from fleet import recovery
+        with patch("fleet.recovery.import_candidate",
+                   side_effect=lambda *a, **k: recovery.inspect_trusted(self.trusted)), \
+             patch("fleet.recovery.verify", return_value=Verification(True, "ok")), \
+             patch("fleet.recovery.commit", return_value="c0ffee"), \
+             patch("fleet.recovery.push"):
+            for _ in range(3):
+                thread = self.store.thread(self.tid)
+                if thread["state"] != "publishing":
+                    break
+                self.eng.step(thread)
+
+    def test_trailing_whitespace_is_cleaned_instead_of_failing_the_attempt(self):
+        (self.trusted / "calc.py").write_text("def add(a, b):  \n    \n    return a + b\n")
+        self.publish_real_check()
+        self.assertEqual(self.store.thread(self.tid)["state"], "merged")
+        self.assertEqual((self.trusted / "calc.py").read_text(), "def add(a, b):\n\n    return a + b\n")
+
+    def test_unfixable_whitespace_fails_with_a_readable_reason(self):
+        (self.trusted / "calc.py").write_text("def add(a, b):\n \treturn a + b\n")  # space before tab
+        self.publish_real_check()
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["state"], "queued")
+        self.assertIn("whitespace problems in 1 place (git diff --check), e.g. calc.py:2", thread["reason"])
+
+    def test_retry_prompt_carries_the_previous_failure(self):
+        self.store.update_attempt(self.aid, detail="whitespace problems in 9 places (git diff --check)")
+        self.store.set_state(self.tid, "queued", "retrying: whitespace problems", retries_used=1)
+        cap = MagicMock()
+        cap.decide.return_value = ("local", "")
+        self.eng.capacity = cap
+        with patch("fleet.isolation.running_containers", return_value=set()), \
+             patch("fleet.recovery.prepare", return_value=(Path("/w2"), "sha1")), \
+             patch("fleet.isolation.new_direct_name", return_value=W.container), \
+             patch("fleet.launch.start", return_value=(W, "")) as start:
+            self.eng.step(self.store.thread(self.tid))
+        prompt = start.call_args.args[1]
+        self.assertIn("previous attempt was not published", prompt)
+        self.assertIn("whitespace problems in 9 places", prompt)
+
 
 class NamedFleetRepoTests(unittest.TestCase):
     """A thread that names a repository in the messenger's org is an ordinary
