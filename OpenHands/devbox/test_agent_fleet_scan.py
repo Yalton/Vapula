@@ -171,7 +171,7 @@ class CiFixPromptTests(unittest.TestCase):
         body = start.call_args.args[1]
         self.assertIn("ci / unit", body["initial_message"]["content"][0]["text"])
         self.assertIn("https://ci/log", body["initial_message"]["content"][0]["text"])
-        self.assertEqual(body["agent_settings"]["llm"]["model"], scan.MODEL)
+        self.assertEqual(body["agent_settings"]["acp_model"], scan.launch.OPENCODE_MODEL)
 
     def test_ci_fix_uses_the_bounded_remediation_iteration_allowance(self):
         status = {"statuses": [{"state": "failure", "context": "ci / unit", "target_url": "https://ci/log"}]}
@@ -951,11 +951,12 @@ class EscalationTests(unittest.TestCase):
 
 
 class AgentSettingsTests(unittest.TestCase):
-    def test_the_local_tier_uses_the_openhands_agent(self):
+    def test_the_local_tier_uses_opencode(self):
         settings = scan.agent_settings("local")
 
-        self.assertEqual(settings["agent_kind"], "openhands")
-        self.assertEqual(settings["llm"]["model"], scan.MODEL)
+        self.assertEqual(settings["agent_kind"], "acp")
+        self.assertEqual(settings["acp_server"], "opencode")
+        self.assertEqual(settings["acp_model"], scan.launch.OPENCODE_MODEL)
 
     def test_the_claude_tier_uses_the_acp_agent(self):
         settings = scan.agent_settings("claude")
@@ -965,7 +966,7 @@ class AgentSettingsTests(unittest.TestCase):
         self.assertEqual(settings["acp_model"], "opus")
 
     def test_an_unknown_tier_falls_back_to_local_rather_than_spending(self):
-        self.assertEqual(scan.agent_settings("nonsense")["agent_kind"], "openhands")
+        self.assertEqual(scan.agent_settings("nonsense"), scan.agent_settings("local"))
 
 
 class ReviewPullTests(unittest.TestCase):
@@ -1061,7 +1062,7 @@ class FrontierRoutingTests(unittest.TestCase):
         if one is somehow claimed anyway it must not pick a spent provider."""
         settings = scan.agent_settings("frontier", {"claude": 99.0, "codex": 99.0})
 
-        self.assertEqual(settings["agent_kind"], "openhands")
+        self.assertEqual(settings, scan.agent_settings("local"))
 
     def test_escalation_targets_frontier_rather_than_a_named_provider(self):
         bead = {"id": "fleet-1", "labels": ["tier:local"],
@@ -1180,16 +1181,13 @@ class KnownReposTests(unittest.TestCase):
 
 class LocalTierModelTests(unittest.TestCase):
     def test_the_local_tier_uses_nemotron(self):
-        self.assertEqual(scan.agent_settings("local")["llm"]["model"], scan.MODEL)
+        self.assertEqual(scan.agent_settings("local")["acp_model"], scan.launch.OPENCODE_MODEL)
 
     def test_public_tier_set_is_local_and_frontier(self):
         self.assertEqual(set(scan.project.DEFAULTS["ladder"]), {"local", "frontier"})
 
-    def test_both_local_tiers_share_the_local_base_url(self):
-        self.assertEqual(
-            scan.agent_settings("frontier")["llm"]["base_url"],
-            scan.agent_settings("local")["llm"]["base_url"],
-        )
+    def test_spent_frontier_falls_back_to_the_local_harness(self):
+        self.assertEqual(scan.agent_settings("frontier"), scan.agent_settings("local"))
 
     def test_a_local_tier_needs_no_broker_grant(self):
         with patch.object(scan.broker_client, "register") as register, \

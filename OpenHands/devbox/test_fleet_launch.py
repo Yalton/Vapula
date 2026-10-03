@@ -12,10 +12,12 @@ from fleet import isolation, launch
 
 
 class LaunchTests(unittest.TestCase):
-    def test_local_payload_uses_headroom_model(self):
+    def test_local_payload_uses_opencode_on_the_local_model(self):
         payload = launch.worker_payload("do it", "local", None, 100)
-        self.assertEqual(payload["max_iterations"], 100)
-        self.assertEqual(payload["agent_settings"]["llm"]["model"], launch.MODEL)
+        settings = payload["agent_settings"]
+        self.assertEqual((settings["agent_kind"], settings["acp_server"]), ("acp", "opencode"))
+        self.assertEqual(settings["acp_command"], ["opencode", "acp"])
+        self.assertEqual(settings["acp_model"], launch.OPENCODE_MODEL)
         self.assertEqual(payload["initial_message"]["content"][0]["text"], "do it")
 
     def test_frontier_must_be_resolved_first(self):

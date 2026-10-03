@@ -22,16 +22,19 @@ from fleet import broker_client, isolation, usage
 # fully resident on the 4090 (18.2 of 18.2 GiB in VRAM).
 MODEL = "openai/nemotron-lightning:128k"
 LLM_BASE_URL = "http://172.17.0.1:8787/v1"
+# The local tier runs OpenCode over ACP: on a real multi-file Allstotle issue
+# (#4) the 2026-10-03 spike gave OpenCode 3/3 against CodeAct 1/3.
+OPENCODE_MODEL = "fleet/nemotron-lightning:128k"
 
 
 def agent_settings(tier, used=None):
-    """The Canvas agent configuration for a tier.
+    """The agent configuration for a tier.
 
     ACP shapes taken from ~/.openhands/agent-profiles/claude-fleet.json and
     codex-fleet.json, verified 2026-09-11. `frontier` resolves here rather than
     at claim time, so the choice reflects the window as it is at launch. An
     unrecognised tier, or a frontier tier with no capacity left, falls back to
-    the local model rather than to a paid one: neither a typo in .fleet.json nor
+    the local harness rather than to a paid one: neither a typo in .fleet.json nor
     a spent subscription should cost money.
     """
     if tier == "frontier":
@@ -45,17 +48,9 @@ def agent_settings(tier, used=None):
         return {"agent_kind": "acp", "acp_server": "codex", "acp_command": ["codex-acp"],
                 "acp_model": "gpt-5.6-terra", "acp_prompt_timeout": 1800.0,
                 "acp_startup_timeout": 90.0}
-    return {
-        "agent_kind": "openhands",
-        "agent": "CodeActAgent",
-        "llm": {"model": MODEL,
-                "base_url": LLM_BASE_URL, "api_key": "headroom-local"},
-        # Condense on tokens. The default triggers only at 240 events, which
-        # never happens before ollama's 32K window is blown and the request
-        # is silently truncated.
-        "condenser": {"condenser_kind": "llm_summarizing", "enabled": True,
-                      "max_tokens": 22000, "max_size": 80, "keep_first": 2},
-    }
+    return {"agent_kind": "acp", "acp_server": "opencode", "acp_command": ["opencode", "acp"],
+            "acp_model": OPENCODE_MODEL, "acp_prompt_timeout": 1800.0,
+            "acp_startup_timeout": 120.0}
 
 
 def worker_payload(prompt, tier, used, max_iterations):
