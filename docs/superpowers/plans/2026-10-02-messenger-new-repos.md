@@ -711,8 +711,7 @@ class NewRepoPublishTests(unittest.TestCase):
              patch("fleet.recovery.prepare", return_value=(Path("/w2"), "sha1")) as prep, \
              patch("fleet.isolation.new_direct_name", return_value=W.container), \
              patch("fleet.launch.start", return_value=(W, "")):
-            self.eng.tick()
-            self.eng.tick()
+            self.eng.tick()  # starts the follow-up and launches it in the same pass
         self.assertEqual(prep.call_args.args[2], "main")
         self.assertEqual(prep.call_args.kwargs["source"], "main")
         self.git.create_org_repo.assert_not_called()
