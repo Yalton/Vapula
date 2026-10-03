@@ -190,6 +190,14 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual((thread["state"], thread["bead_seq"]), ("queued", 0))
         self.assertEqual(self.store.attempt(1)["status"], "interrupted")
 
+    def test_recover_requeues_interrupted_planning(self):
+        self.store.new_attempt(self.tid, f"direct/{self.tid}", str(self.root / "p"), "claude")
+        self.store.set_state(self.tid, "planning")
+        self.eng.recover()
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["bead_seq"]), ("queued", 0))
+        self.assertEqual(self.store.attempt(1)["status"], "interrupted")
+
     def test_thread_repository_is_prepared_once(self):
         repo = self.eng.thread_repo(self.store.thread(self.tid))
         (repo / ".git").mkdir(parents=True)
@@ -263,7 +271,7 @@ def run_unittests(candidate, command):
     return recovery.Verification(done.returncode == 0, done.stdout + done.stderr)
 
 
-class BeadTests(unittest.TestCase):
+class BeadFixture:
     """Each bead runs in a fresh worker and is committed, in order, into a real thread repository."""
 
     def setUp(self):
@@ -336,6 +344,7 @@ class BeadTests(unittest.TestCase):
     def subjects(self):
         return git(self.repo, "log", "--format=%s").splitlines()
 
+class BeadTests(BeadFixture, unittest.TestCase):
     def test_two_beads_land_two_commits_in_order(self):
         first = self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
         self.assertEqual(first["workspace"], str(self.root / f"{self.tid}-1-bead1-1"))
@@ -433,6 +442,95 @@ class BeadTests(unittest.TestCase):
         push.assert_called_once_with(self.repo, self.branch, token="T")
         self.assertIn("1. Core\n2. CLI", self.git.open_pull.call_args.kwargs["body"])
         self.assertEqual((self.thread()["state"], self.thread()["pr_number"]), ("awaiting-ci", 7))
+
+
+class LandingTests(BeadFixture, unittest.TestCase):
+    def complete_plan(self):
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        self.run_bead({"cli.py": CLI_PY, "tests/test_cli.py": TEST_CLI})
+
+    def test_created_repo_lands_once_on_main_after_last_bead(self):
+        self.store.set_repo(self.tid, "o/r", created=True)
+        self.complete_plan()
+        with patch("fleet.recovery.push") as push:
+            self.step()
+        push.assert_called_once_with(self.repo, "main", token="T")
+        self.git.open_pull.assert_not_called()
+        self.assertEqual(self.thread()["state"], "merged")
+
+    def test_existing_repo_opens_one_pr_after_last_bead(self):
+        self.complete_plan()
+        self.git.open_pull.return_value = {"number": 7, "html_url": "https://g/o/r/pulls/7"}
+        with patch("fleet.recovery.push") as push:
+            self.step()
+        push.assert_called_once_with(self.repo, self.branch, token="T")
+        self.git.open_pull.assert_called_once()
+        self.assertIn("1. Core\n2. CLI", self.git.open_pull.call_args.kwargs["body"])
+        self.assertEqual(self.thread()["state"], "awaiting-ci")
+
+    def test_restart_resumes_at_first_unfinished_bead(self):
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        first_head = git(self.repo, "rev-parse", "HEAD")
+        self.step()  # launch bead 2
+        attempt = self.store.current_attempt(self.tid)
+        self.store.update_attempt(attempt["id"], endpoint="")
+        self.store.set_state(self.tid, "starting")
+        self.eng.recover()
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("queued", 2))
+        self.step()
+        resumed = self.store.current_attempt(self.tid)
+        self.assertEqual((resumed["bead_seq"], resumed["starting_sha"]), (2, first_head))
+        self.assertIn("-bead2-2", resumed["workspace"])
+
+    def test_retry_resumes_the_stalled_bead_not_the_plan(self):
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        first_head = git(self.repo, "rev-parse", "HEAD")
+        self.store.set_state(self.tid, "stalled", "bead 2/2 failed", retries_used=2)
+        self.eng._requeue_stalled(self.thread(), "owner retry")
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"],
+                          self.thread()["retries_used"]), ("queued", 2, 0))
+        self.step()
+        attempt = self.store.current_attempt(self.tid)
+        self.assertEqual((attempt["bead_seq"], attempt["starting_sha"]), (2, first_head))
+
+    def test_retry_after_landing_stall_starts_a_new_series(self):
+        self.complete_plan()
+        self.store.set_state(self.tid, "stalled", "main changed", retries_used=2)
+        self.eng._requeue_stalled(self.thread(), "owner retry")
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["followups"], thread["bead_seq"]),
+                         ("queued", 1, 0))
+        self.assertNotEqual(self.eng.thread_repo(thread), self.repo)
+        with patch.object(self.eng, "_start_planning") as planning:
+            self.step()
+        planning.assert_called_once()
+
+    def test_retry_after_pr_stall_closes_pull_and_replans(self):
+        self.complete_plan()
+        self.store.set_state(self.tid, "stalled", "CI failed", pr_number=7)
+        self.eng._requeue_stalled(self.thread(), "owner retry")
+        self.git.close_pull.assert_called_once()
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["followups"], thread["bead_seq"],
+                         thread["pr_number"]), ("queued", 1, 0, None))
+
+    def test_follow_up_after_merge_plans_again_with_existing_work(self):
+        self.store.set_repo(self.tid, "o/r", created=True)
+        self.complete_plan()
+        with patch("fleet.recovery.push"):
+            self.step()
+        self.eng.post_message(self.tid, "add docs")
+        self.eng._start_follow_ups()
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["followups"], thread["bead_seq"]),
+                         ("queued", 1, 0))
+        with patch.object(self.eng, "_ensure_thread_repo", return_value=self.initial), \
+             patch("fleet.recovery.prepare", side_effect=_prepared), \
+             patch("messenger.engine.planning_prompt", return_value="plan") as prompt:
+            self.step()
+        self.assertEqual(self.thread()["state"], "planning")
+        self.assertTrue(prompt.call_args.kwargs["existing_work"])
+        self.assertIn("add docs", prompt.call_args.kwargs["follow_ups"])
 
 
 if __name__ == "__main__":

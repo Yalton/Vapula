@@ -894,6 +894,18 @@ class Engine:
 
     def _requeue_stalled(self, thread, reason):
         """Requeue a stalled thread; one that already has a PR gets a fresh branch."""
+        if self.beaded(thread):
+            beads = self.store.plan(thread["id"], thread["followups"])
+            n = thread["bead_seq"]
+            if 1 <= n <= len(beads):
+                self.store.set_state(thread["id"], "queued", reason, retries_used=0)
+                return
+            if n > len(beads) and not thread["pr_number"]:
+                self.store.set_state(thread["id"], "queued", reason,
+                                     followups=thread["followups"] + 1,
+                                     bead_seq=0, retries_used=0,
+                                     pr_number=None, pr_url=None)
+                return
         # The owner asked for this attempt: it gets the automatic retry a new task gets.
         if not thread["pr_number"]:
             self.store.set_state(thread["id"], "queued", reason, retries_used=0)
@@ -905,7 +917,8 @@ class Engine:
             print(f"messenger: {thread['id']} could not close pull request #{thread['pr_number']}: "
                   f"{self._clean(exc)}", file=sys.stderr)
         self.store.set_state(thread["id"], "queued", reason, followups=thread["followups"] + 1,
-                             pr_number=None, pr_url=None, retries_used=0)
+                             pr_number=None, pr_url=None, retries_used=0,
+                             bead_seq=0 if self.beaded(thread) else thread["bead_seq"])
 
     def _start_follow_ups(self):
         for thread in self.store.direct_threads_in({"merged", "stalled"}):
@@ -916,6 +929,7 @@ class Engine:
             if thread["state"] == "merged":
                 self.store.set_state(thread["id"], "queued", "follow-up requested",
                                      followups=thread["followups"] + 1, retries_used=0,
+                                     bead_seq=0 if self.beaded(thread) else thread["bead_seq"],
                                      pr_number=None, pr_url=None)
             else:
                 self._requeue_stalled(thread, "new instructions received")
@@ -932,6 +946,8 @@ class Engine:
             for thread in self.store.open_direct():
                 if thread["state"] == "starting":
                     self._resume_starting(thread, self.store.current_attempt(thread["id"]))
+                elif thread["state"] == "planning":
+                    self._on_planning(thread)
 
     def reap_orphans(self):
         owned = self.store.live_containers()
