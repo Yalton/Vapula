@@ -26,11 +26,12 @@ n = sum(1 for _ in open(log))
 if "where" in sys.argv:
     print(json.dumps({"path": os.path.join(sys.argv[sys.argv.index("-C") + 1], ".beads")}))
 if "list" in sys.argv:
-    ref = sys.argv[sys.argv.index("--external-ref") + 1]
-    print(json.dumps([{"id": f"msg-{i}", "issue_type": "epic"}
+    if "--external-ref" in sys.argv:
+        sys.stderr.write("Error: unknown flag: --external-ref"); sys.exit(1)
+    print(json.dumps([{"id": f"msg-{i}", "issue_type": "epic",
+                       "external_ref": args[args.index("--external-ref") + 1]}
                       for i, args in enumerate(previous, 1)
-                      if "create" in args and "--external-ref" in args
-                      and args[args.index("--external-ref") + 1] == ref]))
+                      if "create" in args and "--external-ref" in args]))
 if "create" in sys.argv:
     print(json.dumps({"id": f"msg-{n}"}))
 """
@@ -81,6 +82,13 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(len(child_creates), 2)
         self.assertEqual([c[c.index("--parent") + 1] for c in child_creates], [parent, parent])
         self.assertNotEqual(first, second)
+
+    def test_parent_lookup_requires_exact_external_reference(self):
+        self.m.ensure()
+        longer = self.m.create_parent("Longer", "d-abc-extra")
+        exact = self.m.create_parent("Exact", "d-abc")
+        self.assertNotEqual(longer, exact)
+        self.assertEqual(self.m.create_parent("Again", "d-abc"), exact)
 
     def test_failure_raises(self):
         self.mode.write_text("--fail")

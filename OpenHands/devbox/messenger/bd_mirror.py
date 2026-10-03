@@ -46,9 +46,11 @@ class BeadsMirror:
         ref = f"messenger-{thread_id}"
         # The external ref survives a controller crash between bd create and
         # recording the plan. Follow-up series reuse the same parent.
-        matches = json.loads(self._run("list", "--all", "--external-ref", ref, "--json") or "[]")
+        # bd 1.2 does not support list --external-ref. Fetch all, then require
+        # an exact match so similarly named threads never share an epic.
+        matches = json.loads(self._run("list", "--all", "--limit", "0", "--json") or "[]")
         for issue in matches:
-            if issue.get("issue_type") == "epic":
+            if issue.get("external_ref") == ref and issue.get("issue_type") == "epic":
                 return issue["id"]
         return self._created(self._run("create", title[:120], "-t", "epic", "--external-ref",
                                        ref, "--json"))
