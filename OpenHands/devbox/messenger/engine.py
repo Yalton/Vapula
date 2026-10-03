@@ -144,6 +144,12 @@ def assumptions_path(thread_repo):
     return thread_repo.parent / f"{thread_repo.name}.assumptions.md"
 
 
+def bead_metadata_path(thread_repo, bead_seq):
+    """Durable publication metadata for a verified bead, outside its Git tree."""
+    thread_repo = Path(thread_repo)
+    return thread_repo.parent / f"{thread_repo.name}.bead{bead_seq}.json"
+
+
 def _git(path, *args):
     """Git in a controller-owned repository (never a worker checkout); raises with its stderr."""
     try:
@@ -705,6 +711,11 @@ class Engine:
         assumptions, request = "", None
         if attempt["commit_sha"] and self._head(thread_repo) == attempt["commit_sha"]:
             # Committed and fast-forwarded before a crash: record it, never redo it.
+            raw = _read_regular(bead_metadata_path(thread_repo, n))
+            if raw is None:
+                raise RuntimeError(f"bead {n}/{total} committed without publication metadata")
+            metadata = json.loads(raw)
+            assumptions, request = metadata["assumptions"], metadata["request"]
             sha = attempt["commit_sha"]
             self.store.update_bead(tid, series, n, state="done", commit_sha=sha)
             note = self._close_mirrored(bead, f"verified {sha[:12]}")
@@ -728,6 +739,8 @@ class Engine:
             if not candidate or not candidate.changed or _no_change(workspace, start):
                 if not done_already:
                     return self._fail_attempt(thread, attempt, "the agent finished with no change")
+                _write_private(bead_metadata_path(thread_repo, n), json.dumps(
+                    {"assumptions": assumptions, "request": request}))
                 self.store.update_bead(tid, series, n, state="done", note=why)
                 note = self._close_mirrored(bead, why or "done already")
             else:
@@ -735,6 +748,9 @@ class Engine:
                 if not verification.passed:
                     return self._fail_attempt(thread, attempt,
                                               self._verification_reason(verification.detail, settings))
+                # Save consumed worker metadata before the commit/merge checkpoint.
+                _write_private(bead_metadata_path(thread_repo, n), json.dumps(
+                    {"assumptions": assumptions, "request": request}))
                 sha = recovery.commit(candidate, f"{neutralize(bead['title'])} (fleet {tid}, bead {n}/{total})")
                 self.store.update_attempt(attempt["id"], commit_sha=sha)
                 # Both paths are controller-owned and local: no credential, no worker git.
@@ -744,7 +760,9 @@ class Engine:
                 note = self._close_mirrored(bead, f"verified {sha[:12]}")
         if assumptions:
             previous = _read_regular(assumptions_path(thread_repo)) or ""
-            _write_private(assumptions_path(thread_repo), f"{previous}> Bead {n}:\n{assumptions}\n\n")
+            section = f"> Bead {n}:\n{assumptions}\n\n"
+            if section not in previous:
+                _write_private(assumptions_path(thread_repo), previous + section)
         if request is not None and request[0]:
             name, description, request_note = request
             _write_private(repo_request_path(thread_repo), json.dumps(

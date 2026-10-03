@@ -79,6 +79,14 @@ class StoreTests(unittest.TestCase):
         self.store.add_events(tid, [{"id": "e1"}], bead_seq=2)
         self.assertEqual(self.store.events(tid)[0]["bead_seq"], 2)
 
+    def test_events_keep_the_plan_series_where_they_were_recorded(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.store.add_events(tid, [{"id": "first"}], bead_seq=1)
+        self.store.set_state(tid, "running", followups=1)
+        self.store.add_events(tid, [{"id": "second"}], bead_seq=1)
+        self.assertEqual([(e["event"]["id"], e["series"]) for e in self.store.events(tid)],
+                         [("first", 0), ("second", 1)])
+
     def test_existing_database_gains_bead_columns(self):
         import sqlite3
         path = Path(self.dir.name) / "old2.db"
@@ -90,6 +98,8 @@ class StoreTests(unittest.TestCase):
         store = Store(path)
         self.assertEqual((store.thread("d-old")["bead_seq"], store.thread("d-old")["planner"]), (0, ""))
         self.assertEqual(store.plan("d-old", 0), [])
+        store.add_events("d-old", [{"id": "old"}])
+        self.assertEqual(store.events("d-old")[0]["series"], 0)
 
     def test_direct_thread_lifecycle(self):
         tid = self.store.create_direct("claude", "yalt/lab", "add a flag")

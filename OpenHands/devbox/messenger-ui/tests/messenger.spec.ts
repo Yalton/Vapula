@@ -22,6 +22,8 @@ test("seeded direct thread renders agent events, stalled reason, retry, and queu
   await signIn(page);
   await page.getByRole("button", { name: /Seeded direct task/ }).click();
   await expect(page.getByText("seeded-agent-text")).toBeVisible();
+  await expect(page.getByText("Planning", { exact: true })).toHaveCount(0);
+  await expect(page.getByText(/Bead \d+\/\d+:/)).toHaveCount(0);
   await expect(page.getByText("echo seeded-command").first()).toBeVisible();
   await expect(page.getByText("seeded stall reason").first()).toBeVisible();
   await expect(page.getByRole("button", { name: "Retry" })).toBeVisible();
@@ -49,17 +51,21 @@ test("seeded ticket thread is read-only", async ({ page }) => {
   await expect(page.getByLabel("Message")).toHaveCount(0);
 });
 
-test("seeded bead plan shows planner, checklist, timeline dividers, and list progress", async ({ page }) => {
+test("seeded bead plan shows planner, active checklist, historical series dividers, and list progress", async ({ page }) => {
   await signIn(page);
   const row = page.getByRole("button", { name: /Beaded progress task/ });
   await expect(row).toContainText("running · 2/2");
   await row.click();
   await expect(page.getByText("planned by Claude")).toBeVisible();
-  await expect(page.getByText("✓", { exact: true })).toBeVisible();
-  await expect(page.getByText("UI", { exact: true })).toBeVisible();
-  await expect(page.getByText("Planning", { exact: true })).toBeVisible();
-  await expect(page.getByText("Bead 1/2: Core", { exact: true })).toBeVisible();
-  await expect(page.getByText("Bead 2/2: UI", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("bead-status-2")).toHaveText("▶");
+  await expect(page.getByText("Current UI", { exact: true })).toBeVisible();
+  await expect(page.getByText("Planning · series 1", { exact: true })).toBeVisible();
+  await expect(page.getByText("Bead 1/2: Core · series 1", { exact: true })).toBeVisible();
+  await expect(page.getByText("Planning · series 2", { exact: true })).toBeVisible();
+  await expect(page.getByText("Bead 1/2: Current Core · series 2", { exact: true })).toBeVisible();
+  await expect(page.getByText("Bead 2/2: Current UI · series 2", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: /Stalled bead task/ }).click();
+  await expect(page.getByTestId("bead-status-2")).toHaveText("✗");
 });
 
 test("an empty repository field starts a new-repository thread", async ({ page }) => {

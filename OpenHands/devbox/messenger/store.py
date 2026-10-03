@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE TABLE IF NOT EXISTS events (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, event_id TEXT NOT NULL,
   timestamp TEXT, body TEXT NOT NULL, bead_seq INTEGER NOT NULL DEFAULT 0,
+  series INTEGER NOT NULL DEFAULT 0,
   UNIQUE (thread_id, event_id));
 CREATE TABLE IF NOT EXISTS beads (
   thread_id TEXT NOT NULL, series INTEGER NOT NULL, seq INTEGER NOT NULL, bd_id TEXT NOT NULL DEFAULT '',
@@ -56,7 +57,7 @@ MIGRATIONS = {
     "threads": {"repo_created": "INTEGER NOT NULL DEFAULT 0", "planner": "TEXT NOT NULL DEFAULT ''",
                 "bead_seq": "INTEGER NOT NULL DEFAULT 0"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0"},
-    "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0"},
+    "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0"},
 }
 
 
@@ -273,13 +274,15 @@ class Store:
     def add_events(self, thread_id, events, bead_seq=0):
         added = 0
         with closing(self._connect()) as db, db:
+            thread = db.execute("SELECT followups FROM threads WHERE id = ?", (thread_id,)).fetchone()
+            series = thread["followups"] if thread else 0
             for event in events:
                 if not isinstance(event, dict) or not isinstance(event.get("id"), str):
                     continue
                 cur = db.execute("INSERT OR IGNORE INTO events (thread_id, event_id, timestamp, body,"
-                                 " bead_seq) VALUES (?, ?, ?, ?, ?)",
+                                 " bead_seq, series) VALUES (?, ?, ?, ?, ?, ?)",
                                  (thread_id, event["id"], event.get("timestamp"), json.dumps(event),
-                                  bead_seq))
+                                  bead_seq, series))
                 added += cur.rowcount
             if added:
                 v = self._bump(db)
@@ -287,9 +290,10 @@ class Store:
         return added
 
     def events(self, thread_id, after=0, limit=500):
-        return [{"seq": r["seq"], "event": json.loads(r["body"]), "bead_seq": r["bead_seq"]}
+        return [{"seq": r["seq"], "event": json.loads(r["body"]),
+                 "bead_seq": r["bead_seq"], "series": r["series"]}
                 for r in self._rows(
-            "SELECT seq, body, bead_seq FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+                    "SELECT seq, body, bead_seq, series FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?",
             (thread_id, after, limit))]
 
     def last_event_timestamp(self, thread_id):

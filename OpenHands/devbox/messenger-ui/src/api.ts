@@ -4,12 +4,13 @@ export type Thread = {
   issue: number | null;
   instruction: string | null; state: string; reason: string; pr_number: number | null; pr_url: string | null;
   followups: number; repo_created: boolean; created_at: string; updated_at: string; readonly: boolean;
-  planner: string; bead_seq: number; beads: Bead[];
+  planner: string; bead_seq: number; beads: Bead[]; bead_plans?: BeadPlan[];
   messages?: OwnerMessage[];
 };
 export type Bead = { seq: number; title: string; state: string; note: string };
+export type BeadPlan = { series: number; beads: Bead[] };
 export type OwnerMessage = { text: string; created_at: string; delivered: boolean };
-export type CachedEvent = { seq: number; bead_seq: number; event: { id: string; kind?: string; [k: string]: unknown } };
+export type CachedEvent = { seq: number; series: number; bead_seq: number; event: { id: string; kind?: string; [k: string]: unknown } };
 export type MessageResult = { ok: true; result: "delivered" | "queued" };
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
@@ -56,12 +57,12 @@ export function stream(
       }
     };
     source.onmessage = (msg) => {
-      let data: { type?: string; seq?: number; bead_seq?: number; event?: CachedEvent["event"]; thread?: Thread };
+      let data: { type?: string; seq?: number; series?: number; bead_seq?: number; event?: CachedEvent["event"]; thread?: Thread };
       try { data = JSON.parse(msg.data); } catch { return; }  // ignore bad frames
       onConnection(true);
       if (data.type === "event" && data.event && typeof data.seq === "number") {
         last = Math.max(last, data.seq);
-        onEvent({ seq: data.seq, bead_seq: data.bead_seq ?? 0, event: data.event });
+        onEvent({ seq: data.seq, series: data.series ?? 0, bead_seq: data.bead_seq ?? 0, event: data.event });
       }
       if (data.type === "thread" && data.thread) onThread(data.thread);
     };

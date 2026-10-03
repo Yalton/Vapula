@@ -9,22 +9,23 @@ function when(iso: unknown): number {
 }
 
 type Entry =
-  | { kind: "event"; at: number; event: CachedEvent["event"]; bead_seq: number; index: number; sectionStart?: boolean }
+  | { kind: "event"; at: number; event: CachedEvent["event"]; series: number; bead_seq: number; index: number; sectionStart?: boolean }
   | { kind: "message"; at: number; message: OwnerMessage; key: number };
 
 /** Agent events and the owner's messages in one timeline, ordered by time. */
 function timeline(visible: CachedEvent[], messages: OwnerMessage[]): Entry[] {
-  const entries: Entry[] = visible.map(({ event, bead_seq }, index) => ({ kind: "event", at: when(event.timestamp), event, bead_seq, index }));
+  const entries: Entry[] = visible.map(({ event, series, bead_seq }, index) => ({ kind: "event", at: when(event.timestamp), event, series, bead_seq, index }));
   messages.forEach((message, key) => entries.push({ kind: "message", at: when(message.created_at), message, key }));
   // Stable: anything without a usable time keeps its place relative to its own kind.
-  let previousBeadSeq: number | undefined;
+  let previousSection: string | undefined;
   return entries
     .map((entry, order) => ({ entry, order }))
     .sort((a, b) => (Number.isNaN(a.entry.at) || Number.isNaN(b.entry.at) ? a.order - b.order : a.entry.at - b.entry.at || a.order - b.order))
     .map(({ entry }) => {
       if (entry.kind !== "event") return entry;
-      const sectionStart = entry.bead_seq !== previousBeadSeq;
-      previousBeadSeq = entry.bead_seq;
+      const section = `${entry.series}:${entry.bead_seq}`;
+      const sectionStart = section !== previousSection;
+      previousSection = section;
       return { ...entry, sectionStart };
     });
 }
@@ -115,16 +116,28 @@ export function ThreadView({ threadId, onAuthLost }: { threadId: string; onAuthL
         {thread.instruction && <div className="rounded bg-violet-950 p-2">{thread.instruction}</div>}
         {thread.beads?.length > 0 && <section aria-label="Bead plan" className="rounded border border-neutral-700 p-3">
           <h2 className="mb-2 text-sm font-medium">Plan{thread.planner ? ` · planned by ${thread.planner === "local" ? "Local/fallback" : thread.planner === "claude" ? "Claude" : thread.planner === "codex" ? "Codex" : thread.planner}` : ""}</h2>
-          <ol className="space-y-1">{thread.beads.map((bead) => <li key={bead.seq}>
-            <span className="mr-2" aria-hidden="true">{bead.state === "done" ? "✓" : bead.state === "running" ? "▶" : bead.state === "failed" ? "✗" : "•"}</span>
+          <ol className="space-y-1">{thread.beads.map((bead) => {
+            const current = bead.seq === thread.bead_seq;
+            const live = ["starting", "running", "publishing"].includes(thread.state);
+            const stopped = ["stalled", "failed"].includes(thread.state);
+            const icon = current && live ? "▶" : current && stopped ? "✗"
+              : bead.state === "done" ? "✓" : bead.state === "running" ? "▶" : bead.state === "failed" ? "✗" : "•";
+            return <li key={bead.seq}>
+            <span className="mr-2" aria-hidden="true" data-testid={`bead-status-${bead.seq}`}>{icon}</span>
             <span>{bead.title}</span>{bead.note && <span className="ml-2 text-sm text-neutral-400">{bead.note}</span>}
-          </li>)}</ol>
+          </li>})}</ol>
         </section>}
         {entries.map((entry) => entry.kind === "event" ? (
           <div key={String(entry.event.id)}>
-            {entry.sectionStart &&
+            {entry.sectionStart && (thread.bead_plans?.some((plan) => plan.series === entry.series)
+              || (thread.state === "planning" && entry.series === thread.followups && entry.bead_seq === 0)) &&
               <div className="my-3 border-t border-neutral-700 pt-2 text-xs text-neutral-400">
-                {entry.bead_seq === 0 ? "Planning" : `Bead ${entry.bead_seq}/${thread.beads?.length ?? 0}: ${thread.beads?.find((b) => b.seq === entry.bead_seq)?.title ?? ""}`}
+                {(() => {
+                  const plan = thread.bead_plans?.find((p) => p.series === entry.series);
+                  const title = plan?.beads.find((b) => b.seq === entry.bead_seq)?.title ?? "";
+                  return entry.bead_seq === 0 ? `Planning · series ${entry.series + 1}` :
+                    `Bead ${entry.bead_seq}/${plan?.beads.length ?? 0}: ${title} · series ${entry.series + 1}`;
+                })()}
               </div>}
             <EventMessage event={entry.event as never} messages={all as never}
               isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />

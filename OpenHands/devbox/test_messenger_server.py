@@ -163,6 +163,24 @@ class ServerTests(unittest.TestCase):
         _, events = self.json("GET", f"/api/threads/{tid}/events")
         self.assertEqual(events["items"][0]["bead_seq"], 1)
 
+    def test_thread_json_includes_historical_plans_and_event_series(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        for series, title in ((0, "First pass"), (1, "Follow-up pass")):
+            self.store.set_plan(tid, series, [
+                {"title": title, "description": "work", "acceptance": "done"},
+            ], "local")
+        self.store.set_state(tid, "running", followups=0, bead_seq=1)
+        self.store.add_events(tid, [{"id": "series-one"}], bead_seq=1)
+        self.store.set_state(tid, "running", followups=1, bead_seq=1)
+        self.store.add_events(tid, [{"id": "series-two"}], bead_seq=1)
+        _, body = self.json("GET", f"/api/threads/{tid}")
+        self.assertEqual([(p["series"], p["beads"][0]["title"]) for p in body["bead_plans"]],
+                         [(0, "First pass"), (1, "Follow-up pass")])
+        self.assertEqual(body["beads"][0]["title"], "Follow-up pass")
+        _, events = self.json("GET", f"/api/threads/{tid}/events")
+        self.assertEqual([(e["event"]["id"], e["series"]) for e in events["items"]],
+                         [("series-one", 0), ("series-two", 1)])
+
     def test_ticket_threads_are_readonly(self):
         self.store.upsert_ticket("t-w", contact_tier="local", repo="o/r", title="T", issue=1,
                                  container="fleet-worker-w", started_at="s", stopped_at=None)

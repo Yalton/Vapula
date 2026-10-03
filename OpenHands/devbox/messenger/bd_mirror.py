@@ -33,8 +33,15 @@ class BeadsMirror:
         self._run("init", "--prefix", "msg", "--non-interactive", "--init-if-missing", _cwd=str(self.db_dir))
 
     def create_parent(self, title, thread_id):
+        ref = f"messenger-{thread_id}"
+        # The external ref survives a controller crash between bd create and
+        # recording the plan. Follow-up series reuse the same parent.
+        matches = json.loads(self._run("list", "--all", "--external-ref", ref, "--json") or "[]")
+        for issue in matches:
+            if issue.get("issue_type") == "epic":
+                return issue["id"]
         return self._created(self._run("create", title[:120], "-t", "epic", "--external-ref",
-                                       f"messenger-{thread_id}", "--json"))
+                                       ref, "--json"))
 
     def create_child(self, title, description, parent_id, after_id):
         new = self._created(self._run("create", title[:120], "-d", description, "--parent", parent_id,

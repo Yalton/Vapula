@@ -194,6 +194,12 @@ class App:
                             for m in self.store.messages(row["id"])]
         data["beads"] = [{key: bead[key] for key in ("seq", "title", "state", "note")}
                           for bead in self.store.plan(row["id"], row.get("followups", 0))]
+        data["bead_plans"] = [{
+            "series": series,
+            "beads": [{key: bead[key] for key in ("seq", "title", "state", "note")}
+                      for bead in self.store.plan(row["id"], series)],
+        } for series in range(row.get("followups", 0) + 1)
+            if self.store.plan(row["id"], series)]
         return data
 
     def _events(self, thread_id, payload=None, query=None):

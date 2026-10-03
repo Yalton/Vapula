@@ -482,6 +482,40 @@ class LandingTests(BeadFixture, unittest.TestCase):
         self.assertEqual((resumed["bead_seq"], resumed["starting_sha"]), (2, first_head))
         self.assertIn("-bead2-2", resumed["workspace"])
 
+    def test_restart_after_bead_merge_preserves_assumptions_and_name(self):
+        self.store.set_repo(self.tid, "o/r", created=True)
+        real_git = engine._git
+        interrupted = False
+
+        def merge_then_interrupt(path, *args):
+            nonlocal interrupted
+            result = real_git(path, *args)
+            if args[:2] == ("merge", "--ff-only") and not interrupted:
+                interrupted = True
+                raise RuntimeError("crash after fast-forward")
+            return result
+
+        with patch("messenger.engine.extract_assumptions", return_value="keep tests green"), \
+             patch("messenger.engine.naming.read_request",
+                   return_value=("better-name", "A calculator", "")), \
+             patch("messenger.engine._git", side_effect=merge_then_interrupt):
+            self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        merged_head = git(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(self.thread()["state"], "publishing")
+        self.step()  # resume the already merged bead without another worker commit
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("queued", 2))
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), merged_head)
+        self.assertEqual((engine.assumptions_path(self.repo)).read_text().count("> Bead 1:"), 1)
+        self.assertIn("keep tests green", engine.assumptions_path(self.repo).read_text())
+        self.assertEqual(json.loads(engine.repo_request_path(self.repo).read_text())["name"],
+                         "better-name")
+        self.run_bead({"cli.py": CLI_PY, "tests/test_cli.py": TEST_CLI})
+        self.git.repo_exists.return_value = False
+        with patch("fleet.recovery.push"):
+            self.step()
+        self.git.rename_repo.assert_called_once_with("o/r", "better-name")
+        self.assertEqual(self.thread()["repo"], "o/better-name")
+
     def test_retry_resumes_the_stalled_bead_not_the_plan(self):
         self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
         first_head = git(self.repo, "rev-parse", "HEAD")

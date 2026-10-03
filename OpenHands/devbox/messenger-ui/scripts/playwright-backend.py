@@ -61,6 +61,23 @@ for seq, bead_seq in enumerate((0, 1, 2), 1):
         "llm_message": {"role": "assistant", "content": text(f"bead-progress-{seq}")},
         "activated_skills": [], "extended_content": [],
     }], bead_seq=bead_seq)
+store.set_plan(beaded, 1, [
+    {"title": "Current Core", "description": "Implement core", "acceptance": "Core passes"},
+    {"title": "Current UI", "description": "Implement UI", "acceptance": "UI renders"},
+], "claude")
+store.set_state(beaded, "running", followups=1, bead_seq=2)
+for seq, bead_seq in enumerate((0, 1, 2), 4):
+    store.add_events(beaded, [{
+        "id": f"followup-event-{seq}", "timestamp": TS % seq, "source": "agent", "kind": "MessageEvent",
+        "llm_message": {"role": "assistant", "content": text(f"followup-progress-{seq}")},
+        "activated_skills": [], "extended_content": [],
+    }], bead_seq=bead_seq)
+stalled_beads = store.create_direct("local", "yalt/agent-integration-lab", "Stalled bead task")
+store.set_plan(stalled_beads, 0, [
+    {"title": "Recovery core", "description": "core", "acceptance": "passes"},
+    {"title": "Recovery UI", "description": "ui", "acceptance": "renders"},
+], "codex")
+store.set_state(stalled_beads, "stalled", bead_seq=2)
 store.upsert_ticket("t-seeded", contact_tier="local", repo="yalt/agent-integration-lab",
                     title="Seeded ticket", issue=7, container="fleet-worker-seeded",
                     started_at="2026-10-01T09:00:00Z", stopped_at="2026-10-01T09:30:00Z")
