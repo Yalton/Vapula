@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from messenger import capacity, config, engine, gitea, server, tickets, worker_events
+from messenger.bd_mirror import BeadsMirror
 from messenger.store import Store
 
 
@@ -43,8 +44,12 @@ def main():
                        or Path.home() / ".local/state/fleet-messenger/messenger.db"))
     client = gitea.Client(os.environ.get("GITEA_URL", "https://gitea.example"), token)
     wake = threading.Event()
+    mirror = BeadsMirror(Path(os.environ.get("FLEET_MESSENGER_BEADS_DIR")
+                              or Path.home() / "agent-fleet/beads/messenger"),
+                         bd_bin=os.environ.get("BD_BIN", "bd"))
     eng = engine.Engine(store, cfg, client, capacity.Capacity(),
-                        workspace_root=Path(os.environ["FLEET_WORKSPACE_ROOT"]), token=token, wake=wake)
+                        workspace_root=Path(os.environ["FLEET_WORKSPACE_ROOT"]), token=token, wake=wake,
+                        mirror=mirror, beads=True)
     eng.recover()
     eng.reap_orphans()
 
@@ -52,8 +57,8 @@ def main():
         live = tickets.sync(store)
         for thread in store.open_direct():
             attempt = store.current_attempt(thread["id"])
-            if thread["state"] == "running" and attempt and attempt["key"]:
-                live.append((thread["id"], eng.worker(attempt)))
+            if thread["state"] in {"planning", "running"} and attempt and attempt["key"]:
+                live.append((thread["id"], eng.worker(attempt), thread["bead_seq"]))
         worker_events.poll_once(store, live)
 
     last_reap = [time.monotonic()]

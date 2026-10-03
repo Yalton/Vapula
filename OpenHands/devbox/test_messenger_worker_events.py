@@ -44,9 +44,9 @@ class WorkerEventsTests(unittest.TestCase):
             return {"items": [{"id": "e1", "timestamp": "t1"}]}
 
         with patch("fleet.isolation._request", side_effect=fake):
-            self.assertEqual(worker_events.poll_once(self.store, [(other, bad), (self.tid, W)]), 1)
-            self.assertEqual(worker_events.poll_once(self.store, [(self.tid, W)]), 0)
-        self.assertEqual([r["event"]["id"] for r in self.store.events(self.tid)], ["e1"])
+            self.assertEqual(worker_events.poll_once(self.store, [(other, bad, 0), (self.tid, W, 2)]), 1)
+            self.assertEqual(worker_events.poll_once(self.store, [(self.tid, W, 2)]), 0)
+        self.assertEqual([(r["event"]["id"], r["bead_seq"]) for r in self.store.events(self.tid)], [("e1", 2)])
 
     def test_send_message_posts_user_text_and_tolerates_429(self):
         with patch("fleet.isolation._request") as req:

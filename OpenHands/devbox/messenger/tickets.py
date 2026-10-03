@@ -31,7 +31,7 @@ def sync(store):
             continue
         if not entry.get("stopped_at"):
             live.append((thread_id, isolation.Worker(entry["container"], entry["endpoint"],
-                                                     entry["key"], entry["conversation"])))
+                                                     entry["key"], entry["conversation"]), 0))
     return live
 
 

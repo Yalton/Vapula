@@ -51,9 +51,10 @@ def send_message(worker, text):
 
 def poll_once(store, live):
     added = 0
-    for thread_id, worker in live:
+    for thread_id, worker, bead_seq in live:
         try:
-            added += store.add_events(thread_id, fetch_events(worker, store.last_event_timestamp(thread_id)))
+            added += store.add_events(thread_id, fetch_events(worker, store.last_event_timestamp(thread_id)),
+                                      bead_seq=bead_seq)
         except Exception as exc:  # noqa: BLE001 - one worker must not starve the others
             print(f"messenger: events from {worker.container} failed ({exc})", file=sys.stderr)
     return added

@@ -19,12 +19,16 @@ from datetime import datetime
 from pathlib import Path
 
 from fleet import isolation, launch, project, recovery
-from messenger import naming, tidy, worker_events
+from messenger import naming, plan, tidy, worker_events
+from messenger.config import Contact
 from messenger.gitea import GiteaError
-from messenger.prompts import direct_prompt
+from messenger.prompts import direct_prompt, planning_prompt
 from messenger.store import now
 
 MAX_ITERATIONS = 100
+PLANNER_BUDGET = 200_000  # broker tokens a frontier planner may spend; it only reads and writes one file
+# Either subscription may plan: capacity.decide picks whichever the usage gate allows.
+PLANNER_CONTACT = Contact("planner", "Planner", "frontier", None, ("direct",))
 NO_CHECKS_SECONDS = 1800
 MESSAGE_LIMIT = 8000
 ASSUMPTIONS = ".fleet-assumptions.md"
@@ -146,8 +150,10 @@ def _no_change(workspace, starting_sha):
 
 class Engine:
     def __init__(self, store, cfg, gitea_client, capacity, *, workspace_root, token, clock=time.time,
-                 wake=None):
+                 wake=None, mirror=None, beads=False):
         self.store, self.cfg, self.git, self.capacity = store, cfg, gitea_client, capacity
+        # beads: plan Local direct tasks into beads. mirror: a BeadsMirror, or None to skip mirroring.
+        self.beads, self.mirror = beads, mirror
         self.workspace_root, self.token, self.clock = Path(workspace_root), token, clock
         # Serializes the engine's own passes (tick, recover). HTTP handlers never
         # take it: they only record a request and wake the engine.
@@ -164,7 +170,7 @@ class Engine:
         return text[-limit:]
 
     def running_count(self):
-        return sum(1 for t in self.store.open_direct() if t["state"] in {"starting", "running"})
+        return sum(1 for t in self.store.open_direct() if t["state"] in {"starting", "planning", "running"})
 
     def step(self, thread):
         handler = getattr(self, f"_on_{thread['state'].replace('-', '_')}", None)
@@ -208,7 +214,7 @@ class Engine:
         reason = f"gave up after repeated errors: {self._clean(exc, 300)}"
         attempt = self.store.current_attempt(thread["id"])
         if attempt and not attempt["finished_at"]:
-            if thread["state"] in {"starting", "running"} and attempt["container"]:
+            if thread["state"] in {"starting", "planning", "running"} and attempt["container"]:
                 try:
                     launch.stop_and_revoke(attempt["container"])
                 except Exception as stop_exc:  # noqa: BLE001 - never abandon a live worker
@@ -272,7 +278,15 @@ class Engine:
         if provider is None:
             self._wait(thread, reason)
             return
+        if self.beaded(thread) and thread["bead_seq"] == 0:
+            self._start_planning(thread)
+            return
         self._launch(thread, provider)
+
+    def beaded(self, thread):
+        """True for a direct task that is planned into beads: Local contacts only."""
+        contact = self.cfg.contact(thread["contact"])
+        return bool(self.beads and contact is not None and contact.tier == "local")
 
     def _settings(self, thread):
         """The repository's settings, with a created repository held to the defaults.
@@ -294,21 +308,29 @@ class Engine:
         n = thread["followups"]
         return f"direct/{thread['id']}" if n == 0 else f"direct/{thread['id']}-{n + 1}"
 
-    def _launch(self, thread, provider):
+    def _target(self, thread):
+        """(settings, base, branch) for a launch, or None once a vanished repository failed the thread."""
         repo = thread["repo"]
-        created = bool(thread["repo_created"])
         try:
             settings = self._settings(thread)
-            base = "main" if created else settings["integration_branch"]
+            base = "main" if thread["repo_created"] else settings["integration_branch"]
             # For a created repository this is also the existence check: its
             # settings read falls back to defaults when the repository is gone.
             self.git.ensure_branch(repo, base)
         except Exception as exc:
             if getattr(exc, "status", None) == 404 and not self.git.repo_exists(repo):
                 self.store.set_state(thread["id"], "failed", f"repository {repo} no longer exists in Gitea")
-                return
+                return None
             raise
-        branch = self._branch(thread)
+        return settings, base, self._branch(thread)
+
+    def _launch(self, thread, provider):
+        repo = thread["repo"]
+        created = bool(thread["repo_created"])
+        target = self._target(thread)
+        if target is None:
+            return
+        settings, base, branch = target
         workdir = self.workspace_root / f"{repo.replace('/', '-')}-{thread['id']}-{thread['followups'] + 1}"
         previous = self.store.current_attempt(thread["id"])
         # Tell a retry why its predecessor was refused; launch failures say nothing useful to an agent.
@@ -358,6 +380,114 @@ class Engine:
         return isolation.Worker(attempt["container"], attempt["endpoint"], attempt["key"],
                                 attempt["conversation"])
 
+    # Beaded threads: queued -> planning -> queued at bead 1
+    def thread_repo(self, thread):
+        """The controller's repository for one series of a beaded thread; beads land here in order."""
+        return self.workspace_root / f"{thread['id']}-{thread['followups'] + 1}-thread"
+
+    @staticmethod
+    def _head(path):
+        return subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+    def _ensure_thread_repo(self, thread, base, branch):
+        """Clone the thread repository from Gitea once per series; return its HEAD."""
+        path = self.thread_repo(thread)
+        if not (path / ".git").exists():
+            recovery.prepare(path, self.git.clone_url(thread["repo"]), branch, token=self.token, source=base)
+        return self._head(path)
+
+    def _start_planning(self, thread):
+        target = self._target(thread)
+        if target is None:
+            return
+        settings, base, branch = target
+        sha = self._ensure_thread_repo(thread, base, branch)
+        provider, _ = self.capacity.decide(PLANNER_CONTACT)
+        planner = provider or "local"
+        workdir = self.workspace_root / f"{thread['id']}-{thread['followups'] + 1}-plan"
+        attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), planner, bead_seq=0)
+        self.store.set_state(thread["id"], "planning")
+        name = isolation.new_direct_name()
+        created = bool(thread["repo_created"])
+        try:
+            recovery.prepare(workdir, str(self.thread_repo(thread)), branch, token=self.token, source=sha)
+            self.store.update_attempt(attempt_id, starting_sha=sha)
+            # Messages stay pending: the beads get them, the planner only reads them.
+            prompt = planning_prompt(
+                repo=thread["repo"], instruction=thread["instruction"],
+                follow_ups=[m["text"] for m in self._delivered(thread)] +
+                           [m["text"] for m in self.store.pending_messages(thread["id"])],
+                existing_work=created and (thread["followups"] > 0 or
+                                           self.store.has_pushed_attempt(thread["id"])))
+            budget = min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), PLANNER_BUDGET)
+            worker, _ = launch.start(str(workdir), prompt, planner, used=None, max_iterations=MAX_ITERATIONS,
+                                     settings=dict(settings, broker_budget=budget), name=name,
+                                     on_worker=lambda n: self.store.update_attempt(attempt_id, container=n))
+        except Exception as exc:  # noqa: BLE001 - a planner that cannot start means one bead
+            cleanup = ""
+            try:
+                launch.stop_and_revoke(name)
+            except Exception as stop_exc:  # noqa: BLE001 - the container may still be running
+                cleanup = f"; cleanup failed: {self._clean(stop_exc, 200)}"
+            # Finished, with the name kept: the next tick waits for it and the reaper stops it.
+            self.store.update_attempt(attempt_id, status="launch-failed", container=name,
+                                      detail=self._clean(exc) + cleanup, finished_at=now())
+            self._store_plan(thread, plan.fallback_plan(thread["instruction"]), "fallback",
+                             f"planner could not start: {self._clean(exc, 300)}{cleanup}")
+            return
+        self.store.update_attempt(attempt_id, container=worker.container, endpoint=worker.endpoint,
+                                  key=worker.key, conversation=worker.conversation, stage="launched",
+                                  starting_sha=sha)
+
+    def _on_planning(self, thread):
+        attempt = self.store.current_attempt(thread["id"])
+        if not attempt or attempt["finished_at"] or not (attempt["container"] and attempt["endpoint"]
+                                                        and attempt["conversation"]):
+            # A restart before the planner launched, or after its result was read
+            # but before the plan was stored: plan again (bead_seq stays 0).
+            # Keep any container name: the reaper stops a half-started worker.
+            if attempt and not attempt["finished_at"]:
+                self.store.update_attempt(attempt["id"], status="interrupted", finished_at=now())
+            self.store.set_state(thread["id"], "queued", "restarted while planning")
+            return
+        status = self._worker_outcome(self.worker(attempt))
+        if not status:
+            return  # still planning; owner messages stay pending for the beads
+        if status != GONE:
+            self._cache_final_events(thread, attempt)
+        launch.stop_and_revoke(attempt["container"])
+        isolation.reclaim_candidate(attempt["workspace"])
+        self.store.update_attempt(attempt["id"], status=status, finished_at=now())
+        if status in {"FINISHED", GONE}:
+            beads, note = plan.read_plan(attempt["workspace"])
+            note = note or (f"the planner wrote no {plan.PLAN_FILE}" if beads is None else "")
+        else:
+            beads, note = None, f"planner ended {status}"
+        if beads is None:
+            self._store_plan(thread, plan.fallback_plan(thread["instruction"]), "fallback",
+                             f"planned as one bead: {note}")
+            return
+        self._store_plan(thread, beads, attempt["provider"], note)
+
+    def _store_plan(self, thread, beads, planner, note):
+        """Store the plan, then mirror it into bd; a mirror failure never loses the plan."""
+        series = thread["followups"]
+        self.store.set_plan(thread["id"], series, beads, planner)
+        notes = [note] if note else []
+        if self.mirror is not None:
+            try:
+                self.mirror.ensure()
+                lines = [line for line in (thread["instruction"] or "").splitlines() if line.strip()]
+                parent = self.mirror.create_parent(lines[0].strip() if lines else thread["id"], thread["id"])
+                previous = None
+                for seq, bead in enumerate(beads, 1):
+                    previous = self.mirror.create_child(bead["title"], bead["description"], parent, previous)
+                    self.store.update_bead(thread["id"], series, seq, bd_id=previous)
+            except Exception as exc:  # noqa: BLE001 - the store is the source of truth; bd is a mirror
+                notes.append(f"beads mirror failed: {self._clean(exc, 200)}")
+        self.store.set_state(thread["id"], "queued", "; ".join(notes), bead_seq=1, retries_used=0)
+
     # starting -> running | queued (only after a crash inside _launch)
     def _on_starting(self, thread):
         self._resume_starting(thread, self.store.current_attempt(thread["id"]))
@@ -400,7 +530,8 @@ class Engine:
         """The poller may not have read the last events; read them before the stop."""
         try:
             self.store.add_events(thread["id"], worker_events.fetch_events(
-                self.worker(attempt), self.store.last_event_timestamp(thread["id"])))
+                self.worker(attempt), self.store.last_event_timestamp(thread["id"])),
+                bead_seq=thread["bead_seq"])
         except Exception as exc:  # noqa: BLE001 - never blocks the stop
             print(f"messenger: {thread['id']} final events unavailable: {self._clean(exc)}",
                   file=sys.stderr)

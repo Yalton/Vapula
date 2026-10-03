@@ -31,7 +31,7 @@ class TicketTests(unittest.TestCase):
         with patch("fleet.view_registry.load", return_value={"fleet-worker-1": ENTRY,
                                                              "fleet-worker-2": stopped}):
             live = tickets.sync(self.store)
-        self.assertEqual([tid for tid, _ in live], ["t-fleet-worker-1"])
+        self.assertEqual([(tid, seq) for tid, _, seq in live], [("t-fleet-worker-1", 0)])
         self.assertEqual(live[0][1].key, "k")
         self.assertEqual(self.store.thread("t-fleet-worker-2")["state"], "finished")
         self.assertEqual(self.store.thread("t-fleet-worker-1")["title"], "Fix it")
