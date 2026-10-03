@@ -7,8 +7,10 @@ effect before the next one, so a restart resumes rather than repeats.
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -30,7 +32,8 @@ ASSUMPTION_LIMIT = 4000
 MAX_STEP_FAILURES = 5  # consecutive raising steps before a thread is given up...
 GIVE_UP_AFTER_SECONDS = 1800  # ...and only once this long has passed since the first of them
 MERGEABILITY_CONFIRM_SECONDS = 120
-REPO_REQUEST = ".fleet-repo-request.json"
+REPO_REQUEST = ".fleet-repo-request.json"  # pre-upgrade location, inside the checkout
+PR_BODY = ".fleet-pr-body.md"  # pre-upgrade location, inside the checkout
 NAME_ATTEMPTS = 3
 PUSH_REJECTED = ("[rejected]", "non-fast-forward", "fetch first")
 RETRY_REQUESTED = "retry requested"
@@ -83,6 +86,50 @@ def pr_body(thread, assumptions):
         parts += ["**Assumptions the agent made**", "", neutralize(assumptions), ""]
     parts.append("Verified by the fleet controller in an isolated, network-less container.")
     return "\n".join(parts)
+
+
+def pr_body_path(trusted):
+    """The controller's PR body for an attempt, kept beside its checkout.
+
+    Never inside it: the checkout holds agent-committed files, and a committed
+    symlink at a fixed name would redirect the controller's write.
+    """
+    trusted = Path(trusted)
+    return trusted.parent / f"{trusted.name}.pr-body.md"
+
+
+def repo_request_path(trusted):
+    """The validated name request for an attempt, kept beside its checkout."""
+    trusted = Path(trusted)
+    return trusted.parent / f"{trusted.name}.repo-request.json"
+
+
+def _write_private(path, text):
+    """Replace *path* with a new regular file; never follows a link there."""
+    path.unlink(missing_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(text)
+
+
+def _read_regular(path):
+    """The text of a regular file at *path*, or None; a symlink counts as none."""
+    try:  # O_NONBLOCK: a FIFO planted at the path must not hang the engine
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            return None
+        return handle.read().decode("utf-8", errors="replace")
+
+
+def read_bookkeeping(trusted, path, legacy):
+    """Read controller bookkeeping beside the checkout, falling back to the
+    pre-upgrade file inside it (never through a symlink) for threads that were
+    mid-publish when the messenger was upgraded."""
+    text = _read_regular(path)
+    return text if text is not None or os.path.lexists(path) else _read_regular(Path(trusted) / legacy)
 
 
 def _no_change(workspace, starting_sha):
@@ -401,11 +448,13 @@ class Engine:
                 return self._fail_attempt(thread, attempt, reason)
             subject = neutralize(thread["instruction"].splitlines()[0][:60])
             sha = recovery.commit(candidate, f"{subject} (fleet {thread['id']})")
-            (trusted / ".fleet-pr-body.md").write_text(pr_body(thread, assumptions))
+            _write_private(pr_body_path(trusted), pr_body(thread, assumptions))
             if request is not None:
                 name, description, note = request
-                (trusted / REPO_REQUEST).write_text(json.dumps(
+                _write_private(repo_request_path(trusted), json.dumps(
                     {"name": name, "description": description, "note": note}))
+            else:  # a retry reuses the checkout's name: drop an earlier attempt's request
+                repo_request_path(trusted).unlink(missing_ok=True)
             self.store.update_attempt(attempt["id"], stage="committed", commit_sha=sha)
             attempt = self.store.attempt(attempt["id"])
         if attempt["stage"] == "committed":
@@ -428,8 +477,7 @@ class Engine:
         # "pr" with the state still publishing: the state write after open_pull
         # failed. open_pull returns the existing pull request.
         if attempt["stage"] in {"pushed", "pr"}:
-            body_file = trusted / ".fleet-pr-body.md"
-            body = body_file.read_text() if body_file.is_file() else pr_body(thread, "")
+            body = read_bookkeeping(trusted, pr_body_path(trusted), PR_BODY) or pr_body(thread, "")
             pull = self.git.open_pull(repo, head=branch, base=settings["integration_branch"],
                                       title=pr_title(thread), body=body)
             self.store.update_attempt(attempt["id"], stage="pr")
@@ -438,11 +486,11 @@ class Engine:
 
     def _apply_name(self, thread, trusted):
         """Rename a created repository to the agent's suggestion; return a note."""
-        path = trusted / REPO_REQUEST
-        if not path.is_file():
+        text = read_bookkeeping(trusted, repo_request_path(trusted), REPO_REQUEST)
+        if text is None:
             return ""
         try:
-            request = json.loads(path.read_text())
+            request = json.loads(text)
             name, description = request.get("name"), request.get("description")
             note = request.get("note") or ""
         except (OSError, ValueError, AttributeError):

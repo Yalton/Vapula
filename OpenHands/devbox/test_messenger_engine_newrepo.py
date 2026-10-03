@@ -348,8 +348,54 @@ class NewRepoPublishTests(unittest.TestCase):
         commit.assert_not_called()
         self.assertEqual(self.store.thread(self.tid)["state"], "merged")
 
-    def test_resume_from_pushed_applies_the_request_without_pushing(self):
+    def test_name_request_is_kept_beside_the_checkout(self):
+        self.change({"name": "py-calculator", "description": "A calculator"})
+        with patch("fleet.recovery.push", side_effect=GiteaError(500, "down")):
+            candidate = Candidate(self.trusted, "head", True, "")
+            with patch("fleet.recovery.import_candidate", return_value=candidate), \
+                 patch("fleet.recovery.publication_rejected", return_value=False), \
+                 patch("fleet.recovery.verify", return_value=Verification(True, "")), \
+                 patch("fleet.recovery.commit", return_value="c0ffee"):
+                self.eng.step(self.store.thread(self.tid))
+        self.assertFalse((self.trusted / engine.REPO_REQUEST).exists())
+        self.assertEqual(engine.repo_request_path(self.trusted), self.root / "w-controller.repo-request.json")
+        self.assertEqual(json.loads(engine.repo_request_path(self.trusted).read_text())["name"],
+                         "py-calculator")
+
+    def test_a_stale_name_request_from_an_earlier_attempt_is_not_applied(self):
+        engine.repo_request_path(self.trusted).write_text(json.dumps({"name": "stale-name"}))
+        self.change()
+        self.publish()
+        self.git.rename_repo.assert_not_called()
+        self.assertEqual(self.store.thread(self.tid)["repo"], "fleet/make-a-calculator-ab12")
+
+    def test_a_committed_symlink_at_the_old_request_path_is_never_written_through(self):
+        outside = self.root / "outside.json"
+        outside.write_text("untouched")
+        (self.trusted / engine.REPO_REQUEST).symlink_to(outside)
+        self.change({"name": "py-calculator"})
+        self.publish()
+        self.assertEqual(outside.read_text(), "untouched")
+        self.git.rename_repo.assert_called_once_with("fleet/make-a-calculator-ab12", "py-calculator")
+
+    def test_resume_mid_upgrade_reads_the_request_from_the_old_location(self):
         (self.trusted / engine.REPO_REQUEST).write_text(json.dumps(
+            {"name": "py-calculator", "description": "A calculator", "note": ""}))
+        self.store.update_attempt(self.aid, stage="pushed")
+        self.eng.step(self.store.thread(self.tid))
+        self.git.rename_repo.assert_called_once_with("fleet/make-a-calculator-ab12", "py-calculator")
+
+    def test_resume_never_reads_a_symlinked_request_at_the_old_location(self):
+        target = self.root / "elsewhere.json"
+        target.write_text(json.dumps({"name": "py-calculator"}))
+        (self.trusted / engine.REPO_REQUEST).symlink_to(target)
+        self.store.update_attempt(self.aid, stage="pushed")
+        self.eng.step(self.store.thread(self.tid))
+        self.git.rename_repo.assert_not_called()
+        self.assertEqual(self.store.thread(self.tid)["state"], "merged")
+
+    def test_resume_from_pushed_applies_the_request_without_pushing(self):
+        engine.repo_request_path(self.trusted).write_text(json.dumps(
             {"name": "py-calculator", "description": "A calculator", "note": ""}))
         self.store.update_attempt(self.aid, stage="pushed")
         with patch("fleet.recovery.import_candidate") as imp, patch("fleet.recovery.push") as push:

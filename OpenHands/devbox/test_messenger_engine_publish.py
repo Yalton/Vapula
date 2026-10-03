@@ -155,10 +155,29 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(engine.extract_assumptions(self.trusted), "")
         self.assertFalse(d.exists())
 
-    def resume(self, stage):
+    def test_pr_body_is_kept_beside_the_checkout_not_in_it(self):
+        self.finish()
+        self.assertFalse((self.trusted / ".fleet-pr-body.md").exists())
+        self.assertIn("add flag", engine.pr_body_path(self.trusted).read_text())
+        self.assertEqual(engine.pr_body_path(self.trusted), self.root / "w-controller.pr-body.md")
+
+    def test_a_committed_symlink_at_the_old_body_path_is_never_written_through(self):
+        outside = self.root / "outside.txt"
+        outside.write_text("untouched\n")
+        (self.trusted / ".fleet-pr-body.md").symlink_to(outside)
+        self.stage()
+        self.finish()
+        self.assertEqual(outside.read_text(), "untouched\n")
+        self.assertTrue((self.trusted / ".fleet-pr-body.md").is_symlink())
+        body = self.git.open_pull.call_args.kwargs["body"]
+        self.assertIn("add flag", body)
+        self.assertNotIn("untouched", body)
+
+    def resume(self, stage, *, legacy=False):
         self.store.update_attempt(self.aid, stage=stage, commit_sha="c0ffee", finished_at=1.0)
         self.store.set_state(self.tid, "publishing")
-        (self.trusted / ".fleet-pr-body.md").write_text("> Used argparse, not click.\n")
+        path = self.trusted / ".fleet-pr-body.md" if legacy else engine.pr_body_path(self.trusted)
+        path.write_text("> Used argparse, not click.\n")
         with patch("fleet.recovery.import_candidate") as imp, patch("fleet.recovery.verify") as verify, \
              patch("fleet.recovery.commit") as commit, patch("fleet.recovery.push") as push:
             self.eng.step(self.store.thread(self.tid))
@@ -173,6 +192,21 @@ class PublishTests(unittest.TestCase):
 
     def test_resume_from_pushed_only_opens_pr(self):
         self.resume("pushed").assert_not_called()
+
+    def test_resume_mid_upgrade_reads_the_body_from_the_old_location(self):
+        self.resume("pushed", legacy=True).assert_not_called()
+
+    def test_resume_never_reads_a_symlink_at_the_old_location(self):
+        secret = self.root / "secret.txt"
+        secret.write_text("do not leak\n")
+        (self.trusted / ".fleet-pr-body.md").symlink_to(secret)
+        self.store.update_attempt(self.aid, stage="pushed", commit_sha="c0ffee", finished_at=1.0)
+        self.store.set_state(self.tid, "publishing")
+        with patch("fleet.recovery.push"):
+            self.eng.step(self.store.thread(self.tid))
+        body = self.git.open_pull.call_args.kwargs["body"]
+        self.assertNotIn("do not leak", body)
+        self.assertIn("add flag", body)
 
     def test_errored_worker_is_a_failed_attempt_not_published(self):
         stop, commit, push = self.finish(status="ERROR")
