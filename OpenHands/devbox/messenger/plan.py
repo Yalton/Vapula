@@ -57,7 +57,13 @@ def _json(raw):
 
 
 def _clean(text):
-    return "".join(ch for ch in text if ch.isprintable()).strip()
+    # Replace line breaks and tabs with spaces first
+    text = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    # Strip non-printable characters
+    text = "".join(ch for ch in text if ch.isprintable())
+    # Collapse runs of spaces and strip
+    text = " ".join(text.split())
+    return text
 
 
 def read_plan(workspace):

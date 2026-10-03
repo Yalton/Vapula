@@ -63,10 +63,69 @@ class ReadPlanTests(unittest.TestCase):
         os.symlink(target, self.root / plan.PLAN_FILE)
         self.assertIsNone(plan.read_plan(self.root)[0])
         self.assertTrue(target.exists())
+        self.assertFalse((self.root / plan.PLAN_FILE).exists())
 
     def test_control_characters_are_stripped(self):
         self.write({"beads": [bead(1, title="Core\x00\x1b[31m")]})
         self.assertEqual(plan.read_plan(self.root)[0][0]["title"], "Core[31m")
+
+    def test_newlines_and_tabs_preserved_as_spaces(self):
+        self.write({"beads": [bead(1, description="line one\nline two\tend")]})
+        beads, note = plan.read_plan(self.root)
+        self.assertEqual(beads[0]["description"], "line one line two end")
+
+    def test_plan_exactly_at_byte_limit_accepted(self):
+        # Create a plan with extra JSON fields to pad to exactly the limit
+        base = {"beads": [bead(1)], "meta": ""}
+        base_json = json.dumps(base)
+        pad_needed = plan.LIMIT - len(base_json.encode("utf-8"))
+        if pad_needed > 0:
+            base["meta"] = "x" * pad_needed
+        actual_json = json.dumps(base)
+        # Verify it's at or just under the limit
+        self.assertLessEqual(len(actual_json.encode("utf-8")), plan.LIMIT)
+        self.write(actual_json)
+        beads, note = plan.read_plan(self.root)
+        self.assertIsNotNone(beads)
+        self.assertEqual(beads[0]["title"], "Step 1")
+
+    def test_plan_past_byte_limit_rejected(self):
+        # Create a plan that's definitely past the limit
+        base = {"beads": [{"title": "Step 1", "description": "x" * (plan.LIMIT), "acceptance": "test 1"}]}
+        self.write(base)
+        beads, note = plan.read_plan(self.root)
+        self.assertIsNone(beads)
+        self.assertIn("byte", note.lower())
+
+    def test_valid_but_deep_json_rejected(self):
+        self.write("[" * 5000 + "{\"beads\": [" + json.dumps(bead(1)) + "]}" + "]" * 5000)
+        beads, note = plan.read_plan(self.root)
+        self.assertIsNone(beads)
+
+    def test_fifo_plan_path_handled(self):
+        fifo_path = self.root / plan.PLAN_FILE
+        os.mkfifo(fifo_path)
+        beads, note = plan.read_plan(self.root)
+        self.assertIsNone(beads)
+        self.assertFalse(fifo_path.exists())
+
+    def test_directory_plan_path_handled(self):
+        (self.root / plan.PLAN_FILE).mkdir()
+        beads, note = plan.read_plan(self.root)
+        self.assertIsNone(beads)
+        self.assertFalse((self.root / plan.PLAN_FILE).exists())
+
+    def test_non_utf8_bytes_rejected(self):
+        (self.root / plan.PLAN_FILE).write_bytes(b"\xff\xfe invalid utf-8")
+        beads, note = plan.read_plan(self.root)
+        self.assertIsNone(beads)
+        self.assertIn("not valid JSON", note)
+
+    def test_non_dict_bead_element_rejected(self):
+        self.write({"beads": [bead(1), "not a dict"]})
+        beads, note = plan.read_plan(self.root)
+        self.assertIsNone(beads)
+        self.assertIn("not an object", note)
 
     def test_bead_note(self):
         self.write({"done_already": True, "why": "bead 1 covered it"}, plan.BEAD_FILE)
@@ -94,6 +153,26 @@ class PromptTests(unittest.TestCase):
                                    done_titles=["Step 1"], verify_command="python -m unittest discover -s tests -v",
                                    new_repo=True, follow_ups=["also sqrt"], previous_failure="")
         for needle in ("bead 2 of 3", "Step 2", "test 2", "Step 1", "also sqrt", plan.BEAD_FILE,
-                       "python -m unittest discover -s tests -v", "tests/test_*.py", "Never ask"):
+                       "python -m unittest discover -s tests -v", "tests/test_*.py", "Never ask",
+                       ".fleet-assumptions.md", "trailing whitespace"):
             self.assertIn(needle, text)
         self.assertNotIn("Build the project from scratch", text)
+
+    def test_bead_prompt_with_previous_failure(self):
+        text = prompts.bead_prompt(repo="fleet/x", task_line="Make a calculator", bead=bead(1), n=1, total=1,
+                                   done_titles=[], verify_command="python -m unittest", new_repo=True,
+                                   follow_ups=[], previous_failure="test failed")
+        self.assertIn("test failed", text)
+
+    def test_bead_prompt_n1_new_repo_has_naming_hint(self):
+        text = prompts.bead_prompt(repo="fleet/x", task_line="Make a calculator", bead=bead(1), n=1, total=2,
+                                   done_titles=[], verify_command="python -m unittest", new_repo=True,
+                                   follow_ups=[], previous_failure="")
+        self.assertIn(".fleet-repo.json", text)
+        self.assertIn("short-lowercase-name", text)
+
+    def test_bead_prompt_n2_no_naming_hint(self):
+        text = prompts.bead_prompt(repo="fleet/x", task_line="Make a calculator", bead=bead(2), n=2, total=2,
+                                   done_titles=["Step 1"], verify_command="python -m unittest", new_repo=True,
+                                   follow_ups=[], previous_failure="")
+        self.assertNotIn(".fleet-repo.json", text)
