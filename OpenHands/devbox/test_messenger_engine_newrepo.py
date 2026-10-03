@@ -1,0 +1,199 @@
+"""Direct tasks that create their own repository and land on its main."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fleet.isolation import Worker
+from fleet.recovery import Candidate, Verification
+from messenger import engine, naming
+from messenger.config import Config, Contact
+from messenger.gitea import GiteaError
+from messenger.store import Store
+
+CFG = Config((Contact("local", "Local", "local", None, ("direct",)),), (), "x:y", 2, "fleet")
+SETTINGS = {"integration_branch": "integration", "verify_command": "make test",
+            "broker_budget": 10, "broker_deadline_seconds": 60}
+W = Worker("fleet-direct-0123456789abcdef", "http://e", "k", "conv")
+
+
+class NewRepoTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name)
+        self.store = Store(self.root / "m.db")
+        self.git = MagicMock()
+        self.git.settings.return_value = SETTINGS
+        self.git.clone_url.side_effect = lambda repo: f"https://g/{repo}.git"
+        self.git.repo_exists.return_value = False
+        cap = MagicMock()
+        cap.decide.return_value = ("local", "")
+        self.eng = engine.Engine(self.store, CFG, self.git, cap, workspace_root=self.root, token="T")
+        self.tid = self.store.create_direct("local", "", "Make a calculator in Python")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def launch(self):
+        with patch("fleet.isolation.running_containers", return_value=set()), \
+             patch("fleet.recovery.prepare", return_value=(Path("/w"), "sha0")) as prep, \
+             patch("fleet.isolation.new_direct_name", return_value=W.container), \
+             patch("fleet.launch.start", return_value=(W, "")) as start:
+            self.eng.step(self.store.thread(self.tid))
+        return prep, start
+
+    def test_empty_repo_creates_private_fleet_repo_then_launches_on_main(self):
+        prep, start = self.launch()
+        org, name, _ = self.git.create_org_repo.call_args.args
+        self.assertEqual(org, "fleet")
+        self.assertEqual(name, f"make-a-calculator-in-python-{self.tid[2:6]}")
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["repo"], thread["repo_created"], thread["state"]),
+                         (f"fleet/{name}", 1, "running"))
+        self.assertEqual(prep.call_args.args[2], "main")
+        self.assertEqual(prep.call_args.kwargs["source"], "main")
+        self.git.ensure_branch.assert_not_called()
+        self.assertIn(naming.REQUEST_FILE, start.call_args.args[1])
+
+    def test_name_collision_retries_with_a_new_suffix(self):
+        self.git.create_org_repo.side_effect = [GiteaError(409, "exists"), {"full_name": "x"}]
+        self.launch()
+        first, second = [c.args[1] for c in self.git.create_org_repo.call_args_list]
+        self.assertNotEqual(first, second)
+        self.assertTrue(second.startswith("make-a-calculator-in-python-"))
+
+    def test_created_repo_is_reused_after_restart(self):
+        self.store.set_repo(self.tid, "fleet/already-made-ab12", created=True)
+        self.launch()
+        self.git.create_org_repo.assert_not_called()
+        self.assertEqual(self.store.thread(self.tid)["repo"], "fleet/already-made-ab12")
+
+    def test_create_failure_keeps_thread_queued(self):
+        self.git.create_org_repo.side_effect = GiteaError(403, "forbidden")
+        self.eng.step(self.store.thread(self.tid))
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["repo"]), ("queued", ""))
+        self.assertIn("403", thread["reason"])
+
+
+class NewRepoPublishTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name)
+        self.store = Store(self.root / "m.db")
+        self.git = MagicMock()
+        self.git.settings.return_value = SETTINGS
+        self.git.clone_url.side_effect = lambda repo: f"https://g/{repo}.git"
+        self.git.repo_exists.return_value = False
+        self.eng = engine.Engine(self.store, CFG, self.git, MagicMock(), workspace_root=self.root, token="T")
+        self.tid = self.store.create_direct("local", "", "Make a calculator")
+        self.store.set_repo(self.tid, "fleet/make-a-calculator-ab12", created=True)
+        self.trusted = self.root / "w-controller"
+        self.trusted.mkdir()
+        run = lambda *a: subprocess.run(["git", "-C", str(self.trusted), *a], check=True,
+                                        capture_output=True, text=True)
+        run("init", "-q")
+        run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init")
+        self.sha0 = run("rev-parse", "HEAD").stdout.strip()
+        self.aid = self.store.new_attempt(self.tid, "main", str(self.root / "w"), "local")
+        self.store.update_attempt(self.aid, container=W.container, endpoint="http://e", key="k",
+                                  conversation="c", starting_sha=self.sha0, stage="launched",
+                                  finished_at="t")
+        self.store.set_state(self.tid, "publishing")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def change(self, request=None):
+        (self.trusted / "calc.py").write_text("print(1)\n")
+        if request is not None:
+            (self.trusted / naming.REQUEST_FILE).write_text(json.dumps(request))
+        subprocess.run(["git", "-C", str(self.trusted), "add", "-A"], check=True)
+
+    def publish(self, *, verified=True, detail="log", push_error=None):
+        candidate = Candidate(self.trusted, "head", True, "")
+        with patch("fleet.recovery.import_candidate", return_value=candidate), \
+             patch("fleet.recovery.publication_rejected", return_value=False), \
+             patch("fleet.recovery.verify", return_value=Verification(verified, detail)), \
+             patch("fleet.recovery.commit", return_value="c0ffee"), \
+             patch("fleet.recovery.push", side_effect=push_error) as push:
+            for _ in range(3):
+                thread = self.store.thread(self.tid)
+                if thread["state"] != "publishing":
+                    break
+                self.eng.step(thread)
+        return push
+
+    def test_verified_work_is_pushed_to_main_and_merged_without_a_pr(self):
+        self.change()
+        push = self.publish()
+        push.assert_called_once_with(self.trusted, "main", token="T")
+        self.git.open_pull.assert_not_called()
+        self.assertEqual(self.store.thread(self.tid)["state"], "merged")
+
+    def test_suggested_name_is_applied_after_the_push(self):
+        self.change({"name": "py-calculator", "description": "A calculator"})
+        self.publish()
+        self.git.rename_repo.assert_called_once_with("fleet/make-a-calculator-ab12", "py-calculator")
+        self.git.set_description.assert_called_once_with("fleet/py-calculator", "A calculator")
+        self.assertEqual(self.store.thread(self.tid)["repo"], "fleet/py-calculator")
+        self.assertFalse((self.trusted / naming.REQUEST_FILE).exists())
+
+    def test_bad_name_request_keeps_provisional_name(self):
+        self.change({"name": "../evil"})
+        self.publish()
+        self.git.rename_repo.assert_not_called()
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["repo"]), ("merged", "fleet/make-a-calculator-ab12"))
+        self.assertIn("not a valid repository name", thread["reason"])
+
+    def test_taken_name_keeps_provisional_name(self):
+        self.git.repo_exists.return_value = True
+        self.change({"name": "py-calculator"})
+        self.publish()
+        self.git.rename_repo.assert_not_called()
+        self.assertIn("already exists", self.store.thread(self.tid)["reason"])
+
+    def test_rename_failure_never_blocks_merge(self):
+        self.git.rename_repo.side_effect = GiteaError(500, "boom")
+        self.change({"name": "py-calculator"})
+        self.publish()
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["state"], "merged")
+        self.assertIn("rename", thread["reason"])
+
+    def test_push_rejected_stalls_without_retry(self):
+        self.change()
+        rejected = subprocess.CalledProcessError(1, ["git", "push"], output="",
+                                                 stderr="! [rejected] HEAD -> main (fetch first)")
+        self.publish(push_error=rejected)
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["retries_used"]), ("stalled", 0))
+        self.assertIn("main changed", thread["reason"])
+
+    def test_no_tests_reason(self):
+        self.change()
+        self.publish(verified=False, detail="verification rejected: unittest discovered zero tests")
+        self.assertIn("no tests found", self.store.thread(self.tid)["reason"])
+
+    def test_follow_up_on_created_repo_starts_from_main(self):
+        self.store.set_state(self.tid, "merged")
+        self.store.add_message(self.tid, "add a square root button")
+        cap = MagicMock()
+        cap.decide.return_value = ("local", "")
+        self.eng.capacity = cap
+        with patch("fleet.isolation.running_containers", return_value=set()), \
+             patch("fleet.recovery.prepare", return_value=(Path("/w2"), "sha1")) as prep, \
+             patch("fleet.isolation.new_direct_name", return_value=W.container), \
+             patch("fleet.launch.start", return_value=(W, "")):
+            self.eng.tick()  # starts the follow-up and launches it in the same pass
+        self.assertEqual(prep.call_args.args[2], "main")
+        self.assertEqual(prep.call_args.kwargs["source"], "main")
+        self.git.create_org_repo.assert_not_called()

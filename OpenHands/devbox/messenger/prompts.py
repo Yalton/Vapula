@@ -3,6 +3,8 @@ and records its assumptions instead of asking."""
 
 from __future__ import annotations
 
+from messenger import naming
+
 DIRECT_PROMPT = """You are working unattended on the repository {repo}, checked out at /workspace on its own branch.
 
 Task from the owner:
@@ -22,10 +24,22 @@ Rules:
 """
 
 
-def direct_prompt(*, repo, instruction, follow_ups, verify_command):
+NEW_REPO_NOTE = """This is a new, empty repository created for this task. Build the project from scratch.
+If you want a better repository name than {repo}, write `{request}` at the repository root:
+{{"name": "short-lowercase-name", "description": "one sentence"}}. Names use lowercase letters,
+digits and dashes, 3-50 characters.
+"""
+
+
+def direct_prompt(*, repo, instruction, follow_ups, verify_command, new_repo=False):
     extra = ""
     if follow_ups:
         extra = "\nLater messages from the owner (newest last; they refine the task):\n" + "\n".join(
             f"- {text}" for text in follow_ups) + "\n"
-    return DIRECT_PROMPT.format(repo=repo, instruction=instruction, follow_ups=extra,
+    text = DIRECT_PROMPT.format(repo=repo, instruction=instruction, follow_ups=extra,
                                 verify_command=verify_command)
+    if new_repo:
+        text = text.replace("checked out at /workspace on its own branch.",
+                            "checked out at /workspace.") + "\n" + NEW_REPO_NOTE.format(
+                                repo=repo, request=naming.REQUEST_FILE)
+    return text

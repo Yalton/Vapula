@@ -6,6 +6,8 @@ effect before the next one, so a restart resumes rather than repeats.
 
 from __future__ import annotations
 
+import json
+import secrets
 import shutil
 import subprocess
 import sys
@@ -15,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 from fleet import isolation, launch, recovery
-from messenger import worker_events
+from messenger import naming, worker_events
 from messenger.gitea import GiteaError
 from messenger.prompts import direct_prompt
 from messenger.store import now
@@ -28,6 +30,9 @@ ASSUMPTION_LIMIT = 4000
 MAX_STEP_FAILURES = 5  # consecutive raising steps before a thread is given up...
 GIVE_UP_AFTER_SECONDS = 1800  # ...and only once this long has passed since the first of them
 MERGEABILITY_CONFIRM_SECONDS = 120
+REPO_REQUEST = ".fleet-repo-request.json"
+NAME_ATTEMPTS = 3
+PUSH_REJECTED = ("rejected", "non-fast-forward", "fetch first")
 RETRY_REQUESTED = "retry requested"
 TERMINAL = {"FINISHED", "STOPPED", "PAUSED", "ERROR", "FAILED"}
 GONE = "GONE"  # the worker's API is unreachable and Docker no longer runs it
@@ -172,12 +177,31 @@ class Engine:
         if thread["reason"] != reason:
             self.store.set_state(thread["id"], thread["state"], reason)
 
+    def _ensure_repo(self, thread):
+        """Create the private repository of a thread that named none; idempotent."""
+        if thread["repo"]:
+            return thread
+        org = self.cfg.new_repo_org
+        for attempt in range(NAME_ATTEMPTS):
+            suffix = thread["id"][2:6] if attempt == 0 else secrets.token_hex(2)
+            name = naming.provisional_name(thread["instruction"], suffix)
+            try:
+                self.git.create_org_repo(org, name, "")
+            except GiteaError as exc:
+                if exc.status == 409:
+                    continue
+                raise
+            self.store.set_repo(thread["id"], f"{org}/{name}", created=True)
+            return self.store.thread(thread["id"])
+        raise RuntimeError("could not find a free repository name")
+
     # queued -> starting -> running
     def _on_queued(self, thread):
         contact = self.cfg.contact(thread["contact"])
         if contact is None or "direct" not in contact.modes:
             self.store.set_state(thread["id"], "failed", f"contact {thread['contact']} cannot take direct tasks")
             return
+        thread = self._ensure_repo(thread)
         previous = self.store.current_attempt(thread["id"])
         if (previous and previous["finished_at"] and previous["container"]
                 and previous["container"] in isolation.running_containers("fleet-direct-")):
@@ -193,15 +217,19 @@ class Engine:
         self._launch(thread, provider)
 
     def _branch(self, thread):
+        if thread["repo_created"]:
+            return "main"
         n = thread["followups"]
         return f"direct/{thread['id']}" if n == 0 else f"direct/{thread['id']}-{n + 1}"
 
     def _launch(self, thread, provider):
         repo = thread["repo"]
+        created = bool(thread["repo_created"])
         try:
             settings = self.git.settings(repo)
-            base = settings["integration_branch"]
-            self.git.ensure_branch(repo, base)
+            base = "main" if created else settings["integration_branch"]
+            if not created:
+                self.git.ensure_branch(repo, base)
         except Exception as exc:
             if getattr(exc, "status", None) == 404 and not self.git.repo_exists(repo):
                 self.store.set_state(thread["id"], "failed", f"repository {repo} no longer exists in Gitea")
@@ -220,7 +248,7 @@ class Engine:
             prompt = direct_prompt(repo=repo, instruction=thread["instruction"],
                                    follow_ups=[m["text"] for m in self._delivered(thread)] +
                                               [m["text"] for m in pending],
-                                   verify_command=settings["verify_command"])
+                                   verify_command=settings["verify_command"], new_repo=created)
             worker, _ = launch.start(str(workdir), prompt, provider, used=None,
                                      max_iterations=MAX_ITERATIONS, settings=settings, name=name,
                                      on_worker=lambda n: self.store.update_attempt(attempt_id, container=n))
@@ -336,21 +364,40 @@ class Engine:
             if rejected:
                 return self._fail_attempt(thread, attempt, self._clean(candidate.detail, 300))
             assumptions = extract_assumptions(candidate.workspace)
+            request = naming.read_request(candidate.workspace) if thread["repo_created"] else None
             if _no_change(candidate.workspace, attempt["starting_sha"]):
                 return self._fail_attempt(thread, attempt, "the agent finished with no change")
             verification = recovery.verify(candidate, settings["verify_command"])
             if not verification.passed:
-                return self._fail_attempt(thread, attempt, "verification failed: "
-                                          + self._clean(verification.detail, 300))
+                reason = ("no tests found: add tests the project's verification command can run"
+                          if "discovered zero tests" in verification.detail
+                          else "verification failed: " + self._clean(verification.detail, 300))
+                return self._fail_attempt(thread, attempt, reason)
             subject = neutralize(thread["instruction"].splitlines()[0][:60])
             sha = recovery.commit(candidate, f"{subject} (fleet {thread['id']})")
             (trusted / ".fleet-pr-body.md").write_text(pr_body(thread, assumptions))
+            if request is not None:
+                name, description, note = request
+                (trusted / REPO_REQUEST).write_text(json.dumps(
+                    {"name": name, "description": description, "note": note}))
             self.store.update_attempt(attempt["id"], stage="committed", commit_sha=sha)
             attempt = self.store.attempt(attempt["id"])
         if attempt["stage"] == "committed":
-            recovery.push(trusted, branch, token=self.token)
+            try:
+                recovery.push(trusted, branch, token=self.token)
+            except subprocess.CalledProcessError as exc:
+                text = f"{exc.stderr or ''}{exc.output or ''}"
+                if thread["repo_created"] and any(word in text for word in PUSH_REJECTED):
+                    self.store.set_state(thread["id"], "stalled",
+                                         "main changed while the agent worked; "
+                                         "retry to start again from the current main")
+                    return
+                raise
             self.store.update_attempt(attempt["id"], stage="pushed")
             attempt = self.store.attempt(attempt["id"])
+        if thread["repo_created"] and attempt["stage"] == "pushed":
+            self.store.set_state(thread["id"], "merged", self._apply_name(thread, trusted))
+            return
         # "pr" with the state still publishing: the state write after open_pull
         # failed. open_pull returns the existing pull request.
         if attempt["stage"] in {"pushed", "pr"}:
@@ -361,6 +408,32 @@ class Engine:
             self.store.update_attempt(attempt["id"], stage="pr")
             self.store.set_state(thread["id"], "awaiting-ci", pr_number=pull["number"],
                                  pr_url=pull.get("html_url") or "")
+
+    def _apply_name(self, thread, trusted):
+        """Rename a created repository to the agent's suggestion; return a note."""
+        path = trusted / REPO_REQUEST
+        if not path.is_file():
+            return ""
+        try:
+            request = json.loads(path.read_text())
+            name, description = request.get("name"), request.get("description")
+            note = request.get("note") or ""
+        except (OSError, ValueError, AttributeError):
+            return ""
+        repo = thread["repo"]
+        org, current = repo.split("/", 1)
+        try:
+            if name and name != current:
+                if self.git.repo_exists(f"{org}/{name}"):
+                    return f"suggested name {name} already exists; kept {current}"
+                self.git.rename_repo(repo, name)
+                repo = f"{org}/{name}"
+                self.store.set_repo(thread["id"], repo, created=True)
+            if description:
+                self.git.set_description(repo, description)
+        except Exception as exc:  # noqa: BLE001 - naming never blocks the result
+            return f"could not rename or describe the repository: {self._clean(exc, 200)}"
+        return note
 
     def _fail_attempt(self, thread, attempt, reason):
         self.store.update_attempt(attempt["id"], detail=reason, finished_at=attempt["finished_at"] or now())
