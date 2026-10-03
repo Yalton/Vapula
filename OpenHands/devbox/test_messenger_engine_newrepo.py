@@ -60,7 +60,11 @@ class NewRepoTests(unittest.TestCase):
         self.assertEqual(prep.call_args.args[2], "main")
         self.assertEqual(prep.call_args.kwargs["source"], "main")
         self.git.ensure_branch.assert_not_called()
-        self.assertIn(naming.REQUEST_FILE, start.call_args.args[1])
+        prompt = start.call_args.args[1]
+        self.assertIn(naming.REQUEST_FILE, prompt)
+        self.assertIn("new, empty repository", prompt)
+        self.assertIn("from scratch", prompt)
+        self.assertNotIn("already holds earlier work", prompt)
 
     def test_name_collision_retries_with_a_new_suffix(self):
         self.git.create_org_repo.side_effect = [GiteaError(409, "exists"), {"full_name": "x"}]
@@ -228,11 +232,18 @@ class NewRepoPublishTests(unittest.TestCase):
         with patch("fleet.isolation.running_containers", return_value=set()), \
              patch("fleet.recovery.prepare", return_value=(Path("/w2"), "sha1")) as prep, \
              patch("fleet.isolation.new_direct_name", return_value=W.container), \
-             patch("fleet.launch.start", return_value=(W, "")):
+             patch("fleet.launch.start", return_value=(W, "")) as start:
+            self.store.update_attempt(self.aid, stage="pushed")
             self.eng.tick()  # starts the follow-up and launches it in the same pass
         self.assertEqual(prep.call_args.args[2], "main")
         self.assertEqual(prep.call_args.kwargs["source"], "main")
         self.git.create_org_repo.assert_not_called()
+        prompt = start.call_args.args[1]
+        self.assertIn("already holds earlier work", prompt)
+        self.assertIn("do not start over", prompt)
+        self.assertNotIn("from scratch", prompt)
+        self.assertNotIn("empty repository", prompt)
+        self.assertIn(naming.REQUEST_FILE, prompt)
 
     def test_hook_declined_push_is_not_treated_as_main_changed(self):
         self.change()

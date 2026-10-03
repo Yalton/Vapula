@@ -24,14 +24,20 @@ Rules:
 """
 
 
-NEW_REPO_NOTE = """This is a new, empty repository created for this task. Build the project from scratch.
+EMPTY_REPO = "This is a new, empty repository created for this task. Build the project from scratch."
+EXISTING_WORK = ("This repository was created for this task and already holds earlier work. "
+                 "Build on it; do not start over.")
+
+NEW_REPO_NOTE = """{opening}
 If you want a better repository name than {repo}, write `{request}` at the repository root:
 {{"name": "short-lowercase-name", "description": "one sentence"}}. Names use lowercase letters,
 digits and dashes, 3-50 characters.
 """
 
 
-def direct_prompt(*, repo, instruction, follow_ups, verify_command, new_repo=False):
+def direct_prompt(*, repo, instruction, follow_ups, verify_command, new_repo=False,
+                  existing_work=False):
+    """*existing_work*: a created repository that an earlier attempt already pushed to."""
     extra = ""
     if follow_ups:
         extra = "\nLater messages from the owner (newest last; they refine the task):\n" + "\n".join(
@@ -41,5 +47,6 @@ def direct_prompt(*, repo, instruction, follow_ups, verify_command, new_repo=Fal
     if new_repo:
         text = text.replace("checked out at /workspace on its own branch.",
                             "checked out at /workspace.") + "\n" + NEW_REPO_NOTE.format(
+                                opening=EXISTING_WORK if existing_work else EMPTY_REPO,
                                 repo=repo, request=naming.REQUEST_FILE)
     return text

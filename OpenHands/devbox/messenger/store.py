@@ -170,6 +170,11 @@ class Store:
                           (thread_id,))
         return rows[0] if rows else None
 
+    def has_pushed_attempt(self, thread_id):
+        """True once any attempt of the thread pushed its work."""
+        return bool(self._rows("SELECT 1 FROM attempts WHERE thread_id = ? AND stage IN ('pushed', 'pr')"
+                               " LIMIT 1", (thread_id,)))
+
     def update_attempt(self, attempt_id, **fields):
         unknown = set(fields) - ATTEMPT_FIELDS
         if unknown:

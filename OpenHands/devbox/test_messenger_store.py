@@ -155,3 +155,14 @@ class StoreTests(unittest.TestCase):
         store = store_module.Store(path)
         tid = store.create_direct("local", "", "x")
         self.assertEqual(store.thread(tid)["repo_created"], 0)
+
+    def test_has_pushed_attempt(self):
+        tid = self.store.create_direct("local", "fleet/calc", "make a calculator")
+        self.assertFalse(self.store.has_pushed_attempt(tid))
+        first = self.store.new_attempt(tid, "main", "/w1", "local")
+        self.store.update_attempt(first, stage="committed")
+        self.assertFalse(self.store.has_pushed_attempt(tid))
+        self.store.new_attempt(tid, "main", "/w2", "local")
+        self.store.update_attempt(first, stage="pushed")
+        self.assertTrue(self.store.has_pushed_attempt(tid))
+        self.assertFalse(self.store.has_pushed_attempt(self.store.create_direct("local", "o/r", "x")))

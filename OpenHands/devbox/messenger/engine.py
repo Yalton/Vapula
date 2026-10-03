@@ -257,7 +257,9 @@ class Engine:
             prompt = direct_prompt(repo=repo, instruction=thread["instruction"],
                                    follow_ups=[m["text"] for m in self._delivered(thread)] +
                                               [m["text"] for m in pending],
-                                   verify_command=settings["verify_command"], new_repo=created)
+                                   verify_command=settings["verify_command"], new_repo=created,
+                                   existing_work=created and (thread["followups"] > 0 or
+                                                              self.store.has_pushed_attempt(thread["id"])))
             worker, _ = launch.start(str(workdir), prompt, provider, used=None,
                                      max_iterations=MAX_ITERATIONS, settings=settings, name=name,
                                      on_worker=lambda n: self.store.update_attempt(attempt_id, container=n))
