@@ -107,3 +107,21 @@ class GiteaTests(unittest.TestCase):
             self.assertTrue(self.client.can_write("o/r"))
         with patch.object(self.client, "request", side_effect=gitea.GiteaError(404, "nope")):
             self.assertFalse(self.client.can_write("o/r"))
+
+    def test_create_org_repo_is_private_and_initialised(self):
+        with patch.object(self.client, "request", return_value={"full_name": "fleet/calc-ab12"}) as req:
+            got = self.client.create_org_repo("fleet", "calc-ab12", "A calculator")
+        self.assertEqual(got["full_name"], "fleet/calc-ab12")
+        path, method, body = req.call_args.args
+        self.assertEqual((path, method), ("/orgs/fleet/repos", "POST"))
+        self.assertEqual(body, {"name": "calc-ab12", "description": "A calculator", "private": True,
+                                "auto_init": True, "default_branch": "main"})
+
+    def test_rename_and_describe(self):
+        with patch.object(self.client, "request", return_value={"full_name": "fleet/py-calculator"}) as req:
+            self.assertEqual(self.client.rename_repo("fleet/calc-ab12", "py-calculator")["full_name"],
+                             "fleet/py-calculator")
+            self.client.set_description("fleet/py-calculator", "A calculator")
+        self.assertEqual(req.call_args_list[0].args, ("/repos/fleet/calc-ab12", "PATCH", {"name": "py-calculator"}))
+        self.assertEqual(req.call_args_list[1].args,
+                         ("/repos/fleet/py-calculator", "PATCH", {"description": "A calculator"}))

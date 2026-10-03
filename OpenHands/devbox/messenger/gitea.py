@@ -109,3 +109,14 @@ class Client:
 
     def clone_url(self, repo):
         return f"https://{self.base.split('//', 1)[1]}/{repo}.git"
+
+    def create_org_repo(self, org, name, description=""):
+        return self.request(f"/orgs/{org}/repos", "POST", {
+            "name": name, "description": description, "private": True,
+            "auto_init": True, "default_branch": "main"})
+
+    def rename_repo(self, repo, new_name):
+        return self.request(f"/repos/{repo}", "PATCH", {"name": new_name})
+
+    def set_description(self, repo, text):
+        self.request(f"/repos/{repo}", "PATCH", {"description": text})
