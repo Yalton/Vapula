@@ -289,3 +289,24 @@ test("Tailwind text-size classes on buttons win over the element defaults", asyn
   expect(await fontSize(retry)).toBe("12px");
   await page.screenshot({ path: "test-results/thread-header-buttons.png" });
 });
+
+test("the seeded running bead task survives engine ticks without an error banner", async ({ page }) => {
+  await signIn(page);
+  // A queued task waits on the running bead task's worker slot: once it says so, the engine
+  // has stepped every open thread, the bead task included, since this test began.
+  const created = await page.evaluate(async () => (await fetch("/api/contacts/local/threads", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ repo: "yalt/agent-integration-lab", instruction: "Tick probe task" }),
+  })).json());
+  await expect.poll(async () => (await page.evaluate(async (id) =>
+    (await fetch(`/api/threads/${id}`)).json(), created.id)).reason, { timeout: 20_000 })
+    .toMatch(/direct worker limit/);
+  await page.reload();
+  const row = page.getByRole("button", { name: /Beaded progress task/ });
+  await expect(row.locator(".state-pill")).toHaveText("running");
+  await row.click();
+  await expect(page.getByText("planned by Claude")).toBeVisible();
+  await expect(page.getByTestId("thread-reason")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByText(/object is not subscriptable/)).toHaveCount(0);
+});

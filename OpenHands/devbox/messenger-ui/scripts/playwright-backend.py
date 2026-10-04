@@ -108,6 +108,13 @@ for seq, bead_seq in enumerate((0, 1, 2), 4):
         "llm_message": {"role": "assistant", "content": text(f"followup-progress-{seq}")},
         "activated_skills": [], "extended_content": [],
     }], bead_seq=bead_seq, series=1)
+# Its bead 2 worker: a Claude Code attempt the stand-in docker below reports as running,
+# so the engine leaves the thread running instead of failing every tick.
+BEADED_WORKER = "fleet-direct-seededbeaded0000"
+beaded_attempt = store.new_attempt(beaded, f"direct/{beaded}", str(root / "ws" / "beaded"), "local",
+                                   bead_seq=2, runtime="claude-code")
+store.update_attempt(beaded_attempt, container=BEADED_WORKER, endpoint="claude-code",
+                     conversation="seeded-session", stage="launched")
 stalled_beads = store.create_direct("local", "yalt/agent-integration-lab", "Stalled bead task")
 store.set_plan(stalled_beads, 0, [
     {"title": "Recovery core", "description": "core", "acceptance": "passes"},
@@ -161,6 +168,23 @@ view_registry.record_alert("Could not publish yalt/agent-integration-lab#7: seed
                            at="2026-10-01T09:40:00+00:00")
 view_registry.record_alert("Watchdog could not publish to Gitea (seeded-alert)", at="2026-10-01T09:45:00+00:00")
 
+# Stand-in docker: only the seeded bead worker exists, and it is running; every other
+# command succeeds with no output, so the test never touches the host's Docker.
+fake_docker = root / "docker"
+fake_docker.write_text(f"""#!{sys.executable}
+import sys, time
+args = sys.argv[1:]
+if args[:1] == ["inspect"]:
+    if args[-1] != {BEADED_WORKER!r}:
+        sys.exit("Error: No such object: " + args[-1])
+    fmt = args[args.index("--format") + 1] if "--format" in args else "{{{{.State.Status}}}}"
+    for key, value in (("Status", "running"), ("ExitCode", "0"),
+                       ("StartedAt", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))):
+        fmt = fmt.replace("{{{{.State." + key + "}}}}", value)
+    print(fmt)
+""")
+fake_docker.chmod(0o755)
+
 os.environ.update({
     "FLEET_MESSENGER_CONFIG": str(root / "messenger.json"),
     "FLEET_MESSENGER_DB": str(root / "messenger.db"),
@@ -171,6 +195,7 @@ os.environ.update({
     "FLEET_MESSENGER_PORT": port,
     "FLEET_MESSENGER_SKIP_WRITE_CHECK": "1",   # test only: dummy token cannot reach Gitea
     "GITEA_URL": "http://127.0.0.1:1",
+    "FLEET_DOCKER": str(fake_docker),
 })
 os.chdir(devhost)
 os.execvp(sys.executable, [sys.executable, "-m", "messenger"])
