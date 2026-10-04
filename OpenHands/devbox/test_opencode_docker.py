@@ -81,7 +81,7 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
     def test_removal_also_removes_anonymous_volumes(self):
         calls = []
 
-        def command(args, _timeout):
+        def command(args, _timeout, _env=None):
             calls.append(args)
             if args[0] == "inspect":
                 raise subprocess.CalledProcessError(1, args, stderr="No such container")
@@ -91,8 +91,30 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
             _remove_container("fleet-direct-1")
         self.assertEqual(calls[0], ["rm", "--force", "--volumes", "fleet-direct-1"])
 
+    async def test_password_and_config_reach_docker_only_through_its_environment(self):
+        runs = []
+
+        def command(args, _timeout, env=None):
+            if args[0] == "run":
+                runs.append((args, env))
+                raise subprocess.CalledProcessError(125, args, stderr="")
+            if args[0] == "inspect":
+                raise subprocess.CalledProcessError(1, args, stderr="No such container")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as workspace:
+            with patch("fleet.opencode_docker._docker_command", side_effect=command):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    await start_opencode_worker(workspace, '{"model": "m"}', health_timeout=5)
+        args, env = runs[0]
+        self.assertEqual(env["OPENCODE_CONFIG_CONTENT"], '{"model": "m"}')
+        self.assertTrue(env["OPENCODE_SERVER_PASSWORD"])
+        self.assertNotIn(env["OPENCODE_SERVER_PASSWORD"], " ".join(args))
+        self.assertNotIn('{"model": "m"}', args)
+        self.assertEqual(args[args.index("OPENCODE_SERVER_PASSWORD") - 1], "--env")
+
     async def test_timed_out_launch_reports_unconfirmed_cleanup(self):
-        def command(args, _timeout):
+        def command(args, _timeout, _env=None):
             if args[0] == "run":
                 raise subprocess.TimeoutExpired(args, 0.1)
             if args[0] == "inspect":
@@ -109,7 +131,7 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
         entered = threading.Event()
         release = threading.Event()
 
-        def timed_out_run(_args, _timeout):
+        def timed_out_run(_args, _timeout, _env=None):
             raise subprocess.TimeoutExpired("docker run", 0.1)
 
         def cleanup(_name):
@@ -133,7 +155,7 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
         release = threading.Event()
         removed = []
 
-        def delayed_run(_args, _timeout):
+        def delayed_run(_args, _timeout, _env=None):
             entered.set()
             release.wait(5)
 

@@ -42,17 +42,18 @@ COMMAND = (
 )
 
 
-def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str) -> list[str]:
+def launch_args(name: str, checkout: Path, prompt: str, token: str,
+                session: str) -> tuple[list[str], dict[str, str]]:
+    """The docker argv and the environment values it forwards (`isolation.env_args`)."""
     env = {
         **broker_client.worker_env("claude", token),
         "FLEET_PROMPT": prompt, "FLEET_CLAUDE_MODEL": MODEL, "FLEET_SESSION": session,
         # Nothing but model traffic, which the broker carries, leaves the worker.
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
     }
-    extra = [arg for item in sorted(env.items()) for arg in ("--env", f"{item[0]}={item[1]}")]
     return isolation._hardening_args(name, checkout, network=isolation.WORKER_NETWORK, detached=True) + [
-        *extra, "--entrypoint", "/bin/sh", isolation.IMAGE, "-c", COMMAND,
-    ]
+        *isolation.env_args(env), "--entrypoint", "/bin/sh", isolation.IMAGE, "-c", COMMAND,
+    ], env
 
 
 def start(workspace: str | Path, prompt: str, *, name: str, token: str) -> isolation.Worker:
@@ -62,9 +63,10 @@ def start(workspace: str | Path, prompt: str, *, name: str, token: str) -> isola
         raise RuntimeError(f"candidate workspace does not exist: {checkout}")
     session = str(uuid.uuid4())
     try:
-        isolation._run(launch_args(name, checkout, prompt, token, session), timeout=60)
+        args, values = launch_args(name, checkout, prompt, token, session)
+        isolation._run(args, env=values, timeout=60)
     except subprocess.CalledProcessError as exc:
-        # The argv carries the grant; keep it out of the error.
+        # Keep docker's reply short; the grant is in the environment, not the argv.
         isolation.stop_worker(name)
         raise RuntimeError(f"claude worker {name} failed to start: {(exc.stderr or '')[:200]}") from None
     except BaseException:

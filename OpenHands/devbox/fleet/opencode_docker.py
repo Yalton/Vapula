@@ -27,13 +27,18 @@ class OpenCodeCleanupUnconfirmed(RuntimeError):
         super().__init__(f"OpenCode container {container} cleanup unconfirmed: {reason}")
 
 
-def _docker_command(args: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-    """Bound the CLI and its process group without waiting on inherited pipes."""
+def _docker_command(args: list[str], timeout: float,
+                    env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Bound the CLI and its process group without waiting on inherited pipes.
+
+    *env* adds the values that `isolation.env_args` names on the argv.
+    """
     if timeout <= 0:
         raise subprocess.TimeoutExpired([isolation.DOCKER, args[0]], timeout)
     with tempfile.TemporaryFile(mode="w+t") as stdout, tempfile.TemporaryFile(mode="w+t") as stderr:
         command = [isolation.DOCKER, *args]
-        proc = subprocess.Popen(command, stdout=stdout, stderr=stderr, text=True, start_new_session=True)
+        proc = subprocess.Popen(command, stdout=stdout, stderr=stderr, text=True, start_new_session=True,
+                                env={**os.environ, **env} if env else None)
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -44,8 +49,8 @@ def _docker_command(args: list[str], timeout: float) -> subprocess.CompletedProc
         stderr.seek(0)
         result = subprocess.CompletedProcess(command, proc.returncode, stdout.read(), stderr.read())
         if result.returncode:
-            # `docker run` argv contains the server password and model config.
-            # Keep those out of exception text and persisted launch failures.
+            # `docker run` stderr may echo the model config. Keep it out of
+            # exception text and persisted launch failures.
             safe_stderr = "" if args[0] == "run" else result.stderr[:200]
             raise subprocess.CalledProcessError(result.returncode, [isolation.DOCKER, args[0]],
                                                 stderr=safe_stderr)
@@ -124,12 +129,12 @@ async def start_opencode_worker(
     if not re.fullmatch(r"fleet-(?:opencode|direct|worker)-[a-zA-Z0-9_-]+", name):
         raise ValueError("invalid OpenCode worker name")
     password = secrets.token_urlsafe(32)
+    values = {"OPENCODE_SERVER_PASSWORD": password, "OPENCODE_CONFIG_CONTENT": config_content}
     args = isolation._hardening_args(
         name, checkout, network=network or isolation.WORKER_NETWORK, detached=True
     ) + [
         "--publish", "127.0.0.1::4096",
-        "--env", f"OPENCODE_SERVER_PASSWORD={password}",
-        "--env", f"OPENCODE_CONFIG_CONTENT={config_content}",
+        *isolation.env_args(values),
         "--entrypoint", "opencode",
         image or os.environ.get("FLEET_OPENCODE_IMAGE", isolation.IMAGE),
         "serve", "--hostname", "0.0.0.0", "--port", "4096",
@@ -140,7 +145,8 @@ async def start_opencode_worker(
         # The named container may appear after a cancelled docker run call.
         # Wait for that mutation before deciding whether cleanup is needed.
         try:
-            await _finish_thread(_docker_command, args, max(0, deadline - asyncio.get_running_loop().time()))
+            await _finish_thread(_docker_command, args,
+                                 max(0, deadline - asyncio.get_running_loop().time()), values)
         except subprocess.TimeoutExpired:
             launch_uncertain = True
             raise

@@ -110,8 +110,21 @@ def new_worker_name() -> str:
     return _name("worker")
 
 
-def _run(args: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([DOCKER, *args], text=True, capture_output=True, check=True, **kwargs)
+def _run(args: list[str], *, env: dict[str, str] | None = None,
+         **kwargs) -> subprocess.CompletedProcess[str]:
+    """Run docker; *env* adds the values that `env_args` names on its argv."""
+    return subprocess.run([DOCKER, *args], text=True, capture_output=True, check=True,
+                          env={**os.environ, **env} if env else None, **kwargs)
+
+
+def env_args(values: dict[str, str]) -> list[str]:
+    """`--env NAME` flags that make docker copy *values* from its own environment.
+
+    The values themselves (grants, keys, prompts) must never be on the docker
+    argv, where every local user can read them in the process list; the
+    caller passes the same *values* as the docker process's environment.
+    """
+    return [arg for name in sorted(values) for arg in ("--env", name)]
 
 
 def _hardening_args(name: str, workspace: Path, *, network: str, detached: bool) -> list[str]:
@@ -195,16 +208,19 @@ def _request(endpoint: str, key: str, path: str, method: str = "GET", payload=No
 
 
 def server_launch_args(name: str, checkout: Path, key: str,
-                       env: dict[str, str] | None = None) -> list[str]:
-    """One launch contract for workers and deployment readiness checks."""
-    extra = [arg for item in sorted((env or {}).items()) for arg in ("--env", f"{item[0]}={item[1]}")]
+                       env: dict[str, str] | None = None) -> tuple[list[str], dict[str, str]]:
+    """One launch contract for workers and deployment readiness checks.
+
+    Returns the docker argv and the environment values it forwards (see
+    `env_args`); run it as `_run(args, env=values)`.
+    """
+    values = {**(env or {}), "OH_SESSION_API_KEYS_0": key, "SESSION_API_KEY": key}
     return _hardening_args(name, checkout, network=WORKER_NETWORK, detached=True) + [
-        "--publish", "127.0.0.1::8000",
-        *extra, "--env", f"OH_SESSION_API_KEYS_0={key}", "--env", f"SESSION_API_KEY={key}",
+        "--publish", "127.0.0.1::8000", *env_args(values),
         "--entrypoint", "/bin/sh", IMAGE, "-c",
         "umask 0007; git config --global --add safe.directory /workspace; "
         "exec openhands-agent-server --host 0.0.0.0 --port 8000",
-    ]
+    ], values
 
 
 def start_worker(workspace: str | Path, payload: dict, *, name: str | None = None,
@@ -218,8 +234,8 @@ def start_worker(workspace: str | Path, payload: dict, *, name: str | None = Non
     if not checkout.is_dir():
         raise RuntimeError(f"candidate workspace does not exist: {checkout}")
     name, key = name or _name("worker"), secrets.token_urlsafe(32)
-    args = server_launch_args(name, checkout, key, env)
-    _run(args)
+    args, values = server_launch_args(name, checkout, key, env)
+    _run(args, env=values)
     try:
         endpoint = _endpoint(name)
         deadline = time.monotonic() + WORKER_TIMEOUT_SECONDS

@@ -66,8 +66,11 @@ class StatusTests(unittest.TestCase):
 
 class LaunchTests(unittest.TestCase):
     def test_launch_args_carry_the_grant_and_prompt_only_in_the_environment(self):
-        args = claude_worker.launch_args(WORKER.container, Path("/w"), "fix it", "tok", "sess")
-        envs = dict(arg.split("=", 1) for arg in args[args.index("--env"):] if "=" in arg and not arg.startswith("type="))
+        args, envs = claude_worker.launch_args(WORKER.container, Path("/w"), "fix it", "tok", "sess")
+        self.assertNotIn("tok", args)
+        self.assertNotIn("fix it", args)
+        named = {args[i + 1] for i, arg in enumerate(args) if arg == "--env"}
+        self.assertEqual(named, set(envs))
         self.assertEqual(envs["ANTHROPIC_AUTH_TOKEN"], "tok")
         self.assertEqual(envs["ANTHROPIC_BASE_URL"], "http://172.17.0.1:8790")
         self.assertEqual((envs["FLEET_PROMPT"], envs["FLEET_SESSION"]), ("fix it", "sess"))
