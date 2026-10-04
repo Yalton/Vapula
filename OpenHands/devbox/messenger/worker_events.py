@@ -21,6 +21,9 @@ def fetch_events(worker, since):
     if worker.runtime == isolation.OPENCODE:
         from fleet import opencode_worker
         return opencode_worker.fetch_events(worker, timeout=REQUEST_TIMEOUT)
+    if worker.runtime == isolation.CLAUDE_CODE:
+        from fleet import claude_worker
+        return claude_worker.fetch_events(worker, since, timeout=REQUEST_TIMEOUT)
     items, page = [], None
     for _ in range(PAGE_LIMIT):
         query = {"limit": 100, "sort_order": "TIMESTAMP"}

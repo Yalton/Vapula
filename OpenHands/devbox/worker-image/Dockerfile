@@ -1,4 +1,5 @@
-# Fleet worker image: the agent server plus preinstalled ACP adapters (Claude, Codex, OpenCode).
+# Fleet worker image: the agent server plus preinstalled ACP adapters (Claude, Codex, OpenCode),
+# and the Claude Code CLI, which claude-tier workers run directly (fleet/claude_worker.py).
 # The base image fetches adapters with npx at conversation start, which cannot
 # run in a worker: /home/openhands is a noexec tmpfs. Pin exact versions.
 FROM ghcr.io/openhands/agent-canvas:1.17.0
@@ -12,6 +13,7 @@ RUN rm -f /usr/local/bin/claude-agent-acp /usr/local/bin/codex-acp \
         @agentclientprotocol/claude-agent-acp@0.81.1 \
         @agentclientprotocol/codex-acp@1.13.1 \
         opencode-ai@1.18.29 \
+        @anthropic-ai/claude-code@2.1.289 \
     && npm cache clean --force
 # OpenCode drives the local model over ACP (`opencode acp`). Its provider points
 # at Headroom on docker0, the same endpoint the CodeAct agent used. The npm
