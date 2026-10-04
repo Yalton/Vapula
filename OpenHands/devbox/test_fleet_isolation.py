@@ -29,58 +29,6 @@ class IsolationTests(unittest.TestCase):
         self.assertNotIn(".claude", " ".join(args))
         self.assertNotIn(".codex", " ".join(args))
 
-    @patch("fleet.isolation._run")
-    @patch("fleet.isolation._request")
-    @patch("fleet.isolation._endpoint", return_value="http://127.0.0.1:49123")
-    def test_start_worker_uses_fresh_key_and_fixed_workspace(self, endpoint, request, run):
-        run.return_value.stdout = "container-id\n"
-        request.side_effect = [{}, {"id": "conversation-1"}, {}]
-        with tempfile.TemporaryDirectory() as directory:
-            worker = isolation.start_worker(directory, {"agent_settings": {"agent_kind": "openhands"}})
-        launch = run.call_args.args[0]
-        self.assertIn("--publish", launch)
-        self.assertIn("127.0.0.1::8000", launch)
-        self.assertEqual(run.call_args.kwargs["env"]["OH_SESSION_API_KEYS_0"], worker.key)
-        self.assertEqual(run.call_args.kwargs["env"]["SESSION_API_KEY"], worker.key)
-        self.assertNotIn(worker.key, " ".join(launch))
-        self.assertNotIn("LOCAL_BACKEND_API_KEY", " ".join(launch))
-        self.assertNotIn("--import-modules", " ".join(launch))
-        self.assertNotIn("OH_EXTRA_PYTHON_PATH", " ".join(launch))
-        self.assertEqual(worker.conversation, "conversation-1")
-        created = request.call_args_list[1].args[4]
-        self.assertEqual(created["workspace"]["working_dir"], "/workspace")
-
-    @patch("fleet.isolation._run")
-    @patch("fleet.isolation._request")
-    @patch("fleet.isolation._endpoint", return_value="http://127.0.0.1:49123")
-    def test_launch_sets_the_agent_server_session_key_to_the_handle_key(self, _endpoint, request, run):
-        # The shell entrypoint bypasses the image's LOCAL_BACKEND_API_KEY
-        # mapping; the agent server must receive the key under its own name
-        # or it serves every API unauthenticated.
-        request.side_effect = [{}, {"id": "conversation-1"}, {}]
-        with tempfile.TemporaryDirectory() as directory:
-            worker = isolation.start_worker(directory, {})
-        launch = run.call_args.args[0]
-        named = {launch[i + 1] for i, arg in enumerate(launch) if arg == "--env"}
-        self.assertTrue({"OH_SESSION_API_KEYS_0", "SESSION_API_KEY"} <= named)
-        env = run.call_args.kwargs["env"]
-        self.assertEqual(env["OH_SESSION_API_KEYS_0"], worker.key)
-        self.assertEqual(env["SESSION_API_KEY"], worker.key)
-        self.assertTrue(worker.key)
-        self.assertEqual({call.args[1] for call in request.call_args_list}, {worker.key})
-
-    @patch("fleet.isolation._run")
-    @patch("fleet.isolation._request")
-    @patch("fleet.isolation._endpoint", return_value="http://127.0.0.1:49123")
-    def test_start_worker_uses_the_isolated_worker_network(self, _endpoint, request, run):
-        request.side_effect = [{}, {"id": "conversation-1"}, {}]
-        with tempfile.TemporaryDirectory() as directory:
-            isolation.start_worker(directory, {})
-        launch = run.call_args.args[0]
-        self.assertEqual(launch[launch.index("--network") + 1], isolation.WORKER_NETWORK)
-        self.assertNotIn("bridge", launch)
-        self.assertEqual(launch[launch.index("--publish") + 1], "127.0.0.1::8000")
-
     def test_worker_metadata_round_trips_each_attempt_conversation_key(self):
         worker = isolation.Worker("fleet-worker-1", "http://127.0.0.1:1234", "key", "conversation-1")
         values = isolation.metadata(worker, "ci_conversation_id")
@@ -88,20 +36,43 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(isolation.from_metadata(values, "ci_conversation_id"), worker)
         self.assertIsNone(isolation.from_metadata({}, "ci_conversation_id"))
 
-    @patch("fleet.isolation.worker_status", return_value="finished")
-    def test_terminal_status_normalizes_only_terminal_worker_states(self, status):
-        worker = isolation.Worker("fleet-worker-1", "http://127.0.0.1:1234", "key", "conversation-1")
-        self.assertEqual(isolation.terminal_status(worker), "FINISHED")
-        status.return_value = "running"
-        self.assertIsNone(isolation.terminal_status(worker))
+    def test_legacy_metadata_without_a_runtime_reads_as_an_errored_worker(self):
+        # Beads written while workers ran openhands-agent-server carry no
+        # worker_runtime. Nothing can read such a worker any more, so its
+        # status is ERROR and the controller stops and reconciles it.
+        values = {"worker_container": "fleet-worker-1", "worker_endpoint": "http://127.0.0.1:1234",
+                  "worker_key": "key", "conversation_id": "conversation-1"}
+        worker = isolation.from_metadata(values, "conversation_id")
+        self.assertEqual(worker.runtime, isolation.LEGACY)
+        with patch("fleet.isolation.subprocess.run", side_effect=AssertionError("no API or docker call")):
+            self.assertEqual(isolation.terminal_status(worker), "ERROR")
+        self.assertNotIn("worker_runtime", isolation.metadata(worker, "conversation_id"))
 
-    @patch("fleet.isolation.subprocess.run")
-    @patch("fleet.isolation.worker_status", side_effect=OSError("connection refused"))
-    def test_terminal_status_recovers_stopped_container_when_api_is_unreachable(self, _status, run):
-        run.return_value.stdout = "exited\n"
-        worker = isolation.Worker("fleet-worker-1", "http://127.0.0.1:1234", "key", "conversation-1")
+    def test_an_unknown_runtime_reads_as_an_errored_worker(self):
+        worker = isolation.Worker("fleet-worker-1", "e", "k", "c", "something-new")
         self.assertEqual(isolation.terminal_status(worker), "ERROR")
-        self.assertEqual(run.call_args.args[0][:3], [isolation.DOCKER, "inspect", "--format"])
+
+    def test_terminal_status_reads_each_runtime_through_its_own_module(self):
+        with patch("fleet.opencode_worker.terminal_status", return_value=None) as opencode, \
+                patch("fleet.claude_worker.terminal_status", return_value="FINISHED") as claude:
+            self.assertIsNone(isolation.terminal_status(
+                isolation.Worker("w", "e", "k", "c", isolation.OPENCODE)))
+            self.assertEqual(isolation.terminal_status(
+                isolation.Worker("w", "docker:logs", "none", "c", isolation.CLAUDE_CODE)), "FINISHED")
+        opencode.assert_called_once()
+        claude.assert_called_once()
+
+    def test_runtime_metadata_round_trips(self):
+        worker = isolation.Worker("fleet-worker-1", "http://127.0.0.1:1", "key", "s", isolation.OPENCODE)
+        values = isolation.metadata(worker, "conversation_id")
+        self.assertEqual(values["worker_runtime"], isolation.OPENCODE)
+        self.assertEqual(isolation.from_metadata(values, "conversation_id"), worker)
+
+    def test_the_default_image_is_the_one_deploy_builds(self):
+        source = (Path(__file__).parent / "fleet" / "isolation.py").read_text()
+        self.assertIn('os.environ.get("FLEET_AGENT_IMAGE", "fleet-worker:latest")', source)
+        self.assertIn("docker build -q -t fleet-worker:latest",
+                      (Path(__file__).parent / "deploy.sh").read_text())
 
     @patch("fleet.isolation.subprocess.run")
     def test_verifier_is_networkless_and_receives_a_snapshot(self, run):
@@ -156,21 +127,6 @@ class IsolationTests(unittest.TestCase):
 
     def test_new_worker_names_match_the_broker_pattern(self):
         self.assertRegex(isolation.new_worker_name(), r"^fleet-worker-[0-9a-f]{16}$")
-
-    @patch("fleet.isolation._request")
-    @patch("fleet.isolation._endpoint", return_value="http://127.0.0.1:1")
-    @patch("fleet.isolation._run")
-    def test_start_worker_uses_the_given_name_and_environment(self, run, _endpoint, request):
-        request.side_effect = [{}, {"id": "conv"}, {}]
-        with tempfile.TemporaryDirectory() as directory:
-            worker = isolation.start_worker(directory, {}, name="fleet-worker-0123456789abcdef",
-                                            env={"ANTHROPIC_AUTH_TOKEN": "t"})
-        args = run.call_args.args[0]
-        self.assertEqual(worker.container, "fleet-worker-0123456789abcdef")
-        self.assertEqual(args[args.index("--name") + 1], "fleet-worker-0123456789abcdef")
-        self.assertEqual(args[args.index("ANTHROPIC_AUTH_TOKEN") - 1], "--env")
-        self.assertLess(args.index("ANTHROPIC_AUTH_TOKEN"), args.index(isolation.IMAGE))
-        self.assertEqual(run.call_args.kwargs["env"]["ANTHROPIC_AUTH_TOKEN"], "t")
 
     @patch("fleet.isolation.subprocess.run")
     def test_forwarded_values_reach_docker_through_its_environment_only(self, run):

@@ -78,12 +78,13 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(call.call_args.kwargs["timeout"], broker_client.STATUS_TIMEOUT)
         self.assertGreaterEqual(broker_client.STATUS_TIMEOUT, 8 * 15)
 
-    def test_worker_env_per_provider(self):
+    def test_worker_env_is_for_claude_code_only(self):
         with patch.object(broker_client, "BROKER_URL", "http://172.17.0.1:8790"):
             self.assertEqual(broker_client.worker_env("claude", "t"), {
                 "ANTHROPIC_BASE_URL": "http://172.17.0.1:8790", "ANTHROPIC_AUTH_TOKEN": "t"})
-            self.assertEqual(broker_client.worker_env("codex", "t"), {
-                "OPENAI_BASE_URL": "http://172.17.0.1:8790/v1", "OPENAI_API_KEY": "t", "CODEX_API_KEY": "t"})
+        # Codex takes its grant in its OpenCode configuration instead.
+        with self.assertRaises(ValueError):
+            broker_client.worker_env("codex", "t")
 
 
 if __name__ == "__main__":

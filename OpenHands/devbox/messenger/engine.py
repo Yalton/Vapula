@@ -26,7 +26,6 @@ from messenger.gitea import GiteaError
 from messenger.prompts import bead_prompt, direct_prompt, planning_prompt
 from messenger.store import now
 
-MAX_ITERATIONS = 100
 PLANNER_BUDGET = 200_000  # broker tokens a frontier planner may spend; it only reads and writes one file
 # Either subscription may plan: capacity.decide picks whichever the usage gate allows.
 PLANNER_CONTACT = Contact("planner", "Planner", "frontier", None, ("direct",))
@@ -48,11 +47,9 @@ NO_TESTS_SIGNS = ("discovered zero tests", "Ran 0 tests", "NO TESTS RAN", "Start
 GIT_NETWORK_SIGNS = ("Could not resolve host", "Failed to connect", "Connection refused", "Connection timed out",
                      "Operation timed out", "Connection reset", "unable to access", "RPC failed",
                      "early EOF", "returned error: 50", "remote end hung up")
-TERMINAL = {"FINISHED", "STOPPED", "PAUSED", "ERROR", "FAILED"}
-GONE = "GONE"  # the worker's API is unreachable and Docker no longer runs it
 # attempts.runtime for a worker from fleet.launch, by the worker's own runtime.
 # "opencode" already names Messenger's in-process runtime, hence "opencode-worker".
-ATTEMPT_RUNTIMES = {isolation.AGENT_SERVER: "openhands", isolation.OPENCODE: "opencode-worker",
+ATTEMPT_RUNTIMES = {isolation.LEGACY: "openhands", isolation.OPENCODE: "opencode-worker",
                     isolation.CLAUDE_CODE: "claude-code"}
 WORKER_RUNTIMES = {name: runtime for runtime, name in ATTEMPT_RUNTIMES.items()}
 CLAUDE_QUEUED = "message queued: Claude takes it when its current turn ends"
@@ -447,11 +444,10 @@ class Engine:
                 self.opencode_runtime.start_turn(self.store.attempt(attempt_id), prompt)
             else:
                 claude_state = None
-                if provider == "claude" and launch.claude_code_direct():
+                if provider == "claude":
                     from fleet import claude_worker
                     claude_state = claude_worker.ensure_state_dir(claude_worker.state_dir(workdir))
-                worker, token = launch.start(str(workdir), prompt, provider, used=None,
-                                             max_iterations=MAX_ITERATIONS, settings=settings, name=name,
+                worker, token = launch.start(str(workdir), prompt, provider, settings=settings, name=name,
                                              on_worker=lambda n: self.store.update_attempt(attempt_id, container=n),
                                              claude_state=claude_state)
                 if worker.runtime == isolation.CLAUDE_CODE and token:
@@ -503,7 +499,7 @@ class Engine:
     def worker(self, attempt):
         return isolation.Worker(attempt["container"], attempt["endpoint"], attempt["key"],
                                 attempt["conversation"],
-                                WORKER_RUNTIMES.get(attempt.get("runtime"), isolation.AGENT_SERVER))
+                                WORKER_RUNTIMES.get(attempt.get("runtime"), isolation.LEGACY))
 
     def _stop_attempt(self, attempt):
         if attempt["runtime"] == "opencode":
@@ -584,7 +580,7 @@ class Engine:
                            [m["text"] for m in self.store.pending_messages(thread["id"])],
                 existing_work=self._existing_work(thread))
             budget = min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), PLANNER_BUDGET)
-            worker, _ = launch.start(str(workdir), prompt, planner, used=None, max_iterations=MAX_ITERATIONS,
+            worker, _ = launch.start(str(workdir), prompt, planner,
                                      settings=dict(settings, broker_budget=budget), name=name,
                                      on_worker=lambda n: self.store.update_attempt(attempt_id, container=n))
         except Exception as exc:  # noqa: BLE001 - a planner that cannot start means one bead
@@ -617,12 +613,11 @@ class Engine:
         status = self._worker_outcome(self.worker(attempt))
         if not status:
             return  # still planning; owner messages stay pending for the beads
-        if status != GONE:
-            self._cache_final_events(thread, attempt)
+        self._cache_final_events(thread, attempt)
         launch.stop_and_revoke(attempt["container"])
         isolation.reclaim_candidate(attempt["workspace"])
         self.store.update_attempt(attempt["id"], status=status, finished_at=now())
-        if status in {"FINISHED", GONE}:
+        if status == "FINISHED":
             beads, note = plan.read_plan(attempt["workspace"])
             note = note or (f"the planner wrote no {plan.PLAN_FILE}" if beads is None else "")
         else:
@@ -671,22 +666,13 @@ class Engine:
         self.store.set_state(thread["id"], "queued", "restarted before launch")
 
     def _worker_outcome(self, worker):
-        """The worker's terminal status, GONE, or None while it still runs.
+        """The worker's terminal status, or None while it still runs.
 
-        Only an unreachable API with Docker reporting the container exited or
-        missing means "gone" (a host or messenger restart): its checkout is
-        finalized like a finished one. A status the API reports is believed.
-        OpenCode and Claude Code workers report through fleet's own readers,
-        which never need agent-server.
+        OpenCode and Claude Code workers report through fleet's own readers;
+        a LEGACY (agent-server) worker reads as ERROR, so its attempt fails
+        and the thread retries on a current runtime.
         """
-        if worker.runtime != isolation.AGENT_SERVER:
-            return isolation.terminal_status(worker)
-        try:
-            status = isolation.worker_status(worker).upper()
-        except (OSError, RuntimeError):
-            state = isolation.container_state(worker.container)
-            return GONE if state in {"", "exited", "dead"} else None
-        return status if status in TERMINAL else None
+        return isolation.terminal_status(worker)
 
     def _deliver_pending(self, thread, attempt):
         """Send the owner's queued messages to the live worker, oldest first."""
@@ -735,13 +721,13 @@ class Engine:
             return  # An accepted turn still needs its durable delivery mark.
         if status == "FINISHED" and attempt["runtime"] == "claude-code" and self._resume_claude(thread, attempt):
             return
-        if status != GONE and attempt["runtime"] != "opencode":
+        if attempt["runtime"] != "opencode":
             self._cache_final_events(thread, attempt)
         # StopFailed propagates to step(): an unquiesced checkout is never imported.
         self._stop_attempt(attempt)
         isolation.reclaim_candidate(attempt["workspace"])
         self.store.update_attempt(attempt["id"], status=status, finished_at=now())
-        if status not in {"FINISHED", GONE}:
+        if status != "FINISHED":
             return self._fail_attempt(thread, self.store.attempt(attempt["id"]), f"the agent ended {status}")
         self.store.set_state(thread["id"], "publishing")
 

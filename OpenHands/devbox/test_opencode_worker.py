@@ -131,56 +131,37 @@ class StartTests(unittest.TestCase):
                 opencode_worker.start("/w", "fix it", name=WORKER.container)
         docker.stop.assert_awaited_once()
 
-    def test_launch_uses_opencode_for_local_only_when_selected(self):
-        with patch.object(opencode_worker, "start", return_value=WORKER) as start, \
-             patch("fleet.isolation.start_worker") as agent_server, \
-             patch.dict("os.environ", {"FLEET_OPENCODE_TIERS": "local"}):
-            got, token = launch.start("/w", "p", "local", used=None, max_iterations=5,
-                                      settings={}, name=WORKER.container)
+    def test_launch_runs_local_on_opencode(self):
+        with patch.object(opencode_worker, "start", return_value=WORKER) as start:
+            got, token = launch.start("/w", "p", "local", settings={}, name=WORKER.container)
         self.assertEqual((got, token), (WORKER, ""))
         start.assert_called_once_with("/w", "p", name=WORKER.container)
-        agent_server.assert_not_called()
-        with patch.object(opencode_worker, "start") as start, \
-             patch("fleet.isolation.start_worker", return_value=WORKER), \
-             patch.dict("os.environ", {"FLEET_OPENCODE_TIERS": "codex"}):
-            launch.start("/w", "p", "local", used=None, max_iterations=5,
-                         settings={}, name=WORKER.container)
-        start.assert_not_called()
-
 
     def test_codex_on_opencode_gets_a_grant_and_passes_it_as_the_key(self):
         settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
         with patch("fleet.broker_client.register", return_value="tok") as register, \
-             patch.object(opencode_worker, "start", return_value=WORKER) as start, \
-             patch("fleet.isolation.start_worker") as agent_server, \
-             patch.dict("os.environ", {"FLEET_OPENCODE_TIERS": "local,codex"}):
-            got, token = launch.start("/w", "p", "codex", used={}, max_iterations=5,
-                                      settings=settings, name=WORKER.container)
+             patch.object(opencode_worker, "start", return_value=WORKER) as start:
+            got, token = launch.start("/w", "p", "codex", settings=settings, name=WORKER.container)
         register.assert_called_once_with(WORKER.container, "codex", 10, 60)
         start.assert_called_once_with("/w", "p", name=WORKER.container, provider="codex", token="tok")
-        agent_server.assert_not_called()
         self.assertEqual((got, token), (WORKER, "tok"))
 
     def test_a_failed_codex_opencode_launch_revokes_and_redacts(self):
         settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
         with patch("fleet.broker_client.register", return_value="secret-tok"), \
              patch("fleet.broker_client.revoke") as revoke, \
-             patch.object(opencode_worker, "start", side_effect=RuntimeError("config secret-tok")), \
-             patch.dict("os.environ", {"FLEET_OPENCODE_TIERS": "codex"}):
+             patch.object(opencode_worker, "start", side_effect=RuntimeError("config secret-tok")):
             with self.assertRaises(RuntimeError) as caught:
-                launch.start("/w", "p", "codex", used={}, max_iterations=5,
-                             settings=settings, name=WORKER.container)
+                launch.start("/w", "p", "codex", settings=settings, name=WORKER.container)
         revoke.assert_called_once_with(WORKER.container)
         self.assertNotIn("secret-tok", str(caught.exception))
 
-    def test_claude_stays_on_agent_server_even_if_listed(self):
+    def test_claude_never_runs_on_opencode(self):
         settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
         with patch("fleet.broker_client.register", return_value="tok"), \
              patch.object(opencode_worker, "start") as start, \
-             patch("fleet.isolation.start_worker", return_value=WORKER), \
-             patch.dict("os.environ", {"FLEET_OPENCODE_TIERS": "local"}):
-            launch.start("/w", "p", "claude", used={}, max_iterations=5,
-                         settings=settings, name=WORKER.container)
+             patch("fleet.claude_worker.start", return_value=WORKER):
+            launch.start("/w", "p", "claude", settings=settings, name=WORKER.container)
         start.assert_not_called()
 
 
@@ -242,7 +223,7 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(values["worker_runtime"], "opencode")
         self.assertEqual(isolation.from_metadata(values, "conversation_id"), WORKER)
 
-    def test_agent_server_metadata_is_unchanged(self):
+    def test_legacy_metadata_is_unchanged(self):
         worker = isolation.Worker("fleet-worker-a", "http://e", "k", "c")
         values = isolation.metadata(worker, "conversation_id")
         self.assertNotIn("worker_runtime", values)

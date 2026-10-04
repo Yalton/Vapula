@@ -9,11 +9,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
+from fleet import isolation
 from fleet.isolation import Worker
 from messenger import worker_events
 from messenger.store import Store
 
-W = Worker("fleet-direct-a", "http://w", "k", "conv")
+W = Worker("fleet-direct-a", "http://w", "k", "conv", isolation.OPENCODE)
 
 
 class WorkerEventsTests(unittest.TestCase):
@@ -25,25 +26,24 @@ class WorkerEventsTests(unittest.TestCase):
     def tearDown(self):
         self.dir.cleanup()
 
-    def test_fetch_follows_pages_and_passes_since(self):
-        pages = [{"items": [{"id": "a"}], "next_page_id": "p2"}, {"items": [{"id": "b"}]}]
-        with patch("fleet.isolation._request", side_effect=pages) as req:
-            got = worker_events.fetch_events(W, "2026-10-02T00:00:00")
-        self.assertEqual([e["id"] for e in got], ["a", "b"])
-        first, second = req.call_args_list[0].args[2], req.call_args_list[1].args[2]
-        self.assertIn("timestamp__gte=2026-10-02T00%3A00%3A00", first)
-        self.assertIn("page_id=p2", second)
+    def test_a_legacy_worker_has_no_events_to_read(self):
+        legacy = Worker("fleet-direct-l", "http://l", "k", "c")
+        with patch("fleet.opencode_worker.fetch_events") as opencode, \
+             patch("fleet.claude_worker.fetch_events") as claude:
+            self.assertEqual(worker_events.fetch_events(legacy, None), [])
+        opencode.assert_not_called()
+        claude.assert_not_called()
 
     def test_poll_caches_new_events_and_survives_a_bad_worker(self):
-        bad = Worker("fleet-direct-b", "http://bad", "k", "c")
+        bad = Worker("fleet-direct-b", "http://bad", "k", "c", isolation.OPENCODE)
         other = self.store.create_direct("local", "o/r", "y")
 
-        def fake(endpoint, key, path, *a, **k):
-            if endpoint == "http://bad":
+        def fake(worker, **_kwargs):
+            if worker.endpoint == "http://bad":
                 raise RuntimeError("down")
-            return {"items": [{"id": "e1", "timestamp": "t1"}]}
+            return [{"id": "e1", "timestamp": "t1"}]
 
-        with patch("fleet.isolation._request", side_effect=fake):
+        with patch("fleet.opencode_worker.fetch_events", side_effect=fake):
             self.assertEqual(worker_events.poll_once(self.store, [(other, bad, 0), (self.tid, W, 2)]), 1)
             self.assertEqual(worker_events.poll_once(self.store, [(self.tid, W, 2)]), 0)
         self.assertEqual([(r["event"]["id"], r["bead_seq"]) for r in self.store.events(self.tid)], [("e1", 2)])
@@ -61,12 +61,6 @@ class WorkerEventsTests(unittest.TestCase):
                 self.store, [(self.tid, W, 2)], series_by_thread={self.tid: captured_series}), 1)
         self.assertEqual(self.store.events(self.tid)[0]["series"], 0)
 
-    def test_send_message_posts_user_text_and_tolerates_429(self):
-        with patch("fleet.isolation._request") as req:
-            worker_events.send_message(W, "use pytest")
-        args = req.call_args.args
-        self.assertEqual(args[2:4], ("/api/conversations/conv/events", "POST"))
-        self.assertEqual(args[4]["content"][0]["text"], "use pytest")
-        self.assertTrue(args[4]["run"])
-        with patch("fleet.isolation._request", side_effect=RuntimeError("POST x -> 429: busy")):
-            worker_events.send_message(W, "again")  # saved by the server; no raise
+    def test_a_legacy_worker_refuses_a_message(self):
+        with self.assertRaises(RuntimeError):
+            worker_events.send_message(Worker("fleet-direct-l", "http://l", "k", "c"), "use pytest")

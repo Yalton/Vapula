@@ -12,47 +12,43 @@ from fleet import isolation, launch
 
 
 class LaunchTests(unittest.TestCase):
-    def test_local_payload_uses_opencode_on_the_local_model(self):
-        payload = launch.worker_payload("do it", "local", None, 100)
-        settings = payload["agent_settings"]
-        self.assertEqual((settings["agent_kind"], settings["acp_server"]), ("acp", "opencode"))
-        self.assertEqual(settings["acp_command"], ["opencode", "acp"])
-        self.assertEqual(settings["acp_model"], launch.OPENCODE_MODEL)
-        self.assertEqual(payload["initial_message"]["content"][0]["text"], "do it")
-
     def test_frontier_must_be_resolved_first(self):
-        with self.assertRaises(RuntimeError):
-            launch.worker_payload("x", "frontier", None, 10)
-
-    def test_local_start_mints_no_grant(self):
-        worker = isolation.Worker("fleet-direct-0123456789abcdef", "http://e", "k", "c")
-        with patch("fleet.isolation.start_worker", return_value=worker) as start, \
-             patch("fleet.broker_client.register") as register:
-            got, token = launch.start("/w", "p", "local", used=None, max_iterations=5,
-                                      settings={}, name=worker.container)
+        with patch("fleet.broker_client.register") as register:
+            with self.assertRaises(RuntimeError):
+                launch.start("/w", "x", "frontier", settings={}, name="fleet-direct-0123456789abcdef")
         register.assert_not_called()
-        self.assertEqual((got, token), (worker, ""))
-        self.assertEqual(start.call_args.kwargs["name"], worker.container)
 
-    def test_claude_start_passes_broker_env_and_returns_token(self):
-        worker = isolation.Worker("fleet-direct-0123456789abcdef", "http://e", "k", "c")
+    def test_local_start_mints_no_grant_and_runs_opencode(self):
+        worker = isolation.Worker("fleet-direct-0123456789abcdef", "http://e", "k", "c", isolation.OPENCODE)
+        for tier in ("local", "nonsense"):
+            with self.subTest(tier=tier), \
+                 patch("fleet.opencode_worker.start", return_value=worker) as start, \
+                 patch("fleet.broker_client.register") as register:
+                got, token = launch.start("/w", "p", tier, settings={}, name=worker.container)
+            register.assert_not_called()
+            self.assertEqual((got, token), (worker, ""))
+            start.assert_called_once_with("/w", "p", name=worker.container)
+
+    def test_claude_start_runs_claude_code_with_its_grant(self):
+        worker = isolation.Worker("fleet-direct-0123456789abcdef", "docker:logs", "none", "c",
+                                  isolation.CLAUDE_CODE)
         settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
         with patch("fleet.broker_client.register", return_value="tok") as register, \
-             patch("fleet.isolation.start_worker", return_value=worker) as start:
-            got, token = launch.start("/w", "p", "claude", used={}, max_iterations=5,
-                                      settings=settings, name=worker.container)
+             patch("fleet.claude_worker.start", return_value=worker) as start, \
+             patch("fleet.opencode_worker.start") as opencode:
+            got, token = launch.start("/w", "p", "claude", settings=settings, name=worker.container)
         register.assert_called_once_with(worker.container, "claude", 10, 60)
-        self.assertEqual(start.call_args.kwargs["env"]["ANTHROPIC_AUTH_TOKEN"], "tok")
-        self.assertEqual(token, "tok")
+        start.assert_called_once_with("/w", "p", name=worker.container, token="tok")
+        opencode.assert_not_called()
+        self.assertEqual((got, token), (worker, "tok"))
 
     def test_failed_start_revokes_and_redacts_token(self):
         settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
         with patch("fleet.broker_client.register", return_value="secret-tok"), \
              patch("fleet.broker_client.revoke") as revoke, \
-             patch("fleet.isolation.start_worker", side_effect=RuntimeError("argv secret-tok")):
+             patch("fleet.opencode_worker.start", side_effect=RuntimeError("argv secret-tok")):
             with self.assertRaises(RuntimeError) as caught:
-                launch.start("/w", "p", "codex", used={}, max_iterations=5,
-                             settings=settings, name="fleet-direct-0123456789abcdef")
+                launch.start("/w", "p", "codex", settings=settings, name="fleet-direct-0123456789abcdef")
         revoke.assert_called_once_with("fleet-direct-0123456789abcdef")
         self.assertNotIn("secret-tok", str(caught.exception))
 

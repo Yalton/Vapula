@@ -16,7 +16,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import call, patch
+from contextlib import contextmanager
+from unittest.mock import MagicMock, call, patch
 
 
 # The scanner imports the `fleet` package that sits beside it. importlib does
@@ -53,6 +54,18 @@ def worker_metadata(conversation_key="conversation_id", conversation="worker-1")
         "worker_key": "test-key",
         conversation_key: conversation,
     }
+
+
+@contextmanager
+def worker_start(**kwargs):
+    """One mock for both worker runtimes' start: the scanner's container launch.
+
+    Local and codex workers start through fleet.opencode_worker, claude
+    workers through fleet.claude_worker; both take (workdir, prompt, name=...).
+    """
+    mock = MagicMock(**kwargs)
+    with patch("fleet.opencode_worker.start", mock), patch("fleet.claude_worker.start", mock):
+        yield mock
 
 
 def worker(conversation="worker-1"):
@@ -166,32 +179,25 @@ class CiFixPromptTests(unittest.TestCase):
     def test_ci_fix_includes_gitea_status_schema_failures_and_selected_tier(self):
         status = {"statuses": [{"status": "failure", "context": "ci / unit", "target_url": "https://ci/log"}]}
         with patch.object(scan, "prepare_worker_workspace", return_value=(Path("/w"), "base")), \
-                patch.object(scan.isolation, "start_worker", return_value=worker("conversation-1")) as start:
+                worker_start(return_value=worker("conversation-1")) as start:
             scan.spawn_ci_fix("acme/widget", pull(7), status, "openhands-bot", "token", False,
                               tier="local-coder", attempt=2)
-        body = start.call_args.args[1]
-        self.assertIn("ci / unit", body["initial_message"]["content"][0]["text"])
-        self.assertIn("https://ci/log", body["initial_message"]["content"][0]["text"])
-        self.assertEqual(body["agent_settings"]["acp_model"], scan.launch.OPENCODE_MODEL)
-
-    def test_ci_fix_uses_the_bounded_remediation_iteration_allowance(self):
-        status = {"statuses": [{"state": "failure", "context": "ci / unit", "target_url": "https://ci/log"}]}
-        with patch.object(scan, "prepare_worker_workspace", return_value=(Path("/w"), "base")), \
-                patch.object(scan.isolation, "start_worker", return_value=worker("conversation-1")) as start:
-            scan.spawn_ci_fix("acme/widget", pull(7), status, "openhands-bot", "token", False)
-        self.assertEqual(start.call_args.args[1]["max_iterations"], scan.CI_FIX_MAX_ITERATIONS)
+        prompt = start.call_args.args[1]
+        self.assertIn("ci / unit", prompt)
+        self.assertIn("https://ci/log", prompt)
+        self.assertNotIn("provider", start.call_args.kwargs)  # local-coder runs the local model
 
     def test_ci_workspace_starts_at_the_failing_pr_head_sha(self):
         pr = pull(7, head_sha="pr-head-sha")
         status = {"statuses": [{"state": "failure"}]}
         with patch.object(scan, "prepare_worker_workspace", return_value=(Path("/w"), "base")) as prepare, \
-                patch.object(scan.isolation, "start_worker", return_value=worker("conversation-1")):
+                worker_start(return_value=worker("conversation-1")):
             scan.spawn_ci_fix("acme/widget", pr, status, "bot", "token", False)
         self.assertEqual(prepare.call_args.args[-1], "pr-head-sha")
 
     def test_dry_run_does_not_create_a_conversation(self):
         status = {"statuses": [{"state": "failure", "context": "ci / unit", "target_url": "https://ci/log"}]}
-        with patch.object(scan.isolation, "start_worker") as start:
+        with worker_start() as start:
             result = scan.spawn_ci_fix("acme/widget", pull(7), status, "openhands-bot", "token", True)
         self.assertIsNone(result)
         start.assert_not_called()
@@ -921,23 +927,39 @@ class EscalationTests(unittest.TestCase):
         set_labels.assert_not_called()
 
 
-class AgentSettingsTests(unittest.TestCase):
-    def test_the_local_tier_uses_opencode(self):
-        settings = scan.agent_settings("local")
+class TierRuntimeTests(unittest.TestCase):
+    SETTINGS = {"broker_budget": 1000, "broker_deadline_seconds": 60}
 
-        self.assertEqual(settings["agent_kind"], "acp")
-        self.assertEqual(settings["acp_server"], "opencode")
-        self.assertEqual(settings["acp_model"], scan.launch.OPENCODE_MODEL)
+    def _launch(self, tier):
+        from fleet import claude_worker, opencode_worker
+        with patch.object(scan.broker_client, "register", return_value="grant-token"), \
+                patch.object(opencode_worker, "start", return_value=worker()) as opencode, \
+                patch.object(claude_worker, "start", return_value=worker()) as claude:
+            scan.start_isolated("/w", "prompt", tier, self.SETTINGS)
+        return opencode, claude
 
-    def test_the_claude_tier_uses_the_acp_agent(self):
-        settings = scan.agent_settings("claude")
+    def test_the_local_tier_runs_opencode_on_the_local_model(self):
+        opencode, claude = self._launch("local")
+        self.assertEqual(opencode.call_args.kwargs, {"name": opencode.call_args.kwargs["name"]})
+        claude.assert_not_called()
 
-        self.assertEqual(settings["agent_kind"], "acp")
-        self.assertEqual(settings["acp_server"], "claude-code")
-        self.assertEqual(settings["acp_model"], "opus")
+    def test_the_claude_tier_runs_claude_code(self):
+        opencode, claude = self._launch("claude")
+        self.assertEqual(claude.call_args.kwargs["token"], "grant-token")
+        opencode.assert_not_called()
+
+    def test_the_codex_tier_runs_opencode_through_the_broker(self):
+        opencode, claude = self._launch("codex")
+        self.assertEqual((opencode.call_args.kwargs["provider"], opencode.call_args.kwargs["token"]),
+                         ("codex", "grant-token"))
+        claude.assert_not_called()
 
     def test_an_unknown_tier_falls_back_to_local_rather_than_spending(self):
-        self.assertEqual(scan.agent_settings("nonsense"), scan.agent_settings("local"))
+        with patch.object(scan.broker_client, "register") as register:
+            opencode, claude = self._launch("nonsense")
+        register.assert_not_called()
+        self.assertNotIn("provider", opencode.call_args.kwargs)
+        claude.assert_not_called()
 
 
 class ReviewPullTests(unittest.TestCase):
@@ -1018,22 +1040,11 @@ class FrontierRoutingTests(unittest.TestCase):
         self.assertIn("tier:frontier", seen["exclude"])
 
     def test_frontier_resolves_to_the_provider_with_more_headroom(self):
-        settings = scan.agent_settings("frontier", {"claude": 70.0, "codex": 5.0})
+        self.assertEqual(scan.usage.choose_provider({"claude": 70.0, "codex": 5.0}), "codex")
 
-        self.assertEqual(settings["agent_kind"], "acp")
-        self.assertEqual(settings["acp_server"], "codex")
-
-    def test_a_pinned_tier_ignores_the_other_provider(self):
-        settings = scan.agent_settings("claude", {"claude": 10.0, "codex": 1.0})
-
-        self.assertEqual(settings["acp_server"], "claude-code")
-
-    def test_frontier_with_no_capacity_falls_back_to_local_rather_than_spending(self):
-        """dispatch excludes these before claiming, so this is belt-and-braces:
-        if one is somehow claimed anyway it must not pick a spent provider."""
-        settings = scan.agent_settings("frontier", {"claude": 99.0, "codex": 99.0})
-
-        self.assertEqual(settings, scan.agent_settings("local"))
+    def test_frontier_with_no_capacity_resolves_to_no_provider(self):
+        """dispatch excludes these before claiming; a spent window picks nothing."""
+        self.assertIsNone(scan.usage.choose_provider({"claude": 99.0, "codex": 99.0}))
 
     def test_escalation_targets_frontier_rather_than_a_named_provider(self):
         bead = {"id": "fleet-1", "labels": ["tier:local"],
@@ -1112,27 +1123,24 @@ class UnclaimableDiagnosticTests(unittest.TestCase):
         self.assertNotIn("ready but not claimable", " ".join(printed))
 
 
-class AcpProxyTests(unittest.TestCase):
-    """ACP adapters otherwise talk straight to the vendor with a real login.
-    A frontier worker is pointed at the broker, which holds the login and
-    meters every request."""
+class BrokerGrantRoutingTests(unittest.TestCase):
+    """A frontier worker holds only its broker grant, which the broker swaps
+    for the real login on the host while metering every request."""
 
     SETTINGS = {"broker_budget": 1000, "broker_deadline_seconds": 60}
 
-    def _env(self, tier):
+    def _token(self, tier):
         with patch.object(scan.broker_client, "register", return_value="grant-token"), \
-                patch.object(scan.isolation, "start_worker", return_value=worker()) as start:
-            scan.start_isolated("/w", "prompt", tier, {}, 10, self.SETTINGS)
-        return start.call_args.kwargs.get("env")
+                worker_start(return_value=worker()) as start:
+            scan.start_isolated("/w", "prompt", tier, self.SETTINGS)
+        return start.call_args.kwargs.get("token")
 
-    def test_claude_traffic_is_pointed_at_the_broker(self):
-        self.assertEqual(self._env("claude")["ANTHROPIC_BASE_URL"], scan.broker_client.BROKER_URL)
+    def test_claude_and_codex_workers_get_the_grant(self):
+        self.assertEqual(self._token("claude"), "grant-token")
+        self.assertEqual(self._token("codex"), "grant-token")
 
-    def test_codex_traffic_is_pointed_at_the_brokers_openai_endpoint(self):
-        self.assertEqual(self._env("codex")["OPENAI_BASE_URL"], scan.broker_client.BROKER_URL + "/v1")
-
-    def test_the_local_tier_adds_nothing(self):
-        self.assertIsNone(self._env("local"))
+    def test_the_local_tier_gets_no_grant(self):
+        self.assertIsNone(self._token("local"))
 
 
 class KnownReposTests(unittest.TestCase):
@@ -1151,22 +1159,16 @@ class KnownReposTests(unittest.TestCase):
 
 
 class LocalTierModelTests(unittest.TestCase):
-    def test_the_local_tier_uses_nemotron(self):
-        self.assertEqual(scan.agent_settings("local")["acp_model"], scan.launch.OPENCODE_MODEL)
-
     def test_public_tier_set_is_local_and_frontier(self):
         self.assertEqual(set(scan.project.DEFAULTS["ladder"]), {"local", "frontier"})
 
-    def test_spent_frontier_falls_back_to_the_local_harness(self):
-        self.assertEqual(scan.agent_settings("frontier"), scan.agent_settings("local"))
-
     def test_a_local_tier_needs_no_broker_grant(self):
         with patch.object(scan.broker_client, "register") as register, \
-                patch.object(scan.isolation, "start_worker", return_value=worker()) as start:
-            scan.start_isolated("/w", "prompt", "local", {}, 10,
+                worker_start(return_value=worker()) as start:
+            scan.start_isolated("/w", "prompt", "local",
                                 {"broker_budget": 1000, "broker_deadline_seconds": 60})
         register.assert_not_called()
-        self.assertNotIn("env", start.call_args.kwargs)
+        self.assertNotIn("token", start.call_args.kwargs)
 
     def test_local_tiers_are_never_excluded_for_lack_of_usage(self):
         excluded = scan.usage.unavailable_tiers({"claude": 99.0, "codex": 99.0})
@@ -1720,7 +1722,7 @@ class RetainedCandidateRepairRegressionTests(unittest.TestCase):
             bead["metadata"].update(fields)
         with patch.object(scan, "project_settings", return_value={"verify_command": "python -m unittest"}), \
              patch.object(scan, "gitea", return_value={"title": "Repair me", "body": ""}), \
-             patch.object(scan.isolation, "start_worker", return_value=worker("repair-1")) as start, \
+             worker_start(return_value=worker("repair-1")) as start, \
              patch.object(scan.beads, "set_metadata", side_effect=persist):
             scan.repair_retained_candidate(bead, "token")
             scan.repair_retained_candidate(bead, "token")
@@ -1845,64 +1847,62 @@ class BrokerLaunchTests(unittest.TestCase):
     VIEW = {"repo": "o/r", "issue": 4, "title": "t", "bead": "fleet-4", "attempt": "normal"}
 
     def test_launch_records_the_worker_for_the_fleet_view(self):
-        with patch.object(scan.isolation, "start_worker", return_value=worker()), \
+        with worker_start(return_value=worker()), \
                 patch.object(scan.view_registry, "record") as record:
-            scan.start_isolated("/w", "prompt", "local", {}, 10, self.SETTINGS, view=self.VIEW)
+            scan.start_isolated("/w", "prompt", "local", self.SETTINGS, view=self.VIEW)
         record.assert_called_once_with(worker(), tier="local", broker_token="", **self.VIEW)
 
     def test_frontier_launch_gives_the_view_its_token_for_redaction_only(self):
         with patch.object(scan.isolation, "new_worker_name", return_value="fleet-worker-0123456789abcdef"), \
                 patch.object(scan.broker_client, "register", return_value="grant-token"), \
-                patch.object(scan.isolation, "start_worker", return_value=worker()), \
+                worker_start(return_value=worker()), \
                 patch.object(scan.beads, "set_metadata") as metadata, \
                 patch("builtins.print") as printed, \
                 patch.object(scan.view_registry, "record") as record:
-            scan.start_isolated("/w", "prompt", "claude", {}, 10, self.SETTINGS, view=self.VIEW)
+            scan.start_isolated("/w", "prompt", "claude", self.SETTINGS, view=self.VIEW)
         self.assertEqual(record.call_args.kwargs["broker_token"], "grant-token")
         self.assertNotIn("grant-token", str(metadata.call_args_list) + str(printed.call_args_list))
 
     def test_a_registry_failure_never_fails_the_launch(self):
-        with patch.object(scan.isolation, "start_worker", return_value=worker()), \
+        with worker_start(return_value=worker()), \
                 patch.object(scan.view_registry, "record", side_effect=OSError("disk full")), \
                 patch("builtins.print"):
-            self.assertEqual(scan.start_isolated("/w", "prompt", "local", {}, 10, self.SETTINGS,
+            self.assertEqual(scan.start_isolated("/w", "prompt", "local", self.SETTINGS,
                                                  view=self.VIEW), worker())
 
     def test_no_view_records_nothing(self):
-        with patch.object(scan.isolation, "start_worker", return_value=worker()), \
+        with worker_start(return_value=worker()), \
                 patch.object(scan.view_registry, "record") as record:
-            scan.start_isolated("/w", "prompt", "local", {}, 10, self.SETTINGS)
+            scan.start_isolated("/w", "prompt", "local", self.SETTINGS)
         record.assert_not_called()
 
     def test_local_tiers_launch_without_the_broker(self):
         with patch.object(scan.broker_client, "register") as register, \
-                patch.object(scan.isolation, "start_worker", return_value=worker()) as start:
-            scan.start_isolated("/w", "prompt", "local", {}, 10, self.SETTINGS)
+                worker_start(return_value=worker()) as start:
+            scan.start_isolated("/w", "prompt", "local", self.SETTINGS)
         register.assert_not_called()
-        self.assertNotIn("env", start.call_args.kwargs)
+        self.assertNotIn("token", start.call_args.kwargs)
 
     def test_claude_worker_gets_only_a_broker_grant(self):
         with patch.object(scan.isolation, "new_worker_name", return_value="fleet-worker-0123456789abcdef"), \
                 patch.object(scan.broker_client, "register", return_value="grant-token") as register, \
-                patch.object(scan.isolation, "start_worker", return_value=worker()) as start, \
+                worker_start(return_value=worker()) as start, \
                 patch.object(scan.beads, "set_metadata") as metadata, \
                 patch("builtins.print") as printed:
-            scan.start_isolated("/w", "prompt", "claude", {}, 10, self.SETTINGS)
+            scan.start_isolated("/w", "prompt", "claude", self.SETTINGS)
         # The worker token goes to the container only: never to Beads or output.
         self.assertNotIn("grant-token", str(metadata.call_args_list) + str(printed.call_args_list))
         register.assert_called_once_with("fleet-worker-0123456789abcdef", "claude", 1000, 60)
         self.assertEqual(start.call_args.kwargs["name"], "fleet-worker-0123456789abcdef")
-        self.assertEqual(start.call_args.kwargs["env"]["ANTHROPIC_AUTH_TOKEN"], "grant-token")
-        body = start.call_args.args[1]
-        self.assertEqual(body["agent_settings"]["acp_command"], ["claude-agent-acp"])
+        self.assertEqual(start.call_args.kwargs["token"], "grant-token")
 
     def test_failed_launch_revokes_its_grant(self):
         with patch.object(scan.isolation, "new_worker_name", return_value="fleet-worker-0123456789abcdef"), \
                 patch.object(scan.broker_client, "register", return_value="grant-token"), \
                 patch.object(scan.broker_client, "revoke") as revoke, \
-                patch.object(scan.isolation, "start_worker", side_effect=RuntimeError("boom")):
+                worker_start(side_effect=RuntimeError("boom")):
             with self.assertRaises(RuntimeError):
-                scan.start_isolated("/w", "prompt", "codex", {}, 10, self.SETTINGS)
+                scan.start_isolated("/w", "prompt", "codex", self.SETTINGS)
         revoke.assert_called_once_with("fleet-worker-0123456789abcdef")
 
     def test_a_failed_docker_run_never_reveals_the_grant_token(self):
@@ -1912,9 +1912,9 @@ class BrokerLaunchTests(unittest.TestCase):
         with patch.object(scan.isolation, "new_worker_name", return_value="fleet-worker-0123456789abcdef"), \
                 patch.object(scan.broker_client, "register", return_value="grant-token"), \
                 patch.object(scan.broker_client, "revoke") as revoke, \
-                patch.object(scan.isolation, "start_worker", side_effect=failure):
+                worker_start(side_effect=failure):
             with self.assertRaises(RuntimeError) as raised:
-                scan.start_isolated("/w", "prompt", "claude", {}, 10, self.SETTINGS)
+                scan.start_isolated("/w", "prompt", "claude", self.SETTINGS)
         self.assertNotIn("grant-token", str(raised.exception))
         self.assertIn("[redacted]", str(raised.exception))
         revoke.assert_called_once_with("fleet-worker-0123456789abcdef")
@@ -1922,19 +1922,20 @@ class BrokerLaunchTests(unittest.TestCase):
     def test_broker_down_fails_the_frontier_launch_closed(self):
         with patch.object(scan.broker_client, "register",
                           side_effect=scan.broker_client.BrokerUnavailable("no socket")), \
-                patch.object(scan.isolation, "start_worker") as start:
+                worker_start() as start:
             with self.assertRaises(scan.broker_client.BrokerUnavailable):
-                scan.start_isolated("/w", "prompt", "claude", {}, 10, self.SETTINGS)
+                scan.start_isolated("/w", "prompt", "claude", self.SETTINGS)
         start.assert_not_called()
 
     def test_codex_runs_the_chatgpt_plan_model(self):
-        settings = scan.agent_settings("codex")
-        self.assertEqual(settings["acp_model"], "gpt-5.6-terra")
-        self.assertEqual(settings["acp_command"], ["codex-acp"])
+        self.assertEqual(scan.launch.CODEX_MODEL, "gpt-5.6-terra")
 
     def test_unresolved_frontier_is_still_refused(self):
-        with self.assertRaises(RuntimeError):
-            scan.isolated_worker_payload("prompt", "frontier", {}, 10)
+        with patch.object(scan.broker_client, "register") as register, worker_start() as start:
+            with self.assertRaises(RuntimeError):
+                scan.start_isolated("/w", "prompt", "frontier", self.SETTINGS)
+        register.assert_not_called()
+        start.assert_not_called()
 
 
 class BrokerStopTests(unittest.TestCase):
@@ -2122,28 +2123,24 @@ class OrphanWorkerTests(unittest.TestCase):
         with patch.object(scan.isolation, "new_worker_name", return_value=self.NAME), \
                 patch.object(scan.broker_client, "register",
                              side_effect=lambda *a: events.append("register") or "grant-token"), \
-                patch.object(scan.isolation, "start_worker",
-                             side_effect=lambda *a, **k: events.append("start") or worker()):
-            scan.start_isolated("/w", "prompt", "claude", {}, 10, self.SETTINGS,
+                worker_start(side_effect=lambda *a, **k: events.append("start") or worker()):
+            scan.start_isolated("/w", "prompt", "claude", self.SETTINGS,
                                 on_worker=lambda name: events.append(("name", name)))
         self.assertEqual(events, ["register", ("name", self.NAME), "start"])
 
     def test_a_local_worker_name_is_recorded_before_its_container_starts(self):
         # reconcile can stop an interrupted launch only if its name was recorded
         # first; the local tier mints no grant but must still name its worker.
-        for tiers, target in (("", "fleet.isolation.start_worker"),
-                              ("local", "fleet.opencode_worker.start")):
-            events = []
-            with self.subTest(opencode_tiers=tiers), \
-                    patch.dict(os.environ, {"FLEET_OPENCODE_TIERS": tiers}), \
-                    patch.object(scan.isolation, "new_worker_name", return_value=self.NAME), \
-                    patch.object(scan.broker_client, "register") as register, \
-                    patch(target, side_effect=lambda *a, **k: events.append("start") or worker()):
-                scan.start_isolated("/w", "prompt", "local", {}, 10, self.SETTINGS,
-                                    on_worker=lambda name: events.append(("name", name)),
-                                    on_launch=lambda: events.append("launch"))
-            register.assert_not_called()
-            self.assertEqual(events, [("name", self.NAME), "launch", "start"])
+        events = []
+        with patch.object(scan.isolation, "new_worker_name", return_value=self.NAME), \
+                patch.object(scan.broker_client, "register") as register, \
+                patch("fleet.opencode_worker.start",
+                      side_effect=lambda *a, **k: events.append("start") or worker()):
+            scan.start_isolated("/w", "prompt", "local", self.SETTINGS,
+                                on_worker=lambda name: events.append(("name", name)),
+                                on_launch=lambda: events.append("launch"))
+        register.assert_not_called()
+        self.assertEqual(events, [("name", self.NAME), "launch", "start"])
 
     def test_dispatch_persists_the_worker_name_on_the_bead(self):
         bead = {"id": "fleet-1", "metadata": {"repo": "o/r", "issue": 1}}
@@ -2174,7 +2171,7 @@ class OrphanWorkerTests(unittest.TestCase):
              patch.object(scan, "provider_usage", return_value={"claude": {"five_hour": 1.0, "seven_day": 1.0}, "codex": None}), \
              patch.object(scan.isolation, "new_worker_name", return_value=self.NAME), \
                 patch.object(scan.broker_client, "register", return_value="grant-token"), \
-                patch.object(scan.isolation, "start_worker", side_effect=start), \
+                worker_start(side_effect=start), \
                 patch.object(scan.beads, "set_metadata",
                              side_effect=lambda _id, **fields: writes.append(fields)):
             scan.repair_retained_candidate(bead, "token")
@@ -2197,8 +2194,7 @@ class OrphanWorkerTests(unittest.TestCase):
                 patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
                 patch.object(scan.isolation, "new_worker_name", return_value=self.NAME), \
                 patch.object(scan.broker_client, "register", return_value="grant-token"), \
-                patch.object(scan.isolation, "start_worker",
-                             side_effect=lambda *a, **k: events.append("start") or worker("ci-1")), \
+                worker_start(side_effect=lambda *a, **k: events.append("start") or worker("ci-1")), \
                 patch.object(scan.beads, "set_metadata",
                              side_effect=lambda _id, **fields: events.append(fields)), \
                 patch("builtins.print"):
@@ -2372,7 +2368,7 @@ class BrokerWiringTests(unittest.TestCase):
                 patch.object(scan.beads, "set_metadata"):
             scan.repair_retained_candidate(bead, "token")
         self.assertEqual(start.call_args.args[2], "codex")
-        self.assertEqual(start.call_args.args[5], self.SETTINGS)
+        self.assertEqual(start.call_args.args[3], self.SETTINGS)
 
     def test_frontier_repair_without_capacity_waits_without_tier_downgrade(self):
         bead = self._repair_bead("frontier")
@@ -2422,7 +2418,7 @@ class BrokerWiringTests(unittest.TestCase):
             scan.spawn("o/r", {"number": 4, "title": "t", "body": "b"}, "bot", "token", False,
                        base="master", tier="claude", used={"claude": None, "codex": None})
         self.assertEqual(start.call_args.args[2], "claude")
-        self.assertEqual(start.call_args.args[5], settings)
+        self.assertEqual(start.call_args.args[3], settings)
 
     def test_spawn_passes_the_view_through(self):
         settings = {"verify_command": "true", "broker_budget": 1000, "broker_deadline_seconds": 60}
@@ -2443,7 +2439,7 @@ class BrokerWiringTests(unittest.TestCase):
                 patch.object(scan, "start_isolated", return_value=worker()) as start:
             scan.spawn_ci_fix("o/r", pull(7), status, "bot", "token", False, tier="codex")
         self.assertEqual(start.call_args.args[2], "codex")
-        self.assertEqual(start.call_args.args[5], settings)
+        self.assertEqual(start.call_args.args[3], settings)
 
     def test_ci_fix_passes_the_view_through(self):
         settings = {"broker_budget": 1000, "broker_deadline_seconds": 60}
@@ -2494,7 +2490,7 @@ class BrokerRefusalTests(unittest.TestCase):
                 patch.object(scan, "project_settings", return_value=self.SETTINGS), \
                 patch.object(scan.broker_client, "register",
                              side_effect=scan.broker_client.BrokerUnavailable("no socket")), \
-                patch.object(scan.isolation, "start_worker") as start, \
+                worker_start() as start, \
                 patch.object(scan.beads, "set_metadata", side_effect=persist) as metadata, \
                 patch.object(scan, "mark_repair_stuck") as stuck, \
                 patch("builtins.print"):
@@ -2517,7 +2513,7 @@ class BrokerRefusalTests(unittest.TestCase):
         with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
                 patch.object(scan, "provider_usage", return_value={"claude": {"five_hour": 1.0, "seven_day": 1.0}, "codex": None}), \
                 patch.object(scan.broker_client, "register", return_value="grant-token"), \
-                patch.object(scan.isolation, "start_worker", side_effect=start), \
+                worker_start(side_effect=start), \
                 patch.object(scan.beads, "set_metadata", side_effect=persist):
             scan.repair_retained_candidate(bead, "token")
         self.assertEqual(bead["metadata"]["repair_attempts"], 2)
@@ -2543,7 +2539,7 @@ class BrokerRefusalTests(unittest.TestCase):
                 patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
                 patch.object(scan.broker_client, "register",
                              side_effect=scan.broker_client.BrokerUnavailable("no socket")), \
-                patch.object(scan.isolation, "start_worker", return_value=worker("ci-2")) as start, \
+                worker_start(return_value=worker("ci-2")) as start, \
                 patch.object(scan.beads, "set_metadata"), \
                 patch("builtins.print"):
             spawned = scan.remediate_ci_failures(["o/r"], "bot", "token", False, 5, used)

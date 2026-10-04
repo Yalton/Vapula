@@ -113,10 +113,10 @@ class CiTests(unittest.TestCase):
     def make_running(self):
         self.store.set_state(self.tid, "running")
         self.store.update_attempt(self.aid, container="fleet-direct-a", endpoint="http://e", key="k",
-                                  conversation="c", finished_at=None)
+                                  conversation="c", finished_at=None, runtime="opencode-worker")
 
-    def run_step(self, status="running", send=None):
-        with patch("fleet.isolation.worker_status", return_value=status), \
+    def run_step(self, status=None, send=None):
+        with patch("fleet.isolation.terminal_status", return_value=status), \
              patch("messenger.worker_events.send_message", side_effect=send) as sent, \
              patch("messenger.worker_events.fetch_events", return_value=[]), \
              patch("fleet.launch.stop_and_revoke"), patch("fleet.isolation.reclaim_candidate"):
@@ -317,8 +317,7 @@ class CiTests(unittest.TestCase):
         from fleet.launch import StopFailed
         self.make_running()
         broken = {"side_effect": RuntimeError("docker inspect hung")}
-        with patch("fleet.isolation.worker_status", side_effect=OSError("refused")), \
-             patch("fleet.isolation.container_state", **broken), \
+        with patch("fleet.isolation.terminal_status", **broken), \
              patch("fleet.launch.stop_and_revoke", side_effect=StopFailed("docker hung")) as stop:
             for _ in range(engine.MAX_STEP_FAILURES + 1):
                 self.eng.step(self.store.thread(self.tid))
@@ -327,8 +326,7 @@ class CiTests(unittest.TestCase):
         thread = self.store.thread(self.tid)
         self.assertEqual(thread["state"], "running")
         self.assertIn("could not stop the worker", thread["reason"])
-        with patch("fleet.isolation.worker_status", side_effect=OSError("refused")), \
-             patch("fleet.isolation.container_state", **broken), \
+        with patch("fleet.isolation.terminal_status", **broken), \
              patch("fleet.launch.stop_and_revoke") as stop:
             self.eng.step(self.store.thread(self.tid))
         stop.assert_called_once_with("fleet-direct-a")

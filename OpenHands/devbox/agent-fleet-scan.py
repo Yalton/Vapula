@@ -41,8 +41,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fleet import beads, broker_client, isolation, launch, merge, project, recovery, subscription, sync, usage, view_registry
-# MODEL and agent_settings are re-exported: tests and callers address them on the scanner.
-from fleet.launch import LLM_BASE_URL, MODEL, agent_settings  # noqa: F401
 
 # Configuration comes from the environment when present, so tests and the host
 # systemd timer can point the same script at different services.
@@ -80,7 +78,6 @@ STUCK_LABEL = "agent-stuck"
 # CI-repair run.  Keep the cap bounded so a persistently failing PR still
 # stops for a human rather than consuming the GPU indefinitely.
 MAX_CI_FIXES = 3
-CI_FIX_MAX_ITERATIONS = 180
 CI_MARKER = "<!-- agent-ci-fix -->"
 
 # The merge gate fails closed on "no checks", and a candidate at awaiting-ci is
@@ -834,7 +831,7 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
                     workspace, CONFLICT_PROMPT.format(repo=repo, issue=issue, pr=pr["number"],
                 head=head, base=base, conflict_paths=conflict_paths,
                 verify_command=settings["verify_command"]),
-                    resolved, used, 80, settings, on_worker=names.append, on_launch=preparing,
+                    resolved, settings, on_worker=names.append, on_launch=preparing,
                     view={"repo": repo, "issue": issue, "title": metadata.get("issue_title", ""),
                           "bead": bead["id"], "attempt": "merge-conflict"})
             except Exception as exc:  # noqa: BLE001 - preparing phase fences ambiguous launch
@@ -1072,15 +1069,6 @@ TERMINAL_STATUSES = {"FINISHED", "STOPPED", "PAUSED", "ERROR", "FAILED"}
 ISOLATED_WORKDIR = "/workspace"
 
 
-def isolated_worker_payload(prompt, tier, used, max_iterations):
-    """Build the request accepted by a disposable worker.
-
-    Claude and Codex workers hold no credential: start_isolated gives them a
-    broker grant instead. ``frontier`` must be resolved to a provider first.
-    """
-    return launch.worker_payload(prompt, tier, used, max_iterations)
-
-
 def record_view(worker, tier, broker_token, view):
     """Record a launched worker in the view registry Fleet Messenger reads;
     never fails a launch."""
@@ -1101,8 +1089,7 @@ def note_view_stopped(container, usage):
         print(f"  fleet view: could not mark {container} stopped ({exc})", file=sys.stderr)
 
 
-def start_isolated(workdir, prompt, tier, used, max_iterations, settings, on_launch=None,
-                   on_worker=None, view=None):
+def start_isolated(workdir, prompt, tier, settings, on_launch=None, on_worker=None, view=None):
     """Launch one worker, minting a broker grant first for subscription tiers.
 
     No grant, no launch: a broker that is down or logged out fails the frontier
@@ -1118,8 +1105,7 @@ def start_isolated(workdir, prompt, tier, used, max_iterations, settings, on_lau
     stop and revoke.
     """
     name = isolation.new_worker_name()
-    worker, token = launch.start(workdir, prompt, tier, used=used,
-                                 max_iterations=max_iterations, settings=settings,
+    worker, token = launch.start(workdir, prompt, tier, settings=settings,
                                  name=name, on_worker=on_worker, on_launch=on_launch)
     return record_view(worker, tier, token, view)
 
@@ -1250,9 +1236,9 @@ def legacy_canvas_claim(metadata):
 def reconcile(token):
     """Hand back beads whose worker died without producing a pull request.
 
-    Agent servers report execution_status in lowercase, so it is upper-cased
-    before comparison. Comparing it raw is why the previous reconciler never released
-    anything while its tests passed.
+    isolation.terminal_status reads each runtime and normalizes its status;
+    a worker recorded without a runtime (LEGACY agent-server) reads as ERROR,
+    so its bead is released rather than waited on forever.
     """
     for bead in beads.list_all():
         if bead.get("status") != "in_progress":
@@ -2191,7 +2177,7 @@ Report the result. The controller will verify and publish the existing candidate
         launched.append(True)
 
     try:
-        worker = start_isolated(workspace, prompt, tier, used, 40, settings, on_launch=preparing,
+        worker = start_isolated(workspace, prompt, tier, settings, on_launch=preparing,
                                 on_worker=names.append,
                                 view={"repo": metadata["repo"], "issue": metadata["issue"],
                                       "title": metadata.get("issue_title", ""),
@@ -2321,7 +2307,7 @@ def spawn_ci_fix(repo, pr, status, bot, token, dry_run, *, tier="local", attempt
         print(f"    would spawn CI fix for {repo}#{number} on {branch} ({checks})")
         return None
 
-    # Resolve frontier once so ACP configuration and routing secrets agree.
+    # Resolve frontier once so the runtime and its broker grant agree.
     resolved_tier = usage.choose_provider(used or {}) if tier == "frontier" else tier
     if not resolved_tier:
         raise RuntimeError("frontier usage unavailable for CI repair")
@@ -2335,7 +2321,7 @@ def spawn_ci_fix(repo, pr, status, bot, token, dry_run, *, tier="local", attempt
         bot=bot, marker=CI_MARKER,
     )
     settings = project_settings(repo, token)
-    return (start_isolated(workdir, prompt, resolved_tier, used, CI_FIX_MAX_ITERATIONS, settings,
+    return (start_isolated(workdir, prompt, resolved_tier, settings,
                            on_launch=on_launch, on_worker=on_worker, view=view),
             workdir, starting_sha)
 
@@ -2447,7 +2433,7 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
     if resolved_tier in usage.PROVIDERS and (used or {}).get(resolved_tier) is None:
         # Direct polling has no blind-run bootstrap.
         pass
-    return (start_isolated(workdir, prompt, resolved_tier, used, 100, settings, on_worker=on_worker,
+    return (start_isolated(workdir, prompt, resolved_tier, settings, on_worker=on_worker,
                            view=view),
             workdir, starting_sha)
 

@@ -28,7 +28,7 @@ class ScannerUsageGateTests(unittest.TestCase):
     def test_frontier_is_terminal_and_provider_selection_is_internal(self):
         self.assertIsNone(scan.next_tier("frontier", ["local", "frontier"]))
         self.assertEqual(scan.next_tier("typo", ["local", "frontier"]), "local")
-        self.assertEqual(scan.agent_settings("frontier", {"claude": {"five_hour": 1, "seven_day": 1}, "codex": None})["acp_model"], "opus")
+        self.assertEqual(scan.usage.choose_provider({"claude": {"five_hour": 1, "seven_day": 1}, "codex": None}), "claude")
 
     def test_ensure_tier_labels_only_creates_missing_labels(self):
         created = []
@@ -47,9 +47,8 @@ class ScannerUsageGateTests(unittest.TestCase):
         with patch.object(scan, "prepare_worker_workspace", return_value=(None, "abc")), \
                 patch.object(scan, "project_settings", return_value=settings), \
                 patch.object(scan.broker_client, "register", return_value="grant-token") as register, \
-                patch.object(scan.isolation, "start_worker", return_value="worker") as start:
+                patch("fleet.claude_worker.start", return_value="worker") as start:
             scan.spawn_ci_fix("o/r", pull, status, "bot", "token", False, tier="frontier", attempt=1,
                               used={"claude": {"five_hour": 1, "seven_day": 1}, "codex": {"five_hour": 1, "seven_day": 50}})
         self.assertEqual(register.call_args.args[1:], ("claude", 1000, 60))
-        self.assertEqual(start.call_args.args[1]["agent_settings"]["acp_server"], "claude-code")
-        self.assertEqual(start.call_args.kwargs["env"]["ANTHROPIC_AUTH_TOKEN"], "grant-token")
+        self.assertEqual(start.call_args.kwargs["token"], "grant-token")

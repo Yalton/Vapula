@@ -12,7 +12,22 @@ from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from fleet import recovery
+from fleet import isolation, recovery
+
+
+def _worker_image_present():
+    """Whether the verifier image exists locally; these tests never pull it."""
+    try:
+        return subprocess.run([isolation.DOCKER, "image", "inspect", isolation.IMAGE],
+                              capture_output=True, timeout=20, check=False).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+# Real verifier runs need the worker image: build worker-image/ as
+# fleet-worker:latest, or point FLEET_AGENT_IMAGE at a local build.
+needs_worker_image = unittest.skipUnless(
+    _worker_image_present(), f"worker image {isolation.IMAGE} is not present locally")
 
 
 class RecoveryTests(unittest.TestCase):
@@ -111,6 +126,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotIn(Path("workspace/conversations/run-1/base_state.json"),
                          list(recovery._candidate_paths(worker)))
 
+    @needs_worker_image
     def test_nested_conversations_source_is_imported_and_verified(self):
         worker, start, remote = self._worker()
         (worker / "workspace" / "conversations").mkdir(parents=True)
@@ -322,6 +338,7 @@ class RecoveryTests(unittest.TestCase):
 
         self.assertIsNone(self._import(worker, start, remote))
 
+    @needs_worker_image
     def test_verification_captures_the_exact_failure_output(self):
         (self.repo / "verify.py").write_text("raise SystemExit('proof failed')\n")
         candidate = recovery.Candidate(self.repo, "head", True, "candidate")
@@ -341,6 +358,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn("discovered zero tests", result.detail)
         verify.assert_called_once()
 
+    @needs_worker_image
     def test_verification_runs_compound_shell_checks(self):
         (self.repo / "project.godot").write_text("[application]\n")
         (self.repo / "scenes").mkdir()
@@ -354,6 +372,7 @@ class RecoveryTests(unittest.TestCase):
 
         self.assertTrue(result.passed)
 
+    @needs_worker_image
     def test_verification_fails_when_a_compound_check_fails(self):
         (self.repo / "project.godot").write_text("[application]\n")
         candidate = recovery.Candidate(self.repo, "head", True, "candidate")
@@ -374,6 +393,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(result.passed)
         self.assertIn("empty", result.detail)
 
+    @needs_worker_image
     def test_timed_out_verifier_kills_its_process_group(self):
         (self.repo / "project.godot").write_text("[application]\n")
         candidate = recovery.Candidate(self.repo, "head", True, "candidate")
@@ -406,6 +426,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(commit, remote_sha)
         self.assertNotIn("not-in-worktree", (workspace / ".git/config").read_text())
 
+    @needs_worker_image
     def test_verifier_never_inherits_controller_token(self):
         candidate = recovery.Candidate(self.repo, "head", True, "candidate")
         with patch.dict("os.environ", {"GITEA_TOKEN": "controller-secret"}, clear=False):

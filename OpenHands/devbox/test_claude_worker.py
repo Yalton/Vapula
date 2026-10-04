@@ -135,32 +135,20 @@ class LaunchTests(unittest.TestCase):
         stop.assert_called_once_with(WORKER.container)
         self.assertNotIn("tok", str(caught.exception))
 
-    def test_launch_uses_claude_code_only_when_selected(self):
+    def test_launch_runs_claude_on_claude_code(self):
         settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
         with patch("fleet.broker_client.register", return_value="tok") as register, \
-             patch.object(claude_worker, "start", return_value=WORKER) as start, \
-             patch("fleet.isolation.start_worker") as agent_server, \
-             patch.dict("os.environ", {"FLEET_CLAUDE_RUNTIME": "claude-code"}):
-            got, token = launch.start("/w", "p", "claude", used={}, max_iterations=5,
-                                      settings=settings, name=WORKER.container)
+             patch.object(claude_worker, "start", return_value=WORKER) as start:
+            got, token = launch.start("/w", "p", "claude", settings=settings, name=WORKER.container)
         register.assert_called_once_with(WORKER.container, "claude", 10, 60)
         start.assert_called_once_with("/w", "p", name=WORKER.container, token="tok")
-        agent_server.assert_not_called()
         self.assertEqual((got, token), (WORKER, "tok"))
-        with patch("fleet.broker_client.register", return_value="tok"), \
-             patch.object(claude_worker, "start") as start, \
-             patch("fleet.isolation.start_worker", return_value=WORKER), \
-             patch.dict("os.environ", {"FLEET_CLAUDE_RUNTIME": "agent-server"}):
-            launch.start("/w", "p", "claude", used={}, max_iterations=5,
-                         settings=settings, name=WORKER.container)
-        start.assert_not_called()
 
     def test_launch_passes_a_claude_state_directory_through(self):
         settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
         with patch("fleet.broker_client.register", return_value="tok"), \
-             patch.object(claude_worker, "start", return_value=WORKER) as start, \
-             patch.dict("os.environ", {"FLEET_CLAUDE_RUNTIME": "claude-code"}):
-            launch.start("/w", "p", "claude", used={}, max_iterations=5, settings=settings,
+             patch.object(claude_worker, "start", return_value=WORKER) as start:
+            launch.start("/w", "p", "claude", settings=settings,
                          name=WORKER.container, claude_state=Path("/s"))
         start.assert_called_once_with("/w", "p", name=WORKER.container, token="tok", state=Path("/s"))
 

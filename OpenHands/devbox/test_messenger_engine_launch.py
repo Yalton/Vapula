@@ -243,9 +243,8 @@ class LaunchTests(unittest.TestCase):
 
 
 class DirectRuntimeTests(unittest.TestCase):
-    """Claude and codex direct tasks run on Claude Code and OpenCode, never agent-server."""
+    """Claude and codex direct tasks run on Claude Code and OpenCode."""
 
-    ENV = {"FLEET_OPENCODE_TIERS": "local,codex", "FLEET_CLAUDE_RUNTIME": "claude-code"}
     NAME = "fleet-direct-0123456789abcdef"
 
     def setUp(self):
@@ -269,11 +268,8 @@ class DirectRuntimeTests(unittest.TestCase):
              patch("fleet.isolation.new_direct_name", return_value=self.NAME), \
              patch("fleet.broker_client.register", return_value="grant"), \
              patch.object(opencode_worker, "start", return_value=workers.get("opencode")) as oc, \
-             patch.object(claude_worker, "start", return_value=workers.get("claude")) as cc, \
-             patch("fleet.isolation.start_worker") as agent_server, \
-             patch.dict("os.environ", self.ENV):
+             patch.object(claude_worker, "start", return_value=workers.get("claude")) as cc:
             self.eng.step(self.store.thread(tid))
-        agent_server.assert_not_called()
         return tid, oc, cc
 
     def test_codex_launches_a_detached_opencode_worker_and_records_its_runtime(self):
@@ -308,8 +304,7 @@ class DirectRuntimeTests(unittest.TestCase):
 
     def tick(self, tid, status):
         from fleet import claude_worker, opencode_worker
-        with patch("fleet.isolation.worker_status", side_effect=AssertionError("agent-server API")), \
-             patch.object(opencode_worker, "terminal_status", return_value=status), \
+        with patch.object(opencode_worker, "terminal_status", return_value=status), \
              patch.object(claude_worker, "terminal_status", return_value=status), \
              patch.object(claude_worker, "fetch_events", return_value=[]), \
              patch.object(opencode_worker, "fetch_events", return_value=[]), \
@@ -321,7 +316,7 @@ class DirectRuntimeTests(unittest.TestCase):
             self.eng.step(self.store.thread(tid))
         return send, resume, stop, revoke
 
-    def test_opencode_worker_status_and_steering_need_no_agent_server(self):
+    def test_opencode_worker_status_and_steering(self):
         from fleet import opencode_worker
         tid, aid, _ = self.running("opencode-worker", "codex", "ses_1")
         self.store.add_message(tid, "use pytest")

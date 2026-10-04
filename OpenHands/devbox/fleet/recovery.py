@@ -40,10 +40,10 @@ _ZERO_UNITTESTS = re.compile(r"\bRan\s+0\s+tests?\b")
 
 
 def _worker_runtime_path(path: Path) -> bool:
-    """Keep agent-server conversation state out of the code candidate.
+    """Keep LEGACY agent-server conversation state out of the code candidate.
 
-    ``openhands-agent-server`` writes private, worker-owned conversation state
-    below its working directory.  It is neither source nor an allowed result
+    ``openhands-agent-server`` wrote private, worker-owned conversation state
+    below its working directory; a checkout such a worker left may still hold it.  It is neither source nor an allowed result
     to publish; treating it as a change also makes a stopped worker impossible
     to import once its restrictive files are encountered.
     """

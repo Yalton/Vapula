@@ -5,7 +5,7 @@ OpenCode. The worker container's main process is `claude -p`, writing
 stream-json to its stdout; Docker keeps that log after the process exits, so a
 later scan reads the outcome from the container's exit and its final result
 line, and Messenger reads activity from the same log. The broker grant reaches
-Claude Code as ANTHROPIC_AUTH_TOKEN, exactly as it did through claude-agent-acp.
+Claude Code as ANTHROPIC_AUTH_TOKEN.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from fleet import broker_client, isolation
 from fleet.harness_contract import stable_event_id
 from fleet.opencode_event_size import truncate_tool_call
 
-# claude-agent-acp ran this alias; it resolves to the current Opus model.
+# This alias resolves to the current Opus model.
 MODEL = os.environ.get("FLEET_CLAUDE_MODEL", "opus")
 MAX_SECONDS = int(os.environ.get("FLEET_CLAUDE_MAX_SECONDS", "3600"))
 # The worker has no endpoint or key of its own: everything is read through
@@ -32,8 +32,8 @@ MAX_SECONDS = int(os.environ.get("FLEET_CLAUDE_MAX_SECONDS", "3600"))
 ENDPOINT = "docker:logs"
 KEY = "none"
 
-# umask and safe.directory match the agent-server launch, so the controller
-# can reclaim and commit the checkout afterwards. The prompt travels in the
+# umask 0007 keeps the checkout group-writable and safe.directory accepts the
+# controller-owned mount, so the controller can reclaim and commit the checkout afterwards. The prompt travels in the
 # environment to avoid shell quoting.
 COMMAND = (
     "umask 0007; git config --global --add safe.directory /workspace; "
