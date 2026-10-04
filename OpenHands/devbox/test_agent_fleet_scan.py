@@ -857,9 +857,9 @@ class WorkerBaseTests(unittest.TestCase):
         seen = {}
 
         def fake_spawn(repo, issue, bot, token, dry_run, base=None,
-                       tier="local", used=None):
+                       tier="local", used=None, **kwargs):
             seen["base"] = base
-        return worker("conv-1"), "/w", "base"
+            return worker("conv-1"), "/w", "base"
 
         with patch.object(scan.beads, "ready_claim", side_effect=[bead, None]), \
                 patch.object(scan.beads, "set_metadata"), \
