@@ -163,6 +163,15 @@ def make_handler(grants, credentials, upstream: str, log=print):
             except Refused as refusal:
                 return self._refuse(refusal.status, refusal.reason, grant)
             status, charged = 0, (0, 0)
+            settled = False
+
+            def settle() -> None:
+                # Idempotent: the normal path settles before the terminal
+                # chunk, and the outer finally only catches what it missed.
+                nonlocal settled
+                if not settled:
+                    settled = True
+                    grants.finish(grant, reservation)
             try:
                 try:
                     connection, response = self._send_upstream(provider, body, target_path)
@@ -189,9 +198,11 @@ def make_handler(grants, credentials, upstream: str, log=print):
                 # A disconnect does not stop the read either: upstream keeps
                 # generating, so a 2xx response is drained (up to DRAIN_LIMIT
                 # bytes or the upstream timeout) and its usage metered. The
-                # charge lands right after the last upstream chunk is read but
-                # *before* the terminal "0\r\n\r\n" is written, so it is in
-                # place before any observer can see the response complete.
+                # charge lands and the reservation is released right after the
+                # last upstream chunk is read but *before* the terminal
+                # "0\r\n\r\n" is written, so both are in place before any
+                # observer can see the response complete -- the worker's very
+                # next request never meets this one's stale reservation.
                 try:
                     try:
                         self.send_response(status)
@@ -224,6 +235,7 @@ def make_handler(grants, credentials, upstream: str, log=print):
                         # not let the finally below charge a second time.
                         charged_already = True
                         grants.charge(grant, *charged)
+                    settle()
                     if not client_gone:
                         self.wfile.write(b"0\r\n\r\n")
                 except CLIENT_GONE:
@@ -236,10 +248,9 @@ def make_handler(grants, credentials, upstream: str, log=print):
                         charged = meter.finish()
                         grants.charge(grant, *charged)
             finally:
-                # The one place an admitted request settles: every path above
-                # (success, upstream error, 502, 503, disconnect, exception)
-                # releases its reservation here exactly once.
-                grants.finish(grant, reservation)
+                # Every path above (success, upstream error, 502, 503,
+                # disconnect, exception) has settled by here, exactly once.
+                settle()
                 log(json.dumps({"worker": grant.worker, "provider": provider,
                                 "path": urlsplit(self.path).path, "status": status,
                                 "input_tokens": charged[0], "output_tokens": charged[1],

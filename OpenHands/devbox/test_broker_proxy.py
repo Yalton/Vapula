@@ -287,6 +287,16 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(self.request(body=second)[0], 200)
         self.assertEqual(self.settled().reserved, 0)
 
+    def test_reservation_is_released_before_the_client_sees_the_response_end(self):
+        # No polling: the release must already have happened when the
+        # terminal chunk arrives, or the worker's immediate next request near
+        # the budget would meet a stale reservation and get a spurious 429.
+        for status in ([200], [500]):
+            self.upstream_status[:] = status
+            self.assertEqual(self.request()[0], status[0])
+            grant = self.table.check(self.token)
+            self.assertEqual((grant.reserved, grant.active), (0, 0))
+
     def test_reservation_is_released_on_upstream_error(self):
         self.upstream_status[:] = [500]
         self.assertEqual(self.request()[0], 500)
