@@ -29,13 +29,17 @@ RESULT_OK = {"type": "result", "subtype": "success", "is_error": False, "result"
 
 class StatusTests(unittest.TestCase):
     def status(self, state, code=0, age=60, lines=()):
-        with patch.object(claude_worker, "_inspect", return_value=(state, code, time.time() - age)), \
+        started = None if age is None else time.time() - age
+        with patch.object(claude_worker, "_inspect", return_value=(state, code, started)), \
              patch.object(claude_worker, "_log_lines", return_value=list(lines)):
             return claude_worker.terminal_status(WORKER)
 
     def test_running_is_running_until_the_deadline(self):
         self.assertIsNone(self.status("running"))
         self.assertEqual(self.status("running", age=claude_worker.MAX_SECONDS + 1), "ERROR")
+
+    def test_running_with_an_unknown_start_time_fails_closed(self):
+        self.assertEqual(self.status("running", age=None), "ERROR")
 
     def test_clean_exit_with_a_successful_result_finished(self):
         self.assertEqual(self.status("exited", lines=logs({"type": "system"}, RESULT_OK)), "FINISHED")

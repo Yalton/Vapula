@@ -1130,6 +1130,12 @@ class Engine:
         this store never named belongs to another controller (or predates
         recording) and is left alone: Docker is shared.
         """
+        try:
+            from fleet import opencode_docker
+            for name in opencode_docker.reconcile_unconfirmed():
+                print(f"messenger: confirmed removal of uncertain OpenCode worker {name}", file=sys.stderr)
+        except Exception as exc:  # noqa: BLE001 - try again next minute
+            print(f"messenger: could not reconcile uncertain OpenCode workers ({exc})", file=sys.stderr)
         stopped = []
         for name in sorted(isolation.running_containers("fleet-direct-") & self.store.finished_containers()):
             try:

@@ -165,7 +165,8 @@ def terminal_status(worker: isolation.Worker) -> str | None:
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return None
     if state == "running":
-        return "ERROR" if started and time.time() - started > MAX_SECONDS else None
+        # An unreadable start time fails closed rather than never timing out.
+        return "ERROR" if started is None or time.time() - started > MAX_SECONDS else None
     if state != "exited" or code != 0:
         return "ERROR"
     try:

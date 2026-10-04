@@ -17,6 +17,13 @@ from fleet import recovery
 
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
+        # A commit otherwise starts a detached `git maintenance run --auto` that
+        # races later tree walks and cleanup under load.
+        quiet_git = patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1",
+                                            "GIT_CONFIG_KEY_0": "maintenance.auto",
+                                            "GIT_CONFIG_VALUE_0": "false"})
+        quiet_git.start()
+        self.addCleanup(quiet_git.stop)
         self.tempdir = tempfile.TemporaryDirectory()
         self.repo = Path(self.tempdir.name) / "repo"
         self.repo.mkdir()
@@ -236,6 +243,18 @@ class RecoveryTests(unittest.TestCase):
 
         self.assertEqual(sentinel.read_text(), "unchanged")
         self.assertEqual(sentinel.stat().st_mode & 0o777, 0o600)
+
+    def test_permission_restore_skips_entries_that_vanish_mid_walk(self):
+        real_walk = os.walk
+
+        def walk_with_a_vanished_lock(root):
+            for directory, directories, files in real_walk(root):
+                yield directory, directories, [*files, "maintenance.lock"]
+
+        (self.repo / "work.txt").chmod(0o400)
+        with patch.object(recovery.os, "walk", side_effect=walk_with_a_vanished_lock):
+            recovery.make_writable(self.repo)
+        self.assertTrue((self.repo / "work.txt").stat().st_mode & 0o200)
 
     def test_worker_symlinks_inside_the_checkout_are_imported_as_links(self):
         worker, start, remote = self._worker()

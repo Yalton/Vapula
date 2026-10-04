@@ -1,6 +1,8 @@
 """Opt-in production-boundary check for a real isolated OpenCode worker."""
 
 import asyncio
+import atexit
+import json
 import os
 from pathlib import Path
 import shutil
@@ -11,9 +13,14 @@ import time
 import unittest
 from unittest.mock import patch
 
-from fleet import isolation
+from fleet import isolation, opencode_docker
 from fleet.opencode_config import local_model_config
 from fleet.opencode_docker import OpenCodeDockerWorker, OpenCodeCleanupUnconfirmed, _docker_command, start_opencode_worker
+
+# Unconfirmed names must never reach the developer's real controller state.
+_STATE_TMP = tempfile.mkdtemp(prefix="fleet-opencode-test-")
+atexit.register(shutil.rmtree, _STATE_TMP, True)
+os.environ["FLEET_OPENCODE_UNCONFIRMED"] = os.path.join(_STATE_TMP, "unconfirmed.json")
 
 
 @unittest.skipUnless(
@@ -91,6 +98,9 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(OpenCodeCleanupUnconfirmed) as caught:
                     await start_opencode_worker(workspace, "{}", health_timeout=0.1)
         self.assertTrue(caught.exception.container.startswith("fleet-opencode-"))
+        # The name outlives this process so a later reap pass can remove it.
+        noted = json.loads(opencode_docker.unconfirmed_path().read_text())
+        self.assertIn(caught.exception.container, noted)
 
     async def test_cancellation_during_uncertain_cleanup_keeps_container_identity(self):
         entered = threading.Event()
@@ -156,6 +166,62 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await stopping
         self.assertEqual(completed, ["fleet-opencode-test"])
+
+
+class ReconcileUnconfirmedTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "state" / "unconfirmed.json"
+        env = patch.dict(os.environ, {"FLEET_OPENCODE_UNCONFIRMED": str(self.path)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def reconcile(self, noted, inspect_error):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(noted))
+        removed = []
+
+        def command(args, _timeout):
+            if args[0] == "rm":
+                removed.append(args[-1])
+                return subprocess.CompletedProcess(args, 0, "", "")
+            raise inspect_error
+
+        with patch("fleet.opencode_docker._docker_command", side_effect=command), \
+                patch("builtins.print"):
+            settled = opencode_docker.reconcile_unconfirmed()
+        return settled, removed, json.loads(self.path.read_text())
+
+    def test_absent_names_are_forgotten_only_after_creation_could_land(self):
+        old, fresh = "fleet-opencode-old", "fleet-opencode-fresh"
+        settled, removed, left = self.reconcile(
+            {old: time.time() - opencode_docker.SETTLE_SECONDS - 1, fresh: time.time()},
+            subprocess.CalledProcessError(1, ["docker", "inspect"], stderr="No such container"))
+        self.assertEqual(settled, [old])
+        self.assertEqual(sorted(removed), [fresh, old])
+        self.assertEqual(list(left), [fresh])
+
+    def test_names_wait_while_docker_is_unanswered(self):
+        name = "fleet-opencode-stuck"
+        noted = time.time() - opencode_docker.SETTLE_SECONDS - 1
+        settled, removed, left = self.reconcile(
+            {name: noted}, subprocess.TimeoutExpired(["docker", "inspect"], 2))
+        self.assertEqual(settled, [])
+        self.assertEqual(removed, [name])
+        self.assertEqual(left, {name: noted})
+
+    def test_foreign_names_are_dropped_without_touching_docker(self):
+        settled, removed, left = self.reconcile(
+            {"postgres": 0, "fleet-opencode-x; rm": 0},
+            subprocess.CalledProcessError(1, ["docker", "inspect"], stderr="No such container"))
+        self.assertEqual((settled, removed, left), ([], [], {}))
+
+    def test_no_file_means_no_docker_calls(self):
+        with patch("fleet.opencode_docker._docker_command") as command:
+            self.assertEqual(opencode_docker.reconcile_unconfirmed(), [])
+        command.assert_not_called()
+        self.assertFalse(self.path.exists())
 
 
 if __name__ == "__main__":
