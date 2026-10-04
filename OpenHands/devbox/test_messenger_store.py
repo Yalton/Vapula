@@ -120,8 +120,10 @@ class StoreTests(unittest.TestCase):
         self.store.update_attempt(aid, container="fleet-direct-a", key="k")
         self.assertEqual(self.store.live_containers(), {"fleet-direct-a"})
         self.assertEqual(self.store.current_attempt(tid)["id"], aid)
+        self.assertEqual(self.store.finished_containers(), set())
         self.store.update_attempt(aid, finished_at="now")
         self.assertEqual(self.store.live_containers(), set())
+        self.assertEqual(self.store.finished_containers(), {"fleet-direct-a"})
 
     def test_messages_pending_until_delivered(self):
         tid = self.store.create_direct("local", "yalt/lab", "x")
@@ -246,6 +248,16 @@ class StoreTests(unittest.TestCase):
         self.store.update_attempt(first, stage="pushed")
         self.assertTrue(self.store.has_pushed_attempt(tid))
         self.assertFalse(self.store.has_pushed_attempt(self.store.create_direct("local", "o/r", "x")))
+
+    def test_has_rejected_push(self):
+        tid = self.store.create_direct("local", "fleet/calc", "make a calculator")
+        first = self.store.new_attempt(tid, "main", "/w1", "local")
+        self.store.update_attempt(first, stage="committed")
+        self.assertFalse(self.store.has_rejected_push(tid))
+        self.store.update_attempt(first, stage="push-rejected")
+        self.store.new_attempt(tid, "main", "/w2", "local")
+        self.assertTrue(self.store.has_rejected_push(tid))
+        self.assertFalse(self.store.has_pushed_attempt(tid))
 
     def test_old_row_survives_migration_as_not_created(self):
         import sqlite3

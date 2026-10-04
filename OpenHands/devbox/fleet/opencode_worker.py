@@ -56,14 +56,21 @@ def config(provider: str = "local", token: str | None = None) -> tuple[str, dict
             "provider": {"openai": {"options": {"baseURL": f"{broker_client.BROKER_URL}/v1",
                                                 "apiKey": token}}},
         })
-        return content, {"providerID": "openai", "modelID": launch.CODEX_MODEL}
+        return content, prompt_model(provider)
     if provider in usage.PROVIDERS:
         raise ValueError(f"no OpenCode configuration for {provider}")
     content = local_model_config(
         MODEL, BASE_URL, context_tokens=131072, output_tokens=16384,
         api_key="headroom-local" if "8787" in BASE_URL else None,
     )
-    return content, {"providerID": "fleet", "modelID": MODEL}
+    return content, prompt_model(provider)
+
+
+def prompt_model(provider: str = "local") -> dict:
+    """The model a prompt to this tier's worker names; needs no grant."""
+    if provider == "codex":
+        return {"providerID": "openai", "modelID": launch.CODEX_MODEL}
+    return {"providerID": "fleet", "modelID": MODEL}
 
 
 def start(workspace: str | Path, prompt: str, *, name: str, provider: str = "local",
@@ -91,10 +98,14 @@ async def _start(workspace, prompt, name, content, model):
         await client.aclose()
 
 
-def _request(worker: isolation.Worker, path: str, method: str = "GET", timeout: float = REQUEST_TIMEOUT):
+def _request(worker: isolation.Worker, path: str, method: str = "GET", timeout: float = REQUEST_TIMEOUT,
+             payload: dict | None = None):
     credentials = base64.b64encode(f"opencode:{worker.key}".encode()).decode()
-    request = urllib.request.Request(worker.endpoint + path, method=method,
-                                     headers={"Authorization": f"Basic {credentials}"})
+    headers = {"Authorization": f"Basic {credentials}"}
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(worker.endpoint + path, method=method, headers=headers,
+                                     data=json.dumps(payload).encode() if payload is not None else None)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read().decode()
@@ -122,11 +133,6 @@ def _container(name: str) -> tuple[str, float | None]:
         return state.lower(), None
 
 
-def _replies(messages):
-    return [message.get("info") or {} for message in messages or []
-            if isinstance(message, dict) and (message.get("info") or {}).get("role") == "assistant"]
-
-
 def terminal_status(worker: isolation.Worker) -> str | None:
     """FINISHED or ERROR once the worker's turn is over; None while it runs.
 
@@ -143,12 +149,21 @@ def terminal_status(worker: isolation.Worker) -> str | None:
     try:
         busy = (_request(worker, "/session/status") or {}).get(worker.conversation)
         if not busy or busy.get("type") == "idle":
-            replies = _replies(_request(worker, f"/session/{worker.conversation}/message"))
-            if replies and replies[-1].get("error"):
+            messages = [message.get("info") or {} for message in
+                        _request(worker, f"/session/{worker.conversation}/message") or []
+                        if isinstance(message, dict)]
+            last = messages[-1] if messages else {}
+            if last.get("role") == "assistant" and last.get("error"):
                 return "ERROR"
-            if replies and (replies[-1].get("time") or {}).get("completed"):
+            if last.get("role") == "assistant" and (last.get("time") or {}).get("completed"):
                 return "FINISHED"
-            if elapsed > START_GRACE_SECONDS:
+            # A prompt with no reply yet (the first, or a later steering
+            # message) gets the same start grace, counted from when it was sent.
+            waited = elapsed
+            created = (last.get("time") or {}).get("created") if last.get("role") == "user" else None
+            if isinstance(created, (int, float)):
+                waited = time.time() - created / 1000
+            if waited > START_GRACE_SECONDS:
                 return "ERROR"
     except (OSError, ValueError, RuntimeError):
         pass
@@ -159,6 +174,19 @@ def terminal_status(worker: isolation.Worker) -> str | None:
             pass  # The controller's stop removes the container regardless.
         return "ERROR"
     return None
+
+
+def send_prompt(worker: isolation.Worker, text: str, model: dict, timeout: float = REQUEST_TIMEOUT) -> None:
+    """Queue *text* on the worker's session; OpenCode picks it up after the current step.
+
+    prompt_async returns once the message is accepted, so a busy session
+    continues into it rather than ending its turn.
+    """
+    _request(worker, f"/session/{worker.conversation}/prompt_async", "POST", timeout, {
+        "messageID": OpenCodeIdentifier.ascending("message"),
+        "parts": [{"type": "text", "text": text}],
+        "model": model,
+    })
 
 
 def fetch_events(worker: isolation.Worker, timeout: float = 4) -> list[dict]:

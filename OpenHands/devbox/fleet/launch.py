@@ -86,8 +86,12 @@ def opencode_tiers():
 
 
 def start(workdir, prompt, tier, *, used, max_iterations, settings, name,
-          on_worker=None, on_launch=None):
-    """Launch one isolated worker; return it with its broker token ("" for local)."""
+          on_worker=None, on_launch=None, claude_state=None):
+    """Launch one isolated worker; return it with its broker token ("" for local).
+
+    *claude_state*: a controller-owned directory a Claude Code worker keeps its
+    session in, so the caller can resume it later (claude_worker.state_dir).
+    """
     body = worker_payload(prompt, tier, used, max_iterations)
     if tier not in usage.PROVIDERS:
         if on_worker:
@@ -110,7 +114,8 @@ def start(workdir, prompt, tier, *, used, max_iterations, settings, name,
             worker = opencode_worker.start(workdir, prompt, name=name, provider=tier, token=token)
         elif tier == "claude" and claude_code_direct():
             from fleet import claude_worker
-            worker = claude_worker.start(workdir, prompt, name=name, token=token)
+            extra = {"state": claude_state} if claude_state is not None else {}
+            worker = claude_worker.start(workdir, prompt, name=name, token=token, **extra)
         else:
             worker = isolation.start_worker(workdir, body, name=name,
                                             env=broker_client.worker_env(tier, token))

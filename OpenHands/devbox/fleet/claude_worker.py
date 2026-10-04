@@ -40,10 +40,31 @@ COMMAND = (
     'exec claude -p "$FLEET_PROMPT" --output-format stream-json --verbose '
     '--dangerously-skip-permissions --model "$FLEET_CLAUDE_MODEL" --session-id "$FLEET_SESSION"'
 )
+# A follow-up turn continues the same session (Claude Code keeps its ID unless
+# --fork-session is given), so its transcript must outlive the first container.
+RESUME_COMMAND = COMMAND.replace('--session-id "$FLEET_SESSION"', '--resume "$FLEET_SESSION"')
+# Where a worker with a controller-owned state directory keeps CLAUDE_CONFIG_DIR.
+# /home stays an empty tmpfs; only this one extra directory is mounted.
+STATE_MOUNT = "/fleet-claude"
 
 
-def launch_args(name: str, checkout: Path, prompt: str, token: str,
-                session: str) -> tuple[list[str], dict[str, str]]:
+def state_dir(workspace: str | Path) -> Path:
+    """The controller-owned Claude Code state directory for one checkout, beside it."""
+    workspace = Path(workspace)
+    return workspace.parent / f"{workspace.name}.claude-state"
+
+
+def ensure_state_dir(path: Path) -> Path:
+    """Create *path* writable by the worker's group, like a prepared checkout."""
+    if path.is_symlink():
+        raise RuntimeError(f"refusing a symlinked Claude state directory: {path}")
+    path.mkdir(mode=0o770, exist_ok=True)
+    path.chmod(0o770)
+    return path
+
+
+def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str, *,
+                state: Path | None = None, resume: bool = False) -> tuple[list[str], dict[str, str]]:
     """The docker argv and the environment values it forwards (`isolation.env_args`)."""
     env = {
         **broker_client.worker_env("claude", token),
@@ -51,19 +72,31 @@ def launch_args(name: str, checkout: Path, prompt: str, token: str,
         # Nothing but model traffic, which the broker carries, leaves the worker.
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
     }
+    mount = []
+    if state is not None:
+        env["CLAUDE_CONFIG_DIR"] = STATE_MOUNT
+        mount = ["--mount", f"type=bind,src={state},dst={STATE_MOUNT}"]
     return isolation._hardening_args(name, checkout, network=isolation.WORKER_NETWORK, detached=True) + [
-        *isolation.env_args(env), "--entrypoint", "/bin/sh", isolation.IMAGE, "-c", COMMAND,
+        *mount, *isolation.env_args(env), "--entrypoint", "/bin/sh", isolation.IMAGE, "-c",
+        RESUME_COMMAND if resume else COMMAND,
     ], env
 
 
-def start(workspace: str | Path, prompt: str, *, name: str, token: str) -> isolation.Worker:
-    """Start Claude Code on *prompt*; return once its container is running."""
+def start(workspace: str | Path, prompt: str, *, name: str, token: str,
+          state: Path | None = None, resume: str | None = None) -> isolation.Worker:
+    """Start Claude Code on *prompt*; return once its container is running.
+
+    *state* keeps Claude Code's session files in a controller-owned directory,
+    so a later container can *resume* that session ID with a new prompt.
+    """
     checkout = Path(workspace).resolve()
     if not checkout.is_dir():
         raise RuntimeError(f"candidate workspace does not exist: {checkout}")
-    session = str(uuid.uuid4())
+    if resume and state is None:
+        raise ValueError("resuming a Claude Code session needs its state directory")
+    session = resume or str(uuid.uuid4())
     try:
-        args, values = launch_args(name, checkout, prompt, token, session)
+        args, values = launch_args(name, checkout, prompt, token, session, state=state, resume=bool(resume))
         isolation._run(args, env=values, timeout=60)
     except subprocess.CalledProcessError as exc:
         # Keep docker's reply short; the grant is in the environment, not the argv.
