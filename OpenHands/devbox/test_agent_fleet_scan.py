@@ -1341,23 +1341,84 @@ class DispatchCiPrecheckTests(unittest.TestCase):
         self.assertEqual(len(comments), 1)
         self.assertIn("no CI workflow", comments[0])
 
-    def test_ready_work_in_a_repo_with_a_workflow_is_claimed_normally(self):
+    VALID = "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+
+    def _dispatch(self, workflow):
+        """Dispatch against one repo whose only workflow is *workflow*
+        (bytes text, or an exception the file fetch raises)."""
+        comments = []
+
         def fake_gitea(path, token, method="GET", payload=None):
-            if "/contents/" in path and "workflows" in path:
-                return [{"path": ".gitea/workflows/ci.yml"}]
+            if path.endswith("/issues/1/comments") and method == "POST":
+                comments.append(payload["body"])
+                return {}
             if ".fleet.json" in path:
                 raise RuntimeError("GET ... -> 404")
+            if "/contents/.gitea/workflows/ci.yml" in path:
+                if isinstance(workflow, Exception):
+                    raise workflow
+                return {"encoding": "base64",
+                        "content": base64.b64encode(workflow.encode()).decode()}
+            if "/contents/.gitea/workflows?" in path:
+                return [{"path": ".gitea/workflows/ci.yml"}]
+            if "/contents/.github/workflows?" in path:
+                raise RuntimeError("GET ... -> 404: object does not exist")
             self.fail(f"must not call {method} {path}")
 
         with patch.object(scan, "provider_usage", return_value={"claude": 5.0, "codex": 5.0}), \
                 patch.object(scan, "gitea", side_effect=fake_gitea), \
                 patch.object(scan.beads, "ready", return_value=self._ready()), \
                 patch.object(scan.beads, "ready_claim", return_value=None) as ready_claim, \
-                patch.object(scan.beads, "set_labels") as set_labels:
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch("builtins.print"):
             scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
+        return ready_claim, set_labels, comments
 
+    def test_ready_work_in_a_repo_with_a_workflow_is_claimed_normally(self):
+        ready_claim, set_labels, comments = self._dispatch(self.VALID)
         ready_claim.assert_called_once()
         set_labels.assert_not_called()
+        self.assertEqual(comments, [])
+
+    def test_a_workflow_with_literal_backslash_n_is_held_with_an_actionable_comment(self):
+        # yalt/agent-testbed PR #15: ci.yml held "\n" bytes, so Gitea ran nothing.
+        _, set_labels, comments = self._dispatch(self.VALID.replace("\n", "\\n"))
+        set_labels.assert_called_once_with("fleet-9", ["tier:local", scan.STUCK_LABEL])
+        self.assertEqual(len(comments), 1)
+        self.assertIn(".gitea/workflows/ci.yml", comments[0])
+        self.assertIn("literal", comments[0])
+
+    def test_a_workflow_without_jobs_is_held(self):
+        _, set_labels, comments = self._dispatch("name: CI\non: push\n")
+        set_labels.assert_called_once()
+        self.assertIn("jobs", comments[0])
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "PyYAML not installed")
+    def test_unparseable_workflow_yaml_is_held(self):
+        _, set_labels, comments = self._dispatch("on: push\njobs: [unclosed\n")
+        set_labels.assert_called_once()
+        self.assertIn(".gitea/workflows/ci.yml", comments[0])
+
+    def test_a_workflow_fetch_outage_never_holds_work(self):
+        ready_claim, set_labels, comments = self._dispatch(RuntimeError("GET ... -> 502"))
+        ready_claim.assert_called_once()
+        set_labels.assert_not_called()
+        self.assertEqual(comments, [])
+
+
+class WorkflowProblemTests(unittest.TestCase):
+    def test_the_yaml_on_key_parsed_as_true_is_a_trigger(self):
+        self.assertIsNone(scan.workflow_problem(DispatchCiPrecheckTests.VALID))
+
+    def test_the_structural_fallback_works_without_pyyaml(self):
+        with patch.dict(sys.modules, {"yaml": None}):
+            self.assertIsNone(scan.workflow_problem(DispatchCiPrecheckTests.VALID))
+            self.assertIn("jobs", scan.workflow_problem("on: push\n"))
+            self.assertIn("on:", scan.workflow_problem("jobs:\n  a: {}\n"))
+
+    def test_an_empty_workflow_is_a_problem(self):
+        self.assertIn("empty", scan.workflow_problem("  \n"))
 
 
 class StuckBeadTests(unittest.TestCase):

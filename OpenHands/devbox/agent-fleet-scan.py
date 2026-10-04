@@ -1427,8 +1427,9 @@ def refuse_unmergeable_work(token, exclude):
     """Mark ready work stuck when its repository can never pass the merge gate.
 
     Checked before the claim, not after a worker finishes: a repository with no
-    workflow costs hours of GPU per issue and then parks at awaiting-ci. The
-    stuck label keeps it out of the queue until a human adds CI and removes it.
+    workflow, or an obviously malformed one, costs hours of GPU per issue and
+    then parks at awaiting-ci. The stuck label keeps it out of the queue until
+    a human fixes CI and removes it.
     """
     checked = {}
     for bead in beads.ready(exclude_labels=exclude):
@@ -1437,11 +1438,9 @@ def refuse_unmergeable_work(token, exclude):
             continue
         if repo not in checked:
             branch = project_settings(repo, token)["integration_branch"]
-            checked[repo] = repo_has_ci_workflows(repo, branch, token)
-        if not checked[repo]:
-            mark_ci_wait_stuck(bead, token, f"{repo} has no CI workflow under "
-                               f"{' or '.join(WORKFLOW_DIRS)}, so no pull request from it "
-                               "can ever report checks")
+            checked[repo] = ci_workflow_problem(repo, branch, token)
+        if checked[repo]:
+            mark_ci_wait_stuck(bead, token, checked[repo])
 
 
 def dispatch_safely(token, bot, max_spawn, dry_run, used=None):
@@ -1759,6 +1758,73 @@ def repo_has_ci_workflows(repo, ref, token):
     return False
 
 
+def workflow_problem(text):
+    """Why *text* cannot be an Actions workflow, or None.
+
+    Structural only: whether its jobs can succeed is CI's business. PyYAML is
+    used when installed; otherwise top-level ``on:`` and ``jobs:`` lines must
+    exist, which still catches a file whose newlines are literal ``\\n``.
+    """
+    if not text.strip():
+        return "is empty"
+    if "\\n" in text and text.count("\n") <= 1:
+        return "contains literal \\n sequences instead of line breaks"
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    if yaml is None:
+        if not re.search(r"^jobs\s*:", text, re.MULTILINE):
+            return "has no top-level `jobs:`"
+        if not re.search(r"""^(on|"on"|'on')\s*:""", text, re.MULTILINE):
+            return "has no top-level `on:` trigger"
+        return None
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return "is not valid YAML"
+    if not isinstance(document, dict):
+        return "is not a YAML mapping"
+    if True not in document and "on" not in document:  # YAML 1.1 reads `on` as true
+        return "has no top-level `on:` trigger"
+    if not isinstance(document.get("jobs"), dict) or not document["jobs"]:
+        return "has no top-level `jobs:`"
+    return None
+
+
+def ci_workflow_problem(repo, ref, token):
+    """Why no pull from *ref* can ever report checks, or None.
+
+    A workflow that cannot be fetched is given the benefit of the doubt: an
+    outage must never hold work. Missing directories are absence, as before.
+    """
+    found = False
+    for directory in WORKFLOW_DIRS:
+        try:
+            entries = gitea(f"/repos/{repo}/contents/{directory}?ref={ref}", token)
+        except Exception:  # noqa: BLE001 - absent directory is a 404
+            continue
+        for entry in entries or []:
+            path = entry.get("path", "")
+            if not path.endswith((".yml", ".yaml")):
+                continue
+            found = True
+            try:
+                text = fetch_file_for_preflight(repo, path, token, ref=ref)
+            except Exception as exc:  # noqa: BLE001 - outage: never hold on it
+                print(f"  {repo}: could not read {path} ({exc.__class__.__name__}); not checked",
+                      file=sys.stderr)
+                continue
+            problem = workflow_problem(text) if text is not None else None
+            if problem:
+                return (f"{path} on {ref} {problem}, so Gitea cannot run its checks; "
+                        "fix the workflow file")
+    if not found:
+        return (f"{repo} has no CI workflow under {' or '.join(WORKFLOW_DIRS)}, so no "
+                "pull request from it can ever report checks")
+    return None
+
+
 def bead_age_seconds(bead, now=None):
     """Seconds since bd last wrote the bead; a bead awaiting CI is not written."""
     stamp = bead.get("updated_at") or bead.get("created_at")
@@ -1793,7 +1859,7 @@ def mark_ci_wait_stuck(bead, token, reason):
     set_phase(bead, PHASE_STUCK, stuck_reason=reason, publication_state="ci-wait-stuck")
     gitea(f"/repos/{metadata['repo']}/issues/{metadata['issue']}/comments", token, "POST", {
         "body": f"Waiting for CI stopped: {reason}. The merge gate requires green "
-                "checks. Add a workflow (or fix the runner), then remove the "
+                "checks. Add or fix the workflow (or the runner), then remove the "
                 f"`{STUCK_LABEL}` label from the bead to resume."
     })
     print(f"  {metadata['repo']}#{metadata['issue']}: CI wait stuck ({reason})")
