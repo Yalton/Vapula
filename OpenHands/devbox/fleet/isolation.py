@@ -10,6 +10,7 @@ a long-lived shared container's mounts.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import os
 from pathlib import Path
 import shutil
@@ -25,6 +26,11 @@ import uuid
 IMAGE = os.environ.get("FLEET_AGENT_IMAGE", "fleet-worker:latest")
 DOCKER = os.environ.get("FLEET_DOCKER", "docker")
 VERIFY_TIMEOUT_SECONDS = int(os.environ.get("FLEET_VERIFY_TIMEOUT", "300"))
+# `docker create` only prepares the container; it is not the verification.
+CREATE_TIMEOUT_SECONDS = 60
+CREATE_GRACE_SECONDS = 15
+# A Created or Exited verifier older than this was leaked by its launch.
+STALE_VERIFIER_SECONDS = 3600
 # Workers run on a dedicated bridge created by deploy.sh with inter-container
 # traffic disabled, so no worker can reach another worker's server.
 WORKER_NETWORK = os.environ.get("FLEET_WORKER_NETWORK", "fleet-workers")
@@ -118,11 +124,20 @@ def env_args(values: dict[str, str]) -> list[str]:
     return [arg for name in sorted(values) for arg in ("--env", name)]
 
 
-def _hardening_args(name: str, workspace: Path, *, network: str, detached: bool) -> list[str]:
-    """The complete container boundary. Keep this list intentionally explicit."""
+def _hardening_args(name: str, workspace: Path, *, network: str, detached: bool,
+                    create: bool = False) -> list[str]:
+    """The complete container boundary. Keep this list intentionally explicit.
+
+    *create* yields `docker create` arguments instead of `docker run`: the
+    container exists by name once the command returns, and its caller removes
+    it explicitly.
+    """
+    if create:
+        launch = ["create"]
+    else:
+        launch = ["run", *(["--detach"] if detached else []), *([] if detached else ["--rm"])]
     return [
-        "run", *( ["--detach"] if detached else [] ),
-        *( [] if detached else ["--rm"] ), "--name", name,
+        *launch, "--name", name,
         "--network", network,
         # UID is the unprivileged image user; GID is the controller-owned
         # checkout group, made writable immediately before this launch.
@@ -249,6 +264,59 @@ def stop_worker(container: str) -> None:
         remove()  # Idempotent; "removal already in progress" is harmless.
 
 
+def _await_container(name: str, seconds: float) -> None:
+    """Wait up to *seconds* for a container whose creation is in flight to appear."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        check = subprocess.run([DOCKER, "inspect", name],
+                               text=True, capture_output=True, check=False, timeout=10)
+        if check.returncode == 0:
+            return
+        time.sleep(0.5)
+
+
+def _docker_created_at(value: str) -> float | None:
+    """Epoch seconds from `docker ps` CreatedAt ("2026-10-04 10:00:00 +0000 UTC")."""
+    try:
+        return datetime.strptime(" ".join(value.split()[:3]), "%Y-%m-%d %H:%M:%S %z").timestamp()
+    except ValueError:
+        return None
+
+
+def reap_stale_verifiers(max_age_seconds: float = STALE_VERIFIER_SECONDS) -> list[str]:
+    """Remove fleet-verifier containers left Created or Exited for too long.
+
+    Verifier names are controller-owned and a live verifier is Running, or
+    Created/Exited only for the seconds around its run. One older than
+    *max_age_seconds* (well beyond the verify timeout) was leaked by an
+    interrupted launch. A Docker failure removes nothing.
+    """
+    try:
+        listing = _run(["ps", "--all", "--filter", "name=^fleet-verifier-",
+                        "--filter", "status=created", "--filter", "status=exited",
+                        "--format", "{{.Names}}\t{{.CreatedAt}}"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = (str(exc).splitlines() or [exc.__class__.__name__])[0]
+        print(f"  docker: could not list stale verifiers ({detail})", file=sys.stderr)
+        return []
+    now = time.time()
+    removed = []
+    for line in listing.stdout.splitlines():
+        name, _, created = line.partition("\t")
+        name, created_at = name.strip(), _docker_created_at(created)
+        if not name.startswith("fleet-verifier-") or created_at is None:
+            continue
+        if now - created_at < max_age_seconds:
+            continue
+        try:
+            stop_worker(name)
+        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            print(f"  could not remove stale verifier {name} ({exc})", file=sys.stderr)
+            continue
+        removed.append(name)
+    return removed
+
+
 def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None = None) -> tuple[bool, str]:
     """Run *command* in a fresh, network-isolated snapshot of a candidate."""
     if not isinstance(command, str) or not command.strip():
@@ -268,17 +336,34 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
         # without changing the retained candidate source.
         make_worker_writable(snapshot)
         name = _name("verifier")
-        args = _hardening_args(name, snapshot, network="none", detached=False) + [
+        args = _hardening_args(name, snapshot, network="none", detached=False, create=True) + [
             "--entrypoint", "/bin/sh", IMAGE, "-c", command,
         ]
         timeout = VERIFY_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+        # Create, then start: a killed `docker run` can leave the daemon still
+        # creating the container, so a removal right after the timeout finds
+        # nothing and the container appears later, stranded in Created. Once
+        # `docker create` has returned the container exists by name, so the
+        # stop_worker below can always prove it gone.
         try:
-            process = subprocess.run([DOCKER, *args], text=True, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            stop_worker(name)
-            output = ((exc.stdout or "") + (exc.stderr or ""))[-12000:]
-            return False, f"{output}\nverification timed out after {timeout}s".strip()
+            try:
+                subprocess.run([DOCKER, *args], text=True, capture_output=True, check=True,
+                               timeout=CREATE_TIMEOUT_SECONDS)
+            except subprocess.CalledProcessError as exc:
+                detail = (exc.stderr or exc.stdout or "").strip()[-2000:]
+                return False, f"could not create verifier: {detail}"
+            except subprocess.TimeoutExpired:
+                # The same race, one step earlier; reap_stale_verifiers is the
+                # backstop if the container lands after this grace period.
+                _await_container(name, CREATE_GRACE_SECONDS)
+                return False, f"verifier could not be created within {CREATE_TIMEOUT_SECONDS}s"
+            try:
+                process = subprocess.run([DOCKER, "start", "--attach", name], text=True,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                output = ((exc.stdout or "") + (exc.stderr or ""))[-12000:]
+                return False, f"{output}\nverification timed out after {timeout}s".strip()
         finally:
             stop_worker(name)
             # The verifier may create mode-0600 bytecode or fixture state as

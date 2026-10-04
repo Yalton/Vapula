@@ -151,6 +151,102 @@ class IsolationTests(unittest.TestCase):
         self.assertGreaterEqual(state["rm"], 2)
         self.assertFalse(state["exists"])
 
+    def _snapshot_verify(self, docker, command="true", **kwargs):
+        with patch("fleet.isolation.subprocess.run", side_effect=docker) as run, \
+             patch("fleet.isolation.time.sleep"), \
+             tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            source.mkdir()
+            result = isolation.verify(source, command, **kwargs)
+        return result, [c.args[0] for c in run.call_args_list]
+
+    def test_verifier_is_created_by_name_before_it_runs(self):
+        # `docker run` killed by a timeout could leave the daemon still
+        # creating the container, past any removal (lads-2hp). Creating first
+        # means the name exists before anything can time out.
+        def docker(args, **kwargs):
+            if args[1] == "inspect":
+                return subprocess.CompletedProcess(args, 1, "", "No such object")
+            return subprocess.CompletedProcess(args, 0, "ok\n", "")
+        (passed, _), calls = self._snapshot_verify(docker)
+        self.assertTrue(passed)
+        self.assertEqual(calls[0][1], "create")
+        self.assertNotIn("--rm", calls[0])
+        name = calls[0][calls[0].index("--name") + 1]
+        self.assertEqual(calls[1][1:], ["start", "--attach", name])
+        self.assertIn([isolation.DOCKER, "rm", "--force", "--volumes", name], calls)
+
+    def test_a_timed_out_verifier_is_removed_after_it_was_created(self):
+        state = {"exists": False}
+
+        def docker(args, **kwargs):
+            if args[1] == "create":
+                state["exists"] = True
+                return subprocess.CompletedProcess(args, 0, "id\n", "")
+            if args[1] == "start":
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"], output="partial", stderr="")
+            if args[1] == "rm":
+                state["exists"] = False
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if args[1] == "inspect" and state["exists"]:
+                return subprocess.CompletedProcess(args, 0, "[{}]", "")
+            return subprocess.CompletedProcess(args, 1, "", "No such object")
+        (passed, detail), _ = self._snapshot_verify(docker, "sleep 30", timeout_seconds=7)
+        self.assertFalse(passed)
+        self.assertIn("timed out after 7s", detail)
+        self.assertFalse(state["exists"])
+
+    def test_a_create_that_times_out_waits_for_the_late_container_then_removes_it(self):
+        state = {"exists": False, "inspects": 0}
+
+        def docker(args, **kwargs):
+            if args[1] == "create":
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            if args[1] == "start":
+                self.fail("a container that was never confirmed created is not started")
+            if args[1] == "rm":
+                state["exists"] = False
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if args[1] == "inspect":
+                state["inspects"] += 1
+                if state["inspects"] == 2:
+                    state["exists"] = True  # the daemon finishes the create
+                if state["exists"]:
+                    return subprocess.CompletedProcess(args, 0, "[{}]", "")
+            return subprocess.CompletedProcess(args, 1, "", "No such object")
+        (passed, detail), calls = self._snapshot_verify(docker)
+        self.assertFalse(passed)
+        self.assertIn("could not be created", detail)
+        self.assertFalse(state["exists"])
+        self.assertTrue(any(c[1] == "rm" for c in calls))
+
+    @patch("fleet.isolation.stop_worker")
+    @patch("fleet.isolation._run")
+    def test_only_old_created_or_exited_verifiers_are_reaped(self, run, stop):
+        run.return_value.stdout = (
+            "fleet-verifier-00000000000000aa\t2026-10-04 08:00:00 +0000 UTC\n"
+            "fleet-verifier-00000000000000bb\t2026-10-04 09:59:00 +0000 UTC\n"
+            "fleet-worker-00000000000000cc\t2026-10-01 00:00:00 +0000 UTC\n"
+            "fleet-verifier-00000000000000dd\tgarbage\n")
+        now = isolation._docker_created_at("2026-10-04 10:00:00 +0000 UTC")
+        with patch("fleet.isolation.time.time", return_value=now):
+            removed = isolation.reap_stale_verifiers()
+        self.assertEqual(removed, ["fleet-verifier-00000000000000aa"])
+        stop.assert_called_once_with("fleet-verifier-00000000000000aa")
+        argv = run.call_args.args[0]
+        self.assertIn("--all", argv)
+        self.assertIn("name=^fleet-verifier-", argv)
+        self.assertIn("status=created", argv)
+        self.assertIn("status=exited", argv)
+        self.assertNotIn("status=running", argv)
+
+    @patch("fleet.isolation.stop_worker")
+    @patch("fleet.isolation._run", side_effect=OSError("no docker"))
+    def test_a_docker_failure_reaps_no_verifier(self, _run, stop):
+        with patch("builtins.print"):
+            self.assertEqual(isolation.reap_stale_verifiers(), [])
+        stop.assert_not_called()
+
     def test_new_worker_names_match_the_broker_pattern(self):
         self.assertRegex(isolation.new_worker_name(), r"^fleet-worker-[0-9a-f]{16}$")
 
