@@ -2066,6 +2066,59 @@ class OrphanWorkerTests(unittest.TestCase):
         self.assertEqual(events[1], "start")
 
 
+    def _ci_preparing(self, **extra):
+        # A crash after name_worker: the new container name and ci-preparing
+        # are on record, the previous attempt's conversation is still there.
+        return {"id": "fleet-1", "status": "in_progress", "labels": ["tier:claude"],
+                "metadata": {"repo": "o/r", "issue": 1, "phase": "ci-preparing",
+                             "attempt_kind": "ci", **worker_metadata("ci_conversation_id", "ci-old"),
+                             "candidate_workspace": "/projects/o-r-pr-11-cifix-2",
+                             "candidate_branch": "fix/issue-1", **extra}}
+
+    def test_interrupted_ci_fix_stops_and_revokes_its_worker_then_returns_to_ci_failed(self):
+        from unittest.mock import MagicMock
+        order = MagicMock()
+        order.revoke.return_value = {}
+        bead = self._ci_preparing(worker_container=self.NAME)
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan.isolation, "stop_worker", order.stop_worker), \
+                patch.object(scan.broker_client, "revoke", order.revoke), \
+                patch.object(scan.beads, "set_metadata", order.set_metadata), \
+                patch.object(scan, "queue_retained_repair") as queue, \
+                patch("builtins.print"):
+            scan.recover_ci_candidates("token")
+        self.assertEqual([c[0] for c in order.mock_calls],
+                         ["stop_worker", "revoke", "set_metadata"])
+        order.stop_worker.assert_called_once_with(self.NAME)
+        self.assertEqual(order.set_metadata.call_args.kwargs["phase"], "ci-failed")
+        self.assertEqual(order.set_metadata.call_args.kwargs["worker_container"], "")
+        queue.assert_not_called()  # the next scan takes the ci-failed path
+
+    def test_an_interrupted_ci_fix_is_no_longer_skipped_as_already_preparing(self):
+        bead = self._ci_preparing(worker_container=self.NAME)
+        def persist(_bead_id, **fields):
+            bead["metadata"].update(fields)
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan.isolation, "stop_worker"), \
+                patch.object(scan.broker_client, "revoke", return_value={}), \
+                patch.object(scan.beads, "set_metadata", side_effect=persist), \
+                patch("builtins.print"):
+            scan.recover_ci_candidates("token")
+        self.assertEqual(bead["metadata"]["phase"], "ci-failed")
+        self.assertEqual(bead["metadata"]["worker_container"], "")
+
+    def test_a_failed_stop_keeps_the_interrupted_ci_fix_on_record(self):
+        bead = self._ci_preparing(worker_container=self.NAME)
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan.isolation, "stop_worker", side_effect=RuntimeError("stuck")), \
+                patch.object(scan.broker_client, "revoke", return_value={}), \
+                patch.object(scan.beads, "set_metadata") as metadata, \
+                patch("builtins.print"):
+            with self.assertRaises(scan.launch.StopFailed):
+                scan.recover_ci_candidates("token")
+        metadata.assert_not_called()
+
+
 class ClosedBeadWorkerReapTests(unittest.TestCase):
     """A worker whose bead is no longer in_progress is stopped and revoked."""
 

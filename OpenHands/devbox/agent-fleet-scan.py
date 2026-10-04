@@ -102,6 +102,7 @@ WORKFLOW_DIRS = (".gitea/workflows", ".github/workflows")
 # interpreted as legacy running work, so rollout never needs a queue rebuild.
 PHASE_RUNNING = "running"
 PHASE_CI_RUNNING = "ci-running"
+PHASE_CI_PREPARING = "ci-preparing"
 PHASE_VERIFYING = "verifying"
 PHASE_AWAITING_CI = "awaiting-ci"
 PHASE_STUCK = "stuck"
@@ -2027,6 +2028,17 @@ def recover_ci_candidates(token):
                 stop_and_revoke(bead, launched_container(metadata["worker_container"]))
             mark_repair_stuck(bead, token, "repair launch interrupted before conversation ID persisted")
             continue
+        if metadata.get("phase") == PHASE_CI_PREPARING:
+            # A scan died between recording a CI-repair container and its
+            # conversation. Remediation skips this phase as already underway,
+            # so without this the bead wedges with that container running.
+            # Stop it first: a failed stop keeps the name on record.
+            if metadata.get("worker_container"):
+                stop_and_revoke(bead, launched_container(metadata["worker_container"]))
+            beads.set_metadata(bead["id"], phase="ci-failed", worker_container="")
+            print(f"  {metadata.get('repo')}#{metadata.get('issue')}: interrupted CI repair "
+                  "launch stopped; returned to ci-failed")
+            continue
         if metadata.get("phase") == PHASE_REPAIR_PREPARED:
             mark_repair_stuck(bead, token, "legacy Canvas repair cannot be resumed as an isolated worker")
             continue
@@ -2388,7 +2400,7 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
                 continue
             metadata = bead.get("metadata") or {}
             phase_name = metadata.get("phase")
-            if phase_name in {PHASE_CI_RUNNING, PHASE_VERIFYING, "ci-preparing"}:
+            if phase_name in {PHASE_CI_RUNNING, PHASE_VERIFYING, PHASE_CI_PREPARING}:
                 print(f"  {repo}#{issue_number}: CI repair already {phase_name}")
                 continue
             if phase_name == PHASE_AWAITING_CI:
@@ -2422,7 +2434,7 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
 
             def name_worker(name, bead_id=bead["id"]):
                 beads.set_metadata(
-                    bead_id, worker_container=name, phase="ci-preparing",
+                    bead_id, worker_container=name, phase=PHASE_CI_PREPARING,
                     candidate_workspace=str(WORKSPACE_ROOT / f"{repo.replace('/', '-')}-pr-{pr_number}-cifix-{attempts + 1}"),
                     candidate_branch=(pr.get("head") or {}).get("ref", ""),
                     destination_branch=(pr.get("base") or {}).get("ref", ""),
