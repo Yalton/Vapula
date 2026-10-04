@@ -147,6 +147,13 @@ else
   echo "Canvas extension source absent; preserving the installed Fleet extension"
 fi
 
+# The scanner and Messenger share one venv: OpenCode workers need httpx.
+# It must exist before the scan timer runs the scanner from it.
+scp "$SRC/messenger-requirements.txt" "$HOST:/tmp/fleet-messenger-requirements.txt"
+ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fleet/messenger-venv \
+  && uv pip install --python \$HOME/agent-fleet/messenger-venv/bin/python -r /tmp/fleet-messenger-requirements.txt \
+  && rm -f /tmp/fleet-messenger-requirements.txt"
+
 # Keep the host timer and the mounted scanner in lockstep.  The unit runs the
 # scanner in the Canvas container, where its Beads database and subscription
 # credential homes are actually mounted. Enabled last: image and broker exist.
@@ -170,10 +177,6 @@ ssh "$HOST" "install -m 0644 /tmp/agent-fleet-watchdog.service \$HOME/.config/sy
 # exists: contacts and password hashes are the owner's to create. Unfinished
 # OpenCode turns cannot resume after a Messenger restart, so the restart waits
 # while any direct worker runs, and also when that cannot be checked.
-scp "$SRC/messenger-requirements.txt" "$HOST:/tmp/fleet-messenger-requirements.txt"
-ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fleet/messenger-venv \
-  && uv pip install --python \$HOME/agent-fleet/messenger-venv/bin/python -r /tmp/fleet-messenger-requirements.txt \
-  && rm -f /tmp/fleet-messenger-requirements.txt"
 (cd "$SRC/messenger-ui" && npm ci && npm run build)
 tar -C "$SRC/messenger-ui/dist" -cf - . | ssh "$HOST" "rm -rf \$HOME/agent-fleet/messenger-ui \
   && mkdir -p \$HOME/agent-fleet/messenger-ui && tar -C \$HOME/agent-fleet/messenger-ui -xf -"

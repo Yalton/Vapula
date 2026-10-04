@@ -18,6 +18,9 @@ PAGE_LIMIT = 50
 
 def fetch_events(worker, since):
     """Events at or after *since*, oldest first, from the worker's own API."""
+    if worker.runtime == isolation.OPENCODE:
+        from fleet import opencode_worker
+        return opencode_worker.fetch_events(worker, timeout=REQUEST_TIMEOUT)
     items, page = [], None
     for _ in range(PAGE_LIMIT):
         query = {"limit": 100, "sort_order": "TIMESTAMP"}

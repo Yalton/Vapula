@@ -68,7 +68,8 @@ def record(worker, *, tier: str, broker_token: str, repo: str, issue, title: str
     with _update() as entries:
         entries[worker.container] = {
             "container": worker.container, "endpoint": worker.endpoint, "key": worker.key,
-            "conversation": worker.conversation, "tier": tier, "broker_token": broker_token,
+            "conversation": worker.conversation, "runtime": worker.runtime,
+            "tier": tier, "broker_token": broker_token,
             "repo": repo, "issue": issue, "title": title, "bead": bead, "attempt": attempt,
             "started_at": now(), "stopped_at": None, "broker_usage": None,
         }

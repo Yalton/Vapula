@@ -121,7 +121,7 @@ async def start_opencode_worker(
     if health_timeout <= 0:
         raise ValueError("health timeout must be positive")
     name = name or "fleet-opencode-" + secrets.token_hex(8)
-    if not re.fullmatch(r"fleet-(?:opencode|direct)-[a-zA-Z0-9_-]+", name):
+    if not re.fullmatch(r"fleet-(?:opencode|direct|worker)-[a-zA-Z0-9_-]+", name):
         raise ValueError("invalid OpenCode worker name")
     password = secrets.token_urlsafe(32)
     args = isolation._hardening_args(
