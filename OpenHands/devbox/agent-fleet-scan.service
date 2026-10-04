@@ -17,7 +17,7 @@ Environment=FLEET_BROKER_URL=http://172.17.0.1:8790
 EnvironmentFile=-%h/.config/agent-fleet/worker-image.env
 # The messenger venv carries httpx for the OpenCode client; deploy.sh builds it.
 ExecStart=/bin/sh -c 'exec %h/agent-fleet/messenger-venv/bin/python -u %h/agent-fleet/controller/agent-fleet-scan.py --max-spawn 1 --token-stdin < %h/.config/agent-fleet/gitea-token'
-# No ProtectSystem=/PrivateTmp= here (lads-djn): in a user unit they imply a
+# No ProtectSystem=/PrivateTmp= here (vap-djn): in a user unit they imply a
 # user namespace (PrivateUsers), where setuid sudo cannot gain root, and
 # fleet/isolation.py and fleet/recovery.py need `sudo chown` to reclaim
 # worker-owned checkouts. PrivateTmp would also hide the verifier's

@@ -17,7 +17,7 @@ Environment=BD_BIN=%h/.local/bin/bd
 Environment=FLEET_GITEA_TOKEN_FILE=%h/.config/agent-fleet/messenger-gitea-token
 EnvironmentFile=-%h/.config/agent-fleet/worker-image.env
 ExecStart=%h/agent-fleet/messenger-venv/bin/python -u -m messenger
-# No ProtectSystem=/PrivateTmp= here (lads-djn): in a user unit they imply a
+# No ProtectSystem=/PrivateTmp= here (vap-djn): in a user unit they imply a
 # user namespace (PrivateUsers), where setuid sudo cannot gain root, and
 # fleet/isolation.py and fleet/recovery.py need `sudo chown` to reclaim
 # worker-owned checkouts. PrivateTmp would also hide the verifier's

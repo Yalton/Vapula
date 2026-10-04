@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3 stdlib (unittest, urllib, fcntl), bash deploy script, systemd user units, a plain ES-module Canvas extension (no build step), Playwright for the live check.
 
-**Spec:** `docs/superpowers/specs/2026-09-26-fleet-canvas-view-design.md` (bead `lads-mcj`)
+**Spec:** `docs/superpowers/specs/2026-09-26-fleet-canvas-view-design.md` (bead `vap-mcj`)
 
 ## Global Constraints
 
@@ -1781,8 +1781,8 @@ Expected: url ends `/canvas/extensions/fleet/fleet`; `has worker row true`; `str
 - [ ] **Step 6: Record the outcome**
 
 ```bash
-bd update lads-mcj --notes="Fleet page live on devhost Canvas: fleet-view.service + extension 'fleet'. Proven: <paste Step 5 output>."
-bd close lads-mcj
+bd update vap-mcj --notes="Fleet page live on devhost Canvas: fleet-view.service + extension 'fleet'. Proven: <paste Step 5 output>."
+bd close vap-mcj
 ```
 
-Report the files changed, test counts, the live check result, and the still-open `lads-jug` (the old Canvas automation still appears in the sidebar) to the user. Propose the commit and PR commands; don't run them without approval.
+Report the files changed, test counts, the live check result, and the still-open `vap-jug` (the old Canvas automation still appears in the sidebar) to the user. Propose the commit and PR commands; don't run them without approval.

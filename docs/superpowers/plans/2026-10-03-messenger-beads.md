@@ -825,7 +825,7 @@ Behaviour:
 
 - [ ] Ask the owner to approve push and deploy.
 - [ ] `git push`; `bash OpenHands/devhost/deploy.sh`; confirm `fleet-messenger.service` active; `bd -C ~/agent-fleet/beads/messenger list` works after the first plan.
-- [ ] Live: Local, empty repository, "Make a calculator in python" → plan shown, beads run one by one, `main` gets one commit per bead, all tests pass. Then a harder task chosen from the harness spike. Record results in bead `lads-u8s`.
+- [ ] Live: Local, empty repository, "Make a calculator in python" → plan shown, beads run one by one, `main` gets one commit per bead, all tests pass. Then a harder task chosen from the harness spike. Record results in bead `vap-u8s`.
 
 ---
 

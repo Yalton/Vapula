@@ -30,7 +30,7 @@ This section replaces everything below it. Older sections are history.
 | New repos + open access | specs/2026-10-02-messenger-new-repos-design.md | plans/2026-10-02-messenger-new-repos.md | done, deployed, live-tested (`fleet/calc` landed) |
 | Beads (plan → one Local worker per bead) | specs/2026-10-03-messenger-beads-design.md | plans/2026-10-03-messenger-beads.md | **mid-execution** (below) |
 
-## Beads plan — exact progress (bead `lads-u8s`)
+## Beads plan — exact progress (bead `vap-u8s`)
 
 Executed subagent-driven (owner's choice). Ledger with every ruling, deferred
 minor, brief, report and review package:
@@ -75,11 +75,11 @@ wave, then Task 8 with the owner.
 
 ## Known follow-ups (beads)
 
-`lads-y49` always-failing launch loops · `lads-dfd` Gitea outage during import
-burns an attempt · `lads-2av` retry after push rejection gets empty-repo wording ·
-`lads-tc4` non-string instruction → 500 · `lads-27m` steering message shown
+`vap-y49` always-failing launch loops · `vap-dfd` Gitea outage during import
+burns an attempt · `vap-2av` retry after push rejection gets empty-repo wording ·
+`vap-tc4` non-string instruction → 500 · `vap-27m` steering message shown
 twice · flaky `test_recovery ... does_not_follow_worker_symlinks` (~1 in 4 full
-runs) · `lads-805` (messenger umbrella), `lads-186` (new repos), `lads-u8s`
+runs) · `vap-805` (messenger umbrella), `vap-186` (new repos), `vap-u8s`
 (beads).
 
 ## Gotchas learned
@@ -101,7 +101,7 @@ runs) · `lads-805` (messenger umbrella), `lads-186` (new repos), `lads-u8s`
 
 # Fleet handoff — 2026-09-26 — Canvas Fleet page, mid-build — read this first
 
-## What is being built (bead `lads-mcj`)
+## What is being built (bead `vap-mcj`)
 
 The user wants to watch fleet agents in the OpenHands Canvas UI, **watch only**
 (no pausing or messaging workers from Canvas). The design was agreed section by
@@ -195,14 +195,14 @@ first, and pages with `next_page_id`.
 
 ## Beads filed this session
 
-- `lads-1vw`: the worker prompt leaks host paths and `bd` commands. The source
+- `vap-1vw`: the worker prompt leaks host paths and `bd` commands. The source
   is likely `spawn()`, which builds `memory_step`.
-- `lads-6va`: worker conversation state lives inside the candidate checkout.
-- `lads-wcp`: show live broker token use per running worker.
+- `vap-6va`: worker conversation state lives inside the candidate checkout.
+- `vap-wcp`: show live broker token use per running worker.
 
 ## Still waiting on the user
 
-`lads-jug` (P0), the old Canvas "Agent fleet scan" automation, is still running
+`vap-jug` (P0), the old Canvas "Agent fleet scan" automation, is still running
 every 15 minutes. It showed failures in the Canvas sidebar on 2026-09-26.
 Details are in the section below.
 
@@ -212,7 +212,7 @@ Details are in the section below.
 
 ## Stop points needing a decision (do these before anything else)
 
-1. **Old Canvas automation is still a second scheduler** — bead `lads-jug` (P0).
+1. **Old Canvas automation is still a second scheduler** — bead `vap-jug` (P0).
    Canvas automation "Agent fleet scan" (cron every 15 min) still runs the
    pre-migration scanner `~/.openhands/agent-fleet-scan.py` (dated 2026-09-21)
    with its own Beads queue under `~/.openhands/beads`. Since 2026-09-22 it ran
@@ -225,7 +225,7 @@ Details are in the section below.
    - Then check: no new "Agent fleet scan" conversations; Allstotle issues have
      no duplicate claims or PRs (Gitea issue comments, open PRs).
 
-2. **Fleet work is not visible in the Canvas UI** — bead `lads-mcj` (P1).
+2. **Fleet work is not visible in the Canvas UI** — bead `vap-mcj` (P1).
    The user expected to watch agents in Canvas. Since the isolation work
    (2026-09-21/22), each worker is a standalone `openhands-agent-server`
    container started by the host controller — still OpenHands, but not a Canvas
@@ -236,7 +236,7 @@ Details are in the section below.
    - a `fleet status` command or small page (issues, workers, phase, usage),
    - phase comments on the Gitea issue.
 
-## How to see what the fleet is doing today (until lads-mcj is done)
+## How to see what the fleet is doing today (until vap-mcj is done)
 
 ```sh
 # Scanner decisions (claims, publishes, merges, capacity):
@@ -273,14 +273,14 @@ Merged to master as PR #2 (`7b4d11a`) and deployed. Canvas no longer mounts the
 old Claude/Codex homes (PR #3, `4eb6255`; backup
 `~/openhands/compose.yaml.bak-20260925` on devhost). The old home directories
 still exist on disk. Details, operating commands, and proof are in the
-2026-09-25 section below. Parked: budget-cap E2E (`lads-ia4`).
+2026-09-25 section below. Parked: budget-cap E2E (`vap-ia4`).
 
 ## Open beads (local stealth workspace, `bd list --status open`)
 
-`lads-jug` (P0) old Canvas automation · `lads-mcj` (P1) Canvas visibility ·
-`lads-ia4` cap E2E · `lads-dna` broker→Headroom path · smaller hardening:
-`lads-ni0 lads-746 lads-1nm lads-6gw lads-8kq lads-9i3 lads-9ng lads-qcz
-lads-e4d lads-ehx`.
+`vap-jug` (P0) old Canvas automation · `vap-mcj` (P1) Canvas visibility ·
+`vap-ia4` cap E2E · `vap-dna` broker→Headroom path · smaller hardening:
+`vap-ni0 vap-746 vap-1nm vap-6gw vap-8kq vap-9i3 vap-9ng vap-qcz
+vap-e4d vap-ehx`.
 
 ## Working-tree notes
 
@@ -288,7 +288,7 @@ lads-e4d lads-ehx`.
   headroom markers and `.serena/` are dirty (unrelated, never commit).
 - SDD ledger for the broker plan (rulings, reviews):
   `.superpowers/sdd/2026-09-23-fleet-credential-broker/progress.md`
-  (git-ignored; delete once lads-ia4 is done).
+  (git-ignored; delete once vap-ia4 is done).
 
 ---
 
@@ -335,11 +335,11 @@ plan: `docs/superpowers/plans/2026-09-23-fleet-credential-broker.md`.
 
 ### Open follow-ups (local Beads, prefix `lads`)
 
-- `lads-ia4` run the budget-cap E2E once Claude is back under the 70% gate
+- `vap-ia4` run the budget-cap E2E once Claude is back under the 70% gate
   (parked 2026-09-25: Claude weekly 75%, Codex weekly 97%).
-- `lads-dna` point the broker at a loopback-only Headroom or the vendors.
-- `lads-ni0`, `lads-746`, `lads-1nm`, `lads-6gw`, `lads-8kq`, `lads-9i3`,
-  `lads-9ng`, `lads-qcz`, `lads-e4d`, `lads-ehx`: smaller hardening items.
+- `vap-dna` point the broker at a loopback-only Headroom or the vendors.
+- `vap-ni0`, `vap-746`, `vap-1nm`, `vap-6gw`, `vap-8kq`, `vap-9i3`,
+  `vap-9ng`, `vap-qcz`, `vap-e4d`, `vap-ehx`: smaller hardening items.
 - Not done, needs a decision: `OpenHands/devhost/compose.yaml` still mounts the
   old Claude/Codex login homes into the Canvas container.
 
@@ -713,7 +713,7 @@ Relevant fleet changes are also uncommitted. Do not use destructive Git cleanup
 commands.
 # Fleet handoff — 2026-09-29 — paused at user request — read first
 
-The user explicitly paused work because context was filling. Do not resume implementation, deployment, or external writes until they ask. This section supersedes older entries below. The workflow ledger is session `01a0dfae-1576-7201-82b2-e4e021198113`, epoch 28; its pending work must be reconciled on resume. Durable local tasks are Beads `lads-4wy` (permanent fleet stalls) and `lads-0ck` (independent watchdog). The user explicitly approved (a) progress mirrored into **normal Canvas conversations** for isolated per-ticket workers and (b) creation of a private `openhands-bot/agent-fleet-ops` repository for one watchdog issue. Neither has been implemented yet.
+The user explicitly paused work because context was filling. Do not resume implementation, deployment, or external writes until they ask. This section supersedes older entries below. The workflow ledger is session `01a0dfae-1576-7201-82b2-e4e021198113`, epoch 28; its pending work must be reconciled on resume. Durable local tasks are Beads `vap-4wy` (permanent fleet stalls) and `vap-0ck` (independent watchdog). The user explicitly approved (a) progress mirrored into **normal Canvas conversations** for isolated per-ticket workers and (b) creation of a private `openhands-bot/agent-fleet-ops` repository for one watchdog issue. Neither has been implemented yet.
 
 ## What is live and proven
 
@@ -731,7 +731,7 @@ The user explicitly paused work because context was filling. Do not resume imple
 
 ## Resume sequence
 
-1. Inspect the workflow ledger and `bd show lads-4wy lads-0ck`; honor the pause until user explicitly resumes. Read this section, then inspect the actual local diff and failing full-suite cases without rewriting unrelated dirty files. Fix the full-suite regression, rerun focused/combined checks, and request a **scoped re-review** of Astra's four findings.
+1. Inspect the workflow ledger and `bd show vap-4wy vap-0ck`; honor the pause until user explicitly resumes. Read this section, then inspect the actual local diff and failing full-suite cases without rewriting unrelated dirty files. Fix the full-suite regression, rerun focused/combined checks, and request a **scoped re-review** of Astra's four findings.
 2. Implement per-ticket process isolation with a normal Canvas-list conversation that **mirrors progress** (user's explicit choice). Keep one ticket's tools out of the shared Canvas process. Establish a production-path fixture, then safely fence/retry #12; prove timeout cannot become a permanent silent stall. Do not promise full native tool-by-tool Canvas interaction: user chose a progress mirror.
 3. Create the explicitly approved private `openhands-bot/agent-fleet-ops` Gitea repo. Install/enable the independent watchdog service/timer, use one ongoing ops issue, and prove stopped-scanner alert, stale/blocked chain, idempotence, and healthy recovery through the real service/API. Keep its messages stable across repeated checks (no five-minute comment spam).
 4. Run combined checks, one coherent high-risk review of the isolation/live batch, fix required findings, deploy safely, verify timer/scanner/Canvas/Gitea states, and close only actually completed Beads. Update workflow ledger at transitions, not just at final.

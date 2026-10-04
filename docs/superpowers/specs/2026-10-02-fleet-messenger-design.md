@@ -52,7 +52,7 @@ something an agent waits on.
 ### Removed
 
 - The Canvas container and its compose service, including the "Agent fleet
-  scan" automation (resolves `lads-jug`).
+  scan" automation (resolves `vap-jug`).
 - `fleet/native_canvas.py`, `fleet/canvas_mirror.py`, `fleet/view.py`,
   `fleet/view_events.py`, `fleet-view.service`, the scanner's Canvas helpers
   (`canvas()`, `canvas_key()`, conversation cleanup), and the
@@ -227,7 +227,7 @@ review.
   `integration`, so it may merge a direct pull request first. The engine treats
   an already-merged pull request as `merged`.
 - **Messenger down.** Tickets do not depend on it. Direct threads pause and
-  resume on restart. The independent watchdog (`lads-0ck`) stays separate.
+  resume on restart. The independent watchdog (`vap-0ck`) stays separate.
 
 ## Security
 
@@ -273,10 +273,10 @@ Each gets its own spec later:
 
 ## Effect on open beads
 
-- `lads-mcj` (Canvas visibility): superseded by this design.
-- `lads-6va` (conversation state in the candidate checkout): no longer needed
+- `vap-mcj` (Canvas visibility): superseded by this design.
+- `vap-6va` (conversation state in the candidate checkout): no longer needed
   for history, which comes from the event cache. It stays open as a hygiene item.
-- `lads-4wy` (permanent stalls): the Canvas-mirror part is dropped; stall
+- `vap-4wy` (permanent stalls): the Canvas-mirror part is dropped; stall
   handling stays.
-- `lads-jug` (old Canvas automation): resolved at Canvas removal.
-- `lads-0ck` (watchdog): unchanged.
+- `vap-jug` (old Canvas automation): resolved at Canvas removal.
+- `vap-0ck` (watchdog): unchanged.

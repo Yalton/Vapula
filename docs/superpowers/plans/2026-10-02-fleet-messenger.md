@@ -3594,7 +3594,7 @@ While a direct task runs: `ssh yalt@192.168.1.154 systemctl --user restart fleet
 
 - [ ] **Step 6: Record results**
 
-Add a note to bead `lads-805` with the thread ids, PR numbers, and timings (`bd update lads-805 --notes "..."`). File a bead for every failure found.
+Add a note to bead `vap-805` with the thread ids, PR numbers, and timings (`bd update vap-805 --notes "..."`). File a bead for every failure found.
 
 ---
 
@@ -3608,7 +3608,7 @@ Requires a fresh, explicit go-ahead from the user after Task 14 passes. This tas
 
 - [ ] **Step 3: Stop Canvas on devhost** (`docker compose -f ~/openhands/compose.yaml stop openhands-agent-canvas`, then remove the service from `compose.yaml` with a dated backup) and redeploy.
 
-- [ ] **Step 4: Close beads:** `lads-jug`, `lads-mcj`; update `lads-4wy` to drop the Canvas-mirror scope.
+- [ ] **Step 4: Close beads:** `vap-jug`, `vap-mcj`; update `vap-4wy` to drop the Canvas-mirror scope.
 
 ---
 

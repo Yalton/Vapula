@@ -2345,7 +2345,7 @@ Expected: a `usage: claude 5h N% / 7d N%; codex 7d N%` line with numbers (not `u
 
 - [ ] **Step 7: Record progress**
 
-Run: `bd update lads-il6 --notes "Broker deployed; logins done; isolation checks passed (store absent, socket absent, 200 granted, 401 revoked); no-spawn scan measured both providers."`
+Run: `bd update vap-il6 --notes "Broker deployed; logins done; isolation checks passed (store absent, socket absent, 200 granted, 401 revoked); no-spawn scan measured both providers."`
 
 ---
 
@@ -2368,7 +2368,7 @@ Expected: the worker's requests start returning 429 `budget exhausted`, the conv
 
 - [ ] **Step 5: Record progress**
 
-Run: `bd update lads-il6 --notes "E2E: Claude issue #<N> published and merged with broker_usage recorded; low-budget issue #<M> hit 429 and followed the retry path; .fleet.json restored."`
+Run: `bd update vap-il6 --notes "E2E: Claude issue #<N> published and merged with broker_usage recorded; low-budget issue #<M> hit 429 and followed the retry path; .fleet.json restored."`
 
 ---
 
@@ -2388,5 +2388,5 @@ Expected: no output. The Canvas copies stay on disk untouched; Canvas's own UI m
 ```bash
 git add HANDOFF.md
 git commit -m "docs: record the credential broker rollout"
-bd close lads-il6 -r "Broker deployed and proven: E2E published and merged with broker_usage recorded; cap enforced; security review clean."
+bd close vap-il6 -r "Broker deployed and proven: E2E published and merged with broker_usage recorded; cap enforced; security review clean."
 ```
