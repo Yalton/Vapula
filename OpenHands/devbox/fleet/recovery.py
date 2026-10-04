@@ -287,13 +287,20 @@ def make_read_only(workspace: str | Path) -> None:
 
 
 def make_writable(workspace: str | Path) -> None:
-    """Restore owner write bits before replacing a prior reference checkout."""
+    """Restore owner write bits before replacing a prior reference checkout.
+
+    Git's detached auto-maintenance may still be adding and removing lock
+    files under .git after a commit, so an entry that vanishes is skipped.
+    """
     root = Path(workspace)
     for directory, directories, files in os.walk(root):
         for name in [*directories, *files]:
             path = Path(directory) / name
-            if not path.is_symlink():
-                path.chmod(path.stat().st_mode | 0o200)
+            try:
+                if not path.is_symlink():
+                    path.chmod(path.stat().st_mode | 0o200)
+            except FileNotFoundError:
+                continue
     root.chmod(root.stat().st_mode | 0o200)
 
 

@@ -23,6 +23,10 @@ WORKER_NAME = re.compile(
 )
 PROVIDERS = ("claude", "codex")
 MAX_CONCURRENT = 4
+# How long revoke() waits for the grant's in-flight requests to settle, so a
+# drained response's charge is in the record it returns. It stays well under
+# the admin client's 10 s socket timeout.
+REVOKE_WAIT = 5.0
 
 
 class Refused(Exception):
@@ -47,6 +51,7 @@ class Grant:
     # Tokens held by admitted, still-open requests: each one's worst case
     # (input floor plus its output limit) until it settles.
     reserved: int = 0
+    revoked: bool = False
 
 
 def _digest(token: str) -> str:
@@ -61,6 +66,7 @@ class GrantTable:
     def __init__(self, usage_dir: Path, clock=time.time):
         self.usage_dir, self.clock = Path(usage_dir), clock
         self._lock = threading.Lock()
+        self._settled = threading.Condition(self._lock)
         self._by_digest: dict[str, Grant] = {}
         self._by_worker: dict[str, str] = {}
 
@@ -98,15 +104,35 @@ class GrantTable:
         under budget could otherwise open several huge requests at once. The
         reservation is held until finish() releases it.
         """
-        reservation = max(0, int(reservation))
+        self.acquire(grant)
+        try:
+            self.reserve(grant, reservation)
+        except Refused:
+            self.finish(grant, 0)
+            raise
+
+    def acquire(self, grant: Grant) -> None:
+        """Take one of the grant's concurrency slots; finish() frees it.
+
+        The proxy takes the slot before it reads a request body, so a worker
+        cannot hold more than MAX_CONCURRENT connections mid-upload.
+        """
         with self._lock:
             if grant.active >= MAX_CONCURRENT:
                 raise Refused(403, "too many concurrent requests")
+            grant.active += 1
+
+    def reserve(self, grant: Grant, reservation: int) -> None:
+        """Reserve an acquired request's worst case and count it as a request."""
+        reservation = max(0, int(reservation))
+        with self._lock:
+            if grant.revoked:
+                # A request still uploading when its grant was revoked.
+                raise Refused(401, "grant revoked")
             spent = grant.input_tokens + grant.output_tokens
             if spent + grant.reserved + reservation > grant.budget:
                 raise Refused(429, "budget exhausted")
             grant.reserved += reservation
-            grant.active += 1
             grant.requests += 1
 
     def finish(self, grant: Grant, reservation: int) -> None:
@@ -114,6 +140,7 @@ class GrantTable:
         with self._lock:
             grant.active = max(0, grant.active - 1)
             grant.reserved = max(0, grant.reserved - max(0, int(reservation)))
+            self._settled.notify_all()
 
     def charge(self, grant: Grant, input_tokens: int, output_tokens: int) -> None:
         with self._lock:
@@ -133,13 +160,37 @@ class GrantTable:
                 "input_tokens": grant.input_tokens, "output_tokens": grant.output_tokens,
                 "requests": grant.requests, "denied": grant.denied}
 
-    def revoke(self, worker) -> dict:
+    def live(self) -> dict[str, dict]:
+        """Every live grant's usage so far, by worker (read-only)."""
+        with self._lock:
+            return {grant.worker: {**self.usage(grant), "budget": grant.budget,
+                                   "active": grant.active}
+                    for grant in self._by_digest.values()}
+
+    def revoke(self, worker, wait: float | None = None) -> dict:
+        """Kill a worker's token and return its usage record.
+
+        Stopping a worker's container makes the proxy drain its open
+        responses, whose charges land only when each request settles. So
+        revoke waits (up to REVOKE_WAIT) for in-flight requests before taking
+        the record; any still open after that are counted in
+        ``pending_requests`` and correct the on-disk record when they settle.
+        """
         if not isinstance(worker, str) or not WORKER_NAME.fullmatch(worker):
             return {}
+        wait = REVOKE_WAIT if wait is None else wait
         with self._lock:
             digest = self._by_worker.pop(worker, None)
             grant = self._by_digest.pop(digest, None) if digest else None
-            record = self.usage(grant) if grant else None
+            record = None
+            if grant is not None:
+                grant.revoked = True
+                end = time.monotonic() + wait
+                while grant.active and (left := end - time.monotonic()) > 0:
+                    self._settled.wait(left)
+                record = self.usage(grant)
+                if grant.active:
+                    record["pending_requests"] = grant.active
         if record is not None:
             self._save(record)
             return record

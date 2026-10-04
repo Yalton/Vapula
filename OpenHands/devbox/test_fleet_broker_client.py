@@ -38,6 +38,10 @@ class ClientTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_usage_reports_running_workers(self):
+        broker_client.register(WORKER, "claude", 10, 60)
+        self.assertEqual(broker_client.usage()[WORKER]["input_tokens"], 0)
+
     def test_register_revoke_status_round_trip(self):
         token = broker_client.register(WORKER, "claude", 10, 60)
         self.assertEqual(self.table.check(token).worker, WORKER)
@@ -71,7 +75,8 @@ class ClientTests(unittest.TestCase):
     def test_status_waits_longer_than_register(self):
         with patch.object(broker_client, "call", return_value={"providers": {}}) as call:
             broker_client.status()
-        self.assertEqual(call.call_args.kwargs["timeout"], 60)
+        self.assertEqual(call.call_args.kwargs["timeout"], broker_client.STATUS_TIMEOUT)
+        self.assertGreaterEqual(broker_client.STATUS_TIMEOUT, 8 * 15)
 
     def test_worker_env_per_provider(self):
         with patch.object(broker_client, "BROKER_URL", "http://172.17.0.1:8790"):

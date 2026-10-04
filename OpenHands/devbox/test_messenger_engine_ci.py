@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from datetime import datetime, timezone
 import tempfile
@@ -14,6 +15,10 @@ from fleet.isolation import Worker
 from messenger import engine
 from messenger.config import Config, Contact
 from messenger.store import Store
+
+# Reaping must never read the developer's real unconfirmed-container state.
+_STATE_TMP = tempfile.TemporaryDirectory()
+os.environ["FLEET_OPENCODE_UNCONFIRMED"] = os.path.join(_STATE_TMP.name, "opencode-unconfirmed.json")
 
 CFG = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y", 2)
 
@@ -470,6 +475,18 @@ class RecoveryTests(unittest.TestCase):
                  patch("fleet.launch.stop_and_revoke") as stop:
                 self.assertEqual(eng.reap_orphans(), expected)
             self.assertEqual([c.args[0] for c in stop.call_args_list], expected)
+
+    def test_reap_reconciles_uncertain_opencode_launches_first(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        aid = self.store.new_attempt(tid, "b", str(self.root / "w"), "local")
+        self.store.update_attempt(aid, container="fleet-direct-orphan", finished_at="t")
+        with patch("fleet.opencode_docker.reconcile_unconfirmed",
+                   side_effect=RuntimeError("daemon")) as reconcile, \
+             patch("fleet.isolation.running_containers", return_value={"fleet-direct-orphan"}), \
+             patch("fleet.launch.stop_and_revoke"), patch("builtins.print"):
+            stopped = self.eng.reap_orphans()
+        reconcile.assert_called_once_with()
+        self.assertEqual(stopped, ["fleet-direct-orphan"])
 
     def test_finished_attempts_running_container_is_reaped(self):
         tid = self.store.create_direct("local", "o/r", "x")
