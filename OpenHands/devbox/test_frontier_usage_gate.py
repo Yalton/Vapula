@@ -48,7 +48,7 @@ class ScannerUsageGateTests(unittest.TestCase):
                 patch.object(scan, "project_settings", return_value=settings), \
                 patch.object(scan.broker_client, "register", return_value="grant-token") as register, \
                 patch.object(scan.isolation, "start_worker", return_value="worker") as start:
-            scan.spawn_ci_fix("o/r", pull, status, "bot", "token", "key", False, tier="frontier", attempt=1,
+            scan.spawn_ci_fix("o/r", pull, status, "bot", "token", False, tier="frontier", attempt=1,
                               used={"claude": {"five_hour": 1, "seven_day": 1}, "codex": {"five_hour": 1, "seven_day": 50}})
         self.assertEqual(register.call_args.args[1:], ("claude", 1000, 60))
         self.assertEqual(start.call_args.args[1]["agent_settings"]["acp_server"], "claude-code")

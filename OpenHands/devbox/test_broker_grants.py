@@ -32,6 +32,11 @@ class GrantTableTests(unittest.TestCase):
         self.assertGreaterEqual(len(token), 43)
         self.assertEqual(self.table.check(token).worker, WORKER)
 
+    def test_only_isolated_worker_names_may_hold_grants(self):
+        self.assertTrue(grants.WORKER_NAME.fullmatch("fleet-direct-0123456789abcdef"))
+        self.assertIsNone(grants.WORKER_NAME.fullmatch(
+            "fleet-canvas-12345678-1234-1234-1234-123456789abc"))
+
     def test_unknown_or_missing_token_is_401(self):
         self.refused(401, "unknown token", self.table.check, "nope")
         self.refused(401, "unknown token", self.table.check, None)

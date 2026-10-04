@@ -112,31 +112,25 @@ class DeployTests(unittest.TestCase):
         self.assertFalse(any("name=^fleet-worker-" in line for line in log))
         self.assertIn("broker unchanged", result.stdout)
 
-    def test_fleet_view_dirs_then_service_then_extension(self):
-        result, log = self.deploy()
+    def test_registry_dir_is_private_and_retired_fleet_view_is_removed(self):
+        _, log = self.deploy()
         dirs = self.index(log, "agent-fleet/view")
-        service = self.index(log, "restart fleet-view.service")
         self.assertIn("-m 0700", log[dirs])
-        self.assertIn(".fleet-view", log[dirs])
-        self.assertLess(self.index(log, "enable --now fleet-broker.service"), service)
-        self.assertLess(dirs, service)
-        installs = [i for i, line in enumerate(log) if "canvas-extensions/install" in line]
-        if installs:
-            self.assertLess(service, installs[0])
-            self.assertIn("installed/fleet", log[installs[0]])
-        else:
-            self.assertIn("extension source absent", result.stdout)
+        self.assertNotIn(".fleet-view", log[dirs])
+        cleanup = self.index(log, "fleet-view.service")
+        line = log[cleanup]
+        self.assertIn("if [ -f $unit ]", line)
+        self.assertLess(line.index("disable --now fleet-view.service"), line.index("rm -f $unit"))
+        self.assertLess(line.index("rm -f $unit"), line.index("daemon-reload"))
+        self.assertIn("/controller/fleet/native_canvas.py", line)
+        self.assertFalse([entry for entry in log if "restart fleet-view.service" in entry
+                          or "install -m 0644 /tmp/fleet-view.service" in entry])
 
-    def test_extension_install_keeps_the_canvas_key_off_command_lines(self):
-        result, log = self.deploy()
-        matches = [line for line in log if "canvas-extensions/install" in line]
-        if not matches:
-            self.assertIn("extension source absent", result.stdout)
-            return
-        line = matches[0]
-        self.assertIn("-H @-", line)
-        self.assertIn('printf "X-Session-API-Key: %s', line)
-        self.assertIn("rm -rf /tmp/fleet-extension", line)
+    def test_deploy_no_longer_touches_the_canvas_api(self):
+        script = (SRC / "deploy.sh").read_text()
+        self.assertNotIn("canvas-extension", script)
+        self.assertNotIn("X-Session-API-Key", script)
+        self.assertNotIn('scp "$SRC/fleet-view.service"', script)
 
     def test_first_install_starts_without_a_restart(self):
         result, log = self.deploy(active="no", before="a", after="b")

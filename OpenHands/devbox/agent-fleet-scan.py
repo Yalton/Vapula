@@ -31,7 +31,6 @@ import json
 import hashlib
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -41,15 +40,13 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import beads, broker_client, isolation, launch, merge, native_canvas, project, recovery, subscription, sync, usage, view_registry
+from fleet import beads, broker_client, isolation, launch, merge, project, recovery, subscription, sync, usage, view_registry
 # MODEL and agent_settings are re-exported: tests and callers address them on the scanner.
 from fleet.launch import LLM_BASE_URL, MODEL, agent_settings  # noqa: F401
 
-# Configuration comes from the environment when present, so the same script runs
-# unchanged as a host systemd timer and inside an automation sandbox, where
-# loopback is not Canvas and secrets arrive as environment variables.
+# Configuration comes from the environment when present, so tests and the host
+# systemd timer can point the same script at different services.
 GITEA = os.environ.get("GITEA_URL", "https://gitea.example")
-CANVAS = os.environ.get("CANVAS_URL", "http://127.0.0.1:8000")
 TOKEN_FILE = Path.home() / ".config" / "agent-fleet" / "gitea-token"
 WORKSPACE_ROOT = Path(os.environ.get("FLEET_WORKSPACE_ROOT", "/projects"))
 LABEL = "agent"
@@ -108,10 +105,11 @@ PHASE_CI_RUNNING = "ci-running"
 PHASE_VERIFYING = "verifying"
 PHASE_AWAITING_CI = "awaiting-ci"
 PHASE_STUCK = "stuck"
+# Phases and container prefix left by the retired shared-Canvas backend. Beads
+# carrying them are retained for an operator, never resumed or requeued.
 PHASE_QUIESCENCE_PENDING = "quiescence-pending"
 PHASE_QUIESCENCE_BLOCKED = "quiescence-blocked"
-QUIESCENCE_MAX_CHECKS = 2
-QUIESCENCE_MIN_SECONDS = 120
+LEGACY_CANVAS_PREFIX = "fleet-canvas-"
 PHASE_REPAIR_PREPARING = "repair-preparing"
 PHASE_REPAIR_PREPARED = "repair-prepared"
 PHASE_CONFLICT_PREPARING = "conflict-preparing"
@@ -154,12 +152,10 @@ HEADROOM_STATS = os.environ.get("HEADROOM_STATS_URL", "http://172.17.0.1:8787/st
 #   block       never spend blind; the first run must be primed by hand
 ON_UNKNOWN_USAGE = os.environ.get("FLEET_ON_UNKNOWN_USAGE", "allow-once")
 
-# OAuth homes mounted into the Canvas container; scanner and ACP agents share uid.
-
-
 def _default_state_dir():
-    """Prefer the mounted volume when running inside the Canvas container, so
-    state survives a container recreate; fall back to the host's XDG location."""
+    """Prefer the legacy openhands volume when it exists, so state recorded
+    before the controller moved to the host is kept; otherwise use the host's
+    XDG location."""
     mounted = Path("/home/openhands/.openhands")
     if mounted.is_dir():
         return mounted / "agent-fleet-state"
@@ -168,26 +164,8 @@ def _default_state_dir():
 
 STATE_DIR = Path(os.environ.get("FLEET_STATE_DIR") or _default_state_dir())
 
-# A scan that finds nothing still leaves a conversation behind, and at four an
-# hour those bury the conversations that matter. Such a run deletes the ones
-# queued by earlier idle runs and then queues itself: a run cannot delete the
-# conversation it is currently executing inside, so the deletion is deferred by
-# one cycle. Runs that spawned work are never queued.
-PENDING_DELETE = "pending-delete.json"
 SCAN_LOCK = "scanner.lock"
 SCAN_HEARTBEAT = "last-successful-scan"
-
-# Canvas materialises a fresh workspace per automation run, builds a ~500 MB
-# virtualenv in it, and never removes it. At a 15-minute cron that is roughly
-# 50 GB a day; it filled devhost's 93 GB disk in a day on 2026-09-10 and took
-# every agent down with it. Each run prunes the runs before it.
-AUTOMATION_RUNS = Path(
-    os.environ.get("FLEET_AUTOMATION_RUNS")
-    or "/home/openhands/.openhands/workspaces/automation-runs"
-)
-# The automation's own timeout is 900s, so three 15-minute slots cannot still be
-# running. Keeping that many leaves the recent runs inspectable without hoarding.
-KEEP_AUTOMATION_RUNS = int(os.environ.get("FLEET_KEEP_AUTOMATION_RUNS", "3"))
 
 # A hung scan is worse than a failed one: the automation reports it running, it
 # does no work, and nothing says so. Two scans blocked on a single socket for
@@ -390,93 +368,6 @@ def ingest_discoveries(workspace, repo, token):
         existing.append({"body": row["body"] + "\n\n" + marker})
     path.unlink()
     return created
-
-
-def canvas(path, key, method="GET", payload=None):
-    return _request(f"{CANVAS}{path}", key, method, payload, header="X-Session-API-Key")
-
-
-def run_conversation(conversation, key):
-    """Start a registered conversation; Canvas 409 means replay already won."""
-    try:
-        canvas(f"/api/conversations/{conversation}/run", key, "POST")
-    except RuntimeError as exc:
-        if "-> 409:" not in str(exc):
-            raise
-
-
-def canvas_key():
-    """The Canvas API key: from the environment inside an automation sandbox,
-    otherwise read from the container's key file, which is mode 0600."""
-    from_env = os.environ.get("CANVAS_API_KEY")
-    if from_env:
-        return from_env.strip()
-    out = subprocess.run(
-        ["sudo", "-n", "cat", str(Path.home() / ".openhands/agent-canvas/api-key.txt")],
-        capture_output=True, text=True, check=True,
-    )
-    return out.stdout.strip()
-
-
-def own_conversation_id(key):
-    """The conversation this scan is running inside, or None on the host.
-
-    An automation run works in `.../workspaces/automation-runs/<run_id>`, so the
-    run id is recoverable from the working directory and identifies the matching
-    conversation.
-    """
-    marker = "automation-runs/"
-    cwd = str(Path.cwd())
-    if marker not in cwd:
-        return None
-    run_id = cwd.split(marker, 1)[1].split("/", 1)[0]
-    try:
-        found = canvas("/api/conversations/search?limit=50", key)
-    except Exception:  # noqa: BLE001 - cleanup must never break a scan
-        return None
-    for conv in found.get("items", []):
-        if run_id in str((conv.get("workspace") or {}).get("working_dir", "")):
-            return conv["id"]
-    return None
-
-
-def drain_pending_deletions(key):
-    """Delete the conversations earlier idle runs queued, then clear the queue."""
-    queue_file = STATE_DIR / PENDING_DELETE
-    if not queue_file.exists():
-        return
-    try:
-        queued = json.loads(queue_file.read_text())
-    except (ValueError, OSError):
-        queue_file.unlink(missing_ok=True)
-        return
-    removed = 0
-    for conversation_id in queued:
-        try:
-            canvas(f"/api/conversations/{conversation_id}", key, "DELETE")
-            removed += 1
-        except Exception:  # noqa: BLE001 - already gone, or gone later; never fatal
-            pass
-    queue_file.unlink(missing_ok=True)
-    if removed:
-        print(f"cleanup: removed {removed} idle scan conversation(s)")
-
-
-def queue_self_for_deletion(key):
-    """Queue this run's own conversation for removal on the next cycle."""
-    conversation_id = own_conversation_id(key)
-    if not conversation_id:
-        return
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    queue_file = STATE_DIR / PENDING_DELETE
-    try:
-        queued = json.loads(queue_file.read_text()) if queue_file.exists() else []
-    except (ValueError, OSError):
-        queued = []
-    if conversation_id not in queued:
-        queued.append(conversation_id)
-    queue_file.write_text(json.dumps(queued))
-    print("cleanup: found no work, queued this conversation for removal")
 
 
 def bot_login(token):
@@ -919,17 +810,12 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
             conflict_paths = unmerged_paths(workspace)
             names = []
             def preparing():
-                native = native_canvas.is_native(names[-1])
                 set_phase(bead, PHASE_CONFLICT_PREPARING, conflict_attempts=attempts + 1,
                           conflict_pr=pr["number"], conflict_head_sha=head, conflict_base_sha=base,
                           candidate_workspace=workspace, candidate_branch=branch,
                           attempt_kind="conflict", conflict_repair_tier=resolved,
                           worker_container=names[-1],
                           conflict_wait_reason="",
-                          **({"worker_endpoint": native_canvas.CANVAS_URL,
-                              "worker_key": "native",
-                              "conflict_conversation_id": native_canvas.conversation_id(names[-1])}
-                             if native else {}),
                           publication_state="conflict-preparing")
             try:
                 worker = start_isolated(
@@ -1184,9 +1070,8 @@ def isolated_worker_payload(prompt, tier, used, max_iterations):
 
 
 def record_view(worker, tier, broker_token, view):
-    """Tell the Canvas fleet view about a launched worker; never fails a launch."""
-    if native_canvas.is_native(getattr(worker, "container", "")):
-        return worker  # Native conversations appear in Canvas's regular list.
+    """Record a launched worker in the view registry Fleet Messenger reads;
+    never fails a launch."""
     if view is not None:
         try:
             public_tier = "frontier" if tier in usage.PROVIDERS else "local"
@@ -1197,6 +1082,7 @@ def record_view(worker, tier, broker_token, view):
 
 
 def note_view_stopped(container, usage):
+    """Mark a worker stopped in the view registry; never fails a stop."""
     try:
         view_registry.stopped(container, usage)
     except Exception as exc:  # noqa: BLE001 - visibility must not block a stop
@@ -1218,41 +1104,10 @@ def start_isolated(workdir, prompt, tier, used, max_iterations, settings, on_lau
     *on_launch*, so a crash after `docker run` still leaves the name of the
     container holding the grant on record for recovery to stop and revoke.
     """
-    body = isolated_worker_payload(prompt, tier, used, max_iterations)
-    native = os.environ.get("FLEET_WORKER_BACKEND") == "canvas"
-    if tier not in usage.PROVIDERS:
-        if native:
-            name = native_canvas.new_name()
-            if on_worker:
-                on_worker(name)
-            if on_launch:
-                on_launch()
-            return native_canvas.start(workdir, body, tier, name=name, view=view)
-    if not native:
-        name = isolation.new_worker_name()
-        worker, token = launch.start(workdir, prompt, tier, used=used,
-                                     max_iterations=max_iterations, settings=settings,
-                                     name=name, on_worker=on_worker, on_launch=on_launch)
-        return record_view(worker, tier, token, view)
-    name = native_canvas.new_name()
-    token = broker_client.register(name, tier, settings["broker_budget"],
-                                   settings["broker_deadline_seconds"])
-    try:
-        if on_worker:
-            on_worker(name)
-        if on_launch:
-            on_launch()
-        env = broker_client.worker_env(tier, token)
-        worker = native_canvas.start(workdir, body, tier, name=name, env=env, view=view)
-    except BaseException as exc:
-        try:
-            broker_client.revoke(name)
-        except (broker_client.BrokerUnavailable, RuntimeError):
-            pass
-        # A failed `docker run` renders its argv, which carries the token.
-        if token in str(exc):
-            raise RuntimeError(str(exc).replace(token, "[redacted]")) from None
-        raise
+    name = isolation.new_worker_name()
+    worker, token = launch.start(workdir, prompt, tier, used=used,
+                                 max_iterations=max_iterations, settings=settings,
+                                 name=name, on_worker=on_worker, on_launch=on_launch)
     return record_view(worker, tier, token, view)
 
 
@@ -1268,15 +1123,11 @@ def launched_container(name):
 
 
 def worker_terminal_status(worker):
-    return (native_canvas.terminal_status(worker) if native_canvas.is_native(worker.container)
-            else isolation.terminal_status(worker))
+    return isolation.terminal_status(worker)
 
 
 def stop_worker(name):
-    if native_canvas.is_native(name):
-        native_canvas.stop(name)
-    else:
-        isolation.stop_worker(name)
+    isolation.stop_worker(name)
 
 
 def stop_and_revoke(bead, worker):
@@ -1293,93 +1144,6 @@ def stop_and_revoke(bead, worker):
         raise stop_error
 
 
-def quarantine_native_worker(bead, worker, status, token, key):
-    """Retain an unproven Canvas candidate and expose the stall in Canvas.
-
-    An ERROR/PAUSED status is not tool-thread drainage. A deadline changes
-    visibility and scheduling state only; it never authorizes import/requeue.
-    """
-    metadata = bead.get("metadata") or {}
-    phase_name = metadata.get("phase")
-    now = datetime.now(timezone.utc).timestamp()
-    first_seen = float(metadata.get("quiescence_first_seen") or now)
-    checks = int(metadata.get("quiescence_checks") or 0)
-    reason = metadata.get("quiescence_reason")
-    if not reason:
-        try:
-            code = native_canvas.error_code(worker.container) if status == "ERROR" else None
-        except Exception:
-            code = None
-        reason = f"Canvas {status or 'running'}" + (f" ({code})" if code else "")
-    if phase_name not in {PHASE_QUIESCENCE_PENDING, PHASE_QUIESCENCE_BLOCKED}:
-        beads.set_metadata(
-            bead["id"], phase=PHASE_QUIESCENCE_PENDING,
-            quiescence_first_seen=first_seen, quiescence_checks=0,
-            quiescence_reason=reason, intervention_notice="pending",
-            broker_revocation="pending" if current_tier(bead) == "frontier" else "not-required",
-        )
-    if phase_name != PHASE_QUIESCENCE_BLOCKED:
-        checks += 1
-        try:
-            native_canvas.stop(worker.container)
-            stop_result = "returned without unproven stop"
-        except Exception as exc:  # noqa: BLE001 - fail closed on uncertain stop
-            stop_result = str(exc).replace(token, "[redacted]").replace(key, "[redacted]")[:300]
-        revocation = "not-required"
-        if current_tier(bead) == "frontier":
-            try:
-                broker_client.revoke(worker.container)
-                revocation = "confirmed"
-            except (broker_client.BrokerUnavailable, RuntimeError) as exc:
-                revocation = "failed: " + subscription.redact(exc)[:200]
-        blocked = checks >= QUIESCENCE_MAX_CHECKS and now - first_seen >= QUIESCENCE_MIN_SECONDS
-        phase_name = PHASE_QUIESCENCE_BLOCKED if blocked else PHASE_QUIESCENCE_PENDING
-        beads.set_metadata(
-            bead["id"], phase=phase_name, quiescence_checks=checks,
-            quiescence_stop_result=stop_result, broker_revocation=revocation,
-        )
-        if blocked:
-            try:
-                view_registry.record_alert(
-                    f"{metadata['repo']}#{metadata['issue']}: Canvas worker not proven quiescent; "
-                    f"candidate retained, operator intervention required"
-                )
-            except Exception:
-                pass  # Beads and normal Canvas notice remain the primary record.
-    else:
-        revocation = metadata.get("broker_revocation") or "unknown"
-        if current_tier(bead) == "frontier" and revocation != "confirmed":
-            try:
-                broker_client.revoke(worker.container)
-                revocation = "confirmed"
-            except (broker_client.BrokerUnavailable, RuntimeError) as exc:
-                revocation = "failed: " + subscription.redact(exc)[:200]
-            beads.set_metadata(bead["id"], broker_revocation=revocation)
-
-    if phase_name == PHASE_QUIESCENCE_BLOCKED and STUCK_LABEL not in (bead.get("labels") or []):
-        labels = list(dict.fromkeys([*(bead.get("labels") or []), STUCK_LABEL]))
-        beads.set_labels(bead["id"], labels)
-
-    if metadata.get("intervention_notice") != "delivered":
-        marker = f"[fleet-intervention:{bead['id']}:{worker.conversation}]"
-        title = f"{metadata['repo']} #{metadata['issue']}: {metadata.get('issue_title') or 'ticket'}"
-        notice = (
-            f"Controller notice: {reason}. This worker is not proven quiescent. "
-            f"The ticket claim and candidate checkout are retained; no replacement, "
-            f"import, or publication will run automatically. Broker grant revocation: "
-            f"{revocation}. An operator must prove the worker and tool actions have "
-            f"stopped, then inspect the candidate before resuming recovery. "
-            f"Current controller phase: {phase_name}."
-        )
-        try:
-            native_canvas.ensure_intervention_notice(worker.container, title, notice, marker)
-            beads.set_metadata(bead["id"], intervention_notice="delivered")
-        except Exception as exc:  # noqa: BLE001 - retry next scan, never resume worker
-            detail = str(exc).replace(token, "[redacted]").replace(key, "[redacted]")[:300]
-            beads.set_metadata(bead["id"], intervention_notice="pending", notice_error=detail)
-    return True
-
-
 def reap_orphan_workers(dry_run=False):
     """Stop and revoke every running worker that no in_progress bead owns.
 
@@ -1390,8 +1154,6 @@ def reap_orphan_workers(dry_run=False):
     recorded there and its worker_container cleared so it is never revisited.
     """
     running = isolation.running_workers()
-    if os.environ.get("FLEET_WORKER_BACKEND") == "canvas":
-        running |= native_canvas.running_workers()
     if not running:
         return
     try:
@@ -1422,21 +1184,11 @@ def reap_orphan_workers(dry_run=False):
         except ScanTimeout:
             raise
         except Exception as exc:  # noqa: BLE001 - one worker must not abort the scan
-            if native_canvas.is_native(name):
-                view_registry.record_alert(f"Native Canvas worker {name} not quiescent: {exc}")
             print(f"  could not stop orphan worker {name} ({exc})", file=sys.stderr)
 
 
 def active_conversation_key(metadata):
     """Resolve the conversation owned by the current worker, not an old attempt."""
-    name = metadata.get("worker_container") or ""
-    if native_canvas.is_native(name):
-        current = native_canvas.conversation_id(name)
-        for key in ("conflict_conversation_id", "ci_conversation_id",
-                    "repair_conversation_id", "conversation_id"):
-            if metadata.get(key) == current:
-                return key
-        return None  # Native worker identity is authoritative; never use a stale handle.
     if metadata.get("attempt_kind") == "conflict" and metadata.get("conflict_conversation_id"):
         return "conflict_conversation_id"
     if metadata.get("attempt_kind") == "repair" and metadata.get("repair_conversation_id"):
@@ -1463,11 +1215,22 @@ def retained_repair_owns(metadata):
                 and phase in {PHASE_RUNNING, PHASE_VERIFYING, PHASE_CI_RUNNING}))
 
 
-def reconcile(token, key):
+def legacy_canvas_claim(metadata):
+    """Whether a claim was left by a retired shared-Canvas worker.
+
+    Such a worker ran inside the long-lived Canvas container, so the isolated
+    lifecycle cannot prove it stopped. Its claim and candidate stay put until an
+    operator releases them, exactly as the old quiescence fence required.
+    """
+    return ((metadata.get("worker_container") or "").startswith(LEGACY_CANVAS_PREFIX)
+            or metadata.get("phase") in {PHASE_QUIESCENCE_PENDING, PHASE_QUIESCENCE_BLOCKED})
+
+
+def reconcile(token):
     """Hand back beads whose worker died without producing a pull request.
 
-    Canvas reports execution_status in lowercase, so it is upper-cased before
-    comparison. Comparing it raw is why the previous reconciler never released
+    Agent servers report execution_status in lowercase, so it is upper-cased
+    before comparison. Comparing it raw is why the previous reconciler never released
     anything while its tests passed.
     """
     for bead in beads.list_all():
@@ -1476,10 +1239,14 @@ def reconcile(token, key):
         metadata = bead.get("metadata") or {}
         if retained_repair_owns(metadata):
             continue  # recover_ci_candidates owns the same claimed checkout.
+        if legacy_canvas_claim(metadata):
+            print(f"  {metadata.get('repo')}#{metadata.get('issue')}: legacy Canvas worker; "
+                  "claim retained for an operator", file=sys.stderr)
+            continue
         if metadata.get("phase") == PHASE_CONFLICT_VERIFYING:
             # The worker was already stopped and the verified merge commit is
             # retained in a trusted checkout. Replay publication independently
-            # of the old Canvas conversation's later status.
+            # of the old worker conversation's later status.
             continue
         if metadata.get("phase") == PHASE_RETRY_PENDING:
             requeue_unchanged_normal_worker(bead, token)
@@ -1487,12 +1254,6 @@ def reconcile(token, key):
         repo, number = metadata.get("repo"), metadata.get("issue")
         conversation = metadata.get(active_conversation_key(metadata))
         if metadata.get("phase") == "preparing" and not conversation:
-            if native_canvas.is_native(metadata.get("worker_container") or ""):
-                # A lost launch reply may conceal a running agent. Keep its
-                # candidate owned until an operator can inspect it.
-                view_registry.record_alert(
-                    f"{repo}#{number}: native Canvas launch uncertain; claim and candidate retained")
-                continue
             # The launch may have got as far as `docker run`: that container
             # holds a live grant and would duplicate the reopened work.
             if metadata.get("worker_container"):
@@ -1504,33 +1265,10 @@ def reconcile(token, key):
         if not (repo and number and conversation):
             continue
         try:
-            native_worker = isolation.from_metadata(metadata, active_conversation_key(metadata))
-            if native_worker and native_canvas.is_native(native_worker.container):
-                native_status = worker_terminal_status(native_worker)
-                if metadata.get("phase") in {PHASE_QUIESCENCE_PENDING, PHASE_QUIESCENCE_BLOCKED}:
-                    if native_status != "FINISHED":
-                        quarantine_native_worker(bead, native_worker, native_status, token, key)
-                        continue
-                    # Only the same identified run's natural FINISHED state
-                    # satisfies the existing stop contract. An ERROR/PAUSED
-                    # state never authorizes importing its shared checkout.
-                    native_canvas.stop(native_worker.container)
-                    resumed_phase = (PHASE_CONFLICT_RUNNING if metadata.get("attempt_kind") == "conflict"
-                                     else PHASE_CI_RUNNING if metadata.get("attempt_kind") == "ci"
-                                     else PHASE_RUNNING)
-                    set_phase(bead, resumed_phase, quiescence_released="natural-finish")
-                    if STUCK_LABEL in (bead.get("labels") or []):
-                        beads.set_labels(bead["id"], [label for label in bead["labels"]
-                                                       if label != STUCK_LABEL])
-                    metadata = {**metadata, "phase": resumed_phase}
-                    bead = {**bead, "metadata": metadata}
-                if native_status in {"ERROR", "PAUSED", "STOPPED", "FAILED"}:
-                    quarantine_native_worker(bead, native_worker, native_status, token, key)
-                    continue
             # Controller-owned finalization runs before the legacy reopen path.
             # A terminal worker is allowed to leave a passing, uncommitted
             # candidate, so no PR is not evidence that it failed.
-            if finalize_terminal_candidate(bead, token, key):
+            if finalize_terminal_candidate(bead, token):
                 continue
             if has_open_pr(repo, number, token):
                 continue
@@ -1559,14 +1297,14 @@ def reconcile(token, key):
             raise
         except Exception as exc:  # noqa: BLE001 - one bad bead must not abort the scan
             try:
-                alert = str(exc).replace(token, "[redacted]").replace(key, "[redacted]")
+                alert = str(exc).replace(token, "[redacted]")
                 view_registry.record_alert(f"Controller could not reconcile {repo}#{number}: {alert}")
             except Exception:  # alert visibility must not block reconciliation
                 pass
             print(f"could not reconcile {bead['id']} ({exc}); claim retained", file=sys.stderr)
 
 
-def dispatch(token, key, bot, max_spawn, dry_run, used=None):
+def dispatch(token, bot, max_spawn, dry_run, used=None):
     """Claim ready beads and start a worker for each.
 
     bd applies blocker-aware semantics inside the claim, so an issue whose
@@ -1633,7 +1371,7 @@ def dispatch(token, key, bot, max_spawn, dry_run, used=None):
             issue = gitea(f"/repos/{repo}/issues/{number}", token)
             settings = project_settings(repo, token)
             worker, workspace, starting_sha = spawn(
-                repo, issue, bot, token, key, False, base=settings["integration_branch"],
+                repo, issue, bot, token, False, base=settings["integration_branch"],
                 tier=current_tier(bead), used=used,
                 on_worker=lambda name, bead_id=bead["id"]: beads.set_metadata(
                     bead_id, worker_container=name),
@@ -1641,10 +1379,6 @@ def dispatch(token, key, bot, max_spawn, dry_run, used=None):
                       "bead": bead["id"], "attempt": "normal"})
         except ScanTimeout:
             raise
-        except native_canvas.AmbiguousLaunch as exc:
-            view_registry.record_alert(f"{repo}#{number}: {exc}; claim and candidate retained")
-            print(f"  {repo}#{number}: {exc}; claim retained", file=sys.stderr)
-            break
         except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
             beads.reopen(bead["id"])
             print(f"  {repo}#{number}: launch failed ({exc}); bead reopened", file=sys.stderr)
@@ -1690,17 +1424,16 @@ def refuse_unmergeable_work(token, exclude):
                                "can ever report checks")
 
 
-def dispatch_safely(token, key, bot, max_spawn, dry_run, used=None):
+def dispatch_safely(token, bot, max_spawn, dry_run, used=None):
     """Dispatch, turning a dead queue into a loud message and a failure flag.
 
-    Canvas marks an automation run "finished" even when the command exits with a
-    traceback, so an unhandled queue error is indistinguishable from an idle
-    scan in the UI. Losing the queue must therefore announce itself in the run
+    An unhandled queue error would otherwise read as an idle scan in the run
+    history. Losing the queue must therefore announce itself in the run
     output and make the process exit non-zero, while still leaving CI
     remediation and workspace pruning to run.
     """
     try:
-        return dispatch(token, key, bot, max_spawn, dry_run, used), False
+        return dispatch(token, bot, max_spawn, dry_run, used), False
     except Exception as exc:  # noqa: BLE001 - reported, not swallowed
         print(f"QUEUE UNAVAILABLE: {exc}", file=sys.stderr)
         print("QUEUE UNAVAILABLE -- no work was claimed this scan")
@@ -1798,20 +1531,14 @@ def project_stall_notice(repo, number, bead, token):
     reason = (metadata.get("quiescence_reason") or metadata.get("conflict_wait_reason")
               or metadata.get("stuck_reason")
               or metadata.get("repair_stuck_reason") or "controller intervention required")
-    conversation = metadata.get("conversation_id")
-    if conversation and native_canvas.is_native(metadata.get("worker_container") or ""):
-        conversation = native_canvas.conversation_id(metadata["worker_container"])
-    canvas_base = os.environ.get("FLEET_CANVAS_PUBLIC_URL", native_canvas.CANVAS_URL).rstrip("/")
-    canvas_link = (f"\nCanvas conversation: {canvas_base}/canvas/conversations/{conversation}"
-                   if conversation else "")
     first_seen = metadata.get("quiescence_first_seen")
     since = (f"\nFirst detected: {datetime.fromtimestamp(float(first_seen), timezone.utc).isoformat()}"
              if first_seen else "")
-    action = ("Do not restart this shared-Canvas ticket until its tool processes are proven "
+    action = ("Do not restart this ticket until its tool processes are proven "
               "drained or fenced; inspect the retained candidate before release."
               if metadata.get("phase") == PHASE_QUIESCENCE_BLOCKED else
               "Controller will attempt bounded repair; intervene if that repair is exhausted.")
-    body = (f"{marker}\nFleet status: **stalled** — {reason}.{since}{canvas_link}\n"
+    body = (f"{marker}\nFleet status: **stalled** — {reason}.{since}\n"
             f"Required action: {action}")
     comment_id = metadata.get("health_comment_id")
     if comment_id:
@@ -1868,34 +1595,6 @@ def clear_stall_notice(repo, bead, token):
         gitea(f"/repos/{repo}/issues/comments/{comment_id}", token, "PATCH", {"body": body})
 
 
-
-def prune_automation_workspaces(keep=None):
-    """Delete the workspaces left by earlier automation runs.
-
-    Ordered by modification time and never by name, so the run executing this is
-    the newest and is inside the kept set rather than deleting itself. The
-    directory name is checked because this deletes recursively: pointed at the
-    wrong path by a bad environment variable it would take out the projects.
-    """
-    keep = KEEP_AUTOMATION_RUNS if keep is None else keep
-    root = AUTOMATION_RUNS
-    if root.name != "automation-runs" or not root.is_dir():
-        return
-    runs = sorted(
-        (d for d in root.iterdir() if d.is_dir()),
-        key=lambda d: d.stat().st_mtime,
-        reverse=True,
-    )
-    for stale in runs[keep:]:
-        shutil.rmtree(stale, ignore_errors=True)
-    if len(runs) > keep:
-        print(f"pruned {len(runs) - keep} stale automation workspace(s)")
-
-
-
-
-
-
 def commit_status(repo, sha, token):
     """Combined CI state for a commit: 'success', 'failure', 'pending', or None."""
     try:
@@ -1937,7 +1636,7 @@ def ci_fix_attempts(repo, number, token):
 def record_ci_fix_attempt(repo, number, token):
     """Durably consume an attempt before launching its agent.
 
-    A Canvas launch failure intentionally still consumes an attempt. Otherwise a
+    A launch failure intentionally still consumes an attempt. Otherwise a
     crash before the agent's own comment would let cron retry forever.
     """
     return gitea(
@@ -2129,7 +1828,7 @@ def advance_retained_tier(bead, token):
     return True
 
 
-def finalize_terminal_candidate(bead, token, key):
+def finalize_terminal_candidate(bead, token):
     """Finalize either worker kind exactly once; return whether it was handled.
 
     Attempt facts are persisted before each external effect.  Thus a crash after
@@ -2244,8 +1943,7 @@ def finalize_conflict_candidate(bead, token):
             if not status:
                 return True
             if status != "FINISHED":
-                # Native ERROR/PAUSED is quarantined by reconcile; no candidate
-                # import is permitted from an unfenced shared Canvas process.
+                # An ERROR/PAUSED worker never authorizes importing its checkout.
                 return True
             stop_and_revoke(bead, worker)
             isolation.reclaim_candidate(workspace)
@@ -2304,31 +2002,26 @@ def finalize_conflict_candidate(bead, token):
     return True
 
 
-def recover_ci_candidates(token, key):
+def recover_ci_candidates(token):
     for bead in beads.list_all():
         metadata = bead.get("metadata") or {}
         if bead.get("status") != "in_progress":
             continue
+        if legacy_canvas_claim(metadata):
+            continue  # reconcile reports it.
         if metadata.get("phase") == PHASE_CONFLICT_PREPARING:
             name = metadata.get("worker_container") or ""
-            if native_canvas.is_native(name):
-                worker = isolation.Worker(name, native_canvas.CANVAS_URL, "native",
-                                          native_canvas.conversation_id(name))
-                # A POST may have launched an agent despite the missing reply.
-                # Treat it like any other unproven shared-Canvas execution.
-                quarantine_native_worker(bead, worker, None, token, key)
-            else:
-                if name:
-                    stop_and_revoke(bead, launched_container(name))
-                mark_repair_stuck(bead, token,
-                                  "conflict launch interrupted before conversation ID persisted")
+            if name:
+                stop_and_revoke(bead, launched_container(name))
+            mark_repair_stuck(bead, token,
+                              "conflict launch interrupted before conversation ID persisted")
             continue
         if metadata.get("phase") in {PHASE_CONFLICT_RUNNING, PHASE_CONFLICT_VERIFYING}:
             finalize_conflict_candidate(bead, token)
             continue
         if metadata.get("phase") == PHASE_REPAIR_PREPARING:
-            # Canvas creation has no documented idempotency key. Replaying an
-            # unknown POST could create duplicate repair agents, so retain the
+            # Worker creation has no idempotency key. Replaying an unknown
+            # launch could create duplicate repair agents, so retain the
             # candidate and make this narrow crash window operator-visible.
             if metadata.get("worker_container"):
                 stop_and_revoke(bead, launched_container(metadata["worker_container"]))
@@ -2341,12 +2034,12 @@ def recover_ci_candidates(token, key):
             queue_retained_repair(bead, token, metadata.get("recovery_result") or "verification failed")
             continue
         if metadata.get("phase") == "verification-failed":
-            repair_retained_candidate(bead, token, key)
+            repair_retained_candidate(bead, token)
             continue
-        finalize_terminal_candidate(bead, token, key)
+        finalize_terminal_candidate(bead, token)
 
 
-def repair_retained_candidate(bead, token, key):
+def repair_retained_candidate(bead, token):
     """Give one retained candidate a controller-tracked in-place repair.
 
     Never call prepare/spawn here: that would delete the only candidate.
@@ -2510,7 +2203,7 @@ Write only inside {workdir}. Do not modify anything else.
 """
 
 
-def spawn_ci_fix(repo, pr, status, bot, token, key, dry_run, *, tier="local", attempt=0,
+def spawn_ci_fix(repo, pr, status, bot, token, dry_run, *, tier="local", attempt=0,
                  used=None, on_launch=None, on_worker=None, view=None):
     number = pr["number"]
     branch = (pr.get("head") or {}).get("ref", "")
@@ -2611,7 +2304,7 @@ def provider_usage():
     return used
 
 
-def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local", used=None,
+def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
           on_worker=None, view=None):
     number = issue["number"]
     workdir = str(WORKSPACE_ROOT / f"{repo.replace('/', '-')}-issue-{number}")
@@ -2675,7 +2368,7 @@ def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local", used=N
             workdir, starting_sha)
 
 
-def remediate_ci_failures(repos, bot, token, key, dry_run, max_spawn, used):
+def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
     """Launch CI repairs for failing bot pull requests; return how many started."""
     spawned = 0
     bead_index = beads.index_by_external_ref()
@@ -2730,19 +2423,13 @@ def remediate_ci_failures(repos, bot, token, key, dry_run, max_spawn, used):
                 )
                 launch_recorded[0] = True
             try:
-                spawned_fix = spawn_ci_fix(repo, pr, status, bot, token, key, dry_run,
+                spawned_fix = spawn_ci_fix(repo, pr, status, bot, token, dry_run,
                                            tier=tier, attempt=attempts + 1, used=used,
                                       on_launch=record, on_worker=None if dry_run else name_worker,
                                            view=None if dry_run else {
                                                "repo": repo, "issue": issue_number,
                                                "title": metadata.get("issue_title", ""),
                                                "bead": bead["id"], "attempt": "ci"})
-            except native_canvas.AmbiguousLaunch as exc:
-                view_registry.record_alert(
-                    f"{repo}#{issue_number}: CI repair launch uncertain: {exc}; claim retained")
-                print(f"  {repo}#{issue_number}: CI repair launch uncertain ({exc}); claim retained",
-                      file=sys.stderr)
-                continue
             except Exception as exc:  # noqa: BLE001 - one PR must not stop the scan
                 if launch_recorded[0]:
                     beads.set_metadata(bead["id"], phase="ci-failed", worker_container="")
@@ -2791,12 +2478,6 @@ def _main():
 
     arm_watchdog()
 
-    # Before the usage gate, not after: a fleet blocked for days still wakes up
-    # every 15 minutes, and every one of those runs leaves a workspace behind.
-    if not args.dry_run:
-        phase("prune-workspaces")
-        prune_automation_workspaces()
-
     phase("usage-gate")
     # Direct usage filtering is per tier at dispatch and CI remediation time.
 
@@ -2807,9 +2488,6 @@ def _main():
         raise RuntimeError("Gitea token was empty")
     phase("bot-login")
     bot = bot_login(token)
-    key = None if args.dry_run else canvas_key()
-    if not args.dry_run:
-        drain_pending_deletions(key)
     phase("tracked-repos")
     repos = tracked_repos(token)
     print(f"bot {bot} tracks {len(repos)} repo(s): {', '.join(repos)}")
@@ -2833,8 +2511,8 @@ def _main():
         phase("merged-reconcile")
         reconcile_known_merges(repos, bot, token)
         phase("reconcile")
-        reconcile(token, key)
-        recover_ci_candidates(token, key)
+        reconcile(token)
+        recover_ci_candidates(token)
         reap_orphan_workers()
     else:
         phase("reconcile")
@@ -2862,13 +2540,13 @@ def _main():
         phase("issue-health")
         project_issue_health(sorted(enrolled_repos() & set(repos)), token)
     phase("ci-remediation")
-    spawned += remediate_ci_failures(repos, bot, token, key, args.dry_run,
+    spawned += remediate_ci_failures(repos, bot, token, args.dry_run,
                                     args.max_spawn - spawned, used)
 
     # Dependency ordering lives in the queue, not here: bd only returns a bead
     # whose blockers are all closed, and claims it in the same transaction.
     phase("dispatch")
-    claimed, queue_failed = dispatch_safely(token, key, bot, args.max_spawn - spawned, args.dry_run, used)
+    claimed, queue_failed = dispatch_safely(token, bot, args.max_spawn - spawned, args.dry_run, used)
     spawned += claimed
 
     # A project with nothing left in the queue has finished its chain. One
@@ -2887,9 +2565,6 @@ def _main():
             except Exception as exc:  # noqa: BLE001 - review is not worth a failed scan
                 print(f"  {repo}: could not open review pull request ({exc})",
                       file=sys.stderr)
-
-    if spawned == 0 and not args.dry_run:
-        queue_self_for_deletion(key)
 
     phase("done")
     print(f"spawned {spawned} agent(s)")

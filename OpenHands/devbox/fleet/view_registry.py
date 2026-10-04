@@ -1,9 +1,9 @@
-"""Controller-only registry of worker attempts, for the Canvas fleet view.
+"""Controller-only registry of worker attempts, read by Fleet Messenger.
 
-The scanner records each worker it launches and marks it stopped; fleet-view
-reads this file to find workers and to know which secrets to redact.  It holds
-worker keys and broker tokens, so it lives 0600 under the controller's home and
-is never written anywhere Canvas can read.
+The scanner records each worker it launches and marks it stopped; Fleet
+Messenger reads this file to find workers and their tickets.  It holds worker
+keys and broker tokens, so it lives 0600 under the controller's home and is
+never written anywhere a worker can read.
 """
 
 from __future__ import annotations
@@ -53,7 +53,7 @@ def _write(entries: dict[str, dict]) -> None:
 
 @contextmanager
 def _update():
-    """Read-modify-write under a lock shared by the scanner and fleet-view."""
+    """Read-modify-write under a lock shared by the scanner and Fleet Messenger."""
     target = path()
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with open(target.with_name(f".{target.name}.lock"), "a") as lock:
@@ -101,7 +101,7 @@ def _expired(entry: object, before: datetime) -> bool:
 
 def prune(before: datetime) -> list[str]:
     """Drop attempts that stopped before *before*; return their container names."""
-    # fleet-view calls this every cycle: take the lock and rewrite only when
+    # Fleet Messenger calls this regularly: take the lock and rewrite only when
     # there is something to drop.
     if not any(_expired(entry, before) for entry in load().values()):
         return []
@@ -112,8 +112,8 @@ def prune(before: datetime) -> list[str]:
     return gone
 
 
-# Alerts live beside the private registry but are never copied wholesale to
-# Canvas. Only this bounded, validated projection is consumed by fleet/view.
+# Alerts live beside the private registry and are kept bounded and validated,
+# so a reader never sees more than this short projection.
 ALERT_LIMIT = 20
 ALERT_TEXT_LIMIT = 240
 
