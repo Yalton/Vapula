@@ -5,7 +5,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, stream, Thread } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
-import { latestSnapshots, toolSummary } from "./timeline";
+import { latestSnapshots, nestChildren, toolSummary } from "./timeline";
 
 /** Milliseconds for an ISO time; a time without a zone is UTC (the agent server's). */
 function when(iso: unknown): number {
@@ -116,17 +116,39 @@ function sectionLabel(thread: Thread, series: number, beadSeq: number) {
     `Bead ${beadSeq}/${plan?.beads.length ?? 0}: ${title} · series ${series + 1}`;
 }
 
-function ActivityBlock({ events, all, visibleLength }: { events: EventEntry[]; all: CachedEvent["event"][]; visibleLength: number }) {
+function eventBody(event: CachedEvent["event"], all: CachedEvent["event"][], index: number, visibleLength: number) {
+  return openCodeTypes.has(String(event.type ?? "")) ? <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[#0a1020] p-3 text-xs text-slate-300">{String(event.output ?? event.error ?? event.content ?? "").slice(0, 4000)}</pre> :
+    <EventMessage event={event as never} messages={all as never} isLastMessage={index === visibleLength - 1} isInLast10Actions={index >= visibleLength - 10} />;
+}
+
+/** A Task subagent's own tool calls, collapsed under the task that started it. */
+function ChildActivity({ events }: { events: { event: CachedEvent["event"] }[] }) {
+  const [open, setOpen] = useState(false);
+  return <details data-testid="child-activity" className="group/child mt-2 rounded-lg border border-white/8 bg-white/[.02]"
+    onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2"><ChevronDown size={13} className="transition group-open/child:rotate-180" />
+      <span>Subagent activity · {events.length} update{events.length === 1 ? "" : "s"}</span><span className="ml-auto truncate text-slate-500 max-sm:hidden">{toolSummary(events.map((item) => item.event))}</span></summary>
+    {open && <div className="ml-3 space-y-3 border-l border-white/10 py-2 pl-3 pr-3">{events.map(({ event }) => <div key={String(event.id)} data-event-id={String(event.id)} className="min-w-0 overflow-hidden">
+      <div className="mb-1 truncate text-xs text-slate-400">{activityLabel(event)}</div>
+      {eventBody(event, [], 0, 0)}
+    </div>)}</div>}
+  </details>;
+}
+
+function ActivityBlock({ events, all, visibleLength, subagents }: { events: EventEntry[]; all: CachedEvent["event"][]; visibleLength: number; subagents: Map<string, { event: CachedEvent["event"] }[]> }) {
   const [open, setOpen] = useState(false);
   return <details className="activity-group group rounded-xl border border-white/8 bg-white/[.025] text-xs text-slate-400"
     onToggle={(event) => setOpen(event.currentTarget.open)}>
     <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5"><ChevronDown size={15} className="transition group-open:rotate-180" />
       <span>Agent activity · {events.length} update{events.length === 1 ? "" : "s"}</span><span className="ml-auto truncate text-slate-500 max-sm:hidden">{toolSummary(events.map((item) => item.event)) || activityLabel(events[0].event)}</span></summary>
-    {open && <div className="space-y-3 border-t border-white/8 px-4 py-3">{events.map((item) => <div key={String(item.event.id)} data-event-id={String(item.event.id)} className="min-w-0 overflow-hidden">
-      <div className="mb-1 truncate text-xs text-slate-400">{activityLabel(item.event)}</div>
-      {openCodeTypes.has(String(item.event.type ?? "")) ? <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[#0a1020] p-3 text-xs text-slate-300">{String(item.event.output ?? item.event.error ?? item.event.content ?? "").slice(0, 4000)}</pre> :
-        <EventMessage event={item.event as never} messages={all as never} isLastMessage={item.index === visibleLength - 1} isInLast10Actions={item.index >= visibleLength - 10} />}
-    </div>)}</div>}
+    {open && <div className="space-y-3 border-t border-white/8 px-4 py-3">{events.map((item) => {
+      const nested = item.event.type === "tool_call" && item.event.callId ? subagents.get(String(item.event.callId)) : undefined;
+      return <div key={String(item.event.id)} data-event-id={String(item.event.id)} className="min-w-0 overflow-hidden">
+        <div className="mb-1 truncate text-xs text-slate-400">{activityLabel(item.event)}</div>
+        {eventBody(item.event, all, item.index, visibleLength)}
+        {nested && <ChildActivity events={nested} />}
+      </div>;
+    })}</div>}
   </details>;
 }
 
@@ -205,13 +227,14 @@ export function ThreadView({ threadId, contact, onBack, onAuthLost }:
 
   const displayEvents = useMemo(() => events.map((e) => ({ ...e, event: displayEvent(e.event) })), [events]);
   const all = useMemo(() => displayEvents.map((e) => e.event), [displayEvents]);
+  const { top: shown, children: subagents } = useMemo(() => nestChildren(latestSnapshots(displayEvents)), [displayEvents]);
   const visible = useMemo(() => {
-    return latestSnapshots(displayEvents).filter(({ event, origin }) => {
+    return shown.filter(({ event, origin }) => {
       // The owner's message already has its own bubble; its echo would show it twice.
       if (origin === "owner" && isUserMessage(event)) return false;
       return event.kind === "AgentErrorEvent" || openCodeTypes.has(String(event.type ?? "")) || shouldRenderEvent(event as never);
     });
-  }, [displayEvents]);
+  }, [shown]);
   const entries = useMemo(() => timeline(visible, thread?.messages ?? []), [visible, thread?.messages]);
   const grouped = useMemo(() => groupEntries(entries), [entries]);
 
@@ -301,7 +324,7 @@ export function ThreadView({ threadId, contact, onBack, onAuthLost }:
               <div className="whitespace-pre-wrap">{entry.message.text}</div>
               <div className="mt-1 text-right text-[11px] text-slate-400">{new Date(when(entry.message.created_at)).toLocaleString()}
                 {!entry.message.delivered && <span className="ml-2 rounded bg-amber-400/15 px-1.5 py-0.5 text-amber-200">queued</span>}</div>
-            </div> : entry.kind === "activity" ? <ActivityBlock events={entry.events} all={all} visibleLength={visible.length} /> : entry.kind === "event" && isUserMessage(entry.event) && entry.origin === "controller" ?
+            </div> : entry.kind === "activity" ? <ActivityBlock events={entry.events} all={all} visibleLength={visible.length} subagents={subagents} /> : entry.kind === "event" && isUserMessage(entry.event) && entry.origin === "controller" ?
               <details data-testid="controller-prompt" className="group rounded-xl border border-white/8 bg-white/[.025] text-xs text-slate-400">
                 <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5"><ChevronDown size={15} className="transition group-open:rotate-180" />Instructions sent to agent</summary>
                 <div className="border-t border-white/8 px-4 py-3 text-sm text-slate-300"><EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} /></div>

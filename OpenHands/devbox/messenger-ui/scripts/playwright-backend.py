@@ -83,6 +83,24 @@ store.add_events(seeded, [
      "llm_message": {"role": "user", "content": text("seeded-delivered-message")},
      "activated_skills": [], "extended_content": []},
 ])
+# A finished OpenCode turn that delegated to a Task subagent: the real capture in
+# fixtures/opencode/task-tool, replayed through the harness translator.
+from fleet.harness_contract import stable_event_id  # noqa: E402
+from fleet.opencode_harness import OpenCodeEventTranslator  # noqa: E402
+
+task_fixture = devhost / "fixtures" / "opencode" / "task-tool"
+task_meta = json.loads((task_fixture / "meta.json").read_text())
+translator = OpenCodeEventTranslator(task_meta["session"], task_meta["prompt_user_id"], "subagent-turn",
+                                     prompt_started_epoch_ms=task_meta["prompt_started_epoch_ms"])
+subagent_events = []
+for line in (task_fixture / "sse.jsonl").read_text().splitlines():
+    for source_id, activity in translator.feed(json.loads(line))[0]:
+        subagent_events.append({**activity, "id": stable_event_id("subagent-turn", source_id),
+                                "messageId": "subagent-turn", "source": "agent",
+                                "timestamp": f"2026-10-01T11:00:{len(subagent_events):02d}Z"})
+subagent = store.create_direct("local", "yalt/agent-integration-lab", "Seeded subagent task")
+store.add_events(subagent, subagent_events)
+store.set_state(subagent, "done")
 # A separate active bead run exercises plan rendering and per-bead timeline markers.
 beaded = store.create_direct("local", "yalt/agent-integration-lab", "Beaded progress task")
 store.set_plan(beaded, 0, [

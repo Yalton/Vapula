@@ -49,3 +49,24 @@ export function toolSummary(events: Event[]): string {
   const tools = [...new Set(events.filter((event) => event.type === "tool_call" && event.tool).map((event) => String(event.tool)))];
   return tools.join(", ");
 }
+
+/**
+ * Split out a Task subagent's events (tagged with parentCallId, see
+ * fleet/opencode_harness.py) so they render under their task's tool call.
+ * Events whose task row is not shown stay in the main timeline.
+ */
+export function nestChildren<T extends { event: Event }>(items: T[]): { top: T[]; children: Map<string, T[]> } {
+  const tasks = new Set(items.filter(({ event }) => event.type === "tool_call" && event.callId && !event.parentCallId)
+    .map(({ event }) => String(event.callId)));
+  const top: T[] = [];
+  const children = new Map<string, T[]>();
+  for (const item of items) {
+    const parent = item.event.parentCallId;
+    if (typeof parent === "string" && tasks.has(parent)) {
+      const list = children.get(parent) ?? [];
+      list.push(item);
+      children.set(parent, list);
+    } else top.push(item);
+  }
+  return { top, children };
+}
