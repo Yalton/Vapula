@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS beads (
 CREATE INDEX IF NOT EXISTS events_thread ON events (thread_id, seq);
 """
 ATTEMPT_FIELDS = {"container", "endpoint", "key", "conversation", "starting_sha", "stage",
-                  "commit_sha", "status", "detail", "finished_at"}
+                  "commit_sha", "status", "detail", "finished_at", "runtime"}
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq"}
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 MIGRATIONS = {
