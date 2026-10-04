@@ -1363,9 +1363,11 @@ class DispatchCiPrecheckTests(unittest.TestCase):
 
     VALID = "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
 
-    def _dispatch(self, workflow):
+    def _dispatch(self, workflow, root=None):
         """Dispatch against one repo whose only workflow is *workflow*
-        (bytes text, or an exception the file fetch raises)."""
+        (bytes text, or an exception the file fetch raises). *root* maps
+        top-level file names to their text, or is an exception the root
+        listing raises."""
         comments = []
 
         def fake_gitea(path, token, method="GET", payload=None):
@@ -1374,6 +1376,13 @@ class DispatchCiPrecheckTests(unittest.TestCase):
                 return {}
             if ".fleet.json" in path:
                 raise RuntimeError("GET ... -> 404")
+            if root is not None and path.startswith("/repos/o/noci/contents?"):
+                if isinstance(root, Exception):
+                    raise root
+                return [{"name": name, "path": name, "type": "file"} for name in root]
+            for name, text in (root if isinstance(root, dict) else {}).items():
+                if path.startswith(f"/repos/o/noci/contents/{name}?"):
+                    return {"encoding": "base64", "content": base64.b64encode(text.encode()).decode()}
             if "/contents/.gitea/workflows/ci.yml" in path:
                 if isinstance(workflow, Exception):
                     raise workflow
@@ -1426,8 +1435,74 @@ class DispatchCiPrecheckTests(unittest.TestCase):
         set_labels.assert_not_called()
         self.assertEqual(comments, [])
 
+    PYTEST = ("name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+              "    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-python@v5\n"
+              "        with:\n          python-version: '3.12'\n      - run: pytest -q\n")
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "PyYAML not installed")
+    def test_a_workflow_running_pytest_it_never_installs_is_held(self):
+        # yalt/agent-testbed PR #15: CI ran pytest on a runner without it.
+        _, set_labels, comments = self._dispatch(self.PYTEST, root={"README.md": "pytest docs"})
+        set_labels.assert_called_once_with("fleet-9", ["tier:local", scan.STUCK_LABEL])
+        self.assertEqual(len(comments), 1)
+        self.assertIn(".gitea/workflows/ci.yml", comments[0])
+        self.assertIn("job test", comments[0])
+        self.assertIn("pip install pytest", comments[0])
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "PyYAML not installed")
+    def test_an_install_step_before_pytest_is_claimed(self):
+        workflow = self.PYTEST.replace("      - run: pytest -q\n",
+                                       "      - run: pip install -r requirements.txt\n"
+                                       "      - run: pytest -q\n")
+        ready_claim, set_labels, comments = self._dispatch(workflow, root={})
+        ready_claim.assert_called_once()
+        set_labels.assert_not_called()
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "PyYAML not installed")
+    def test_a_repo_declaring_pytest_is_not_second_guessed(self):
+        ready_claim, set_labels, _ = self._dispatch(
+            self.PYTEST, root={"requirements-dev.txt": "pytest==8.3\n"})
+        ready_claim.assert_called_once()
+        set_labels.assert_not_called()
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "PyYAML not installed")
+    def test_a_dependency_listing_outage_never_holds_work(self):
+        ready_claim, set_labels, _ = self._dispatch(self.PYTEST, root=RuntimeError("GET ... -> 502"))
+        ready_claim.assert_called_once()
+        set_labels.assert_not_called()
+
 
 class WorkflowProblemTests(unittest.TestCase):
+    def _job(self, *steps, **job):
+        return {"runs-on": "ubuntu-latest", "steps": list(steps), **job}
+
+    def test_pytest_after_only_inert_steps_is_flagged(self):
+        for run in ("pytest", "python -m pytest -q", "set -e\necho hi && python3 -m pytest",
+                    "CI=1 pytest \\\n  tests/"):
+            with self.subTest(run=run):
+                self.assertTrue(scan.job_runs_uninstalled_pytest(
+                    self._job({"uses": "actions/checkout@v4"}, {"run": run})))
+
+    def test_anything_that_might_install_pytest_is_given_the_benefit_of_the_doubt(self):
+        cases = {
+            "pip": self._job({"run": "pip install pytest"}, {"run": "pytest"}),
+            "uv run": self._job({"run": "uv run pytest"}),
+            "poetry": self._job({"run": "poetry install"}, {"run": "pytest"}),
+            "script": self._job({"run": "./ci/setup.sh"}, {"run": "pytest"}),
+            "make": self._job({"run": "make test"}),
+            "substitution": self._job({"run": "pytest $(cat args)"}),
+            "expression": self._job({"run": "pytest ${{ matrix.args }}"}),
+            "custom action": self._job({"uses": "./.github/actions/setup"}, {"run": "pytest"}),
+            "container": self._job({"run": "pytest"}, container="python:3.12"),
+            "self-hosted": {"runs-on": "self-hosted", "steps": [{"run": "pytest"}]},
+            "python shell": self._job({"run": "import pytest", "shell": "python"}),
+            "reusable": {"uses": "o/r/.gitea/workflows/test.yml@main"},
+            "no pytest": self._job({"run": "python -m unittest"}),
+        }
+        for name, job in cases.items():
+            with self.subTest(name):
+                self.assertFalse(scan.job_runs_uninstalled_pytest(job))
+
     def test_the_yaml_on_key_parsed_as_true_is_a_trigger(self):
         self.assertIsNone(scan.workflow_problem(DispatchCiPrecheckTests.VALID))
 
