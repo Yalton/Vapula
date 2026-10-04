@@ -321,8 +321,12 @@ class NewRepoPublishTests(unittest.TestCase):
         with patch("fleet.isolation.running_containers", return_value=set()), \
              patch("fleet.recovery.prepare", return_value=(Path("/w2"), "sha1")) as prep, \
              patch("fleet.isolation.new_direct_name", return_value=W.container), \
-             patch("fleet.launch.start", return_value=(W, "")):
+             patch("fleet.launch.start", return_value=(W, "")) as start:
             self.eng.tick()
+        # main moved on under the refused push, so it is no longer the empty repository.
+        prompt = start.call_args.args[1]
+        self.assertIn("already holds earlier work", prompt)
+        self.assertNotIn("empty repository", prompt)
         self.assertEqual(prep.call_args.args[1], "https://g/fleet/make-a-calculator-ab12.git")
         self.assertEqual((prep.call_args.args[2], prep.call_args.kwargs["source"]), ("main", "main"))
         self.git.create_org_repo.assert_not_called()

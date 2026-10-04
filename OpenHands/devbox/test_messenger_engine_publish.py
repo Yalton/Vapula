@@ -280,6 +280,35 @@ class PublishTests(unittest.TestCase):
             self.assertIn("could not be imported", thread["reason"])
             self.assertIn(".venv", thread["reason"])
 
+    def test_a_gitea_outage_during_import_waits_without_burning_an_attempt(self):
+        outages = (
+            subprocess.CalledProcessError(128, ["git", "clone"], stderr=(
+                "fatal: unable to access 'https://g/o/r.git/': Failed to connect to g port 443")),
+            engine.GiteaError(502, "GET /repos/o/r: bad gateway"),
+            ConnectionRefusedError("connection refused"),
+        )
+        for exc in outages:
+            with self.subTest(exc=type(exc).__name__):
+                self.store.update_attempt(self.aid, stage="launched", finished_at="t")
+                self.store.set_state(self.tid, "publishing", retries_used=1)
+                for _ in range(engine.MAX_STEP_FAILURES + 1):
+                    with patch("fleet.recovery.import_candidate", side_effect=exc):
+                        self.eng.step(self.store.thread(self.tid))
+                thread = self.store.thread(self.tid)
+                self.assertEqual((thread["state"], thread["retries_used"]), ("publishing", 1))
+                self.assertEqual(self.store.attempt(self.aid)["stage"], "launched")
+                self.assertNotIn(self.tid, self.eng._failures)
+
+    def test_a_git_failure_that_is_not_the_network_is_still_a_failed_attempt(self):
+        self.store.update_attempt(self.aid, stage="launched", finished_at="t")
+        self.store.set_state(self.tid, "publishing")
+        exc = subprocess.CalledProcessError(128, ["git", "checkout"], stderr="fatal: bad revision 'sha0'")
+        with patch("fleet.recovery.import_candidate", side_effect=exc):
+            self.eng.step(self.store.thread(self.tid))
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["retries_used"]), ("queued", 1))
+        self.assertIn("could not be imported", thread["reason"])
+
     def test_publication_rejected_raising_is_a_failed_attempt(self):
         self.store.update_attempt(self.aid, finished_at="t")
         self.store.set_state(self.tid, "publishing")

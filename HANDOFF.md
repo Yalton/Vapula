@@ -86,8 +86,10 @@ runs) · `lads-805` (messenger umbrella), `lads-186` (new repos), `lads-u8s`
 
 - **Never `pkill -f`/`pgrep -f` over ssh with a pattern that appears in your own
   command line** — it kills the ssh session. Match with `ps -eo args | grep "[x]yz"`.
-- The messenger's orphan reaper stops any `fleet-direct-*` container it does not
-  own within a minute. Manual/debug containers must use another prefix.
+- The messenger's orphan reaper stops, within a minute, only `fleet-direct-*`
+  containers its own store recorded for a finished attempt (names are recorded
+  before `docker run`). Containers it never named, from another controller or a
+  manual debug run, are left alone and must be stopped by hand.
 - Firefox closes an EventSource after ~15 s of silence; the server keepalive is 5 s.
 - `fleet-worker:latest` is the pinned image; `worker-image.env` stores its bare
   digest, which `docker build FROM` cannot resolve — build from the tag.
