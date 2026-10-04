@@ -16,7 +16,7 @@ Environment=FLEET_MESSENGER_BEADS_DIR=%h/agent-fleet/beads/messenger
 Environment=BD_BIN=%h/.local/bin/bd
 Environment=FLEET_GITEA_TOKEN_FILE=%h/.config/agent-fleet/messenger-gitea-token
 EnvironmentFile=-%h/.config/agent-fleet/worker-image.env
-ExecStart=/usr/bin/python3 -u -m messenger
+ExecStart=%h/agent-fleet/messenger-venv/bin/python -u -m messenger
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal

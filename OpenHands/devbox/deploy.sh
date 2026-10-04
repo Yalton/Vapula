@@ -167,8 +167,13 @@ ssh "$HOST" "install -m 0644 /tmp/agent-fleet-watchdog.service \$HOME/.config/sy
 
 # Fleet Messenger. The UI is built here, never on the host, and only dist/ is
 # shipped. The unit starts only once ~/.config/agent-fleet/messenger.json
-# exists: contacts and password hashes are the owner's to create. Restarting is
-# safe while direct workers run because recover() resumes them.
+# exists: contacts and password hashes are the owner's to create. Check for
+# active direct workers before deploying: unfinished OpenCode turns cannot
+# resume after a Messenger restart (tracked in lads-8b8.8).
+scp "$SRC/messenger-requirements.txt" "$HOST:/tmp/fleet-messenger-requirements.txt"
+ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fleet/messenger-venv \
+  && uv pip sync --python \$HOME/agent-fleet/messenger-venv/bin/python -r /tmp/fleet-messenger-requirements.txt \
+  && rm -f /tmp/fleet-messenger-requirements.txt"
 (cd "$SRC/messenger-ui" && npm ci && npm run build)
 tar -C "$SRC/messenger-ui/dist" -cf - . | ssh "$HOST" "rm -rf \$HOME/agent-fleet/messenger-ui \
   && mkdir -p \$HOME/agent-fleet/messenger-ui && tar -C \$HOME/agent-fleet/messenger-ui -xf -"
