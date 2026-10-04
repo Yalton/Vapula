@@ -201,7 +201,7 @@ messenger_state="$(ssh "$HOST" "install -m 0644 /tmp/fleet-messenger.service \$H
      else echo 'messenger: no ~/.config/agent-fleet/messenger.json; not started'; fi")"
 echo "$messenger_state"
 if [[ "$messenger_state" == *"messenger: enabled"* ]]; then
-  if ! direct_workers="$(ssh "$HOST" "docker ps -q --filter name=^fleet-direct-")"; then
+  if ! direct_workers="$(ssh "$HOST" "docker ps --format '{{.Names}}' --filter name=^fleet-direct-")"; then
     direct_workers="unknown"
   fi
   if [ -z "$direct_workers" ]; then
@@ -209,6 +209,24 @@ if [[ "$messenger_state" == *"messenger: enabled"* ]]; then
     echo "messenger restarted"
   else
     echo "messenger restart pending: direct workers are running and would be interrupted." >&2
+    # Name each blocker and say whether Messenger's store knows it. Messenger
+    # reaps only containers it recorded (Docker is shared), so an unrecorded
+    # one (started before names were recorded, or lost in a crash) would
+    # block every restart; it is reported, never removed, here.
+    names="$(tr -s '[:space:]' ' ' <<<"$direct_workers")"
+    report=""
+    if [ "$direct_workers" != unknown ] && [[ "$names" =~ ^[A-Za-z0-9_.\ -]+$ ]]; then
+      report="$(ssh "$HOST" "PYTHONPATH=${DEST} python3 -m messenger.direct_containers ${names}")" || report=""
+    fi
+    if [ -n "$report" ]; then
+      sed 's/^/  /' <<<"$report" >&2
+      if grep -q 'unrecorded$' <<<"$report"; then
+        echo "  'unrecorded' containers are never reaped by Messenger. If no one still needs one:" >&2
+        echo "    ssh ${HOST} docker rm --force --volumes NAME" >&2
+      fi
+    elif [ "$direct_workers" != unknown ]; then
+      sed 's/^/  /' <<<"$direct_workers" >&2
+    fi
     echo "  once none run: ssh ${HOST} systemctl --user restart fleet-messenger.service" >&2
   fi
 fi

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -44,6 +45,13 @@ FAKE_SSH = textwrap.dedent("""\
         print(f"{digest}  {relative}")
     elif "enable fleet-messenger.service" in command:
         print("messenger: enabled")
+    elif "messenger.direct_containers" in command:
+        # The real report, against a store the test seeds.
+        import subprocess
+        names = command.split("messenger.direct_containers", 1)[1].split()
+        env = {**os.environ, "PYTHONPATH": os.environ["FAKE_SRC"]}
+        sys.exit(subprocess.run([sys.executable, "-m", "messenger.direct_containers", *names],
+                                env=env).returncode)
     elif "docker ps" in command and "fleet-worker-" not in command:
         print(os.environ.get("FAKE_DIRECT", ""))
     elif "docker ps" in command:
@@ -281,6 +289,33 @@ class DeployTests(unittest.TestCase):
         self.assertIn("messenger restarted", result.stdout)
         result, log = self.deploy(direct="abc123")
         self.assertFalse([line for line in log if "restart fleet-messenger.service" in line])
+        self.assertIn("messenger restart pending", result.stderr)
+
+    def test_pending_messenger_restart_names_blockers_and_unrecorded_ones(self):
+        from messenger.store import Store
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "messenger.db"
+            store = Store(db)
+            thread = store.create_direct("local", "lab/repo", "task")
+            attempt = store.new_attempt(thread, "main", "/w", "local")
+            store.update_attempt(attempt, container="fleet-direct-live")
+            with unittest.mock.patch.dict(os.environ, {"FLEET_MESSENGER_DB": str(db)}):
+                result, log = self.deploy(direct="fleet-direct-live\nfleet-direct-legacy")
+        self.assertFalse([line for line in log if "restart fleet-messenger.service" in line])
+        self.assertIn("fleet-direct-live\tlive", result.stderr)
+        self.assertIn("fleet-direct-legacy\tunrecorded", result.stderr)
+        self.assertIn("docker rm --force --volumes NAME", result.stderr)
+        report = next(line for line in log if "messenger.direct_containers" in line)
+        self.assertIn("fleet-direct-live fleet-direct-legacy", report)
+        self.assertFalse([line for line in log if line.startswith("docker rm")])
+
+    def test_pending_messenger_restart_without_a_report_still_lists_blockers(self):
+        # A failing report (here: the store path is a directory) falls back to names.
+        with tempfile.TemporaryDirectory() as not_a_db, \
+                unittest.mock.patch.dict(os.environ, {"FLEET_MESSENGER_DB": not_a_db}):
+            result, _ = self.deploy(direct="fleet-direct-a")
+        self.assertIn("  fleet-direct-a\n", result.stderr)
+        self.assertNotIn("unrecorded", result.stderr)
         self.assertIn("messenger restart pending", result.stderr)
 
     def test_broker_unit_is_sandboxed_without_needing_user_namespaces(self):
