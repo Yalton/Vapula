@@ -1667,9 +1667,27 @@ class RetainedCandidateRepairRegressionTests(unittest.TestCase):
         bead = self._bead(phase=scan.PHASE_REPAIR_PREPARED)
         bead["metadata"]["repair_conversation_id"] = "repair-1"
         with patch.object(scan.beads, "list_all", return_value=[bead]), \
+             patch.object(scan.isolation, "stop_worker"), \
+             patch.object(scan.broker_client, "revoke", return_value={}), \
              patch.object(scan, "mark_repair_stuck") as stuck:
             scan.recover_ci_candidates("token")
-        stuck.assert_called_once_with(bead, "token", "legacy Canvas repair cannot be resumed as an isolated worker")
+        stuck.assert_called_once_with(bead, "token", scan.REPAIR_PREPARED_STUCK)
+
+    def test_prepared_repair_stops_and_revokes_its_worker_before_marking_stuck(self):
+        # A crash between the repair-prepared and running writes leaves a live
+        # worker on record; marking stuck alone would orphan it on its grant.
+        from unittest.mock import MagicMock
+        order = MagicMock()
+        order.revoke.return_value = {}
+        bead = self._bead(phase=scan.PHASE_REPAIR_PREPARED)
+        bead["metadata"]["worker_container"] = "fleet-worker-0123456789abcdef"
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+             patch.object(scan.isolation, "stop_worker", order.stop_worker), \
+             patch.object(scan.broker_client, "revoke", order.revoke), \
+             patch.object(scan, "mark_repair_stuck", order.stuck):
+            scan.recover_ci_candidates("token")
+        self.assertEqual([c[0] for c in order.mock_calls], ["stop_worker", "revoke", "stuck"])
+        order.stop_worker.assert_called_once_with("fleet-worker-0123456789abcdef")
 
 
 class CiFixAttemptPagingTests(unittest.TestCase):

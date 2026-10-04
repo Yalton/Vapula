@@ -116,6 +116,7 @@ PHASE_REPAIR_PREPARED = "repair-prepared"
 PHASE_CONFLICT_PREPARING = "conflict-preparing"
 PHASE_CONFLICT_RUNNING = "conflict-running"
 PHASE_CONFLICT_VERIFYING = "conflict-verifying"
+REPAIR_PREPARED_STUCK = "repair launch interrupted before it was marked running"
 MAX_CONFLICT_REPAIRS = 2  # one expert-guided retry after a fenced failed attempt
 
 # Beads gives each repository a small persistent memory that outlives any one
@@ -2040,7 +2041,12 @@ def recover_ci_candidates(token):
                   "launch stopped; returned to ci-failed")
             continue
         if metadata.get("phase") == PHASE_REPAIR_PREPARED:
-            mark_repair_stuck(bead, token, "legacy Canvas repair cannot be resumed as an isolated worker")
+            # Either a retired Canvas repair or a scan that died between the
+            # prepared and running writes. The latter's worker is live on its
+            # grant, so stop it before parking the candidate.
+            if metadata.get("worker_container"):
+                stop_and_revoke(bead, launched_container(metadata["worker_container"]))
+            mark_repair_stuck(bead, token, REPAIR_PREPARED_STUCK)
             continue
         if metadata.get("phase") in {"worker-failed", "ci-failed"}:
             queue_retained_repair(bead, token, metadata.get("recovery_result") or "verification failed")
