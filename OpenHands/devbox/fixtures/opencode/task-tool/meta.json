@@ -1,0 +1,13 @@
+{
+ "session": "ses_ef72e5ea6ffehhhVx8sM58oDj5",
+ "prompt_user_id": "msg_108d1a1a6001ZhfCb3eZ38zf67",
+ "prompt_started_epoch_ms": 1791149318566,
+ "model": "nemotron-lightning:128k",
+ "context": 131072,
+ "output": 16384,
+ "description": "Parent turn delegates to a general subagent with the task tool (one child session).",
+ "opencode": "1.18.29",
+ "captured": "2026-10-04",
+ "tier": "local (Ollama via Headroom)",
+ "notes": "Strings over 1500 chars trimmed; message.part.delta, plugin/catalog/heartbeat events dropped."
+}
