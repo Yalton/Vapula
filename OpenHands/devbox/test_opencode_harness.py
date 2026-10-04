@@ -52,6 +52,21 @@ class TranslatorTests(unittest.TestCase):
         self.assertEqual(translator.feed({"type": "session.idle", "properties": {"sessionID": "other"}}), ([], False))
         self.assertEqual(translator.feed({"type": "session.idle", "properties": {"sessionID": "ses_1"}}), ([], True))
 
+    def test_errors_report_the_named_error_message_not_its_dict(self):
+        named = {"name": "APIError", "data": {"message": "rate limited", "statusCode": 429}}
+        translator = OpenCodeEventTranslator("ses_1", "msg_user", "local_1")
+        activities, done = translator.feed({"type": "session.error", "properties": {
+            "sessionID": "ses_1", "error": named}})
+        self.assertTrue(done)
+        self.assertEqual(translator.error, "rate limited")
+        self.assertEqual(activities[0][1]["error"], "rate limited")
+
+        translator = OpenCodeEventTranslator("ses_1", "msg_user", "local_1")
+        activities, _ = translator.feed({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "msg_assistant", "role": "assistant", "parentID": "msg_user", "error": named}}})
+        self.assertEqual(translator.error, "rate limited")
+        self.assertEqual([a["error"] for _, a in activities if a["type"] == "error"], ["rate limited"])
+
 
 class FakeClient:
     def __init__(self):
