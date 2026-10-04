@@ -123,17 +123,25 @@ if [ "$broker_was_active" = no ]; then
 elif [ "$broker_before" = "$broker_after" ]; then
   echo "broker unchanged; not restarted"
 else
-  # Fail closed: if Docker cannot be asked, assume workers are running.
-  if ! running_workers="$(ssh "$HOST" "docker ps -q --filter name=^fleet-worker- --filter name=^fleet-direct-")"; then
-    running_workers="unknown"
-  fi
-  if [ -z "$running_workers" ]; then
-    ssh "$HOST" "systemctl --user restart fleet-broker.service"
-    echo "broker changed; restarted"
-  else
-    echo "broker changed; restart pending: fleet workers are running and hold grants." >&2
-    echo "  once none run: ssh ${HOST} systemctl --user restart fleet-broker.service" >&2
-  fi
+  # Check and restart in one remote shell, so no scan or worker can start in
+  # a round-trip between them. Fail closed: if Docker cannot be asked, assume
+  # workers are running. A scan in progress may hold a grant whose container
+  # does not exist yet, so it also defers the restart.
+  broker_restart="$(ssh "$HOST" "if ! workers=\$(docker ps -q --filter name=^fleet-worker- --filter name=^fleet-direct-); then \
+      echo unknown; \
+    elif [ -n \"\$workers\" ] || systemctl --user is-active --quiet agent-fleet-scan.service; then \
+      echo busy; \
+    elif systemctl --user restart fleet-broker.service; then \
+      echo restarted; \
+    else echo failed; fi")" || broker_restart=unknown
+  case "$broker_restart" in
+    restarted) echo "broker changed; restarted" ;;
+    failed) echo "broker changed; restart FAILED" >&2; exit 1 ;;
+    *)
+      echo "broker changed; restart pending: fleet workers or a scan may hold grants." >&2
+      echo "  once none run: ssh ${HOST} systemctl --user restart fleet-broker.service" >&2
+      ;;
+  esac
 fi
 
 # The worker registry Fleet Messenger reads holds worker keys and stays

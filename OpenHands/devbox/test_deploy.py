@@ -23,6 +23,11 @@ FAKE_SSH = textwrap.dedent("""\
         log.write(command.replace("\\n", " ") + "\\n")
     if not sys.stdin.isatty():
         sys.stdin.buffer.read()
+    if "restart fleet-broker.service" in command and "docker ps" in command:
+        # The broker check-and-restart runs as real shell against fake
+        # docker/systemctl, so its fail-closed branches are exercised.
+        import subprocess
+        sys.exit(subprocess.run(["bash", "-c", command]).returncode)
     if "is-enabled" in command and "agent-fleet-scan.timer" in command:
         print(os.environ.get("FAKE_TIMER", "enabled active"))
         sys.exit(0)
@@ -46,23 +51,41 @@ FAKE_SSH = textwrap.dedent("""\
     elif "network inspect -f" in command:
         print(os.environ.get("FAKE_ICC", "false"))
 """)
+FAKE_DOCKER = textwrap.dedent("""\
+    #!/bin/sh
+    [ -n "$FAKE_DOCKER_FAIL" ] && exit 1
+    [ -n "$FAKE_WORKERS" ] && echo "$FAKE_WORKERS"
+    exit 0
+""")
+FAKE_SYSTEMCTL = textwrap.dedent("""\
+    #!/bin/sh
+    echo "EXEC systemctl $*" >> "$FAKE_STATE/log"
+    case "$*" in
+      *is-active*) [ "$FAKE_SCANNING" = yes ] && exit 0; exit 3 ;;
+      *restart*) exit "${FAKE_RESTART_RC:-0}" ;;
+    esac
+""")
 FAKE_NPM = "#!/bin/sh\nmkdir -p dist\n"
 FAKE_SCP = "#!/bin/sh\necho \"scp $*\" >> \"$FAKE_STATE/log\"\n"
 
 
 class DeployTests(unittest.TestCase):
     def deploy(self, *, active="yes", before="a", after="b", workers="", direct="", icc="false",
-               ok=True, script=None, timer="enabled active"):
+               ok=True, script=None, timer="enabled active", docker_fails=False, scanning="no",
+               restart_rc=0):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
-            for name, body in (("ssh", FAKE_SSH), ("scp", FAKE_SCP), ("npm", FAKE_NPM)):
+            for name, body in (("ssh", FAKE_SSH), ("scp", FAKE_SCP), ("npm", FAKE_NPM),
+                               ("docker", FAKE_DOCKER), ("systemctl", FAKE_SYSTEMCTL)):
                 (bin_dir / name).write_text(body)
                 (bin_dir / name).chmod(0o755)
             env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_STATE": tmp,
                    "FAKE_SRC": str(SRC), "FAKE_ACTIVE": active, "FAKE_BEFORE": before,
                    "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_DIRECT": direct,
-                   "FAKE_ICC": icc, "FAKE_TIMER": timer}
+                   "FAKE_ICC": icc, "FAKE_TIMER": timer,
+                   "FAKE_DOCKER_FAIL": "1" if docker_fails else "", "FAKE_SCANNING": scanning,
+                   "FAKE_RESTART_RC": str(restart_rc)}
             result = subprocess.run(["bash", str(script or SRC / "deploy.sh")], env=env, text=True,
                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
             log_path = Path(tmp) / "log"
@@ -103,16 +126,61 @@ class DeployTests(unittest.TestCase):
         self.assertLess(network, self.index(log, "docker build"))
         self.assertLess(network, self.index(log, "enable --now agent-fleet-scan.timer"))
 
+    RESTARTED = "EXEC systemctl --user restart fleet-broker.service"
+
     def test_changed_broker_restarts_only_with_no_workers_running(self):
         result, log = self.deploy(before="a", after="b", workers="")
-        self.assertTrue(any("restart fleet-broker.service" in line for line in log))
+        self.assertIn(self.RESTARTED, log)
+        self.assertIn("broker changed; restarted", result.stdout)
         result, log = self.deploy(before="a", after="b", workers="abc123")
-        self.assertFalse(any("restart fleet-broker.service" in line for line in log))
+        self.assertNotIn(self.RESTARTED, log)
         self.assertIn("restart pending", result.stderr)
+
+    def test_broker_restart_guard_covers_scanner_and_direct_workers(self):
+        _, log = self.deploy(before="a", after="b")
+        guard = log[self.index(log, "docker ps -q")]
+        self.assertIn("--filter name=^fleet-worker-", guard)
+        self.assertIn("--filter name=^fleet-direct-", guard)
+        # Checked and restarted in one remote shell: no round-trip between them.
+        self.assertIn("systemctl --user restart fleet-broker.service", guard)
+
+    def test_broker_is_not_restarted_when_docker_cannot_be_asked(self):
+        result, log = self.deploy(before="a", after="b", docker_fails=True)
+        self.assertNotIn(self.RESTARTED, log)
+        self.assertIn("restart pending", result.stderr)
+
+    def test_broker_is_not_restarted_while_a_scan_runs(self):
+        result, log = self.deploy(before="a", after="b", scanning="yes")
+        self.assertIn("EXEC systemctl --user is-active --quiet agent-fleet-scan.service", log)
+        self.assertNotIn(self.RESTARTED, log)
+        self.assertIn("restart pending", result.stderr)
+
+    def test_a_failed_broker_restart_fails_the_deploy(self):
+        result, log = self.deploy(before="a", after="b", restart_rc=1, ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("restart FAILED", result.stderr)
+        self.assertFalse([line for line in log if "agent-fleet-scan.timer" in line and "install" in line])
+
+    def test_broker_fingerprint_covers_its_code_and_unit_around_the_install(self):
+        _, log = self.deploy(before="a", after="b")
+        prints = [i for i, line in enumerate(log) if "| sha256sum" in line]
+        self.assertEqual(len(prints), 2)
+        command = log[prints[0]]
+        self.assertEqual(command, log[prints[1]])
+        self.assertTrue(command.startswith("sudo sha256sum "))
+        for path in ("/controller/broker/service.py", "/controller/fleet/subscription.py",
+                     "/controller/fleet/__init__.py", "$HOME/.config/systemd/user/fleet-broker.service"):
+            self.assertIn(path, command)
+        self.assertNotIn("/controller/messenger/", command)
+        self.assertNotIn("/controller/fleet/isolation.py", command)
+        # A missing file must change the digest, not vanish from it.
+        self.assertIn("2>&1 | sha256sum", command)
+        self.assertLess(prints[0], self.index(log, "cat > /tmp/fleet-deploy.tar"))
+        self.assertGreater(prints[1], self.index(log, "enable --now fleet-broker.service"))
 
     def test_unchanged_broker_is_never_restarted(self):
         result, log = self.deploy(before="same", after="same")
-        self.assertFalse(any("restart fleet-broker.service" in line for line in log))
+        self.assertNotIn(self.RESTARTED, log)
         self.assertFalse(any("name=^fleet-worker-" in line for line in log))
         self.assertIn("broker unchanged", result.stdout)
 
@@ -140,6 +208,7 @@ class DeployTests(unittest.TestCase):
         result, log = self.deploy(active="no", before="a", after="b")
         self.assertTrue(any("enable --now fleet-broker.service" in line for line in log))
         self.assertFalse(any("restart fleet-broker.service" in line for line in log))
+        self.assertIn("broker started", result.stdout)
 
     def test_messenger_modules_ui_and_unit_are_shipped_and_started_only_when_configured(self):
         script = (SRC / "deploy.sh").read_text()
