@@ -220,3 +220,53 @@ test("an empty repository field starts a new-repository thread", async ({ page }
   await page.getByRole("button", { name: "Start task" }).click();
   await expect(page.getByText("new repository").first()).toBeVisible();
 });
+
+test("controller alerts show in the agent rail, link their ticket, and can be dismissed", async ({ page }) => {
+  await signIn(page);
+  await expect(page.getByTestId("alert-count")).toHaveText("2");
+  await page.getByRole("button", { name: /Controller alerts/ }).click();
+  const panel = page.getByRole("dialog", { name: "Controller alerts" });
+  await expect(panel.getByTestId("alert")).toHaveCount(2);
+  await expect(panel.getByTestId("alert").first()).toContainText("seeded-alert");
+  await page.screenshot({ path: "test-results/alerts-panel.png" });
+  await panel.getByRole("button", { name: "Open yalt/agent-integration-lab#7" }).click();
+  await expect(panel).toHaveCount(0);
+  await expect(page.getByText("Ticket thread · discuss on the Gitea issue")).toBeVisible();
+  await page.getByRole("button", { name: /Controller alerts/ }).click();
+  await panel.getByTestId("alert").filter({ hasText: "seeded-alert" }).getByRole("button", { name: "Dismiss alert" }).click();
+  await expect(panel.getByTestId("alert")).toHaveCount(1);
+  await expect(page.getByTestId("alert-count")).toHaveText("1");
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByTestId("alert-count")).toHaveText("1");
+});
+
+test("a running thread shows the worker's live broker usage and keeps it current", async ({ page }) => {
+  await page.clock.install();
+  await signIn(page);
+  // A running thread whose worker has no grant shows no usage.
+  await page.getByRole("button", { name: /Beaded progress task/ }).click();
+  await expect(page.getByText("planned by Claude")).toBeVisible();
+  await expect(page.getByTestId("live-usage")).toHaveCount(0);
+
+  // The seeded running ticket's worker holds a grant at the test backend's stand-in broker.
+  await page.getByRole("button", { name: /#8 Live usage ticket/ }).click();
+  const usage = page.getByTestId("live-usage");
+  await expect(usage).toContainText(/K \/ 500K tokens/);
+  await expect(usage).toContainText(/in [\d,]+ · out 3,400 · 9 requests · 1 open/);
+  await expect(page.getByRole("progressbar", { name: "Token budget used" })).toHaveAttribute("aria-valuemax", "500000");
+  // Live usage is decoration: no error banner and the stream stays connected.
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByText(/object is not subscriptable/)).toHaveCount(0);
+  await expect(page.getByText("Disconnected · reconnecting")).toHaveCount(0);
+  await page.screenshot({ path: "test-results/live-usage.png" });
+
+  // The stand-in broker reports more tokens on every call; the view polls while the worker runs.
+  const before = await usage.textContent();
+  await expect(async () => {
+    await page.clock.fastForward(10_000);
+    expect(await usage.textContent()).not.toEqual(before);
+  }).toPass({ timeout: 20_000 });
+  await expect(page.getByText("Disconnected · reconnecting")).toHaveCount(0);
+});

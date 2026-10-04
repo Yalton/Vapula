@@ -1,8 +1,12 @@
-"""Test-only: write the scratch config for the Playwright run, then exec the backend."""
-import json, os, sys
+"""Test-only: write the scratch config for the Playwright run, then exec the backend.
+
+MESSENGER_UI_TEST_ROOT (scratch dir) and MESSENGER_UI_TEST_PORT let suites run side by side.
+"""
+import json, os, socket, sys
 from pathlib import Path
 
-root = Path("/tmp/claude-1000/fm-task12")
+root = Path(os.environ.get("MESSENGER_UI_TEST_ROOT") or "/tmp/claude-1000/fm-task12")
+port = os.environ.get("MESSENGER_UI_TEST_PORT") or "8899"
 root.mkdir(parents=True, exist_ok=True)
 here = Path(__file__).resolve().parent.parent          # messenger-ui
 devhost = here.parent
@@ -114,6 +118,49 @@ store.upsert_ticket("t-seeded", contact_tier="local", repo="yalt/agent-integrati
                     title="Seeded ticket", issue=7, container="fleet-worker-seeded",
                     started_at="2026-10-01T09:00:00Z", stopped_at="2026-10-01T09:30:00Z")
 
+# Controller alerts, one naming the seeded ticket so the UI can link it.
+os.environ["FLEET_VIEW_REGISTRY"] = str(root / "view" / "registry.json")
+# A running ticket whose worker holds a broker grant; a stand-in broker reports its usage.
+LIVE_WORKER = "fleet-worker-live"
+store.upsert_ticket(f"t-{LIVE_WORKER}", contact_tier="local", repo="yalt/agent-integration-lab",
+                    title="Live usage ticket", issue=8, container=LIVE_WORKER,
+                    started_at="2026-10-01T09:50:00Z", stopped_at=None)
+broker_socket = root / "broker.sock"
+broker_socket.unlink(missing_ok=True)
+os.environ["FLEET_BROKER_SOCKET"] = str(broker_socket)
+listener = socket.socket(socket.AF_UNIX)
+listener.bind(str(broker_socket))
+listener.listen()
+parent = os.getpid()
+if os.fork() == 0:
+    # Child: answer the broker's read-only 'usage' op until the backend (our exec'd parent) exits.
+    listener.settimeout(1)
+    calls = 0
+    while os.getppid() == parent:
+        try:
+            client, _ = listener.accept()
+        except socket.timeout:
+            continue
+        with client:
+            request = json.loads(client.makefile().readline() or "null") or {}
+            if request.get("op") == "usage":
+                calls += 1
+                reply = {"ok": True, "grants": {LIVE_WORKER: {
+                    "worker": LIVE_WORKER, "provider": "claude", "input_tokens": 12000 * calls,
+                    "output_tokens": 3400, "requests": 9, "denied": 0, "budget": 500000, "active": 1}}}
+            else:
+                reply = {"ok": False, "error": "unknown op"}
+            client.sendall(json.dumps(reply).encode() + b"\n")
+    broker_socket.unlink(missing_ok=True)
+    os._exit(0)
+listener.close()
+from fleet import view_registry  # noqa: E402
+
+view_registry.alert_path().unlink(missing_ok=True)
+view_registry.record_alert("Could not publish yalt/agent-integration-lab#7: seeded-push-rejected",
+                           at="2026-10-01T09:40:00+00:00")
+view_registry.record_alert("Watchdog could not publish to Gitea (seeded-alert)", at="2026-10-01T09:45:00+00:00")
+
 os.environ.update({
     "FLEET_MESSENGER_CONFIG": str(root / "messenger.json"),
     "FLEET_MESSENGER_DB": str(root / "messenger.db"),
@@ -121,7 +168,7 @@ os.environ.update({
     "FLEET_WORKSPACE_ROOT": str(root / "ws"),
     "FLEET_MESSENGER_UI": str(here / "dist"),
     "FLEET_MESSENGER_HOST": "127.0.0.1",
-    "FLEET_MESSENGER_PORT": "8899",
+    "FLEET_MESSENGER_PORT": port,
     "FLEET_MESSENGER_SKIP_WRITE_CHECK": "1",   # test only: dummy token cannot reach Gitea
     "GITEA_URL": "http://127.0.0.1:1",
 })
