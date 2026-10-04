@@ -14,6 +14,16 @@ ExecStart=/usr/bin/python3 -u -m broker.service
 Restart=on-failure
 RestartSec=5
 UMask=0077
+# Sandboxing that a user manager applies without user namespaces (seccomp and
+# no_new_privs only). The broker runs no subprocess; ExecStartPre's `ip` needs
+# AF_NETLINK. ProtectSystem/PrivateTmp would need namespaces in a user unit
+# and are left until verified on devhost.
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 StandardOutput=journal
 StandardError=journal
 

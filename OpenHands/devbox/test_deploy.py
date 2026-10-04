@@ -283,6 +283,20 @@ class DeployTests(unittest.TestCase):
         self.assertFalse([line for line in log if "restart fleet-messenger.service" in line])
         self.assertIn("messenger restart pending", result.stderr)
 
+    def test_broker_unit_is_sandboxed_without_needing_user_namespaces(self):
+        unit = (SRC / "fleet-broker.service").read_text()
+        settings = dict(line.split("=", 1) for line in unit.splitlines()
+                        if "=" in line and not line.startswith("#"))
+        for key in ("NoNewPrivileges", "LockPersonality", "RestrictRealtime", "RestrictSUIDSGID"):
+            self.assertEqual(settings[key], "yes")
+        self.assertEqual(settings["SystemCallArchitectures"], "native")
+        self.assertEqual(set(settings["RestrictAddressFamilies"].split()),
+                         {"AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK"})
+        self.assertEqual(settings["UMask"], "0077")
+        # These need user namespaces inside a user manager; not yet verified on devhost.
+        self.assertNotIn("ProtectSystem", settings)
+        self.assertNotIn("PrivateTmp", settings)
+
     def test_messenger_unit_is_a_plain_lan_service_without_test_overrides(self):
         unit = (SRC / "fleet-messenger.service").read_text()
         self.assertNotIn("FLEET_MESSENGER_SKIP_WRITE_CHECK", unit)
