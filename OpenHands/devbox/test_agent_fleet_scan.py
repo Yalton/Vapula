@@ -2367,6 +2367,17 @@ class ClosedBeadWorkerReapTests(unittest.TestCase):
             {"id": "fleet-old", "status": "closed", "metadata": {"worker_container": ""}},
         ]
 
+    def setUp(self):
+        stale = patch.object(scan.isolation, "reap_stale_verifiers", return_value=[])
+        self.stale_verifiers = stale.start()
+        self.addCleanup(stale.stop)
+
+    def test_stale_verifiers_are_swept_except_in_a_dry_run(self):
+        self.reap(set(), dry_run=True)
+        self.stale_verifiers.assert_not_called()
+        self.reap(set())
+        self.stale_verifiers.assert_called_once_with()
+
     def reap(self, running, dry_run=False, revoke=None):
         with patch.object(scan.isolation, "running_workers", return_value=set(running)), \
                 patch.object(scan.beads, "list_all", return_value=self.beads_list()), \
@@ -2855,6 +2866,33 @@ class EnrollmentPreflightTests(unittest.TestCase):
         self.assertEqual(api.call_args.args[:3],
                          ("/repos/o/r/issues/comments/7", "token", "PATCH"))
         self.assertIn("recovered", api.call_args.args[3]["body"])
+
+
+class UndefinedNameTests(unittest.TestCase):
+    def test_every_global_a_function_reads_is_defined(self):
+        """A function that names an undefined global only fails when called.
+
+        The retired usage gate called subscription_usage(), which no longer
+        existed, so the bug sat silent until that branch ran (lads-do0).
+        """
+        import builtins
+        import symtable
+
+        table = symtable.symtable(MODULE_PATH.read_text(), str(MODULE_PATH), "exec")
+        missing = set()
+
+        def walk(node):
+            for child in node.get_children():
+                if child.get_type() == "function":
+                    for sym in child.get_symbols():
+                        if (sym.is_global() and sym.is_referenced()
+                                and not hasattr(scan, sym.get_name())
+                                and not hasattr(builtins, sym.get_name())):
+                            missing.add(f"{child.get_name()}: {sym.get_name()}")
+                walk(child)
+
+        walk(table)
+        self.assertEqual(sorted(missing), [])
 
 
 if __name__ == "__main__":

@@ -1,20 +1,34 @@
-# OpenHands Agent Canvas
+# Agent fleet controller (formerly OpenHands Agent Canvas)
 
-> **Retired 2026-10-04.** The OpenHands Canvas container, its compose files and the
-> Canvas integration were removed from devhost. The fleet now runs workers through
-> `OpenHands/devhost/fleet/launch.py` (OpenCode and the Claude Code CLI) and Fleet
-> Messenger replaces the Canvas UI. Canvas sections below are historical.
+This directory started as the staging area for OpenHands Agent Canvas, deployed
+to devhost on 2026-09-09. **Canvas, its compose files and the agent-server
+integration were retired on 2026-10-04** (PRs #8, #9 and #19). What lives here
+now is the fleet controller in [devhost/](devhost/), deployed to devhost with
+`devhost/deploy.sh`. The running instance, its commands and gotchas are in
+[devhost-agents-runbook.md](../devhost-agents-runbook.md); the design is in
+[agent-fleet-design.md](../agent-fleet-design.md).
 
-Self-hosted control center for running coding agents. Staged here on 2026-09-09
-and **deployed to devhost the same day** — see
-[devhost-agents-runbook.md](../devhost-agents-runbook.md) for the running
-instance, its gotchas and routine commands. The files installed there have repo
-copies in [devhost/](devhost/).
+## What is here
 
-The rest of this file describes the local staging on this laptop, which is still
-the safe place to try things before touching the devhost instance.
+| Path | Role |
+|---|---|
+| `devhost/agent-fleet-scan.py` | Scanner: claims `agent` issues, launches and reconciles workers (user timer, every 15 min) |
+| `devhost/messenger/`, `devhost/messenger-ui/` | Fleet Messenger, the UI at devhost:8800 |
+| `devhost/fleet/launch.py` | The one launch contract the scanner and Messenger share |
+| `devhost/fleet/opencode_worker.py`, `devhost/fleet/claude_worker.py` | OpenCode workers (local and codex tiers) and headless Claude Code workers (claude tier) |
+| `devhost/fleet/isolation.py` | Hardened worker and networkless verifier containers |
+| `devhost/broker/` | Credential broker: holds the subscription logins, issues per-worker grants |
+| `devhost/worker-image/Dockerfile` | `python:3.13-slim-trixie` + Node 22 + `opencode-ai` + `@anthropic-ai/claude-code` |
 
-## What it is
+Tests run from `devhost/`: `python3 -m unittest discover -p 'test_*.py'`.
+
+## History: OpenHands Agent Canvas
+
+Everything below describes the retired Canvas setup. It is kept for context;
+none of its commands apply any more, and the `compose.yaml` and `projects/`
+directory it mentions no longer exist.
+
+### What it is
 
 A developer control center that starts agent conversations and automates
 recurring work. It runs the open source OpenHands agent out of the box, but can
@@ -38,38 +52,13 @@ This is the project formerly known as OpenDevin. It has repositioned — the rep
 is now the Canvas control center, not the SWE-bench agent it was originally
 known for.
 
-## What is already done
+### What was staged
 
-- `ghcr.io/openhands/agent-canvas:1.17.0` pulled locally (5.37 GB).
-- `compose.yaml` in this directory, set up for the sandboxed Docker option.
-- `projects/` created as the default agent-visible directory. It is empty.
+`ghcr.io/openhands/agent-canvas:1.17.0` behind a `compose.yaml` using the
+sandboxed Docker option, opened at `http://localhost:8000/canvas`, with only
+`~/.openhands` and a `PROJECTS_PATH` directory mounted.
 
-Nothing has been launched, no ports are listening, and no agent has been given
-access to anything.
-
-## Running it
-
-```sh
-mkdir -p ~/.openhands
-docker compose up
-```
-
-Then open <http://localhost:8000/canvas>. Additional backends can be added from
-the UI.
-
-The compose file mounts only two paths: `~/.openhands` for its own state, and
-whatever `PROJECTS_PATH` points at as `/projects`. By default that is the empty
-`projects/` directory beside this file, so a first run can do no damage. To give
-it real work, either drop a project into `projects/` or point it somewhere else:
-
-```sh
-PROJECTS_PATH=/data/projects/Projects/Tech/Homelab/LocalIRS docker compose up
-```
-
-Prefer naming a specific project over handing it `/data/projects/Projects/Tech`. The
-agent can reach anything under the path it is given.
-
-## Security note
+### Security note
 
 The upstream README documents three install options. Two of them — the npm
 global install (`npm install -g @openhands/agent-canvas`) and the from-source
@@ -82,7 +71,7 @@ sees only the mounted paths. If you later move to a host install or expose it
 beyond localhost, read `docs/SELF_HOSTING.md` upstream first; it covers the
 hardening that the quickstart skips.
 
-## Architecture, and which repo owns what
+### Architecture, and which repo owns what
 
 Agent Canvas is the frontend of a four-repository system. The agent itself and
 the server API are not in the repo linked above.
@@ -99,7 +88,7 @@ connects to several and switches between them. The Automation Server is the
 piece that runs agents on a schedule or in response to webhooks, with Slack,
 GitHub, Linear and Notion integrations.
 
-## Answered, and still open
+### Answered, and still open
 
 Two of the earlier open questions are settled. It runs on **devhost**
 (192.168.1.154), not here and not serviceStore — always-on, and next to nothing
@@ -114,7 +103,7 @@ Still open:
 - Which real project to mount first, and what authentication belongs in front of
   the UI before that happens.
 
-## Two things upstream does not tell you
+### Two things upstream does not tell you
 
 Both cost time on the devhost deployment and apply to any Linux Docker install:
 

@@ -117,8 +117,9 @@ cached Serena environment after unregistering it, but it is inactive.
 ## Also deployed: compression proxy on devhost
 
 Separate from the laptop `wrap` setup above. Since 2026-09-09 Headroom also runs
-as a long-lived proxy on devhost (192.168.1.154), between the OpenHands Agent
-Canvas and the ollama models on mlbox. Same version, different shape: a systemd
+as a long-lived proxy on devhost (192.168.1.154), between the fleet's local-tier
+workers (OpenHands Agent Canvas until its retirement on 2026-10-04) and the
+ollama models on mlbox. Same version, different shape: a systemd
 user unit rather than a session-scoped `wrap`, and an OpenAI-compatible upstream
 rather than Anthropic.
 
