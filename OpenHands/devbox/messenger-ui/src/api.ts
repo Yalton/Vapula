@@ -5,8 +5,10 @@ export type Thread = {
   instruction: string | null; state: string; reason: string; pr_number: number | null; pr_url: string | null;
   followups: number; repo_created: boolean; created_at: string; updated_at: string; readonly: boolean;
   planner: string; bead_seq: number; beads: Bead[]; bead_plans?: BeadPlan[];
-  messages?: OwnerMessage[];
+  messages?: OwnerMessage[]; live_usage?: LiveUsage | null;
 };
+/** The running worker's broker grant so far (frontier workers only). */
+export type LiveUsage = { provider: string | null; input_tokens: number; output_tokens: number; requests: number; denied: number; budget: number; active: number };
 export type Bead = { seq: number; title: string; state: string; note: string };
 export type BeadPlan = { series: number; beads: Bead[] };
 export type OwnerMessage = { text: string; created_at: string; delivered: boolean };

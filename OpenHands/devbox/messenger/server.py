@@ -19,13 +19,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from fleet import view_registry
-from messenger import config, tickets
+from messenger import capacity, config, tickets
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
                  "pr_number", "pr_url", "followups", "repo_created", "planner", "bead_seq", "created_at", "updated_at")
 COOKIE = "fm_session"
 MAX_BODY = 65536
 KEEPALIVE_SECONDS = 5
+LIVE_STATES = {"starting", "planning", "running"}
 TICKET_REF = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
 
 
@@ -69,8 +70,9 @@ def _after(query):
 
 
 class App:
-    def __init__(self, cfg, store, engine, *, wake, ui_dir, can_write=lambda repo: True):
+    def __init__(self, cfg, store, engine, *, wake, ui_dir, can_write=lambda repo: True, live_usage=None):
         self.cfg, self.store, self.engine, self.wake = cfg, store, engine, wake
+        self.live_usage = live_usage or capacity.LiveUsage()
         self.ui_dir = Path(ui_dir) if ui_dir else None
         self.can_write = can_write
         self.sessions = set()
@@ -235,7 +237,23 @@ class App:
                       for bead in self.store.plan(row["id"], series)],
         } for series in range(row.get("followups", 0) + 1)
             if self.store.plan(row["id"], series)]
+        data["live_usage"] = self._live_usage(row)
         return data
+
+    def _live_usage(self, row):
+        """The running worker's broker usage so far; None when idle or the broker is unreachable."""
+        if row.get("state") not in LIVE_STATES:
+            return None
+        if row.get("kind") == "ticket":
+            container = row.get("container")
+        else:
+            attempt = self.store.current_attempt(row["id"])
+            container = attempt["container"] if attempt and not attempt["finished_at"] else None
+        try:
+            return self.live_usage.get(container)
+        except Exception as exc:  # noqa: BLE001 - usage is decoration; the thread must still load
+            print(f"messenger: live usage unavailable ({type(exc).__name__})", file=sys.stderr)
+            return None
 
     def _events(self, thread_id, payload=None, query=None):
         if self.store.thread(thread_id) is None:

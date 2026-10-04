@@ -241,3 +241,38 @@ test("controller alerts show in the agent rail, link their ticket, and can be di
   await page.reload();
   await expect(page.getByTestId("alert-count")).toHaveText("1");
 });
+
+test("a running thread shows the worker's live broker usage and keeps it current", async ({ page }) => {
+  await page.clock.install();
+  await signIn(page);
+  const row = page.getByRole("button", { name: /Beaded progress task/ });
+  await row.click();
+  await expect(page.getByText("planned by Claude")).toBeVisible();
+  // The test backend has no broker: a running thread simply shows no usage.
+  await expect(page.getByTestId("live-usage")).toHaveCount(0);
+  await page.getByRole("button", { name: /Seeded direct task/ }).click();
+  await expect(page.getByText("seeded-agent-text")).toBeVisible();
+
+  const thread = await page.evaluate(async () => {
+    const threads = await (await fetch("/api/contacts/local/threads")).json();
+    const id = threads.find((item: { instruction: string }) => item.instruction === "Beaded progress task").id;
+    return (await fetch(`/api/threads/${id}`)).json();
+  });
+  let input = 12000;
+  await page.route(`**/api/threads/${thread.id}`, (route) => {
+    route.fulfill({ json: { ...thread, live_usage: { provider: "claude", input_tokens: input, output_tokens: 3400,
+      requests: 9, denied: 0, budget: 500000, active: 1 } } });
+    input += 100000;
+  });
+  // The real stream's thread frame would replace the stubbed usage with the backend's (none).
+  await page.route(`**/api/threads/${thread.id}/stream?*`, (route) =>
+    route.fulfill({ status: 200, contentType: "text/event-stream", body: ": idle\n\n" }));
+  await row.click();
+  const usage = page.getByTestId("live-usage");
+  await expect(usage).toContainText("15.4K / 500K tokens");
+  await expect(usage).toContainText("in 12,000 · out 3,400 · 9 requests · 1 open");
+  await expect(page.getByRole("progressbar", { name: "Token budget used" })).toHaveAttribute("aria-valuenow", "15400");
+  await page.screenshot({ path: "test-results/live-usage.png" });
+  await page.clock.fastForward(10_000);
+  await expect(usage).toContainText("115.4K / 500K tokens");
+});

@@ -13,8 +13,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
-from fleet import view_registry
-from messenger import config, server
+from fleet import broker_client, view_registry
+from messenger import capacity, config, server
 from messenger.config import Config, Contact
 from messenger.store import Store
 
@@ -22,6 +22,9 @@ from messenger.store import Store
 class ServerTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
+        no_broker = patch.object(broker_client, "SOCKET", Path(self.dir.name) / "no-broker.sock")
+        no_broker.start()
+        self.addCleanup(no_broker.stop)
         self.store = Store(Path(self.dir.name) / "m.db")
         self.cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),
                            Contact("frontier", "Frontier", "frontier", None, ("tickets",))),
@@ -337,6 +340,9 @@ class AlertTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.addCleanup(self.dir.cleanup)
+        no_broker = patch.object(broker_client, "SOCKET", Path(self.dir.name) / "no-broker.sock")
+        no_broker.start()
+        self.addCleanup(no_broker.stop)
         self.store = Store(Path(self.dir.name) / "m.db")
         cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),
                       Contact("frontier", "Frontier", "frontier", None, ("tickets",))),
@@ -402,9 +408,126 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(len(self.json("GET", "/api/alerts")[1]), 1)
 
 
+GRANT = {"worker": "fleet-direct-1", "provider": "claude", "input_tokens": 1200, "output_tokens": 340,
+         "requests": 7, "denied": 0, "budget": 500000, "active": 1}
+
+
+class LiveUsageTests(unittest.TestCase):
+    """Thread payloads carry the running worker's live broker usage, and never fail without it."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        no_broker = patch.object(broker_client, "SOCKET", Path(self.dir.name) / "no-broker.sock")
+        no_broker.start()
+        self.addCleanup(no_broker.stop)
+        self.store = Store(Path(self.dir.name) / "m.db")
+        self.cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),),
+                          ("o/r",), config.hash_password("pw"), 2)
+        self.calls = []
+        self.grants = {"fleet-direct-1": dict(GRANT), "fleet-ticket-1": {**GRANT, "worker": "fleet-ticket-1",
+                                                                         "input_tokens": 9}}
+
+        def fetch():
+            self.calls.append(1)
+            return self.grants
+
+        self.usage = capacity.LiveUsage(fetch=fetch)
+
+    def app(self, live_usage=None):
+        app = server.App(self.cfg, self.store, MagicMock(), wake=threading.Event(), ui_dir=None,
+                         live_usage=live_usage or self.usage)
+        _, headers, _ = app.handle("POST", "/login", {"Content-Type": "application/json"},
+                                   json.dumps({"password": "pw"}).encode())
+        cookie = headers["Set-Cookie"].split(";")[0]
+
+        def get(thread_id):
+            status, _, payload = app.handle("GET", f"/api/threads/{thread_id}", {"Cookie": cookie}, b"")
+            return status, json.loads(payload)
+        return get
+
+    def running_direct(self, container="fleet-direct-1"):
+        tid = self.store.create_direct("local", "o/r", "x")
+        attempt = self.store.new_attempt(tid, "b", "/w", "claude")
+        self.store.update_attempt(attempt, container=container)
+        self.store.set_state(tid, "running")
+        return tid, attempt
+
+    def test_running_direct_thread_reports_its_attempts_usage(self):
+        tid, _ = self.running_direct()
+        status, body = self.app()(tid)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["live_usage"], {key: GRANT[key] for key in capacity.LIVE_FIELDS})
+        self.assertNotIn("worker", body["live_usage"])
+
+    def test_running_ticket_thread_reports_its_containers_usage(self):
+        self.store.upsert_ticket("t-fleet-ticket-1", contact_tier="local", repo="o/r", title="T", issue=1,
+                                 container="fleet-ticket-1", started_at="2026-10-01T09:00:00Z", stopped_at=None)
+        self.assertEqual(self.app()("t-fleet-ticket-1")[1]["live_usage"]["input_tokens"], 9)
+
+    def test_idle_or_finished_threads_have_no_usage_and_skip_the_broker(self):
+        queued = self.store.create_direct("local", "o/r", "x")
+        tid, attempt = self.running_direct()
+        self.store.update_attempt(attempt, finished_at="2026-10-01T10:00:00Z")
+        self.store.upsert_ticket("t-done", contact_tier="local", repo="o/r", title="T", issue=1,
+                                 container="fleet-ticket-1", started_at="2026-10-01T09:00:00Z",
+                                 stopped_at="2026-10-01T09:30:00Z")
+        get = self.app()
+        self.assertIsNone(get(queued)[1]["live_usage"])
+        self.assertIsNone(get("t-done")[1]["live_usage"])
+        self.assertEqual(self.calls, [])
+        self.assertIsNone(get(tid)[1]["live_usage"])  # running state, but the attempt is over
+
+    def test_a_worker_without_a_grant_has_no_usage(self):
+        tid, _ = self.running_direct(container="fleet-direct-local")
+        self.assertIsNone(self.app()(tid)[1]["live_usage"])
+
+    def test_unreachable_broker_never_fails_the_thread(self):
+        tid, _ = self.running_direct()
+        status, body = self.app(capacity.LiveUsage())(tid)  # the real client, at a socket that is not there
+        self.assertEqual(status, 200)
+        self.assertIsNone(body["live_usage"])
+        for exc in (broker_client.BrokerUnavailable("down"), RuntimeError("bad reply")):
+            with self.subTest(exc=exc):
+                status, body = self.app(capacity.LiveUsage(fetch=MagicMock(side_effect=exc)))(tid)
+                self.assertEqual((status, body["live_usage"]), (200, None))
+        broken = MagicMock()
+        broken.get.side_effect = KeyError("surprise")
+        with patch("sys.stderr"):
+            status, body = self.app(broken)(tid)
+        self.assertEqual((status, body["live_usage"]), (200, None))
+
+    def test_usage_is_cached_between_polls(self):
+        now = [100.0]
+        usage = capacity.LiveUsage(fetch=lambda: (self.calls.append(1), self.grants)[1], ttl=5, clock=lambda: now[0])
+        tid, _ = self.running_direct()
+        get = self.app(usage)
+        get(tid)
+        get(tid)
+        self.assertEqual(len(self.calls), 1)
+        self.grants["fleet-direct-1"]["input_tokens"] = 5000
+        now[0] += 5
+        self.assertEqual(get(tid)[1]["live_usage"]["input_tokens"], 5000)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_a_broker_failure_is_cached_too(self):
+        now = [0.0]
+        fetch = MagicMock(side_effect=broker_client.BrokerUnavailable("down"))
+        usage = capacity.LiveUsage(fetch=fetch, ttl=5, clock=lambda: now[0])
+        self.assertIsNone(usage.get("fleet-direct-1"))
+        self.assertIsNone(usage.get("fleet-direct-1"))
+        self.assertEqual(fetch.call_count, 1)
+        fetch.side_effect, fetch.return_value = None, self.grants
+        now[0] += 5
+        self.assertEqual(usage.get("fleet-direct-1")["budget"], 500000)
+
+
 class StreamTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
+        no_broker = patch.object(broker_client, "SOCKET", Path(self.dir.name) / "no-broker.sock")
+        no_broker.start()
+        self.addCleanup(no_broker.stop)
         self.store = Store(Path(self.dir.name) / "m.db")
         cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),),
                      ("o/r",), config.hash_password("pw"), 2)

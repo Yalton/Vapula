@@ -50,9 +50,9 @@ def revoke(worker: str) -> dict:
     return call({"op": "revoke", "worker": worker})["usage"]
 
 
-def usage() -> dict[str, dict]:
+def usage(timeout: float = 10) -> dict[str, dict]:
     """Each running worker's usage so far, by worker name (read-only)."""
-    return call({"op": "usage"})["grants"]
+    return call({"op": "usage"}, timeout=timeout)["grants"]
 
 
 # A status poll makes up to eight vendor HTTP calls, 15 s timeout each (per

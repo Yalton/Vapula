@@ -1,9 +1,9 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { EventMessage, shouldRenderEvent } from "#/components/conversation-events/chat";
-import { ArrowLeft, ArrowUp, ChevronDown, ExternalLink, RotateCcw } from "lucide-react";
+import { ArrowLeft, ArrowUp, ChevronDown, ExternalLink, Gauge, RotateCcw } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { api, CachedEvent, Contact, isAuthLost, OwnerMessage, stream, Thread } from "./api";
+import { api, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, stream, Thread } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 
 /** Milliseconds for an ISO time; a time without a zone is UTC (the agent server's). */
@@ -129,6 +129,29 @@ function ActivityBlock({ events, all, visibleLength }: { events: EventEntry[]; a
   </details>;
 }
 
+const LIVE_STATES = ["starting", "planning", "running"];
+const USAGE_POLL_MS = 10000;
+const count = new Intl.NumberFormat();
+const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+
+/** Tokens the running worker has spent against its broker budget. */
+function LiveUsageBar({ usage }: { usage: LiveUsage }) {
+  const used = usage.input_tokens + usage.output_tokens;
+  const share = usage.budget > 0 ? Math.min(1, used / usage.budget) : 0;
+  const tone = share >= 0.9 ? "bg-rose-400" : share >= 0.7 ? "bg-amber-300" : "bg-violet-400";
+  const detail = `in ${count.format(usage.input_tokens)} · out ${count.format(usage.output_tokens)} · ${count.format(usage.requests)} request${usage.requests === 1 ? "" : "s"}${usage.active ? ` · ${usage.active} open` : ""}${usage.denied ? ` · ${usage.denied} denied` : ""}`;
+  return <div data-testid="live-usage" role="group" aria-label="Live token usage" className="flex items-center gap-3 border-b border-white/8 bg-[#0f1626] px-5 py-2 text-xs text-slate-400">
+    <Gauge size={14} className="shrink-0 text-violet-300" aria-hidden="true" />
+    <span className="shrink-0 font-medium text-slate-300">Live usage</span>
+    <div className="h-1.5 w-28 shrink-0 overflow-hidden rounded bg-[#282c42] max-sm:w-16" role="progressbar" aria-label="Token budget used"
+      aria-valuemin={0} aria-valuemax={usage.budget} aria-valuenow={Math.min(used, usage.budget)}>
+      <div className={`h-full rounded ${tone}`} style={{ width: `${Math.max(share * 100, used > 0 ? 2 : 0)}%` }} />
+    </div>
+    <span className="shrink-0 tabular-nums text-slate-200" title={`${count.format(used)} of ${count.format(usage.budget)} tokens`}>{compact.format(used)} / {compact.format(usage.budget)} tokens</span>
+    <span className="min-w-0 truncate tabular-nums text-slate-500 max-md:hidden">{detail}</span>
+  </div>;
+}
+
 export function ThreadView({ threadId, contact, onBack, onAuthLost }:
   { threadId: string; contact: Contact | null; onBack: () => void; onAuthLost: () => void }) {
   const [thread, setThread] = useState<Thread | null>(null);
@@ -167,6 +190,17 @@ export function ThreadView({ threadId, contact, onBack, onAuthLost }:
     });
     return () => { closed = true; close(); };
   }, [threadId]);
+
+  // Broker usage changes without a thread version bump, so poll it while the worker runs.
+  const live = thread ? LIVE_STATES.includes(thread.state) : false;
+  useEffect(() => {
+    if (!live) return;
+    const t = setInterval(() => {
+      api.thread(threadId).then((next) => setThread((prev) => ({ ...prev, ...next })))
+        .catch((err) => { if (isAuthLost(err)) onAuthLost(); });
+    }, USAGE_POLL_MS);
+    return () => clearInterval(t);
+  }, [threadId, live]);
 
   const displayEvents = useMemo(() => events.map((e) => ({ ...e, event: displayEvent(e.event) })), [events]);
   const all = useMemo(() => displayEvents.map((e) => e.event), [displayEvents]);
@@ -227,6 +261,7 @@ export function ThreadView({ threadId, contact, onBack, onAuthLost }:
         {thread.pr_url && <a className="inline-flex items-center gap-1 rounded-xl border border-white/10 px-3 py-2 text-xs text-violet-200 hover:bg-white/5" href={thread.pr_url} target="_blank" rel="noreferrer">PR #{thread.pr_number}<ExternalLink size={13} /></a>}
         {thread.state === "stalled" && <button onClick={retry} disabled={retrying} aria-label="Retry" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{retrying ? "Retrying…" : "Retry"}</span></button>}
       </header>
+      {thread.live_usage && LIVE_STATES.includes(thread.state) && <LiveUsageBar usage={thread.live_usage} />}
       {loadError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{loadError}</div>}
       {disconnected && <div className="px-5 py-2 text-sm text-amber-300">Disconnected · reconnecting</div>}
       {retryError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{retryError}</div>}

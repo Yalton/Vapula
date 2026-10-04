@@ -47,3 +47,37 @@ class Capacity:
                           f"7d {window['seven_day']:.0f}% (gate {usage.THRESHOLD:.0f}%)")
         chosen = usage.choose_provider(used)
         return (chosen, "") if chosen else (None, "no frontier provider under the usage gate")
+
+
+LIVE_FIELDS = ("provider", "input_tokens", "output_tokens", "requests", "denied", "budget", "active")
+
+
+class LiveUsage:
+    """Running workers' broker usage, by container, cached briefly.
+
+    Thread views poll this, so one admin-socket call serves every poll within
+    *ttl*. An unreachable broker reads as no usage, never as an error.
+    """
+
+    def __init__(self, fetch=lambda: broker_client.usage(timeout=2), ttl=5.0, clock=time.monotonic):
+        self._fetch, self._ttl, self._clock = fetch, ttl, clock
+        self._cached, self._at = {}, None
+
+    def _grants(self):
+        if self._at is None or self._clock() - self._at >= self._ttl:
+            try:
+                grants = self._fetch()
+                self._cached = grants if isinstance(grants, dict) else {}
+            except (broker_client.BrokerUnavailable, RuntimeError):
+                self._cached = {}
+            self._at = self._clock()
+        return self._cached
+
+    def get(self, container):
+        """The public usage of *container*'s live grant, or None."""
+        if not container:
+            return None
+        grant = self._grants().get(container)
+        if not isinstance(grant, dict):
+            return None
+        return {key: grant.get(key) for key in LIVE_FIELDS}
