@@ -125,6 +125,32 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(run.call_args_list[0].args[0],
                          [isolation.DOCKER, "rm", "--force", "--volumes", "fleet-worker-1"])
 
+    def test_stop_worker_removes_a_container_created_after_its_first_removal(self):
+        # A `docker run` killed by its timeout can leave the daemon still
+        # creating the container: the first `rm --force` finds nothing, then
+        # the container appears. Removal must be retried, not just awaited.
+        state = {"exists": False, "rm": 0}
+        clock = iter(range(0, 1000))
+
+        def docker(args, **_kwargs):
+            if args[1] == "rm":
+                state["rm"] += 1
+                if state["rm"] == 1:
+                    state["exists"] = True  # the in-flight create lands now
+                    return subprocess.CompletedProcess(args, 1, "", "Error: No such container: c")
+                state["exists"] = False
+                return subprocess.CompletedProcess(args, 0, "c\n", "")
+            if state["exists"]:
+                return subprocess.CompletedProcess(args, 0, "[{}]", "")
+            return subprocess.CompletedProcess(args, 1, "", "Error: No such object: c")
+
+        with patch("fleet.isolation.subprocess.run", side_effect=docker), \
+             patch("fleet.isolation.time.sleep"), \
+             patch("fleet.isolation.time.monotonic", side_effect=lambda: next(clock) * 0.2):
+            isolation.stop_worker("fleet-verifier-1")
+        self.assertGreaterEqual(state["rm"], 2)
+        self.assertFalse(state["exists"])
+
     def test_new_worker_names_match_the_broker_pattern(self):
         self.assertRegex(isolation.new_worker_name(), r"^fleet-worker-[0-9a-f]{16}$")
 

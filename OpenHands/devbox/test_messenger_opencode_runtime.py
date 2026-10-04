@@ -12,6 +12,7 @@ import unittest
 import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import fleet_test_guard
 from fleet import isolation
 from fleet.harness_contract import TurnOutcome
 from fleet.opencode_docker import OpenCodeDockerWorker
@@ -22,6 +23,13 @@ from messenger.store import Store
 
 
 class OpenCodeRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        # Engine steps stop fixture containers; never let them reach docker.
+        fleet_test_guard.install(self.addCleanup)
+
+    def test_fixture_container_cleanup_never_reaches_docker(self):
+        self.assertTrue(fleet_test_guard.active())
+
     def test_failed_delivery_write_never_queues_or_publishes(self):
         with tempfile.TemporaryDirectory() as temp:
             store = Store(Path(temp) / "messenger.db")

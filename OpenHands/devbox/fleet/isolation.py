@@ -222,9 +222,17 @@ def stop_worker(container: str) -> None:
 
     --volumes also removes the anonymous volumes the image declares, which
     would otherwise outlive every worker on the host.
+
+    Removal is retried while the container is still there: a `docker run`
+    killed by its timeout (a timed-out verifier) can leave the daemon still
+    creating the container, so the first `rm` finds nothing and the
+    container appears just after it.
     """
-    subprocess.run([DOCKER, "rm", "--force", "--volumes", container],
-                   text=True, capture_output=True, check=False, timeout=20)
+    def remove():
+        subprocess.run([DOCKER, "rm", "--force", "--volumes", container],
+                       text=True, capture_output=True, check=False, timeout=20)
+
+    remove()
     deadline = time.monotonic() + 10
     while True:
         check = subprocess.run([DOCKER, "inspect", container],
@@ -238,6 +246,7 @@ def stop_worker(container: str) -> None:
         if time.monotonic() >= deadline:
             raise RuntimeError(f"worker {container} remains after forced removal")
         time.sleep(0.2)
+        remove()  # Idempotent; "removal already in progress" is harmless.
 
 
 def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None = None) -> tuple[bool, str]:

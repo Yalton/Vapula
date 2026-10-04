@@ -112,7 +112,9 @@ tar -C "$SRC" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar 
 # The broker must be up before the scan timer can ask it for grants. enable
 # --now starts it on first install and is a no-op while it already runs.
 scp "$SRC/fleet-broker.service" "$HOST:/tmp/fleet-broker.service"
-ssh "$HOST" "install -m 0644 /tmp/fleet-broker.service \$HOME/.config/systemd/user/fleet-broker.service \
+# The unit's ReadWritePaths must exist before it starts.
+ssh "$HOST" "mkdir -p -m 0700 \$HOME/agent-fleet/broker \
+  && install -m 0644 /tmp/fleet-broker.service \$HOME/.config/systemd/user/fleet-broker.service \
   && rm -f /tmp/fleet-broker.service \
   && systemctl --user daemon-reload \
   && systemctl --user enable --now fleet-broker.service"
@@ -179,7 +181,8 @@ if [ "$scan_timer_state" != new ] && [ "${scan_timer_state#* }" = inactive ]; th
 fi
 scp "$SRC/agent-fleet-watchdog.service" "$HOST:/tmp/agent-fleet-watchdog.service"
 scp "$SRC/agent-fleet-watchdog.timer" "$HOST:/tmp/agent-fleet-watchdog.timer"
-ssh "$HOST" "install -m 0644 /tmp/agent-fleet-watchdog.service \$HOME/.config/systemd/user/agent-fleet-watchdog.service \
+ssh "$HOST" "mkdir -p \$HOME/.local/state/agent-fleet \
+ && install -m 0644 /tmp/agent-fleet-watchdog.service \$HOME/.config/systemd/user/agent-fleet-watchdog.service \
  && install -m 0644 /tmp/agent-fleet-watchdog.timer \$HOME/.config/systemd/user/agent-fleet-watchdog.timer \
  && rm -f /tmp/agent-fleet-watchdog.service /tmp/agent-fleet-watchdog.timer \
  && systemctl --user daemon-reload \
@@ -201,7 +204,7 @@ messenger_state="$(ssh "$HOST" "install -m 0644 /tmp/fleet-messenger.service \$H
      else echo 'messenger: no ~/.config/agent-fleet/messenger.json; not started'; fi")"
 echo "$messenger_state"
 if [[ "$messenger_state" == *"messenger: enabled"* ]]; then
-  if ! direct_workers="$(ssh "$HOST" "docker ps -q --filter name=^fleet-direct-")"; then
+  if ! direct_workers="$(ssh "$HOST" "docker ps --format '{{.Names}}' --filter name=^fleet-direct-")"; then
     direct_workers="unknown"
   fi
   if [ -z "$direct_workers" ]; then
@@ -209,6 +212,24 @@ if [[ "$messenger_state" == *"messenger: enabled"* ]]; then
     echo "messenger restarted"
   else
     echo "messenger restart pending: direct workers are running and would be interrupted." >&2
+    # Name each blocker and say whether Messenger's store knows it. Messenger
+    # reaps only containers it recorded (Docker is shared), so an unrecorded
+    # one (started before names were recorded, or lost in a crash) would
+    # block every restart; it is reported, never removed, here.
+    names="$(tr -s '[:space:]' ' ' <<<"$direct_workers")"
+    report=""
+    if [ "$direct_workers" != unknown ] && [[ "$names" =~ ^[A-Za-z0-9_.\ -]+$ ]]; then
+      report="$(ssh "$HOST" "PYTHONPATH=${DEST} python3 -m messenger.direct_containers ${names}")" || report=""
+    fi
+    if [ -n "$report" ]; then
+      sed 's/^/  /' <<<"$report" >&2
+      if grep -q 'unrecorded$' <<<"$report"; then
+        echo "  'unrecorded' containers are never reaped by Messenger. If no one still needs one:" >&2
+        echo "    ssh ${HOST} docker rm --force --volumes NAME" >&2
+      fi
+    elif [ "$direct_workers" != unknown ]; then
+      sed 's/^/  /' <<<"$direct_workers" >&2
+    fi
     echo "  once none run: ssh ${HOST} systemctl --user restart fleet-messenger.service" >&2
   fi
 fi

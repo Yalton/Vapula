@@ -138,17 +138,42 @@ def record_alert(message: object, *, at: str | None = None) -> None:
     text = text[:ALERT_TEXT_LIMIT]
     if not text:
         return
+    with _update_alerts() as alerts:
+        alerts.append({"text": text, "time": at or now()})
+
+
+@contextmanager
+def _update_alerts():
+    """Read-modify-write of the alert list under its own lock."""
     target = alert_path()
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with open(target.with_name(f".{target.name}.lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         alerts = _load_alerts()
-        alerts.append({"text": text, "time": at or now()})
+        yield alerts
         temporary = target.with_name(f".{target.name}.tmp")
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as handle:
             json.dump(alerts[-ALERT_LIMIT:], handle, ensure_ascii=False)
         os.replace(temporary, target)
+
+
+def dismiss_alert(text: str, time: str) -> bool:
+    """Drop the alerts matching *text* and *time*; True when one was removed."""
+    if not alert_path().exists():
+        return False
+    with _update_alerts() as alerts:
+        kept = [item for item in alerts
+                if not (isinstance(item, dict) and item.get("text") == text and item.get("time") == time)]
+        removed = len(kept) != len(alerts)
+        alerts[:] = kept
+    return removed
+
+
+def clear_alerts() -> None:
+    if alert_path().exists():
+        with _update_alerts() as alerts:
+            alerts.clear()
 
 
 def alerts() -> list[dict]:

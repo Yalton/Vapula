@@ -10,5 +10,14 @@ Environment=FLEET_BEADS_DIR=%h/agent-fleet/beads/fleet
 Environment=BD_BIN=%h/.local/bin/bd
 Environment=FLEET_OPS_REPO=openhands-bot/agent-fleet-ops
 ExecStart=/usr/bin/python3 -u %h/agent-fleet/controller/agent-fleet-watchdog.py
+# Filesystem sandbox (user namespace; verified on devhost 2026-10-04). The
+# watchdog writes its ops-issue state under FLEET_STATE_DIR (deploy.sh creates
+# it) and reads Beads through bd, which takes locks in the Beads directory
+# and may touch its own per-user state, listed with "-" (optional). It needs
+# no sudo or Docker; `systemctl --user show` reaches the bus under /run.
+ProtectSystem=strict
+ReadWritePaths=%h/.local/state/agent-fleet %h/agent-fleet/beads
+ReadWritePaths=-%h/.beads -%h/.dolt -%h/.config/bd -%h/.cache
+PrivateTmp=yes
 StandardOutput=journal
 StandardError=journal
