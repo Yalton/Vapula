@@ -22,7 +22,8 @@ def main() -> None:
         workspace = Path(directory)
         workspace.chmod(0o770)  # The production worker UID belongs to our GID.
         try:
-            isolation._run(isolation.server_launch_args(name, workspace, key))
+            args, values = isolation.server_launch_args(name, workspace, key)
+            isolation._run(args, env=values)
             launched = True
             deadline = time.monotonic() + isolation.WORKER_TIMEOUT_SECONDS
             while True:

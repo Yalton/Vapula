@@ -9,16 +9,16 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Derived, never hardcoded: a list written by hand silently omits a module the
 # scanner imports, and the scan then dies in the container while every local
 # test passes. fleet/merge.py and fleet/project.py were both missed this way.
+# Only git-tracked modules ship: an untracked work-in-progress file in the
+# checkout must never reach devhost before it is committed and reviewed.
+if ! git -C "$SRC" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "deploy.sh must run from a git checkout: the payload is the tracked files" >&2
+  exit 1
+fi
 files=("agent-fleet-scan.py" "agent-fleet-watchdog.py")
 while IFS= read -r module; do
-  files+=("${module#"$SRC"/}")
-done < <(find "$SRC/fleet" -name '*.py' -type f | sort)
-while IFS= read -r module; do
-  files+=("${module#"$SRC"/}")
-done < <(find "$SRC/broker" -name '*.py' -type f | sort)
-while IFS= read -r module; do
-  files+=("${module#"$SRC"/}")
-done < <(find "$SRC/messenger" -name '*.py' -type f | sort)
+  files+=("$module")
+done < <(git -C "$SRC" ls-files -- 'fleet/*.py' 'broker/*.py' 'messenger/*.py' | sort)
 
 # Everything the running broker executes. A deploy restarts the broker only if
 # one of these changed, because a restart drops every in-flight grant.
@@ -35,6 +35,21 @@ broker_was_active=no
 if ssh "$HOST" "systemctl --user is-active --quiet fleet-broker.service"; then
   broker_was_active=yes
 fi
+
+# A deploy keeps the scan timer as it found it: an operator who paused the
+# fleet must not have it resumed by a redeploy. Only a first install enables it.
+scan_timer_state="$(ssh "$HOST" "unit=agent-fleet-scan.timer; \
+  if [ ! -f \$HOME/.config/systemd/user/\$unit ]; then echo new; exit 0; fi; \
+  e=disabled; systemctl --user is-enabled --quiet \$unit && e=enabled; \
+  a=inactive; systemctl --user is-active --quiet \$unit && a=active; \
+  echo \$e \$a")"
+case "$scan_timer_state" in
+  new|"enabled active") scan_timer_restore="systemctl --user enable --now agent-fleet-scan.timer" ;;
+  "enabled inactive") scan_timer_restore="systemctl --user enable agent-fleet-scan.timer" ;;
+  "disabled active") scan_timer_restore="systemctl --user start agent-fleet-scan.timer" ;;
+  "disabled inactive") scan_timer_restore="true" ;;
+  *) echo "could not read agent-fleet-scan.timer state: ${scan_timer_state}" >&2; exit 1 ;;
+esac
 
 echo "staging to ${HOST}"
 tar -C "$SRC" -cf - "${files[@]}" | ssh "$HOST" "cat > /tmp/fleet-deploy.tar"
@@ -67,9 +82,8 @@ for f in "${files[@]}"; do
 done
 [ "$failed" -eq 0 ] || { echo "deploy FAILED" >&2; exit 1; }
 
-# Named explicitly rather than globbed: ~/.openhands is mode 700 owned by the
-# container user, so the remote shell cannot list it and a glob would be passed
-# through literally.
+# Named explicitly rather than globbed: only the files this deploy shipped are
+# compiled, never a stale module left in the controller directory.
 remote_files=""
 for f in "${files[@]}"; do
   remote_files="${remote_files} ${DEST}/${f}"
@@ -108,17 +122,25 @@ if [ "$broker_was_active" = no ]; then
 elif [ "$broker_before" = "$broker_after" ]; then
   echo "broker unchanged; not restarted"
 else
-  # Fail closed: if Docker cannot be asked, assume workers are running.
-  if ! running_workers="$(ssh "$HOST" "docker ps -q --filter name=^fleet-worker- --filter name=^fleet-direct-")"; then
-    running_workers="unknown"
-  fi
-  if [ -z "$running_workers" ]; then
-    ssh "$HOST" "systemctl --user restart fleet-broker.service"
-    echo "broker changed; restarted"
-  else
-    echo "broker changed; restart pending: fleet workers are running and hold grants." >&2
-    echo "  once none run: ssh ${HOST} systemctl --user restart fleet-broker.service" >&2
-  fi
+  # Check and restart in one remote shell, so no scan or worker can start in
+  # a round-trip between them. Fail closed: if Docker cannot be asked, assume
+  # workers are running. A scan in progress may hold a grant whose container
+  # does not exist yet, so it also defers the restart.
+  broker_restart="$(ssh "$HOST" "if ! workers=\$(docker ps -q --filter name=^fleet-worker- --filter name=^fleet-direct-); then \
+      echo unknown; \
+    elif [ -n \"\$workers\" ] || systemctl --user is-active --quiet agent-fleet-scan.service; then \
+      echo busy; \
+    elif systemctl --user restart fleet-broker.service; then \
+      echo restarted; \
+    else echo failed; fi")" || broker_restart=unknown
+  case "$broker_restart" in
+    restarted) echo "broker changed; restarted" ;;
+    failed) echo "broker changed; restart FAILED" >&2; exit 1 ;;
+    *)
+      echo "broker changed; restart pending: fleet workers or a scan may hold grants." >&2
+      echo "  once none run: ssh ${HOST} systemctl --user restart fleet-broker.service" >&2
+      ;;
+  esac
 fi
 
 # The worker registry Fleet Messenger reads holds worker keys and stays
@@ -144,14 +166,17 @@ ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fle
 
 # Keep the host timer and the deployed scanner in lockstep.  The unit runs the
 # scanner on the host from the controller directory against host-owned Beads
-# state. Enabled last: image and broker exist.
+# state. Restored last, to its pre-deploy state: image and broker exist.
 scp "$SRC/agent-fleet-scan.service" "$HOST:/tmp/agent-fleet-scan.service"
 scp "$SRC/agent-fleet-scan.timer" "$HOST:/tmp/agent-fleet-scan.timer"
 ssh "$HOST" "install -m 0644 /tmp/agent-fleet-scan.service \$HOME/.config/systemd/user/agent-fleet-scan.service \
   && install -m 0644 /tmp/agent-fleet-scan.timer \$HOME/.config/systemd/user/agent-fleet-scan.timer \
   && rm -f /tmp/agent-fleet-scan.service /tmp/agent-fleet-scan.timer \
   && systemctl --user daemon-reload \
-  && systemctl --user enable --now agent-fleet-scan.timer"
+  && ${scan_timer_restore}"
+if [ "$scan_timer_state" != new ] && [ "${scan_timer_state#* }" = inactive ]; then
+  echo "scan timer was stopped before this deploy; left stopped" >&2
+fi
 scp "$SRC/agent-fleet-watchdog.service" "$HOST:/tmp/agent-fleet-watchdog.service"
 scp "$SRC/agent-fleet-watchdog.timer" "$HOST:/tmp/agent-fleet-watchdog.timer"
 ssh "$HOST" "install -m 0644 /tmp/agent-fleet-watchdog.service \$HOME/.config/systemd/user/agent-fleet-watchdog.service \

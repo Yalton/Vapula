@@ -20,6 +20,10 @@ from fleet.subscription import write_json_atomically
 
 SOURCES = {"claude": Path(".claude") / ".credentials.json", "codex": Path(".codex") / "auth.json"}
 TARGETS = {"claude": ".credentials.json", "codex": "auth.json"}
+# The CLI that handles the login is pinned: npx would otherwise fetch whatever
+# version is latest at login time. Claude Code matches worker-image/Dockerfile.
+CLAUDE_CLI = "@anthropic-ai/claude-code@2.1.289"
+CODEX_CLI = "@openai/codex@0.160.0"
 
 
 def command(provider: str, scratch: Path, image: str) -> list[str]:
@@ -29,9 +33,9 @@ def command(provider: str, scratch: Path, image: str) -> list[str]:
     if provider == "claude":
         # Interactive session: run /login, complete it in a browser, then /exit.
         return base + ["--env", "CLAUDE_CONFIG_DIR=/home/openhands/.claude",
-                       "--entrypoint", "npx", image, "-y", "@anthropic-ai/claude-code"]
+                       "--entrypoint", "npx", image, "-y", CLAUDE_CLI]
     return base + ["--env", "CODEX_HOME=/home/openhands/.codex",
-                   "--entrypoint", "npx", image, "-y", "@openai/codex", "login", "--device-auth"]
+                   "--entrypoint", "npx", image, "-y", CODEX_CLI, "login", "--device-auth"]
 
 
 def _usable(provider: str, data: dict) -> bool:

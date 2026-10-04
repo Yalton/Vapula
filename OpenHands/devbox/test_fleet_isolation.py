@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import subprocess
 import tempfile
@@ -39,8 +40,9 @@ class IsolationTests(unittest.TestCase):
         launch = run.call_args.args[0]
         self.assertIn("--publish", launch)
         self.assertIn("127.0.0.1::8000", launch)
-        self.assertIn("OH_SESSION_API_KEYS_0=" + worker.key, launch)
-        self.assertIn("SESSION_API_KEY=" + worker.key, launch)
+        self.assertEqual(run.call_args.kwargs["env"]["OH_SESSION_API_KEYS_0"], worker.key)
+        self.assertEqual(run.call_args.kwargs["env"]["SESSION_API_KEY"], worker.key)
+        self.assertNotIn(worker.key, " ".join(launch))
         self.assertNotIn("LOCAL_BACKEND_API_KEY", " ".join(launch))
         self.assertNotIn("--import-modules", " ".join(launch))
         self.assertNotIn("OH_EXTRA_PYTHON_PATH", " ".join(launch))
@@ -59,8 +61,9 @@ class IsolationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             worker = isolation.start_worker(directory, {})
         launch = run.call_args.args[0]
-        env = {launch[i + 1].split("=", 1)[0]: launch[i + 1].split("=", 1)[1]
-               for i, arg in enumerate(launch) if arg == "--env"}
+        named = {launch[i + 1] for i, arg in enumerate(launch) if arg == "--env"}
+        self.assertTrue({"OH_SESSION_API_KEYS_0", "SESSION_API_KEY"} <= named)
+        env = run.call_args.kwargs["env"]
         self.assertEqual(env["OH_SESSION_API_KEYS_0"], worker.key)
         self.assertEqual(env["SESSION_API_KEY"], worker.key)
         self.assertTrue(worker.key)
@@ -143,6 +146,14 @@ class IsolationTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             isolation.container_state("fleet-direct-1")
 
+    @patch("fleet.isolation.subprocess.run")
+    def test_stop_worker_removes_anonymous_volumes_with_the_container(self, run):
+        run.side_effect = [subprocess.CompletedProcess([], 0, "", ""),
+                           subprocess.CompletedProcess([], 1, "", "Error: No such object: c")]
+        isolation.stop_worker("fleet-worker-1")
+        self.assertEqual(run.call_args_list[0].args[0],
+                         [isolation.DOCKER, "rm", "--force", "--volumes", "fleet-worker-1"])
+
     def test_new_worker_names_match_the_broker_pattern(self):
         self.assertRegex(isolation.new_worker_name(), r"^fleet-worker-[0-9a-f]{16}$")
 
@@ -157,8 +168,19 @@ class IsolationTests(unittest.TestCase):
         args = run.call_args.args[0]
         self.assertEqual(worker.container, "fleet-worker-0123456789abcdef")
         self.assertEqual(args[args.index("--name") + 1], "fleet-worker-0123456789abcdef")
-        self.assertIn("ANTHROPIC_AUTH_TOKEN=t", args)
-        self.assertLess(args.index("ANTHROPIC_AUTH_TOKEN=t"), args.index(isolation.IMAGE))
+        self.assertEqual(args[args.index("ANTHROPIC_AUTH_TOKEN") - 1], "--env")
+        self.assertLess(args.index("ANTHROPIC_AUTH_TOKEN"), args.index(isolation.IMAGE))
+        self.assertEqual(run.call_args.kwargs["env"]["ANTHROPIC_AUTH_TOKEN"], "t")
+
+    @patch("fleet.isolation.subprocess.run")
+    def test_forwarded_values_reach_docker_through_its_environment_only(self, run):
+        isolation._run(["run", *isolation.env_args({"SECRET": "s3cret"}), "image"], env={"SECRET": "s3cret"})
+        argv, kwargs = run.call_args.args[0], run.call_args.kwargs
+        self.assertEqual(argv, [isolation.DOCKER, "run", "--env", "SECRET", "image"])
+        self.assertEqual(kwargs["env"]["SECRET"], "s3cret")
+        self.assertEqual(kwargs["env"]["PATH"], os.environ["PATH"])
+        isolation._run(["ps"])
+        self.assertIsNone(run.call_args.kwargs["env"])
 
 
 if __name__ == "__main__":

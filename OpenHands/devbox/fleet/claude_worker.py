@@ -64,7 +64,8 @@ def ensure_state_dir(path: Path) -> Path:
 
 
 def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str, *,
-                state: Path | None = None, resume: bool = False) -> list[str]:
+                state: Path | None = None, resume: bool = False) -> tuple[list[str], dict[str, str]]:
+    """The docker argv and the environment values it forwards (`isolation.env_args`)."""
     env = {
         **broker_client.worker_env("claude", token),
         "FLEET_PROMPT": prompt, "FLEET_CLAUDE_MODEL": MODEL, "FLEET_SESSION": session,
@@ -75,11 +76,10 @@ def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str
     if state is not None:
         env["CLAUDE_CONFIG_DIR"] = STATE_MOUNT
         mount = ["--mount", f"type=bind,src={state},dst={STATE_MOUNT}"]
-    extra = [arg for item in sorted(env.items()) for arg in ("--env", f"{item[0]}={item[1]}")]
     return isolation._hardening_args(name, checkout, network=isolation.WORKER_NETWORK, detached=True) + [
-        *mount, *extra, "--entrypoint", "/bin/sh", isolation.IMAGE, "-c",
+        *mount, *isolation.env_args(env), "--entrypoint", "/bin/sh", isolation.IMAGE, "-c",
         RESUME_COMMAND if resume else COMMAND,
-    ]
+    ], env
 
 
 def start(workspace: str | Path, prompt: str, *, name: str, token: str,
@@ -96,10 +96,10 @@ def start(workspace: str | Path, prompt: str, *, name: str, token: str,
         raise ValueError("resuming a Claude Code session needs its state directory")
     session = resume or str(uuid.uuid4())
     try:
-        isolation._run(launch_args(name, checkout, prompt, token, session, state=state,
-                                   resume=bool(resume)), timeout=60)
+        args, values = launch_args(name, checkout, prompt, token, session, state=state, resume=bool(resume))
+        isolation._run(args, env=values, timeout=60)
     except subprocess.CalledProcessError as exc:
-        # The argv carries the grant; keep it out of the error.
+        # Keep docker's reply short; the grant is in the environment, not the argv.
         isolation.stop_worker(name)
         raise RuntimeError(f"claude worker {name} failed to start: {(exc.stderr or '')[:200]}") from None
     except BaseException:

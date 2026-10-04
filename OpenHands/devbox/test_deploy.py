@@ -23,6 +23,14 @@ FAKE_SSH = textwrap.dedent("""\
         log.write(command.replace("\\n", " ") + "\\n")
     if not sys.stdin.isatty():
         sys.stdin.buffer.read()
+    if "restart fleet-broker.service" in command and "docker ps" in command:
+        # The broker check-and-restart runs as real shell against fake
+        # docker/systemctl, so its fail-closed branches are exercised.
+        import subprocess
+        sys.exit(subprocess.run(["bash", "-c", command]).returncode)
+    if "is-enabled" in command and "agent-fleet-scan.timer" in command:
+        print(os.environ.get("FAKE_TIMER", "enabled active"))
+        sys.exit(0)
     if "is-active" in command:
         sys.exit(0 if os.environ["FAKE_ACTIVE"] == "yes" else 3)
     if "| sha256sum" in command:
@@ -43,26 +51,45 @@ FAKE_SSH = textwrap.dedent("""\
     elif "network inspect -f" in command:
         print(os.environ.get("FAKE_ICC", "false"))
 """)
+FAKE_DOCKER = textwrap.dedent("""\
+    #!/bin/sh
+    [ -n "$FAKE_DOCKER_FAIL" ] && exit 1
+    [ -n "$FAKE_WORKERS" ] && echo "$FAKE_WORKERS"
+    exit 0
+""")
+FAKE_SYSTEMCTL = textwrap.dedent("""\
+    #!/bin/sh
+    echo "EXEC systemctl $*" >> "$FAKE_STATE/log"
+    case "$*" in
+      *is-active*) [ "$FAKE_SCANNING" = yes ] && exit 0; exit 3 ;;
+      *restart*) exit "${FAKE_RESTART_RC:-0}" ;;
+    esac
+""")
 FAKE_NPM = "#!/bin/sh\nmkdir -p dist\n"
 FAKE_SCP = "#!/bin/sh\necho \"scp $*\" >> \"$FAKE_STATE/log\"\n"
 
 
 class DeployTests(unittest.TestCase):
     def deploy(self, *, active="yes", before="a", after="b", workers="", direct="", icc="false",
-               ok=True):
+               ok=True, script=None, timer="enabled active", docker_fails=False, scanning="no",
+               restart_rc=0):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
-            for name, body in (("ssh", FAKE_SSH), ("scp", FAKE_SCP), ("npm", FAKE_NPM)):
+            for name, body in (("ssh", FAKE_SSH), ("scp", FAKE_SCP), ("npm", FAKE_NPM),
+                               ("docker", FAKE_DOCKER), ("systemctl", FAKE_SYSTEMCTL)):
                 (bin_dir / name).write_text(body)
                 (bin_dir / name).chmod(0o755)
             env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_STATE": tmp,
                    "FAKE_SRC": str(SRC), "FAKE_ACTIVE": active, "FAKE_BEFORE": before,
                    "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_DIRECT": direct,
-                   "FAKE_ICC": icc}
-            result = subprocess.run(["bash", str(SRC / "deploy.sh")], env=env, text=True,
+                   "FAKE_ICC": icc, "FAKE_TIMER": timer,
+                   "FAKE_DOCKER_FAIL": "1" if docker_fails else "", "FAKE_SCANNING": scanning,
+                   "FAKE_RESTART_RC": str(restart_rc)}
+            result = subprocess.run(["bash", str(script or SRC / "deploy.sh")], env=env, text=True,
                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
-            log = (Path(tmp) / "log").read_text().splitlines()
+            log_path = Path(tmp) / "log"
+            log = log_path.read_text().splitlines() if log_path.exists() else []
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr)
         return result, log
@@ -99,16 +126,61 @@ class DeployTests(unittest.TestCase):
         self.assertLess(network, self.index(log, "docker build"))
         self.assertLess(network, self.index(log, "enable --now agent-fleet-scan.timer"))
 
+    RESTARTED = "EXEC systemctl --user restart fleet-broker.service"
+
     def test_changed_broker_restarts_only_with_no_workers_running(self):
         result, log = self.deploy(before="a", after="b", workers="")
-        self.assertTrue(any("restart fleet-broker.service" in line for line in log))
+        self.assertIn(self.RESTARTED, log)
+        self.assertIn("broker changed; restarted", result.stdout)
         result, log = self.deploy(before="a", after="b", workers="abc123")
-        self.assertFalse(any("restart fleet-broker.service" in line for line in log))
+        self.assertNotIn(self.RESTARTED, log)
         self.assertIn("restart pending", result.stderr)
+
+    def test_broker_restart_guard_covers_scanner_and_direct_workers(self):
+        _, log = self.deploy(before="a", after="b")
+        guard = log[self.index(log, "docker ps -q")]
+        self.assertIn("--filter name=^fleet-worker-", guard)
+        self.assertIn("--filter name=^fleet-direct-", guard)
+        # Checked and restarted in one remote shell: no round-trip between them.
+        self.assertIn("systemctl --user restart fleet-broker.service", guard)
+
+    def test_broker_is_not_restarted_when_docker_cannot_be_asked(self):
+        result, log = self.deploy(before="a", after="b", docker_fails=True)
+        self.assertNotIn(self.RESTARTED, log)
+        self.assertIn("restart pending", result.stderr)
+
+    def test_broker_is_not_restarted_while_a_scan_runs(self):
+        result, log = self.deploy(before="a", after="b", scanning="yes")
+        self.assertIn("EXEC systemctl --user is-active --quiet agent-fleet-scan.service", log)
+        self.assertNotIn(self.RESTARTED, log)
+        self.assertIn("restart pending", result.stderr)
+
+    def test_a_failed_broker_restart_fails_the_deploy(self):
+        result, log = self.deploy(before="a", after="b", restart_rc=1, ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("restart FAILED", result.stderr)
+        self.assertFalse([line for line in log if "agent-fleet-scan.timer" in line and "install" in line])
+
+    def test_broker_fingerprint_covers_its_code_and_unit_around_the_install(self):
+        _, log = self.deploy(before="a", after="b")
+        prints = [i for i, line in enumerate(log) if "| sha256sum" in line]
+        self.assertEqual(len(prints), 2)
+        command = log[prints[0]]
+        self.assertEqual(command, log[prints[1]])
+        self.assertTrue(command.startswith("sudo sha256sum "))
+        for path in ("/controller/broker/service.py", "/controller/fleet/subscription.py",
+                     "/controller/fleet/__init__.py", "$HOME/.config/systemd/user/fleet-broker.service"):
+            self.assertIn(path, command)
+        self.assertNotIn("/controller/messenger/", command)
+        self.assertNotIn("/controller/fleet/isolation.py", command)
+        # A missing file must change the digest, not vanish from it.
+        self.assertIn("2>&1 | sha256sum", command)
+        self.assertLess(prints[0], self.index(log, "cat > /tmp/fleet-deploy.tar"))
+        self.assertGreater(prints[1], self.index(log, "enable --now fleet-broker.service"))
 
     def test_unchanged_broker_is_never_restarted(self):
         result, log = self.deploy(before="same", after="same")
-        self.assertFalse(any("restart fleet-broker.service" in line for line in log))
+        self.assertNotIn(self.RESTARTED, log)
         self.assertFalse(any("name=^fleet-worker-" in line for line in log))
         self.assertIn("broker unchanged", result.stdout)
 
@@ -136,10 +208,11 @@ class DeployTests(unittest.TestCase):
         result, log = self.deploy(active="no", before="a", after="b")
         self.assertTrue(any("enable --now fleet-broker.service" in line for line in log))
         self.assertFalse(any("restart fleet-broker.service" in line for line in log))
+        self.assertIn("broker started", result.stdout)
 
     def test_messenger_modules_ui_and_unit_are_shipped_and_started_only_when_configured(self):
         script = (SRC / "deploy.sh").read_text()
-        self.assertIn("find \"$SRC/messenger\" -name '*.py'", script)
+        self.assertIn("'messenger/*.py'", script)
         _, log = self.deploy()
         staged = self.index(log, "cat > /tmp/fleet-deploy.tar")
         self.assertTrue(any(line.startswith("sudo sha256sum ") and
@@ -157,6 +230,50 @@ class DeployTests(unittest.TestCase):
         self.assertIn("if [ -f $HOME/.config/agent-fleet/messenger.json ]", start)
         self.assertIn("not started", start)
 
+    def test_scan_timer_keeps_its_pre_deploy_state(self):
+        cases = {"new": "systemctl --user enable --now agent-fleet-scan.timer",
+                 "enabled active": "systemctl --user enable --now agent-fleet-scan.timer",
+                 "enabled inactive": "systemctl --user enable agent-fleet-scan.timer",
+                 "disabled active": "systemctl --user start agent-fleet-scan.timer"}
+        for state, expected in cases.items():
+            with self.subTest(state=state):
+                result, log = self.deploy(timer=state)
+                install = self.index(log, "install -m 0644 /tmp/agent-fleet-scan.timer")
+                self.assertTrue(log[install].endswith(expected), log[install])
+                self.assertLess(self.index(log, "is-enabled --quiet $unit"),
+                                self.index(log, "cat > /tmp/fleet-deploy.tar"))
+
+    def test_a_paused_scan_timer_stays_paused(self):
+        result, log = self.deploy(timer="disabled inactive")
+        install = log[self.index(log, "install -m 0644 /tmp/agent-fleet-scan.timer")]
+        self.assertNotIn("enable", install.split("daemon-reload", 1)[1])
+        self.assertNotIn("start", install.split("daemon-reload", 1)[1])
+        self.assertIn("left stopped", result.stderr)
+
+    def test_unreadable_scan_timer_state_stops_the_deploy_before_staging(self):
+        result, log = self.deploy(timer="", ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not read agent-fleet-scan.timer state", result.stderr)
+        self.assertFalse([line for line in log if "fleet-deploy.tar" in line])
+
+    def test_untracked_modules_are_never_shipped(self):
+        probe = SRC / "fleet" / f"untracked_probe_{os.getpid()}.py"
+        probe.write_text("")
+        self.addCleanup(probe.unlink, missing_ok=True)
+        _, log = self.deploy()
+        self.assertFalse([line for line in log if probe.name in line])
+        self.assertTrue(any(line.startswith("sudo sha256sum ") and line.endswith("/controller/fleet/isolation.py")
+                            for line in log))
+
+    def test_deploy_outside_a_git_checkout_fails_before_touching_the_host(self):
+        with tempfile.TemporaryDirectory() as copy:
+            script = Path(copy) / "deploy.sh"
+            script.write_text((SRC / "deploy.sh").read_text())
+            result, log = self.deploy(ok=False, script=script)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must run from a git checkout", result.stderr)
+        self.assertEqual(log, [])
+
     def test_messenger_restarts_only_with_no_direct_workers_running(self):
         result, log = self.deploy(direct="")
         self.assertLess(self.index(log, "enable fleet-messenger.service"),
@@ -165,6 +282,20 @@ class DeployTests(unittest.TestCase):
         result, log = self.deploy(direct="abc123")
         self.assertFalse([line for line in log if "restart fleet-messenger.service" in line])
         self.assertIn("messenger restart pending", result.stderr)
+
+    def test_broker_unit_is_sandboxed_without_needing_user_namespaces(self):
+        unit = (SRC / "fleet-broker.service").read_text()
+        settings = dict(line.split("=", 1) for line in unit.splitlines()
+                        if "=" in line and not line.startswith("#"))
+        for key in ("NoNewPrivileges", "LockPersonality", "RestrictRealtime", "RestrictSUIDSGID"):
+            self.assertEqual(settings[key], "yes")
+        self.assertEqual(settings["SystemCallArchitectures"], "native")
+        self.assertEqual(set(settings["RestrictAddressFamilies"].split()),
+                         {"AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK"})
+        self.assertEqual(settings["UMask"], "0077")
+        # These need user namespaces inside a user manager; not yet verified on devhost.
+        self.assertNotIn("ProtectSystem", settings)
+        self.assertNotIn("PrivateTmp", settings)
 
     def test_messenger_unit_is_a_plain_lan_service_without_test_overrides(self):
         unit = (SRC / "fleet-messenger.service").read_text()
