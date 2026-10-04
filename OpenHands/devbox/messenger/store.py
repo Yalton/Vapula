@@ -256,6 +256,11 @@ class Store:
         return {r["container"] for r in self._rows(
             "SELECT container FROM attempts WHERE finished_at IS NULL AND container != ''")}
 
+    def finished_containers(self):
+        """Containers this store started for attempts that are over; any still running is ours to stop."""
+        return {r["container"] for r in self._rows(
+            "SELECT container FROM attempts WHERE finished_at IS NOT NULL AND container != ''")} - self.live_containers()
+
     def add_message(self, thread_id, text):
         with closing(self._connect()) as db, db:
             if not db.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone():

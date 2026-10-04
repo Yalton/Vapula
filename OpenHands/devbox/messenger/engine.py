@@ -411,6 +411,8 @@ class Engine:
                                             bead_seq=n, runtime="opencode" if use_opencode else "openhands")
         self.store.set_state(thread["id"], "starting")
         name = isolation.new_direct_name()
+        # Recorded before Docker can run it: the reaper stops only containers this store knows.
+        self.store.update_attempt(attempt_id, container=name)
         try:
             _, starting_sha = recovery.prepare(workdir, clone, branch, token=self.token, source=source)
             self.store.update_attempt(attempt_id, starting_sha=starting_sha)
@@ -428,7 +430,6 @@ class Engine:
                                      verify_command=settings["verify_command"], new_repo=created,
                                      follow_ups=follow_ups, previous_failure=previous_failure)
             if use_opencode:
-                self.store.update_attempt(attempt_id, container=name)
                 worker = self.opencode_runtime.launch(str(workdir), name)
                 self.store.update_attempt(attempt_id, endpoint=worker.endpoint,
                                           key=worker.key, conversation=worker.conversation, stage="launched")
@@ -537,6 +538,7 @@ class Engine:
         attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), planner, bead_seq=0)
         self.store.set_state(thread["id"], "planning")
         name = isolation.new_direct_name()
+        self.store.update_attempt(attempt_id, container=name)  # before Docker can run it, as in _launch
         try:
             recovery.prepare(workdir, str(self.thread_repo(thread)), branch, token=self.token, source=sha)
             self.store.update_attempt(attempt_id, starting_sha=sha)
@@ -1045,9 +1047,15 @@ class Engine:
                     self._on_planning(thread)
 
     def reap_orphans(self):
-        owned = self.store.live_containers()
+        """Stop running workers whose attempt this store finished, interrupted or abandoned.
+
+        Every name is recorded before its container can start, so a worker this
+        controller lost track of is still among them. A fleet-direct container
+        this store never named belongs to another controller (or predates
+        recording) and is left alone: Docker is shared.
+        """
         stopped = []
-        for name in sorted(isolation.running_containers("fleet-direct-") - owned):
+        for name in sorted(isolation.running_containers("fleet-direct-") & self.store.finished_containers()):
             try:
                 launch.stop_and_revoke(name)
                 stopped.append(name)
