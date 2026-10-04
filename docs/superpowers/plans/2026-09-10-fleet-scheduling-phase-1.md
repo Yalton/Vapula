@@ -57,7 +57,7 @@ The scanner is already over 800 lines and this phase adds a queue client and a s
 **Interfaces:**
 - Produces: a git repository, so every later task can commit and any step can be reverted.
 
-**Note:** `/data/projects/Projects/Tech/Homelab/LocalAIDevStack` and `/home/user/Documents/Projects/Tech/Homelab/LocalAIDevStack` are the same inode, so this creates one repository visible at both paths.
+**Note:** `/opt/vapula` and `/home/user/Documents/Projects/Tech/Homelab/Vapula` are the same inode, so this creates one repository visible at both paths.
 
 - [ ] **Step 1: Confirm there is no repository yet**
 

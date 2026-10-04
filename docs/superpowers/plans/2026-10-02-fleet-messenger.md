@@ -79,7 +79,7 @@ OpenHands/devhost/
 - [ ] **Step 1: Create the feature branch from the deployed snapshot**
 
 ```bash
-cd /data/projects/Projects/Tech/Homelab/LocalAIDevStack
+cd /opt/vapula
 git switch wip/deployed-2026-09-29
 git add docs/superpowers/specs/2026-10-02-fleet-messenger-design.md docs/superpowers/plans/2026-10-02-fleet-messenger.md
 git commit -m "docs: amend the Fleet Messenger design and add its plan"
@@ -2919,7 +2919,7 @@ Expected: 9 server tests pass; full suite `OK`.
 - [ ] **Step 5: Smoke-run locally**
 
 ```bash
-mkdir -p /tmp/claude-1000/fm && cd /data/projects/Projects/Tech/Homelab/LocalAIDevStack/OpenHands/devhost
+mkdir -p /tmp/claude-1000/fm && cd /opt/vapula/OpenHands/devhost
 python3 - <<'E' > /tmp/claude-1000/fm/messenger.json
 import json; from messenger import config
 print(json.dumps({"contacts":[{"id":"local","name":"Local","tier":"local","provider":None,"modes":["tickets","direct"]}],
