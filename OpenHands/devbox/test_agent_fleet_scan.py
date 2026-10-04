@@ -2350,6 +2350,26 @@ class BrokerRefusalTests(unittest.TestCase):
         # Only the launch that actually started consumed a CI attempt.
         record.assert_called_once_with("o/r", 12, "token")
 
+    def test_ci_fix_is_never_launched_for_a_bead_that_is_not_in_progress(self):
+        # reap_orphan_workers owns only in_progress beads' workers, so a fix
+        # launched for an open bead would be reaped next scan, its attempt spent.
+        bead = {"id": "fleet-1", "status": "open", "labels": ["tier:local"],
+                "metadata": {"phase": "ci-failed"}}
+        pr = pull(11)
+        pr["body"] = "Closes #1"
+        with patch.object(scan.beads, "index_by_external_ref", return_value={"gitea-o/r#1": bead}), \
+                patch.object(scan, "failing_bot_prs", return_value=[(pr, {"statuses": []})]), \
+                patch.object(scan, "ci_fix_attempts", return_value=0), \
+                patch.object(scan, "record_ci_fix_attempt") as record, \
+                patch.object(scan, "spawn_ci_fix") as spawn_ci_fix, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch("builtins.print"):
+            spawned = scan.remediate_ci_failures(["o/r"], "bot", "token", False, 5, {})
+        self.assertEqual(spawned, 0)
+        spawn_ci_fix.assert_not_called()
+        record.assert_not_called()
+        set_metadata.assert_not_called()
+
 
 class EnrollmentPreflightTests(unittest.TestCase):
     def test_preflight_reads_manifest_from_existing_worker_branch(self):

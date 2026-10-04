@@ -2380,6 +2380,12 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
             if not bead or bead.get("status") == "closed":
                 print(f"  {repo}!{pr_number}: CI red, but no active bead owns it")
                 continue
+            if bead.get("status") != "in_progress":
+                # reap_orphan_workers owns workers of in_progress beads only, so
+                # a fix launched here would be reaped next scan, attempt spent.
+                print(f"  {repo}#{issue_number}: CI red, but bead {bead['id']} is "
+                      f"{bead.get('status')}, not in_progress")
+                continue
             metadata = bead.get("metadata") or {}
             phase_name = metadata.get("phase")
             if phase_name in {PHASE_CI_RUNNING, PHASE_VERIFYING, "ci-preparing"}:
