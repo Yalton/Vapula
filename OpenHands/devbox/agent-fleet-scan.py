@@ -1070,7 +1070,8 @@ def reap_orphan_workers(dry_run=False):
     during a CI fix) would otherwise leave that container running on a live
     grant until its deadline. A container whose bead is known has its usage
     recorded there and its worker_container cleared so it is never revisited.
-    OpenCode launches whose Docker creation was left uncertain are removed too.
+    OpenCode launches whose Docker creation was left uncertain are removed too,
+    as are verifier containers an interrupted launch left Created or Exited.
     """
     if not dry_run:
         try:
@@ -1079,6 +1080,8 @@ def reap_orphan_workers(dry_run=False):
                 print(f"  confirmed removal of uncertain OpenCode worker {name}")
         except Exception as exc:  # noqa: BLE001 - retried on the next scan
             print(f"  could not reconcile uncertain OpenCode workers ({exc})", file=sys.stderr)
+        for name in isolation.reap_stale_verifiers():
+            print(f"  removed stale verifier {name}")
     running = isolation.running_workers()
     if not running:
         return

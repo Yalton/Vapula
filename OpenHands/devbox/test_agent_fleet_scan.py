@@ -2367,6 +2367,17 @@ class ClosedBeadWorkerReapTests(unittest.TestCase):
             {"id": "fleet-old", "status": "closed", "metadata": {"worker_container": ""}},
         ]
 
+    def setUp(self):
+        stale = patch.object(scan.isolation, "reap_stale_verifiers", return_value=[])
+        self.stale_verifiers = stale.start()
+        self.addCleanup(stale.stop)
+
+    def test_stale_verifiers_are_swept_except_in_a_dry_run(self):
+        self.reap(set(), dry_run=True)
+        self.stale_verifiers.assert_not_called()
+        self.reap(set())
+        self.stale_verifiers.assert_called_once_with()
+
     def reap(self, running, dry_run=False, revoke=None):
         with patch.object(scan.isolation, "running_workers", return_value=set(running)), \
                 patch.object(scan.beads, "list_all", return_value=self.beads_list()), \
