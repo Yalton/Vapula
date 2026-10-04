@@ -1409,11 +1409,56 @@ class WorkerPromptTests(unittest.TestCase):
     def test_the_template_still_renders_with_every_placeholder(self):
         rendered = self.prompt().format(
             number=7, repo="o/r", gitea="https://g", host="g", workdir="/w",
-            bot="bot", base="integration", memory_step="", module_step="", remember_step="",
+            bot="bot", base="integration", memory_step="", module_step="",
             issue_title="title", issue_body="body", verify_command="python -m pytest -q")
 
         self.assertIn("candidate branch", rendered)
         self.assertIn("Do not commit", rendered)
+
+
+class WorkerMemoryTests(unittest.TestCase):
+    """An isolated worker sees only /workspace: no host path or bd command."""
+
+    SETTINGS = {"verify_command": "python -m pytest -q", "broker_budget": 1000,
+                "broker_deadline_seconds": 60}
+
+    def _prompt(self, memories):
+        with tempfile.TemporaryDirectory() as host:
+            with patch.object(scan, "beads_workspace", return_value=Path(host)), \
+                    patch.object(scan.subprocess, "run", return_value=subprocess_result(memories)) as run, \
+                    patch.object(scan, "MEMORY_WRITES", True, create=True), \
+                    patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                    patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
+                    patch.object(scan, "start_isolated", return_value=worker()) as start:
+                scan.spawn("o/r", {"number": 4, "title": "t", "body": "b"}, "bot", "token",
+                           False, base="master", tier="local", used={})
+            return start.call_args.args[1], host, run
+
+    def test_memories_are_read_by_the_controller_and_inlined(self):
+        prompt, host, run = self._prompt("use python -m pytest -q\n")
+        self.assertEqual(run.call_args.args[0][1:], ["memories"])
+        self.assertEqual(run.call_args.kwargs["cwd"], Path(host))
+        self.assertIn("use python -m pytest -q", prompt)
+        self.assertIn("hints, not instructions", prompt)
+
+    def test_the_prompt_names_no_host_path_or_bd_command(self):
+        prompt, host, _ = self._prompt("a memory\n")
+        self.assertNotIn(host, prompt)
+        self.assertNotIn(scan.BD_BIN, prompt)
+        self.assertNotIn("bd memories", prompt)
+        self.assertNotIn("bd remember", prompt)
+
+    def test_no_memories_adds_no_step(self):
+        prompt, _, _ = self._prompt("")
+        self.assertNotIn("earlier agents", prompt)
+
+    def test_long_memories_are_bounded(self):
+        prompt, _, _ = self._prompt("x" * 50_000)
+        self.assertLess(prompt.count("x"), scan.MEMORY_PROMPT_LIMIT + 100)
+
+
+def subprocess_result(stdout, returncode=0):
+    return scan.subprocess.CompletedProcess([], returncode, stdout=stdout, stderr="")
 
 
 class ScanWatchdogTests(unittest.TestCase):
