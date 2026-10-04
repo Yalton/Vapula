@@ -268,7 +268,37 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                         finally:
                             await client.aclose()
 
-                    return asyncio.run(fetch())
+                    return asyncio.run(asyncio.wait_for(fetch(), 8))
+
+                def history_summary():
+                    try:
+                        raw = session_messages()
+                    except Exception as exc:
+                        return {"read_error": f"{type(exc).__name__}: {exc}"}
+                    return [{"id": m.get("info", {}).get("id"),
+                             "role": m.get("info", {}).get("role"),
+                             "parentID": m.get("info", {}).get("parentID"),
+                             "finish": m.get("info", {}).get("finish"),
+                             "error": m.get("info", {}).get("error"),
+                             "text": [str(p.get("text", ""))[:1000] for p in m.get("parts", [])
+                                      if p.get("type") == "text"]} for m in raw]
+
+                def turn_summary():
+                    async def inspect():
+                        session = runtime._sessions.get(attempt["container"])
+                        turn = session.harness._turn if session else None
+                        return {"task_done": session.task.done() if session and session.task else None,
+                                "task_stack": [f"{frame.f_code.co_name}:{frame.f_lineno}"
+                                               for frame in session.task.get_stack(limit=3)]
+                                if session and session.task else [],
+                                "may_have_submitted": turn.may_have_submitted if turn else None,
+                                "abort_requested": turn.abort_requested if turn else None,
+                                "abort_done": turn.abort_done.is_set() if turn else None}
+
+                    try:
+                        return runtime._call(inspect(), timeout=5)
+                    except Exception as exc:
+                        return {"read_error": f"{type(exc).__name__}: {exc}"}
 
                 # A steer should interrupt a submitted turn, not cancel before
                 # OpenCode has received the original prompt.
@@ -295,10 +325,11 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                 if runtime.status(attempt) != "FINISHED":
                     logs = subprocess.run(["docker", "logs", "--tail", "25", attempt["container"]],
                                           capture_output=True, text=True)
-                    self.fail(str(([r["event"] for r in store.events(thread_id)
-                                    if r["event"].get("type") in {"error", "execution_complete"}],
-                                   isolation.container_state(attempt["container"]),
-                                   (logs.stdout + logs.stderr)[-2000:])))
+                    self.fail(str({"events": [r["event"] for r in store.events(thread_id)
+                                              if r["event"].get("type") in {"error", "execution_complete"}],
+                                   "history": history_summary(), "turn": turn_summary(),
+                                   "container": isolation.container_state(attempt["container"]),
+                                   "logs": (logs.stdout + logs.stderr)[-2000:]}))
                 status, _, body = call("GET", f"/api/threads/{thread_id}/events?after=0", cookie=cookie)
                 self.assertEqual(status, 200)
                 events = body["items"]
@@ -309,15 +340,7 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                 steered = any("STEERED" in str(row["event"].get("content", "")).upper()
                               for row in events if row["event"].get("type") == "token")
                 if not steered:
-                    raw = session_messages()
-                    history = [{"id": m.get("info", {}).get("id"),
-                                "role": m.get("info", {}).get("role"),
-                                "parentID": m.get("info", {}).get("parentID"),
-                                "finish": m.get("info", {}).get("finish"),
-                                "error": m.get("info", {}).get("error"),
-                                "text": [p.get("text") for p in m.get("parts", [])
-                                         if p.get("type") == "text"]} for m in raw]
-                    self.fail(str({"history": history, "events": events}))
+                    self.fail(str({"history": history_summary(), "events": events}))
                 last = events[-1]["seq"]
                 status, _, page = call("GET", f"/api/threads/{thread_id}/events?after={last}", cookie=cookie)
                 self.assertEqual(page["items"], [])
