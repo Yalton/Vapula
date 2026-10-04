@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { MessageCircleMore, Sparkles } from "lucide-react";
 import "./shims/i18n";
 import { api, Contact, Thread } from "./api";
 import { Login } from "./Login";
@@ -13,17 +14,27 @@ export function App() {
   const [thread, setThread] = useState<Thread | null>(null);
 
   useEffect(() => {
+    if (authed !== null) return;
     api.contacts().then((c) => { setContacts(c); setContact(c[0] ?? null); setAuthed(true); })
       .catch(() => setAuthed(false));
   }, [authed]);
 
   if (authed === false) return <Login onDone={() => setAuthed(null)} />;
-  if (authed === null) return null;
-  return (
-    <div className="grid h-screen grid-cols-[14rem_22rem_1fr] bg-neutral-950 text-neutral-100">
-      <Contacts contacts={contacts} selected={contact} onSelect={(c) => { setContact(c); setThread(null); }} />
-      {contact && <Threads contact={contact} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />}
-      {thread ? <ThreadView key={thread.id} threadId={thread.id} onAuthLost={() => setAuthed(false)} /> : <div className="p-6 text-neutral-500">Pick a thread</div>}
-    </div>
-  );
+  if (authed === null) return <div className="flex min-h-screen items-center justify-center bg-[#0b1020] text-slate-400" role="status">Opening Fleet Messenger…</div>;
+  return <div className="messenger-shell grid h-dvh min-h-[36rem] grid-cols-[14rem_22rem_minmax(0,1fr)] text-slate-100 max-lg:grid-cols-[5.5rem_20rem_minmax(0,1fr)] max-sm:grid-cols-[4.5rem_minmax(0,1fr)]">
+    <Contacts contacts={contacts} selected={contact} onSelect={(c) => { setContact(c); setThread(null); }} />
+    {contact && <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
+      <Threads contact={contact} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />
+    </div>}
+    {thread ? <div className="min-w-0 max-sm:col-start-2">
+      <ThreadView key={thread.id} threadId={thread.id} contact={contact} onBack={() => setThread(null)} onAuthLost={() => setAuthed(false)} />
+    </div> : <main className="flex min-w-0 items-center justify-center bg-[#0c1221] max-sm:hidden">
+      <div className="max-w-md px-8 text-center">
+        <div className="mx-auto mb-7 flex h-20 w-20 items-center justify-center rounded-3xl bg-violet-400/10 text-violet-200 ring-1 ring-violet-300/15"><MessageCircleMore size={35} /></div>
+        <h1 className="text-2xl font-semibold tracking-tight text-white">The work, in conversation</h1>
+        <p className="mt-3 text-sm leading-7 text-slate-400">Choose a task to see the plan, agent updates, and what happened along the way.</p>
+        <div className="mt-7 inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-4 py-2 text-xs text-slate-400"><Sparkles size={14} /> Your agents are ready when you are</div>
+      </div>
+    </main>}
+  </div>;
 }

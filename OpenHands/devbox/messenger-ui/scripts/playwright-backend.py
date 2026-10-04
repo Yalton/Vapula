@@ -59,6 +59,22 @@ store.add_events(seeded, [{
                   "origin": "completion"},
     "llm_response_id": "resp-fallback", "security_risk": "LOW",
 }])
+store.add_events(seeded, [{"id": "ev-opencode-error", "timestamp": TS % 5,
+                           "source": "agent", "type": "error", "error": "seeded-opencode-error"}])
+store.add_events(seeded, [
+    {"id": "ev-agent-error", "timestamp": TS % 6, "source": "agent",
+     "kind": "AgentErrorEvent", "error": "seeded-agent-error"},
+    {"id": "ev-stream", "timestamp": TS % 7, "source": "agent",
+     "kind": "StreamingDeltaEvent", "content": "seeded-streaming-text", "reasoning_content": None},
+    {"id": "ev-rich", "timestamp": TS % 8, "source": "agent", "kind": "MessageEvent",
+     "llm_message": {"role": "assistant", "content": [
+         {"type": "text", "text": "seeded-image-caption"},
+         {"type": "image", "image_urls": ["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lAAAAABJRU5ErkJggg=="]},
+     ]}, "activated_skills": [], "extended_content": []},
+    {"id": "ev-user", "timestamp": TS % 9, "source": "user", "kind": "MessageEvent",
+     "llm_message": {"role": "user", "content": text("seeded-user-event")},
+     "activated_skills": [], "extended_content": []},
+])
 # A separate active bead run exercises plan rendering and per-bead timeline markers.
 beaded = store.create_direct("local", "yalt/agent-integration-lab", "Beaded progress task")
 store.set_plan(beaded, 0, [
