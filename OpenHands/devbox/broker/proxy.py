@@ -59,7 +59,16 @@ ALLOWED_REQUEST_HEADERS = {
     "session-id", "thread-id", "x-client-request-id",
 }
 ALLOWED_REQUEST_PREFIXES = ("x-stainless-", "x-claude-code-", "x-codex-")
-DROP_RESPONSE = {"content-length", "transfer-encoding", "connection", "content-encoding", "keep-alive"}
+# Response headers are an allow-list too: only what the vendor CLIs read
+# (content type, request ids, retry hints, rate-limit and Codex usage
+# headers) reaches a worker. Set-Cookie, vendor org/account ids, X-Headroom-*
+# and framing headers are dropped by omission; the proxy re-frames the body.
+ALLOWED_RESPONSE_HEADERS = {
+    "content-type", "cache-control", "retry-after", "retry-after-ms", "x-should-retry",
+    "request-id", "x-request-id", "openai-model", "openai-processing-ms", "openai-version",
+    "x-models-etag", "x-reasoning-included",
+}
+ALLOWED_RESPONSE_PREFIXES = ("anthropic-ratelimit-", "x-ratelimit-", "x-codex-")
 
 
 def _bearer(headers) -> str | None:
@@ -72,6 +81,11 @@ def _bearer(headers) -> str | None:
 def _allowed_request_header(name: str) -> bool:
     lowered = name.lower()
     return lowered in ALLOWED_REQUEST_HEADERS or lowered.startswith(ALLOWED_REQUEST_PREFIXES)
+
+
+def _allowed_response_header(name: str) -> bool:
+    lowered = name.lower()
+    return lowered in ALLOWED_RESPONSE_HEADERS or lowered.startswith(ALLOWED_RESPONSE_PREFIXES)
 
 
 def make_handler(grants, credentials, upstream: str, log=print):
@@ -240,7 +254,7 @@ def make_handler(grants, credentials, upstream: str, log=print):
                     try:
                         self.send_response(status)
                         for key, value in response.getheaders():
-                            if key.lower() not in DROP_RESPONSE:
+                            if _allowed_response_header(key):
                                 self.send_header(key, value)
                         self.send_header("Transfer-Encoding", "chunked")
                         self.end_headers()

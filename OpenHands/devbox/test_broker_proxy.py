@@ -68,12 +68,15 @@ class ProxyTests(unittest.TestCase):
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(payload)))
+                for name, value in test.upstream_headers:
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(payload)
 
             def log_message(self, *args):
                 pass
 
+        self.upstream_headers = []
         self.upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
         threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
         # Registered in this order so cleanups run LIFO: shutdown() (stop the
@@ -493,6 +496,27 @@ class ProxyTests(unittest.TestCase):
             self.assertNotIn(name, lowered)
         self.assertEqual(lowered["anthropic-version"], "2023-06-01")
         self.assertEqual(lowered["x-stainless-os"], "Linux")
+
+    def test_only_allowed_response_headers_reach_the_worker(self):
+        self.upstream_headers = [
+            ("Set-Cookie", "__cf_bm=secret"), ("anthropic-organization-id", "org-1"),
+            ("X-Headroom-Upstream", "http://10.0.0.1"), ("X-Invented", "1"),
+            ("request-id", "req_1"), ("retry-after", "3"),
+            ("anthropic-ratelimit-unified-status", "allowed"), ("x-codex-primary-used-percent", "4"),
+        ]
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+        self.addCleanup(connection.close)
+        connection.request("POST", "/v1/messages", body=json.dumps(
+            {"model": "claude-opus-5-5", "max_tokens": 64, "stream": True}).encode(),
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
+        response = connection.getresponse()
+        self.assertEqual(response.read(), STREAM)
+        names = {name.lower() for name, _ in response.getheaders()}
+        for dropped in ("set-cookie", "anthropic-organization-id", "x-headroom-upstream", "x-invented"):
+            self.assertNotIn(dropped, names)
+        for kept in ("content-type", "request-id", "retry-after",
+                     "anthropic-ratelimit-unified-status", "x-codex-primary-used-percent"):
+            self.assertIn(kept, names)
 
     def test_upstream_connection_failure_returns_502_without_denial(self):
         self.upstream.shutdown()
