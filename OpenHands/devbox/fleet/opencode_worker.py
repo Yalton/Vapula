@@ -27,7 +27,8 @@ from fleet import broker_client, isolation, launch, usage
 from fleet.harness_contract import stable_event_id
 from fleet.opencode_config import local_model_config
 from fleet.opencode_docker import start_opencode_worker
-from fleet.opencode_harness import part_activity
+from fleet.opencode_attribution import created_epoch_ms
+from fleet.opencode_harness import child_part_activity, part_activity, task_child_session
 from fleet.opencode_identifier import OpenCodeIdentifier
 
 MODEL = os.environ.get("FLEET_OPENCODE_MODEL", "nemotron-lightning:128k")
@@ -191,28 +192,97 @@ def send_prompt(worker: isolation.Worker, text: str, model: dict, timeout: float
     })
 
 
+def _is_prompt(message: dict) -> bool:
+    """A user message someone sent, not one OpenCode wrote while compacting.
+
+    Compaction adds a user message holding a `compaction` part and then a
+    synthetic "Continue..." one; the turn's later replies answer those.
+    """
+    parts = [part for part in message.get("parts") or [] if isinstance(part, dict)]
+    if any(part.get("type") == "compaction" for part in parts):
+        return False
+    texts = [part for part in parts if part.get("type") == "text"]
+    return not texts or not all(part.get("synthetic") is True for part in texts)
+
+
+def _prompt_for(info: dict, prompts: dict[str, int | None]) -> str:
+    """The prompt an assistant message answers: its parent, or after compaction
+    the last prompt created strictly before it (see fleet/opencode_attribution.py)."""
+    parent = info.get("parentID")
+    if parent in prompts:
+        return parent
+    created = created_epoch_ms(info)
+    if created is not None:
+        earlier = [(at, prompt) for prompt, at in prompts.items() if at is not None and at < created]
+        if earlier:
+            return max(earlier)[1]
+    return parent or info.get("id") or ""
+
+
 def fetch_events(worker: isolation.Worker, timeout: float = 4) -> list[dict]:
     """The session's activity so far, in the shape Messenger stores for OpenCode.
 
     Each poll rereads the whole session; the store keeps one row per event ID,
-    and a part's ID changes only when its content does.
+    and a part's ID changes only when its content does. A compaction summary
+    is OpenCode's bookkeeping, so only its error shows. Tool calls inside a
+    Task's child session are read too and tagged with the task's callID.
     """
-    events = []
-    for message in _request(worker, f"/session/{worker.conversation}/message", timeout=timeout) or []:
-        info = message.get("info") if isinstance(message, dict) else None
-        if not isinstance(info, dict) or info.get("role") != "assistant":
+    messages = [message for message in
+                _request(worker, f"/session/{worker.conversation}/message", timeout=timeout) or []
+                if isinstance(message, dict) and isinstance(message.get("info"), dict)]
+    prompts = {message["info"]["id"]: created_epoch_ms(message["info"]) for message in messages
+               if message["info"].get("role") == "user" and isinstance(message["info"].get("id"), str)
+               and _is_prompt(message)}
+    events: list[dict] = []
+    tasks: list[tuple[str, str, str]] = []
+    for message in messages:
+        info = message["info"]
+        if info.get("role") != "assistant":
             continue
-        prompt_id = info.get("parentID") or info.get("id") or worker.conversation
-        created = (info.get("time") or {}).get("created")
-        timestamp = (datetime.fromtimestamp(created / 1000, timezone.utc).isoformat()
-                     if isinstance(created, (int, float)) else None)
-        found = [part_activity(part, prompt_id) for part in message.get("parts") or []
-                 if isinstance(part, dict)]
+        prompt_id = _prompt_for(info, prompts) or worker.conversation
+        parts = [part for part in message.get("parts") or [] if isinstance(part, dict)]
+        found = []
+        if info.get("summary") is not True:
+            for part in parts:
+                child = task_child_session(part)
+                if child and part.get("callID"):
+                    tasks.append((prompt_id, str(part["callID"]), child))
+                found.append(part_activity(part, prompt_id, {"childSessionId": child} if child else None))
         if info.get("error"):
             error = json.dumps(info["error"], default=str)[:2000]
             found.append(("error:" + str(info.get("id")), {"type": "error", "error": error,
                                                          "messageId": prompt_id}))
-        for source_id, activity in filter(None, found):
-            events.append({**activity, "id": stable_event_id(prompt_id, source_id),
-                           "messageId": prompt_id, "timestamp": timestamp})
+        events.extend(_stamped(found, prompt_id, info))
+    for prompt_id, call_id, child in tasks[-MAX_CHILD_SESSIONS:]:
+        events.extend(_child_events(worker, prompt_id, call_id, child, timeout))
     return events
+
+
+# A Task child is reread on every poll; the latest few cover what a thread shows live.
+MAX_CHILD_SESSIONS = 8
+
+
+def _child_events(worker: isolation.Worker, prompt_id: str, call_id: str, child: str,
+                  timeout: float) -> list[dict]:
+    try:
+        messages = _request(worker, f"/session/{child}/message", timeout=timeout) or []
+    except (OSError, ValueError, RuntimeError):
+        return []  # Best effort: the parent's task tool call still shows progress.
+    events: list[dict] = []
+    for message in messages:
+        info = message.get("info") if isinstance(message, dict) else None
+        if not isinstance(info, dict) or info.get("role") != "assistant" or info.get("summary") is True:
+            continue
+        found = [child_part_activity(part, prompt_id, child, call_id)
+                 for part in message.get("parts") or [] if isinstance(part, dict)]
+        events.extend(_stamped(found, prompt_id, info))
+    return events
+
+
+def _stamped(found, prompt_id: str, info: dict) -> list[dict]:
+    created = created_epoch_ms(info)
+    timestamp = (datetime.fromtimestamp(created / 1000, timezone.utc).isoformat()
+                 if created is not None else None)
+    return [{**activity, "id": stable_event_id(prompt_id, source_id),
+             "messageId": prompt_id, "timestamp": timestamp}
+            for source_id, activity in filter(None, found)]

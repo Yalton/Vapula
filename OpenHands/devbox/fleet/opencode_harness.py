@@ -1,7 +1,7 @@
 """Translate a local OpenCode session into the fleet harness contract.
 
 Adapted from background-agents' opencode_stream.py at commit
-1fdbd907c03fa6e9531f1896b8eb242ddef5fe25. See OPEN_INSPECT_LICENSE.txt.
+1fdbd907c03fa6e9531f1896b8eb242ddef5fe25 (MIT). See OPEN_INSPECT_LICENSE.txt.
 """
 
 from __future__ import annotations
@@ -10,19 +10,27 @@ import asyncio
 from dataclasses import dataclass, field
 import hashlib
 import json
+import time
 from typing import Any
 
 from fleet.harness_contract import EventSink, HarnessPrompt, TurnOutcome, forward_activity
+from fleet.opencode_attribution import (
+    AssistantMessageDisposition, ChildActivityCorrelator, MessageAttribution, MessageDisposition,
+    PendingChildActivity, PendingChildError, created_epoch_ms,
+)
 from fleet.opencode_client import OpenCodeClient
 from fleet.opencode_event_size import truncate_tool_call
 from fleet.opencode_identifier import OpenCodeIdentifier
 
 
-def part_activity(part: dict[str, Any], message_id: str) -> tuple[str, dict[str, Any]] | None:
+def part_activity(part: dict[str, Any], message_id: str,
+                  extra: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]] | None:
     """One OpenCode message part as an activity and its content-addressed source ID.
 
     A part is re-sent as it grows, so the source ID covers its content: each
     new version is a new activity, and Messenger shows the latest per part.
+    *extra* fields (a child's parentCallId, a task's childSessionId) are part
+    of that content.
     """
     part_id = part.get("id")
     if not isinstance(part_id, str) or not part_id:
@@ -52,17 +60,55 @@ def part_activity(part: dict[str, Any], message_id: str) -> tuple[str, dict[str,
                     "tokens": part.get("tokens", {}), "cost": part.get("cost", 0)}
     else:
         return None
+    if extra:
+        activity.update(extra)
     encoded = json.dumps(activity, sort_keys=True, default=str)
     return part_id + ":" + hashlib.sha256(encoded.encode()).hexdigest(), activity
 
 
-class OpenCodeEventTranslator:
-    """Attribute parent-session events to one prompt and deduplicate SSE replays."""
+def task_child_session(part: dict[str, Any]) -> str | None:
+    """The child session a Task tool part delegated to, once OpenCode has started it."""
+    if part.get("type") != "tool" or part.get("tool") != "task":
+        return None
+    state = part.get("state")
+    metadata = state.get("metadata") if isinstance(state, dict) else None
+    child = metadata.get("sessionId") if isinstance(metadata, dict) else None
+    return child if isinstance(child, str) and child else None
 
-    def __init__(self, session_id: str, prompt_user_id: str, message_id: str) -> None:
+
+def child_part_activity(part: dict[str, Any], message_id: str, child_session_id: str,
+                        task_call_id: str | None) -> tuple[str, dict[str, Any]] | None:
+    """A Task child's tool call, tagged with the parent task call it belongs to.
+
+    Only tool calls are shown: the child's final text already comes back as
+    the task tool's output, and step markers are not displayed.
+    """
+    if part.get("type") != "tool":
+        return None
+    extra: dict[str, Any] = {"childSessionId": child_session_id}
+    if task_call_id:
+        extra["parentCallId"] = task_call_id
+    return part_activity(part, message_id, extra)
+
+
+class OpenCodeEventTranslator:
+    """Attribute one prompt's events, including compaction and Task children, and deduplicate replays.
+
+    Parent-session assistants count when they answer a user message of this
+    prompt or, after compaction, were created after the prompt started (see
+    fleet/opencode_attribution.py). Child sessions started by the Task tool
+    are followed too; their tool calls are emitted tagged with the task's
+    callID, and activity seen before the task names its child waits in a
+    bounded queue.
+    """
+
+    def __init__(self, session_id: str, prompt_user_id: str, message_id: str, *,
+                 prompt_started_epoch_ms: int | None = None) -> None:
         self.session_id = session_id
         self.prompt_user_id = prompt_user_id
         self.message_id = message_id
+        self.attribution = MessageAttribution(prompt_user_id, prompt_started_epoch_ms)
+        self.children = ChildActivityCorrelator()
         self.assistants: set[str] = set()
         self.pending: dict[str, list[dict[str, Any]]] = {}
         self.seen: set[str] = set()
@@ -73,50 +119,140 @@ class OpenCodeEventTranslator:
         props = event.get("properties")
         if not isinstance(props, dict):
             return [], False
+        if kind == "session.created":
+            info = props.get("info")
+            if isinstance(info, dict) and info.get("parentID") == self.session_id and isinstance(info.get("id"), str):
+                self.children.track(info["id"])
+            return [], False
         part = props.get("part")
         if kind == "message.part.updated" and not isinstance(part, dict):
             return [], False
         event_session = props.get("sessionID") or (part if isinstance(part, dict) else {}).get("sessionID")
         if event_session != self.session_id:
+            if self.children.is_tracked(event_session):
+                return self._child_event(kind, props, event_session), False
             return [], False
         if kind == "message.updated":
             info = props.get("info")
-            if not isinstance(info, dict):
+            if not isinstance(info, dict) or not isinstance(info.get("id"), str):
                 return [], False
-            assistant_id = info.get("id")
-            if info.get("role") == "assistant" and info.get("parentID") == self.prompt_user_id and isinstance(assistant_id, str):
-                self.assistants.add(assistant_id)
-                pending = self.pending.pop(assistant_id, [])
-                output: list[tuple[str, dict[str, Any]]] = []
+            message_id = info["id"]
+            if info.get("role") == "user":
+                self.attribution.add_user_message(message_id, created_epoch_ms(info))
+                return [], False
+            if info.get("role") != "assistant":
+                return [], False
+            disposition = self.attribution.assistant_disposition(
+                message_id, info.get("parentID"), is_summary=info.get("summary") is True,
+                created_epoch_ms=created_epoch_ms(info))
+            if disposition is AssistantMessageDisposition.REJECT:
+                return [], False
+            self.assistants.add(message_id)
+            output: list[tuple[str, dict[str, Any]]] = []
+            pending = self.pending.pop(message_id, [])
+            if disposition is AssistantMessageDisposition.OUTPUT:
                 for saved in pending:
                     output.extend(self._part(saved))
-                if info.get("error"):
-                    self.error = str(info["error"])
-                    output.extend(self._unique("error:" + assistant_id, {"type": "error", "error": self.error}))
-                return output, False
-            return [], False
+            if info.get("error"):
+                self.error = str(info["error"])
+                output.extend(self._unique("error:" + message_id, {"type": "error", "error": self.error}))
+            return output, False
         if kind == "message.part.updated":
-            assistant_id = part.get("messageID")
-            if not isinstance(assistant_id, str):
+            message_id = part.get("messageID")
+            if not isinstance(message_id, str):
                 return [], False
-            if assistant_id not in self.assistants:
-                buffered = self.pending.setdefault(assistant_id, [])
-                if len(buffered) < 2000:
-                    buffered.append(part)
-                return [], False
-            return self._part(part), False
+            child = task_child_session(part)
+            call_id = part.get("callID")
+            if child and isinstance(call_id, str) and call_id:
+                self.children.associate(child, call_id)
+            if self.attribution.is_assistant_allowed(message_id):
+                output = self._part(part)
+            else:
+                self._buffer(message_id, part)
+                output = []
+            if child and isinstance(call_id, str) and call_id:
+                for activity in self.children.release(child):
+                    output.extend(self._pending_child(activity))
+            if part.get("tool") == "task" and (part.get("state") or {}).get("status") in ("completed", "error"):
+                self.children.close(str(call_id or ""))
+            return output, False
         if kind == "session.compacted":
+            self.attribution.mark_compacted()
             return self._unique("compacted:" + self.session_id, {"type": "compaction", "messageId": self.message_id}), False
         if kind == "session.error":
             error = props.get("error")
             self.error = str(error) if error else "OpenCode session error"
             return self._unique("session-error:" + self.error, {"type": "error", "error": self.error}), True
         if kind == "session.idle" or (kind == "session.status" and isinstance(props.get("status"), dict) and props["status"].get("type") == "idle"):
-            return [], cancelled or bool(self.assistants)
+            done = cancelled or bool(self.assistants)
+            output = []
+            if done:
+                # Children whose task never named them still show, untagged.
+                for activity in self.children.flush():
+                    output.extend(self._pending_child(activity))
+            return output, done
         return [], False
 
+    def _child_event(self, kind: object, props: dict[str, Any], child: str) -> list[tuple[str, dict[str, Any]]]:
+        if kind == "message.updated":
+            info = props.get("info")
+            if not isinstance(info, dict) or info.get("role") != "assistant" or not isinstance(info.get("id"), str):
+                return []
+            disposition = self.children.authorize_or_queue_message(child, info["id"])
+            if disposition is not MessageDisposition.AUTHORIZED:
+                return []
+            self.attribution.allow_assistant(info["id"])
+            return self._drain_child(info["id"], child)
+        if kind == "message.part.updated":
+            part = props["part"]
+            message_id = part.get("messageID")
+            if not isinstance(message_id, str):
+                return []
+            if self.attribution.is_assistant_allowed(message_id):
+                return self._child_part(part, child)
+            self._buffer(message_id, part)
+            return []
+        if kind == "session.error":
+            # The parent carries on after a failed sub-task; show it, never fail the turn.
+            error = str(props.get("error") or "Sub-task error")
+            task_call_id = self.children.task_for_activity(child)
+            if not task_call_id:
+                self.children.queue_error(child, error)
+                return []
+            return self._child_error(child, error, task_call_id)
+        return []
+
+    def _child_part(self, part: dict[str, Any], child: str) -> list[tuple[str, dict[str, Any]]]:
+        task_call_id = self.children.task_for_message(str(part.get("messageID")))
+        translated = child_part_activity(part, self.message_id, child, task_call_id)
+        return self._unique(*translated) if translated else []
+
+    def _drain_child(self, message_id: str, child: str) -> list[tuple[str, dict[str, Any]]]:
+        output: list[tuple[str, dict[str, Any]]] = []
+        for saved in self.pending.pop(message_id, []):
+            output.extend(self._child_part(saved, child))
+        return output
+
+    def _pending_child(self, activity: PendingChildActivity) -> list[tuple[str, dict[str, Any]]]:
+        if isinstance(activity, PendingChildError):
+            return self._child_error(activity.child_session_id, activity.error, self.children.task_for_pending(activity))
+        self.attribution.allow_assistant(activity.message_id)
+        return self._drain_child(activity.message_id, activity.child_session_id)
+
+    def _child_error(self, child: str, error: str, task_call_id: str | None) -> list[tuple[str, dict[str, Any]]]:
+        activity: dict[str, Any] = {"type": "error", "error": error, "childSessionId": child}
+        if task_call_id:
+            activity["parentCallId"] = task_call_id
+        return self._unique(f"child-error:{child}:{error}", activity)
+
+    def _buffer(self, message_id: str, part: dict[str, Any]) -> None:
+        buffered = self.pending.setdefault(message_id, [])
+        if len(buffered) < 2000:
+            buffered.append(part)
+
     def _part(self, part: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-        translated = part_activity(part, self.message_id)
+        child = task_child_session(part)
+        translated = part_activity(part, self.message_id, {"childSessionId": child} if child else None)
         return self._unique(*translated) if translated else []
 
     def _unique(self, source_id: str, activity: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
@@ -196,7 +332,10 @@ class OpenCodeHarness:
         duration = min(prompt.max_duration_seconds or self.max_duration_seconds, self.max_duration_seconds)
         stream = self.client.events(inactivity_timeout=min(duration, self.inactivity_timeout_seconds))
         user_id = OpenCodeIdentifier.ascending("message")
-        translator = OpenCodeEventTranslator(self.session_id, user_id, prompt.message_id)
+        # Taken before posting: after compaction, the turn's assistants are the
+        # ones OpenCode created strictly after this instant.
+        translator = OpenCodeEventTranslator(self.session_id, user_id, prompt.message_id,
+                                             prompt_started_epoch_ms=int(time.time() * 1000))
         model = prompt.model or self.model
         provider, model_id = model.split("/", 1) if "/" in model else (self.provider, model)
         body = {"messageID": user_id, "parts": [{"type": "text", "text": prompt.text}],
