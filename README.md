@@ -26,7 +26,7 @@ and development methodology.
 ```text
                         DEVELOPER
                             |
-                  Canvas UI (devhost:8000)
+                  Fleet Messenger (devhost:8800)
                             |
               +-------------+-------------+
               |             |             |

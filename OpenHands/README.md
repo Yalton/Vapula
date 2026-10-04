@@ -1,5 +1,10 @@
 # OpenHands Agent Canvas
 
+> **Retired 2026-10-04.** The OpenHands Canvas container, its compose files and the
+> Canvas integration were removed from devhost. The fleet now runs workers through
+> `OpenHands/devhost/fleet/launch.py` (OpenCode and the Claude Code CLI) and Fleet
+> Messenger replaces the Canvas UI. Canvas sections below are historical.
+
 Self-hosted control center for running coding agents. Staged here on 2026-09-09
 and **deployed to devhost the same day** — see
 [devhost-agents-runbook.md](../devhost-agents-runbook.md) for the running
