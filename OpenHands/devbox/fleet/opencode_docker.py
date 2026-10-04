@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,7 @@ import re
 import secrets
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -19,12 +22,90 @@ import httpx
 from fleet import isolation
 from fleet.opencode_client import OpenCodeClient
 
+NAME_PATTERN = r"fleet-(?:opencode|direct|worker)-[a-zA-Z0-9_-]+"
+# A timed-out `docker run` may still be committed by the daemon afterwards, so
+# one proof of absence is not enough until this long after the name was noted.
+SETTLE_SECONDS = 600
+
+
 class OpenCodeCleanupUnconfirmed(RuntimeError):
     """A Docker create may still complete; the named container needs reconciliation."""
 
     def __init__(self, container: str, reason: str) -> None:
         self.container = container
         super().__init__(f"OpenCode container {container} cleanup unconfirmed: {reason}")
+
+
+def unconfirmed_path() -> Path:
+    """The controller-state file naming containers whose removal is unproven."""
+    if os.environ.get("FLEET_OPENCODE_UNCONFIRMED"):
+        return Path(os.environ["FLEET_OPENCODE_UNCONFIRMED"])
+    state = os.environ.get("FLEET_STATE_DIR") or Path.home() / ".local/state/agent-fleet"
+    return Path(state) / "opencode-unconfirmed.json"
+
+
+@contextmanager
+def _unconfirmed_names():
+    """{name: first noted epoch}, rewritten atomically if the caller changes it.
+
+    The scanner and Messenger share the file, so a sibling lock serializes them.
+    """
+    path = unconfirmed_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            names = json.loads(path.read_text())
+        except (OSError, ValueError):
+            names = {}
+        if not isinstance(names, dict):
+            names = {}
+        before = dict(names)
+        yield names
+        if names != before:
+            temp = path.with_name(path.name + ".tmp")
+            temp.write_text(json.dumps(names, sort_keys=True))
+            os.replace(temp, path)
+
+
+def _unconfirmed(name: str, reason: str) -> OpenCodeCleanupUnconfirmed:
+    """Note *name* for reconcile_unconfirmed, then describe the failure."""
+    try:
+        with _unconfirmed_names() as names:
+            names.setdefault(name, time.time())
+    except OSError as exc:  # Never mask the cleanup failure being reported.
+        print(f"opencode: could not record unconfirmed container {name} ({exc})", file=sys.stderr)
+    return OpenCodeCleanupUnconfirmed(name, reason)
+
+
+def reconcile_unconfirmed(settle_seconds: float = SETTLE_SECONDS) -> list[str]:
+    """Remove every noted container again; return the names now forgotten.
+
+    A name is forgotten only once Docker proves it absent after SETTLE_SECONDS,
+    when a timed-out create can no longer land. While Docker stays unanswered
+    the names wait for the next reap pass.
+    """
+    if not unconfirmed_path().exists():
+        return []
+    with _unconfirmed_names() as names:
+        for name, noted in list(names.items()):
+            if not re.fullmatch(NAME_PATTERN, name) or not isinstance(noted, (int, float)):
+                del names[name]  # Never hand docker rm a name this module did not write.
+        pending = dict(names)
+    settled = []
+    for name, noted in sorted(pending.items()):
+        try:
+            _remove_container(name)
+        except OpenCodeCleanupUnconfirmed as exc:
+            print(f"opencode: {exc}", file=sys.stderr)
+            continue
+        if time.time() - noted >= settle_seconds:
+            settled.append(name)
+    if settled:
+        with _unconfirmed_names() as names:
+            for name in settled:
+                names.pop(name, None)
+    return settled
 
 
 def _docker_command(args: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
@@ -66,11 +147,11 @@ def _remove_container(name: str, timeout: float = 12) -> None:
             detail = (exc.stderr or "").lower()
             if "no such object" in detail or "no such container" in detail:
                 return
-            raise OpenCodeCleanupUnconfirmed(name, detail[:200]) from exc
+            raise _unconfirmed(name, detail[:200]) from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise OpenCodeCleanupUnconfirmed(name, str(exc)) from exc
+            raise _unconfirmed(name, str(exc)) from exc
         time.sleep(0.2)
-    raise OpenCodeCleanupUnconfirmed(name, "container still exists after removal deadline")
+    raise _unconfirmed(name, "container still exists after removal deadline")
 
 
 @dataclass(frozen=True)
@@ -121,7 +202,7 @@ async def start_opencode_worker(
     if health_timeout <= 0:
         raise ValueError("health timeout must be positive")
     name = name or "fleet-opencode-" + secrets.token_hex(8)
-    if not re.fullmatch(r"fleet-(?:opencode|direct|worker)-[a-zA-Z0-9_-]+", name):
+    if not re.fullmatch(NAME_PATTERN, name):
         raise ValueError("invalid OpenCode worker name")
     password = secrets.token_urlsafe(32)
     args = isolation._hardening_args(
@@ -168,10 +249,10 @@ async def start_opencode_worker(
             await _finish_thread(_remove_container, name)
         except asyncio.CancelledError as cleanup_cancelled:
             if launch_uncertain:
-                raise OpenCodeCleanupUnconfirmed(name, "docker run timed out during cancelled cleanup") from cleanup_cancelled
+                raise _unconfirmed(name, "docker run timed out during cancelled cleanup") from cleanup_cancelled
             raise
         except OpenCodeCleanupUnconfirmed as cleanup_error:
             raise cleanup_error from original
         if launch_uncertain:
-            raise OpenCodeCleanupUnconfirmed(name, "docker run timed out; daemon creation may still complete") from original
+            raise _unconfirmed(name, "docker run timed out; daemon creation may still complete") from original
         raise

@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 _VIEW_TMP = tempfile.mkdtemp(prefix="fleet-view-test-")
 atexit.register(shutil.rmtree, _VIEW_TMP, True)
 os.environ["FLEET_VIEW_REGISTRY"] = os.path.join(_VIEW_TMP, "registry.json")
+os.environ["FLEET_OPENCODE_UNCONFIRMED"] = os.path.join(_VIEW_TMP, "opencode-unconfirmed.json")
 
 MODULE_PATH = Path(__file__).with_name("agent-fleet-scan.py")
 SPEC = importlib.util.spec_from_file_location("agent_fleet_scan", MODULE_PATH)
@@ -2131,6 +2132,13 @@ class ClosedBeadWorkerReapTests(unittest.TestCase):
         stop.assert_not_called()
         revoked.assert_not_called()
         metadata.assert_not_called()
+
+    def test_uncertain_opencode_launches_are_reconciled_except_in_a_dry_run(self):
+        with patch("fleet.opencode_docker.reconcile_unconfirmed", return_value=[]) as reconcile:
+            self.reap(set(), dry_run=True)
+            reconcile.assert_not_called()
+            self.reap(set())
+            reconcile.assert_called_once_with()
 
     def test_one_failed_stop_does_not_skip_the_rest(self):
         with patch.object(scan.isolation, "running_workers", return_value={self.CLOSED, self.STRAY}), \

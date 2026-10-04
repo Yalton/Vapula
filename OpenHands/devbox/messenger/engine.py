@@ -1003,6 +1003,12 @@ class Engine:
                     self._on_planning(thread)
 
     def reap_orphans(self):
+        try:
+            from fleet import opencode_docker
+            for name in opencode_docker.reconcile_unconfirmed():
+                print(f"messenger: confirmed removal of uncertain OpenCode worker {name}", file=sys.stderr)
+        except Exception as exc:  # noqa: BLE001 - try again next minute
+            print(f"messenger: could not reconcile uncertain OpenCode workers ({exc})", file=sys.stderr)
         owned = self.store.live_containers()
         stopped = []
         for name in sorted(isolation.running_containers("fleet-direct-") - owned):
