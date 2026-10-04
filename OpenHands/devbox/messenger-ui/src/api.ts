@@ -10,7 +10,7 @@ export type Thread = {
 export type Bead = { seq: number; title: string; state: string; note: string };
 export type BeadPlan = { series: number; beads: Bead[] };
 export type OwnerMessage = { text: string; created_at: string; delivered: boolean };
-export type CachedEvent = { seq: number; series: number; bead_seq: number; event: { id: string; kind?: string; [k: string]: unknown } };
+export type CachedEvent = { seq: number; series: number; bead_seq: number; origin?: "owner" | "controller"; event: { id: string; kind?: string; [k: string]: unknown } };
 export type MessageResult = { ok: true; result: "delivered" | "queued" };
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {

@@ -167,9 +167,9 @@ ssh "$HOST" "install -m 0644 /tmp/agent-fleet-watchdog.service \$HOME/.config/sy
 
 # Fleet Messenger. The UI is built here, never on the host, and only dist/ is
 # shipped. The unit starts only once ~/.config/agent-fleet/messenger.json
-# exists: contacts and password hashes are the owner's to create. Check for
-# active direct workers before deploying: unfinished OpenCode turns cannot
-# resume after a Messenger restart (tracked in lads-8b8.8).
+# exists: contacts and password hashes are the owner's to create. Unfinished
+# OpenCode turns cannot resume after a Messenger restart, so the restart waits
+# while any direct worker runs, and also when that cannot be checked.
 scp "$SRC/messenger-requirements.txt" "$HOST:/tmp/fleet-messenger-requirements.txt"
 ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fleet/messenger-venv \
   && uv pip install --python \$HOME/agent-fleet/messenger-venv/bin/python -r /tmp/fleet-messenger-requirements.txt \
@@ -178,9 +178,22 @@ ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fle
 tar -C "$SRC/messenger-ui/dist" -cf - . | ssh "$HOST" "rm -rf \$HOME/agent-fleet/messenger-ui \
   && mkdir -p \$HOME/agent-fleet/messenger-ui && tar -C \$HOME/agent-fleet/messenger-ui -xf -"
 scp "$SRC/fleet-messenger.service" "$HOST:/tmp/fleet-messenger.service"
-ssh "$HOST" "install -m 0644 /tmp/fleet-messenger.service \$HOME/.config/systemd/user/fleet-messenger.service \
+messenger_state="$(ssh "$HOST" "install -m 0644 /tmp/fleet-messenger.service \$HOME/.config/systemd/user/fleet-messenger.service \
   && rm -f /tmp/fleet-messenger.service && systemctl --user daemon-reload \
   && if [ -f \$HOME/.config/agent-fleet/messenger.json ]; then systemctl --user enable fleet-messenger.service \
-       && systemctl --user restart fleet-messenger.service; \
-     else echo 'messenger: no ~/.config/agent-fleet/messenger.json; not started'; fi"
+       && echo 'messenger: enabled'; \
+     else echo 'messenger: no ~/.config/agent-fleet/messenger.json; not started'; fi")"
+echo "$messenger_state"
+if [[ "$messenger_state" == *"messenger: enabled"* ]]; then
+  if ! direct_workers="$(ssh "$HOST" "docker ps -q --filter name=^fleet-direct-")"; then
+    direct_workers="unknown"
+  fi
+  if [ -z "$direct_workers" ]; then
+    ssh "$HOST" "systemctl --user restart fleet-messenger.service"
+    echo "messenger restarted"
+  else
+    echo "messenger restart pending: direct workers are running and would be interrupted." >&2
+    echo "  once none run: ssh ${HOST} systemctl --user restart fleet-messenger.service" >&2
+  fi
+fi
 echo "deploy OK"

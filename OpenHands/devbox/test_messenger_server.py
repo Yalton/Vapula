@@ -198,6 +198,22 @@ class ServerTests(unittest.TestCase):
         _, more = self.json("GET", f"/api/threads/{tid}/events?after={body['next']}")
         self.assertEqual(more["items"], [])
 
+    def test_user_events_say_whether_the_owner_wrote_them(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.store.add_message(tid, "use pytest")
+        user = lambda i, t: {"id": i, "kind": "MessageEvent",
+                             "llm_message": {"role": "user", "content": [{"type": "text", "text": t}]}}
+        self.store.add_events(tid, [
+            user("echo", " use pytest\n"),
+            user("prompt", "Plan the work for this task"),
+            {"id": "reply", "kind": "MessageEvent",
+             "llm_message": {"role": "assistant", "content": "use pytest"}},
+            {"id": "act", "kind": "ActionEvent"},
+        ])
+        _, body = self.json("GET", f"/api/threads/{tid}/events")
+        self.assertEqual([(i["event"]["id"], i.get("origin")) for i in body["items"]],
+                         [("echo", "owner"), ("prompt", "controller"), ("reply", None), ("act", None)])
+
     def test_message_and_retry_route_to_engine(self):
         tid = self.store.create_direct("local", "o/r", "x")
         self.assertEqual(self.json("POST", f"/api/threads/{tid}/messages", {"text": "hi"})[0], 202)

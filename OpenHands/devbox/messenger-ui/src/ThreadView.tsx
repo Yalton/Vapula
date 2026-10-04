@@ -13,7 +13,7 @@ function when(iso: unknown): number {
 }
 
 type Entry =
-  | { kind: "event"; at: number; event: CachedEvent["event"]; series: number; bead_seq: number; index: number; sectionStart?: boolean }
+  | { kind: "event"; at: number; event: CachedEvent["event"]; series: number; bead_seq: number; origin?: CachedEvent["origin"]; index: number; sectionStart?: boolean }
   | { kind: "message"; at: number; message: OwnerMessage; key: number };
 type EventEntry = Extract<Entry, { kind: "event" }>;
 type DisplayEntry = Entry
@@ -35,7 +35,7 @@ function displayEvent(event: CachedEvent["event"]): CachedEvent["event"] {
 
 /** Agent events and the owner's messages in one timeline, ordered by time. */
 function timeline(visible: CachedEvent[], messages: OwnerMessage[]): Entry[] {
-  const entries: Entry[] = visible.map(({ event, series, bead_seq }, index) => ({ kind: "event", at: when(event.timestamp), event, series, bead_seq, index }));
+  const entries: Entry[] = visible.map(({ event, series, bead_seq, origin }, index) => ({ kind: "event", at: when(event.timestamp), event, series, bead_seq, origin, index }));
   messages.forEach((message, key) => entries.push({ kind: "message", at: when(message.created_at), message, key }));
   // Stable: anything without a usable time keeps its place relative to its own kind.
   let previousSection: string | undefined;
@@ -175,7 +175,9 @@ export function ThreadView({ threadId, contact, onBack, onAuthLost }:
     displayEvents.forEach(({ event }, index) => {
       if (event.type === "token") latestToken.set(`${String(event.messageId)}:${String(event.partId)}`, index);
     });
-    return displayEvents.filter(({ event }, index) => {
+    return displayEvents.filter(({ event, origin }, index) => {
+      // The owner's message already has its own bubble; its echo would show it twice.
+      if (origin === "owner" && isUserMessage(event)) return false;
       if (event.type === "token" && latestToken.get(`${String(event.messageId)}:${String(event.partId)}`) !== index) return false;
       return event.kind === "AgentErrorEvent" || openCodeTypes.has(String(event.type ?? "")) || shouldRenderEvent(event as never);
     });
@@ -268,7 +270,11 @@ export function ThreadView({ threadId, contact, onBack, onAuthLost }:
               <div className="whitespace-pre-wrap">{entry.message.text}</div>
               <div className="mt-1 text-right text-[11px] text-slate-400">{new Date(when(entry.message.created_at)).toLocaleString()}
                 {!entry.message.delivered && <span className="ml-2 rounded bg-amber-400/15 px-1.5 py-0.5 text-amber-200">queued</span>}</div>
-            </div> : entry.kind === "activity" ? <ActivityBlock events={entry.events} all={all} visibleLength={visible.length} /> : entry.kind === "event" && isUserMessage(entry.event) ?
+            </div> : entry.kind === "activity" ? <ActivityBlock events={entry.events} all={all} visibleLength={visible.length} /> : entry.kind === "event" && isUserMessage(entry.event) && entry.origin === "controller" ?
+              <details data-testid="controller-prompt" className="group rounded-xl border border-white/8 bg-white/[.025] text-xs text-slate-400">
+                <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5"><ChevronDown size={15} className="transition group-open:rotate-180" />Instructions sent to agent</summary>
+                <div className="border-t border-white/8 px-4 py-3 text-sm text-slate-300"><EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} /></div>
+              </details> : entry.kind === "event" && isUserMessage(entry.event) ?
               <div data-testid="owner-event" className="ml-auto w-fit max-w-[85%] rounded-2xl rounded-tr-sm bg-violet-400/16 px-4 py-3 text-sm leading-6 text-slate-100 ring-1 ring-violet-300/15">
                 <div className="mb-1 text-xs font-semibold text-violet-200">You</div>
                 <EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />
