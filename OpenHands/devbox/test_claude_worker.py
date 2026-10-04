@@ -75,6 +75,38 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("claude -p \"$FLEET_PROMPT\"", args[-1])
         self.assertIn("--output-format stream-json", args[-1])
 
+    def test_a_state_directory_is_mounted_as_the_config_dir_and_resume_reuses_the_session(self):
+        args = claude_worker.launch_args(WORKER.container, Path("/w"), "more", "tok", "sess",
+                                         state=Path("/w.claude-state"), resume=True)
+        self.assertIn(f"type=bind,src=/w.claude-state,dst={claude_worker.STATE_MOUNT}", args)
+        self.assertIn(f"CLAUDE_CONFIG_DIR={claude_worker.STATE_MOUNT}", args)
+        self.assertIn('--resume "$FLEET_SESSION"', args[-1])
+        self.assertNotIn("--session-id", args[-1])
+        plain = claude_worker.launch_args(WORKER.container, Path("/w"), "p", "tok", "sess")
+        self.assertFalse([arg for arg in plain if "CLAUDE_CONFIG_DIR" in arg or "claude-state" in arg])
+        self.assertIn("--session-id", plain[-1])
+        # The boundary is otherwise unchanged: home stays a tmpfs, capabilities dropped.
+        self.assertIn("--tmpfs", args)
+        self.assertIn("--cap-drop", args)
+
+    def test_resume_keeps_the_session_and_needs_a_state_directory(self):
+        with patch.object(isolation, "_run") as run:
+            worker = claude_worker.start(".", "more", name=WORKER.container, token="tok",
+                                         state=Path("/s"), resume="sess-1")
+        self.assertEqual(worker.conversation, "sess-1")
+        self.assertIn("--resume", run.call_args.args[0][-1])
+        with self.assertRaises(ValueError):
+            claude_worker.start(".", "more", name=WORKER.container, token="tok", resume="sess-1")
+
+    def test_state_dir_sits_beside_the_checkout_and_is_group_writable(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            state = claude_worker.state_dir(Path(root) / "repo-1")
+            self.assertEqual(state, Path(root) / "repo-1.claude-state")
+            claude_worker.ensure_state_dir(state)
+            self.assertEqual(state.stat().st_mode & 0o777, 0o770)
+            claude_worker.ensure_state_dir(state)  # idempotent
+
     def test_start_returns_a_claude_code_worker(self):
         with patch.object(isolation, "_run") as run:
             worker = claude_worker.start(".", "fix it", name=WORKER.container, token="tok")
@@ -113,6 +145,19 @@ class LaunchTests(unittest.TestCase):
             launch.start("/w", "p", "claude", used={}, max_iterations=5,
                          settings=settings, name=WORKER.container)
         start.assert_not_called()
+
+    def test_launch_passes_a_claude_state_directory_through(self):
+        settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
+        with patch("fleet.broker_client.register", return_value="tok"), \
+             patch.object(claude_worker, "start", return_value=WORKER) as start, \
+             patch.dict("os.environ", {"FLEET_CLAUDE_RUNTIME": "claude-code"}):
+            launch.start("/w", "p", "claude", used={}, max_iterations=5, settings=settings,
+                         name=WORKER.container, claude_state=Path("/s"))
+        start.assert_called_once_with("/w", "p", name=WORKER.container, token="tok", state=Path("/s"))
+
+    def test_messenger_refuses_to_steer_claude_code_mid_turn(self):
+        with self.assertRaises(RuntimeError):
+            worker_events.send_message(WORKER, "more")
 
 
 class EventTests(unittest.TestCase):

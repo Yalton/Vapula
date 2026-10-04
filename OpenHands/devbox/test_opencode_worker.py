@@ -69,6 +69,14 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(status, "ERROR")
         self.assertEqual(calls, ["/session/ses_1/abort"])
 
+    def test_an_unanswered_steering_prompt_keeps_a_finished_turn_running(self):
+        user = {"info": {"role": "user", "id": "msg_3", "time": {"created": time.time() * 1000}}, "parts": []}
+        messages = [reply(time={"created": 1, "completed": 2}), user]
+        responses = {"/session/status": {}, "/session/ses_1/message": messages}
+        self.assertIsNone(self.status(responses, age=opencode_worker.START_GRACE_SECONDS + 100)[0])
+        user["info"]["time"]["created"] = (time.time() - opencode_worker.START_GRACE_SECONDS - 1) * 1000
+        self.assertEqual(self.status(responses)[0], "ERROR")
+
     def test_isolation_dispatches_by_runtime(self):
         with patch.object(opencode_worker, "terminal_status", return_value="FINISHED") as status:
             self.assertEqual(isolation.terminal_status(WORKER), "FINISHED")
@@ -166,6 +174,36 @@ class StartTests(unittest.TestCase):
             launch.start("/w", "p", "claude", used={}, max_iterations=5,
                          settings=settings, name=WORKER.container)
         start.assert_not_called()
+
+
+class SteeringTests(unittest.TestCase):
+    def test_send_prompt_posts_prompt_async_with_the_model(self):
+        with patch.object(opencode_worker, "_request") as request:
+            opencode_worker.send_prompt(WORKER, "use pytest", {"providerID": "openai", "modelID": "m"})
+        args = request.call_args.args
+        self.assertEqual(args[:2], (WORKER, "/session/ses_1/prompt_async"))
+        self.assertEqual(args[2], "POST")
+        body = args[4]
+        self.assertEqual(body["parts"], [{"type": "text", "text": "use pytest"}])
+        self.assertEqual(body["model"], {"providerID": "openai", "modelID": "m"})
+        self.assertTrue(body["messageID"].startswith("msg"))
+
+    def test_request_sends_a_json_body(self):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b""
+        with patch("urllib.request.urlopen", return_value=response) as urlopen:
+            opencode_worker._request(WORKER, "/x", "POST", payload={"a": 1})
+        sent = urlopen.call_args.args[0]
+        self.assertEqual(json.loads(sent.data), {"a": 1})
+        self.assertEqual(sent.get_header("Content-type"), "application/json")
+
+    def test_messenger_steers_opencode_workers_with_the_tier_model(self):
+        with patch.object(opencode_worker, "send_prompt") as send:
+            worker_events.send_message(WORKER, "use pytest", provider="codex")
+        self.assertEqual(send.call_args.args[:3],
+                         (WORKER, "use pytest", {"providerID": "openai", "modelID": launch.CODEX_MODEL}))
+        self.assertEqual(opencode_worker.prompt_model("local"),
+                         {"providerID": "fleet", "modelID": opencode_worker.MODEL})
 
 
 class ConfigTests(unittest.TestCase):

@@ -240,3 +240,146 @@ class LaunchTests(unittest.TestCase):
         self.assertIn(".fleet-assumptions.md", text)
         self.assertIn("and Y", text)
         self.assertIn("make test", text)
+
+
+class DirectRuntimeTests(unittest.TestCase):
+    """Claude and codex direct tasks run on Claude Code and OpenCode, never agent-server."""
+
+    ENV = {"FLEET_OPENCODE_TIERS": "local,codex", "FLEET_CLAUDE_RUNTIME": "claude-code"}
+    NAME = "fleet-direct-0123456789abcdef"
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name)
+        self.store = Store(self.root / "m.db")
+        self.git = MagicMock()
+        self.git.settings.return_value = SETTINGS
+        self.git.clone_url.return_value = "https://g/o/r.git"
+        self.cap = MagicMock()
+        self.eng = engine.Engine(self.store, CFG, self.git, self.cap, workspace_root=self.root, token="T")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def launch(self, provider, **workers):
+        from fleet import claude_worker, opencode_worker
+        self.cap.decide.return_value = (provider, "")
+        tid = self.store.create_direct("claude", "o/r", "x")
+        with patch("fleet.recovery.prepare", return_value=(Path("/w"), "sha0")), \
+             patch("fleet.isolation.new_direct_name", return_value=self.NAME), \
+             patch("fleet.broker_client.register", return_value="grant"), \
+             patch.object(opencode_worker, "start", return_value=workers.get("opencode")) as oc, \
+             patch.object(claude_worker, "start", return_value=workers.get("claude")) as cc, \
+             patch("fleet.isolation.start_worker") as agent_server, \
+             patch.dict("os.environ", self.ENV):
+            self.eng.step(self.store.thread(tid))
+        agent_server.assert_not_called()
+        return tid, oc, cc
+
+    def test_codex_launches_a_detached_opencode_worker_and_records_its_runtime(self):
+        worker = Worker(self.NAME, "http://127.0.0.1:4100", "pw", "ses_1", "opencode")
+        tid, oc, _ = self.launch("codex", opencode=worker)
+        self.assertEqual(oc.call_args.kwargs, {"name": self.NAME, "provider": "codex", "token": "grant"})
+        attempt = self.store.current_attempt(tid)
+        self.assertEqual((self.store.thread(tid)["state"], attempt["runtime"]), ("running", "opencode-worker"))
+        self.assertEqual(self.eng.worker(attempt), worker)
+
+    def test_claude_launches_claude_code_with_a_persistent_session_directory(self):
+        from fleet import claude_worker
+        worker = Worker(self.NAME, claude_worker.ENDPOINT, claude_worker.KEY, "sess-1", "claude-code")
+        tid, _, cc = self.launch("claude", claude=worker)
+        attempt = self.store.current_attempt(tid)
+        state = cc.call_args.kwargs["state"]
+        self.assertEqual(state, claude_worker.state_dir(attempt["workspace"]))
+        self.assertTrue(state.is_dir())
+        self.assertEqual(attempt["runtime"], "claude-code")
+        self.assertEqual(self.eng.worker(attempt), worker)
+        self.assertEqual(self.eng._grants, {self.NAME: "grant"})
+
+    def running(self, runtime, provider, conversation="sess-1"):
+        tid = self.store.create_direct("claude", "o/r", "x")
+        workspace = self.root / "ws"
+        workspace.mkdir()
+        aid = self.store.new_attempt(tid, "b", str(workspace), provider)
+        self.store.update_attempt(aid, container=self.NAME, endpoint="docker:logs", key="none",
+                                  conversation=conversation, stage="launched", runtime=runtime)
+        self.store.set_state(tid, "running")
+        return tid, aid, workspace
+
+    def tick(self, tid, status):
+        from fleet import claude_worker, opencode_worker
+        with patch("fleet.isolation.worker_status", side_effect=AssertionError("agent-server API")), \
+             patch.object(opencode_worker, "terminal_status", return_value=status), \
+             patch.object(claude_worker, "terminal_status", return_value=status), \
+             patch.object(claude_worker, "fetch_events", return_value=[]), \
+             patch.object(opencode_worker, "fetch_events", return_value=[]), \
+             patch.object(opencode_worker, "send_prompt") as send, \
+             patch.object(claude_worker, "start") as resume, \
+             patch("fleet.isolation.stop_worker") as stop, \
+             patch("fleet.launch.stop_and_revoke") as revoke, \
+             patch("fleet.isolation.reclaim_candidate"):
+            self.eng.step(self.store.thread(tid))
+        return send, resume, stop, revoke
+
+    def test_opencode_worker_status_and_steering_need_no_agent_server(self):
+        from fleet import opencode_worker
+        tid, aid, _ = self.running("opencode-worker", "codex", "ses_1")
+        self.store.add_message(tid, "use pytest")
+        send, *_ = self.tick(tid, None)
+        self.assertEqual(send.call_args.args[1:3], ("use pytest", opencode_worker.prompt_model("codex")))
+        self.assertEqual(self.store.messages(tid)[0]["attempt_id"], aid)
+        _, _, _, revoke = self.tick(tid, "FINISHED")
+        revoke.assert_called_once_with(self.NAME)
+        self.assertEqual(self.store.thread(tid)["state"], "publishing")
+
+    def test_claude_messages_wait_for_the_turn_then_resume_the_same_session(self):
+        from fleet import claude_worker
+        tid, aid, workspace = self.running("claude-code", "claude")
+        claude_worker.ensure_state_dir(claude_worker.state_dir(workspace))
+        self.eng._grants[self.NAME] = "grant"
+        self.store.add_message(tid, "also add docs")
+        send, resume, _, _ = self.tick(tid, None)
+        send.assert_not_called()
+        resume.assert_not_called()
+        self.assertEqual(self.store.thread(tid)["reason"], engine.CLAUDE_QUEUED)
+        self.assertEqual(len(self.store.pending_messages(tid)), 1)
+        _, resume, stop, revoke = self.tick(tid, "FINISHED")
+        stop.assert_called_once_with(self.NAME)
+        revoke.assert_not_called()  # the grant carries over to the next turn
+        self.assertEqual(resume.call_args.kwargs, {"name": self.NAME, "token": "grant",
+                                                   "state": claude_worker.state_dir(workspace),
+                                                   "resume": "sess-1"})
+        self.assertIn("also add docs", resume.call_args.args[1])
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["reason"]), ("running", ""))
+        self.assertEqual(self.store.messages(tid)[0]["attempt_id"], aid)
+        self.assertIsNone(self.store.attempt(aid)["finished_at"])
+
+    def test_claude_without_its_grant_publishes_and_keeps_messages_for_a_follow_up(self):
+        from fleet import claude_worker
+        tid, aid, workspace = self.running("claude-code", "claude")
+        state = claude_worker.ensure_state_dir(claude_worker.state_dir(workspace))
+        self.store.add_message(tid, "also add docs")
+        _, resume, _, revoke = self.tick(tid, "FINISHED")
+        resume.assert_not_called()
+        revoke.assert_called_once_with(self.NAME)
+        self.assertEqual(self.store.thread(tid)["state"], "publishing")
+        self.assertEqual(len(self.store.pending_messages(tid)), 1)
+        self.assertFalse(state.exists())
+
+    def test_a_failed_resume_publishes_the_finished_turn(self):
+        from fleet import claude_worker
+        tid, _, workspace = self.running("claude-code", "claude")
+        claude_worker.ensure_state_dir(claude_worker.state_dir(workspace))
+        self.eng._grants[self.NAME] = "grant"
+        self.store.add_message(tid, "also add docs")
+        with patch.object(claude_worker, "start", side_effect=RuntimeError("docker run failed")), \
+             patch.object(claude_worker, "terminal_status", return_value="FINISHED"), \
+             patch.object(claude_worker, "fetch_events", return_value=[]), \
+             patch("fleet.isolation.stop_worker"), patch("fleet.launch.stop_and_revoke") as revoke, \
+             patch("fleet.isolation.reclaim_candidate"):
+            self.eng.step(self.store.thread(tid))
+        revoke.assert_called_once_with(self.NAME)
+        self.assertEqual(self.store.thread(tid)["state"], "publishing")
+        self.assertEqual(len(self.store.pending_messages(tid)), 1)
+        self.assertEqual(self.eng._grants, {})
