@@ -334,7 +334,7 @@ class StreamTests(unittest.TestCase):
 
     def test_event_frame_for_new_event(self):
         self.store.add_events(self.tid, [{"id": "a"}])
-        frames = [f for f in self.run_stream(1) if f is not None]  # skip keepalives
+        frames = [f for f in self.run_stream(1) if f and f["type"] == "event"]
         self.assertEqual(frames[0]["type"], "event")
         self.assertEqual(frames[0]["event"], {"id": "a"})
 
@@ -345,9 +345,16 @@ class StreamTests(unittest.TestCase):
 
         frames = self.run_stream(2, before=change)
         threads = [f for f in frames if f and f["type"] == "thread"]
+        self.assertEqual([f["thread"]["state"] for f in threads], ["queued", "running"])
+        self.assertNotIn("container", threads[-1]["thread"])
+
+    def test_stream_reconnect_sends_current_thread_state(self):
+        self.store.set_state(self.tid, "stalled", reason="worker exited")
+        frames = self.run_stream(1)
+        threads = [f for f in frames if f and f["type"] == "thread"]
         self.assertEqual(len(threads), 1)
-        self.assertEqual(threads[0]["thread"]["state"], "running")
-        self.assertNotIn("container", threads[0]["thread"])
+        self.assertEqual(threads[0]["thread"]["state"], "stalled")
+        self.assertEqual(threads[0]["thread"]["reason"], "worker exited")
 
     def test_thread_frame_carries_messages_and_their_delivery(self):
         mid = self.store.add_message(self.tid, "use pytest")
@@ -359,16 +366,16 @@ class StreamTests(unittest.TestCase):
 
         frames = self.run_stream(2, before=deliver)
         threads = [f for f in frames if f and f["type"] == "thread"]
-        self.assertEqual(len(threads), 1)
-        self.assertEqual(threads[0]["thread"]["messages"][0]["delivered"], True)
-        self.assertNotIn("attempt_id", json.dumps(threads[0]))
+        self.assertEqual(len(threads), 2)
+        self.assertEqual(threads[-1]["thread"]["messages"][0]["delivered"], True)
+        self.assertNotIn("attempt_id", json.dumps(threads[-1]))
 
     def test_keepalive_opens_the_stream_then_repeats_well_inside_firefox_idle_limit(self):
         # Firefox closes an EventSource for good after roughly 15 s without a
         # byte, so the first keepalive goes out at once and then every few seconds.
-        self.assertEqual(self.run_stream(1, clock=lambda: 0), [None])
+        self.assertEqual([f for f in self.run_stream(1, clock=lambda: 0) if f is None], [None])
         ticks = iter([0, server.KEEPALIVE_SECONDS + 1, server.KEEPALIVE_SECONDS + 1])
-        self.assertEqual(self.run_stream(1, clock=lambda: next(ticks)), [None, None])
+        self.assertEqual([f for f in self.run_stream(1, clock=lambda: next(ticks)) if f is None], [None, None])
         self.assertLess(server.KEEPALIVE_SECONDS, 10)
 
 

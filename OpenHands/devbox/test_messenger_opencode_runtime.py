@@ -1,5 +1,6 @@
 """Real OpenCode worker, Messenger event store, and confirmed cleanup."""
 
+import asyncio
 import os
 import secrets
 import subprocess
@@ -13,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from fleet import isolation
 from fleet.harness_contract import TurnOutcome
+from fleet.opencode_docker import OpenCodeDockerWorker
 from messenger import config, engine, server
 from messenger.config import Config, Contact
 from messenger.opencode_runtime import OpenCodeRuntime, _Session
@@ -280,8 +282,26 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                 self.assertEqual(sum(row["event"].get("type") == "execution_complete" for row in events), 2)
                 self.assertTrue(any(row["event"].get("messageId") == f"messenger-{delivered[0]['id']}"
                                     for row in events))
-                self.assertTrue(any("STEERED" in str(row["event"].get("content", "")).upper()
-                                    for row in events if row["event"].get("type") == "token"), events)
+                steered = any("STEERED" in str(row["event"].get("content", "")).upper()
+                              for row in events if row["event"].get("type") == "token")
+                if not steered:
+                    async def raw_messages():
+                        client = OpenCodeDockerWorker(attempt["container"], attempt["endpoint"],
+                                                      attempt["key"]).client()
+                        try:
+                            return await client.messages(attempt["conversation"])
+                        finally:
+                            await client.aclose()
+
+                    raw = asyncio.run(raw_messages())
+                    history = [{"id": m.get("info", {}).get("id"),
+                                "role": m.get("info", {}).get("role"),
+                                "parentID": m.get("info", {}).get("parentID"),
+                                "finish": m.get("info", {}).get("finish"),
+                                "error": m.get("info", {}).get("error"),
+                                "text": [p.get("text") for p in m.get("parts", [])
+                                         if p.get("type") == "text"]} for m in raw]
+                    self.fail(str({"history": history, "events": events}))
                 last = events[-1]["seq"]
                 status, _, page = call("GET", f"/api/threads/{thread_id}/events?after={last}", cookie=cookie)
                 self.assertEqual(page["items"], [])

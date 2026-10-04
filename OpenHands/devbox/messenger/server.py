@@ -249,8 +249,10 @@ class App:
         closes an EventSource for good (no reconnect) after about 15 s without
         a byte, which an idle thread would otherwise reach.
         """
-        version = self.store.thread(thread_id)["version"]
+        row = self.store.thread(thread_id)
+        version = row["version"]
         write(None)
+        write({"type": "thread", "thread": self._thread_data(row)})
         last_ping = time.monotonic()
         while alive():
             for item in self.store.events(thread_id, after=after):
