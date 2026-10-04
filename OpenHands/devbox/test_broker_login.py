@@ -28,12 +28,18 @@ class LoginTests(unittest.TestCase):
         self.assertIn("-it", argv)
         self.assertIn(f"type=bind,src={self.scratch},dst=/home/openhands", argv)
         self.assertIn("CLAUDE_CONFIG_DIR=/home/openhands/.claude", argv)
-        self.assertEqual(argv[-2:], ["-y", "@anthropic-ai/claude-code"])
+        self.assertEqual(argv[-2:], ["-y", "@anthropic-ai/claude-code@2.1.289"])
 
     def test_codex_login_uses_device_auth(self):
         argv = login.command("codex", self.scratch, "fleet-worker:test")
-        self.assertEqual(argv[-3:], ["@openai/codex", "login", "--device-auth"])
+        self.assertEqual(argv[-3:], ["@openai/codex@0.160.0", "login", "--device-auth"])
         self.assertIn("CODEX_HOME=/home/openhands/.codex", argv)
+
+    def test_login_clis_are_pinned_and_claude_matches_the_worker_image(self):
+        for package in (login.CLAUDE_CLI, login.CODEX_CLI):
+            self.assertRegex(package, r"^@[a-z-]+/[a-z-]+@\d+\.\d+\.\d+$")
+        dockerfile = (Path(__file__).parent / "worker-image" / "Dockerfile").read_text()
+        self.assertIn(login.CLAUDE_CLI, dockerfile)
 
     def test_install_moves_a_valid_claude_login_privately(self):
         (self.scratch / ".claude").mkdir(parents=True)
