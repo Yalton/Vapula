@@ -36,6 +36,25 @@ assert SPEC and SPEC.loader
 scan = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(scan)
 
+import fleet_test_guard  # noqa: E402  (needs the sys.path entry above)
+
+
+def setUpModule():
+    # No scanner test may run `docker rm --force` or reach the real broker.
+    fleet_test_guard.install(unittest.addModuleCleanup)
+
+
+class HostGuardTests(unittest.TestCase):
+    def test_scanner_tests_cannot_reach_real_docker_or_broker(self):
+        self.assertTrue(fleet_test_guard.active())
+        with patch("subprocess.run", side_effect=AssertionError("real subprocess")):
+            # The default stop and the default broker socket are both guarded.
+            self.assertIsNone(scan.launch.stop_and_revoke("fleet-test-worker"))
+        with self.assertRaises(FileNotFoundError):
+            scan.isolation._run(["ps"])
+        with self.assertRaises(scan.broker_client.BrokerUnavailable):
+            scan.broker_client.revoke("fleet-test-worker")
+
 
 def pull(number, author="openhands-bot", head_sha="head", base_sha="base"):
     return {
