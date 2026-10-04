@@ -258,6 +258,30 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                 self.assertEqual(attempt["runtime"], "opencode")
                 self.assertEqual(store.thread(thread_id)["state"], "running",
                                  (store.thread(thread_id)["reason"], attempt["detail"]))
+
+                def session_messages():
+                    async def fetch():
+                        client = OpenCodeDockerWorker(attempt["container"], attempt["endpoint"],
+                                                      attempt["key"]).client()
+                        try:
+                            return await client.messages(attempt["conversation"])
+                        finally:
+                            await client.aclose()
+
+                    return asyncio.run(fetch())
+
+                # A steer should interrupt a submitted turn, not cancel before
+                # OpenCode has received the original prompt.
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    if any(m.get("info", {}).get("role") == "user" and
+                           any("Overall task: Write 200 numbered lines." in p.get("text", "")
+                               for p in m.get("parts", []) if p.get("type") == "text")
+                           for m in session_messages()):
+                        break
+                    time.sleep(0.1)
+                else:
+                    self.fail("initial OpenCode prompt was not submitted before steering")
                 status, _, result = call("POST", f"/api/threads/{thread_id}/messages",
                                           {"text": "Now reply exactly STEERED."}, cookie)
                 self.assertEqual(status, 202)
@@ -285,15 +309,7 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                 steered = any("STEERED" in str(row["event"].get("content", "")).upper()
                               for row in events if row["event"].get("type") == "token")
                 if not steered:
-                    async def raw_messages():
-                        client = OpenCodeDockerWorker(attempt["container"], attempt["endpoint"],
-                                                      attempt["key"]).client()
-                        try:
-                            return await client.messages(attempt["conversation"])
-                        finally:
-                            await client.aclose()
-
-                    raw = asyncio.run(raw_messages())
+                    raw = session_messages()
                     history = [{"id": m.get("info", {}).get("id"),
                                 "role": m.get("info", {}).get("role"),
                                 "parentID": m.get("info", {}).get("parentID"),
@@ -311,9 +327,13 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                 self.assertTrue(store.events(thread_id))
             finally:
                 attempt = store.current_attempt(thread_id)
-                if attempt and attempt["container"] and isolation.container_state(attempt["container"]):
-                    runtime.stop(attempt)
-                runtime.close()
+                try:
+                    if attempt and attempt["container"] and isolation.container_state(attempt["container"]):
+                        runtime.stop(attempt)
+                    if attempt and attempt["workspace"] and Path(attempt["workspace"]).exists():
+                        isolation.reclaim_candidate(attempt["workspace"])
+                finally:
+                    runtime.close()
 
 
 if __name__ == "__main__":
