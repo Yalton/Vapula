@@ -112,7 +112,9 @@ tar -C "$SRC" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar 
 # The broker must be up before the scan timer can ask it for grants. enable
 # --now starts it on first install and is a no-op while it already runs.
 scp "$SRC/fleet-broker.service" "$HOST:/tmp/fleet-broker.service"
-ssh "$HOST" "install -m 0644 /tmp/fleet-broker.service \$HOME/.config/systemd/user/fleet-broker.service \
+# The unit's ReadWritePaths must exist before it starts.
+ssh "$HOST" "mkdir -p -m 0700 \$HOME/agent-fleet/broker \
+  && install -m 0644 /tmp/fleet-broker.service \$HOME/.config/systemd/user/fleet-broker.service \
   && rm -f /tmp/fleet-broker.service \
   && systemctl --user daemon-reload \
   && systemctl --user enable --now fleet-broker.service"
@@ -179,7 +181,8 @@ if [ "$scan_timer_state" != new ] && [ "${scan_timer_state#* }" = inactive ]; th
 fi
 scp "$SRC/agent-fleet-watchdog.service" "$HOST:/tmp/agent-fleet-watchdog.service"
 scp "$SRC/agent-fleet-watchdog.timer" "$HOST:/tmp/agent-fleet-watchdog.timer"
-ssh "$HOST" "install -m 0644 /tmp/agent-fleet-watchdog.service \$HOME/.config/systemd/user/agent-fleet-watchdog.service \
+ssh "$HOST" "mkdir -p \$HOME/.local/state/agent-fleet \
+ && install -m 0644 /tmp/agent-fleet-watchdog.service \$HOME/.config/systemd/user/agent-fleet-watchdog.service \
  && install -m 0644 /tmp/agent-fleet-watchdog.timer \$HOME/.config/systemd/user/agent-fleet-watchdog.timer \
  && rm -f /tmp/agent-fleet-watchdog.service /tmp/agent-fleet-watchdog.timer \
  && systemctl --user daemon-reload \

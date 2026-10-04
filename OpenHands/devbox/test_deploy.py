@@ -328,9 +328,46 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(set(settings["RestrictAddressFamilies"].split()),
                          {"AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK"})
         self.assertEqual(settings["UMask"], "0077")
-        # These need user namespaces inside a user manager; not yet verified on devhost.
-        self.assertNotIn("ProtectSystem", settings)
-        self.assertNotIn("PrivateTmp", settings)
+        # User-namespace sandboxing, verified on devhost 2026-10-04.
+        self.assertEqual(settings["ProtectSystem"], "strict")
+        self.assertEqual(settings["PrivateTmp"], "yes")
+        self.assertEqual(settings["ReadWritePaths"], "%h/agent-fleet/broker")
+
+    @staticmethod
+    def unit_values(name):
+        values = {}
+        for line in (SRC / name).read_text().splitlines():
+            if "=" in line and not line.startswith("#"):
+                key, value = line.split("=", 1)
+                values.setdefault(key, []).append(value)
+        return values
+
+    def test_watchdog_unit_may_write_only_its_state_and_beads(self):
+        values = self.unit_values("agent-fleet-watchdog.service")
+        self.assertEqual(values["ProtectSystem"], ["strict"])
+        self.assertEqual(values["PrivateTmp"], ["yes"])
+        writable = " ".join(values["ReadWritePaths"]).split()
+        self.assertIn("%h/.local/state/agent-fleet", writable)  # FLEET_STATE_DIR
+        self.assertIn("%h/agent-fleet/beads", writable)  # contains FLEET_BEADS_DIR
+        self.assertEqual(values["Environment"][0], "FLEET_STATE_DIR=%h/.local/state/agent-fleet")
+
+    def test_units_that_need_sudo_and_docker_bind_mounts_stay_unnamespaced(self):
+        # PrivateUsers (implied in user units) defeats setuid sudo, and
+        # PrivateTmp hides /tmp/fleet-verify-* from the Docker daemon.
+        for name in ("agent-fleet-scan.service", "fleet-messenger.service"):
+            with self.subTest(name):
+                values = self.unit_values(name)
+                for key in ("ProtectSystem", "PrivateTmp", "PrivateUsers", "ProtectHome",
+                            "NoNewPrivileges"):
+                    self.assertNotIn(key, values)
+
+    def test_sandboxed_write_paths_exist_before_their_units_start(self):
+        _, log = self.deploy()
+        broker = self.index(log, "install -m 0644 /tmp/fleet-broker.service")
+        self.assertIn("mkdir -p -m 0700 $HOME/agent-fleet/broker", log[broker])
+        watchdog = self.index(log, "install -m 0644 /tmp/agent-fleet-watchdog.service")
+        self.assertIn("mkdir -p $HOME/.local/state/agent-fleet", log[watchdog])
+        self.assertLess(self.index(log, "agent-fleet/beads/fleet/.beads"), watchdog)
 
     def test_messenger_unit_is_a_plain_lan_service_without_test_overrides(self):
         unit = (SRC / "fleet-messenger.service").read_text()

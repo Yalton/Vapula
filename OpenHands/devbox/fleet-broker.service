@@ -14,16 +14,20 @@ ExecStart=/usr/bin/python3 -u -m broker.service
 Restart=on-failure
 RestartSec=5
 UMask=0077
-# Sandboxing that a user manager applies without user namespaces (seccomp and
-# no_new_privs only). The broker runs no subprocess; ExecStartPre's `ip` needs
-# AF_NETLINK. ProtectSystem/PrivateTmp would need namespaces in a user unit
-# and are left until verified on devhost.
+# The broker runs no subprocess; ExecStartPre's `ip` needs AF_NETLINK.
 NoNewPrivileges=yes
 LockPersonality=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# Filesystem sandbox. In a user unit these run in a user namespace (verified
+# on devhost 2026-10-04). The broker writes only FLEET_BROKER_HOME: admin.sock,
+# credentials/ (OAuth refresh) and usage/. deploy.sh creates it first, since a
+# missing ReadWritePaths entry stops the unit from starting.
+ProtectSystem=strict
+ReadWritePaths=%h/agent-fleet/broker
+PrivateTmp=yes
 StandardOutput=journal
 StandardError=journal
 
