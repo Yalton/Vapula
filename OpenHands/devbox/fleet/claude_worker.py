@@ -1,0 +1,187 @@
+"""Claude-tier workers that run the Claude Code CLI itself, headless.
+
+The Claude subscription serves only Claude Code, so this tier cannot share
+OpenCode. The worker container's main process is `claude -p`, writing
+stream-json to its stdout; Docker keeps that log after the process exits, so a
+later scan reads the outcome from the container's exit and its final result
+line, and Messenger reads activity from the same log. The broker grant reaches
+Claude Code as ANTHROPIC_AUTH_TOKEN, exactly as it did through claude-agent-acp.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+import uuid
+
+from fleet import broker_client, isolation
+from fleet.harness_contract import stable_event_id
+from fleet.opencode_event_size import truncate_tool_call
+
+# claude-agent-acp ran this alias; it resolves to the current Opus model.
+MODEL = os.environ.get("FLEET_CLAUDE_MODEL", "opus")
+MAX_SECONDS = int(os.environ.get("FLEET_CLAUDE_MAX_SECONDS", "3600"))
+# The worker has no endpoint or key of its own: everything is read through
+# Docker. These placeholders keep the shared worker metadata complete.
+ENDPOINT = "docker:logs"
+KEY = "none"
+
+# umask and safe.directory match the agent-server launch, so the controller
+# can reclaim and commit the checkout afterwards. The prompt travels in the
+# environment to avoid shell quoting.
+COMMAND = (
+    "umask 0007; git config --global --add safe.directory /workspace; "
+    'exec claude -p "$FLEET_PROMPT" --output-format stream-json --verbose '
+    '--dangerously-skip-permissions --model "$FLEET_CLAUDE_MODEL" --session-id "$FLEET_SESSION"'
+)
+
+
+def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str) -> list[str]:
+    env = {
+        **broker_client.worker_env("claude", token),
+        "FLEET_PROMPT": prompt, "FLEET_CLAUDE_MODEL": MODEL, "FLEET_SESSION": session,
+        # Nothing but model traffic, which the broker carries, leaves the worker.
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
+    }
+    extra = [arg for item in sorted(env.items()) for arg in ("--env", f"{item[0]}={item[1]}")]
+    return isolation._hardening_args(name, checkout, network=isolation.WORKER_NETWORK, detached=True) + [
+        *extra, "--entrypoint", "/bin/sh", isolation.IMAGE, "-c", COMMAND,
+    ]
+
+
+def start(workspace: str | Path, prompt: str, *, name: str, token: str) -> isolation.Worker:
+    """Start Claude Code on *prompt*; return once its container is running."""
+    checkout = Path(workspace).resolve()
+    if not checkout.is_dir():
+        raise RuntimeError(f"candidate workspace does not exist: {checkout}")
+    session = str(uuid.uuid4())
+    try:
+        isolation._run(launch_args(name, checkout, prompt, token, session), timeout=60)
+    except subprocess.CalledProcessError as exc:
+        # The argv carries the grant; keep it out of the error.
+        isolation.stop_worker(name)
+        raise RuntimeError(f"claude worker {name} failed to start: {(exc.stderr or '')[:200]}") from None
+    except BaseException:
+        isolation.stop_worker(name)
+        raise
+    return isolation.Worker(name, ENDPOINT, KEY, session, isolation.CLAUDE_CODE)
+
+
+def _inspect(name: str) -> tuple[str, int | None, float | None]:
+    """Docker state, exit code and start time; ("", None, None) once gone."""
+    result = subprocess.run(
+        [isolation.DOCKER, "inspect", "--format",
+         "{{.State.Status}} {{.State.ExitCode}} {{.State.StartedAt}}", name],
+        text=True, capture_output=True, check=False, timeout=20)
+    if result.returncode:
+        detail = result.stderr.lower()
+        if "no such object" in detail or "no such container" in detail:
+            return "", None, None
+        raise RuntimeError(f"could not inspect {name}: {result.stderr.strip()[:200]}")
+    state, code, started = (result.stdout.strip().split(" ", 2) + ["", ""])[:3]
+    try:
+        stamp = re.sub(r"(\.\d{6})\d+", r"\1", started).replace("Z", "+00:00")
+        started_at = datetime.fromisoformat(stamp).timestamp()
+    except ValueError:
+        started_at = None
+    return state.lower(), int(code) if code.lstrip("-").isdigit() else None, started_at
+
+
+def _log_lines(name: str, since: str | None = None, timeout: float = 20) -> list[tuple[str, str]]:
+    """(docker timestamp, line) pairs from the worker's stdout."""
+    args = [isolation.DOCKER, "logs", "--timestamps"]
+    if since:
+        args += ["--since", since]
+    result = subprocess.run([*args, name], text=True, capture_output=True, check=False, timeout=timeout)
+    if result.returncode:
+        raise RuntimeError(f"could not read logs of {name}: {result.stderr.strip()[:200]}")
+    lines = []
+    for raw in result.stdout.splitlines():
+        stamp, _, line = raw.partition(" ")
+        if line:
+            lines.append((stamp, line))
+    return lines
+
+
+def _messages(lines):
+    for stamp, line in lines:
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(message, dict):
+            yield stamp, line, message
+
+
+def terminal_status(worker: isolation.Worker) -> str | None:
+    """FINISHED once Claude Code exits with a successful result; ERROR otherwise.
+
+    A running worker past its deadline is ERROR, and the controller's stop
+    removes it. An unanswered Docker is ambiguous, so it reads as running.
+    """
+    try:
+        state, code, started = _inspect(worker.container)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return None
+    if state == "running":
+        return "ERROR" if started and time.time() - started > MAX_SECONDS else None
+    if state != "exited" or code != 0:
+        return "ERROR"
+    try:
+        results = [message for _, _, message in _messages(_log_lines(worker.container))
+                   if message.get("type") == "result"]
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return "ERROR"
+    if results and results[-1].get("subtype") == "success" and not results[-1].get("is_error"):
+        return "FINISHED"
+    return "ERROR"
+
+
+def _activities(message: dict, session: str):
+    """Claude Code stream-json as the activity events Messenger shows for OpenCode."""
+    kind = message.get("type")
+    content = (message.get("message") or {}).get("content")
+    if kind == "assistant" and isinstance(content, list):
+        for index, block in enumerate(content):
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text" and block.get("text"):
+                yield index, {"type": "token", "content": block["text"], "messageId": session,
+                              "partId": f"{message['message'].get('id', '')}:{index}"}
+            elif block.get("type") == "tool_use":
+                yield index, truncate_tool_call({
+                    "type": "tool_call", "tool": block.get("name", ""), "args": block.get("input") or {},
+                    "callId": block.get("id", ""), "status": "running", "output": "", "messageId": session})
+    elif kind == "user" and isinstance(content, list):
+        for index, block in enumerate(content):
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                output = block.get("content")
+                if isinstance(output, list):
+                    output = "\n".join(str(part.get("text", "")) for part in output if isinstance(part, dict))
+                yield index, truncate_tool_call({
+                    "type": "tool_call", "tool": "", "args": {}, "callId": block.get("tool_use_id", ""),
+                    "status": "error" if block.get("is_error") else "completed",
+                    "output": str(output or ""), "messageId": session})
+    elif kind == "result":
+        if message.get("is_error") or message.get("subtype") != "success":
+            yield 0, {"type": "error", "error": str(message.get("result") or message.get("subtype"))[:2000],
+                      "messageId": session}
+        yield 1, {"type": "step_finish", "messageId": session, "stepId": "result",
+                  "tokens": message.get("usage") or {}, "cost": message.get("total_cost_usd", 0)}
+
+
+def fetch_events(worker: isolation.Worker, since: str | None = None, timeout: float = 4) -> list[dict]:
+    """Activity at or after *since*; event IDs depend only on the log line."""
+    events = []
+    for stamp, line, message in _messages(_log_lines(worker.container, since, timeout)):
+        digest = hashlib.sha256(f"{stamp} {line}".encode()).hexdigest()
+        for index, activity in _activities(message, worker.conversation):
+            events.append({**activity, "id": stable_event_id(worker.conversation, f"{digest}:{index}"),
+                           "timestamp": stamp})
+    return events

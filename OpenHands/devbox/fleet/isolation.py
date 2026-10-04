@@ -37,6 +37,7 @@ WORKER_NETWORK = os.environ.get("FLEET_WORKER_NETWORK", "fleet-workers")
 # hardened container under the same name prefix, so stop and reap are shared.
 AGENT_SERVER = "agent-server"
 OPENCODE = "opencode"
+CLAUDE_CODE = "claude-code"
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,9 @@ def terminal_status(worker: Worker) -> str | None:
     if worker.runtime == OPENCODE:
         from fleet import opencode_worker  # Needs httpx; agent-server workers do not.
         return opencode_worker.terminal_status(worker)
+    if worker.runtime == CLAUDE_CODE:
+        from fleet import claude_worker
+        return claude_worker.terminal_status(worker)
     try:
         status = worker_status(worker).upper()
     except (OSError, RuntimeError):

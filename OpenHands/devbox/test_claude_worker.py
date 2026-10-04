@@ -1,0 +1,162 @@
+"""Claude-tier workers running the Claude Code CLI headless."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fleet import claude_worker, isolation, launch
+from messenger import worker_events
+
+WORKER = isolation.Worker("fleet-worker-0123456789abcdef", claude_worker.ENDPOINT, claude_worker.KEY,
+                          "3f1c2c55-0000-4000-8000-000000000000", isolation.CLAUDE_CODE)
+STAMP = "2026-10-04T16:00:00.123456789Z"
+
+
+def logs(*messages):
+    return [(STAMP, json.dumps(message)) for message in messages]
+
+
+RESULT_OK = {"type": "result", "subtype": "success", "is_error": False, "result": "done",
+             "usage": {"input_tokens": 10}, "total_cost_usd": 0.01}
+
+
+class StatusTests(unittest.TestCase):
+    def status(self, state, code=0, age=60, lines=()):
+        with patch.object(claude_worker, "_inspect", return_value=(state, code, time.time() - age)), \
+             patch.object(claude_worker, "_log_lines", return_value=list(lines)):
+            return claude_worker.terminal_status(WORKER)
+
+    def test_running_is_running_until_the_deadline(self):
+        self.assertIsNone(self.status("running"))
+        self.assertEqual(self.status("running", age=claude_worker.MAX_SECONDS + 1), "ERROR")
+
+    def test_clean_exit_with_a_successful_result_finished(self):
+        self.assertEqual(self.status("exited", lines=logs({"type": "system"}, RESULT_OK)), "FINISHED")
+
+    def test_failed_result_nonzero_exit_or_no_result_is_an_error(self):
+        failed = {**RESULT_OK, "subtype": "error_max_turns", "is_error": True}
+        self.assertEqual(self.status("exited", lines=logs(failed)), "ERROR")
+        self.assertEqual(self.status("exited", code=1, lines=logs(RESULT_OK)), "ERROR")
+        self.assertEqual(self.status("exited", lines=logs({"type": "assistant"})), "ERROR")
+
+    def test_a_missing_container_is_an_error_and_unanswered_docker_is_running(self):
+        self.assertEqual(self.status(""), "ERROR")
+        with patch.object(claude_worker, "_inspect", side_effect=RuntimeError("daemon")):
+            self.assertIsNone(claude_worker.terminal_status(WORKER))
+
+    def test_isolation_dispatches_by_runtime(self):
+        with patch.object(claude_worker, "terminal_status", return_value="FINISHED") as status:
+            self.assertEqual(isolation.terminal_status(WORKER), "FINISHED")
+        status.assert_called_once_with(WORKER)
+
+    def test_inspect_parses_state_exit_code_and_start(self):
+        result = MagicMock(returncode=0, stdout="exited 0 2026-10-04T15:11:11.612761504Z\n")
+        with patch("subprocess.run", return_value=result):
+            state, code, started = claude_worker._inspect(WORKER.container)
+        self.assertEqual((state, code), ("exited", 0))
+        self.assertAlmostEqual(started, 1791126671.612761, places=3)
+
+
+class LaunchTests(unittest.TestCase):
+    def test_launch_args_carry_the_grant_and_prompt_only_in_the_environment(self):
+        args = claude_worker.launch_args(WORKER.container, Path("/w"), "fix it", "tok", "sess")
+        envs = dict(arg.split("=", 1) for arg in args[args.index("--env"):] if "=" in arg and not arg.startswith("type="))
+        self.assertEqual(envs["ANTHROPIC_AUTH_TOKEN"], "tok")
+        self.assertEqual(envs["ANTHROPIC_BASE_URL"], "http://172.17.0.1:8790")
+        self.assertEqual((envs["FLEET_PROMPT"], envs["FLEET_SESSION"]), ("fix it", "sess"))
+        self.assertIn("--cap-drop", args)
+        self.assertIn("claude -p \"$FLEET_PROMPT\"", args[-1])
+        self.assertIn("--output-format stream-json", args[-1])
+
+    def test_start_returns_a_claude_code_worker(self):
+        with patch.object(isolation, "_run") as run:
+            worker = claude_worker.start(".", "fix it", name=WORKER.container, token="tok")
+        self.assertEqual((worker.container, worker.runtime), (WORKER.container, isolation.CLAUDE_CODE))
+        self.assertTrue(worker.endpoint and worker.key and worker.conversation)
+        self.assertEqual(isolation.from_metadata(isolation.metadata(worker, "conversation_id"),
+                                                 "conversation_id"), worker)
+        run.assert_called_once()
+
+    def test_a_failed_docker_run_removes_the_container_and_hides_the_grant(self):
+        error = subprocess.CalledProcessError(125, ["docker", "run", "--env", "ANTHROPIC_AUTH_TOKEN=tok"],
+                                              stderr="port busy")
+        with patch.object(isolation, "_run", side_effect=error), \
+             patch.object(isolation, "stop_worker") as stop:
+            with self.assertRaises(RuntimeError) as caught:
+                claude_worker.start(".", "p", name=WORKER.container, token="tok")
+        stop.assert_called_once_with(WORKER.container)
+        self.assertNotIn("tok", str(caught.exception))
+
+    def test_launch_uses_claude_code_only_when_selected(self):
+        settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
+        with patch("fleet.broker_client.register", return_value="tok") as register, \
+             patch.object(claude_worker, "start", return_value=WORKER) as start, \
+             patch("fleet.isolation.start_worker") as agent_server, \
+             patch.dict("os.environ", {"FLEET_CLAUDE_RUNTIME": "claude-code"}):
+            got, token = launch.start("/w", "p", "claude", used={}, max_iterations=5,
+                                      settings=settings, name=WORKER.container)
+        register.assert_called_once_with(WORKER.container, "claude", 10, 60)
+        start.assert_called_once_with("/w", "p", name=WORKER.container, token="tok")
+        agent_server.assert_not_called()
+        self.assertEqual((got, token), (WORKER, "tok"))
+        with patch("fleet.broker_client.register", return_value="tok"), \
+             patch.object(claude_worker, "start") as start, \
+             patch("fleet.isolation.start_worker", return_value=WORKER), \
+             patch.dict("os.environ", {"FLEET_CLAUDE_RUNTIME": "agent-server"}):
+            launch.start("/w", "p", "claude", used={}, max_iterations=5,
+                         settings=settings, name=WORKER.container)
+        start.assert_not_called()
+
+
+class EventTests(unittest.TestCase):
+    STREAM = logs(
+        {"type": "system", "subtype": "init"},
+        {"type": "assistant", "message": {"id": "msg_1", "content": [
+            {"type": "text", "text": "Fixing add."},
+            {"type": "tool_use", "id": "toolu_1", "name": "Edit", "input": {"file_path": "calc.py"}}]}},
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": "ok"}]}]}},
+        RESULT_OK,
+    )
+
+    def test_stream_json_becomes_activity_events_with_stable_ids(self):
+        with patch.object(claude_worker, "_log_lines", return_value=self.STREAM):
+            first = claude_worker.fetch_events(WORKER)
+            second = claude_worker.fetch_events(WORKER)
+        self.assertEqual([(e["type"], e.get("status")) for e in first],
+                         [("token", None), ("tool_call", "running"), ("tool_call", "completed"),
+                          ("step_finish", None)])
+        self.assertEqual(first[2]["output"], "ok")
+        self.assertEqual([e["id"] for e in first], [e["id"] for e in second])
+        self.assertEqual(len({e["id"] for e in first}), 4)
+        self.assertTrue(all(e["timestamp"] == STAMP and e["messageId"] == WORKER.conversation for e in first))
+
+    def test_a_failed_result_adds_an_error_event(self):
+        failed = {**RESULT_OK, "subtype": "error_max_turns", "is_error": True, "result": None}
+        with patch.object(claude_worker, "_log_lines", return_value=logs(failed)):
+            events = claude_worker.fetch_events(WORKER)
+        self.assertEqual([e["type"] for e in events], ["error", "step_finish"])
+        self.assertIn("error_max_turns", events[0]["error"])
+
+    def test_log_lines_split_docker_timestamps_and_pass_since(self):
+        result = MagicMock(returncode=0, stdout=f"{STAMP} {{\"type\": \"system\"}}\n{STAMP} \n")
+        with patch("subprocess.run", return_value=result) as run:
+            lines = claude_worker._log_lines(WORKER.container, since="2026-10-04T16:00:00Z")
+        self.assertEqual(lines, [(STAMP, '{"type": "system"}')])
+        self.assertIn("--since", run.call_args.args[0])
+
+    def test_messenger_reads_claude_code_ticket_workers_from_docker(self):
+        with patch.object(claude_worker, "fetch_events", return_value=[{"id": "e"}]) as fetch:
+            self.assertEqual(worker_events.fetch_events(WORKER, "since"), [{"id": "e"}])
+        self.assertEqual(fetch.call_args.args, (WORKER, "since"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -66,6 +66,15 @@ def worker_payload(prompt, tier, used, max_iterations):
     }
 
 
+def claude_code_direct():
+    """Whether claude-tier workers run the Claude Code CLI itself, not agent-server.
+
+    The Claude subscription serves only Claude Code, so this tier cannot join
+    FLEET_OPENCODE_TIERS. Read per call, like opencode_tiers.
+    """
+    return os.environ.get("FLEET_CLAUDE_RUNTIME") == isolation.CLAUDE_CODE
+
+
 def opencode_tiers():
     """Tiers whose workers serve OpenCode directly instead of behind agent-server.
 
@@ -99,6 +108,9 @@ def start(workdir, prompt, tier, *, used, max_iterations, settings, name,
         if tier in opencode_tiers():
             from fleet import opencode_worker
             worker = opencode_worker.start(workdir, prompt, name=name, provider=tier, token=token)
+        elif tier == "claude" and claude_code_direct():
+            from fleet import claude_worker
+            worker = claude_worker.start(workdir, prompt, name=name, token=token)
         else:
             worker = isolation.start_worker(workdir, body, name=name,
                                             env=broker_client.worker_env(tier, token))
