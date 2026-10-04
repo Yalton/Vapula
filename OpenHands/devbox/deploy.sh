@@ -172,7 +172,7 @@ ssh "$HOST" "install -m 0644 /tmp/agent-fleet-watchdog.service \$HOME/.config/sy
 # resume after a Messenger restart (tracked in lads-8b8.8).
 scp "$SRC/messenger-requirements.txt" "$HOST:/tmp/fleet-messenger-requirements.txt"
 ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fleet/messenger-venv \
-  && uv pip sync --python \$HOME/agent-fleet/messenger-venv/bin/python -r /tmp/fleet-messenger-requirements.txt \
+  && uv pip install --python \$HOME/agent-fleet/messenger-venv/bin/python -r /tmp/fleet-messenger-requirements.txt \
   && rm -f /tmp/fleet-messenger-requirements.txt"
 (cd "$SRC/messenger-ui" && npm ci && npm run build)
 tar -C "$SRC/messenger-ui/dist" -cf - . | ssh "$HOST" "rm -rf \$HOME/agent-fleet/messenger-ui \

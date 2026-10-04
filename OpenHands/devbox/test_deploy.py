@@ -149,7 +149,7 @@ class DeployTests(unittest.TestCase):
         self.assertIn("messenger-ui/dist", script)
         ui = self.index(log, "agent-fleet/messenger-ui")
         unit = self.index(log, "fleet-messenger.service")
-        deps = self.index(log, "uv pip sync --python")
+        deps = self.index(log, "uv pip install --python")
         self.assertLess(staged, ui)
         self.assertLess(deps, ui)
         self.assertLess(ui, unit)
