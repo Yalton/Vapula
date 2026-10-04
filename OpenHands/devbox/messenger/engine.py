@@ -10,6 +10,7 @@ import json
 import os
 import secrets
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -43,6 +44,10 @@ PUSH_REJECTED = ("[rejected]", "non-fast-forward", "fetch first")
 RETRY_REQUESTED = "retry requested"
 # Verifier output meaning the agent's tests were not where the verify command looks.
 NO_TESTS_SIGNS = ("discovered zero tests", "Ran 0 tests", "NO TESTS RAN", "Start directory is not importable")
+# git stderr meaning the remote was unreachable or failing, not that the repository is wrong.
+GIT_NETWORK_SIGNS = ("Could not resolve host", "Failed to connect", "Connection refused", "Connection timed out",
+                     "Operation timed out", "Connection reset", "unable to access", "RPC failed",
+                     "early EOF", "returned error: 50", "remote end hung up")
 TERMINAL = {"FINISHED", "STOPPED", "PAUSED", "ERROR", "FAILED"}
 GONE = "GONE"  # the worker's API is unreachable and Docker no longer runs it
 
@@ -226,6 +231,23 @@ class Engine:
             return exc.status in (0, 429) or exc.status >= 500
         return isinstance(exc, OSError)
 
+    @staticmethod
+    def _network(exc):
+        """Errors that say Gitea or the network is away; narrower than _transient.
+
+        A worker-owned file the controller cannot read is an OSError too, but it
+        is the candidate's fault, so only connection errors and git's own
+        unreachable-remote messages count.
+        """
+        if isinstance(exc, GiteaError):
+            return exc.status in (0, 429) or exc.status >= 500
+        if isinstance(exc, subprocess.CalledProcessError):
+            text = f"{exc.stderr or ''}{exc.output or ''}"
+            if isinstance(text, bytes):
+                text = text.decode(errors="replace")
+            return any(sign in text for sign in GIT_NETWORK_SIGNS)
+        return isinstance(exc, (ConnectionError, TimeoutError, socket.gaierror))
+
     def _step_failed(self, thread, exc):
         """Record one raising step; give the thread up after too many in a row."""
         detail = self._clean(exc)
@@ -234,8 +256,10 @@ class Engine:
         if current is None or current["state"] != thread["state"]:
             self._failures.pop(thread["id"], None)  # it moved on before failing
             return
-        if thread["state"] in {"queued", "awaiting-ci"} and self._transient(exc):
+        if (thread["state"] in {"queued", "awaiting-ci"} and self._transient(exc)
+                or thread["state"] == "publishing" and self._network(exc)):
             # A network blip or Gitea restart: note it, but never count toward giving up.
+            # A publishing thread keeps the agent's work until Gitea is back.
             self.store.set_state(thread["id"], thread["state"], detail)
             return
         count, first_at = self._failures.get(thread["id"], (0, self.clock()))
@@ -690,6 +714,8 @@ class Engine:
                     candidate = recovery.inspect_trusted(candidate.workspace)
                 rejected = bool(candidate and candidate.changed and recovery.publication_rejected(candidate))
             except Exception as exc:  # noqa: BLE001 - an unimportable candidate is a failed attempt
+                if self._network(exc):
+                    raise  # the clone from Gitea failed: step() keeps the thread waiting
                 return self._fail_attempt(thread, attempt,
                                           f"the candidate could not be imported: {self._clean(exc, 300)}")
             if not candidate or not candidate.changed:
