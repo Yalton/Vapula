@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS beads (
 CREATE INDEX IF NOT EXISTS events_thread ON events (thread_id, seq);
 """
 ATTEMPT_FIELDS = {"container", "endpoint", "key", "conversation", "starting_sha", "stage",
-                  "commit_sha", "status", "detail", "finished_at"}
+                  "commit_sha", "status", "detail", "finished_at", "runtime"}
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq"}
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 MIGRATIONS = {
@@ -237,6 +237,11 @@ class Store:
         return bool(self._rows("SELECT 1 FROM attempts WHERE thread_id = ? AND stage IN ('pushed', 'pr')"
                                " LIMIT 1", (thread_id,)))
 
+    def has_rejected_push(self, thread_id):
+        """True once any attempt's push found main moved on: main holds work it did not make."""
+        return bool(self._rows("SELECT 1 FROM attempts WHERE thread_id = ? AND stage = 'push-rejected'"
+                               " LIMIT 1", (thread_id,)))
+
     def update_attempt(self, attempt_id, **fields):
         unknown = set(fields) - ATTEMPT_FIELDS
         if unknown:
@@ -250,6 +255,11 @@ class Store:
     def live_containers(self):
         return {r["container"] for r in self._rows(
             "SELECT container FROM attempts WHERE finished_at IS NULL AND container != ''")}
+
+    def finished_containers(self):
+        """Containers this store started for attempts that are over; any still running is ours to stop."""
+        return {r["container"] for r in self._rows(
+            "SELECT container FROM attempts WHERE finished_at IS NOT NULL AND container != ''")} - self.live_containers()
 
     def add_message(self, thread_id, text):
         with closing(self._connect()) as db, db:

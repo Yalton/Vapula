@@ -108,6 +108,15 @@ class ServerTests(unittest.TestCase):
                 self.assertIn("repository", body["error"])
         self.assertEqual(self.store.open_direct(), [])
 
+    def test_non_string_instruction_is_400(self):
+        for instruction in (None, 7, True, ["do X"], {"text": "do X"}):
+            with self.subTest(instruction=instruction):
+                status, body = self.json("POST", "/api/contacts/local/threads",
+                                         {"repo": "o/r", "instruction": instruction})
+                self.assertEqual(status, 400)
+                self.assertIn("instruction", body["error"])
+        self.assertEqual(self.store.open_direct(), [])
+
     def test_create_rejects_bad_requests(self):
         cases = [("/api/contacts/frontier/threads", {"repo": "o/r", "instruction": "x"}, 403),
                  ("/api/contacts/local/threads", {"repo": "o/r", "instruction": ""}, 400),
