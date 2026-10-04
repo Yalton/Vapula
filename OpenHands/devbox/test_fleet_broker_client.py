@@ -38,6 +38,10 @@ class ClientTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_usage_reports_running_workers(self):
+        broker_client.register(WORKER, "claude", 10, 60)
+        self.assertEqual(broker_client.usage()[WORKER]["input_tokens"], 0)
+
     def test_register_revoke_status_round_trip(self):
         token = broker_client.register(WORKER, "claude", 10, 60)
         self.assertEqual(self.table.check(token).worker, WORKER)

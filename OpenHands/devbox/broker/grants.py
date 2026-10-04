@@ -160,6 +160,13 @@ class GrantTable:
                 "input_tokens": grant.input_tokens, "output_tokens": grant.output_tokens,
                 "requests": grant.requests, "denied": grant.denied}
 
+    def live(self) -> dict[str, dict]:
+        """Every live grant's usage so far, by worker (read-only)."""
+        with self._lock:
+            return {grant.worker: {**self.usage(grant), "budget": grant.budget,
+                                   "active": grant.active}
+                    for grant in self._by_digest.values()}
+
     def revoke(self, worker, wait: float | None = None) -> dict:
         """Kill a worker's token and return its usage record.
 
