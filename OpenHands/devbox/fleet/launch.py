@@ -26,6 +26,8 @@ LLM_BASE_URL = "http://172.17.0.1:8787/v1"
 # The local tier runs OpenCode over ACP: on a real multi-file Allstotle issue
 # (#4) the 2026-10-03 spike gave OpenCode 3/3 against CodeAct 1/3.
 OPENCODE_MODEL = "fleet/nemotron-lightning:128k"
+# ChatGPT-plan accounts reject the older *-codex models (probe, 2026-09-23).
+CODEX_MODEL = "gpt-5.6-terra"
 
 
 def agent_settings(tier, used=None):
@@ -45,9 +47,8 @@ def agent_settings(tier, used=None):
                 "acp_model": "opus", "acp_prompt_timeout": 1800.0,
                 "acp_startup_timeout": 90.0}
     if tier == "codex":
-        # ChatGPT-plan accounts reject the older *-codex models (probe, 2026-09-23).
         return {"agent_kind": "acp", "acp_server": "codex", "acp_command": ["codex-acp"],
-                "acp_model": "gpt-5.6-terra", "acp_prompt_timeout": 1800.0,
+                "acp_model": CODEX_MODEL, "acp_prompt_timeout": 1800.0,
                 "acp_startup_timeout": 90.0}
     return {"agent_kind": "acp", "acp_server": "opencode", "acp_command": ["opencode", "acp"],
             "acp_model": OPENCODE_MODEL, "acp_prompt_timeout": 1800.0,
@@ -65,13 +66,14 @@ def worker_payload(prompt, tier, used, max_iterations):
     }
 
 
-def local_runtime():
-    """The local tier's runtime: OpenCode served directly, or OpenCode behind agent-server.
+def opencode_tiers():
+    """Tiers whose workers serve OpenCode directly instead of behind agent-server.
 
-    Read per call so one process (the scanner, through its unit) can switch
-    without affecting another that shares this module (the messenger).
+    "local" covers every non-subscription tier. Read per call so one process
+    (the scanner, through its unit) can switch without affecting another that
+    shares this module (the messenger).
     """
-    return os.environ.get("FLEET_LOCAL_RUNTIME", isolation.AGENT_SERVER)
+    return {tier.strip() for tier in os.environ.get("FLEET_OPENCODE_TIERS", "").split(",") if tier.strip()}
 
 
 def start(workdir, prompt, tier, *, used, max_iterations, settings, name,
@@ -83,7 +85,7 @@ def start(workdir, prompt, tier, *, used, max_iterations, settings, name,
             on_worker(name)
         if on_launch:
             on_launch()
-        if local_runtime() == isolation.OPENCODE:
+        if "local" in opencode_tiers():
             from fleet import opencode_worker  # Needs httpx; agent-server launches do not.
             return opencode_worker.start(workdir, prompt, name=name), ""
         return isolation.start_worker(workdir, body, name=name), ""
@@ -94,8 +96,12 @@ def start(workdir, prompt, tier, *, used, max_iterations, settings, name,
             on_worker(name)
         if on_launch:
             on_launch()
-        worker = isolation.start_worker(workdir, body, name=name,
-                                        env=broker_client.worker_env(tier, token))
+        if tier in opencode_tiers():
+            from fleet import opencode_worker
+            worker = opencode_worker.start(workdir, prompt, name=name, provider=tier, token=token)
+        else:
+            worker = isolation.start_worker(workdir, body, name=name,
+                                            env=broker_client.worker_env(tier, token))
     except BaseException as exc:
         try:
             broker_client.revoke(name)
