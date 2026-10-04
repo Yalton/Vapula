@@ -23,7 +23,7 @@ import time
 import urllib.error
 import urllib.request
 
-from fleet import isolation
+from fleet import broker_client, isolation, launch, usage
 from fleet.harness_contract import stable_event_id
 from fleet.opencode_config import local_model_config
 from fleet.opencode_docker import start_opencode_worker
@@ -40,27 +40,47 @@ START_GRACE_SECONDS = 180
 REQUEST_TIMEOUT = 15
 
 
-def config() -> str:
-    return local_model_config(
+def config(provider: str = "local", token: str | None = None) -> tuple[str, dict]:
+    """OPENCODE_CONFIG_CONTENT and the prompt's model for one tier.
+
+    Codex reaches the subscription only through the broker: the grant token is
+    its API key, and the broker swaps in the real credential on the host. The
+    title model is pinned to the same model, which the broker allows.
+    """
+    if provider == "codex":
+        if not token:
+            raise ValueError("a codex worker needs a broker grant")
+        model = f"openai/{launch.CODEX_MODEL}"
+        content = json.dumps({
+            "model": model, "small_model": model,
+            "provider": {"openai": {"options": {"baseURL": f"{broker_client.BROKER_URL}/v1",
+                                                "apiKey": token}}},
+        })
+        return content, {"providerID": "openai", "modelID": launch.CODEX_MODEL}
+    if provider in usage.PROVIDERS:
+        raise ValueError(f"no OpenCode configuration for {provider}")
+    content = local_model_config(
         MODEL, BASE_URL, context_tokens=131072, output_tokens=16384,
         api_key="headroom-local" if "8787" in BASE_URL else None,
     )
+    return content, {"providerID": "fleet", "modelID": MODEL}
 
 
-def start(workspace: str | Path, prompt: str, *, name: str) -> isolation.Worker:
+def start(workspace: str | Path, prompt: str, *, name: str, provider: str = "local",
+          token: str | None = None) -> isolation.Worker:
     """Start the worker and submit *prompt*; return once OpenCode has accepted it."""
-    return asyncio.run(_start(workspace, prompt, name))
+    return asyncio.run(_start(workspace, prompt, name, *config(provider, token)))
 
 
-async def _start(workspace, prompt, name):
-    worker = await start_opencode_worker(workspace, config(), name=name, health_timeout=45)
+async def _start(workspace, prompt, name, content, model):
+    worker = await start_opencode_worker(workspace, content, name=name, health_timeout=45)
     client = worker.client()
     try:
         session = await client.create_session()
         await client.post_prompt(session, {
             "messageID": OpenCodeIdentifier.ascending("message"),
             "parts": [{"type": "text", "text": prompt}],
-            "model": {"providerID": "fleet", "modelID": MODEL},
+            "model": model,
         })
         return isolation.Worker(worker.container, worker.endpoint, worker.password, session,
                                 isolation.OPENCODE)
