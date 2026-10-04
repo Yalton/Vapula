@@ -143,6 +143,14 @@ class IsolationTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             isolation.container_state("fleet-direct-1")
 
+    @patch("fleet.isolation.subprocess.run")
+    def test_stop_worker_removes_anonymous_volumes_with_the_container(self, run):
+        run.side_effect = [subprocess.CompletedProcess([], 0, "", ""),
+                           subprocess.CompletedProcess([], 1, "", "Error: No such object: c")]
+        isolation.stop_worker("fleet-worker-1")
+        self.assertEqual(run.call_args_list[0].args[0],
+                         [isolation.DOCKER, "rm", "--force", "--volumes", "fleet-worker-1"])
+
     def test_new_worker_names_match_the_broker_pattern(self):
         self.assertRegex(isolation.new_worker_name(), r"^fleet-worker-[0-9a-f]{16}$")
 

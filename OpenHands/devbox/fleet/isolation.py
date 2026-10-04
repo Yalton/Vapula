@@ -298,8 +298,12 @@ def running_workers() -> set[str]:
 
 
 def stop_worker(container: str) -> None:
-    """Prove the exact worker container is gone before its claim may be reused."""
-    subprocess.run([DOCKER, "rm", "--force", container],
+    """Prove the exact worker container is gone before its claim may be reused.
+
+    --volumes also removes the anonymous volumes the image declares, which
+    would otherwise outlive every worker on the host.
+    """
+    subprocess.run([DOCKER, "rm", "--force", "--volumes", container],
                    text=True, capture_output=True, check=False, timeout=20)
     deadline = time.monotonic() + 10
     while True:

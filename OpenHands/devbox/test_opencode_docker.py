@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from fleet import isolation
 from fleet.opencode_config import local_model_config
-from fleet.opencode_docker import OpenCodeDockerWorker, OpenCodeCleanupUnconfirmed, _docker_command, start_opencode_worker
+from fleet.opencode_docker import OpenCodeDockerWorker, OpenCodeCleanupUnconfirmed, _docker_command, _remove_container, start_opencode_worker
 
 
 @unittest.skipUnless(
@@ -77,6 +77,19 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     await asyncio.to_thread(_docker_command, ["run"], 0.2)
                 self.assertLess(time.monotonic() - start, 2)
+
+    def test_removal_also_removes_anonymous_volumes(self):
+        calls = []
+
+        def command(args, _timeout):
+            calls.append(args)
+            if args[0] == "inspect":
+                raise subprocess.CalledProcessError(1, args, stderr="No such container")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with patch("fleet.opencode_docker._docker_command", side_effect=command):
+            _remove_container("fleet-direct-1")
+        self.assertEqual(calls[0], ["rm", "--force", "--volumes", "fleet-direct-1"])
 
     async def test_timed_out_launch_reports_unconfirmed_cleanup(self):
         def command(args, _timeout):

@@ -56,7 +56,7 @@ def _remove_container(name: str, timeout: float = 12) -> None:
     """Try removal and verify absence within one cleanup deadline."""
     deadline = time.monotonic() + timeout
     try:
-        _docker_command(["rm", "--force", name], min(6, deadline - time.monotonic()))
+        _docker_command(["rm", "--force", "--volumes", name], min(6, deadline - time.monotonic()))
     except (OSError, subprocess.SubprocessError):
         pass  # Inspect determines whether removal succeeded despite its reply.
     while time.monotonic() < deadline:
