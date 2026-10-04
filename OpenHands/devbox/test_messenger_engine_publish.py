@@ -33,7 +33,8 @@ class PublishTests(unittest.TestCase):
         self.tid = self.store.create_direct("local", "o/r", "add flag")
         self.aid = self.store.new_attempt(self.tid, f"direct/{self.tid}", str(self.root / "w"), "local")
         self.store.update_attempt(self.aid, container="fleet-direct-a", endpoint="http://e", key="k",
-                                  conversation="c", starting_sha="sha0", stage="launched")
+                                  conversation="c", starting_sha="sha0", stage="launched",
+                                  runtime="opencode-worker")
         self.store.set_state(self.tid, "running")
         self.trusted = self.root / "w-controller"
         self.trusted.mkdir()
@@ -50,15 +51,12 @@ class PublishTests(unittest.TestCase):
     def stage(self):
         subprocess.run(["git", "-C", str(self.trusted), "add", "-A"], check=True)
 
-    def finish(self, *, status="FINISHED", candidate="changed", verified=True, docker=None):
+    def finish(self, *, status="FINISHED", candidate="changed", verified=True):
         if candidate == "changed":
             (self.trusted / "change.txt").write_text("new\n")  # the worker's real change
             self.stage()
         cand = None if candidate is None else Candidate(self.trusted, "head", candidate == "changed", "")
-        api = ({"side_effect": OSError("connection refused")} if status is None
-               else {"return_value": status})
-        with patch("fleet.isolation.worker_status", **api), \
-             patch("fleet.isolation.container_state", return_value=docker), \
+        with patch("fleet.isolation.terminal_status", return_value=status), \
              patch("fleet.isolation.reclaim_candidate"), \
              patch("fleet.launch.stop_and_revoke") as stop, \
              patch("fleet.recovery.import_candidate", return_value=cand), \
@@ -74,7 +72,7 @@ class PublishTests(unittest.TestCase):
         return stop, commit, push
 
     def test_still_running_worker_is_left_alone(self):
-        with patch("fleet.isolation.worker_status", return_value="running"), \
+        with patch("fleet.isolation.terminal_status", return_value=None), \
              patch("fleet.launch.stop_and_revoke") as stop:
             self.eng.step(self.store.thread(self.tid))
         stop.assert_not_called()
@@ -115,7 +113,7 @@ class PublishTests(unittest.TestCase):
     def test_assumptions_only_change_is_no_change(self):
         (self.trusted / ".fleet-assumptions.md").write_text("Nothing to do.\n")
         self.stage()  # inspect_trusted leaves the candidate staged
-        with patch("fleet.isolation.worker_status", return_value="FINISHED"), \
+        with patch("fleet.isolation.terminal_status", return_value="FINISHED"), \
              patch("fleet.isolation.reclaim_candidate"), patch("fleet.launch.stop_and_revoke"), \
              patch("fleet.recovery.import_candidate",
                    return_value=Candidate(self.trusted, self.sha0, True, "")), \
@@ -222,7 +220,7 @@ class PublishTests(unittest.TestCase):
         self.store.add_events(self.tid, [{"id": "e-first", "timestamp": "2026-10-02T00:00:01"}])
         with patch("messenger.worker_events.fetch_events",
                    side_effect=lambda w, since: order.append(("fetch", w.container, since)) or events), \
-             patch("fleet.isolation.worker_status", return_value="FINISHED"), \
+             patch("fleet.isolation.terminal_status", return_value="FINISHED"), \
              patch("fleet.isolation.reclaim_candidate"), \
              patch("fleet.launch.stop_and_revoke", side_effect=lambda c: order.append(("stop", c))):
             self.eng.step(self.store.thread(self.tid))
@@ -233,28 +231,29 @@ class PublishTests(unittest.TestCase):
 
     def test_final_event_fetch_failure_never_blocks_the_stop(self):
         with patch("messenger.worker_events.fetch_events", side_effect=RuntimeError("worker API -> 500")), \
-             patch("fleet.isolation.worker_status", return_value="FINISHED"), \
+             patch("fleet.isolation.terminal_status", return_value="FINISHED"), \
              patch("fleet.isolation.reclaim_candidate"), \
              patch("fleet.launch.stop_and_revoke") as stop:
             self.eng.step(self.store.thread(self.tid))
         stop.assert_called_once_with("fleet-direct-a")
         self.assertEqual(self.store.thread(self.tid)["state"], "publishing")
 
-    def test_a_worker_gone_after_a_restart_is_finalized_like_a_finished_one(self):
-        for docker in ("", "exited"):
-            with self.subTest(docker=docker):
-                self.setUp()
-                stop, commit, push = self.finish(status=None, docker=docker)
-                stop.assert_called_once_with("fleet-direct-a")
-                commit.assert_called_once()
-                attempt = self.store.current_attempt(self.tid)
-                self.assertEqual(attempt["status"], engine.GONE)
-                self.assertEqual(self.store.thread(self.tid)["state"], "awaiting-ci")
-
-    def test_an_unreachable_api_with_a_running_container_keeps_waiting(self):
-        stop, commit, _ = self.finish(status=None, docker="running")
-        stop.assert_not_called()
-        self.assertEqual(self.store.thread(self.tid)["state"], "running")
+    def test_a_legacy_agent_server_attempt_fails_and_is_never_published(self):
+        # Attempts recorded before the runtime column hold the store default
+        # "openhands": no image runs that server any more, so the attempt
+        # reads as ERROR, its worker is stopped, and nothing is published.
+        self.store.update_attempt(self.aid, runtime="openhands")
+        with patch("fleet.isolation.subprocess.run", side_effect=AssertionError("no docker call")), \
+             patch("fleet.isolation.reclaim_candidate"), \
+             patch("fleet.launch.stop_and_revoke") as stop, \
+             patch("fleet.recovery.import_candidate") as imp, \
+             patch("fleet.recovery.push") as push:
+            self.eng.step(self.store.thread(self.tid))
+        stop.assert_called_once_with("fleet-direct-a")
+        imp.assert_not_called()
+        push.assert_not_called()
+        self.assertEqual(self.store.current_attempt(self.tid)["status"], "ERROR")
+        self.assertIn("ended ERROR", self.store.thread(self.tid)["reason"])
 
     def test_a_status_the_api_reports_as_failed_still_fails_the_attempt(self):
         for status in ("STOPPED", "PAUSED", "FAILED"):
@@ -332,7 +331,7 @@ class PublishTests(unittest.TestCase):
 
     def test_stop_failure_blocks_import_and_keeps_running(self):
         from fleet.launch import StopFailed
-        with patch("fleet.isolation.worker_status", return_value="FINISHED"), \
+        with patch("fleet.isolation.terminal_status", return_value="FINISHED"), \
              patch("fleet.isolation.reclaim_candidate") as reclaim, \
              patch("fleet.launch.stop_and_revoke", side_effect=StopFailed("cannot prove stopped")), \
              patch("fleet.recovery.import_candidate") as imp:

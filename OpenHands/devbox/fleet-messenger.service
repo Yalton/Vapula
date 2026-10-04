@@ -15,12 +15,6 @@ Environment=FLEET_MESSENGER_PORT=8800
 Environment=FLEET_MESSENGER_BEADS_DIR=%h/agent-fleet/beads/messenger
 Environment=BD_BIN=%h/.local/bin/bd
 Environment=FLEET_GITEA_TOKEN_FILE=%h/.config/agent-fleet/messenger-gitea-token
-# Direct tasks and planners launched through fleet/launch.py run on the same
-# runtimes as scanner workers, never openhands-agent-server: OpenCode for
-# local (planners) and codex, the Claude Code CLI for claude. Local direct
-# tasks keep Messenger's in-process OpenCode runtime.
-Environment=FLEET_OPENCODE_TIERS=local,codex
-Environment=FLEET_CLAUDE_RUNTIME=claude-code
 EnvironmentFile=-%h/.config/agent-fleet/worker-image.env
 ExecStart=%h/agent-fleet/messenger-venv/bin/python -u -m messenger
 # No ProtectSystem=/PrivateTmp= here (lads-djn): in a user unit they imply a

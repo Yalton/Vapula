@@ -1,0 +1,67 @@
+"""The deployment smoke for the worker image."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fleet import image_smoke, isolation
+
+
+class ImageSmokeTests(unittest.TestCase):
+    def test_the_smoke_runs_under_the_production_hardening_with_no_network(self):
+        args = image_smoke.command("fleet-image-smoke-x", Path("/tmp/w"))
+        self.assertEqual(args[:len(isolation._hardening_args("fleet-image-smoke-x", Path("/tmp/w"),
+                                                             network="none", detached=False))],
+                         isolation._hardening_args("fleet-image-smoke-x", Path("/tmp/w"),
+                                                   network="none", detached=False))
+        self.assertEqual(args[args.index("--user") + 1], "10001:1000")
+        self.assertEqual(args[args.index("--network") + 1], "none")
+        self.assertIn("--rm", args)
+        self.assertEqual(args[-5:], ["--entrypoint", "/bin/sh", isolation.IMAGE, "-c", image_smoke.SCRIPT])
+
+    def test_the_smoke_checks_both_agents_and_the_verifier_toolchain(self):
+        for check in ("opencode --version", "claude --version", "python3 --version",
+                      "python -m pytest --version", "git --version", "rg --version",
+                      'test "$(id -u)" = 10001', "/workspace/.fleet-image-smoke",
+                      '"$HOME/.fleet-image-smoke"'):
+            self.assertIn(check, image_smoke.SCRIPT)
+        self.assertTrue(image_smoke.SCRIPT.startswith("set -eu"))
+        self.assertNotIn("agent-server", image_smoke.SCRIPT)
+
+    def test_success_prints_the_versions_and_removes_the_container(self):
+        result = subprocess.CompletedProcess([], 0, "opencode 1.18.29\nclaude 2.1.289\n", "")
+        with patch.object(isolation, "_run", return_value=result) as run, \
+                patch.object(isolation, "stop_worker") as stop, \
+                patch("builtins.print") as printed:
+            image_smoke.main()
+        name = run.call_args.args[0][run.call_args.args[0].index("--name") + 1]
+        stop.assert_called_once_with(name)
+        self.assertIn("opencode 1.18.29; claude 2.1.289", printed.call_args.args[0])
+
+    def test_a_failed_check_fails_the_deploy_with_its_output(self):
+        error = subprocess.CalledProcessError(127, ["docker"], output="", stderr="claude: not found")
+        with patch.object(isolation, "_run", side_effect=error), \
+                patch.object(isolation, "stop_worker") as stop, \
+                patch("builtins.print") as printed:
+            with self.assertRaises(SystemExit) as raised:
+                image_smoke.main()
+        self.assertEqual(str(raised.exception), "worker image smoke failed")
+        self.assertIn("claude: not found", printed.call_args.args[0])
+        stop.assert_called_once()
+
+    def test_a_hung_container_fails_and_is_removed(self):
+        with patch.object(isolation, "_run", side_effect=subprocess.TimeoutExpired(["docker"], 180)) as run, \
+                patch.object(isolation, "stop_worker") as stop, patch("builtins.print"):
+            with self.assertRaises(SystemExit):
+                image_smoke.main()
+        self.assertEqual(run.call_args.kwargs["timeout"], image_smoke.TIMEOUT_SECONDS)
+        stop.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

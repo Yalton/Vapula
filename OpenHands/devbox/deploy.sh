@@ -91,7 +91,7 @@ done
 ssh "$HOST" "sudo python3 -m py_compile ${remote_files}"
 
 # Workers get their own bridge with inter-container traffic disabled, so one
-# worker can never reach another's agent server. Created idempotently before
+# worker can never reach another's server. Created idempotently before
 # the image build, and so before the scan timer can launch a worker on it.
 ssh "$HOST" "docker network inspect fleet-workers >/dev/null 2>&1 \
   || docker network create --driver bridge -o com.docker.network.bridge.enable_icc=false fleet-workers"

@@ -1,20 +1,19 @@
 """Read worker conversation events into the messenger, and send user messages.
 
-Each worker runtime is read through its own interface: agent-server REST,
-the OpenCode server, or Docker logs for Claude Code. Each poll asks for
-events at or after the newest cached timestamp; the store drops duplicates by
-event id, so the overlap at that timestamp is harmless.
+Each worker runtime is read through its own interface: the OpenCode server,
+or Docker logs for Claude Code. A LEGACY (agent-server) worker has nothing to
+read and takes no messages. Each poll asks for events at or after the newest
+cached timestamp; the store drops duplicates by event id, so the overlap at
+that timestamp is harmless.
 """
 
 from __future__ import annotations
 
 import sys
-from urllib.parse import urlencode
 
 from fleet import isolation
 
 REQUEST_TIMEOUT = 4
-PAGE_LIMIT = 50
 
 
 def fetch_events(worker, since):
@@ -25,23 +24,7 @@ def fetch_events(worker, since):
     if worker.runtime == isolation.CLAUDE_CODE:
         from fleet import claude_worker
         return claude_worker.fetch_events(worker, since, timeout=REQUEST_TIMEOUT)
-    items, page = [], None
-    for _ in range(PAGE_LIMIT):
-        query = {"limit": 100, "sort_order": "TIMESTAMP"}
-        if since:
-            query["timestamp__gte"] = since
-        if page:
-            query["page_id"] = page
-        result = isolation._request(worker.endpoint, worker.key,
-                                    f"/api/conversations/{worker.conversation}/events/search?{urlencode(query)}",
-                                    timeout=REQUEST_TIMEOUT)
-        if not isinstance(result, dict):
-            raise ValueError("worker events response is not an object")
-        items.extend(item for item in result.get("items") or [] if isinstance(item, dict))
-        page = result.get("next_page_id")
-        if not page:
-            break
-    return items
+    return []
 
 
 def send_message(worker, text, *, provider="local"):
@@ -57,15 +40,7 @@ def send_message(worker, text, *, provider="local"):
         return
     if worker.runtime == isolation.CLAUDE_CODE:
         raise RuntimeError("a Claude Code worker cannot take a message mid-turn")
-    payload = {"role": "user", "content": [{"type": "text", "text": text}], "run": True}
-    try:
-        isolation._request(worker.endpoint, worker.key,
-                           f"/api/conversations/{worker.conversation}/events", "POST", payload)
-    except RuntimeError as exc:
-        # 429: the server saved the message but its run capacity is full; it
-        # will pick the message up. Resending would duplicate it.
-        if "429" not in str(exc):
-            raise
+    raise RuntimeError(f"a {worker.runtime} worker cannot take a message")
 
 
 def poll_once(store, live, *, series_by_thread=None):

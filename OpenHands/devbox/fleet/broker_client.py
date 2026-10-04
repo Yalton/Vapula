@@ -66,9 +66,11 @@ def status() -> dict:
 
 
 def worker_env(provider: str, token: str) -> dict[str, str]:
-    """The only credential-related environment a frontier worker receives."""
-    if provider == "claude":
-        return {"ANTHROPIC_BASE_URL": BROKER_URL, "ANTHROPIC_AUTH_TOKEN": token}
-    # Codex ignores OPENAI_BASE_URL itself; the OpenHands SDK converts it into a
-    # custom CODEX_CONFIG model provider for codex-acp.
-    return {"OPENAI_BASE_URL": f"{BROKER_URL}/v1", "OPENAI_API_KEY": token, "CODEX_API_KEY": token}
+    """The only credential-related environment a Claude Code worker receives.
+
+    Codex workers get the grant inside their OpenCode configuration instead
+    (opencode_worker.config).
+    """
+    if provider != "claude":
+        raise ValueError(f"no worker environment for {provider}")
+    return {"ANTHROPIC_BASE_URL": BROKER_URL, "ANTHROPIC_AUTH_TOKEN": token}

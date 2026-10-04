@@ -32,7 +32,7 @@ def sync(store):
         if not entry.get("stopped_at"):
             live.append((thread_id, isolation.Worker(entry["container"], entry["endpoint"],
                                                      entry["key"], entry["conversation"],
-                                                     entry.get("runtime") or isolation.AGENT_SERVER), 0))
+                                                     entry.get("runtime") or isolation.LEGACY), 0))
     return live
 
 
