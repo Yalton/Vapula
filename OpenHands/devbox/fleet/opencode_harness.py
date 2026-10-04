@@ -2,6 +2,9 @@
 
 Adapted from background-agents' opencode_stream.py at commit
 1fdbd907c03fa6e9531f1896b8eb242ddef5fe25 (MIT). See OPEN_INSPECT_LICENSE.txt.
+The context-overflow handling follows its _on_session_error and
+_unrecovered_overflow_events (packages/sandbox-runtime/src/sandbox_runtime/
+harness/opencode_stream.py).
 """
 
 from __future__ import annotations
@@ -21,6 +24,24 @@ from fleet.opencode_attribution import (
 from fleet.opencode_client import OpenCodeClient
 from fleet.opencode_event_size import truncate_tool_call
 from fleet.opencode_identifier import OpenCodeIdentifier
+
+CONTEXT_OVERFLOW_ERROR = "ContextOverflowError"
+
+
+def is_context_overflow(error: object) -> bool:
+    """OpenCode's NamedError for a request the model's context could not hold."""
+    return isinstance(error, dict) and error.get("name") == CONTEXT_OVERFLOW_ERROR
+
+
+def error_message(error: object) -> str | None:
+    """The message of an OpenCode NamedError ({"name", "data": {"message"}}), or the error as text."""
+    if isinstance(error, dict):
+        data = error.get("data")
+        if isinstance(data, dict) and data.get("message"):
+            return str(data["message"])
+        message = error.get("message") or error.get("name")
+        return str(message) if message else None
+    return str(error) if error else None
 
 
 def part_activity(part: dict[str, Any], message_id: str,
@@ -113,6 +134,8 @@ class OpenCodeEventTranslator:
         self.pending: dict[str, list[dict[str, Any]]] = {}
         self.seen: set[str] = set()
         self.error: str | None = None
+        # A swallowed context overflow, cleared once its compaction lands.
+        self.pending_overflow: str | None = None
 
     def feed(self, event: dict[str, Any], *, cancelled: bool = False) -> tuple[list[tuple[str, dict[str, Any]]], bool]:
         kind = event.get("type")
@@ -178,9 +201,16 @@ class OpenCodeEventTranslator:
             return output, False
         if kind == "session.compacted":
             self.attribution.mark_compacted()
+            self.pending_overflow = None
             return self._unique("compacted:" + self.session_id, {"type": "compaction", "messageId": self.message_id}), False
         if kind == "session.error":
             error = props.get("error")
+            if is_context_overflow(error):
+                # With automatic compaction on (OpenCode's default), this
+                # announces recovery: session.compacted and more work follow.
+                # Kept so an idle that never compacted still fails the turn.
+                self.pending_overflow = error_message(error) or "Context overflow"
+                return [], False
             self.error = str(error) if error else "OpenCode session error"
             return self._unique("session-error:" + self.error, {"type": "error", "error": self.error}), True
         if kind == "session.idle" or (kind == "session.status" and isinstance(props.get("status"), dict) and props["status"].get("type") == "idle"):
@@ -190,6 +220,7 @@ class OpenCodeEventTranslator:
                 # Children whose task never named them still show, untagged.
                 for activity in self.children.flush():
                     output.extend(self._pending_child(activity))
+                output.extend(self._unrecovered_overflow())
             return output, done
         return [], False
 
@@ -213,6 +244,8 @@ class OpenCodeEventTranslator:
             self._buffer(message_id, part)
             return []
         if kind == "session.error":
+            if is_context_overflow(props.get("error")):
+                return []  # The child compacts and carries on, as the parent does.
             # The parent carries on after a failed sub-task; show it, never fail the turn.
             error = str(props.get("error") or "Sub-task error")
             task_call_id = self.children.task_for_activity(child)
@@ -221,6 +254,13 @@ class OpenCodeEventTranslator:
                 return []
             return self._child_error(child, error, task_call_id)
         return []
+
+    def _unrecovered_overflow(self) -> list[tuple[str, dict[str, Any]]]:
+        """The swallowed overflow as the turn's error when its compaction never came."""
+        if self.pending_overflow is None or self.error is not None:
+            return []
+        self.error = self.pending_overflow
+        return self._unique("session-error:" + self.error, {"type": "error", "error": self.error})
 
     def _child_part(self, part: dict[str, Any], child: str) -> list[tuple[str, dict[str, Any]]]:
         task_call_id = self.children.task_for_message(str(part.get("messageID")))

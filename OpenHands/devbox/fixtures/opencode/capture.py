@@ -11,7 +11,8 @@ from fleet.opencode_docker import start_opencode_worker
 from fleet.opencode_identifier import OpenCodeIdentifier
 
 MODEL = "nemotron-lightning:128k"
-BASE = "http://172.17.0.1:8787/v1"
+# CAPTURE_BASE_URL points a capture at another proxy (e.g. one that injects a provider error).
+BASE = os.environ.get("CAPTURE_BASE_URL", "http://172.17.0.1:8787/v1")
 
 
 async def main():

@@ -88,6 +88,71 @@ class CompactionFixtureTests(unittest.TestCase):
         self.assertEqual(len({e["id"] for e in events}), len(events))
 
 
+OVERFLOW_MESSAGE = "This model's maximum context length is 20000 tokens"
+
+
+class OverflowFixtureTests(unittest.TestCase):
+    """A ContextOverflowError session.error announces auto-compaction, not a failed turn."""
+
+    def setUp(self):
+        self.folder, self.meta, self.events = load("overflow")
+        self.overflow = next(i for i, e in enumerate(self.events) if e["type"] == "session.error")
+        self.compacted = next(i for i, e in enumerate(self.events) if e["type"] == "session.compacted")
+
+    def test_the_capture_overflows_before_compacting(self):
+        error = self.events[self.overflow]["properties"]["error"]
+        self.assertEqual(error["name"], "ContextOverflowError")
+        self.assertLess(self.overflow, self.compacted)
+
+    def test_an_overflow_that_compaction_recovers_does_not_fail_the_turn(self):
+        translator, activities, finished_at = replay(self.meta, self.events)
+        self.assertIsNone(translator.error)
+        self.assertFalse([a for a in activities if a["type"] == "error"])
+        self.assertEqual(finished_at, len(self.events) - 1)  # Not at the overflow.
+        text = "".join(a["content"] for a in activities if a["type"] == "token")
+        self.assertNotIn("## Objective", text)  # The compaction summary.
+        self.assertIn("The previous conversation was compacted", text)  # The answer after compaction.
+        self.assertIn({"type": "compaction", "messageId": "local_1"}, activities)
+
+    def test_an_overflow_without_compaction_fails_the_turn_at_idle(self):
+        events = self.events[:self.overflow + 1] + [
+            {"type": "session.status", "properties": {"sessionID": self.meta["session"], "status": {"type": "idle"}}}]
+        translator, activities, finished_at = replay(self.meta, events)
+        self.assertEqual(finished_at, len(events) - 1)
+        self.assertTrue(translator.error.startswith(OVERFLOW_MESSAGE))
+        self.assertEqual([a for a in activities if a["type"] == "error"],
+                         [{"type": "error", "error": translator.error}])
+
+    def test_an_error_after_an_overflow_is_reported_once(self):
+        failure = {"type": "session.error", "properties": {"sessionID": self.meta["session"], "error": "boom"}}
+        idle = {"type": "session.idle", "properties": {"sessionID": self.meta["session"]}}
+        events = self.events[:self.overflow + 1] + [failure, idle]
+        translator, activities, finished_at = replay(self.meta, events)
+        self.assertEqual(finished_at, len(events) - 2)
+        self.assertEqual(translator.error, "boom")
+        self.assertEqual([a["error"] for a in activities if a["type"] == "error"], ["boom"])
+
+    def test_a_child_overflow_is_ignored(self):
+        translator = OpenCodeEventTranslator("ses_1", "msg_user", "local_1")
+        translator.feed({"type": "session.created", "properties": {"info": {"id": "ses_child", "parentID": "ses_1"}}})
+        error = self.events[self.overflow]["properties"]["error"]
+        found, done = translator.feed({"type": "session.error", "properties": {"sessionID": "ses_child", "error": error}})
+        self.assertEqual((found, done), ([], False))
+        self.assertIsNone(translator.error)
+        self.assertEqual(translator.children.flush(), [])
+
+    def test_fetch_events_shows_no_error_for_a_recovered_overflow(self):
+        # OpenCode keeps the overflow off the assistant message when it auto-compacts.
+        messages = json.loads((self.folder / "messages.json").read_text())
+        worker = isolation.Worker("c", "http://x", "k", self.meta["session"], isolation.OPENCODE)
+        with patch.object(opencode_worker, "_request", return_value=messages):
+            events = opencode_worker.fetch_events(worker)
+        self.assertFalse([e for e in events if e["type"] == "error"])
+        self.assertEqual({e["messageId"] for e in events}, {self.meta["prompt_user_id"]})
+        self.assertIn("The previous conversation was compacted",
+                      "".join(e["content"] for e in events if e["type"] == "token"))
+
+
 class TaskFixtureTests(unittest.TestCase):
     def setUp(self):
         self.folder, self.meta, self.events = load("task-tool")
