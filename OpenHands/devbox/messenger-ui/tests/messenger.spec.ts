@@ -220,3 +220,24 @@ test("an empty repository field starts a new-repository thread", async ({ page }
   await page.getByRole("button", { name: "Start task" }).click();
   await expect(page.getByText("new repository").first()).toBeVisible();
 });
+
+test("controller alerts show in the agent rail, link their ticket, and can be dismissed", async ({ page }) => {
+  await signIn(page);
+  await expect(page.getByTestId("alert-count")).toHaveText("2");
+  await page.getByRole("button", { name: /Controller alerts/ }).click();
+  const panel = page.getByRole("dialog", { name: "Controller alerts" });
+  await expect(panel.getByTestId("alert")).toHaveCount(2);
+  await expect(panel.getByTestId("alert").first()).toContainText("seeded-alert");
+  await page.screenshot({ path: "test-results/alerts-panel.png" });
+  await panel.getByRole("button", { name: "Open yalt/agent-integration-lab#7" }).click();
+  await expect(panel).toHaveCount(0);
+  await expect(page.getByText("Ticket thread · discuss on the Gitea issue")).toBeVisible();
+  await page.getByRole("button", { name: /Controller alerts/ }).click();
+  await panel.getByTestId("alert").filter({ hasText: "seeded-alert" }).getByRole("button", { name: "Dismiss alert" }).click();
+  await expect(panel.getByTestId("alert")).toHaveCount(1);
+  await expect(page.getByTestId("alert-count")).toHaveText("1");
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByTestId("alert-count")).toHaveText("1");
+});

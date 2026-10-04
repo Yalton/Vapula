@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from fleet import view_registry
 from messenger import config, tickets
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
@@ -25,6 +26,7 @@ PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction
 COOKIE = "fm_session"
 MAX_BODY = 65536
 KEEPALIVE_SECONDS = 5
+TICKET_REF = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
 
 
 class RequestError(Exception):
@@ -102,6 +104,8 @@ class App:
             return self._json(400, {"error": "invalid JSON"})
         routes = [
             ("GET", r"/api/contacts", self._contacts),
+            ("GET", r"/api/alerts", self._alerts),
+            ("POST", r"/api/alerts/dismiss", self._dismiss_alert),
             ("GET", r"/api/contacts/([a-z0-9-]+)/threads", self._threads),
             ("POST", r"/api/contacts/([a-z0-9-]+)/threads", self._create),
             ("GET", r"/api/threads/([A-Za-z0-9_.-]+)", self._thread),
@@ -146,6 +150,34 @@ class App:
     def _contacts(self, payload=None, query=None):
         return self._json(200, [{"id": c.id, "name": c.name, "tier": c.tier, "provider": c.provider,
                                  "modes": list(c.modes)} for c in self.cfg.contacts])
+
+    def _alerts(self, payload=None, query=None):
+        """Controller alerts, newest first, each linked to its ticket thread when one is named."""
+        result = []
+        for alert in reversed(view_registry.alerts()):
+            item = {**alert, "repo": None, "issue": None, "thread": None, "contact": None}
+            match = TICKET_REF.search(alert["text"])
+            if match:
+                item["repo"], item["issue"] = match.group(1), int(match.group(2))
+                row = self.store.ticket_for(item["repo"], item["issue"])
+                if row is not None:
+                    item["thread"] = row["id"]
+                    item["contact"] = next((c.id for c in self.cfg.contacts
+                                            if row.get("tier") in tickets.ticket_tiers(c)), None)
+            result.append(item)
+        return self._json(200, result)
+
+    def _dismiss_alert(self, payload=None, query=None):
+        payload = payload if isinstance(payload, dict) else {}
+        if payload.get("all") is True:
+            view_registry.clear_alerts()
+            return self._json(200, {"ok": True})
+        text, at = payload.get("text"), payload.get("time")
+        if not isinstance(text, str) or not isinstance(at, str):
+            return self._json(400, {"error": "text and time must be strings"})
+        if not view_registry.dismiss_alert(text, at):
+            return self._json(404, {"error": "no such alert"})
+        return self._json(200, {"ok": True})
 
     def _threads(self, contact_id, payload=None, query=None):
         contact = self.cfg.contact(contact_id)

@@ -114,6 +114,16 @@ store.upsert_ticket("t-seeded", contact_tier="local", repo="yalt/agent-integrati
                     title="Seeded ticket", issue=7, container="fleet-worker-seeded",
                     started_at="2026-10-01T09:00:00Z", stopped_at="2026-10-01T09:30:00Z")
 
+# Controller alerts, one naming the seeded ticket so the UI can link it.
+os.environ["FLEET_VIEW_REGISTRY"] = str(root / "view" / "registry.json")
+os.environ["FLEET_BROKER_SOCKET"] = str(root / "no-broker.sock")  # test only: no broker
+from fleet import view_registry  # noqa: E402
+
+view_registry.alert_path().unlink(missing_ok=True)
+view_registry.record_alert("Could not publish yalt/agent-integration-lab#7: seeded-push-rejected",
+                           at="2026-10-01T09:40:00+00:00")
+view_registry.record_alert("Watchdog could not publish to Gitea (seeded-alert)", at="2026-10-01T09:45:00+00:00")
+
 os.environ.update({
     "FLEET_MESSENGER_CONFIG": str(root / "messenger.json"),
     "FLEET_MESSENGER_DB": str(root / "messenger.db"),

@@ -11,6 +11,7 @@ export type Bead = { seq: number; title: string; state: string; note: string };
 export type BeadPlan = { series: number; beads: Bead[] };
 export type OwnerMessage = { text: string; created_at: string; delivered: boolean };
 export type CachedEvent = { seq: number; series: number; bead_seq: number; origin?: "owner" | "controller"; event: { id: string; kind?: string; [k: string]: unknown } };
+export type Alert = { text: string; time: string; repo: string | null; issue: number | null; thread: string | null; contact: string | null };
 export type MessageResult = { ok: true; result: "delivered" | "queued" };
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
@@ -24,6 +25,10 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   login: (password: string) => call<{ ok: true }>("/login", { method: "POST", body: JSON.stringify({ password }) }),
   contacts: () => call<Contact[]>("/api/contacts"),
+  alerts: () => call<Alert[]>("/api/alerts"),
+  dismissAlert: (alert: Pick<Alert, "text" | "time">) =>
+    call<{ ok: true }>("/api/alerts/dismiss", { method: "POST", body: JSON.stringify({ text: alert.text, time: alert.time }) }),
+  dismissAllAlerts: () => call<{ ok: true }>("/api/alerts/dismiss", { method: "POST", body: JSON.stringify({ all: true }) }),
   threads: (contact: string) => call<Thread[]>(`/api/contacts/${contact}/threads`),
   thread: (id: string) => call<Thread>(`/api/threads/${id}`),
   events: (id: string, after = 0) => call<{ items: CachedEvent[]; next: number }>(`/api/threads/${id}/events?after=${after}`),

@@ -125,6 +125,12 @@ class Store:
         rows = self._rows("SELECT * FROM threads WHERE id = ?", (thread_id,))
         return rows[0] if rows else None
 
+    def ticket_for(self, repo, issue):
+        """The newest ticket thread for *repo*#*issue*, or None."""
+        rows = self._rows("SELECT * FROM threads WHERE kind = 'ticket' AND repo = ? AND issue = ?"
+                          " ORDER BY updated_at DESC, version DESC LIMIT 1", (repo, issue))
+        return rows[0] if rows else None
+
     def threads_for(self, contact_id, ticket_tiers):
         tiers = sorted(ticket_tiers)
         marks = ",".join("?" for _ in tiers) or "NULL"

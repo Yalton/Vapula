@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -12,6 +13,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
+from fleet import view_registry
 from messenger import config, server
 from messenger.config import Config, Contact
 from messenger.store import Store
@@ -324,6 +326,80 @@ class ServerTests(unittest.TestCase):
             for t in threads:
                 t.join()
         self.assertEqual(peak[0], 1)
+
+
+class AlertTests(unittest.TestCase):
+    """Controller alerts (fleet/view_registry) are shown and dismissed through the API."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        env = patch.dict(os.environ, {"FLEET_VIEW_REGISTRY": str(Path(self.dir.name) / "view" / "registry.json")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(self.dir.cleanup)
+        self.store = Store(Path(self.dir.name) / "m.db")
+        cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),
+                      Contact("frontier", "Frontier", "frontier", None, ("tickets",))),
+                     ("o/r",), config.hash_password("pw"), 2)
+        self.app = server.App(cfg, self.store, MagicMock(), wake=threading.Event(), ui_dir=None)
+        _, headers, _ = self.app.handle("POST", "/login", {"Content-Type": "application/json"},
+                                        json.dumps({"password": "pw"}).encode())
+        self.cookie = headers["Set-Cookie"].split(";")[0]
+
+    def json(self, method, path, body=None, headers=None, auth=True):
+        base = {"Content-Type": "application/json", **({"Cookie": self.cookie} if auth else {}), **(headers or {})}
+        status, _, payload = self.app.handle(method, path, base, json.dumps(body).encode() if body is not None else b"")
+        return status, json.loads(payload or b"null")
+
+    def test_alerts_require_login(self):
+        self.assertEqual(self.json("GET", "/api/alerts", auth=False)[0], 401)
+        self.assertEqual(self.json("POST", "/api/alerts/dismiss", {"all": True}, auth=False)[0], 401)
+
+    def test_no_alert_file_is_an_empty_list(self):
+        self.assertEqual(self.json("GET", "/api/alerts"), (200, []))
+
+    def test_alerts_newest_first_and_linked_to_their_ticket_thread(self):
+        self.store.upsert_ticket("t-fleet-1", contact_tier="frontier", repo="o/r", title="T", issue=12,
+                                 container="fleet-1", started_at="2026-10-01T09:00:00Z", stopped_at=None)
+        view_registry.record_alert("Could not publish o/r#12: push rejected", at="2026-10-01T10:00:00+00:00")
+        view_registry.record_alert("Could not publish o/other#3: boom", at="2026-10-01T10:05:00+00:00")
+        view_registry.record_alert("Watchdog could not publish to Gitea", at="2026-10-01T10:10:00+00:00")
+        status, body = self.json("GET", "/api/alerts")
+        self.assertEqual(status, 200)
+        self.assertEqual([a["time"] for a in body],
+                         ["2026-10-01T10:10:00+00:00", "2026-10-01T10:05:00+00:00", "2026-10-01T10:00:00+00:00"])
+        self.assertEqual(body[0], {"text": "Watchdog could not publish to Gitea", "time": "2026-10-01T10:10:00+00:00",
+                                   "repo": None, "issue": None, "thread": None, "contact": None})
+        self.assertEqual((body[1]["repo"], body[1]["issue"], body[1]["thread"]), ("o/other", 3, None))
+        self.assertEqual((body[2]["repo"], body[2]["issue"], body[2]["thread"], body[2]["contact"]),
+                         ("o/r", 12, "t-fleet-1", "frontier"))
+
+    def test_dismiss_one_alert_then_all(self):
+        view_registry.record_alert("first", at="2026-10-01T10:00:00+00:00")
+        view_registry.record_alert("second", at="2026-10-01T10:01:00+00:00")
+        view_registry.record_alert("third", at="2026-10-01T10:02:00+00:00")
+        status, _ = self.json("POST", "/api/alerts/dismiss", {"text": "second", "time": "2026-10-01T10:01:00+00:00"})
+        self.assertEqual(status, 200)
+        self.assertEqual([a["text"] for a in self.json("GET", "/api/alerts")[1]], ["third", "first"])
+        self.assertEqual(self.json("POST", "/api/alerts/dismiss",
+                                   {"text": "second", "time": "2026-10-01T10:01:00+00:00"})[0], 404)
+        self.assertEqual(self.json("POST", "/api/alerts/dismiss", {"all": True})[0], 200)
+        self.assertEqual(self.json("GET", "/api/alerts"), (200, []))
+
+    def test_dismiss_validates_its_body(self):
+        for body in ({}, {"text": 1, "time": "x"}, {"text": "x"}, ["all"], {"all": "yes"}):
+            with self.subTest(body=body):
+                self.assertEqual(self.json("POST", "/api/alerts/dismiss", body)[0], 400)
+
+    def test_dismiss_is_csrf_guarded(self):
+        view_registry.record_alert("kept", at="2026-10-01T10:00:00+00:00")
+        status, _ = self.json("POST", "/api/alerts/dismiss", {"all": True},
+                              headers={"Origin": "http://evil:1", "Host": "dev:8800"})
+        self.assertEqual(status, 403)
+        status, _, _ = self.app.handle("POST", "/api/alerts/dismiss", {"Cookie": self.cookie, "Content-Type": "text/plain"},
+                                       b'{"all": true}')
+        self.assertEqual(status, 415)
+        self.assertEqual(len(self.json("GET", "/api/alerts")[1]), 1)
 
 
 class StreamTests(unittest.TestCase):
