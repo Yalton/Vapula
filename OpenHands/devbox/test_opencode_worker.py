@@ -33,7 +33,8 @@ class StatusTests(unittest.TestCase):
                 raise value
             return value
         calls = []
-        with patch.object(opencode_worker, "_container", return_value=(state, time.time() - age)), \
+        started = None if age is None else time.time() - age
+        with patch.object(opencode_worker, "_container", return_value=(state, started)), \
              patch.object(opencode_worker, "_request", side_effect=request):
             return opencode_worker.terminal_status(WORKER), calls
 
@@ -66,6 +67,13 @@ class StatusTests(unittest.TestCase):
     def test_a_worker_past_its_deadline_is_aborted_and_failed(self):
         status, calls = self.status({"/session/status": {"ses_1": {"type": "busy"}}},
                                     age=opencode_worker.MAX_SECONDS + 1)
+        self.assertEqual(status, "ERROR")
+        self.assertEqual(calls, ["/session/ses_1/abort"])
+
+    def test_an_unknown_start_time_fails_closed(self):
+        idle = {"/session/status": {}, "/session/ses_1/message": []}
+        self.assertEqual(self.status(idle, age=None)[0], "ERROR")
+        status, calls = self.status({"/session/status": {"ses_1": {"type": "busy"}}}, age=None)
         self.assertEqual(status, "ERROR")
         self.assertEqual(calls, ["/session/ses_1/abort"])
 

@@ -139,7 +139,9 @@ def terminal_status(worker: isolation.Worker) -> str | None:
         return None
     if state != "running":
         return "ERROR"
-    elapsed = time.time() - started if started else 0
+    # An unreadable start time fails closed: past the grace and the deadline,
+    # rather than never timing out a stuck worker.
+    elapsed = time.time() - started if started is not None else float("inf")
     try:
         busy = (_request(worker, "/session/status") or {}).get(worker.conversation)
         if not busy or busy.get("type") == "idle":
