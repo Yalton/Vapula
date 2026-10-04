@@ -1,45 +1,54 @@
-# devhost agent stack — OpenHands and Headroom
+# devhost agent stack — fleet controller, workers and Headroom
 
-> **Retired 2026-10-04.** The OpenHands Canvas container, its compose files and the
-> Canvas integration were removed from devhost. The fleet now runs workers through
-> `OpenHands/devhost/fleet/launch.py` (OpenCode and the Claude Code CLI) and Fleet
-> Messenger replaces the Canvas UI. Canvas sections below are historical.
+Built 2026-09-09 around OpenHands Agent Canvas. **Canvas and its agent-server
+were retired on 2026-10-04** (PRs #8, #9 and #19); sections below that describe
+Canvas behaviour are kept, marked as history, because the measurements in them
+still apply.
 
-Built 2026-09-09. Operational.
-
-OpenHands Agent Canvas runs on devhost and drives the local models on mlbox, with
-the Headroom compression proxy between them. Nothing on this path reaches a paid
-API, so agent behaviour can be exercised at no cost per token.
+The fleet now runs without Canvas. A scanner and Fleet Messenger launch
+disposable worker containers through one contract (`OpenHands/devhost/fleet/launch.py`);
+local work goes to the models on mlbox through the Headroom proxy, and frontier
+work goes to the Claude and ChatGPT subscriptions through a credential broker.
 
 ## What is running
 
 | | |
 |---|---|
 | Host | devhost, 192.168.1.154, Debian 12, 8 vCPU, 15 GiB RAM, Docker 29.4.3 |
-| Canvas | `ghcr.io/openhands/agent-canvas:1.17.0`, container `openhands-agent-canvas` |
-| UI | <http://192.168.1.154:8000/canvas> — LAN-reachable |
+| UI | Fleet Messenger, <http://192.168.1.154:8800>, user unit `fleet-messenger`, password set with `python3 -m messenger.passwd` |
+| Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (every 15 min, `--max-spawn 1`) |
+| Broker | `fleet-broker` user unit, 172.17.0.1:8790; sole holder of the frontier logins |
+| Workers | `fleet-worker:latest`, built from `OpenHands/devhost/worker-image/Dockerfile`; containers `fleet-worker-*`, verifiers `fleet-verifier-*` |
 | Proxy | headroom 0.37.0, uv tool, systemd user unit `headroom-proxy` |
 | Models | ollama 0.32.12 on mlbox, 192.168.1.210, RTX 4090 24 GiB |
-| Agent model | `openai/qwen3-coder:30b` |
 
 ```
-Canvas container (devhost, 0.0.0.0:8000)
-   └─ base URL http://172.17.0.1:8787/v1
-        └─ headroom proxy (devhost host, docker0 bind)
-             └─ http://192.168.1.210:11434/v1  (ollama on mlbox)
+Fleet Messenger (devhost:8800)    agent-fleet-scan.timer
+              \                    /
+               fleet/launch.py  (one worker container per task)
+                 |-- local tier:  OpenCode --> headroom (172.17.0.1:8787) --> ollama on mlbox
+                 |-- codex tier:  OpenCode --> fleet-broker (172.17.0.1:8790) --> ChatGPT subscription
+                 `-- claude tier: Claude Code CLI, headless --> fleet-broker --> Claude subscription
 ```
 
-Repo copies of every file installed: `Headroom/devhost/` and `OpenHands/devhost/`.
-Design rationale: `docs/superpowers/specs/2026-09-09-devhost-openhands-headroom-design.md`.
+The worker image is plain `python:3.13-slim-trixie` with Node 22 copied in,
+plus `opencode-ai` and `@anthropic-ai/claude-code` at pinned versions. Every
+worker and verifier runs as uid 10001 with no capabilities, a tmpfs home and
+only its own checkout mounted (`fleet/isolation.py`). Workers sit on the
+`fleet-workers` bridge; verifiers have no network.
+
+Controller code is deployed from `OpenHands/devhost/` to `~/agent-fleet/controller`
+by `OpenHands/devhost/deploy.sh`, which also builds the worker image and pins the
+units to it through `~/.config/agent-fleet/worker-image.env`.
 
 | Installed path on devhost | Repo copy |
 |---|---|
 | `~/.config/headroom/proxy.env` | `Headroom/devhost/proxy.env` |
 | `~/.config/systemd/user/headroom-proxy.service` | `Headroom/devhost/headroom-proxy.service` |
 | `~/.config/systemd/user/headroom-proxy.service.d/passthrough.conf` | `Headroom/devhost/headroom-proxy-passthrough.conf` |
-| `~/openhands/agent-sandbox-setup.sh` | `OpenHands/devhost/agent-sandbox-setup.sh` |
 | `~/.config/systemd/user/headroom-loopback.{socket,service}` | `Headroom/devhost/` |
-| `~/openhands/compose.yaml` | `OpenHands/devhost/compose.yaml` |
+| `~/agent-fleet/controller/` | `OpenHands/devhost/` (scanner, `fleet/`, `broker/`, `messenger/`) |
+| `~/.config/systemd/user/{agent-fleet-scan,agent-fleet-watchdog,fleet-broker,fleet-messenger}.*` | `OpenHands/devhost/*.service`, `*.timer` |
 
 ## Verified, with the numbers
 
@@ -103,7 +112,9 @@ count, at 240 events. That run ended at about 126 events, so it never condensed
 once. Context grew to **43,945 tokens against ollama's 32,768 window** and ollama
 truncated silently. The agent lost the file it had read and thrashed.
 
-Set the condenser to trigger on tokens, well under the window:
+Set the condenser to trigger on tokens, well under the window (an OpenHands
+agent setting; the lesson, keep context under the model window, carries over
+to OpenCode workers):
 
 ```json
 "condenser": {"condenser_kind": "llm_summarizing", "enabled": true,
@@ -118,50 +129,27 @@ token one, where it would have mattered most.
 ```sh
 # proxy
 systemctl --user status headroom-proxy
-systemctl --user restart headroom-proxy
 journalctl --user -u headroom-proxy -f
 
-# canvas
-cd ~/openhands && docker compose ps
-cd ~/openhands && docker compose restart
-docker logs -f openhands-agent-canvas
+# fleet
+systemctl --user list-timers agent-fleet-scan.timer
+journalctl --user -u agent-fleet-scan -f             # one scan per run
+systemctl --user status fleet-messenger fleet-broker
+docker ps --filter name=fleet-worker-                # running workers
+cd ~/agent-fleet/controller && python3 -m broker.login claude   # or codex
 
 # measurement
 headroom doctor
 headroom savings
-headroom inspect            # original vs compressed for recent traffic
 tail -f ~/.headroom/logs/proxy-requests.jsonl
-```
-
-The Canvas API key lives at `~/.openhands/agent-canvas/api-key.txt`, mode 0600
-and owned by uid 10001, so reading it needs `sudo`:
-
-```sh
-K=$(sudo cat ~/.openhands/agent-canvas/api-key.txt)
-curl -H "X-Session-API-Key: $K" http://127.0.0.1:8000/api/settings
 ```
 
 ## Gotchas found while building this
 
-**The mounted directories must be owned by uid 10001.** The container runs as
-`openhands`, uid 10001. With host directories owned by uid 1000 the agent server
-dies at startup with `sqlite3.OperationalError: unable to open database file`,
-buried under a long SQLAlchemy traceback. Upstream's quickstart does not mention
-this because Docker Desktop maps ownership and Linux does not. Both `~/.openhands`
-and the projects directory are `chown 10001:1000`, group-writable and setgid, so
-the container owns them and your own user can still get in through the group.
-
-Files the agent creates still land as mode 0600 owned by 10001, so reading them
-from a shell needs `sudo`.
-
-**Canvas ignores `LLM_*` and `OPENAI_*` environment variables.** They were in the
-first version of the compose file and did nothing; the model stayed at the
-default `gpt-5.5` with a null base URL. Configuration lives in Canvas's own
-settings store under `~/.openhands`, set through the UI or a PATCH to
-`/api/settings`. The store survives `docker compose up --force-recreate`, which
-was verified. The working PATCH body is in the compose file's comments; note the
-field is `agent_settings_diff`, and a request built around `agent_settings` is
-rejected.
+**Worker files belong to uid 10001.** Workers run as uid 10001 with the
+controller's group, so checkouts are made group-writable before a launch and
+files a worker creates may need `sudo` to read from a shell. (This first bit
+the Canvas container, which ran as the same uid.)
 
 **`headroom doctor` probes 127.0.0.1 and has no host override.** The proxy binds
 docker0 (172.17.0.1) so containers can reach it and the LAN cannot, which makes
@@ -182,119 +170,59 @@ degrade rather than error. mlbox was deliberately left unchanged. This is the
 strongest argument for the compression proxy on this path: it is what makes the
 window usable, not a cost optimisation.
 
-**Secrets reach a command only if the command names them.** This one costs an
-hour if you do not know it. The SDK's secret registry scans each bash command for
-secret keys and injects only the ones it finds
-(`sdk/conversation/secret_registry.py`: "scans the command for any secret keys
-and injects the corresponding" values). So this gets nothing:
-
-```sh
-python3 /home/openhands/.openhands/agent-fleet-scan.py        # no secrets injected
-```
-
-and this gets both:
-
-```sh
-GITEA_TOKEN="$GITEA_TOKEN" CANVAS_API_KEY="$CANVAS_API_KEY" \
-  python3 /home/openhands/.openhands/agent-fleet-scan.py
-```
-
-The first version failed with a `FileNotFoundError` on the token file, because
-the script fell through to its on-disk fallback. Worker agents were unaffected
-throughout, since their `git clone` and `curl` lines mention `$GITEA_TOKEN`
-naturally.
-
-**Automation runs execute inside the Canvas container**, under
-`~/.openhands/workspaces/automation-runs/<id>`, not in a separate sandbox. So
-`http://127.0.0.1:8000` reaches Canvas from inside a run, anything under
-`~/.openhands` is readable, and `host.docker.internal` does not resolve. Verified
-by a probe run: `127.0.0.1:8000`, `172.17.0.1:8000` and `192.168.1.154:8000` all
-returned 200.
+History: two Canvas-only gotchas (secrets injected only into commands that
+named them, and automation runs executing inside the Canvas container) no
+longer apply; the scanner reads its Gitea token on stdin from
+`~/.config/agent-fleet/gitea-token`.
 
 ## Security
 
-The UI is on `0.0.0.0:8000` across the LAN. It is not open, as first assumed:
-Canvas generates an API key at first start and `/api/*` returns `Unauthorized`
-without it.
+Fleet Messenger listens on `0.0.0.0:8800` across the LAN behind a password
+(`python3 -m messenger.passwd`). Workers never hold a subscription credential:
+the broker issues each frontier worker a grant that is revoked when it stops.
+Workers see only their own checkout and cannot reach each other.
 
-Containment is still mostly scope. Only `~/openhands/projects` is mounted, so the
-agent sees nothing else on the box, and the ollama path stores no provider
-credentials. Before `PROJECTS_PATH` is pointed at real code, revisit this: an
-agent with write access to a real tree, reachable from the whole LAN, is a
-different proposition from an empty scratch directory.
-
-The proxy is not LAN-exposed; it listens on docker0 and loopback only.
+The proxy and broker are not LAN-exposed; they listen on docker0 (and the proxy
+on loopback) only.
 
 ## Persistence
 
-`loginctl enable-linger yalt` is set, so the proxy user unit starts at boot
-without a login. Canvas has `restart: unless-stopped`. Neither has been through a
-real reboot yet — devhost was left running because other containers are on it.
+`loginctl enable-linger yalt` is set, so the user units start at boot without a
+login.
 
 ## Agent backends
 
-Three are configured and each has been run end to end.
+A bead carries `tier:local` or `tier:frontier`. Frontier resolves at launch to
+whichever subscription has more room (`fleet/usage.py`).
 
-| Profile | Kind | Backend | Cost |
+| Tier | Runtime | Model path | Cost |
 |---|---|---|---|
-| `default` | `openhands` | `qwen3-coder:30b` via Headroom to ollama | free |
-| `claude-fleet` | `acp` | `claude-code`, model `sonnet` | Claude subscription |
-| `codex-fleet` | `acp` | `codex` | ChatGPT subscription |
+| local | OpenCode, detached container | Headroom to ollama on mlbox | free |
+| codex | OpenCode, detached container | broker to the ChatGPT subscription | subscription |
+| claude | Claude Code CLI, headless (`claude -p`) | broker to the Claude subscription | subscription |
 
-Verified 2026-09-10: `claude-fleet` returned `CLAUDE ACP OK.` and `codex-fleet`
-returned `CODEX ACP OK`, both authenticating from mounted credentials.
+The Claude tier uses Claude Code itself because the Claude subscription serves
+only Claude Code. Logins live in the broker store and are created there with
+`python3 -m broker.login claude|codex`; they are never copied from another home,
+so the broker is their only refresher.
 
-**ACP does not launch the `claude` or `codex` CLIs.** It `npx`-launches adapter
-packages — `@agentclientprotocol/claude-agent-acp` and
-`@agentclientprotocol/codex-acp` — so what matters is where those adapters look
-for credentials, not which CLI is on `PATH`. Installing the CLIs is not what
-makes a fleet work.
-
-Credentials are mounted from the host at the adapters' default lookup paths:
-
-| Host | Container | Holds |
-|---|---|---|
-| `~/agent-fleet/claude-home` | `/home/openhands/.claude` | `.credentials.json` |
-| `~/agent-fleet/codex-home` | `/home/openhands/.codex` | `auth.json`, `config.toml` |
-
-Both are mode 600 owned by uid 10001, and being mounted they survive a container
-recreate. Revoking a fleet is deleting one directory.
-
-The SDK prefers a file-backed subscription login and falls back to an API key
-(`CODEX_API_KEY` / `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`). That preference
-matters for cost control: **an API key has no utilization window**, so the usage
-gate below has nothing to read on that path.
-
-These are OAuth tokens and they refresh. A copied credential can go stale, and
-that surfaces as an authentication failure rather than a wrong answer. Re-copy
-from the workstation when it happens.
-
-The first spawn of each is slow because the adapter is fetched through `npx`.
-`acp_startup_timeout` covers spawn, handshake and session creation.
+History: under Canvas the frontier fleets were ACP profiles (`claude-fleet`,
+`codex-fleet`) using `@agentclientprotocol/claude-agent-acp` and `codex-acp`
+with credentials mounted from `~/agent-fleet/{claude,codex}-home`. Those
+profiles, adapters and mounts are gone.
 
 ## Usage gating
 
-`agent-fleet-scan.py` refuses to start work once a fleet's subscription window is
-mostly spent. It reads Headroom's `/stats`, checked **before** any claim, so a
-closed gate leaves issues unclaimed for the next cycle rather than parking them
-assigned but unworked.
+The scanner asks the broker for each provider's measured windows before it
+claims frontier work. A provider is usable while its seven-day window is under
+`FLEET_USAGE_THRESHOLD` (default 70%), and Claude also needs its five-hour
+window under it. A broker that is down, or a provider that needs login, gives
+that provider no capacity, so frontier work stays queued rather than running
+blind. Each scan logs `usage: claude 5h ..% / 7d ..%` and the codex figures.
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `FLEET_BACKEND` | `local` | `local`, `claude` or `codex`; `local` disables the gate |
-| `FLEET_USAGE_THRESHOLD` | `75` | percent of the window at which work stops |
-| `FLEET_ON_UNKNOWN_USAGE` | `allow-once` | `allow-once`, `allow` or `block` |
-| `HEADROOM_STATS_URL` | `http://172.17.0.1:8787/stats` | where the figures come from |
-
-Claude reads `seven_day.utilization_pct`, Codex reads
-`rate_limit.primary_window.used_percent`. Both are the vendors' own 0-100
-figures, and both carry a reset time, so a blocked run says when it will lift.
-
-Headroom has no figure until traffic has flowed through it, which is why
-`allow-once` exists: it spends exactly one blind run per backend to prime the
-poller, records that in `~/.local/state/agent-fleet/blind-run-<backend>`, and
-blocks afterwards until a real figure appears. `--ignore-usage-gate` overrides it
-for a manual run.
+History: the original gate read Headroom's `/stats` per fleet
+(`FLEET_BACKEND`, `FLEET_ON_UNKNOWN_USAGE`, `HEADROOM_STATS_URL`, a blind-run
+marker). It was replaced by broker measurement and its code removed.
 
 ## Claude Code configuration on devhost
 
@@ -376,7 +304,8 @@ Verify after any change to context or model with `/api/ps`: if `size_vram` is
 less than `size`, the remainder is on the CPU and the setting is too aggressive.
 Ollama reports no warning when this happens.
 
-Once the window is larger, raise the fleet's `condenser.max_tokens` above 22,000.
+Once the window is larger, raise the context budget (under OpenHands this was
+`condenser.max_tokens`, above 22,000).
 Each condensation is an extra model call that summarises and discards detail, so
 fewer of them is both cheaper and less lossy.
 
@@ -499,8 +428,9 @@ message into one at position 0.
 Python package and three issues labelled `agent`.
 
 The agent authenticates as **`openhands-bot`**, a dedicated Gitea account added
-as a collaborator on that one repository. Its token is stored as the Canvas
-secret `GITEA_TOKEN` and reaches the agent as an environment variable.
+as a collaborator on that one repository. Its token lives on devhost at
+`~/.config/agent-fleet/gitea-token`; workers never receive it, and the
+controller pushes and opens pull requests itself.
 
 Gitea token scopes are per-category, not per-repository: `write:repository`
 grants access to every repo the account can see. A separate account added to one
@@ -516,66 +446,32 @@ tea login add --name me --url https://gitea.example --token <your-token>
 
 An ed25519 key for the devhost host user is at `~/.ssh/id_ed25519`, with
 `~/.ssh/config` mapping `gitea.example` to `git@` with that key. It is a host
-key, not available inside the agent container; the agent pushes over HTTPS with
-the bot token.
+key, not available inside worker containers.
 
 ## The fleet scanner
 
 `agent-fleet-scan.py` finds unclaimed issues across every repository the bot
-collaborates on, claims them, and starts one agent per issue. The architecture
-and its reasoning are in [agent-fleet-design.md](agent-fleet-design.md).
+collaborates on, claims them, and starts one worker per issue through
+`fleet/launch.py`. The architecture and its reasoning are in
+[agent-fleet-design.md](agent-fleet-design.md).
 
-It runs as a **Canvas automation** ("Agent fleet scan", cron `*/15 * * * *`,
-America/Chicago), so its schedule, run history and failures appear on the
-Automations dashboard at <http://192.168.1.154:8000/canvas/automations>.
-
-The automation's prompt does not contain the logic. Its entire job is to run one
-command; the scan itself stays deterministic Python. Claiming issues is
-bookkeeping, and handing it to a 30B model buys unreliability for tokens — the
-same model, left to interpret a task, previously talked itself out of a bug it
-had been asked to fix.
-
-The script lives at `~/.openhands/agent-fleet-scan.py` on the host, which is
-`/home/openhands/.openhands/agent-fleet-scan.py` inside the container. That
-directory is a mounted volume, so it survives container recreation, and
-automation runs execute inside the Canvas container itself and can read it
-directly. The copy in `~/openhands/` is for running by hand.
+It runs from the user timer `agent-fleet-scan.timer` (every 15 minutes) as
+`~/agent-fleet/controller/agent-fleet-scan.py --max-spawn 1 --token-stdin`.
+Workers are detached containers, so they outlive the scan; later scans read
+each worker's outcome, verify the candidate in a networkless verifier and open
+the pull request. Each scan also reaps orphan workers and stale verifier
+containers.
 
 ```sh
 # by hand, on the host
-python3 ~/openhands/agent-fleet-scan.py --dry-run     # decide nothing, report everything
-python3 ~/openhands/agent-fleet-scan.py --max-spawn 3 # run once
-
-# the automation
-K=$(sudo cat ~/.openhands/agent-canvas/api-key.txt)
-A=427816ee-7f48-40cd-a5c7-a283780d7661
-curl -s -X POST -H "X-Session-API-Key: $K" -H 'Content-Type: application/json' \
-  -d '{}' http://127.0.0.1:8000/api/automation/v1/$A/dispatch     # run now
-curl -s -H "X-Session-API-Key: $K" http://127.0.0.1:8000/api/automation/v1/$A/runs
+cd ~/agent-fleet/controller
+python3 agent-fleet-scan.py --dry-run --token-stdin < ~/.config/agent-fleet/gitea-token
 ```
 
-**Idle scans delete their own conversations.** Every automation run creates a
-conversation, and at four an hour the ones that found nothing bury the ones that
-matter. A run that spawns no agents deletes the conversations queued by earlier
-idle runs, then queues its own — deferred by one cycle, because a run cannot
-delete the conversation it is still executing inside. Runs that spawned work are
-never queued, and worker conversations are never touched.
-
-The queue is `pending-delete.json` in the state directory, which defaults to
-`/home/openhands/.openhands/agent-fleet-state` inside the container (mounted, so
-it survives a recreate) and `~/.local/state/agent-fleet` on the host.
-
-Steady state is one idle scan conversation visible at a time. Verified by
-dispatching twice: the first run queued itself, the second deleted it (the
-conversation then returns 404) and queued its own.
-
-Automation-run conversations are identifiable by a `working_dir` under
-`~/.openhands/workspaces/automation-runs/<run_id>`, which is also how a run finds
-its own conversation id. Worker conversations have `/projects` instead. To prune
-a backlog by hand, filter on that and DELETE each id.
-
-Note `GET /api/conversations/search` silently returns **zero items** for
-`limit=200` rather than reporting the limit as invalid. 100 works.
+History: from 2026-09-10 until the Canvas retirement the scan ran as a Canvas
+automation ("Agent fleet scan", cron `*/15`), and idle runs deleted their own
+conversations. The timer was the original implementation and is again the only
+scheduler.
 
 **Gitea's label filter is not a guarantee.** `GET /issues?labels=agent` returns
 **every** open issue when the repository does not define that label. On
@@ -584,11 +480,7 @@ the scan claimed a real issue before it was caught. `open_issues()` now verifies
 the repository defines the label and that each issue carries it; the server-side
 filter is treated as an optimisation only.
 
-A `agent-fleet-scan.timer` systemd unit also exists and is **disabled**. It was
-the original implementation; two scanners running at once is exactly the race the
-claim protocol should not have to absorb. Keep only one enabled.
-
-First fleet run, 2026-09-10: three issues claimed across two repositories and
+First fleet run, 2026-09-10 (Canvas era): three issues claimed across two repositories and
 worked concurrently, all three producing correct pull requests.
 
 | Issue | Task | Result |
@@ -614,8 +506,8 @@ everything already assigned, which was verified by running the scan twice back t
 back. Assigned issues with no pull request and no movement for 45 minutes are
 treated as abandoned and released.
 
-The spawn cap is 2 per cycle, and that is a hardware limit rather than caution:
-mlbox has one RTX 4090, `qwen3-coder:30b` fills 20.7 GiB of its 24 GiB, and ollama
+The spawn cap is 1 per scan (`--max-spawn 1`; it was 2 under Canvas), and that
+is a hardware limit rather than caution: mlbox has one RTX 4090, `qwen3-coder:30b` fills 20.7 GiB of its 24 GiB, and ollama
 serialises everything else. More agents produce a queue, not throughput. An
 API-backed fleet has no such ceiling.
 
@@ -625,8 +517,6 @@ API-backed fleet has no such ceiling.
   issue, and re-enable compression only if a mode measurably beats 199,421
   prompt tokens per completed task.
 - Confirm both services come back after an actual devhost reboot.
-- Decide the first real project to mount, and settle authentication in front of
-  the UI at the same time.
 - Teach the agent to add a `.gitignore` habit: both runs committed `__pycache__`
   until one was added to the repo.
 - Work issues 2 and 3 to see whether the local model handles a feature request as

@@ -1,8 +1,9 @@
 # Agent fleet design — many repos, many agents, no double work
 
-Status: design. The local-model fleet is being built now; the Codex and Claude
-Code fleets are deliberately **not** implemented yet. This document exists so the
-shape is not lost between sessions.
+Status: built. The local, codex and claude tiers all run on devhost. This began
+as a design written around OpenHands Agent Canvas; Canvas was retired on
+2026-10-04 (PRs #8, #9 and #19), and the sections below say where the design
+changed. The running deployment is in `devhost-agents-runbook.md`.
 
 ## What this is for
 
@@ -69,26 +70,30 @@ repository's `.fleet.json`:
 ```
 
 When an issue title or body mentions a tag (for example, `Godot 4`), the
-controller prepares a clean credential-free checkout beneath that task's
-`/projects/...-references/` directory and tells the worker where to inspect it.
+controller was designed to prepare a clean credential-free checkout beside the
+task and tell the worker where to inspect it. This is currently off: isolated
+workers see only their own candidate checkout, so the scanner offers no module
+references (`spawn()` in `agent-fleet-scan.py`).
 Repositories without `module_tags` are never offered merely because the bot can
 access them. Workers must treat references as read-only and respect their
 license and interfaces before reusing code.
 
-Within one fleet the race is contained by running a single scanner at a time. The
-scanner's cron interval is set longer than a scan takes, and the automation's own
-KV store holds a run-lock — sufficient here precisely because the lock never
-needs to be seen outside that one automation.
+Within one fleet the race is contained by running a single scanner at a time.
+The scanner is a oneshot systemd service started by a timer, and systemd never
+starts a second instance while one is still running.
 
-## Fan-out: one conversation per issue
+## Fan-out: one worker per issue
 
-The scanner does not fix anything. It claims issues and spawns one Canvas
-conversation per claimed issue, each with its own workspace directory
-(`/projects/<owner>-<repo>-issue-<n>`), its own clone, and its own branch. They
-share nothing, so nothing needs to be coordinated between them.
+The scanner does not fix anything. It claims issues and starts one worker
+container per claimed issue through `fleet/launch.py`, each with its own
+checkout and branch under `~/openhands/projects/<owner>-<repo>-issue-<n>`. They
+share nothing, so nothing needs to be coordinated between them. Workers are
+detached, so they outlive the scan that started them; later scans read their
+outcome, verify the result in a networkless verifier container and open the
+pull request. Fleet Messenger launches direct tasks through the same contract.
 
-Twenty claimed issues means twenty conversations. Whether twenty conversations
-*run* at once is a different question, answered below.
+Twenty claimed issues means twenty workers. Whether twenty workers *run* at
+once is a different question, answered below.
 
 ## Concurrency is bounded by the backend, not the design
 
@@ -117,33 +122,32 @@ worth paying for.
 
 ## Backends
 
-Canvas models agents in two variants, and both are usable here:
+A bead carries a tier label, `tier:local` or `tier:frontier`; frontier resolves
+at launch to whichever subscription has more room (`fleet/usage.py`).
 
-- `openhands` — the native agent, model chosen by an LLM profile. This is the
-  local fleet: profile `qwen3-coder`, pointed at the devhost proxy, zero cost per
-  token.
-- `acp` — spawns a vendor CLI as a subprocess: `claude-code`, `codex`,
-  `gemini-cli`, `kimi-code`, `pi`, `opencode`. This is how the Codex and Claude
-  Code fleets will run.
+- **local** — OpenCode in a detached worker container, pointed at the Headroom
+  proxy on devhost and the models on mlbox. Zero cost per token.
+- **codex** — the same OpenCode runtime, reaching the ChatGPT subscription
+  through the credential broker.
+- **claude** — the Claude Code CLI run headless (`claude -p`) in the worker
+  container, through the broker. The Claude subscription serves only Claude
+  Code, so this tier cannot share OpenCode.
 
-A fleet is therefore a triple: a bot account, a set of repositories that account
-collaborates on, and an agent configuration. Nothing else distinguishes them, so
-adding a fleet is a configuration exercise rather than new machinery.
+All three use one image, `fleet-worker:latest`, built from
+`OpenHands/devhost/worker-image/Dockerfile` (`python:3.13-slim-trixie`, Node 22,
+`opencode-ai`, `@anthropic-ai/claude-code`).
 
-Both ACP backends are now configured and verified on devhost (2026-09-10):
-`claude-fleet` (claude-code, sonnet) and `codex-fleet` (codex), each answering a
-trivial prompt on its subscription.
+Workers never hold a credential. The broker (`OpenHands/devhost/broker/`) owns
+the subscription logins, created with `python3 -m broker.login claude|codex`,
+and gives each frontier worker a grant that is revoked when the worker stops.
+Because the broker is the only refresher, OAuth refresh no longer races between
+copies of a login.
 
-One correction to an earlier assumption: ACP never launches the `claude` or
-`codex` CLIs. It `npx`-launches adapter packages
-(`@agentclientprotocol/claude-agent-acp`, `@agentclientprotocol/codex-acp`), so
-what matters is where those adapters look for credentials, not which CLI is
-installed. Subscription credentials are mounted into the container at
-`~/.claude` and `~/.codex`; see the runbook.
-
-The credentials are OAuth tokens that refresh, so a copied credential goes stale
-eventually and shows up as an auth failure. That is the maintenance cost of this
-approach, and the argument for eventually minting them on devhost instead.
+History: under Canvas the local fleet was the native `openhands` agent and the
+frontier fleets were `acp` profiles that `npx`-launched
+`@agentclientprotocol/claude-agent-acp` and `codex-acp`, with credentials
+mounted into the Canvas container. Copied OAuth credentials went stale; the
+broker replaced them.
 
 ## Trigger: cron, and why not webhooks
 
@@ -166,77 +170,47 @@ upgrade. On this build no source is registered at all — even `github` returns
 which a self-hosted instance is not part of.
 
 Polling costs latency measured in minutes, which for issue triage is nothing.
-Revisit if a supported provisioning path appears.
+(This investigation was of the OpenHands Automation Server, retired with
+Canvas.)
 
 ## Where the scanner runs
 
-The scan is a Canvas automation on a cron trigger, whose prompt does nothing but
-run one command. The claiming logic stays deterministic Python; the automation
-exists so the schedule, run history and failures are visible on the Automations
-dashboard rather than buried in a host journal.
+The scanner runs on the devhost host from the user timer `agent-fleet-scan.timer`
+every 15 minutes, as deterministic Python; no language model decides who owns
+which issue. Its log is the `agent-fleet-scan` unit's journal, and Fleet
+Messenger at devhost:8800 shows workers and their activity.
 
-This matters for the ACP fleets too: each fleet is one automation running the
-same script with a different bot token and Canvas configuration, so all fleets
-appear side by side with their run histories, and none of them has a language
-model deciding who owns which issue.
-
-Two facts about that environment, both verified rather than assumed:
-
-- Automation runs execute **inside the Canvas container**, so `127.0.0.1:8000`
-  reaches Canvas and anything under `~/.openhands` is readable directly. No
-  tarball fetch or repository clone is needed to deliver the script.
-- Secrets are injected only into commands that **name them**. The registry scans
-  each bash command for secret keys and exports only those it finds, so the
-  command must be written as `GITEA_TOKEN="$GITEA_TOKEN" ... python3 script.py`.
+History: from 2026-09-10 until the Canvas retirement the scan ran as a Canvas
+automation whose prompt ran one command, so its runs appeared on the Canvas
+Automations dashboard. Secrets reached it only when the command named them.
 
 ## Usage gating: do not spend the last of the week on a cron
 
 Autonomous pickup must not run a paid backend up to its limit while unattended.
-The rule is a percentage: above a configured share of the subscription window,
-the scanner claims nothing and spawns nothing.
+The rule is a percentage: above a configured share of a subscription window,
+the scanner claims no frontier work.
 
-The figures are already available, and they are the vendors' own numbers rather
-than anything estimated locally. Headroom polls both and surfaces the result at
-`GET /stats` under `subscription_window.latest`:
+The broker is the only holder of the subscription logins, so it is what
+measures them. Before claiming, the scanner reads each provider's windows from
+the broker (`provider_usage()` in `agent-fleet-scan.py`):
 
-| Backend | Source | Field |
-|---|---|---|
-| Claude | `GET https://api.anthropic.com/api/oauth/usage` | `seven_day.utilization_pct`, 0-100, plus `five_hour`, and per-model `seven_day_opus` / `seven_day_sonnet` |
-| Codex | `GET https://chatgpt.com/backend-api/wham/usage` | `rate_limit.primary_window.used_percent`, 0-100, plus `secondary_window` and credit balance |
+- a provider is usable while its seven-day window is under
+  `FLEET_USAGE_THRESHOLD` (default 70%);
+- Claude also needs its five-hour window under the threshold;
+- a broker that is down, or a provider that needs login, gives that provider no
+  capacity, so frontier work stays queued rather than running blind.
 
-Both carry a reset timestamp, so the gate can say *when* it will lift rather than
-only that it is closed. Anthropic documents `utilization_pct` as "the
-authoritative 0-100 % figure from the API", so no arithmetic on token counts is
-needed. The Claude windows are also per-model, which means an Opus fleet can be
-gated separately from a Sonnet one.
+Because the check runs before the claim, a closed gate leaves issues untouched
+for the next cycle rather than parking them as assigned-but-unworked. Each
+scan logs the figures, for example `usage: claude 5h ..% / 7d ..%`.
 
-The gate is a preflight in `agent-fleet-scan.py`: read the percentage for this
-fleet's backend, and if it is at or above the threshold, log the figure and the
-reset time and exit before claiming anything. Because it runs before the claim,
-a closed gate leaves issues untouched for the next cycle rather than parking them
-as assigned-but-unworked.
-
-Three things this depends on, none of them free:
-
-- **The fleet must route through Headroom.** The poller uses the client's own
-  bearer token and account id, taken from proxied traffic. This is already the
-  intended path, but it means the gate and the proxy are the same dependency.
-- **There is a bootstrap gap.** `poll_count` is 0 and `latest` is null until
-  traffic has flowed, so the very first run has no figure to read. The gate has
-  to decide what an unknown percentage means, and the two answers have real
-  costs: failing closed never starts, failing open spends once blind.
-- **It only applies to subscriptions.** An API key has no utilization window.
-  There the equivalent is Headroom's own `--budget` with `--budget-period`
-  (hourly, daily, monthly), which rejects requests with a 429 once the limit is
-  reached. That is enforcement at the proxy rather than a check in the scanner,
-  and it holds even if something bypasses the scanner entirely.
-
-The proxy-level budget and the scanner-level percentage are worth having
-together. The scanner check is polite — it declines to start work. The budget is
-a backstop that cannot be talked around by an agent already running.
-
-Freshness is not a concern at this cadence. Anthropic's poll interval defaults to
-300 seconds against a 15-minute scan, and the Codex poll is throttled similarly.
+History: the first gate read the vendors' figures from Headroom's `/stats`
+(`subscription_window.latest`: Claude `seven_day.utilization_pct`, Codex
+`rate_limit.primary_window.used_percent`), configured per fleet with
+`FLEET_BACKEND`, `FLEET_ON_UNKNOWN_USAGE` and `HEADROOM_STATS_URL`, and spent
+one blind run to prime the poller. Broker measurement replaced it and the code
+was removed. Headroom's `--budget` remains an option as a proxy-side backstop
+for API-key paths, which have no utilization window.
 
 ## Routing: narrowed to escalation only
 
@@ -259,7 +233,7 @@ Nemotron (free, local)  --fails-->  Claude / Codex (subscription)
 A 30B model quantised to 4 bits will not solve everything, and when it fails the
 next attempt should be made by a stronger model rather than by the same one
 again. The pieces already exist: a run ending without a pull request, or reaching
-`agent-stuck` after `MAX_ATTEMPTS`, is the escalation signal; the ACP fleets are
+`agent-stuck` after `MAX_ATTEMPTS`, is the escalation signal; `tier:frontier` is
 the higher tier; and `FLEET_USAGE_THRESHOLD` already stops escalation once a
 subscription window is spent. No difficulty classifier is needed, because failure
 is a better signal than a prediction — and it is free to collect.
@@ -309,17 +283,12 @@ Revisit auto-merge only with a track record to point at.
 ## Ordering of the work
 
 1. Local fleet across two or more repositories, proving claim, fan-out and
-   non-collision with free tokens. **In progress.**
-2. Stale-claim reaping and the `agent-stuck` path, which only show up under
-   failure and are easiest to test while the model is weak.
-3. Credential handling and authentication in front of the Canvas UI. This gates
-   everything after it.
-4. One ACP fleet — Codex or Claude Code — on a single real repository.
-5. Second ACP fleet, with the repository partition made explicit.
-
-Frontier tiers are claimable only while weekly usage is under 70%; Claude also
-requires its five-hour usage below 70%. The scanner measures these directly
-from the fleet OAuth homes; Claude Code ACP runs Opus.
+   non-collision with free tokens. Done.
+2. Stale-claim reaping and the `agent-stuck` path. Done.
+3. Credential handling: the broker. Done; Fleet Messenger, behind a password,
+   replaced the Canvas UI.
+4. Frontier tiers (codex through OpenCode, claude through the Claude Code CLI).
+   Running.
 
 ## Related
 

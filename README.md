@@ -14,8 +14,8 @@ and development methodology.
 |---|---|---|
 | [HANDOFF.md](HANDOFF.md) | **Resume here.** Current state, credentials, what is in flight, open items | current |
 | [devhost-agents-runbook.md](devhost-agents-runbook.md) | **Start here.** The running deployment: what is up, routine commands, gotchas | operational |
-| [agent-fleet-design.md](agent-fleet-design.md) | Multiple agent fleets tracking many repos, claiming issues without collision | design; local fleet built |
-| [OpenHands/](OpenHands/) | Agent runtime and control centre | running |
+| [agent-fleet-design.md](agent-fleet-design.md) | Multiple agent fleets tracking many repos, claiming issues without collision | built; local, codex and claude tiers |
+| [OpenHands/](OpenHands/) | Fleet controller: scanner, Fleet Messenger, broker, worker image (Canvas retired 2026-10-04) | running |
 | [Headroom/](Headroom/) | Context compression proxy | running, compression disabled — see below |
 | [Context7/](Context7/) | Documentation retrieval | **tabled** — hosted service, 1,000 free calls/month, spends context |
 | [Beads/](Beads/) | Persistent task graph | wired in as per-repo agent memory (read-only) |
@@ -26,21 +26,24 @@ and development methodology.
 ```text
                         DEVELOPER
                             |
-                  Fleet Messenger (devhost:8800)
-                            |
+     Fleet Messenger (devhost:8800)    agent-fleet-scan.timer
+                     \                  /
+                  fleet/launch.py (one worker container per task)
               +-------------+-------------+
               |             |             |
-        openhands agent  claude-fleet  codex-fleet
-        qwen3-coder:30b   (subscription) (subscription)
+         local tier     codex tier     claude tier
+          OpenCode       OpenCode      Claude Code CLI
+              |             \             /
+     Headroom proxy       credential broker (devhost:8790)
+      (devhost:8787)        ChatGPT / Claude subscriptions
               |
-         Headroom proxy (devhost:8787)
-              |
-         ollama on mlbox -- RTX 4090, 24 GiB
+     ollama on mlbox -- RTX 4090, 24 GiB
 ```
 
-Alongside it, a cron automation scans Gitea for unclaimed issues, claims them by
-assignment, and starts one agent per issue. Agents open pull requests; nothing
-merges without a human.
+The scanner runs every 15 minutes, claims unclaimed `agent` issues in Gitea by
+assignment, and starts one worker per issue. The controller verifies each result
+and opens the pull request; nothing merges without a human. OpenHands Agent
+Canvas, the original runtime and UI, was retired on 2026-10-04.
 
 ## What has been learned so far
 
@@ -98,13 +101,15 @@ instruction every later run reads first. Agents read memory; humans write it.
 
 ## Layers, and where each stands
 
-**Agent runtime — OpenHands.** Running. Three backends configured: the native
-agent on the local model, plus Claude Code and Codex over ACP on subscription
-credentials.
+**Agent runtime — OpenCode and Claude Code.** Running. Local and codex workers
+run OpenCode; claude workers run the Claude Code CLI headless, because the Claude
+subscription serves only Claude Code. Subscription logins are held by a
+credential broker, never by workers. OpenHands Agent Canvas, with its native
+agent and ACP backends, was retired on 2026-10-04.
 
 **Context management — Headroom.** Running as a proxy, compression off pending an
-A/B of its lossless modes. Also the source of the subscription-usage figures the
-fleet scanner gates on.
+A/B of its lossless modes. Local-tier traffic goes through it; the subscription
+usage the scanner gates on now comes from the broker instead.
 
 **Semantic retrieval — Serena.** Registered as an MCP server on devhost but not
 yet exercised by the fleet. The pairing worth testing is retrieve-less plus

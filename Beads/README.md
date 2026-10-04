@@ -86,7 +86,7 @@ because agents need it as much as the host does:
 | Path | Used by |
 |---|---|
 | `~/.local/bin/bd` on devhost | shell use on the host |
-| `~/.openhands/agent-tools/bd` | the Canvas container, via the mounted volume, so it survives a recreate |
+| `~/.openhands/agent-tools/bd` | the Canvas container (retired 2026-10-04), via the mounted volume |
 
 A trial graph lives in `~/beads-trial`, created with `bd init --stealth` so
 nothing was written into a real repository.
