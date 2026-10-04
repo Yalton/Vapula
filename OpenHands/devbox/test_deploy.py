@@ -49,7 +49,7 @@ FAKE_SCP = "#!/bin/sh\necho \"scp $*\" >> \"$FAKE_STATE/log\"\n"
 
 class DeployTests(unittest.TestCase):
     def deploy(self, *, active="yes", before="a", after="b", workers="", direct="", icc="false",
-               ok=True):
+               ok=True, script=None):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
@@ -60,9 +60,10 @@ class DeployTests(unittest.TestCase):
                    "FAKE_SRC": str(SRC), "FAKE_ACTIVE": active, "FAKE_BEFORE": before,
                    "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_DIRECT": direct,
                    "FAKE_ICC": icc}
-            result = subprocess.run(["bash", str(SRC / "deploy.sh")], env=env, text=True,
+            result = subprocess.run(["bash", str(script or SRC / "deploy.sh")], env=env, text=True,
                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
-            log = (Path(tmp) / "log").read_text().splitlines()
+            log_path = Path(tmp) / "log"
+            log = log_path.read_text().splitlines() if log_path.exists() else []
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr)
         return result, log
@@ -139,7 +140,7 @@ class DeployTests(unittest.TestCase):
 
     def test_messenger_modules_ui_and_unit_are_shipped_and_started_only_when_configured(self):
         script = (SRC / "deploy.sh").read_text()
-        self.assertIn("find \"$SRC/messenger\" -name '*.py'", script)
+        self.assertIn("'messenger/*.py'", script)
         _, log = self.deploy()
         staged = self.index(log, "cat > /tmp/fleet-deploy.tar")
         self.assertTrue(any(line.startswith("sudo sha256sum ") and
@@ -156,6 +157,24 @@ class DeployTests(unittest.TestCase):
         start = next(line for line in log if "enable fleet-messenger.service" in line)
         self.assertIn("if [ -f $HOME/.config/agent-fleet/messenger.json ]", start)
         self.assertIn("not started", start)
+
+    def test_untracked_modules_are_never_shipped(self):
+        probe = SRC / "fleet" / f"untracked_probe_{os.getpid()}.py"
+        probe.write_text("")
+        self.addCleanup(probe.unlink, missing_ok=True)
+        _, log = self.deploy()
+        self.assertFalse([line for line in log if probe.name in line])
+        self.assertTrue(any(line.startswith("sudo sha256sum ") and line.endswith("/controller/fleet/isolation.py")
+                            for line in log))
+
+    def test_deploy_outside_a_git_checkout_fails_before_touching_the_host(self):
+        with tempfile.TemporaryDirectory() as copy:
+            script = Path(copy) / "deploy.sh"
+            script.write_text((SRC / "deploy.sh").read_text())
+            result, log = self.deploy(ok=False, script=script)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must run from a git checkout", result.stderr)
+        self.assertEqual(log, [])
 
     def test_messenger_restarts_only_with_no_direct_workers_running(self):
         result, log = self.deploy(direct="")

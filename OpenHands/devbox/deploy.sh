@@ -9,16 +9,16 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Derived, never hardcoded: a list written by hand silently omits a module the
 # scanner imports, and the scan then dies in the container while every local
 # test passes. fleet/merge.py and fleet/project.py were both missed this way.
+# Only git-tracked modules ship: an untracked work-in-progress file in the
+# checkout must never reach devhost before it is committed and reviewed.
+if ! git -C "$SRC" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "deploy.sh must run from a git checkout: the payload is the tracked files" >&2
+  exit 1
+fi
 files=("agent-fleet-scan.py" "agent-fleet-watchdog.py")
 while IFS= read -r module; do
-  files+=("${module#"$SRC"/}")
-done < <(find "$SRC/fleet" -name '*.py' -type f | sort)
-while IFS= read -r module; do
-  files+=("${module#"$SRC"/}")
-done < <(find "$SRC/broker" -name '*.py' -type f | sort)
-while IFS= read -r module; do
-  files+=("${module#"$SRC"/}")
-done < <(find "$SRC/messenger" -name '*.py' -type f | sort)
+  files+=("$module")
+done < <(git -C "$SRC" ls-files -- 'fleet/*.py' 'broker/*.py' 'messenger/*.py' | sort)
 
 # Everything the running broker executes. A deploy restarts the broker only if
 # one of these changed, because a restart drops every in-flight grant.
