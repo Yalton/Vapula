@@ -2021,6 +2021,23 @@ class OrphanWorkerTests(unittest.TestCase):
                                 on_worker=lambda name: events.append(("name", name)))
         self.assertEqual(events, ["register", ("name", self.NAME), "start"])
 
+    def test_a_local_worker_name_is_recorded_before_its_container_starts(self):
+        # reconcile can stop an interrupted launch only if its name was recorded
+        # first; the local tier mints no grant but must still name its worker.
+        for tiers, target in (("", "fleet.isolation.start_worker"),
+                              ("local", "fleet.opencode_worker.start")):
+            events = []
+            with self.subTest(opencode_tiers=tiers), \
+                    patch.dict(os.environ, {"FLEET_OPENCODE_TIERS": tiers}), \
+                    patch.object(scan.isolation, "new_worker_name", return_value=self.NAME), \
+                    patch.object(scan.broker_client, "register") as register, \
+                    patch(target, side_effect=lambda *a, **k: events.append("start") or worker()):
+                scan.start_isolated("/w", "prompt", "local", {}, 10, self.SETTINGS,
+                                    on_worker=lambda name: events.append(("name", name)),
+                                    on_launch=lambda: events.append("launch"))
+            register.assert_not_called()
+            self.assertEqual(events, [("name", self.NAME), "launch", "start"])
+
     def test_dispatch_persists_the_worker_name_on_the_bead(self):
         bead = {"id": "fleet-1", "metadata": {"repo": "o/r", "issue": 1}}
         def fake_spawn(*args, on_worker=None, **kwargs):

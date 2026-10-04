@@ -1102,9 +1102,10 @@ def start_isolated(workdir, prompt, tier, used, max_iterations, settings, on_lau
     so durable bookkeeping (an attempt counter, a crash-window phase) is never
     spent on a launch the broker refused.
 
-    *on_worker* receives a subscription worker's container name just before
-    *on_launch*, so a crash after `docker run` still leaves the name of the
-    container holding the grant on record for recovery to stop and revoke.
+    *on_worker* receives every worker's container name just before
+    *on_launch*, local tiers included, so a crash after `docker run` still
+    leaves the container (and any grant it holds) on record for recovery to
+    stop and revoke.
     """
     name = isolation.new_worker_name()
     worker, token = launch.start(workdir, prompt, tier, used=used,
