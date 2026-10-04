@@ -42,6 +42,37 @@ test("known HTTPS fallback notice does not obscure a finished message", async ({
   await expect(page.getByText(/Falling back from WebSockets/)).toHaveCount(0);
 });
 
+test("OpenCode text snapshots stay one bubble during streaming and reload", async ({ page }) => {
+  await signIn(page);
+  const threads = await page.evaluate(async () =>
+    (await fetch("/api/contacts/local/threads")).json());
+  const thread = threads.find((item: { instruction: string }) =>
+    item.instruction === "Seeded direct task");
+  const first = { seq: 1, series: 0, bead_seq: 0, event: {
+    id: "token-1", type: "token", content: "Hello", messageId: "turn-1", partId: "part-1",
+  } };
+  const second = { seq: 2, series: 0, bead_seq: 0, event: {
+    id: "token-2", type: "token", content: "Hello world", messageId: "turn-1", partId: "part-1",
+  } };
+  let loaded = false;
+  await page.route(`**/api/threads/${thread.id}/events?*`, (route) => {
+    const after = Number(new URL(route.request().url()).searchParams.get("after") ?? 0);
+    const items = after ? [] : loaded ? [first, second] : [first];
+    if (!after) loaded = true;
+    return route.fulfill({ json: { items, next: items.at(-1)?.seq ?? after } });
+  });
+  await page.route(`**/api/threads/${thread.id}/stream?*`, (route) =>
+    route.fulfill({ status: 200, contentType: "text/event-stream",
+      body: `data: ${JSON.stringify({ type: "event", ...second })}\n\n` }));
+  await page.getByRole("button", { name: /Seeded direct task/ }).click();
+  await expect(page.getByTestId("opencode-token")).toHaveCount(1);
+  await expect(page.getByTestId("opencode-token")).toContainText("Hello world");
+  await page.reload();
+  await page.getByRole("button", { name: /Seeded direct task/ }).click();
+  await expect(page.getByTestId("opencode-token")).toHaveCount(1);
+  await expect(page.getByTestId("opencode-token")).toContainText("Hello world");
+});
+
 test("seeded direct thread renders agent events, stalled reason, retry, and queues a message", async ({ page }) => {
   await signIn(page);
   await page.getByRole("button", { name: /Seeded direct task/ }).click();

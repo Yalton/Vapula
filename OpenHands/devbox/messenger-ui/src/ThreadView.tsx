@@ -14,6 +14,21 @@ type Entry =
 
 const benignFallback = /^Warning: Falling back from WebSockets to HTTPS transport\. unexpected status 403 Forbidden: protocol upgrade not allowed, url: wss?:\/\/[^\s]+\/v1\/responses\s*/;
 
+const openCodeTypes = new Set(["token", "tool_call", "step_start", "step_finish", "error", "compaction", "execution_complete"]);
+
+function openCodeEvent(event: CachedEvent["event"]) {
+  const type = String(event.type ?? "");
+  const detail = type === "token" ? String(event.content ?? "")
+    : type === "tool_call" ? `${String(event.tool ?? "tool")} · ${String(event.status ?? "")}${event.output ? `\n${String(event.output).slice(0, 2000)}` : ""}`
+    : type === "error" ? String(event.error ?? "OpenCode error")
+    : type === "execution_complete" ? event.cancelled ? "Turn stopped" : event.success ? "Turn complete" : String(event.error ?? "Turn failed")
+    : type === "compaction" ? "Context compacted" : type.replaceAll("_", " ");
+  return <div data-testid={`opencode-${type}`} className="max-w-[90%] rounded border border-neutral-700 bg-neutral-900 p-2 text-sm">
+    <div className="mb-1 text-xs text-violet-300">{type.replaceAll("_", " ")}</div>
+    <div className="whitespace-pre-wrap break-words">{detail}</div>
+  </div>;
+}
+
 /** Keep the stored event intact; omit a known broker transport notice from the UI. */
 function displayEvent(event: CachedEvent["event"]): CachedEvent["event"] {
   const action = event.action;
@@ -82,7 +97,16 @@ export function ThreadView({ threadId, onAuthLost }: { threadId: string; onAuthL
 
   const displayEvents = useMemo(() => events.map((e) => ({ ...e, event: displayEvent(e.event) })), [events]);
   const all = useMemo(() => displayEvents.map((e) => e.event), [displayEvents]);
-  const visible = useMemo(() => displayEvents.filter((e) => shouldRenderEvent(e.event as never)), [displayEvents]);
+  const visible = useMemo(() => {
+    const latestToken = new Map<string, number>();
+    displayEvents.forEach(({ event }, index) => {
+      if (event.type === "token") latestToken.set(`${String(event.messageId)}:${String(event.partId)}`, index);
+    });
+    return displayEvents.filter(({ event }, index) => {
+      if (event.type === "token" && latestToken.get(`${String(event.messageId)}:${String(event.partId)}`) !== index) return false;
+      return openCodeTypes.has(String(event.type ?? "")) || shouldRenderEvent(event as never);
+    });
+  }, [displayEvents]);
   const entries = useMemo(() => timeline(visible, thread?.messages ?? []), [visible, thread?.messages]);
 
   const send = (e: FormEvent) => {
@@ -159,8 +183,9 @@ export function ThreadView({ threadId, onAuthLost }: { threadId: string; onAuthL
                     `Bead ${entry.bead_seq}/${plan?.beads.length ?? 0}: ${title} · series ${entry.series + 1}`;
                 })()}
               </div>}
-            <EventMessage event={entry.event as never} messages={all as never}
-              isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />
+            {openCodeTypes.has(String(entry.event.type ?? "")) ? openCodeEvent(entry.event) :
+              <EventMessage event={entry.event as never} messages={all as never}
+                isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />}
           </div>
         ) : (
           <div key={`m-${entry.key}`} data-testid="owner-message" className="ml-auto max-w-[80%] rounded bg-violet-900 p-2">

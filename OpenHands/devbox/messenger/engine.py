@@ -181,10 +181,11 @@ def _no_change(workspace, starting_sha):
 
 class Engine:
     def __init__(self, store, cfg, gitea_client, capacity, *, workspace_root, token, clock=time.time,
-                 wake=None, mirror=None, beads=False):
+                 wake=None, mirror=None, beads=False, opencode_runtime=None):
         self.store, self.cfg, self.git, self.capacity = store, cfg, gitea_client, capacity
         # beads: plan Local direct tasks into beads. mirror: a BeadsMirror, or None to skip mirroring.
         self.beads, self.mirror = beads, mirror
+        self.opencode_runtime = opencode_runtime
         self.workspace_root, self.token, self.clock = Path(workspace_root), token, clock
         # Serializes the engine's own passes (tick, recover). HTTP handlers never
         # take it: they only record a request and wake the engine.
@@ -247,7 +248,7 @@ class Engine:
         if attempt and not attempt["finished_at"]:
             if thread["state"] in {"starting", "planning", "running"} and attempt["container"]:
                 try:
-                    launch.stop_and_revoke(attempt["container"])
+                    self._stop_attempt(attempt)
                 except Exception as stop_exc:  # noqa: BLE001 - never abandon a live worker
                     self.store.set_state(thread["id"], thread["state"],
                                          f"{detail}; could not stop the worker to give up: "
@@ -380,7 +381,9 @@ class Engine:
             clone, source = str(thread_repo), self._head(thread_repo)
             if previous and previous["bead_seq"] != n:
                 previous_failure = ""  # another bead's (or the planner's) outcome
-        attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), provider, bead_seq=n)
+        use_opencode = provider == "local" and self.opencode_runtime is not None
+        attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), provider,
+                                            bead_seq=n, runtime="opencode" if use_opencode else "openhands")
         self.store.set_state(thread["id"], "starting")
         name = isolation.new_direct_name()
         try:
@@ -400,13 +403,23 @@ class Engine:
                                      done_titles=[b["title"] for b in beads if b["state"] == "done"],
                                      verify_command=settings["verify_command"], new_repo=created,
                                      follow_ups=follow_ups, previous_failure=previous_failure)
-            worker, _ = launch.start(str(workdir), prompt, provider, used=None,
-                                     max_iterations=MAX_ITERATIONS, settings=settings, name=name,
-                                     on_worker=lambda n: self.store.update_attempt(attempt_id, container=n))
+            if use_opencode:
+                self.store.update_attempt(attempt_id, container=name)
+                worker = self.opencode_runtime.launch(str(workdir), name)
+                self.store.update_attempt(attempt_id, endpoint=worker.endpoint,
+                                          key=worker.key, conversation=worker.conversation, stage="launched")
+                self.opencode_runtime.start_turn(self.store.attempt(attempt_id), prompt)
+            else:
+                worker, _ = launch.start(str(workdir), prompt, provider, used=None,
+                                         max_iterations=MAX_ITERATIONS, settings=settings, name=name,
+                                         on_worker=lambda n: self.store.update_attempt(attempt_id, container=n))
         except Exception as exc:  # noqa: BLE001 - hand the thread back to the queue
             cleanup = ""
             try:
-                launch.stop_and_revoke(name)
+                if use_opencode:
+                    self._stop_attempt(self.store.attempt(attempt_id))
+                else:
+                    launch.stop_and_revoke(name)
             except Exception as stop_exc:  # noqa: BLE001 - the container may still be running
                 cleanup = f"; cleanup failed: {self._clean(stop_exc, 200)}"
             # Finished, with the name kept: the next tick waits for it and the reaper stops it.
@@ -417,8 +430,9 @@ class Engine:
             return
         for message in pending:
             self.store.mark_delivered(message["id"], attempt_id)
-        self.store.update_attempt(attempt_id, container=worker.container, endpoint=worker.endpoint,
-                                  key=worker.key, conversation=worker.conversation, stage="launched")
+        if not use_opencode:
+            self.store.update_attempt(attempt_id, container=worker.container, endpoint=worker.endpoint,
+                                      key=worker.key, conversation=worker.conversation, stage="launched")
         self.store.set_state(thread["id"], "running")
 
     def _delivered(self, thread):
@@ -428,6 +442,12 @@ class Engine:
     def worker(self, attempt):
         return isolation.Worker(attempt["container"], attempt["endpoint"], attempt["key"],
                                 attempt["conversation"])
+
+    def _stop_attempt(self, attempt):
+        if attempt["runtime"] == "opencode":
+            self.opencode_runtime.stop(attempt)
+        else:
+            launch.stop_and_revoke(attempt["container"])
 
     # Beaded threads: queued -> planning -> queued at bead 1
     def thread_repo(self, thread):
@@ -560,6 +580,12 @@ class Engine:
         self._resume_starting(thread, self.store.current_attempt(thread["id"]))
 
     def _resume_starting(self, thread, attempt):
+        if attempt and attempt["runtime"] == "opencode":
+            if attempt["container"]:
+                self._stop_attempt(attempt)
+            self.store.update_attempt(attempt["id"], status="interrupted", finished_at=now())
+            self.store.set_state(thread["id"], "queued", "restarted before OpenCode prompt settled")
+            return
         if attempt and attempt["container"] and attempt["endpoint"] and attempt["conversation"]:
             self.store.set_state(thread["id"], "running")
             return
@@ -586,12 +612,18 @@ class Engine:
         """Send the owner's queued messages to the live worker, oldest first."""
         for message in self.store.pending_messages(thread["id"]):
             try:
-                worker_events.send_message(self.worker(attempt), message["text"])
+                if attempt["runtime"] == "opencode":
+                    if not self.opencode_runtime.steer(attempt, message["id"], message["text"]):
+                        return True  # The finished turn leaves this for a follow-up.
+                else:
+                    worker_events.send_message(self.worker(attempt), message["text"])
             except Exception as exc:  # noqa: BLE001 - stays pending: next tick or a follow-up
                 print(f"messenger: {thread['id']} could not deliver a message: {self._clean(exc)}",
                       file=sys.stderr)
-                return
-            self.store.mark_delivered(message["id"], attempt["id"])
+                return False
+            if attempt["runtime"] != "opencode":
+                self.store.mark_delivered(message["id"], attempt["id"])
+        return True
 
     def _cache_final_events(self, thread, attempt):
         """The poller may not have read the last events; read them before the stop."""
@@ -606,16 +638,19 @@ class Engine:
     # running -> publishing
     def _on_running(self, thread):
         attempt = self.store.current_attempt(thread["id"])
-        status = self._worker_outcome(self.worker(attempt))
+        status = (self.opencode_runtime.status(attempt) if attempt["runtime"] == "opencode"
+                  else self._worker_outcome(self.worker(attempt)))
         if not status:
             # Still working: steer it now. A terminal worker never gets a message
             # (it would be lost); it stays pending and becomes a follow-up.
             self._deliver_pending(thread, attempt)
             return
-        if status != GONE:
+        if attempt["runtime"] == "opencode" and not self._deliver_pending(thread, attempt):
+            return  # An accepted turn still needs its durable delivery mark.
+        if status != GONE and attempt["runtime"] != "opencode":
             self._cache_final_events(thread, attempt)
         # StopFailed propagates to step(): an unquiesced checkout is never imported.
-        launch.stop_and_revoke(attempt["container"])
+        self._stop_attempt(attempt)
         isolation.reclaim_candidate(attempt["workspace"])
         self.store.update_attempt(attempt["id"], status=status, finished_at=now())
         if status not in {"FINISHED", GONE}:
