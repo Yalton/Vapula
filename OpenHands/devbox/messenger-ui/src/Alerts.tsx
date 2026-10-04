@@ -56,7 +56,7 @@ export function Alerts({ onOpenThread, onAuthLost }:
         <Bell size={16} aria-hidden="true" />
         {count > 0 && <span data-testid="alert-count" className="absolute -right-1.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-400 px-1 text-[10px] font-bold leading-none text-slate-950">{count}</span>}
       </span>
-      <span className="min-w-0 truncate text-sm max-lg:hidden">{count ? `${count} alert${count === 1 ? "" : "s"}` : "No alerts"}</span>
+      <span className="min-w-0 truncate max-lg:hidden">{count ? `${count} alert${count === 1 ? "" : "s"}` : "No alerts"}</span>
     </button>
     {open && <div ref={panelRef} role="dialog" aria-label="Controller alerts" tabIndex={-1}
       className="absolute left-full top-0 z-30 ml-3 flex max-h-[min(32rem,calc(100dvh-6rem))] w-[min(24rem,calc(100vw-6rem))] flex-col overflow-hidden rounded-3xl border border-white/10 bg-[#171e30] text-slate-100 shadow-2xl shadow-black/50 outline-none max-lg:ml-2">
@@ -64,7 +64,7 @@ export function Alerts({ onOpenThread, onAuthLost }:
         <div><div className="text-xs uppercase tracking-[.15em] text-violet-300">Fleet controller</div>
           <h2 className="mt-0.5 text-base font-semibold">Alerts</h2></div>
         <div className="flex items-center gap-1">
-          {count > 0 && <button onClick={clear} className="rounded-lg px-2.5 py-1.5 text-xs text-slate-300 hover:bg-white/5 hover:text-white"><span className="text-xs">Clear all</span></button>}
+          {count > 0 && <button onClick={clear} className="rounded-lg px-2.5 py-1.5 text-xs text-slate-300 hover:bg-white/5 hover:text-white">Clear all</button>}
           <button onClick={() => { setOpen(false); buttonRef.current?.focus(); }} aria-label="Close alerts" className="rounded-lg p-2 text-slate-400 hover:bg-white/5 hover:text-white"><X size={16} /></button>
         </div>
       </div>
@@ -76,7 +76,7 @@ export function Alerts({ onOpenThread, onAuthLost }:
               <div className="text-[11px] text-slate-400">{when(alert.time)}</div>
               <p className="mt-1 break-words text-sm leading-5 text-slate-100">{alert.text}</p>
               {alert.thread && alert.contact ? <button onClick={() => { setOpen(false); onOpenThread(alert.contact!, alert.thread!); }}
-                className="mt-2 inline-flex items-center gap-1 rounded-lg text-xs font-medium text-violet-200 hover:text-violet-100"><span className="text-xs">Open {alert.repo}#{alert.issue}</span><ArrowUpRight size={13} /></button>
+                className="mt-2 inline-flex items-center gap-1 rounded-lg text-xs font-medium text-violet-200 hover:text-violet-100"><span>Open {alert.repo}#{alert.issue}</span><ArrowUpRight size={13} /></button>
                 : alert.repo && <div className="mt-2 text-xs text-slate-500">{alert.repo}#{alert.issue}</div>}
             </div>
             <button onClick={() => dismiss(alert)} aria-label="Dismiss alert" title="Dismiss"

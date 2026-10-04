@@ -270,3 +270,22 @@ test("a running thread shows the worker's live broker usage and keeps it current
   }).toPass({ timeout: 20_000 });
   await expect(page.getByText("Disconnected · reconnecting")).toHaveCount(0);
 });
+
+test("Tailwind text-size classes on buttons win over the element defaults", async ({ page }) => {
+  await signIn(page);
+  const fontSize = (locator: import("@playwright/test").Locator) =>
+    locator.evaluate((el) => getComputedStyle(el).fontSize);
+  // text-sm rail button and text-xs panel button.
+  const rail = page.getByRole("button", { name: /Controller alerts/ });
+  expect(await fontSize(rail)).toBe("14px");
+  await rail.click();
+  const clear = page.getByRole("dialog", { name: "Controller alerts" }).getByRole("button", { name: "Clear all" });
+  expect(await fontSize(clear)).toBe("12px");
+  await page.keyboard.press("Escape");
+  // text-xs Retry button in a stalled thread's header (earlier tests may retry the seeded direct task).
+  await page.getByRole("button", { name: /Stalled bead task/ }).click();
+  const retry = page.getByRole("button", { name: "Retry" });
+  await expect(retry).toBeVisible();
+  expect(await fontSize(retry)).toBe("12px");
+  await page.screenshot({ path: "test-results/thread-header-buttons.png" });
+});
