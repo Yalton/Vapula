@@ -10,6 +10,7 @@ from pathlib import Path
 
 from messenger import capacity, config, engine, gitea, server, tickets, worker_events
 from messenger.bd_mirror import BeadsMirror
+from messenger.opencode_runtime import OpenCodeRuntime
 from messenger.store import Store
 
 
@@ -44,12 +45,13 @@ def main():
                        or Path.home() / ".local/state/fleet-messenger/messenger.db"))
     client = gitea.Client(os.environ.get("GITEA_URL", "https://gitea.example"), token)
     wake = threading.Event()
+    opencode_runtime = OpenCodeRuntime(store, wake=wake)
     mirror = BeadsMirror(Path(os.environ.get("FLEET_MESSENGER_BEADS_DIR")
                               or Path.home() / "agent-fleet/beads/messenger"),
                          bd_bin=os.environ.get("BD_BIN", "bd"))
     eng = engine.Engine(store, cfg, client, capacity.Capacity(),
                         workspace_root=Path(os.environ["FLEET_WORKSPACE_ROOT"]), token=token, wake=wake,
-                        mirror=mirror, beads=True)
+                        mirror=mirror, beads=True, opencode_runtime=opencode_runtime)
     eng.recover()
     eng.reap_orphans()
 
@@ -58,7 +60,8 @@ def main():
         series_by_thread = {}
         for thread in store.open_direct():
             attempt = store.current_attempt(thread["id"])
-            if thread["state"] in {"planning", "running"} and attempt and attempt["key"]:
+            if (thread["state"] in {"planning", "running"} and attempt and attempt["key"]
+                    and attempt["runtime"] != "opencode"):
                 live.append((thread["id"], eng.worker(attempt), attempt["bead_seq"]))
                 series_by_thread[thread["id"]] = attempt["series"]
         worker_events.poll_once(store, live, series_by_thread=series_by_thread)
@@ -76,8 +79,11 @@ def main():
     threading.Thread(target=_loop, args=("poller", 2, None, poll, eng._clean), daemon=True).start()
     app = server.App(cfg, store, eng, wake=wake, ui_dir=os.environ.get("FLEET_MESSENGER_UI"),
                      can_write=can_write_override(client))
-    server.serve(app, os.environ.get("FLEET_MESSENGER_HOST", "0.0.0.0"),
-                 int(os.environ.get("FLEET_MESSENGER_PORT", "8800")))
+    try:
+        server.serve(app, os.environ.get("FLEET_MESSENGER_HOST", "0.0.0.0"),
+                     int(os.environ.get("FLEET_MESSENGER_PORT", "8800")))
+    finally:
+        opencode_runtime.close()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,300 @@
+"""Real OpenCode worker, Messenger event store, and confirmed cleanup."""
+
+import os
+import secrets
+import subprocess
+from pathlib import Path
+import json
+import tempfile
+import time
+import unittest
+import threading
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from fleet import isolation
+from fleet.harness_contract import TurnOutcome
+from messenger import config, engine, server
+from messenger.config import Config, Contact
+from messenger.opencode_runtime import OpenCodeRuntime, _Session
+from messenger.store import Store
+
+
+class OpenCodeRecoveryTests(unittest.TestCase):
+    def test_failed_delivery_write_never_queues_or_publishes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp) / "messenger.db")
+            thread_id = store.create_direct("local", "lab/repo", "task")
+            attempt_id = store.new_attempt(thread_id, "main", str(Path(temp) / "workspace"),
+                                           "local", runtime="opencode")
+            store.update_attempt(attempt_id, container="fleet-direct-steeringfixture")
+            store.set_state(thread_id, "running")
+            message_id = store.add_message(thread_id, "steer once")
+            runtime = OpenCodeRuntime(store, model="unused", base_url="http://127.0.0.1:1/v1")
+            cfg = Config((Contact("local", "Local", "local", None, ("direct",)),),
+                         ("lab/repo",), "password-hash", 1)
+            eng = engine.Engine(store, cfg, MagicMock(), MagicMock(), workspace_root=Path(temp),
+                                token="test", opencode_runtime=runtime)
+            harness = MagicMock()
+            harness.stop_execution = AsyncMock()
+            harness.run_prompt = AsyncMock(return_value=TurnOutcome(success=True))
+            harness.client.aclose = AsyncMock()
+            session = _Session(MagicMock(), harness, thread_id, attempt_id, 0, 0)
+            session.accepting = True
+
+            async def install():
+                runtime._sessions["fleet-direct-steeringfixture"] = session
+
+            async def count_queue():
+                return session.messages.qsize()
+
+            original_mark = store.mark_delivered
+            calls = 0
+
+            def flaky_mark(*args):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise OSError("temporary database write failure")
+                return original_mark(*args)
+
+            try:
+                runtime._call(install())
+                with patch.object(store, "mark_delivered", side_effect=flaky_mark):
+                    self.assertFalse(eng._deliver_pending(store.thread(thread_id), store.attempt(attempt_id)))
+                    self.assertEqual(runtime._call(count_queue()), 0)
+                    runtime._call(runtime._work(session, ("initial", "task")))
+                    with patch.object(runtime, "stop"), patch("fleet.isolation.reclaim_candidate"):
+                        eng.step(store.thread(thread_id))
+                self.assertEqual(runtime._call(count_queue()), 0)
+                self.assertIsNone(store.messages(thread_id)[0]["attempt_id"])
+                self.assertEqual(store.current_attempt(thread_id)["status"], "ERROR")
+                self.assertEqual(store.thread(thread_id)["state"], "queued")
+                self.assertNotEqual(store.thread(thread_id)["state"], "publishing")
+                self.assertEqual(message_id, 1)
+            finally:
+                runtime.close()
+
+    def test_committed_claim_before_restart_replays_without_publishing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp) / "messenger.db")
+            thread_id = store.create_direct("local", "lab/repo", "task")
+            attempt_id = store.new_attempt(thread_id, "main", str(Path(temp) / "workspace"),
+                                           "local", runtime="opencode")
+            store.update_attempt(attempt_id, container="fleet-direct-claimedfixture",
+                                 endpoint="http://127.0.0.1:1", key="secret", conversation="ses_old")
+            message_id = store.add_message(thread_id, "apply this instruction")
+            store.mark_delivered(message_id, attempt_id)
+            store.set_state(thread_id, "running")
+            runtime = OpenCodeRuntime(store, model="unused", base_url="http://127.0.0.1:1/v1")
+            cfg = Config((Contact("local", "Local", "local", None, ("direct",)),),
+                         ("lab/repo",), "password-hash", 1)
+            eng = engine.Engine(store, cfg, MagicMock(), MagicMock(), workspace_root=Path(temp),
+                                token="test", opencode_runtime=runtime)
+            try:
+                with patch("fleet.isolation.reclaim_candidate"):
+                    eng.step(store.thread(thread_id))
+                self.assertEqual(store.current_attempt(thread_id)["status"], "ERROR")
+                self.assertNotEqual(store.thread(thread_id)["state"], "publishing")
+                self.assertEqual([m["text"] for m in eng._delivered(store.thread(thread_id))],
+                                 ["apply this instruction"])
+                self.assertEqual(store.pending_messages(thread_id), [])
+            finally:
+                runtime.close()
+
+    def test_abort_error_does_not_submit_queued_steering(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp) / "messenger.db")
+            thread_id = store.create_direct("local", "lab/repo", "task")
+            attempt_id = store.new_attempt(thread_id, "main", str(Path(temp) / "workspace"),
+                                           "local", runtime="opencode")
+            store.update_attempt(attempt_id, container="fleet-direct-abortfixture")
+            store.set_state(thread_id, "running")
+            message_id = store.add_message(thread_id, "steer")
+            runtime = OpenCodeRuntime(store, model="unused", base_url="http://127.0.0.1:1/v1")
+            harness = MagicMock()
+            harness.run_prompt = AsyncMock(side_effect=RuntimeError("abort was not acknowledged"))
+            harness.stop_execution = AsyncMock()
+            harness.client.aclose = AsyncMock()
+            session = _Session(MagicMock(), harness, thread_id, attempt_id, 0, 0)
+            session.accepting = True
+
+            async def run():
+                runtime._sessions["fleet-direct-abortfixture"] = session
+                session.messages.put_nowait((f"messenger-{message_id}", "steer"))
+                await runtime._work(session, ("initial", "task"))
+
+            try:
+                store.mark_delivered(message_id, attempt_id)
+                runtime._call(run())
+                self.assertEqual(harness.run_prompt.await_count, 1)
+                self.assertEqual(store.attempt(attempt_id)["status"], "ERROR")
+                self.assertEqual(session.messages.qsize(), 1)
+                self.assertNotEqual(store.thread(thread_id)["state"], "publishing")
+            finally:
+                runtime.close()
+
+    def test_restarted_unsettled_attempt_cannot_publish(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp) / "messenger.db")
+            thread_id = store.create_direct("local", "lab/repo", "task")
+            attempt_id = store.new_attempt(thread_id, "main", str(Path(temp) / "workspace"),
+                                           "local", runtime="opencode")
+            store.update_attempt(attempt_id, container="fleet-direct-interruptedfixture",
+                                 endpoint="http://127.0.0.1:1", key="secret", conversation="ses_old")
+            store.add_events(thread_id, [{"id": "event-before-restart", "type": "token", "content": "work"}])
+            store.set_state(thread_id, "running")
+            runtime = OpenCodeRuntime(store, model="unused", base_url="http://127.0.0.1:1/v1")
+            cfg = Config((Contact("local", "Local", "local", None, ("direct",)),),
+                         ("lab/repo",), "password-hash", 1)
+            eng = engine.Engine(store, cfg, MagicMock(), MagicMock(), workspace_root=Path(temp),
+                                token="test", opencode_runtime=runtime)
+            try:
+                with patch("fleet.isolation.reclaim_candidate"):
+                    eng.step(store.thread(thread_id))
+                self.assertNotEqual(store.thread(thread_id)["state"], "publishing")
+                self.assertEqual(store.current_attempt(thread_id)["status"], "ERROR")
+                self.assertEqual(store.events(thread_id)[0]["event"]["id"], "event-before-restart")
+            finally:
+                runtime.close()
+
+
+@unittest.skipUnless(os.environ.get("FLEET_TEST_OPENCODE_IMAGE") and os.environ.get("FLEET_TEST_OLLAMA_URL"),
+                     "requires a built worker image and local model endpoint")
+class OpenCodeRuntimeTests(unittest.TestCase):
+    def test_real_worker_events_are_durable_after_stop(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Path(temp) / "workspace"
+            workspace.mkdir()
+            isolation.make_worker_writable(workspace)
+            store = Store(Path(temp) / "messenger.db")
+            thread_id = store.create_direct("local", "lab/repo", "Reply READY")
+            attempt_id = store.new_attempt(thread_id, "main", str(workspace), "local", runtime="opencode")
+            # A separate Messenger store may reap its own fleet-direct-* names
+            # on this shared Docker daemon. Give the isolated test its own name.
+            name = "fleet-opencode-test-" + secrets.token_hex(8)
+            store.update_attempt(attempt_id, container=name)
+            runtime = OpenCodeRuntime(
+                store, model=os.environ.get("FLEET_TEST_OLLAMA_MODEL", "qwen2.5-coder:7b"),
+                base_url=os.environ["FLEET_TEST_OLLAMA_URL"],
+                image=os.environ["FLEET_TEST_OPENCODE_IMAGE"], network="bridge",
+            )
+            try:
+                worker = runtime.launch(str(workspace), name)
+                store.update_attempt(attempt_id, endpoint=worker.endpoint, key=worker.key,
+                                     conversation=worker.conversation, stage="launched")
+                attempt = store.attempt(attempt_id)
+                runtime.start_turn(attempt, "Reply exactly READY.")
+                deadline = time.monotonic() + 90
+                while time.monotonic() < deadline and not runtime.status(attempt):
+                    time.sleep(0.1)
+                self.assertEqual(runtime.status(attempt), "FINISHED")
+                rows = store.events(thread_id)
+                self.assertTrue(any(row["event"].get("type") == "token" for row in rows))
+                self.assertEqual(sum(row["event"].get("type") == "execution_complete" for row in rows), 1)
+                runtime.stop(attempt)
+                self.assertEqual(isolation.container_state(name), "")
+                self.assertTrue(store.events(thread_id))
+            finally:
+                if isolation.container_state(name):
+                    runtime.stop(store.attempt(attempt_id))
+                runtime.close()
+
+    def test_api_thread_launches_worker_and_persists_steering(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp) / "messenger.db")
+            wake = threading.Event()
+            runtime = OpenCodeRuntime(
+                store, wake=wake, model=os.environ.get("FLEET_TEST_OLLAMA_MODEL", "qwen2.5-coder:7b"),
+                base_url=os.environ["FLEET_TEST_OLLAMA_URL"],
+                image=os.environ["FLEET_TEST_OPENCODE_IMAGE"], network="bridge",
+            )
+            cfg = Config((Contact("local", "Local", "local", None, ("direct",)),),
+                         ("lab/repo",), config.hash_password("pw"), 1)
+            git = MagicMock()
+            git.settings.return_value = {"integration_branch": "integration", "verify_command": "true",
+                                         "broker_budget": 10, "broker_deadline_seconds": 60}
+            git.clone_url.return_value = "unused-test-fixture"
+            capacity = MagicMock()
+            capacity.decide.return_value = ("local", "")
+            eng = engine.Engine(store, cfg, git, capacity, workspace_root=Path(temp), token="test-token",
+                                wake=wake, beads=True, opencode_runtime=runtime)
+            app = server.App(cfg, store, eng, wake=wake, ui_dir=None)
+
+            def call(method, path, body=None, cookie=""):
+                headers = {"Content-Type": "application/json", "Cookie": cookie}
+                status, reply_headers, payload = app.handle(
+                    method, path, headers, json.dumps(body).encode() if body is not None else b""
+                )
+                return status, reply_headers, json.loads(payload or b"null")
+
+            status, headers, _ = call("POST", "/login", {"password": "pw"})
+            self.assertEqual(status, 200)
+            cookie = headers["Set-Cookie"].split(";")[0]
+            status, _, thread = call("POST", "/api/contacts/local/threads",
+                                     {"repo": "lab/repo", "instruction": "Write 200 numbered lines."}, cookie)
+            self.assertEqual(status, 201)
+            thread_id = thread["id"]
+            # The existing planner owns this transition in production. Enter
+            # the planned execution state to exercise the same Local branch.
+            store.set_plan(thread_id, 0, [{"title": "Write lines", "description": "Write 200 numbered lines",
+                                           "acceptance": "A response is produced"}], "local")
+            store.set_state(thread_id, "queued", bead_seq=1)
+
+            def prepare(workdir, _clone, _branch, **_kwargs):
+                path = Path(workdir)
+                path.mkdir()
+                isolation.make_worker_writable(path)
+                return path, "fixture-sha"
+
+            try:
+                with patch("fleet.recovery.prepare", side_effect=prepare), patch.object(
+                    eng, "_head", return_value="fixture-sha"
+                ), patch("fleet.isolation.new_direct_name",
+                         return_value="fleet-opencode-test-" + secrets.token_hex(8)):
+                    eng.step(store.thread(thread_id))
+                attempt = store.current_attempt(thread_id)
+                self.assertEqual(attempt["runtime"], "opencode")
+                self.assertEqual(store.thread(thread_id)["state"], "running",
+                                 (store.thread(thread_id)["reason"], attempt["detail"]))
+                status, _, result = call("POST", f"/api/threads/{thread_id}/messages",
+                                          {"text": "Now reply exactly STEERED."}, cookie)
+                self.assertEqual(status, 202)
+                eng.step(store.thread(thread_id))
+                delivered = store.messages(thread_id)
+                self.assertEqual(len(delivered), 1)
+                self.assertEqual(delivered[0]["attempt_id"], attempt["id"])
+                deadline = time.monotonic() + 120
+                while time.monotonic() < deadline and not runtime.status(attempt):
+                    time.sleep(0.1)
+                if runtime.status(attempt) != "FINISHED":
+                    logs = subprocess.run(["docker", "logs", "--tail", "25", attempt["container"]],
+                                          capture_output=True, text=True)
+                    self.fail(str(([r["event"] for r in store.events(thread_id)
+                                    if r["event"].get("type") in {"error", "execution_complete"}],
+                                   isolation.container_state(attempt["container"]),
+                                   (logs.stdout + logs.stderr)[-2000:])))
+                status, _, body = call("GET", f"/api/threads/{thread_id}/events?after=0", cookie=cookie)
+                self.assertEqual(status, 200)
+                events = body["items"]
+                self.assertTrue(any(row["event"].get("type") == "token" for row in events))
+                self.assertEqual(sum(row["event"].get("type") == "execution_complete" for row in events), 2)
+                self.assertTrue(any(row["event"].get("messageId") == f"messenger-{delivered[0]['id']}"
+                                    for row in events))
+                self.assertTrue(any("STEERED" in str(row["event"].get("content", "")).upper()
+                                    for row in events if row["event"].get("type") == "token"), events)
+                last = events[-1]["seq"]
+                status, _, page = call("GET", f"/api/threads/{thread_id}/events?after={last}", cookie=cookie)
+                self.assertEqual(page["items"], [])
+                eng.step(store.thread(thread_id))
+                self.assertEqual(store.thread(thread_id)["state"], "publishing")
+                self.assertEqual(isolation.container_state(attempt["container"]), "")
+                self.assertTrue(store.events(thread_id))
+            finally:
+                attempt = store.current_attempt(thread_id)
+                if attempt and attempt["container"] and isolation.container_state(attempt["container"]):
+                    runtime.stop(attempt)
+                runtime.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

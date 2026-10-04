@@ -1,0 +1,162 @@
+"""Opt-in production-boundary check for a real isolated OpenCode worker."""
+
+import asyncio
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from fleet import isolation
+from fleet.opencode_config import local_model_config
+from fleet.opencode_docker import OpenCodeDockerWorker, OpenCodeCleanupUnconfirmed, _docker_command, start_opencode_worker
+
+
+@unittest.skipUnless(
+    shutil.which("docker") and os.environ.get("FLEET_TEST_OPENCODE_IMAGE")
+    and os.environ.get("FLEET_TEST_OLLAMA_URL"),
+    "requires Docker image and FLEET_TEST_OLLAMA_URL",
+)
+class OpenCodeDockerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_container_session_events_and_model_reply(self):
+        model = os.environ.get("FLEET_TEST_OLLAMA_MODEL", "qwen2.5-coder:7b")
+        with tempfile.TemporaryDirectory() as workspace:
+            isolation.make_worker_writable(Path(workspace))
+            worker = await start_opencode_worker(
+                workspace,
+                local_model_config(
+                    model, os.environ["FLEET_TEST_OLLAMA_URL"],
+                    context_tokens=32768, output_tokens=4096,
+                ),
+                image=os.environ["FLEET_TEST_OPENCODE_IMAGE"],
+                network="bridge",
+            )
+            api = worker.client()
+            try:
+                session_id = await api.create_session()
+                stream = api.events(inactivity_timeout=25)
+                try:
+                    await asyncio.wait_for(anext(stream), 10)
+                    await api.post_prompt(session_id, {
+                        "parts": [{"type": "text", "text": "Reply with exactly READY."}],
+                        "model": {"providerID": "fleet", "modelID": model},
+                    })
+                    event_types = set()
+                    async with asyncio.timeout(90):
+                        async for event in stream:
+                            event_types.add(event.get("type"))
+                            if event.get("type") in ("session.idle", "session.error"):
+                                break
+                finally:
+                    await stream.aclose()
+                messages = await api.messages(session_id)
+                assistant = [
+                    "".join(part.get("text", "") for part in message.get("parts", [])
+                            if part.get("type") == "text")
+                    for message in messages if message.get("info", {}).get("role") == "assistant"
+                ]
+                self.assertIn("session.idle", event_types)
+                self.assertIn("READY", assistant[-1] if assistant else "")
+            finally:
+                await api.aclose()
+                await worker.stop()
+
+
+class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stalled_docker_cli_has_a_real_process_deadline(self):
+        with tempfile.TemporaryDirectory() as temp:
+            fake_docker = Path(temp) / "docker"
+            fake_docker.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n")
+            fake_docker.chmod(0o755)
+            with patch.object(isolation, "DOCKER", str(fake_docker)):
+                start = time.monotonic()
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    await asyncio.to_thread(_docker_command, ["run"], 0.2)
+                self.assertLess(time.monotonic() - start, 2)
+
+    async def test_timed_out_launch_reports_unconfirmed_cleanup(self):
+        def command(args, _timeout):
+            if args[0] == "run":
+                raise subprocess.TimeoutExpired(args, 0.1)
+            if args[0] == "inspect":
+                raise subprocess.CalledProcessError(1, args, stderr="No such container")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as workspace:
+            with patch("fleet.opencode_docker._docker_command", side_effect=command):
+                with self.assertRaises(OpenCodeCleanupUnconfirmed) as caught:
+                    await start_opencode_worker(workspace, "{}", health_timeout=0.1)
+        self.assertTrue(caught.exception.container.startswith("fleet-opencode-"))
+
+    async def test_cancellation_during_uncertain_cleanup_keeps_container_identity(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def timed_out_run(_args, _timeout):
+            raise subprocess.TimeoutExpired("docker run", 0.1)
+
+        def cleanup(_name):
+            entered.set()
+            release.wait(5)
+
+        with tempfile.TemporaryDirectory() as workspace:
+            with patch("fleet.opencode_docker._docker_command", side_effect=timed_out_run), patch(
+                "fleet.opencode_docker._remove_container", side_effect=cleanup
+            ):
+                starting = asyncio.create_task(start_opencode_worker(workspace, "{}"))
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                starting.cancel()
+                release.set()
+                with self.assertRaises(OpenCodeCleanupUnconfirmed) as caught:
+                    await starting
+        self.assertTrue(caught.exception.container.startswith("fleet-opencode-"))
+
+    async def test_cancelled_launch_waits_then_removes_container(self):
+        entered = threading.Event()
+        release = threading.Event()
+        removed = []
+
+        def delayed_run(_args, _timeout):
+            entered.set()
+            release.wait(5)
+
+        with tempfile.TemporaryDirectory() as workspace:
+            with patch("fleet.opencode_docker._docker_command", side_effect=delayed_run), patch(
+                "fleet.opencode_docker._remove_container", side_effect=removed.append
+            ):
+                starting = asyncio.create_task(start_opencode_worker(workspace, "{}"))
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                starting.cancel()
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await starting
+        self.assertEqual(len(removed), 1)
+        self.assertTrue(removed[0].startswith("fleet-opencode-"))
+
+    async def test_cancelled_stop_waits_for_removal_proof(self):
+        entered = threading.Event()
+        release = threading.Event()
+        completed = []
+
+        def delayed_stop(name):
+            entered.set()
+            release.wait(5)
+            completed.append(name)
+
+        worker = OpenCodeDockerWorker("fleet-opencode-test", "http://127.0.0.1:1", "secret")
+        with patch("fleet.opencode_docker._remove_container", side_effect=delayed_stop):
+            stopping = asyncio.create_task(worker.stop())
+            self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+            stopping.cancel()
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await stopping
+        self.assertEqual(completed, ["fleet-opencode-test"])
+
+
+if __name__ == "__main__":
+    unittest.main()

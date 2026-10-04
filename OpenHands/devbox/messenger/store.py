@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS threads (
 CREATE TABLE IF NOT EXISTS attempts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, branch TEXT NOT NULL,
   workspace TEXT NOT NULL, provider TEXT NOT NULL, container TEXT NOT NULL DEFAULT '',
+  runtime TEXT NOT NULL DEFAULT 'openhands',
   endpoint TEXT NOT NULL DEFAULT '', key TEXT NOT NULL DEFAULT '', conversation TEXT NOT NULL DEFAULT '',
   starting_sha TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT '', commit_sha TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
@@ -57,7 +58,8 @@ BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 MIGRATIONS = {
     "threads": {"repo_created": "INTEGER NOT NULL DEFAULT 0", "planner": "TEXT NOT NULL DEFAULT ''",
                 "bead_seq": "INTEGER NOT NULL DEFAULT 0"},
-    "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0"},
+    "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
+                 "runtime": "TEXT NOT NULL DEFAULT 'openhands'"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0"},
 }
 
@@ -207,11 +209,11 @@ class Store:
                        " updated_at = ?, version = ? WHERE id = ?",
                        (repo, 1 if created else 0, now(), v, thread_id))
 
-    def new_attempt(self, thread_id, branch, workspace, provider, bead_seq=0):
+    def new_attempt(self, thread_id, branch, workspace, provider, bead_seq=0, runtime="openhands"):
         with closing(self._connect()) as db, db:
             cur = db.execute("INSERT INTO attempts (thread_id, branch, workspace, provider, created_at,"
-                             " bead_seq, series) SELECT ?, ?, ?, ?, ?, ?, followups FROM threads WHERE id = ?",
-                             (thread_id, branch, workspace, provider, now(), bead_seq, thread_id))
+                             " bead_seq, series, runtime) SELECT ?, ?, ?, ?, ?, ?, followups, ? FROM threads WHERE id = ?",
+                             (thread_id, branch, workspace, provider, now(), bead_seq, runtime, thread_id))
             if cur.rowcount != 1:
                 raise KeyError(thread_id)
             return cur.lastrowid
@@ -289,6 +291,25 @@ class Store:
                 v = self._bump(db)
                 db.execute("UPDATE threads SET version = ? WHERE id = ?", (v, thread_id))
         return added
+
+    def settle_opencode_attempt(self, attempt_id, thread_id, event, status, *, bead_seq=0, series=0):
+        """Commit the last turn event and worker outcome before publishing can observe it."""
+        if status not in {"FINISHED", "ERROR"}:
+            raise ValueError("invalid OpenCode attempt outcome")
+        with closing(self._connect()) as db, db:
+            row = db.execute("SELECT status, runtime FROM attempts WHERE id = ? AND thread_id = ?",
+                             (attempt_id, thread_id)).fetchone()
+            if row is None or row["runtime"] != "opencode":
+                raise ValueError("not an OpenCode attempt")
+            if row["status"] in {"FINISHED", "ERROR"}:
+                return False
+            db.execute("INSERT OR IGNORE INTO events (thread_id, event_id, timestamp, body, bead_seq, series)"
+                       " VALUES (?, ?, ?, ?, ?, ?)",
+                       (thread_id, event["id"], event.get("timestamp"), json.dumps(event), bead_seq, series))
+            db.execute("UPDATE attempts SET status = ? WHERE id = ?", (status, attempt_id))
+            v = self._bump(db)
+            db.execute("UPDATE threads SET version = ? WHERE id = ?", (v, thread_id))
+        return True
 
     def events(self, thread_id, after=0, limit=500):
         return [{"seq": r["seq"], "event": json.loads(r["body"]),

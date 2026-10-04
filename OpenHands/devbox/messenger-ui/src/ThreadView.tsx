@@ -170,8 +170,16 @@ export function ThreadView({ threadId, contact, onBack, onAuthLost }:
 
   const displayEvents = useMemo(() => events.map((e) => ({ ...e, event: displayEvent(e.event) })), [events]);
   const all = useMemo(() => displayEvents.map((e) => e.event), [displayEvents]);
-  const visible = useMemo(() => displayEvents.filter((e) => e.event.kind === "AgentErrorEvent"
-    || openCodeTypes.has(String(e.event.type ?? "")) || shouldRenderEvent(e.event as never)), [displayEvents]);
+  const visible = useMemo(() => {
+    const latestToken = new Map<string, number>();
+    displayEvents.forEach(({ event }, index) => {
+      if (event.type === "token") latestToken.set(`${String(event.messageId)}:${String(event.partId)}`, index);
+    });
+    return displayEvents.filter(({ event }, index) => {
+      if (event.type === "token" && latestToken.get(`${String(event.messageId)}:${String(event.partId)}`) !== index) return false;
+      return event.kind === "AgentErrorEvent" || openCodeTypes.has(String(event.type ?? "")) || shouldRenderEvent(event as never);
+    });
+  }, [displayEvents]);
   const entries = useMemo(() => timeline(visible, thread?.messages ?? []), [visible, thread?.messages]);
   const grouped = useMemo(() => groupEntries(entries), [entries]);
 
@@ -267,7 +275,7 @@ export function ThreadView({ threadId, contact, onBack, onAuthLost }:
               </div> : <div className="flex items-start gap-3"><AgentAvatar contact={contact ?? thread.contact ?? "agent"} size={32} />
               <div className={`min-w-0 max-w-[88%] rounded-2xl rounded-tl-sm border px-4 py-3 text-sm leading-6 text-slate-100 ${entry.kind === "event" && (entry.event.kind === "AgentErrorEvent" || entry.event.type === "error") ? "border-rose-300/25 bg-rose-300/10" : "border-white/8 bg-[#1b2436]"}`}>
                 <div className="mb-1 text-xs font-semibold text-violet-200">{identity.name}</div>
-                {entry.kind === "tokens" ? <div className="whitespace-pre-wrap">{entry.events.map((item) => contentText(item.event.content)).join("")}</div> :
+                {entry.kind === "tokens" ? <div data-testid="opencode-token" className="whitespace-pre-wrap">{entry.events.map((item) => contentText(item.event.content)).join("")}</div> :
                   agentText(entry.event) ? <div className="chat-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{agentText(entry.event)}</ReactMarkdown></div> :
                   <EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />}
               </div></div>}
