@@ -192,6 +192,7 @@ class Engine:
         self.lock = threading.RLock()
         self.wake = wake  # an Event-like with set(); wakes the engine loop early
         self._failures = {}  # thread id -> (consecutive raising steps, first failure time)
+        self._launch_failures = {}  # thread id -> (consecutive failed launches, first failure time)
         self._unmergeable = {}  # thread id -> (head sha, first seen unmergeable)
 
     def _clean(self, exc, limit=500):
@@ -425,9 +426,19 @@ class Engine:
             # Finished, with the name kept: the next tick waits for it and the reaper stops it.
             self.store.update_attempt(attempt_id, status="launch-failed", container=name,
                                       detail=self._clean(exc) + cleanup, finished_at=now())
-            self.store.set_state(thread["id"], "queued",
-                                 f"launch failed: {self._clean(exc, 300)}{cleanup}")
+            reason = f"launch failed: {self._clean(exc, 300)}{cleanup}"
+            # step() never sees this failure, so count it here: a launch that
+            # always fails (bad clone, broken image) must not relaunch forever.
+            count, first_at = self._launch_failures.get(thread["id"], (0, self.clock()))
+            count += 1
+            if count >= MAX_STEP_FAILURES and self.clock() - first_at >= GIVE_UP_AFTER_SECONDS:
+                self._launch_failures.pop(thread["id"], None)
+                self.store.set_state(thread["id"], "stalled", f"gave up after {count} failed launches; {reason}")
+                return
+            self._launch_failures[thread["id"]] = (count, first_at)
+            self.store.set_state(thread["id"], "queued", reason)
             return
+        self._launch_failures.pop(thread["id"], None)
         for message in pending:
             self.store.mark_delivered(message["id"], attempt_id)
         if not use_opencode:
@@ -947,6 +958,7 @@ class Engine:
 
     def _requeue_stalled(self, thread, reason):
         """Requeue a stalled thread; one that already has a PR gets a fresh branch."""
+        self._launch_failures.pop(thread["id"], None)  # the owner asked: launches start counting afresh
         if self.beaded(thread):
             beads = self.store.plan(thread["id"], thread["followups"])
             n = thread["bead_seq"]
