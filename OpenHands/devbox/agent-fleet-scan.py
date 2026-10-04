@@ -64,13 +64,6 @@ DISCOVERIES_FILE = ".fleet-discoveries.json"
 # messages OpenHands always sends, and ollama cannot override a template.
 CODER_MODEL = os.environ.get("FLEET_CODER_MODEL", "openai/qwen3-coder:30b")
 
-# ACP adapters talk to the vendor directly unless told otherwise, which is why
-# Headroom polled subscription usage zero times in this project's life. Pointing
-# them here is what makes a usage figure exist at all; the docker0 address is the
-# container's route to the host proxy.
-HEADROOM_BASE = os.environ.get("HEADROOM_BASE_URL", "http://172.17.0.1:8787")
-HEADROOM_OPENAI_BASE = os.environ.get("HEADROOM_OPENAI_BASE_URL", LLM_BASE_URL)
-
 # One RTX 4090 runs one 30B model at a time; ollama serialises the rest. Spawning
 # more than this produces a queue, not throughput. API-backed fleets can raise it.
 MAX_SPAWN_PER_CYCLE = 2

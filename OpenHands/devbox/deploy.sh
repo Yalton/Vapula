@@ -82,9 +82,8 @@ for f in "${files[@]}"; do
 done
 [ "$failed" -eq 0 ] || { echo "deploy FAILED" >&2; exit 1; }
 
-# Named explicitly rather than globbed: ~/.openhands is mode 700 owned by the
-# container user, so the remote shell cannot list it and a glob would be passed
-# through literally.
+# Named explicitly rather than globbed: only the files this deploy shipped are
+# compiled, never a stale module left in the controller directory.
 remote_files=""
 for f in "${files[@]}"; do
   remote_files="${remote_files} ${DEST}/${f}"
