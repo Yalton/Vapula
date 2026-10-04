@@ -236,7 +236,7 @@ export function ThreadView({ threadId, contact, onBack, onAuthLost }:
         {thread.beads?.length > 0 && <details aria-label="Bead plan" className="group rounded-2xl border border-white/10 bg-[#161e2e] p-5" open={thread.beads.length <= 8}>
           <summary className="flex cursor-pointer list-none items-center justify-between gap-3 text-sm font-semibold text-slate-100">
             <span>Plan{thread.planner ? ` · planned by ${thread.planner === "local" ? "Local/fallback" : thread.planner === "claude" ? "Claude" : thread.planner === "codex" ? "Codex" : thread.planner}` : ""}</span>
-            <span className="flex items-center gap-2 text-xs font-normal text-slate-400">{thread.bead_seq}/{thread.beads.length} steps <ChevronDown size={16} className="transition group-open:rotate-180" /></span>
+            <span className="flex items-center gap-2 text-xs font-normal text-slate-400">{Math.min(thread.bead_seq, thread.beads.length)}/{thread.beads.length} steps <ChevronDown size={16} className="transition group-open:rotate-180" /></span>
           </summary>
           <ol className="mt-4 space-y-2 border-t border-white/8 pt-4">{thread.beads.map((bead) => {
             const current = bead.seq === thread.bead_seq;

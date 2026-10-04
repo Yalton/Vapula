@@ -155,6 +155,21 @@ test("seeded bead plan shows planner, active checklist, historical series divide
   await expect(page.getByTestId("bead-status-2")).toHaveText("✗");
 });
 
+test("completed task progress stops at the plan length", async ({ page }) => {
+  await signIn(page);
+  const threads = await page.evaluate(async () =>
+    (await fetch("/api/contacts/local/threads")).json());
+  const task = threads.find((item: { instruction: string }) => item.instruction === "Beaded progress task");
+  const completed = { ...task, state: "merged", bead_seq: task.beads.length + 1 };
+  await page.route("**/api/contacts/local/threads", (route) => route.fulfill({ json: [completed] }));
+  await page.route(`**/api/threads/${task.id}`, (route) => route.fulfill({ json: completed }));
+  await page.reload();
+  const row = page.getByRole("button", { name: /Beaded progress task/ });
+  await expect(row.getByText("2/2 steps")).toBeVisible();
+  await row.click();
+  await expect(page.getByText("2/2 steps")).toHaveCount(2);
+});
+
 test("an empty repository field starts a new-repository thread", async ({ page }) => {
   await page.goto("/");
   await page.getByLabel("Password").fill("pw");
