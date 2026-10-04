@@ -16,6 +16,8 @@ RUN rm -f /usr/local/bin/claude-agent-acp /usr/local/bin/codex-acp \
 # OpenCode drives the local model over ACP (`opencode acp`). Its provider points
 # at Headroom on docker0, the same endpoint the CodeAct agent used. The npm
 # package's postinstall fetches the platform binary, so scripts must run.
-COPY opencode.json /etc/opencode/opencode.json
-ENV OPENCODE_CONFIG=/etc/opencode/opencode.json
+# /etc/opencode is OpenCode's managed directory and overrides inline worker
+# configuration. Keep scanner defaults in the explicit config path instead.
+COPY opencode.json /etc/fleet/opencode.json
+ENV OPENCODE_CONFIG=/etc/fleet/opencode.json
 USER openhands
