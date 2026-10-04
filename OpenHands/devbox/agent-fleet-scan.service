@@ -1,6 +1,6 @@
 [Unit]
 Description=Scan tracked Gitea repos and start one agent per unclaimed issue
-Documentation=file:///data/projects/Projects/Tech/Homelab/LocalAIDevStack/agent-fleet-design.md
+Documentation=file:///opt/vapula/agent-fleet-design.md
 After=network-online.target
 Wants=network-online.target
 

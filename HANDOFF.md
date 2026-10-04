@@ -284,7 +284,7 @@ lads-e4d lads-ehx`.
 
 ## Working-tree notes
 
-- LocalAIDevStack is on `master`, in sync with origin; only `.claude/`
+- Vapula is on `master`, in sync with origin; only `.claude/`
   headroom markers and `.serena/` are dirty (unrelated, never commit).
 - SDD ledger for the broker plan (rulings, reviews):
   `.superpowers/sdd/2026-09-23-fleet-credential-broker/progress.md`
@@ -688,7 +688,7 @@ ssh yalt@192.168.1.154 \
 
 ## Useful paths
 
-- Local project: `/data/projects/Projects/Tech/Homelab/LocalAIDevStack/OpenHands/devhost`
+- Local project: `/opt/vapula/OpenHands/devhost`
 - Deployed controller source: `/home/user/.openhands/` on devhost, mounted in
   Canvas at `/home/openhands/.openhands`.
 - Deploy after review/tests only: `bash OpenHands/devhost/deploy.sh`

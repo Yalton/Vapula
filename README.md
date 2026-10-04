@@ -1,4 +1,4 @@
-# LocalAIDevStack
+# Vapula
 
 A self-hosted AI software-development stack running on devhost
 (192.168.1.154), with inference on mlbox (192.168.1.210).
