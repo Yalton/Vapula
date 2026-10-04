@@ -247,6 +247,16 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(self.store.has_pushed_attempt(tid))
         self.assertFalse(self.store.has_pushed_attempt(self.store.create_direct("local", "o/r", "x")))
 
+    def test_has_rejected_push(self):
+        tid = self.store.create_direct("local", "fleet/calc", "make a calculator")
+        first = self.store.new_attempt(tid, "main", "/w1", "local")
+        self.store.update_attempt(first, stage="committed")
+        self.assertFalse(self.store.has_rejected_push(tid))
+        self.store.update_attempt(first, stage="push-rejected")
+        self.store.new_attempt(tid, "main", "/w2", "local")
+        self.assertTrue(self.store.has_rejected_push(tid))
+        self.assertFalse(self.store.has_pushed_attempt(tid))
+
     def test_old_row_survives_migration_as_not_created(self):
         import sqlite3
         path = Path(self.dir.name) / "old-row.db"

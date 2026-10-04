@@ -237,6 +237,11 @@ class Store:
         return bool(self._rows("SELECT 1 FROM attempts WHERE thread_id = ? AND stage IN ('pushed', 'pr')"
                                " LIMIT 1", (thread_id,)))
 
+    def has_rejected_push(self, thread_id):
+        """True once any attempt's push found main moved on: main holds work it did not make."""
+        return bool(self._rows("SELECT 1 FROM attempts WHERE thread_id = ? AND stage = 'push-rejected'"
+                               " LIMIT 1", (thread_id,)))
+
     def update_attempt(self, attempt_id, **fields):
         unknown = set(fields) - ATTEMPT_FIELDS
         if unknown:

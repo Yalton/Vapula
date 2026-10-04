@@ -419,8 +419,7 @@ class Engine:
             if bead is None:
                 prompt = direct_prompt(repo=repo, instruction=thread["instruction"], follow_ups=follow_ups,
                                        verify_command=settings["verify_command"], new_repo=created,
-                                       existing_work=created and (thread["followups"] > 0 or
-                                                                  self.store.has_pushed_attempt(thread["id"])),
+                                       existing_work=self._existing_work(thread),
                                        previous_failure=previous_failure)
             else:
                 prompt = bead_prompt(repo=repo, task_line=thread["instruction"].splitlines()[0],
@@ -469,6 +468,13 @@ class Engine:
             self.store.update_attempt(attempt_id, container=worker.container, endpoint=worker.endpoint,
                                       key=worker.key, conversation=worker.conversation, stage="launched")
         self.store.set_state(thread["id"], "running")
+
+    def _existing_work(self, thread):
+        """True for a created repository whose main holds more than its initial commit:
+        earlier work of this thread, or whatever moved main and refused its push."""
+        tid = thread["id"]
+        return bool(thread["repo_created"]) and (thread["followups"] > 0 or self.store.has_pushed_attempt(tid)
+                                                 or self.store.has_rejected_push(tid))
 
     def _delivered(self, thread):
         """Messages already given to earlier attempts; a follow-up repeats them."""
@@ -531,7 +537,6 @@ class Engine:
         attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), planner, bead_seq=0)
         self.store.set_state(thread["id"], "planning")
         name = isolation.new_direct_name()
-        created = bool(thread["repo_created"])
         try:
             recovery.prepare(workdir, str(self.thread_repo(thread)), branch, token=self.token, source=sha)
             self.store.update_attempt(attempt_id, starting_sha=sha)
@@ -540,8 +545,7 @@ class Engine:
                 repo=thread["repo"], instruction=thread["instruction"],
                 follow_ups=[m["text"] for m in self._delivered(thread)] +
                            [m["text"] for m in self.store.pending_messages(thread["id"])],
-                existing_work=created and (thread["followups"] > 0 or
-                                           self.store.has_pushed_attempt(thread["id"])))
+                existing_work=self._existing_work(thread))
             budget = min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), PLANNER_BUDGET)
             worker, _ = launch.start(str(workdir), prompt, planner, used=None, max_iterations=MAX_ITERATIONS,
                                      settings=dict(settings, broker_budget=budget), name=name,
@@ -749,7 +753,7 @@ class Engine:
                 if thread["repo_created"] and any(word in text for word in PUSH_REJECTED):
                     reason = ("main changed while the agent worked; "
                               "retry to start again from the current main")
-                    self.store.update_attempt(attempt["id"], detail=reason)
+                    self.store.update_attempt(attempt["id"], stage="push-rejected", detail=reason)
                     self.store.set_state(thread["id"], "stalled", reason)
                     return
                 raise
