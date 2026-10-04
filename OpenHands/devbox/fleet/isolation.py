@@ -4,7 +4,7 @@ The controller is the only process that may hold credentials or talk to Docker.
 Workers receive a single candidate checkout; verifiers receive a private copy of
 that checkout and have no network.  This module deliberately uses the Docker
 CLI so the controller has one auditable launch contract rather than inheriting
-the long-lived Canvas container's mounts.
+a long-lived shared container's mounts.
 """
 
 from __future__ import annotations

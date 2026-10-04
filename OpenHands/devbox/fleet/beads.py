@@ -1,7 +1,7 @@
 """The fleet's only route to the bd CLI.
 
 Beads owns every runtime scheduling fact: what is ready, who claimed it, how many
-attempts it has had, and which Canvas conversation is working it. Keeping all bd
+attempts it has had, and which worker conversation is working it. Keeping all bd
 invocations here means the queue has one client rather than shelling out from
 wherever it is convenient.
 """

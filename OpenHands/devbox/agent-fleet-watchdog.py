@@ -222,7 +222,7 @@ def main() -> int:
         result = publish(repo, token, problems)
     except Exception as exc:
         # Gitea is also the normal alert sink. Keep a bounded local alert
-        # visible to fleet-view when that sink or its credential is unavailable.
+        # visible in the alert log when that sink or its credential is unavailable.
         view_registry.record_alert(
             f"Watchdog could not publish to Gitea ({type(exc).__name__}); "
             f"{len(problems)} problem(s) detected"

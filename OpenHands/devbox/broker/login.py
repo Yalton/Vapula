@@ -3,7 +3,7 @@
 The vendor CLI runs interactively in a disposable worker-image container whose
 home is a throwaway directory. Only the resulting credential file is kept; it
 is moved into the broker store and the rest of the throwaway home is deleted.
-The login is never copied from Canvas, so the broker is the only refresher.
+The login is never copied from another home, so the broker is the only refresher.
 """
 
 from __future__ import annotations

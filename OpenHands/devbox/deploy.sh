@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Deploy the fleet scanner to the path the Canvas automation actually executes.
-# That path is ~/.openhands (dotted) and NOT ~/openhands; deploying to the latter
-# silently does nothing, which cost a full evening on 2026-09-10.
+# Deploy the fleet controller (scanner, watchdog, broker, Messenger) to devhost.
 set -euo pipefail
 
 HOST="${FLEET_HOST:-yalt@192.168.1.154}"
@@ -47,8 +45,8 @@ ssh "$HOST" "sudo mkdir -p ${DEST}/fleet ${DEST}/broker ${DEST}/messenger \
 && sudo chown -R yalt:yalt ${DEST}/agent-fleet-scan.py ${DEST}/fleet ${DEST}/broker ${DEST}/messenger \
 && sudo chmod 755 ${DEST}/agent-fleet-scan.py"
 
-# Seed host-owned Beads state once.  Canvas's copy is retained unchanged for
-# rollback; every later deploy preserves controller-generated state.
+# Seed host-owned Beads state once.  The legacy ~/.openhands copy is retained
+# unchanged for rollback; every later deploy preserves controller-generated state.
 ssh "$HOST" "if [ ! -d \$HOME/agent-fleet/beads/fleet/.beads ]; then \
   sudo mkdir -p \$HOME/agent-fleet/beads && \
   sudo cp -a \$HOME/.openhands/beads/fleet \$HOME/agent-fleet/beads/fleet && \
@@ -123,29 +121,19 @@ else
   fi
 fi
 
-# Canvas Fleet page. fleet-view writes Canvas already mounts /projects; the
-# registry holds worker keys and remains controller-only.
-ssh "$HOST" "sudo install -d -o \$(id -u) -g \$(id -g) -m 0700 \$HOME/agent-fleet/view \
-  && sudo install -d -o \$(id -u) -g \$(id -g) -m 0755 \$HOME/openhands/projects/.fleet-view"
-scp "$SRC/fleet-view.service" "$HOST:/tmp/fleet-view.service"
-ssh "$HOST" "install -m 0644 /tmp/fleet-view.service \$HOME/.config/systemd/user/fleet-view.service \
-  && rm -f /tmp/fleet-view.service \
-  && systemctl --user daemon-reload \
-  && systemctl --user enable fleet-view.service \
-  && systemctl --user restart fleet-view.service"
+# The worker registry Fleet Messenger reads holds worker keys and stays
+# controller-only.
+ssh "$HOST" "sudo install -d -o \$(id -u) -g \$(id -g) -m 0700 \$HOME/agent-fleet/view"
 
-# Canvas installs extensions only through its API. The session key is piped
-# to curl on stdin (-H @-), never exposed in a process command line.
-if [[ -d "$SRC/canvas-extension/fleet" ]]; then
-tar -C "$SRC/canvas-extension" -cf - fleet | ssh "$HOST" \
-  "docker exec -i openhands-agent-canvas sh -c 'rm -rf /tmp/fleet-extension && mkdir -p /tmp/fleet-extension && tar -C /tmp/fleet-extension -xf -'"
-ssh "$HOST" 'header() { printf "X-Session-API-Key: %s\n" "$(docker exec openhands-agent-canvas cat /home/openhands/.openhands/agent-canvas/api-key.txt)"; }
-  header | curl -fsS -o /dev/null -H @- -H "Content-Type: application/json" -X POST -d "{\"source\":\"/tmp/fleet-extension/fleet\",\"force\":true}" http://127.0.0.1:8000/api/canvas-extensions/install &&
-  header | curl -fsS -o /dev/null -H @- -H "Content-Type: application/json" -X PATCH -d "{\"enabled\":true}" http://127.0.0.1:8000/api/canvas-extensions/installed/fleet &&
-  rm -rf /tmp/fleet-extension'
-else
-  echo "Canvas extension source absent; preserving the installed Fleet extension"
-fi
+# fleet-view (the retired Canvas Fleet page) is gone: remove an installed unit
+# and the controller modules only it and the Canvas backend imported.
+ssh "$HOST" "unit=\$HOME/.config/systemd/user/fleet-view.service; \
+  if [ -f \$unit ]; then \
+    systemctl --user disable --now fleet-view.service || true; \
+    rm -f \$unit && systemctl --user daemon-reload && echo 'fleet-view: removed'; \
+  fi; \
+  sudo rm -f ${DEST}/fleet/native_canvas.py ${DEST}/fleet/canvas_mirror.py \
+    ${DEST}/fleet/view.py ${DEST}/fleet/view_events.py"
 
 # The scanner and Messenger share one venv: OpenCode workers need httpx.
 # It must exist before the scan timer runs the scanner from it.
@@ -154,9 +142,9 @@ ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fle
   && uv pip install --python \$HOME/agent-fleet/messenger-venv/bin/python -r /tmp/fleet-messenger-requirements.txt \
   && rm -f /tmp/fleet-messenger-requirements.txt"
 
-# Keep the host timer and the mounted scanner in lockstep.  The unit runs the
-# scanner in the Canvas container, where its Beads database and subscription
-# credential homes are actually mounted. Enabled last: image and broker exist.
+# Keep the host timer and the deployed scanner in lockstep.  The unit runs the
+# scanner on the host from the controller directory against host-owned Beads
+# state. Enabled last: image and broker exist.
 scp "$SRC/agent-fleet-scan.service" "$HOST:/tmp/agent-fleet-scan.service"
 scp "$SRC/agent-fleet-scan.timer" "$HOST:/tmp/agent-fleet-scan.timer"
 ssh "$HOST" "install -m 0644 /tmp/agent-fleet-scan.service \$HOME/.config/systemd/user/agent-fleet-scan.service \

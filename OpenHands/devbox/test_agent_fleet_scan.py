@@ -166,7 +166,7 @@ class CiFixPromptTests(unittest.TestCase):
         status = {"statuses": [{"status": "failure", "context": "ci / unit", "target_url": "https://ci/log"}]}
         with patch.object(scan, "prepare_worker_workspace", return_value=(Path("/w"), "base")), \
                 patch.object(scan.isolation, "start_worker", return_value=worker("conversation-1")) as start:
-            scan.spawn_ci_fix("acme/widget", pull(7), status, "openhands-bot", "token", "key", False,
+            scan.spawn_ci_fix("acme/widget", pull(7), status, "openhands-bot", "token", False,
                               tier="local-coder", attempt=2)
         body = start.call_args.args[1]
         self.assertIn("ci / unit", body["initial_message"]["content"][0]["text"])
@@ -177,7 +177,7 @@ class CiFixPromptTests(unittest.TestCase):
         status = {"statuses": [{"state": "failure", "context": "ci / unit", "target_url": "https://ci/log"}]}
         with patch.object(scan, "prepare_worker_workspace", return_value=(Path("/w"), "base")), \
                 patch.object(scan.isolation, "start_worker", return_value=worker("conversation-1")) as start:
-            scan.spawn_ci_fix("acme/widget", pull(7), status, "openhands-bot", "token", "key", False)
+            scan.spawn_ci_fix("acme/widget", pull(7), status, "openhands-bot", "token", False)
         self.assertEqual(start.call_args.args[1]["max_iterations"], scan.CI_FIX_MAX_ITERATIONS)
 
     def test_ci_workspace_starts_at_the_failing_pr_head_sha(self):
@@ -185,13 +185,13 @@ class CiFixPromptTests(unittest.TestCase):
         status = {"statuses": [{"state": "failure"}]}
         with patch.object(scan, "prepare_worker_workspace", return_value=(Path("/w"), "base")) as prepare, \
                 patch.object(scan.isolation, "start_worker", return_value=worker("conversation-1")):
-            scan.spawn_ci_fix("acme/widget", pr, status, "bot", "token", "key", False)
+            scan.spawn_ci_fix("acme/widget", pr, status, "bot", "token", False)
         self.assertEqual(prepare.call_args.args[-1], "pr-head-sha")
 
     def test_dry_run_does_not_create_a_conversation(self):
         status = {"statuses": [{"state": "failure", "context": "ci / unit", "target_url": "https://ci/log"}]}
         with patch.object(scan.isolation, "start_worker") as start:
-            result = scan.spawn_ci_fix("acme/widget", pull(7), status, "openhands-bot", "token", "key", True)
+            result = scan.spawn_ci_fix("acme/widget", pull(7), status, "openhands-bot", "token", True)
         self.assertIsNone(result)
         start.assert_not_called()
 
@@ -200,51 +200,6 @@ class CiFixPromptTests(unittest.TestCase):
         self.assertIn("Never push, commit, open a PR", scan.CI_FIX_PROMPT)
         self.assertIn("controller", scan.CI_FIX_PROMPT)
 
-
-
-class AutomationWorkspacePruneTests(unittest.TestCase):
-    """Canvas leaves a ~500 MB venv per automation run behind. At a 15-minute
-    cron that filled devhost's 93 GB disk in a day, so each run prunes the rest."""
-
-    def setUp(self):
-        self.tempdir = tempfile.TemporaryDirectory()
-        self.root = Path(self.tempdir.name) / "automation-runs"
-        self.root.mkdir()
-
-    def tearDown(self):
-        self.tempdir.cleanup()
-
-    def _run_dir(self, name, age_seconds):
-        path = self.root / name
-        (path / ".venv").mkdir(parents=True)
-        stamp = time.time() - age_seconds
-        os.utime(path, (stamp, stamp))
-        return path
-
-    def test_keeps_the_newest_runs_and_deletes_the_rest(self):
-        newest = self._run_dir("newest", 0)
-        middle = self._run_dir("middle", 900)
-        oldest = self._run_dir("oldest", 7200)
-
-        with patch.object(scan, "AUTOMATION_RUNS", self.root):
-            scan.prune_automation_workspaces(keep=2)
-
-        self.assertTrue(newest.exists())
-        self.assertTrue(middle.exists())
-        self.assertFalse(oldest.exists())
-
-    def test_refuses_a_root_that_is_not_the_automation_runs_directory(self):
-        stray = Path(self.tempdir.name) / "projects"
-        (stray / "important").mkdir(parents=True)
-
-        with patch.object(scan, "AUTOMATION_RUNS", stray):
-            scan.prune_automation_workspaces(keep=0)
-
-        self.assertTrue((stray / "important").exists())
-
-    def test_missing_root_is_not_an_error(self):
-        with patch.object(scan, "AUTOMATION_RUNS", self.root / "automation-runs"):
-            scan.prune_automation_workspaces(keep=1)
 
 
 class BlockersTests(unittest.TestCase):
@@ -306,9 +261,8 @@ class DispatchTests(unittest.TestCase):
         with patch.object(scan.beads, "ready_claim", side_effect=claims), \
                 patch.object(scan.beads, "set_metadata") as set_metadata, \
                 patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
-                patch.object(scan, "canvas"), \
                 patch.object(scan, "spawn", side_effect=lambda *a, **k: spawned.append(a) or (worker("conv-1"), "/w", "base")):
-            count = scan.dispatch("token", "key", "bot", max_spawn=2, dry_run=False)
+            count = scan.dispatch("token", "bot", max_spawn=2, dry_run=False)
 
         self.assertEqual(count, 2)
         self.assertEqual(set_metadata.call_count, 6)  # preparing, registered, then running per claim
@@ -318,9 +272,8 @@ class DispatchTests(unittest.TestCase):
                 patch.object(scan.beads, "set_metadata"), \
                 patch.object(scan, "gitea", return_value={"number": 1, "title": "Storage", "body": ""}), \
                 patch.object(scan, "project_settings", return_value={"integration_branch": "integration"}), \
-                patch.object(scan, "canvas"), \
                 patch.object(scan, "spawn", return_value=(worker("conv-1"), "/w", "base")) as spawn:
-            scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
         self.assertEqual(spawn.call_args.kwargs["view"], {
             "repo": "o/r", "issue": 1, "title": "Storage", "bead": "fleet-1", "attempt": "normal"})
 
@@ -330,7 +283,7 @@ class DispatchTests(unittest.TestCase):
         with patch.object(scan.beads, "ready_claim") as ready_claim, \
                 patch.object(scan.beads, "ready", return_value=[self._bead(1)]) as ready, \
                 patch.object(scan, "spawn") as spawn:
-            count = scan.dispatch("token", "key", "bot", max_spawn=2, dry_run=True)
+            count = scan.dispatch("token", "bot", max_spawn=2, dry_run=True)
 
         ready_claim.assert_not_called()
         ready.assert_called_once()
@@ -340,7 +293,7 @@ class DispatchTests(unittest.TestCase):
     def test_stops_when_nothing_is_ready(self):
         with patch.object(scan.beads, "ready_claim", return_value=None), \
                 patch.object(scan, "spawn") as spawn:
-            count = scan.dispatch("token", "key", "bot", max_spawn=2, dry_run=False)
+            count = scan.dispatch("token", "bot", max_spawn=2, dry_run=False)
 
         self.assertEqual(count, 0)
         spawn.assert_not_called()
@@ -349,8 +302,8 @@ class DispatchTests(unittest.TestCase):
         with patch.object(scan.beads, "ready_claim", side_effect=[self._bead(1), None]), \
                 patch.object(scan.beads, "reopen") as reopen, \
                 patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
-                patch.object(scan, "spawn", side_effect=RuntimeError("canvas down")):
-            count = scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+                patch.object(scan, "spawn", side_effect=RuntimeError("launch down")):
+            count = scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
 
         self.assertEqual(count, 0)
         reopen.assert_called_once_with("fleet-1")
@@ -374,7 +327,7 @@ class BeadReconcileTests(unittest.TestCase):
                              return_value={"ladder": ["local", "claude"]}), \
                 patch.object(scan.beads, "set_labels"), \
                 patch.object(scan.beads, "reopen") as reopen:
-            scan.reconcile("token", "key")
+            scan.reconcile("token")
 
         reopen.assert_called_once_with("fleet-1")
         # The attempt is recorded before the bead goes back, so a worker that
@@ -387,32 +340,51 @@ class BeadReconcileTests(unittest.TestCase):
                 patch.object(scan, "finalize_terminal_candidate", return_value=False), \
                 patch.object(scan, "has_open_pr", side_effect=scan.ScanTimeout("deadline")):
             with self.assertRaises(scan.ScanTimeout):
-                scan.reconcile("token", "key")
+                scan.reconcile("token")
 
     def test_running_worker_is_left_alone(self):
         with patch.object(scan.beads, "list_all", return_value=self._in_progress()), \
                 patch.object(scan, "has_open_pr", return_value=False), \
-                patch.object(scan, "canvas", return_value={"execution_status": "running"}), \
+                patch.object(scan.isolation, "terminal_status", return_value=None), \
                 patch.object(scan.beads, "reopen") as reopen:
-            scan.reconcile("token", "key")
+            scan.reconcile("token")
 
         reopen.assert_not_called()
 
-    def test_unreachable_canvas_retains_the_claim(self):
+    def test_unreachable_worker_retains_the_claim(self):
         with patch.object(scan.beads, "list_all", return_value=self._in_progress()), \
                 patch.object(scan, "has_open_pr", return_value=False), \
-                patch.object(scan, "canvas", side_effect=RuntimeError("canvas down")), \
+                patch.object(scan.isolation, "terminal_status", side_effect=RuntimeError("agent server down")), \
                 patch.object(scan.beads, "reopen") as reopen:
-            scan.reconcile("token", "key")
+            scan.reconcile("token")
 
         reopen.assert_not_called()
+
+    def test_a_legacy_canvas_claim_is_retained_untouched(self):
+        legacy = self._in_progress()
+        legacy[0]["metadata"]["worker_container"] = (
+            "fleet-canvas-12345678-1234-1234-1234-123456789abc")
+        quiescent = self._in_progress()
+        quiescent[0]["metadata"]["phase"] = scan.PHASE_QUIESCENCE_BLOCKED
+        for beads in (legacy, quiescent):
+            with patch.object(scan.beads, "list_all", return_value=beads), \
+                    patch.object(scan.isolation, "terminal_status") as status, \
+                    patch.object(scan, "finalize_terminal_candidate") as finalize, \
+                    patch.object(scan.isolation, "stop_worker") as stop, \
+                    patch.object(scan, "mark_repair_stuck") as stuck, \
+                    patch.object(scan.beads, "set_metadata") as set_metadata, \
+                    patch.object(scan.beads, "reopen") as reopen:
+                scan.reconcile("token")
+                scan.recover_ci_candidates("token")
+            for mock in (status, finalize, stop, stuck, set_metadata, reopen):
+                mock.assert_not_called()
 
     def test_a_bead_with_an_open_pr_is_left_alone_even_when_the_worker_is_dead(self):
         with patch.object(scan.beads, "list_all", return_value=self._in_progress()), \
                 patch.object(scan, "has_open_pr", return_value=True), \
-                patch.object(scan, "canvas", return_value={"execution_status": "finished"}), \
+                patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
                 patch.object(scan.beads, "reopen") as reopen:
-            scan.reconcile("token", "key")
+            scan.reconcile("token")
 
         reopen.assert_not_called()
 
@@ -449,7 +421,7 @@ class CiCandidateRecoveryTests(unittest.TestCase):
                 patch.object(scan.recovery, "commit", return_value="published-sha"), \
                 patch.object(scan.recovery, "push"), \
                 patch.object(scan.beads, "set_metadata") as set_metadata:
-            scan.recover_ci_candidates("token", "key")
+            scan.recover_ci_candidates("token")
         self.assertTrue(any(c.args[0] == "fleet-4" and c.kwargs.get("phase") == scan.PHASE_AWAITING_CI
                             and c.kwargs.get("candidate_commit") == "published-sha"
                             for c in set_metadata.call_args_list))
@@ -494,7 +466,7 @@ class CiCandidateRecoveryTests(unittest.TestCase):
                 patch.object(scan.recovery, "commit", return_value="candidate-sha"), \
                 patch.object(scan.recovery, "push", side_effect=RuntimeError("push interrupted")), \
                 patch.object(scan.beads, "set_metadata") as set_metadata:
-            scan.recover_ci_candidates("token", "key")
+            scan.recover_ci_candidates("token")
         self.assertIn(call("fleet-4", phase=scan.PHASE_CI_RUNNING,
                            recovery_result="push interrupted"), set_metadata.call_args_list)
 
@@ -511,7 +483,7 @@ class CiCandidateRecoveryTests(unittest.TestCase):
                 patch.object(scan.recovery, "commit", return_value="replayed-sha"), \
                 patch.object(scan.recovery, "push"), \
                 patch.object(scan.beads, "set_metadata") as set_metadata:
-            scan.recover_ci_candidates("token", "key")
+            scan.recover_ci_candidates("token")
         self.assertTrue(any(c.kwargs.get("phase") == scan.PHASE_AWAITING_CI
                             and c.kwargs.get("candidate_commit") == "replayed-sha"
                             and c.kwargs.get("publication_state") == "pushed"
@@ -524,7 +496,7 @@ class CiCandidateRecoveryTests(unittest.TestCase):
             "candidate_workspace": "/projects/candidate", "candidate_branch": "fix/issue-4",
             "starting_sha": "base", "issue_title": "Feature"}}
         candidate = scan.recovery.Candidate(Path("/projects/candidate"), "candidate", True, "dirty")
-        with patch.object(scan, "canvas", return_value={"execution_status": "error"}), \
+        with patch.object(scan.isolation, "terminal_status", return_value="ERROR"), \
                 patch.object(scan.recovery, "import_candidate", return_value=candidate), \
                 patch.object(scan, "project_settings", return_value={"verify_command": "pytest -q", "integration_branch": "integration"}), \
                 patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
@@ -533,7 +505,7 @@ class CiCandidateRecoveryTests(unittest.TestCase):
                 patch.object(scan, "has_open_pr", return_value=False), \
                 patch.object(scan, "gitea") as gitea, \
                 patch.object(scan.beads, "set_metadata") as metadata:
-            self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
         self.assertTrue(any(call.args[0].endswith("/pulls") and call.args[2] == "POST"
                             for call in gitea.call_args_list))
         self.assertTrue(any(c.kwargs.get("phase") == scan.PHASE_AWAITING_CI
@@ -544,12 +516,11 @@ class CiCandidateRecoveryTests(unittest.TestCase):
 
 class QueueFailureTests(unittest.TestCase):
     def test_a_broken_queue_is_loud_and_does_not_abort_the_scan(self):
-        """The queue going away is the one failure that must not be quiet: the
-        Canvas automation marks a run finished even when the script exits with a
-        traceback, so a silent queue error looks exactly like an idle scan."""
+        """The queue going away is the one failure that must not be quiet: a
+        silent queue error looks exactly like an idle scan in the run history."""
         with patch.object(scan, "dispatch", side_effect=RuntimeError("bd: permission denied")), \
                 patch.object(scan.sys, "stderr") as stderr:
-            spawned, failed = scan.dispatch_safely("token", "key", "bot", 2, False)
+            spawned, failed = scan.dispatch_safely("token", "bot", 2, False)
 
         self.assertEqual(spawned, 0)
         self.assertTrue(failed)
@@ -558,7 +529,7 @@ class QueueFailureTests(unittest.TestCase):
 
     def test_a_working_queue_reports_no_failure(self):
         with patch.object(scan, "dispatch", return_value=2):
-            spawned, failed = scan.dispatch_safely("token", "key", "bot", 2, False)
+            spawned, failed = scan.dispatch_safely("token", "bot", 2, False)
 
         self.assertEqual(spawned, 2)
         self.assertFalse(failed)
@@ -566,7 +537,7 @@ class QueueFailureTests(unittest.TestCase):
     def test_scan_timeout_is_not_converted_to_a_queue_failure(self):
         with patch.object(scan, "dispatch", side_effect=scan.ScanTimeout("deadline")):
             with self.assertRaises(scan.ScanTimeout):
-                scan.dispatch_safely("token", "key", "bot", 2, False)
+                scan.dispatch_safely("token", "bot", 2, False)
 
     def test_scan_timeout_is_not_converted_to_a_projection_warning(self):
         with patch.object(scan, "sync_all", side_effect=scan.ScanTimeout("deadline")):
@@ -817,7 +788,7 @@ class DirectPullTests(unittest.TestCase):
                 patch.object(scan, "start_isolated") as start, \
                 patch.object(scan, "set_phase") as set_phase:
             self.assertEqual(scan.failing_bot_prs("o/r", "openhands-bot", "t"), [])
-            spawned = scan.remediate_ci_failures(["o/r"], "openhands-bot", "t", "key", False, 5, {})
+            spawned = scan.remediate_ci_failures(["o/r"], "openhands-bot", "t", False, 5, {})
         self.assertEqual(spawned, 0)
         start.assert_not_called()
         set_phase.assert_not_called()
@@ -885,7 +856,7 @@ class WorkerBaseTests(unittest.TestCase):
         bead = {"id": "fleet-1", "metadata": {"repo": "o/r", "issue": 1}}
         seen = {}
 
-        def fake_spawn(repo, issue, bot, token, key, dry_run, base=None,
+        def fake_spawn(repo, issue, bot, token, dry_run, base=None,
                        tier="local", used=None):
             seen["base"] = base
         return worker("conv-1"), "/w", "base"
@@ -896,9 +867,8 @@ class WorkerBaseTests(unittest.TestCase):
                 patch.object(scan, "project_settings",
                              return_value={"integration_branch": "integration"}), \
                 patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
-                patch.object(scan, "canvas"), \
                 patch.object(scan, "spawn", side_effect=fake_spawn):
-            scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
 
         self.assertEqual(seen["base"], "integration")
 
@@ -1028,7 +998,7 @@ class FrontierRoutingTests(unittest.TestCase):
 
         with patch.object(scan, "provider_usage", return_value={"claude": 90.0, "codex": 10.0}), \
                 patch.object(scan.beads, "ready_claim", side_effect=fake_ready_claim):
-            scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
 
         self.assertIn("tier:claude", seen["exclude"])
         self.assertNotIn("tier:frontier", seen["exclude"])
@@ -1042,7 +1012,7 @@ class FrontierRoutingTests(unittest.TestCase):
 
         with patch.object(scan, "provider_usage", return_value={"claude": 90.0, "codex": 88.0}), \
                 patch.object(scan.beads, "ready_claim", side_effect=fake_ready_claim):
-            scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
 
         self.assertIn("tier:frontier", seen["exclude"])
 
@@ -1122,7 +1092,7 @@ class UnclaimableDiagnosticTests(unittest.TestCase):
                 patch.object(scan, "repo_has_ci_workflows", return_value=True), \
                 patch.object(scan, "project_settings", return_value={"integration_branch": "integration"}), \
                 patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(str(x) for x in a))):
-            scan.dispatch("token", "key", "bot", max_spawn=2, dry_run=False)
+            scan.dispatch("token", "bot", max_spawn=2, dry_run=False)
 
         joined = " ".join(printed)
         self.assertIn("ready but not claimable", joined)
@@ -1136,7 +1106,7 @@ class UnclaimableDiagnosticTests(unittest.TestCase):
                 patch.object(scan.beads, "ready_claim", return_value=None), \
                 patch.object(scan.beads, "ready", return_value=[]), \
                 patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(str(x) for x in a))):
-            scan.dispatch("token", "key", "bot", max_spawn=2, dry_run=False)
+            scan.dispatch("token", "bot", max_spawn=2, dry_run=False)
 
         self.assertNotIn("ready but not claimable", " ".join(printed))
 
@@ -1363,7 +1333,7 @@ class DispatchCiPrecheckTests(unittest.TestCase):
                 patch.object(scan.beads, "set_labels") as set_labels, \
                 patch.object(scan.beads, "set_metadata") as set_metadata:
             ready_claim.return_value = None
-            spawned = scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+            spawned = scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
 
         self.assertEqual(spawned, 0)
         set_labels.assert_called_once_with("fleet-9", ["tier:local", scan.STUCK_LABEL])
@@ -1384,7 +1354,7 @@ class DispatchCiPrecheckTests(unittest.TestCase):
                 patch.object(scan.beads, "ready", return_value=self._ready()), \
                 patch.object(scan.beads, "ready_claim", return_value=None) as ready_claim, \
                 patch.object(scan.beads, "set_labels") as set_labels:
-            scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
 
         ready_claim.assert_called_once()
         set_labels.assert_not_called()
@@ -1403,7 +1373,7 @@ class StuckBeadTests(unittest.TestCase):
         with patch.object(scan, "provider_usage", return_value={"claude": 5.0, "codex": 5.0}), \
                 patch.object(scan.beads, "ready_claim", side_effect=fake_ready_claim), \
                 patch.object(scan.beads, "ready", return_value=[]):
-            scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
 
         self.assertIn(scan.STUCK_LABEL, seen["exclude"])
 
@@ -1541,7 +1511,7 @@ class UnchangedWorkerRetryTests(unittest.TestCase):
                  patch.object(scan.isolation, "stop_worker"), \
                  patch.object(scan.recovery, "import_candidate", return_value=None), \
                  patch.object(scan, "requeue_unchanged_normal_worker", return_value=True) as requeue:
-                self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
             requeue.assert_called_once_with(bead, "token")
 
     def test_normal_retry_uses_current_conversation_not_historical_repair(self):
@@ -1559,7 +1529,7 @@ class UnchangedWorkerRetryTests(unittest.TestCase):
                  patch.object(scan.isolation, "stop_worker"), \
                  patch.object(scan.recovery, "import_candidate", return_value=None), \
                  patch.object(scan, "requeue_unchanged_normal_worker", return_value=True) as requeue:
-                self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
             self.assertEqual(checked, ["current"])
             requeue.assert_called_once_with(bead, "token")
 
@@ -1598,11 +1568,11 @@ class RetainedCandidateRepairRegressionTests(unittest.TestCase):
         bead = self._bead(phase=scan.PHASE_RUNNING)
         candidate = scan.recovery.Candidate(Path("/projects/candidate"), "head", True,
                                             "git diff --check failed: trailing whitespace")
-        with patch.object(scan, "canvas", return_value={"execution_status": "error"}), \
+        with patch.object(scan.isolation, "terminal_status", return_value="ERROR"), \
              patch.object(scan.recovery, "import_candidate", return_value=candidate), \
              patch.object(scan.recovery, "verify") as verify, \
              patch.object(scan.beads, "set_metadata") as metadata:
-            self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
         verify.assert_not_called()
         self.assertTrue(any(c.kwargs.get("phase") == "verification-failed"
                             and c.kwargs.get("recovery_result") == candidate.detail
@@ -1613,23 +1583,23 @@ class RetainedCandidateRepairRegressionTests(unittest.TestCase):
         bead = self._bead(phase=scan.PHASE_RUNNING)
         candidate = scan.recovery.Candidate(Path("/projects/candidate"), "head", True,
                                              "generated artifacts rejected: package/__pycache__/module.pyc")
-        with patch.object(scan, "canvas", return_value={"execution_status": "error"}), \
+        with patch.object(scan.isolation, "terminal_status", return_value="ERROR"), \
                 patch.object(scan.recovery, "import_candidate", return_value=candidate), \
                 patch.object(scan, "queue_retained_repair") as queue, \
                 patch.object(scan.recovery, "verify") as verify, \
                 patch.object(scan.recovery, "commit") as commit, \
                 patch.object(scan.beads, "set_metadata"):
-            self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
         queue.assert_called_once_with(bead, "token", candidate.detail)
         verify.assert_not_called()
         commit.assert_not_called()
 
     def test_failed_verification_phase_reenters_finalization_without_reopening(self):
         bead = self._bead(phase="worker-failed")
-        with patch.object(scan, "canvas", return_value={"execution_status": "finished"}), \
+        with patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
              patch.object(scan.recovery, "import_candidate", return_value=None) as import_candidate, \
              patch.object(scan.beads, "set_metadata") as metadata:
-            self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
         import_candidate.assert_called_once_with(
             str(self.workspace), self.workspace.with_name("candidate-controller"),
             scan.repo_url("o/r"), "fix/issue-9", token="token", starting_sha="base")
@@ -1645,8 +1615,8 @@ class RetainedCandidateRepairRegressionTests(unittest.TestCase):
              patch.object(scan, "gitea", return_value={"title": "Repair me", "body": ""}), \
              patch.object(scan.isolation, "start_worker", return_value=worker("repair-1")) as start, \
              patch.object(scan.beads, "set_metadata", side_effect=persist):
-            scan.repair_retained_candidate(bead, "token", "key")
-            scan.repair_retained_candidate(bead, "token", "key")
+            scan.repair_retained_candidate(bead, "token")
+            scan.repair_retained_candidate(bead, "token")
         start.assert_called_once()
         self.assertEqual(bead["metadata"]["repair_conversation_id"], "repair-1")
 
@@ -1654,7 +1624,7 @@ class RetainedCandidateRepairRegressionTests(unittest.TestCase):
         bead = self._bead(phase=scan.PHASE_RUNNING)
         bead["metadata"].update(conversation_id="repair-1", repair_conversation_id="repair-1")
         candidate = scan.recovery.Candidate(Path("/projects/candidate"), "head", True, "candidate changes found")
-        with patch.object(scan, "canvas", return_value={"execution_status": "finished"}), \
+        with patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
              patch.object(scan.recovery, "import_candidate", return_value=candidate), \
              patch.object(scan, "project_settings", return_value={"verify_command": "python -m unittest", "integration_branch": "integration"}), \
              patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
@@ -1663,7 +1633,7 @@ class RetainedCandidateRepairRegressionTests(unittest.TestCase):
              patch.object(scan, "has_open_pr", return_value=False), \
              patch.object(scan, "gitea") as gitea, \
              patch.object(scan.beads, "set_metadata"):
-            self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
         creates = [entry for entry in gitea.call_args_list if entry.args[0].endswith("/pulls") and entry.args[2] == "POST"]
         self.assertEqual(len(creates), 1)
 
@@ -1674,12 +1644,12 @@ class RetainedCandidateRepairRegressionTests(unittest.TestCase):
         bead["metadata"].update(conversation_id="repair-1", repair_conversation_id="repair-1")
         candidate = scan.recovery.Candidate(Path("/projects/candidate"), "head", True,
                                             "git diff --check failed: trailing whitespace")
-        with patch.object(scan, "canvas", return_value={"execution_status": "error"}), \
+        with patch.object(scan.isolation, "terminal_status", return_value="ERROR"), \
              patch.object(scan.recovery, "import_candidate", return_value=candidate), \
              patch.object(scan, "project_settings", return_value={"ladder": ["local", "frontier"]}), \
              patch.object(scan.beads, "set_metadata"), \
              patch.object(scan, "mark_repair_stuck") as stuck:
-            self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
         stuck.assert_called_once()
         self.assertEqual(stuck.call_args.args[0]["metadata"]["attempts_frontier"], 2)
         self.assertIn(candidate.detail, stuck.call_args.args[2])
@@ -1688,17 +1658,17 @@ class RetainedCandidateRepairRegressionTests(unittest.TestCase):
         bead = self._bead(phase=scan.PHASE_REPAIR_PREPARING)
         with patch.object(scan.beads, "list_all", return_value=[bead]), \
              patch.object(scan, "mark_repair_stuck") as stuck, \
-             patch.object(scan, "canvas") as canvas:
-            scan.recover_ci_candidates("token", "key")
+             patch.object(scan, "start_isolated") as start:
+            scan.recover_ci_candidates("token")
         stuck.assert_called_once()
-        canvas.assert_not_called()
+        start.assert_not_called()
 
     def test_prepared_repair_replays_its_idempotent_start_before_polling(self):
         bead = self._bead(phase=scan.PHASE_REPAIR_PREPARED)
         bead["metadata"]["repair_conversation_id"] = "repair-1"
         with patch.object(scan.beads, "list_all", return_value=[bead]), \
              patch.object(scan, "mark_repair_stuck") as stuck:
-            scan.recover_ci_candidates("token", "key")
+            scan.recover_ci_candidates("token")
         stuck.assert_called_once_with(bead, "token", "legacy Canvas repair cannot be resumed as an isolated worker")
 
 
@@ -1991,7 +1961,7 @@ class OrphanWorkerTests(unittest.TestCase):
                 patch.object(scan.beads, "set_metadata"), \
                 patch("builtins.print"):
             order.revoke.return_value = {}
-            scan.reconcile("token", "key")
+            scan.reconcile("token")
         self.assertEqual([c[0] for c in order.mock_calls],
                          ["stop_worker", "revoke", "reopen"])
         order.stop_worker.assert_called_once_with(self.NAME)
@@ -2005,7 +1975,7 @@ class OrphanWorkerTests(unittest.TestCase):
                 patch.object(scan.beads, "reopen") as reopen, \
                 patch.object(scan.beads, "set_metadata") as metadata, \
                 patch("builtins.print"):
-            scan.reconcile("token", "key")
+            scan.reconcile("token")
         stop.assert_not_called()
         revoke.assert_not_called()
         reopen.assert_called_once_with("fleet-7")
@@ -2017,7 +1987,7 @@ class OrphanWorkerTests(unittest.TestCase):
                 patch.object(scan.isolation, "stop_worker") as stop, \
                 patch.object(scan.broker_client, "revoke", return_value={}) as revoke, \
                 patch.object(scan, "mark_repair_stuck") as stuck:
-            scan.recover_ci_candidates("token", "key")
+            scan.recover_ci_candidates("token")
         stop.assert_called_once_with(self.NAME)
         revoke.assert_called_once_with(self.NAME)
         stuck.assert_called_once()
@@ -2046,7 +2016,7 @@ class OrphanWorkerTests(unittest.TestCase):
                 patch.object(scan, "refuse_unmergeable_work"), \
                 patch.object(scan, "spawn", side_effect=fake_spawn), \
                 patch("builtins.print"):
-            scan.dispatch("token", "key", "bot", max_spawn=1, dry_run=False)
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
         self.assertIn(call("fleet-1", worker_container=self.NAME), metadata.call_args_list)
 
     def test_repair_records_the_worker_name_with_the_preparing_phase(self):
@@ -2065,7 +2035,7 @@ class OrphanWorkerTests(unittest.TestCase):
                 patch.object(scan.isolation, "start_worker", side_effect=start), \
                 patch.object(scan.beads, "set_metadata",
                              side_effect=lambda _id, **fields: writes.append(fields)):
-            scan.repair_retained_candidate(bead, "token", "key")
+            scan.repair_retained_candidate(bead, "token")
         self.assertEqual(writes[0]["phase"], scan.PHASE_REPAIR_PREPARING)
         self.assertEqual(writes[0]["worker_container"], self.NAME)
         self.assertEqual(writes[1], "start")
@@ -2090,7 +2060,7 @@ class OrphanWorkerTests(unittest.TestCase):
                 patch.object(scan.beads, "set_metadata",
                              side_effect=lambda _id, **fields: events.append(fields)), \
                 patch("builtins.print"):
-            scan.remediate_ci_failures(["o/r"], "bot", "token", "key", False, 5,
+            scan.remediate_ci_failures(["o/r"], "bot", "token", False, 5,
                                        {"claude": {"five_hour": 1.0, "seven_day": 1.0}, "codex": None})
         self.assertEqual(events[0]["worker_container"], self.NAME)
         self.assertEqual(events[1], "start")
@@ -2198,7 +2168,7 @@ class BrokerWiringTests(unittest.TestCase):
                 patch.object(scan, "provider_usage", return_value=used), \
                 patch.object(scan, "start_isolated", return_value=worker("repair-1")) as start, \
                 patch.object(scan.beads, "set_metadata"):
-            scan.repair_retained_candidate(bead, "token", "key")
+            scan.repair_retained_candidate(bead, "token")
         self.assertEqual(start.call_args.args[2], "codex")
         self.assertEqual(start.call_args.args[5], self.SETTINGS)
 
@@ -2208,7 +2178,7 @@ class BrokerWiringTests(unittest.TestCase):
                 patch.object(scan, "provider_usage", return_value={"claude": None, "codex": None}), \
                 patch.object(scan, "start_isolated", return_value=worker("repair-1")) as start, \
                 patch.object(scan.beads, "set_metadata"):
-            scan.repair_retained_candidate(bead, "token", "key")
+            scan.repair_retained_candidate(bead, "token")
         start.assert_not_called()
         self.assertEqual(bead["labels"], ["tier:frontier"])
 
@@ -2219,7 +2189,7 @@ class BrokerWiringTests(unittest.TestCase):
                 patch.object(scan, "stop_and_revoke") as stop, \
                 patch.object(scan.recovery, "import_candidate", return_value=None), \
                 patch.object(scan.beads, "set_metadata"):
-            self.assertTrue(scan.finalize_terminal_candidate(bead, "token", "key"))
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
         stop.assert_called_once()
         self.assertIs(stop.call_args.args[0], bead)
         self.assertEqual(stop.call_args.args[1].container, "fleet-test-worker")
@@ -2237,7 +2207,7 @@ class BrokerWiringTests(unittest.TestCase):
                 patch.object(scan, "gitea"), \
                 patch.object(scan, "project_settings", return_value={"ladder": ["local"]}), \
                 patch.object(scan, "escalate"):
-            scan.reconcile("token", "key")
+            scan.reconcile("token")
         stop.assert_called_once()
         self.assertIs(stop.call_args.args[0], bead)
 
@@ -2247,7 +2217,7 @@ class BrokerWiringTests(unittest.TestCase):
                 patch.object(scan, "beads_workspace", return_value=None), \
                 patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
                 patch.object(scan, "start_isolated", return_value=worker()) as start:
-            scan.spawn("o/r", {"number": 4, "title": "t", "body": "b"}, "bot", "token", "key", False,
+            scan.spawn("o/r", {"number": 4, "title": "t", "body": "b"}, "bot", "token", False,
                        base="master", tier="claude", used={"claude": None, "codex": None})
         self.assertEqual(start.call_args.args[2], "claude")
         self.assertEqual(start.call_args.args[5], settings)
@@ -2259,7 +2229,7 @@ class BrokerWiringTests(unittest.TestCase):
                 patch.object(scan, "beads_workspace", return_value=None), \
                 patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
                 patch.object(scan, "start_isolated", return_value=worker()) as start:
-            scan.spawn("o/r", {"number": 4, "title": "t", "body": "b"}, "bot", "token", "key", False,
+            scan.spawn("o/r", {"number": 4, "title": "t", "body": "b"}, "bot", "token", False,
                        base="master", tier="local", used={}, view=view)
         self.assertEqual(start.call_args.kwargs["view"], view)
 
@@ -2269,7 +2239,7 @@ class BrokerWiringTests(unittest.TestCase):
         with patch.object(scan, "project_settings", return_value=settings), \
                 patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
                 patch.object(scan, "start_isolated", return_value=worker()) as start:
-            scan.spawn_ci_fix("o/r", pull(7), status, "bot", "token", "key", False, tier="codex")
+            scan.spawn_ci_fix("o/r", pull(7), status, "bot", "token", False, tier="codex")
         self.assertEqual(start.call_args.args[2], "codex")
         self.assertEqual(start.call_args.args[5], settings)
 
@@ -2280,7 +2250,7 @@ class BrokerWiringTests(unittest.TestCase):
                 patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
                 patch.object(scan, "start_isolated", return_value=worker()) as start:
             scan.spawn_ci_fix("o/r", pull(7), {"statuses": [{"state": "failure"}]}, "bot", "token",
-                              "key", False, tier="local", view=view)
+                              False, tier="local", view=view)
         self.assertEqual(start.call_args.kwargs["view"], view)
 
     def test_repair_launch_describes_itself_to_the_view(self):
@@ -2289,7 +2259,7 @@ class BrokerWiringTests(unittest.TestCase):
         with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
                 patch.object(scan, "start_isolated", return_value=worker("repair-1")) as start, \
                 patch.object(scan.beads, "set_metadata"):
-            scan.repair_retained_candidate(bead, "token", "key")
+            scan.repair_retained_candidate(bead, "token")
         self.assertEqual(start.call_args.kwargs["view"], {
             "repo": "o/r", "issue": 9, "title": "Storage", "bead": "fleet-repair", "attempt": "repair"})
 
@@ -2326,7 +2296,7 @@ class BrokerRefusalTests(unittest.TestCase):
                 patch.object(scan.beads, "set_metadata", side_effect=persist) as metadata, \
                 patch.object(scan, "mark_repair_stuck") as stuck, \
                 patch("builtins.print"):
-            scan.recover_ci_candidates("token", "key")
+            scan.recover_ci_candidates("token")
         start.assert_not_called()
         metadata.assert_not_called()
         stuck.assert_not_called()
@@ -2347,7 +2317,7 @@ class BrokerRefusalTests(unittest.TestCase):
                 patch.object(scan.broker_client, "register", return_value="grant-token"), \
                 patch.object(scan.isolation, "start_worker", side_effect=start), \
                 patch.object(scan.beads, "set_metadata", side_effect=persist):
-            scan.repair_retained_candidate(bead, "token", "key")
+            scan.repair_retained_candidate(bead, "token")
         self.assertEqual(bead["metadata"]["repair_attempts"], 2)
         self.assertEqual(bead["metadata"]["repair_conversation_id"], "repair-1")
 
@@ -2374,7 +2344,7 @@ class BrokerRefusalTests(unittest.TestCase):
                 patch.object(scan.isolation, "start_worker", return_value=worker("ci-2")) as start, \
                 patch.object(scan.beads, "set_metadata"), \
                 patch("builtins.print"):
-            spawned = scan.remediate_ci_failures(["o/r"], "bot", "token", "key", False, 5, used)
+            spawned = scan.remediate_ci_failures(["o/r"], "bot", "token", False, 5, used)
         self.assertEqual(spawned, 1)
         start.assert_called_once()
         # Only the launch that actually started consumed a CI attempt.
