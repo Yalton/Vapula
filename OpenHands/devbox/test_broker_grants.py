@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -122,6 +124,38 @@ class GrantTableTests(unittest.TestCase):
         self.refused(401, "unknown token", self.table.check, token)
         self.assertEqual(first["input_tokens"], 5)
         self.assertEqual(self.table.revoke(WORKER), first)
+
+    def test_revoke_waits_for_in_flight_requests_to_settle(self):
+        grant = self.table.check(self.table.register(WORKER, "claude", 1000, 60))
+        self.table.admit(grant, 100)
+
+        def drain_ends():
+            time.sleep(0.2)
+            self.table.charge(grant, 7, 3)
+            self.table.finish(grant, 100)
+        threading.Thread(target=drain_ends).start()
+        record = self.table.revoke(WORKER)
+        self.assertEqual((record["input_tokens"], record["output_tokens"]), (7, 3))
+        self.assertNotIn("pending_requests", record)
+
+    def test_revoke_gives_up_waiting_and_flags_pending_requests(self):
+        grant = self.table.check(self.table.register(WORKER, "claude", 1000, 60))
+        self.table.admit(grant, 100)
+        started = time.monotonic()
+        record = self.table.revoke(WORKER, wait=0.1)
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual(record["pending_requests"], 1)
+        # The late charge still corrects the on-disk record.
+        self.table.charge(grant, 7, 3)
+        self.table.finish(grant, 100)
+        on_disk = json.loads((Path(self.tempdir.name) / f"{WORKER}.json").read_text())
+        self.assertEqual((on_disk["input_tokens"], on_disk.get("pending_requests")), (7, None))
+
+    def test_a_revoked_grant_reserves_nothing_more(self):
+        grant = self.table.check(self.table.register(WORKER, "claude", 1000, 60))
+        self.table.acquire(grant)
+        self.table.revoke(WORKER, wait=0)
+        self.refused(401, "grant revoked", self.table.reserve, grant, 0)
 
     def test_revoke_of_an_unknown_worker_is_empty(self):
         self.assertEqual(self.table.revoke(WORKER), {})

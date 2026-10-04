@@ -34,8 +34,11 @@ MAX_BODY = 4 * 1024 * 1024
 OAUTH_BETA = "oauth-2025-04-20"
 UPSTREAM_TIMEOUT = 1800
 # After a worker hangs up, upstream keeps generating (and billing). The proxy
-# keeps reading so the vendor-reported usage is still charged, up to this much.
+# keeps reading so the vendor-reported usage is still charged, up to this much
+# and for at most DRAIN_TIMEOUT seconds from the hang-up -- including time
+# spent blocked in a read. A drain cut short is charged the meter's worst case.
 DRAIN_LIMIT = 64 * 1024 * 1024
+DRAIN_TIMEOUT = 300
 # A worker socket that stalls this long while the broker reads its request,
 # waits for its next keep-alive request, or writes to it is given up on. Its
 # concurrency slot is taken before its body is read, so stalled uploads cannot
@@ -114,6 +117,10 @@ def make_handler(grants, credentials, upstream: str, log=print):
             headers["Content-Length"] = str(len(body))
             connection = http.client.HTTPConnection(target.hostname, target.port, timeout=UPSTREAM_TIMEOUT)
             connection.request(self.command, target_path, body=body, headers=headers)
+            # Kept for the drain's read timeout: getresponse() drops
+            # connection.sock when upstream will close, but the response
+            # keeps reading from this same socket.
+            self._upstream_sock = connection.sock
             return connection, connection.getresponse()
 
         def _handle(self) -> None:
@@ -221,7 +228,7 @@ def make_handler(grants, credentials, upstream: str, log=print):
                 # accepted must still get charged for what upstream reports.
                 # A disconnect does not stop the read either: upstream keeps
                 # generating, so a 2xx response is drained (up to DRAIN_LIMIT
-                # bytes or the upstream timeout) and its usage metered. The
+                # bytes or DRAIN_TIMEOUT) and its usage metered. The
                 # charge lands and the reservation is released right after the
                 # last upstream chunk is read but *before* the terminal
                 # "0\r\n\r\n" is written, so both are in place before any
@@ -238,7 +245,20 @@ def make_handler(grants, credentials, upstream: str, log=print):
                     except CLIENT_GONE:
                         client_gone = True
                     drained, drain_deadline = 0, None
-                    while not (client_gone and not ok) and (chunk := response.read1(65536)):
+                    while not (client_gone and not ok):
+                        if client_gone:
+                            # The drain clock starts at the hang-up and also
+                            # bounds a read that blocks: its timeout raises
+                            # TimeoutError, which ends the stream below.
+                            if drain_deadline is None:
+                                drain_deadline = time.monotonic() + DRAIN_TIMEOUT
+                            remaining = drain_deadline - time.monotonic()
+                            if drained >= DRAIN_LIMIT or remaining <= 0:
+                                break
+                            self._upstream_sock.settimeout(remaining)
+                        chunk = response.read1(65536)
+                        if not chunk:
+                            break
                         if ok and meter is not None:
                             meter.feed(chunk)
                         if not client_gone:
@@ -249,10 +269,6 @@ def make_handler(grants, credentials, upstream: str, log=print):
                                 client_gone = True
                             continue
                         drained += len(chunk)
-                        if drain_deadline is None:
-                            drain_deadline = time.monotonic() + UPSTREAM_TIMEOUT
-                        if drained >= DRAIN_LIMIT or time.monotonic() >= drain_deadline:
-                            break
                     if ok and meter is not None:
                         charged = meter.finish()
                         # Flagged before charging: a raise from charge() must

@@ -45,6 +45,8 @@ def register(worker: str, provider: str, token_budget: int, deadline_seconds: in
 
 
 def revoke(worker: str) -> dict:
+    # The broker waits up to broker.grants.REVOKE_WAIT (5 s) for the worker's
+    # in-flight requests to settle, inside call()'s 10 s default timeout.
     return call({"op": "revoke", "worker": worker})["usage"]
 
 

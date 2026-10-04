@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -547,6 +548,7 @@ class CodexDrainTests(unittest.TestCase):
 
     def setUp(self):
         self.client_gone = threading.Event()
+        self.stall = threading.Event()  # set: upstream goes silent after the hang-up
         test = self
 
         class Upstream(http.server.BaseHTTPRequestHandler):
@@ -566,6 +568,9 @@ class CodexDrainTests(unittest.TestCase):
                 # This write reaches the proxy after its worker is gone.
                 self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"x"}\n\n')
                 self.wfile.flush()
+                if test.stall.is_set():
+                    time.sleep(5)
+                    return
                 time.sleep(0.2)
                 self.wfile.write(b'data: {"type":"response.completed","response":{"usage":'
                                  b'{"input_tokens":20,"output_tokens":9}}}\n\n')
@@ -606,6 +611,42 @@ class CodexDrainTests(unittest.TestCase):
         while time.monotonic() < deadline and (grant.active or not grant.output_tokens):
             time.sleep(0.02)
         self.assertEqual((grant.input_tokens, grant.output_tokens), (20, 9))
+
+    def hang_up(self, payload):
+        sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10)
+        sock.sendall((f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      f"Authorization: Bearer {self.token}\r\nContent-Type: application/json\r\n"
+                      f"Content-Length: {len(payload)}\r\n\r\n").encode() + payload)
+        self.assertTrue(sock.recv(65536).startswith(b"HTTP/1.1 200"))
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+        self.client_gone.set()
+
+    def test_revoke_right_after_the_hang_up_reports_the_drained_charge(self):
+        # stop_and_revoke kills the container and revokes at once: the record
+        # it gets back must already hold what the drain goes on to meter.
+        grant = self.table.check(self.token)
+        self.hang_up(json.dumps({"model": "gpt-5.6-terra", "stream": True, "input": "hi"}).encode())
+        usage = self.table.revoke(self.CODEX_WORKER)
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (20, 9))
+        self.assertNotIn("pending_requests", usage)
+        self.assertEqual((grant.active, grant.reserved), (0, 0))
+
+    def test_a_silent_upstream_cannot_hold_the_drain_past_its_deadline(self):
+        self.stall.set()
+        payload = json.dumps({"model": "gpt-5.6-terra", "stream": True, "input": "hi",
+                              "max_output_tokens": 500}).encode()
+        grant = self.table.check(self.token)
+        with unittest.mock.patch.object(proxy, "DRAIN_TIMEOUT", 0.5):
+            started = time.monotonic()
+            self.hang_up(payload)
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline and (grant.active or not grant.output_tokens):
+                time.sleep(0.02)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(grant.active, 0)
+        # Cut short without usage: charged the worst case, never nothing.
+        self.assertEqual((grant.input_tokens, grant.output_tokens), (math.ceil(len(payload) / 4), 500))
 
 
 if __name__ == "__main__":
