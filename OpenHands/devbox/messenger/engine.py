@@ -710,6 +710,11 @@ class Engine:
     # running -> publishing
     def _on_running(self, thread):
         attempt = self.store.current_attempt(thread["id"])
+        if attempt is None:
+            # No worker was ever recorded, so there is nothing to watch or stop:
+            # launch again, as a restart before launch does.
+            self.store.set_state(thread["id"], "queued", "running with no worker attempt; relaunching")
+            return
         status = (self.opencode_runtime.status(attempt) if attempt["runtime"] == "opencode"
                   else self._worker_outcome(self.worker(attempt)))
         if not status:

@@ -57,6 +57,19 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual((attempt["container"], attempt["conversation"], attempt["starting_sha"]),
                          ("fleet-direct-0123456789abcdef", "conv", "sha0"))
 
+    def test_running_thread_without_an_attempt_is_requeued_to_launch(self):
+        # Like a restart before launch: no worker to watch, so launch again instead of raising every tick.
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.store.set_state(tid, "running")
+        self.eng.step(self.store.thread(tid))
+        thread = self.store.thread(tid)
+        self.assertEqual(thread["state"], "queued")
+        self.assertIn("no worker attempt", thread["reason"])
+        self.assertNotIn("subscriptable", thread["reason"])
+        _, start = self.launch(tid)
+        start.assert_called_once()
+        self.assertEqual(self.store.thread(tid)["state"], "running")
+
     def test_existing_repo_keeps_its_own_caps_and_verification(self):
         custom = dict(SETTINGS, verify_command="make check", broker_budget=10**8,
                       broker_deadline_seconds=10**6)
