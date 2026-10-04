@@ -3,7 +3,8 @@
 Adapted from background-agents' opencode_stream.py at commit
 1fdbd907c03fa6e9531f1896b8eb242ddef5fe25 (MIT). See OPEN_INSPECT_LICENSE.txt.
 The context-overflow handling follows its _on_session_error and
-_unrecovered_overflow_events (packages/sandbox-runtime/src/sandbox_runtime/
+_unrecovered_overflow_events, and accumulating text deltas per part follows
+its _handle_part cumulative_text (packages/sandbox-runtime/src/sandbox_runtime/
 harness/opencode_stream.py).
 """
 
@@ -14,7 +15,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import time
-from typing import Any
+from typing import Any, Callable
 
 from fleet.harness_contract import EventSink, HarnessPrompt, TurnOutcome, forward_activity
 from fleet.opencode_attribution import (
@@ -26,6 +27,14 @@ from fleet.opencode_event_size import truncate_tool_call
 from fleet.opencode_identifier import OpenCodeIdentifier
 
 CONTEXT_OVERFLOW_ERROR = "ContextOverflowError"
+
+# A streaming text part is stored as whole-text snapshots, so each one costs a
+# row holding everything so far. One per part per second at most, and only
+# once the text has grown by a quarter since the last: a part's rows then sum
+# to about five times its final length, however long it streams. The final
+# text always follows when the part completes.
+SNAPSHOT_INTERVAL_SECONDS = 1.0
+SNAPSHOT_GROWTH = 0.25
 
 
 def is_context_overflow(error: object) -> bool:
@@ -112,6 +121,16 @@ def child_part_activity(part: dict[str, Any], message_id: str, child_session_id:
     return part_activity(part, message_id, extra)
 
 
+@dataclass
+class _StreamingText:
+    """A parent text part's text so far, rebuilt from message.part.delta."""
+
+    message_id: str
+    text: str
+    last_snapshot_at: float
+    last_snapshot_length: int = 0
+
+
 class OpenCodeEventTranslator:
     """Attribute one prompt's events, including compaction and Task children, and deduplicate replays.
 
@@ -121,10 +140,15 @@ class OpenCodeEventTranslator:
     are followed too; their tool calls are emitted tagged with the task's
     callID, and activity seen before the task names its child waits in a
     bounded queue.
+
+    OpenCode streams text as message.part.delta events between a text part's
+    start and completion updates; those are accumulated per part and emitted
+    as throttled token snapshots (see SNAPSHOT_INTERVAL_SECONDS).
     """
 
     def __init__(self, session_id: str, prompt_user_id: str, message_id: str, *,
-                 prompt_started_epoch_ms: int | None = None) -> None:
+                 prompt_started_epoch_ms: int | None = None,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self.session_id = session_id
         self.prompt_user_id = prompt_user_id
         self.message_id = message_id
@@ -136,6 +160,8 @@ class OpenCodeEventTranslator:
         self.error: str | None = None
         # A swallowed context overflow, cleared once its compaction lands.
         self.pending_overflow: str | None = None
+        self.clock = clock
+        self.streaming: dict[str, _StreamingText] = {}
 
     def feed(self, event: dict[str, Any], *, cancelled: bool = False) -> tuple[list[tuple[str, dict[str, Any]]], bool]:
         kind = event.get("type")
@@ -180,10 +206,13 @@ class OpenCodeEventTranslator:
                 self.error = str(info["error"])
                 output.extend(self._unique("error:" + message_id, {"type": "error", "error": self.error}))
             return output, False
+        if kind == "message.part.delta":
+            return self._delta(props), False
         if kind == "message.part.updated":
             message_id = part.get("messageID")
             if not isinstance(message_id, str):
                 return [], False
+            self._track_text(part, message_id)
             child = task_child_session(part)
             call_id = part.get("callID")
             if child and isinstance(call_id, str) and call_id:
@@ -254,6 +283,42 @@ class OpenCodeEventTranslator:
                 return []
             return self._child_error(child, error, task_call_id)
         return []
+
+    def _track_text(self, part: dict[str, Any], message_id: str) -> None:
+        """Follow a parent text part between its start and completion updates."""
+        part_id = part.get("id")
+        if part.get("type") != "text" or not isinstance(part_id, str) or not part_id:
+            return
+        if (part.get("time") or {}).get("end") is not None:
+            self.streaming.pop(part_id, None)  # Its final text is emitted as a whole.
+            return
+        text = part.get("text") if isinstance(part.get("text"), str) else ""
+        stream = self.streaming.get(part_id)
+        if stream is None:
+            self.streaming[part_id] = _StreamingText(message_id, text, self.clock())
+        elif len(text) >= len(stream.text):
+            stream.text = text
+
+    def _delta(self, props: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+        """Grow a text part from one delta; emit a snapshot when the throttle allows.
+
+        Deltas for parts whose start was not seen (reasoning, or a part from
+        before the subscription) are ignored: the completed part carries its
+        whole text anyway.
+        """
+        part_id, delta = props.get("partID"), props.get("delta")
+        stream = self.streaming.get(part_id) if isinstance(part_id, str) else None
+        if stream is None or props.get("field") != "text" or not isinstance(delta, str) or not delta:
+            return []
+        stream.text += delta
+        now = self.clock()
+        if (now - stream.last_snapshot_at < SNAPSHOT_INTERVAL_SECONDS
+                or len(stream.text) < stream.last_snapshot_length * (1 + SNAPSHOT_GROWTH)
+                or not self.attribution.is_assistant_allowed(stream.message_id)):
+            return []
+        stream.last_snapshot_at = now
+        stream.last_snapshot_length = len(stream.text)
+        return self._part({"id": part_id, "type": "text", "text": stream.text})
 
     def _unrecovered_overflow(self) -> list[tuple[str, dict[str, Any]]]:
         """The swallowed overflow as the turn's error when its compaction never came."""
