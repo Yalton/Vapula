@@ -11,7 +11,7 @@ RUN rm -f /usr/local/bin/claude-agent-acp /usr/local/bin/codex-acp \
     && npm install -g --no-audit --no-fund \
         @agentclientprotocol/claude-agent-acp@0.81.1 \
         @agentclientprotocol/codex-acp@1.13.1 \
-        opencode-ai@1.18.23 \
+        opencode-ai@1.18.29 \
     && npm cache clean --force
 # OpenCode drives the local model over ACP (`opencode acp`). Its provider points
 # at Headroom on docker0, the same endpoint the CodeAct agent used. The npm
