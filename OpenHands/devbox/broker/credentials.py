@@ -94,6 +94,10 @@ class CredentialStore:
             self._refresh_locked(provider)
 
     def headers(self, provider: str) -> dict[str, str]:
+        # A successful read proves nothing about the login, so it never marks
+        # the provider ok: after a rejected refresh the unchanged file still
+        # holds the dead token, and only a refresh, a status poll or a
+        # rewritten file (see state()) may clear needs-login.
         if provider == "claude":
             if self._claude_expiring():
                 self._refresh_once("claude")
@@ -101,18 +105,24 @@ class CredentialStore:
             if not oauth.get("accessToken"):
                 self._mark("claude", "needs-login")
                 raise NeedsLogin("claude")
-            self._mark("claude", "ok")
             return {"Authorization": f"Bearer {oauth['accessToken']}"}
         tokens = self._read("codex").get("tokens") or {}
         if not tokens.get("access_token"):
             self._mark("codex", "needs-login")
             raise NeedsLogin("codex")
-        self._mark("codex", "ok")
         return {"Authorization": f"Bearer {tokens['access_token']}",
                 "ChatGPT-Account-Id": tokens.get("account_id") or ""}
 
-    def refresh(self, provider: str) -> None:
+    def refresh(self, provider: str, stale_token: str | None = None) -> None:
+        """Refresh after the vendor rejected *stale_token* (single-flight).
+
+        Concurrent requests that all got a 401 for the same token refresh
+        once: the rest find the file already holds a different token and
+        just retry with it.
+        """
         with self._locks[provider]:
+            if stale_token is not None and self._access_token(provider) != stale_token:
+                return
             self._refresh_locked(provider)
 
     def _refresh_locked(self, provider: str) -> None:
@@ -142,7 +152,12 @@ class CredentialStore:
         def http(method, url, headers, body):
             if url in token_urls:
                 raise _RefreshNeeded()
-            return self.http(method, url, headers, body)
+            status, reply = self.http(method, url, headers, body)
+            if url == subscription.CLAUDE_USAGE_URL and status == 401:
+                # claude_window would call a rejected token a generic error;
+                # treat it like Codex's 401: refresh once, then retry.
+                raise _RefreshNeeded()
+            return status, reply
 
         if self._needs_refresh(provider):
             self._refresh_once(provider)
@@ -154,7 +169,8 @@ class CredentialStore:
         try:
             return reader(self.home(provider), http, self.clock())
         except _RefreshNeeded:
-            raise subscription.PollError("usage endpoint rejected a freshly refreshed token") from None
+            # Rejected even after a refresh: only a new login can fix that.
+            raise subscription.CredentialMissing("usage endpoint rejected a freshly refreshed token") from None
 
     def status(self) -> dict:
         report = {}

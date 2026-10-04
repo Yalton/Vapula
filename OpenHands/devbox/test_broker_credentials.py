@@ -80,6 +80,19 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(store.state("claude"), "needs-login")
         self.assertEqual(path.read_text(), before)
 
+    def test_a_dead_login_stays_needs_login_across_proxied_reads(self):
+        # The proxy's 401 path refreshes; a rejected refresh token must keep
+        # the register gate closed even though the next headers() read of
+        # the unchanged file succeeds.
+        self.claude(10_000_000)
+        store = self.store(http=lambda *args: (400, b"{}"))
+        with self.assertRaises(credentials.NeedsLogin):
+            store.refresh("claude")
+        self.assertEqual(store.headers("claude"), {"Authorization": "Bearer real-access"})
+        self.assertEqual(store.state("claude"), "needs-login")
+        self.claude(100_000_000)  # broker.login rewrites the file (new size)
+        self.assertEqual(store.state("claude"), "ok")
+
     def test_status_reports_windows_and_login_state(self):
         self.claude(10_000_000)
         def http(method, url, headers, body):
@@ -189,6 +202,43 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(seen, [subscription.CODEX_USAGE_URL, subscription.CODEX_TOKEN_URL,
                                 subscription.CODEX_USAGE_URL])
         self.assertEqual(store.headers("codex")["Authorization"], "Bearer codex-new")
+
+    def test_a_rejected_claude_usage_token_is_refreshed_and_retried(self):
+        self.claude(10_000_000)
+        seen = []
+        def http(method, url, headers, body):
+            seen.append(url)
+            if url == subscription.CLAUDE_TOKEN_URL:
+                return 200, json.dumps({"access_token": "fresh-access", "expires_in": 3600}).encode()
+            if headers["Authorization"] == "Bearer real-access":
+                return 401, b"{}"
+            return 200, self.CLAUDE_USAGE
+        status = self.store(http=http).status()
+        self.assertEqual(status["claude"]["state"], "ok")
+        self.assertEqual(seen, [subscription.CLAUDE_USAGE_URL, subscription.CLAUDE_TOKEN_URL,
+                                subscription.CLAUDE_USAGE_URL])
+
+    def test_a_claude_usage_401_after_a_refresh_needs_login(self):
+        self.claude(10_000_000)
+        def http(method, url, headers, body):
+            if url == subscription.CLAUDE_TOKEN_URL:
+                return 200, json.dumps({"access_token": "fresh-access", "expires_in": 3600}).encode()
+            return 401, b"{}"
+        store = self.store(http=http)
+        self.assertEqual(store.status()["claude"]["state"], "needs-login")
+        self.assertEqual(store.state("claude"), "needs-login")
+
+    def test_concurrent_proxy_401s_refresh_the_rejected_token_once(self):
+        self.claude(10_000_000)
+        store = self.store()
+        threads = [threading.Thread(target=store.refresh, args=("claude",),
+                                    kwargs={"stale_token": "real-access"}) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(self.calls, [subscription.CLAUDE_TOKEN_URL])
+        self.assertEqual(store.headers("claude"), {"Authorization": "Bearer fresh-access"})
 
     def test_a_slow_usage_call_does_not_hold_the_provider_lock(self):
         self.claude(10_000_000)

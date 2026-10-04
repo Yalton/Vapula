@@ -44,6 +44,19 @@ class AdminTests(unittest.TestCase):
         self.assertEqual(admin.handle({"op": "revoke", "worker": WORKER}, self.table, creds)["usage"]["worker"], WORKER)
         self.assertEqual(admin.handle({"op": "status"}, self.table, creds)["providers"]["claude"]["state"], "ok")
 
+    def test_usage_reports_live_grants_without_their_tokens(self):
+        creds = FakeCredentials()
+        token = admin.handle({"op": "register", "worker": WORKER, "provider": "claude",
+                              "token_budget": 100, "deadline_seconds": 60}, self.table, creds)["token"]
+        self.table.charge(self.table.check(token), 7, 3)
+        reply = admin.handle({"op": "usage"}, self.table, creds)
+        self.assertEqual(reply, {"ok": True, "grants": {WORKER: {
+            "worker": WORKER, "provider": "claude", "input_tokens": 7, "output_tokens": 3,
+            "requests": 0, "denied": 0, "budget": 100, "active": 0}}})
+        self.assertNotIn(token, json.dumps(reply))
+        admin.handle({"op": "revoke", "worker": WORKER}, self.table, creds)
+        self.assertEqual(admin.handle({"op": "usage"}, self.table, creds)["grants"], {})
+
     def test_register_is_refused_when_the_provider_needs_login(self):
         reply = admin.handle({"op": "register", "worker": WORKER, "provider": "claude",
                               "token_budget": 10, "deadline_seconds": 60}, self.table, FakeCredentials("needs-login"))

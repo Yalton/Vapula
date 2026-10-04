@@ -45,11 +45,20 @@ def register(worker: str, provider: str, token_budget: int, deadline_seconds: in
 
 
 def revoke(worker: str) -> dict:
+    # The broker waits up to broker.grants.REVOKE_WAIT (5 s) for the worker's
+    # in-flight requests to settle, inside call()'s 10 s default timeout.
     return call({"op": "revoke", "worker": worker})["usage"]
 
 
-# A status poll makes up to four vendor HTTP calls (15 s timeout each).
-STATUS_TIMEOUT = 60
+def usage() -> dict[str, dict]:
+    """Each running worker's usage so far, by worker name (read-only)."""
+    return call({"op": "usage"})["grants"]
+
+
+# A status poll makes up to eight vendor HTTP calls, 15 s timeout each (per
+# provider: refresh, usage, refresh after a 401, usage again) -- 120 s at
+# worst. A poll that still times out degrades to no frontier capacity.
+STATUS_TIMEOUT = 130
 
 
 def status() -> dict:

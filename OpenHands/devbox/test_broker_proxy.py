@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -27,6 +28,7 @@ STREAM = (b'event: message_start\ndata: {"type":"message_start","message":{"usag
 class FakeCredentials:
     def __init__(self):
         self.refreshed = 0
+        self.stale_tokens = []
         self.login = True
 
     def headers(self, provider):
@@ -36,7 +38,8 @@ class FakeCredentials:
         extra = {"ChatGPT-Account-Id": "acct"} if provider == "codex" else {}
         return {"Authorization": f"Bearer {token}", **extra}
 
-    def refresh(self, provider):
+    def refresh(self, provider, stale_token=None):
+        self.stale_tokens.append(stale_token)
         self.refreshed += 1
 
 
@@ -65,12 +68,15 @@ class ProxyTests(unittest.TestCase):
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(payload)))
+                for name, value in test.upstream_headers:
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(payload)
 
             def log_message(self, *args):
                 pass
 
+        self.upstream_headers = []
         self.upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
         threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
         # Registered in this order so cleanups run LIFO: shutdown() (stop the
@@ -179,6 +185,8 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(self.request()[0], 200)
         self.assertEqual(self.creds.refreshed, 1)
         self.assertEqual(self.seen[1][1]["Authorization"], "Bearer fresh-access")
+        # The refresh names the rejected token, so concurrent 401s refresh once.
+        self.assertEqual(self.creds.stale_tokens, ["real-access"])
 
     def test_upstream_5xx_passes_through_uncharged(self):
         self.upstream_status[:] = [502]
@@ -287,6 +295,16 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(self.request(body=second)[0], 200)
         self.assertEqual(self.settled().reserved, 0)
 
+    def test_reservation_is_released_before_the_client_sees_the_response_end(self):
+        # No polling: the release must already have happened when the
+        # terminal chunk arrives, or the worker's immediate next request near
+        # the budget would meet a stale reservation and get a spurious 429.
+        for status in ([200], [500]):
+            self.upstream_status[:] = status
+            self.assertEqual(self.request()[0], status[0])
+            grant = self.table.check(self.token)
+            self.assertEqual((grant.reserved, grant.active), (0, 0))
+
     def test_reservation_is_released_on_upstream_error(self):
         self.upstream_status[:] = [500]
         self.assertEqual(self.request()[0], 500)
@@ -316,6 +334,33 @@ class ProxyTests(unittest.TestCase):
         while time.monotonic() < deadline and (grant.requests == 0 or grant.active):
             time.sleep(0.02)
         self.assertEqual((grant.requests, grant.active, grant.reserved), (1, 0, 0))
+
+    def test_stalled_uploads_hold_concurrency_slots_until_they_time_out(self):
+        # The slot is taken before the body is read, so a worker cannot park
+        # unlimited handler threads mid-upload; the socket timeout frees them.
+        self.server.RequestHandlerClass.timeout = 0.5
+        stalled = []
+        for _ in range(grants.MAX_CONCURRENT):
+            sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10)
+            self.addCleanup(sock.close)
+            sock.sendall((f"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                          f"Authorization: Bearer {self.token}\r\nContent-Type: application/json\r\n"
+                          f"Content-Length: 100\r\n\r\n{{").encode())
+            stalled.append(sock)
+        grant = self.table.check(self.token)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and grant.active < grants.MAX_CONCURRENT:
+            time.sleep(0.02)
+        self.assertEqual(grant.active, grants.MAX_CONCURRENT)
+        status, body = self.request()
+        self.assertEqual(status, 403)
+        self.assertIn(b"too many concurrent requests", body)
+        grant = self.settled()
+        self.assertEqual((grant.active, grant.reserved, grant.requests), (0, 0, 0))
+        for sock in stalled:
+            self.assertEqual(sock.recv(65536), b"")  # closed without an answer
+        self.assertEqual(self.request()[0], 200)
+        self.assertEqual(len(self.seen), 1)
 
     def test_count_tokens_reserves_nothing(self):
         self.table.charge(self.table.check(self.token), 999, 0)
@@ -452,6 +497,27 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(lowered["anthropic-version"], "2023-06-01")
         self.assertEqual(lowered["x-stainless-os"], "Linux")
 
+    def test_only_allowed_response_headers_reach_the_worker(self):
+        self.upstream_headers = [
+            ("Set-Cookie", "__cf_bm=secret"), ("anthropic-organization-id", "org-1"),
+            ("X-Headroom-Upstream", "http://10.0.0.1"), ("X-Invented", "1"),
+            ("request-id", "req_1"), ("retry-after", "3"),
+            ("anthropic-ratelimit-unified-status", "allowed"), ("x-codex-primary-used-percent", "4"),
+        ]
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+        self.addCleanup(connection.close)
+        connection.request("POST", "/v1/messages", body=json.dumps(
+            {"model": "claude-opus-5-5", "max_tokens": 64, "stream": True}).encode(),
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
+        response = connection.getresponse()
+        self.assertEqual(response.read(), STREAM)
+        names = {name.lower() for name, _ in response.getheaders()}
+        for dropped in ("set-cookie", "anthropic-organization-id", "x-headroom-upstream", "x-invented"):
+            self.assertNotIn(dropped, names)
+        for kept in ("content-type", "request-id", "retry-after",
+                     "anthropic-ratelimit-unified-status", "x-codex-primary-used-percent"):
+            self.assertIn(kept, names)
+
     def test_upstream_connection_failure_returns_502_without_denial(self):
         self.upstream.shutdown()
         self.upstream.server_close()
@@ -510,6 +576,7 @@ class CodexDrainTests(unittest.TestCase):
 
     def setUp(self):
         self.client_gone = threading.Event()
+        self.stall = threading.Event()  # set: upstream goes silent after the hang-up
         test = self
 
         class Upstream(http.server.BaseHTTPRequestHandler):
@@ -529,6 +596,9 @@ class CodexDrainTests(unittest.TestCase):
                 # This write reaches the proxy after its worker is gone.
                 self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"x"}\n\n')
                 self.wfile.flush()
+                if test.stall.is_set():
+                    time.sleep(5)
+                    return
                 time.sleep(0.2)
                 self.wfile.write(b'data: {"type":"response.completed","response":{"usage":'
                                  b'{"input_tokens":20,"output_tokens":9}}}\n\n')
@@ -569,6 +639,42 @@ class CodexDrainTests(unittest.TestCase):
         while time.monotonic() < deadline and (grant.active or not grant.output_tokens):
             time.sleep(0.02)
         self.assertEqual((grant.input_tokens, grant.output_tokens), (20, 9))
+
+    def hang_up(self, payload):
+        sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10)
+        sock.sendall((f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      f"Authorization: Bearer {self.token}\r\nContent-Type: application/json\r\n"
+                      f"Content-Length: {len(payload)}\r\n\r\n").encode() + payload)
+        self.assertTrue(sock.recv(65536).startswith(b"HTTP/1.1 200"))
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+        self.client_gone.set()
+
+    def test_revoke_right_after_the_hang_up_reports_the_drained_charge(self):
+        # stop_and_revoke kills the container and revokes at once: the record
+        # it gets back must already hold what the drain goes on to meter.
+        grant = self.table.check(self.token)
+        self.hang_up(json.dumps({"model": "gpt-5.6-terra", "stream": True, "input": "hi"}).encode())
+        usage = self.table.revoke(self.CODEX_WORKER)
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (20, 9))
+        self.assertNotIn("pending_requests", usage)
+        self.assertEqual((grant.active, grant.reserved), (0, 0))
+
+    def test_a_silent_upstream_cannot_hold_the_drain_past_its_deadline(self):
+        self.stall.set()
+        payload = json.dumps({"model": "gpt-5.6-terra", "stream": True, "input": "hi",
+                              "max_output_tokens": 500}).encode()
+        grant = self.table.check(self.token)
+        with unittest.mock.patch.object(proxy, "DRAIN_TIMEOUT", 0.5):
+            started = time.monotonic()
+            self.hang_up(payload)
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline and (grant.active or not grant.output_tokens):
+                time.sleep(0.02)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(grant.active, 0)
+        # Cut short without usage: charged the worst case, never nothing.
+        self.assertEqual((grant.input_tokens, grant.output_tokens), (math.ceil(len(payload) / 4), 500))
 
 
 if __name__ == "__main__":
