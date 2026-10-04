@@ -28,6 +28,9 @@ def handle(request, grants, credentials) -> dict:
             return {"ok": True, "token": token}
         if op == "revoke":
             return {"ok": True, "usage": grants.revoke(request.get("worker"))}
+        if op == "usage":
+            # Read-only: live grants' usage so far. Tokens never leave here.
+            return {"ok": True, "grants": grants.live()}
         if op == "status":
             return {"ok": True, "providers": credentials.status()}
     except ValueError as exc:
