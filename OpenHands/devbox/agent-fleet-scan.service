@@ -17,7 +17,7 @@ Environment=FLEET_BROKER_URL=http://172.17.0.1:8790
 Environment=FLEET_CANVAS_PUBLIC_URL=http://192.168.1.154:8000
 # Local-tier runtime: agent-server runs OpenCode behind openhands-agent-server;
 # opencode serves it directly (fleet/opencode_worker.py).
-Environment=FLEET_LOCAL_RUNTIME=agent-server
+Environment=FLEET_LOCAL_RUNTIME=opencode
 EnvironmentFile=-%h/.config/agent-fleet/worker-image.env
 # The messenger venv carries httpx for the OpenCode client; deploy.sh builds it.
 ExecStart=/bin/sh -c 'exec /usr/bin/env FLEET_WORKER_BACKEND=isolated %h/agent-fleet/messenger-venv/bin/python -u %h/agent-fleet/controller/agent-fleet-scan.py --max-spawn 1 --token-stdin < %h/.config/agent-fleet/gitea-token'
