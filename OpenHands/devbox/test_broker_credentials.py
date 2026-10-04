@@ -52,6 +52,14 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store().headers("codex"),
                          {"Authorization": "Bearer codex-access", "ChatGPT-Account-Id": "acct"})
 
+    def test_codex_headers_always_carry_the_account_header(self):
+        # Headroom routes to chatgpt.com on the header's presence; never omit it.
+        self.codex()
+        auth = json.loads((self.root / "codex/auth.json").read_text())
+        del auth["tokens"]["account_id"]
+        (self.root / "codex/auth.json").write_text(json.dumps(auth))
+        self.assertEqual(self.store().headers("codex")["ChatGPT-Account-Id"], "")
+
     def test_missing_credentials_need_login(self):
         store = self.store()
         with self.assertRaises(credentials.NeedsLogin):

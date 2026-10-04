@@ -110,6 +110,9 @@ class CredentialStore:
         if not tokens.get("access_token"):
             self._mark("codex", "needs-login")
             raise NeedsLogin("codex")
+        # Headroom sends a request to chatgpt.com whenever this header is
+        # present, even empty; without it /v1/responses would fall through to
+        # Headroom's plaintext ollama upstream with the ChatGPT token attached.
         return {"Authorization": f"Bearer {tokens['access_token']}",
                 "ChatGPT-Account-Id": tokens.get("account_id") or ""}
 
