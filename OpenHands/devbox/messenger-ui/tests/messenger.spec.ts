@@ -35,7 +35,10 @@ test("each agent has a distinct displayed name and avatar", async ({ page }) => 
   });
   await signIn(page);
   for (const name of ["Forge", "Clio", "Vector", "Nova"]) {
-    await expect(page.getByRole("img", { name: `${name} avatar` })).toBeVisible();
+    const avatar = page.getByRole("img", { name: `${name} avatar` });
+    await expect(avatar).toBeVisible();
+    await expect(avatar).toHaveAttribute("src", `/avatars/${name.toLowerCase()}.webp`);
+    await expect(avatar).toHaveJSProperty("naturalWidth", 256);
   }
 });
 
