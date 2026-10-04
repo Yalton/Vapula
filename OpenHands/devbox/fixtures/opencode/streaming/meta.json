@@ -1,0 +1,13 @@
+{
+ "session": "ses_ef7155ed6ffe1YM1sI5bXi5Xmc",
+ "prompt_user_id": "msg_108eaa1760016urOox3IabKqZ2",
+ "prompt_started_epoch_ms": 1791150956918,
+ "model": "nemotron-lightning:128k",
+ "context": 131072,
+ "output": 16384,
+ "description": "A tool-free turn whose answer streams as message.part.delta events (reasoning, then a 2684-char text part over about 3 s).",
+ "opencode": "1.18.29",
+ "captured": "2026-10-04",
+ "tier": "local (Ollama via Headroom)",
+ "notes": "message.part.delta kept; each event carries receivedAt (seconds since capture start); plugin/catalog/heartbeat/session.updated/session.diff events dropped (fixtures/opencode/trim.py --keep-deltas)."
+}
