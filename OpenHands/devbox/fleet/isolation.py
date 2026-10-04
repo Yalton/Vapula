@@ -238,19 +238,45 @@ def worker_status(worker: Worker) -> str:
     return str(_request(worker.endpoint, worker.key, f"/api/conversations/{worker.conversation}").get("execution_status") or "")
 
 
-def running_workers() -> set[str]:
-    """Names of every running fleet worker container, or none if Docker fails.
+def container_state(container: str) -> str:
+    """Docker's state for *container* ("running", "exited", ...), or "" if it is gone.
 
-    A Docker failure must never abort a scan, so it is reported on one line and
-    treated as "no workers seen": the caller then stops nothing.
+    Any other Docker failure raises RuntimeError: an unanswered inspect is not
+    proof that the container is missing.
+    """
+    result = subprocess.run([DOCKER, "inspect", "--format", "{{.State.Status}}", container],
+                            text=True, capture_output=True, check=False, timeout=20)
+    if result.returncode == 0:
+        return result.stdout.strip().lower()
+    detail = result.stderr.lower()
+    if "no such object" in detail or "no such container" in detail:
+        return ""
+    raise RuntimeError(f"could not inspect {container}: {result.stderr.strip()[:200]}")
+
+
+def new_direct_name() -> str:
+    """Name a messenger-owned worker; the scanner never lists this prefix."""
+    return _name("direct")
+
+
+def running_containers(prefix: str) -> set[str]:
+    """Names of running containers starting with *prefix*, or none if Docker fails.
+
+    A Docker failure must never abort a caller, so it is reported on one line
+    and treated as "none seen": the caller then stops nothing.
     """
     try:
-        result = _run(["ps", "--filter", "name=^fleet-worker-", "--format", "{{.Names}}"])
+        result = _run(["ps", "--filter", f"name=^{prefix}", "--format", "{{.Names}}"])
     except (OSError, subprocess.SubprocessError) as exc:
         detail = (str(exc).splitlines() or [exc.__class__.__name__])[0]
-        print(f"  docker: could not list running workers ({detail})", file=sys.stderr)
+        print(f"  docker: could not list running containers ({detail})", file=sys.stderr)
         return set()
     return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+
+
+def running_workers() -> set[str]:
+    """Names of every running scanner-owned worker container."""
+    return running_containers("fleet-worker-")
 
 
 def stop_worker(container: str) -> None:

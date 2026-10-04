@@ -1,0 +1,583 @@
+"""Local direct tasks are planned into beads before any building starts."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fleet import recovery
+from fleet.isolation import Worker
+from messenger import engine
+from messenger.config import Config, Contact
+from messenger.store import Store
+
+CFG = Config((Contact("local", "Local", "local", None, ("direct",)),
+              Contact("claude", "Claude", "frontier", "claude", ("direct",))),
+             ("o/r",), "x:y", 2)
+SETTINGS = {"integration_branch": "integration", "verify_command": "python -m unittest discover -s tests -v",
+            "broker_budget": 3_000_000, "broker_deadline_seconds": 7200}
+PLANNER = Worker("fleet-direct-0123456789abcdef", "http://e", "k", "conv")
+
+
+def _prepared(workdir, *args, **kwargs):
+    """A stand-in for recovery.prepare that leaves a checkout on disk."""
+    (Path(workdir) / ".git").mkdir(parents=True, exist_ok=True)
+    return Path(workdir), "sha0"
+
+
+def B(i):
+    return {"title": f"Step {i}", "description": f"build part {i}", "acceptance": f"part {i} is tested"}
+
+
+class PlanningTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.root = Path(self.dir.name)
+        self.store = Store(self.root / "m.db")
+        self.git = MagicMock()
+        self.git.settings.return_value = SETTINGS
+        self.git.clone_url.return_value = "https://g/o/r.git"
+        self.cap = MagicMock()
+        self.cap.decide.return_value = ("local", "")
+        self.mirror = MagicMock()
+        self.mirror.create_parent.return_value = "msg-p"
+        self.mirror.create_child.side_effect = ["msg-1", "msg-2"]
+        self.eng = engine.Engine(self.store, CFG, self.git, self.cap, workspace_root=self.root, token="T",
+                                 mirror=self.mirror, beads=True)
+        self.tid = self.store.create_direct("local", "o/r", "Make a calculator\nwith a CLI")
+        for target, kwargs in (("fleet.recovery.prepare", {"side_effect": _prepared}),
+                               ("fleet.isolation.new_direct_name", {"return_value": PLANNER.container}),
+                               ("fleet.isolation.running_containers", {"return_value": set()})):
+            patcher = patch(target, **kwargs)
+            setattr(self, target.rsplit(".", 1)[1], patcher.start())
+            self.addCleanup(patcher.stop)
+        patcher = patch("fleet.launch.start", return_value=(PLANNER, ""))
+        self.start = patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = patch.object(self.eng, "_head", return_value="sha0")
+        self.head = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def step(self, tid=None):
+        self.eng.step(self.store.thread(tid or self.tid))
+
+    def plan_until_finished(self, data):
+        self.cap.decide.side_effect = lambda c: ("claude", "") if c.tier == "frontier" else ("local", "")
+        self.step()  # queued -> planning
+        self.assertEqual(self.store.thread(self.tid)["state"], "planning")
+        workdir = Path(self.store.current_attempt(self.tid)["workspace"])
+        workdir.mkdir(parents=True, exist_ok=True)
+        (workdir / ".fleet-plan.json").write_text(data if isinstance(data, str) else json.dumps(data))
+        with patch.object(engine.Engine, "_worker_outcome", return_value="FINISHED"), \
+             patch("fleet.launch.stop_and_revoke") as self.stop, \
+             patch("fleet.isolation.reclaim_candidate"), \
+             patch("messenger.worker_events.fetch_events", return_value=[]):
+            self.step()  # planning -> queued at bead 1
+
+    def test_local_thread_plans_first_with_frontier_when_available(self):
+        self.cap.decide.side_effect = lambda c: ("claude", "") if c.tier == "frontier" else ("local", "")
+        self.step()  # queued -> planning
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["state"], "planning")
+        args, kwargs = self.start.call_args
+        self.assertEqual(args[2], "claude")
+        self.assertEqual(kwargs["settings"]["broker_budget"], 200_000)
+        self.assertIn(".fleet-plan.json", args[1])
+        self.assertEqual(self.store.current_attempt(self.tid)["bead_seq"], 0)
+
+    def test_planner_falls_back_to_local_when_frontier_unavailable(self):
+        self.cap.decide.side_effect = lambda c: (None, "over gate") if c.tier == "frontier" else ("local", "")
+        self.step()
+        self.assertEqual(self.start.call_args.args[2], "local")
+
+    def test_planner_runs_in_its_own_checkout_of_the_thread_repository(self):
+        self.step()
+        thread_repo = self.root / f"{self.tid}-1-thread"
+        first, second = self.prepare.call_args_list
+        # Prepared beside its final path, then renamed into place.
+        self.assertEqual(first.args[:3], (Path(f"{thread_repo}.tmp"), "https://g/o/r.git", f"direct/{self.tid}"))
+        self.assertTrue((thread_repo / ".git").is_dir())
+        self.assertFalse(Path(f"{thread_repo}.tmp").exists())
+        self.assertEqual(first.kwargs["source"], "integration")
+        self.assertEqual(second.args[:3], (self.root / f"{self.tid}-1-plan", str(thread_repo),
+                                           f"direct/{self.tid}"))
+        self.assertEqual(second.kwargs["source"], "sha0")
+        attempt = self.store.current_attempt(self.tid)
+        self.assertEqual((attempt["container"], attempt["stage"], attempt["starting_sha"]),
+                         (PLANNER.container, "launched", "sha0"))
+        self.assertEqual(self.eng.running_count(), 1)
+
+    def test_finished_planner_stores_plan_mirrors_beads_and_queues_bead_one(self):
+        self.plan_until_finished({"beads": [B(1), B(2)]})
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["bead_seq"], thread["planner"]), ("queued", 1, "claude"))
+        self.assertEqual([b["bd_id"] for b in self.store.plan(self.tid, 0)], ["msg-1", "msg-2"])
+        self.mirror.create_parent.assert_called_once_with("Make a calculator", self.tid)
+        self.assertEqual(self.mirror.create_child.call_args_list[0].args[2:], ("msg-p", None))
+        self.assertEqual(self.mirror.create_child.call_args_list[1].args[3], "msg-1")  # chained
+        self.stop.assert_called_once_with(PLANNER.container)
+        planning = self.store.attempt(1)
+        self.assertEqual((planning["status"], planning["bead_seq"]), ("FINISHED", 0))
+        self.assertIsNotNone(planning["finished_at"])
+
+    def test_planner_stores_and_mirrors_every_bead_above_eight(self):
+        self.mirror.create_child.side_effect = [f"msg-{i}" for i in range(1, 12)]
+        self.plan_until_finished({"beads": [B(i) for i in range(1, 12)]})
+        self.assertEqual(self.store.thread(self.tid)["state"], "queued")
+        self.assertEqual(self.store.thread(self.tid)["bead_seq"], 1)
+        stored = self.store.plan(self.tid, 0)
+        self.assertEqual([item["title"] for item in stored],
+                         [f"Step {i}" for i in range(1, 12)])
+        self.assertEqual(stored[-1]["bd_id"], "msg-11")
+        self.assertEqual(self.mirror.create_child.call_count, 11)
+        self.assertEqual(self.mirror.create_child.call_args_list[-1].args[3], "msg-10")
+
+    def test_invalid_plan_falls_back_to_one_bead_with_a_note(self):
+        self.plan_until_finished("not json")
+        thread = self.store.thread(self.tid)
+        self.assertEqual(thread["planner"], "fallback")
+        self.assertEqual(len(self.store.plan(self.tid, 0)), 1)
+        self.assertEqual(self.store.plan(self.tid, 0)[0]["title"], "Make a calculator")
+        self.assertIn("not valid JSON", thread["reason"])
+
+    def test_planner_that_errors_gets_the_fallback_plan(self):
+        self.step()
+        with patch.object(engine.Engine, "_worker_outcome", return_value="ERROR"), \
+             patch("fleet.launch.stop_and_revoke"), patch("fleet.isolation.reclaim_candidate"), \
+             patch("messenger.worker_events.fetch_events", return_value=[]):
+            self.step()
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["planner"], thread["bead_seq"]), ("queued", "fallback", 1))
+        self.assertIn("planner ended ERROR", thread["reason"])
+
+    def test_running_planner_is_left_alone_and_messages_stay_pending(self):
+        self.step()
+        self.store.add_message(self.tid, "use argparse")
+        with patch.object(engine.Engine, "_worker_outcome", return_value=None), \
+             patch("messenger.worker_events.send_message") as send:
+            self.step()
+        send.assert_not_called()
+        self.assertEqual(self.store.thread(self.tid)["state"], "planning")
+        self.assertEqual(len(self.store.pending_messages(self.tid)), 1)
+
+    def test_planner_launch_failure_falls_back_instead_of_requeueing_the_plan(self):
+        self.start.side_effect = RuntimeError("docker run failed")
+        with patch("fleet.launch.stop_and_revoke") as stop:
+            self.step()
+        stop.assert_called_once_with(PLANNER.container)
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["planner"], thread["bead_seq"]), ("queued", "fallback", 1))
+        self.assertIn("planner could not start: docker run failed", thread["reason"])
+        self.assertEqual(self.store.attempt(1)["status"], "launch-failed")
+
+    def test_mirror_failure_keeps_the_plan(self):
+        self.mirror.ensure.side_effect = RuntimeError("bd init failed")
+        self.step()
+        workdir = Path(self.store.current_attempt(self.tid)["workspace"])
+        workdir.mkdir(parents=True, exist_ok=True)
+        (workdir / ".fleet-plan.json").write_text(json.dumps({"beads": [B(1), B(2)]}))
+        with patch.object(engine.Engine, "_worker_outcome", return_value="FINISHED"), \
+             patch("fleet.launch.stop_and_revoke"), patch("fleet.isolation.reclaim_candidate"), \
+             patch("messenger.worker_events.fetch_events", return_value=[]):
+            self.step()
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["bead_seq"]), ("queued", 1))
+        self.assertEqual([b["title"] for b in self.store.plan(self.tid, 0)], ["Step 1", "Step 2"])
+        self.assertIn("bd init failed", thread["reason"])
+
+    def test_planning_interrupted_before_launch_plans_again(self):
+        self.store.new_attempt(self.tid, f"direct/{self.tid}", str(self.root / "p"), "claude")
+        self.store.set_state(self.tid, "planning")
+        self.step()
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["bead_seq"]), ("queued", 0))
+        self.assertEqual(self.store.attempt(1)["status"], "interrupted")
+
+    def test_recover_requeues_interrupted_planning(self):
+        self.store.new_attempt(self.tid, f"direct/{self.tid}", str(self.root / "p"), "claude")
+        self.store.set_state(self.tid, "planning")
+        self.eng.recover()
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["bead_seq"]), ("queued", 0))
+        self.assertEqual(self.store.attempt(1)["status"], "interrupted")
+
+    def test_thread_repository_is_prepared_once(self):
+        repo = self.eng.thread_repo(self.store.thread(self.tid))
+        (repo / ".git").mkdir(parents=True)
+        self.assertEqual(self.eng._ensure_thread_repo(self.store.thread(self.tid), "integration", "b"), "sha0")
+        self.prepare.assert_not_called()
+
+    def test_failed_thread_repository_prepare_leaves_none_and_is_redone_fresh(self):
+        thread = self.store.thread(self.tid)
+        repo = self.eng.thread_repo(thread)
+        tmp = Path(f"{repo}.tmp")
+
+        def half_clone(workdir, *args, **kwargs):
+            (Path(workdir) / ".git").mkdir(parents=True)
+            raise subprocess.CalledProcessError(128, ["git", "clone"], stderr="connection reset")
+
+        self.prepare.side_effect = half_clone
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.eng._ensure_thread_repo(thread, "integration", "b")
+        self.assertFalse(repo.exists())
+
+        seen = []
+
+        def fresh(workdir, *args, **kwargs):
+            seen.append(Path(workdir).exists())  # the leftover was removed first
+            return _prepared(workdir)
+
+        self.prepare.side_effect = fresh
+        self.assertEqual(self.eng._ensure_thread_repo(thread, "integration", "b"), "sha0")
+        self.assertEqual(seen, [False])
+        self.assertTrue((repo / ".git").is_dir())
+        self.assertFalse(tmp.exists())
+
+    def test_non_local_contact_never_plans(self):
+        tid = self.store.create_direct("claude", "o/r", "x")
+        self.cap.decide.return_value = ("claude", "")
+        self.eng.step(self.store.thread(tid))
+        self.assertEqual(self.store.thread(tid)["state"], "running")
+        self.assertNotIn(".fleet-plan.json", self.start.call_args.args[1])
+
+    def test_planning_is_off_unless_enabled(self):
+        eng = engine.Engine(self.store, CFG, self.git, self.cap, workspace_root=self.root, token="T")
+        eng.step(self.store.thread(self.tid))
+        self.assertEqual(self.store.thread(self.tid)["state"], "running")
+        self.assertNotIn(".fleet-plan.json", self.start.call_args.args[1])
+
+
+CORE = {"title": "Core", "description": "add calc.add", "acceptance": "add is tested"}
+CLI = {"title": "CLI", "description": "add cli.main", "acceptance": "main is tested"}
+CALC = "def add(a, b):\n    return a + b\n"
+TEST_CALC = ("import unittest\n\nfrom calc import add\n\n\nclass CalcTest(unittest.TestCase):\n"
+             "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n")
+CLI_PY = "from calc import add\n\n\ndef main(argv):\n    return add(int(argv[0]), int(argv[1]))\n"
+TEST_CLI = ("import unittest\n\nimport cli\n\n\nclass CliTest(unittest.TestCase):\n"
+            "    def test_main(self):\n        self.assertTrue(callable(cli.main))\n")
+BEAD_WORKER = Worker("fleet-direct-00000000000000bb", "http://b", "k", "conv-b")
+
+
+def git(path, *args):
+    return subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def run_unittests(candidate, command):
+    """The verifier, without Docker: the project's tests on a copy of the candidate."""
+    with tempfile.TemporaryDirectory() as scratch:
+        copy = Path(scratch) / "candidate"
+        shutil.copytree(candidate.workspace, copy, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+        done = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=copy,
+                              capture_output=True, text=True, timeout=120,
+                              env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+    return recovery.Verification(done.returncode == 0, done.stdout + done.stderr)
+
+
+class BeadFixture:
+    """Each bead runs in a fresh worker and is committed, in order, into a real thread repository."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.root = Path(self.dir.name)
+        env = patch.dict(os.environ, {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                                      "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.store = Store(self.root / "m.db")
+        self.git = MagicMock()
+        self.git.settings.return_value = SETTINGS
+        self.git.clone_url.return_value = "https://g/o/r.git"
+        self.cap = MagicMock()
+        self.cap.decide.return_value = ("local", "")
+        self.mirror = MagicMock()
+        self.eng = engine.Engine(self.store, CFG, self.git, self.cap, workspace_root=self.root, token="T",
+                                 mirror=self.mirror, beads=True)
+        self.tid = self.store.create_direct("local", "o/r", "Make a calculator\nwith a CLI")
+        self.branch = f"direct/{self.tid}"
+        # The thread repository as planning leaves it: a checkout of the base on the thread's branch.
+        self.repo = self.eng.thread_repo(self.store.thread(self.tid))
+        (self.repo / "tests").mkdir(parents=True)
+        (self.repo / "tests" / "__init__.py").write_text("")
+        (self.repo / ".gitignore").write_text("__pycache__/\n*.pyc\n")
+        git(self.repo, "init", "-q", "-b", self.branch)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "initial")
+        self.initial = git(self.repo, "rev-parse", "HEAD")
+        self.store.set_plan(self.tid, 0, [CORE, CLI], "claude")
+        self.store.update_bead(self.tid, 0, 1, bd_id="msg-1")
+        self.store.update_bead(self.tid, 0, 2, bd_id="msg-2")
+        self.store.set_state(self.tid, "queued", "", bead_seq=1)
+        # Docker and the worker are the only boundaries; git, import and the tests run for real.
+        for target, kwargs in (("fleet.launch.start", {"return_value": (BEAD_WORKER, "")}),
+                               ("fleet.launch.stop_and_revoke", {}),
+                               ("fleet.isolation.new_direct_name", {"return_value": BEAD_WORKER.container}),
+                               ("fleet.isolation.running_containers", {"return_value": set()}),
+                               ("fleet.isolation.reclaim_candidate", {}),
+                               ("fleet.recovery.verify", {"side_effect": run_unittests}),
+                               ("fleet.recovery.import_candidate", {"wraps": recovery.import_candidate}),
+                               ("messenger.worker_events.fetch_events", {"return_value": []})):
+            patcher = patch(target, **kwargs)
+            setattr(self, target.rsplit(".", 1)[1], patcher.start())
+            self.addCleanup(patcher.stop)
+        patcher = patch.object(engine.Engine, "_worker_outcome", return_value="FINISHED")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def thread(self):
+        return self.store.thread(self.tid)
+
+    def step(self):
+        self.eng.step(self.thread())
+
+    def run_bead(self, files):
+        """Launch the current bead, let its worker write *files*, finish it and publish it."""
+        self.step()  # queued -> running
+        self.assertEqual(self.thread()["state"], "running", self.thread()["reason"])
+        workspace = Path(self.store.current_attempt(self.tid)["workspace"])
+        for name, text in files.items():
+            (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+            (workspace / name).write_text(text)
+        self.step()  # running -> publishing
+        self.assertEqual(self.thread()["state"], "publishing", self.thread()["reason"])
+        self.step()  # publishing: the bead is verified and committed, or refused
+        return self.store.current_attempt(self.tid)
+
+    def subjects(self):
+        return git(self.repo, "log", "--format=%s").splitlines()
+
+class BeadTests(BeadFixture, unittest.TestCase):
+    def test_two_beads_land_two_commits_in_order(self):
+        first = self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        self.assertEqual(first["workspace"], str(self.root / f"{self.tid}-1-bead1-1"))
+        self.assertEqual((first["bead_seq"], first["starting_sha"]), (1, self.initial))
+        self.import_candidate.assert_called_once_with(
+            first["workspace"], Path(first["workspace"] + "-controller"), str(self.repo), self.branch,
+            token="T", starting_sha=self.initial)
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["bead_seq"], thread["retries_used"]), ("queued", 2, 0))
+        core_sha = git(self.repo, "rev-parse", "HEAD")
+        second = self.run_bead({"cli.py": CLI_PY, "tests/test_cli.py": TEST_CLI})
+        self.assertEqual(second["workspace"], str(self.root / f"{self.tid}-1-bead2-1"))
+        self.assertEqual((second["bead_seq"], second["starting_sha"]), (2, core_sha))
+        self.assertEqual(self.subjects(), [f"CLI (fleet {self.tid}, bead 2/2)",
+                                           f"Core (fleet {self.tid}, bead 1/2)", "initial"])
+        cli_sha = git(self.repo, "rev-parse", "HEAD")
+        beads = self.store.plan(self.tid, 0)
+        self.assertEqual([(b["state"], b["commit_sha"]) for b in beads], [("done", core_sha), ("done", cli_sha)])
+        self.assertEqual([c.args for c in self.mirror.close.call_args_list],
+                         [("msg-1", f"verified {core_sha[:12]}"), ("msg-2", f"verified {cli_sha[:12]}")])
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["bead_seq"]), ("publishing", 3))
+        self.assertEqual((second["stage"], second["commit_sha"]), ("committed", cli_sha))
+        body = engine.pr_body_path(self.repo).read_text()
+        self.assertIn("**Beads**", body)
+        self.assertIn("1. Core\n2. CLI", body)
+
+    def test_bead_that_breaks_earlier_tests_is_not_committed(self):
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        core_sha = git(self.repo, "rev-parse", "HEAD")
+        self.run_bead({"calc.py": "def add(a, b):\n    return a - b\n", "cli.py": CLI_PY,
+                       "tests/test_cli.py": TEST_CLI})
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["retries_used"], thread["bead_seq"]), ("queued", 1, 2))
+        self.assertTrue(thread["reason"].startswith("retrying: bead 2/2: verification failed"), thread["reason"])
+        self.assertIn("test_add", thread["reason"])
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), core_sha)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(self.store.plan(self.tid, 0)[1]["state"], "pending")
+        self.assertEqual(self.mirror.close.call_count, 1)
+        # The retry is a fresh worker on the same bead, told why the last one was refused.
+        self.step()
+        retry = self.store.current_attempt(self.tid)
+        self.assertEqual((retry["workspace"], retry["bead_seq"]), (str(self.root / f"{self.tid}-1-bead2-2"), 2))
+        self.assertIn("previous attempt was not published because: bead 2/2: verification failed",
+                      self.start.call_args.args[1])
+
+    def test_done_already_closes_the_bead_without_a_commit(self):
+        attempt = self.run_bead({".fleet-bead.json": json.dumps({"done_already": True,
+                                                                 "why": "the repo already adds"})})
+        bead = self.store.plan(self.tid, 0)[0]
+        self.assertEqual((bead["state"], bead["note"], bead["commit_sha"]), ("done", "the repo already adds", ""))
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.initial)
+        self.mirror.close.assert_called_once_with("msg-1", "the repo already adds")
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["bead_seq"], thread["retries_used"]), ("queued", 2, 0))
+        self.assertFalse((Path(attempt["workspace"] + "-controller") / ".fleet-bead.json").exists())
+
+    def test_no_change_without_note_fails_the_bead(self):
+        self.run_bead({})
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["retries_used"], thread["bead_seq"]), ("queued", 1, 1))
+        self.assertEqual(thread["reason"], "retrying: bead 1/2: the agent finished with no change")
+        self.assertEqual(self.store.plan(self.tid, 0)[0]["state"], "pending")
+        self.mirror.close.assert_not_called()
+        self.run_bead({})  # the one retry fails too: the thread stalls at this bead
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["bead_seq"]), ("stalled", 1))
+        self.assertEqual(thread["reason"], "bead 1/2: the agent finished with no change")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.initial)
+
+    def test_bead_prompt_lists_done_beads_and_steering(self):
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        self.store.add_message(self.tid, "use argparse")
+        self.step()  # launch bead 2
+        prompt = self.start.call_args.args[1]
+        self.assertIn("Overall task: Make a calculator\n", prompt)
+        self.assertIn("You are doing bead 2 of 2: CLI", prompt)
+        self.assertIn("Already done: Core", prompt)
+        self.assertIn("- use argparse", prompt)
+        self.assertNotIn("previous attempt", prompt)
+        attempt = self.store.current_attempt(self.tid)
+        self.assertEqual(self.store.pending_messages(self.tid), [])
+        self.assertEqual(self.store.messages(self.tid)[0]["attempt_id"], attempt["id"])
+        # The worker starts from bead 1's verified commit.
+        self.assertTrue((Path(attempt["workspace"]) / "calc.py").is_file())
+        self.assertEqual(self.thread()["bead_seq"], 2)
+
+    def test_after_the_last_bead_landing_pushes_the_thread_repository(self):
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        self.run_bead({"cli.py": CLI_PY, "tests/test_cli.py": TEST_CLI})
+        self.git.open_pull.return_value = {"number": 7, "html_url": "https://g/o/r/pulls/7"}
+        with patch("fleet.recovery.push") as push:
+            self.step()
+        push.assert_called_once_with(self.repo, self.branch, token="T")
+        self.assertIn("1. Core\n2. CLI", self.git.open_pull.call_args.kwargs["body"])
+        self.assertEqual((self.thread()["state"], self.thread()["pr_number"]), ("awaiting-ci", 7))
+
+
+class LandingTests(BeadFixture, unittest.TestCase):
+    def complete_plan(self):
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        self.run_bead({"cli.py": CLI_PY, "tests/test_cli.py": TEST_CLI})
+
+    def test_created_repo_lands_once_on_main_after_last_bead(self):
+        self.store.set_repo(self.tid, "o/r", created=True)
+        self.complete_plan()
+        with patch("fleet.recovery.push") as push:
+            self.step()
+        push.assert_called_once_with(self.repo, "main", token="T")
+        self.git.open_pull.assert_not_called()
+        self.assertEqual(self.thread()["state"], "merged")
+
+    def test_existing_repo_opens_one_pr_after_last_bead(self):
+        self.complete_plan()
+        self.git.open_pull.return_value = {"number": 7, "html_url": "https://g/o/r/pulls/7"}
+        with patch("fleet.recovery.push") as push:
+            self.step()
+        push.assert_called_once_with(self.repo, self.branch, token="T")
+        self.git.open_pull.assert_called_once()
+        self.assertIn("1. Core\n2. CLI", self.git.open_pull.call_args.kwargs["body"])
+        self.assertEqual(self.thread()["state"], "awaiting-ci")
+
+    def test_restart_resumes_at_first_unfinished_bead(self):
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        first_head = git(self.repo, "rev-parse", "HEAD")
+        self.step()  # launch bead 2
+        attempt = self.store.current_attempt(self.tid)
+        self.store.update_attempt(attempt["id"], endpoint="")
+        self.store.set_state(self.tid, "starting")
+        self.eng.recover()
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("queued", 2))
+        self.step()
+        resumed = self.store.current_attempt(self.tid)
+        self.assertEqual((resumed["bead_seq"], resumed["starting_sha"]), (2, first_head))
+        self.assertIn("-bead2-2", resumed["workspace"])
+
+    def test_restart_after_bead_merge_preserves_assumptions_and_name(self):
+        self.store.set_repo(self.tid, "o/r", created=True)
+        real_git = engine._git
+        interrupted = False
+
+        def merge_then_interrupt(path, *args):
+            nonlocal interrupted
+            result = real_git(path, *args)
+            if args[:2] == ("merge", "--ff-only") and not interrupted:
+                interrupted = True
+                raise RuntimeError("crash after fast-forward")
+            return result
+
+        with patch("messenger.engine.extract_assumptions", return_value="keep tests green"), \
+             patch("messenger.engine.naming.read_request",
+                   return_value=("better-name", "A calculator", "")), \
+             patch("messenger.engine._git", side_effect=merge_then_interrupt):
+            self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        merged_head = git(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(self.thread()["state"], "publishing")
+        self.step()  # resume the already merged bead without another worker commit
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("queued", 2))
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), merged_head)
+        self.assertEqual((engine.assumptions_path(self.repo)).read_text().count("> Bead 1:"), 1)
+        self.assertIn("keep tests green", engine.assumptions_path(self.repo).read_text())
+        self.assertEqual(json.loads(engine.repo_request_path(self.repo).read_text())["name"],
+                         "better-name")
+        self.run_bead({"cli.py": CLI_PY, "tests/test_cli.py": TEST_CLI})
+        self.git.repo_exists.return_value = False
+        with patch("fleet.recovery.push"):
+            self.step()
+        self.git.rename_repo.assert_called_once_with("o/r", "better-name")
+        self.assertEqual(self.thread()["repo"], "o/better-name")
+
+    def test_retry_resumes_the_stalled_bead_not_the_plan(self):
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        first_head = git(self.repo, "rev-parse", "HEAD")
+        self.store.set_state(self.tid, "stalled", "bead 2/2 failed", retries_used=2)
+        self.eng._requeue_stalled(self.thread(), "owner retry")
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"],
+                          self.thread()["retries_used"]), ("queued", 2, 0))
+        self.step()
+        attempt = self.store.current_attempt(self.tid)
+        self.assertEqual((attempt["bead_seq"], attempt["starting_sha"]), (2, first_head))
+
+    def test_retry_after_landing_stall_starts_a_new_series(self):
+        self.complete_plan()
+        self.store.set_state(self.tid, "stalled", "main changed", retries_used=2)
+        self.eng._requeue_stalled(self.thread(), "owner retry")
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["followups"], thread["bead_seq"]),
+                         ("queued", 1, 0))
+        self.assertNotEqual(self.eng.thread_repo(thread), self.repo)
+        with patch.object(self.eng, "_start_planning") as planning:
+            self.step()
+        planning.assert_called_once()
+
+    def test_retry_after_pr_stall_closes_pull_and_replans(self):
+        self.complete_plan()
+        self.store.set_state(self.tid, "stalled", "CI failed", pr_number=7)
+        self.eng._requeue_stalled(self.thread(), "owner retry")
+        self.git.close_pull.assert_called_once()
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["followups"], thread["bead_seq"],
+                         thread["pr_number"]), ("queued", 1, 0, None))
+
+    def test_follow_up_after_merge_plans_again_with_existing_work(self):
+        self.store.set_repo(self.tid, "o/r", created=True)
+        self.complete_plan()
+        with patch("fleet.recovery.push"):
+            self.step()
+        self.eng.post_message(self.tid, "add docs")
+        self.eng._start_follow_ups()
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["followups"], thread["bead_seq"]),
+                         ("queued", 1, 0))
+        with patch.object(self.eng, "_ensure_thread_repo", return_value=self.initial), \
+             patch("fleet.recovery.prepare", side_effect=_prepared), \
+             patch("messenger.engine.planning_prompt", return_value="plan") as prompt:
+            self.step()
+        self.assertEqual(self.thread()["state"], "planning")
+        self.assertTrue(prompt.call_args.kwargs["existing_work"])
+        self.assertIn("add docs", prompt.call_args.kwargs["follow_ups"])
+
+
+if __name__ == "__main__":
+    unittest.main()

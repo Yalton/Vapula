@@ -1,3 +1,102 @@
+# Fleet handoff — 2026-10-03 — Fleet Messenger live; beads plan mid-execution — read this first
+
+This section replaces everything below it. Older sections are history.
+
+## Where things are
+
+- **Work branch:** `feat/fleet-messenger`, worktree `.claude/worktrees/fleet-messenger`
+  (pushed to origin up to `468f052`+; later commits are local only until the next
+  deploy). The main checkout is on `wip/deployed-2026-09-29` (also pushed).
+- **Deployed on devhost (192.168.1.154):** Fleet Messenger at
+  **http://192.168.1.154:8800** (`fleet-messenger.service`, user unit). Deployed
+  commit `3202251` (Local on `nemotron-lightning:128k`, CodeAct). Login: the
+  owner's password (set via `python3 -m messenger.passwd`).
+- **Canvas** still runs (`openhands-agent-canvas`). Removing it is plan Task 15 of
+  the first messenger plan and needs the owner's explicit go-ahead.
+- **Gitea:** `gitea.example` (webbox 192.168.1.112, container `gitea`, admin CLI
+  via `docker exec -u git gitea gitea admin ...`). Private org `fleet` holds
+  messenger-created repos. The messenger uses its own bot token
+  `~/.config/agent-fleet/messenger-gitea-token` (scopes: write:organization,
+  write:repository, write:issue, read:user); the scanner keeps `gitea-token`.
+- **Model:** Nemotron 3.5 Lightning 30B-A3B Q4_0, Ollama on mlbox
+  (192.168.1.210:11434), via Headroom on devhost (`172.17.0.1:8787`). Tag
+  `nemotron-lightning:128k` (num_ctx 131072, fully resident on the 4090).
+
+## Specs and plans (all on the branch, under docs/superpowers/)
+
+| Feature | Spec | Plan | State |
+|---|---|---|---|
+| Fleet Messenger | specs/2026-10-02-fleet-messenger-design.md | plans/2026-10-02-fleet-messenger.md | done, deployed (Tasks 14 live check partial, 15 Canvas removal not started) |
+| New repos + open access | specs/2026-10-02-messenger-new-repos-design.md | plans/2026-10-02-messenger-new-repos.md | done, deployed, live-tested (`fleet/calc` landed) |
+| Beads (plan → one Local worker per bead) | specs/2026-10-03-messenger-beads-design.md | plans/2026-10-03-messenger-beads.md | **mid-execution** (below) |
+
+## Beads plan — exact progress (bead `lads-u8s`)
+
+Executed subagent-driven (owner's choice). Ledger with every ruling, deferred
+minor, brief, report and review package:
+`.superpowers/sdd/2026-10-03-messenger-beads/progress.md` (git-ignored).
+**Read the ledger first; trust it and `git log` over memory.**
+
+| Task | State |
+|---|---|
+| 0 Local runs on OpenCode (ACP) | complete `26b8bee` — image built and smoke-tested on devhost (`opencode 1.18.23`), **not deployed** |
+| 1 Store: beads, planner, bead_seq | complete `fe5a9f0` |
+| 2 Plan reading + prompts | complete `7a508a7..c1dd3e8` (1 fix round) |
+| 3 bd mirror | complete `f05b39b` (real `bd` verified) |
+| 4 Engine planning + thread repo | complete `eb5a407` |
+| 5 One worker per bead | **implemented, not yet reviewed** — `d211f47` (665 tests OK). Next step: build the review package `review-package <plan> eb5a407 d211f47` and dispatch the Task 5 review (opus). Implementer notes: stops at publishing/committed with bead_seq = N+1; landing already pushes from the thread repo; added `store.attempt_count`; a queued thread with bead_seq > N errors until Task 6. Report: `task-5-report.md`. |
+| 6 Landing, retry, follow-up, restart | not started |
+| 7 Server, service, UI | not started |
+| 8 Deploy + live check | not started — **ask the owner before pushing/deploying** |
+
+Rulings so far (also in the ledger):
+- `worker_events.poll_once` takes `(thread_id, worker, bead_seq)` triples.
+- `Engine(beads=False)` flag; production `__main__` passes `beads=True` (keeps old
+  single-session engine tests valid). Tasks 5/6 tests pass `beads=True`.
+- Task 5 must make `_ensure_thread_repo` atomic (prepare into `.tmp`, rename).
+- Tasks 5/6 test bodies are written by implementers to the plan's listed
+  assertions; reviewers check each exists.
+After Task 7: final whole-branch review (opus) over `3928d47..HEAD`, one fix
+wave, then Task 8 with the owner.
+
+## Owner decisions this session (do not re-ask)
+
+- Replace OpenHands Canvas with Fleet Messenger; keep agent-server headless in
+  workers. Threads Slack-style; direct tasks steerable; agents never ask questions.
+- Direct tasks: no Gitea issue, event-driven (no 15-min timer), PR into
+  `integration` for existing repos.
+- Empty repo field → new private repo in Gitea org `fleet`, verified work pushed
+  straight to `main`. Any bot-writable repo allowed. Gitea only (GitHub later).
+- Local switches to **OpenCode over ACP** (spike: OpenCode 3/3 vs CodeAct 1/3 on
+  Allstotle #4). Local uses `nemotron-lightning:128k`.
+- Beads: frontier (Claude/Codex via broker, ≤200k tokens) plans, falling back to
+  Local, then a single bead; one fresh Local worker per bead; one landing per
+  thread. Scope: Local contact only.
+
+## Known follow-ups (beads)
+
+`lads-y49` always-failing launch loops · `lads-dfd` Gitea outage during import
+burns an attempt · `lads-2av` retry after push rejection gets empty-repo wording ·
+`lads-tc4` non-string instruction → 500 · `lads-27m` steering message shown
+twice · flaky `test_recovery ... does_not_follow_worker_symlinks` (~1 in 4 full
+runs) · `lads-805` (messenger umbrella), `lads-186` (new repos), `lads-u8s`
+(beads).
+
+## Gotchas learned
+
+- **Never `pkill -f`/`pgrep -f` over ssh with a pattern that appears in your own
+  command line** — it kills the ssh session. Match with `ps -eo args | grep "[x]yz"`.
+- The messenger's orphan reaper stops any `fleet-direct-*` container it does not
+  own within a minute. Manual/debug containers must use another prefix.
+- Firefox closes an EventSource after ~15 s of silence; the server keepalive is 5 s.
+- `fleet-worker:latest` is the pinned image; `worker-image.env` stores its bare
+  digest, which `docker build FROM` cannot resolve — build from the tag.
+- Live messenger DB: `~/.local/state/fleet-messenger/messenger.db` on devhost.
+- Spike leftovers on devhost: `/tmp/oc-spike` and image
+  `fleet-worker-opencode-spike:latest` (throwaway, safe to delete).
+
+---
+
 # Fleet handoff — 2026-09-26 — Canvas Fleet page, mid-build — read this first
 
 ## What is being built (bead `lads-mcj`)

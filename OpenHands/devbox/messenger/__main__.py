@@ -1,0 +1,84 @@
+"""python3 -m messenger — the Fleet Messenger service."""
+
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+from messenger import capacity, config, engine, gitea, server, tickets, worker_events
+from messenger.bd_mirror import BeadsMirror
+from messenger.store import Store
+
+
+def _loop(name, interval, wake, body, clean=str):
+    while True:
+        try:
+            body()
+        except Exception as exc:  # noqa: BLE001 - a loop must outlive one bad pass
+            print(f"messenger: {name} pass failed ({clean(exc)})", file=sys.stderr)
+        if wake is not None:
+            wake.wait(interval)
+            wake.clear()
+        else:
+            time.sleep(interval)
+
+
+def can_write_override(client):
+    """FLEET_MESSENGER_SKIP_WRITE_CHECK=1 is TEST-ONLY (Playwright run with a dummy
+    Gitea token): it skips the Gitea write-permission check. Off by default."""
+    if os.environ.get("FLEET_MESSENGER_SKIP_WRITE_CHECK") == "1":
+        print("messenger: WARNING write check disabled (test only)", file=sys.stderr)
+        return lambda repo: True
+    return client.can_write
+
+
+def main():
+    cfg = config.load()
+    token_file = Path(os.environ.get("FLEET_GITEA_TOKEN_FILE")
+                      or Path.home() / ".config/agent-fleet/gitea-token")
+    token = token_file.read_text().strip()
+    store = Store(Path(os.environ.get("FLEET_MESSENGER_DB")
+                       or Path.home() / ".local/state/fleet-messenger/messenger.db"))
+    client = gitea.Client(os.environ.get("GITEA_URL", "https://gitea.example"), token)
+    wake = threading.Event()
+    mirror = BeadsMirror(Path(os.environ.get("FLEET_MESSENGER_BEADS_DIR")
+                              or Path.home() / "agent-fleet/beads/messenger"),
+                         bd_bin=os.environ.get("BD_BIN", "bd"))
+    eng = engine.Engine(store, cfg, client, capacity.Capacity(),
+                        workspace_root=Path(os.environ["FLEET_WORKSPACE_ROOT"]), token=token, wake=wake,
+                        mirror=mirror, beads=True)
+    eng.recover()
+    eng.reap_orphans()
+
+    def poll():
+        live = tickets.sync(store)
+        series_by_thread = {}
+        for thread in store.open_direct():
+            attempt = store.current_attempt(thread["id"])
+            if thread["state"] in {"planning", "running"} and attempt and attempt["key"]:
+                live.append((thread["id"], eng.worker(attempt), attempt["bead_seq"]))
+                series_by_thread[thread["id"]] = attempt["series"]
+        worker_events.poll_once(store, live, series_by_thread=series_by_thread)
+
+    last_reap = [time.monotonic()]
+
+    def run_engine():
+        eng.tick()
+        if time.monotonic() - last_reap[0] > 60:
+            eng.reap_orphans()
+            tickets.prune()
+            last_reap[0] = time.monotonic()
+
+    threading.Thread(target=_loop, args=("engine", 5, wake, run_engine, eng._clean), daemon=True).start()
+    threading.Thread(target=_loop, args=("poller", 2, None, poll, eng._clean), daemon=True).start()
+    app = server.App(cfg, store, eng, wake=wake, ui_dir=os.environ.get("FLEET_MESSENGER_UI"),
+                     can_write=can_write_override(client))
+    server.serve(app, os.environ.get("FLEET_MESSENGER_HOST", "0.0.0.0"),
+                 int(os.environ.get("FLEET_MESSENGER_PORT", "8800")))
+
+
+if __name__ == "__main__":
+    main()

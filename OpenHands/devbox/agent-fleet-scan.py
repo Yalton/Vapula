@@ -41,7 +41,9 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import beads, broker_client, isolation, merge, native_canvas, project, recovery, subscription, sync, usage, view_registry
+from fleet import beads, broker_client, isolation, launch, merge, native_canvas, project, recovery, subscription, sync, usage, view_registry
+# MODEL and agent_settings are re-exported: tests and callers address them on the scanner.
+from fleet.launch import LLM_BASE_URL, MODEL, agent_settings  # noqa: F401
 
 # Configuration comes from the environment when present, so the same script runs
 # unchanged as a host systemd timer and inside an automation sandbox, where
@@ -51,12 +53,10 @@ CANVAS = os.environ.get("CANVAS_URL", "http://127.0.0.1:8000")
 TOKEN_FILE = Path.home() / ".config" / "agent-fleet" / "gitea-token"
 WORKSPACE_ROOT = Path(os.environ.get("FLEET_WORKSPACE_ROOT", "/projects"))
 LABEL = "agent"
+# Fleet Messenger's own org: its repositories land on main without review, so
+# they are never fleet work even when the scanner's token can see them.
+MESSENGER_ORG = os.environ.get("FLEET_MESSENGER_ORG", "fleet")
 DISCOVERIES_FILE = ".fleet-discoveries.json"
-# Nemotron 3.5 Lightning, ggml-org Q4_0 pulled from Hugging Face through ollama.
-# Chosen on measurement, 2026-09-10: fastest of five models on the same issue
-# (59s), second-lowest prompt tokens, and 524,288 tokens of fully resident
-# context against 131,072 for the next best. See devhost-agents-runbook.md.
-MODEL = "openai/hf.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF:Q4_0"
 
 # The second local rung. A rung is only worth having if it fails differently, so
 # this is coder-tuned rather than another general model: Nemotron's failure on
@@ -66,7 +66,6 @@ MODEL = "openai/hf.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF:Q4_0"
 # deliberately not used: its chat template rejects the mid-conversation system
 # messages OpenHands always sends, and ollama cannot override a template.
 CODER_MODEL = os.environ.get("FLEET_CODER_MODEL", "openai/qwen3-coder:30b")
-LLM_BASE_URL = "http://172.17.0.1:8787/v1"
 
 # ACP adapters talk to the vendor directly unless told otherwise, which is why
 # Headroom polled subscription usage zero times in this project's life. Pointing
@@ -496,13 +495,15 @@ def prepare_worker_workspace(workdir, repo, branch, bot, token, base=None):
 
 def tracked_repos(token):
     """Every repository the bot collaborates on. Access *is* the fleet's repo set:
-    add the bot to a repo and it is tracked; remove it and it is not."""
+    add the bot to a repo and it is tracked; remove it and it is not. The
+    messenger's org is the exception: it is skipped by name."""
     repos, page = [], 1
     while True:
         batch = gitea(f"/user/repos?limit=50&page={page}", token)
         if not batch:
             break
-        repos.extend(r["full_name"] for r in batch)
+        repos.extend(r["full_name"] for r in batch
+                     if r["full_name"].split("/", 1)[0].lower() != MESSENGER_ORG.lower())
         if len(batch) < 50:
             break
         page += 1
@@ -619,8 +620,17 @@ def has_open_pr(repo, number, token):
     in_ref = re.compile(rf"issue-{number}(?!\d)")
     return any(
         in_body.search(p.get("body") or "") or in_ref.search(p.get("head", {}).get("ref", "") or "")
-        for p in prs
+        for p in prs if not is_direct_pull(p)
     )
+
+
+def is_direct_pull(pull):
+    """Whether Fleet Messenger owns this pull request (its ``direct/`` branch).
+
+    Such a pull request belongs to no issue or bead, whatever its body quotes:
+    the scanner merges it when green and otherwise leaves it alone.
+    """
+    return ((pull.get("head") or {}).get("ref") or "").startswith("direct/")
 
 
 
@@ -763,6 +773,8 @@ def merge_ready_pulls(repo, branch, bot, token):
         state = merge.check_state(status.get("statuses") or [])
         if state != "green":
             print(f"  {repo}!{pull['number']}: checks {state}; not merging")
+            if is_direct_pull(pull):
+                continue  # the messenger owns its own CI wait
             found = ISSUE_REF.search(pull.get("body") or "")
             bead = index.get(f"gitea-{repo}#{int(found.group(1))}") if found else None
             reason = ci_wait_stuck_reason(bead, pull, state, token) if bead else None
@@ -770,6 +782,9 @@ def merge_ready_pulls(repo, branch, bot, token):
                 mark_ci_wait_stuck(bead, token, reason)
             continue
         if pull.get("mergeable") is False:
+            if is_direct_pull(pull):
+                print(f"  {repo}!{pull['number']}: conflicts with its base; not merging")
+                continue
             found = ISSUE_REF.search(pull.get("body") or "")
             bead = index.get(f"gitea-{repo}#{int(found.group(1))}") if found else None
             handle_unmergeable_pull(repo, pull, bead, token)
@@ -800,6 +815,9 @@ def handle_unmergeable_pull(repo, pull, bead, token):
     checking it.
     """
     number, sha = pull["number"], (pull.get("head") or {}).get("sha")
+    if is_direct_pull(pull):
+        print(f"  {repo}!{number}: conflicts with its base; not merging")
+        return
     issue = pull_issue_number(pull)
     if issue is not None and (bead is None or bead.get("status") == "closed"):
         if (gitea(f"/repos/{repo}/issues/{issue}", token) or {}).get("state") == "closed":
@@ -1162,13 +1180,7 @@ def isolated_worker_payload(prompt, tier, used, max_iterations):
     Claude and Codex workers hold no credential: start_isolated gives them a
     broker grant instead. ``frontier`` must be resolved to a provider first.
     """
-    if tier == "frontier":
-        raise RuntimeError("tier:frontier must be resolved to a provider before launch")
-    return {
-        "max_iterations": max_iterations,
-        "agent_settings": agent_settings(tier, used),
-        "initial_message": {"role": "user", "content": [{"type": "text", "text": prompt}], "run": False},
-    }
+    return launch.worker_payload(prompt, tier, used, max_iterations)
 
 
 def record_view(worker, tier, broker_token, view):
@@ -1216,13 +1228,13 @@ def start_isolated(workdir, prompt, tier, used, max_iterations, settings, on_lau
             if on_launch:
                 on_launch()
             return native_canvas.start(workdir, body, tier, name=name, view=view)
+    if not native:
         name = isolation.new_worker_name()
-        if on_worker:
-            on_worker(name)
-        if on_launch:
-            on_launch()
-        return record_view(isolation.start_worker(workdir, body, name=name), tier, "", view)
-    name = native_canvas.new_name() if native else isolation.new_worker_name()
+        worker, token = launch.start(workdir, prompt, tier, used=used,
+                                     max_iterations=max_iterations, settings=settings,
+                                     name=name, on_worker=on_worker, on_launch=on_launch)
+        return record_view(worker, tier, token, view)
+    name = native_canvas.new_name()
     token = broker_client.register(name, tier, settings["broker_budget"],
                                    settings["broker_deadline_seconds"])
     try:
@@ -1231,8 +1243,7 @@ def start_isolated(workdir, prompt, tier, used, max_iterations, settings, on_lau
         if on_launch:
             on_launch()
         env = broker_client.worker_env(tier, token)
-        worker = (native_canvas.start(workdir, body, tier, name=name, env=env, view=view)
-                  if native else isolation.start_worker(workdir, body, name=name, env=env))
+        worker = native_canvas.start(workdir, body, tier, name=name, env=env, view=view)
     except BaseException as exc:
         try:
             broker_client.revoke(name)
@@ -1272,19 +1283,10 @@ def stop_and_revoke(bead, worker):
     """Stop a worker and end its broker grant, recording what it spent."""
     stop_error = None
     try:
-        stop_worker(worker.container)
-    except RuntimeError as exc:
-        stop_error = exc  # Revoke grant, but never import an unquiesced checkout.
-    try:
-        spent = broker_client.revoke(worker.container)
-    except (broker_client.BrokerUnavailable, RuntimeError) as exc:
-        # A down broker holds no grants; its usage record stays on disk.
-        print(f"  broker: could not revoke {worker.container} ({exc})", file=sys.stderr)
-        note_view_stopped(worker.container, None)
-        if stop_error:
-            raise stop_error
-        return
-    note_view_stopped(worker.container, spent or None)
+        spent = launch.stop_and_revoke(worker.container, stop=stop_worker)
+    except launch.StopFailed as exc:
+        stop_error, spent = exc, exc.spent  # Record the spend, then fail the stop.
+    note_view_stopped(worker.container, spent)
     if bead is not None and spent and spent.get("requests"):
         beads.set_metadata(bead["id"], broker_usage=spent)
     if stop_error:
@@ -1967,6 +1969,8 @@ def set_phase(bead, phase, **fields):
 
 def pull_issue_number(pull):
     """Resolve the issue from the controlled branch or the PR closing text."""
+    if is_direct_pull(pull):
+        return None
     branch = re.fullmatch(r"fix/issue-(\d+)", (pull.get("head") or {}).get("ref") or "")
     closing = re.search(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b",
                         pull.get("body") or "", re.IGNORECASE)
@@ -2432,7 +2436,7 @@ def failing_bot_prs(repo, bot, token):
     """Open pull requests by *bot* whose head commit is failing CI."""
     out = []
     for pr in gitea(f"/repos/{repo}/pulls?state=open&limit=50", token) or []:
-        if (pr.get("user") or {}).get("login") != bot:
+        if (pr.get("user") or {}).get("login") != bot or is_direct_pull(pr):
             continue
         head = pr.get("head") or {}
         status = commit_status(repo, head.get("sha", ""), token)
@@ -2605,40 +2609,6 @@ def provider_usage():
             print(f"broker: {name} unavailable ({entry.get('detail')})")
     print(subscription.summary(used))
     return used
-
-
-def agent_settings(tier, used=None):
-    """The Canvas agent configuration for a tier.
-
-    ACP shapes taken from ~/.openhands/agent-profiles/claude-fleet.json and
-    codex-fleet.json, verified 2026-09-11. `frontier` resolves here rather than
-    at claim time, so the choice reflects the window as it is at launch. An
-    unrecognised tier, or a frontier tier with no capacity left, falls back to
-    the local model rather than to a paid one: neither a typo in .fleet.json nor
-    a spent subscription should cost money.
-    """
-    if tier == "frontier":
-        tier = usage.choose_provider(used or {}) or "local"
-    if tier == "claude":
-        return {"agent_kind": "acp", "acp_server": "claude-code", "acp_command": ["claude-agent-acp"],
-                "acp_model": "opus", "acp_prompt_timeout": 1800.0,
-                "acp_startup_timeout": 90.0}
-    if tier == "codex":
-        # ChatGPT-plan accounts reject the older *-codex models (probe, 2026-09-23).
-        return {"agent_kind": "acp", "acp_server": "codex", "acp_command": ["codex-acp"],
-                "acp_model": "gpt-5.6-terra", "acp_prompt_timeout": 1800.0,
-                "acp_startup_timeout": 90.0}
-    return {
-        "agent_kind": "openhands",
-        "agent": "CodeActAgent",
-        "llm": {"model": MODEL,
-                "base_url": LLM_BASE_URL, "api_key": "headroom-local"},
-        # Condense on tokens. The default triggers only at 240 events, which
-        # never happens before ollama's 32K window is blown and the request
-        # is silently truncated.
-        "condenser": {"condenser_kind": "llm_summarizing", "enabled": True,
-                      "max_tokens": 22000, "max_size": 80, "keep_first": 2},
-    }
 
 
 def spawn(repo, issue, bot, token, key, dry_run, base=None, tier="local", used=None,

@@ -1,0 +1,294 @@
+import { FormEvent, useEffect, useMemo, useState } from "react";
+import { EventMessage, shouldRenderEvent } from "#/components/conversation-events/chat";
+import { ArrowLeft, ArrowUp, ChevronDown, ExternalLink, RotateCcw } from "lucide-react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { api, CachedEvent, Contact, isAuthLost, OwnerMessage, stream, Thread } from "./api";
+import { AgentAvatar, agentIdentity } from "./AgentIdentity";
+
+/** Milliseconds for an ISO time; a time without a zone is UTC (the agent server's). */
+function when(iso: unknown): number {
+  if (typeof iso !== "string") return NaN;
+  return Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(iso) ? iso : `${iso}Z`);
+}
+
+type Entry =
+  | { kind: "event"; at: number; event: CachedEvent["event"]; series: number; bead_seq: number; index: number; sectionStart?: boolean }
+  | { kind: "message"; at: number; message: OwnerMessage; key: number };
+type EventEntry = Extract<Entry, { kind: "event" }>;
+type DisplayEntry = Entry
+  | { kind: "activity"; events: EventEntry[]; series: number; bead_seq: number; sectionStart?: boolean }
+  | { kind: "tokens"; events: EventEntry[]; series: number; bead_seq: number; sectionStart?: boolean };
+
+const benignFallback = /^Warning: Falling back from WebSockets to HTTPS transport\. unexpected status 403 Forbidden: protocol upgrade not allowed, url: wss?:\/\/[^\s]+\/v1\/responses\s*/;
+const openCodeTypes = new Set(["token", "tool_call", "step_start", "step_finish", "error", "compaction", "execution_complete"]);
+
+/** Keep the stored event intact; omit a known broker transport notice from the UI. */
+function displayEvent(event: CachedEvent["event"]): CachedEvent["event"] {
+  const action = event.action;
+  if (event.kind !== "ActionEvent" || !action || typeof action !== "object") return event;
+  const details = action as Record<string, unknown>;
+  if (details.kind !== "FinishAction" || typeof details.message !== "string") return event;
+  const message = details.message.replace(benignFallback, "");
+  return message === details.message ? event : { ...event, action: { ...details, message } };
+}
+
+/** Agent events and the owner's messages in one timeline, ordered by time. */
+function timeline(visible: CachedEvent[], messages: OwnerMessage[]): Entry[] {
+  const entries: Entry[] = visible.map(({ event, series, bead_seq }, index) => ({ kind: "event", at: when(event.timestamp), event, series, bead_seq, index }));
+  messages.forEach((message, key) => entries.push({ kind: "message", at: when(message.created_at), message, key }));
+  // Stable: anything without a usable time keeps its place relative to its own kind.
+  let previousSection: string | undefined;
+  return entries
+    .map((entry, order) => ({ entry, order }))
+    .sort((a, b) => (Number.isNaN(a.entry.at) || Number.isNaN(b.entry.at) ? a.order - b.order : a.entry.at - b.entry.at || a.order - b.order))
+    .map(({ entry }) => {
+      if (entry.kind !== "event") return entry;
+      const section = `${entry.series}:${entry.bead_seq}`;
+      const sectionStart = section !== previousSection;
+      previousSection = section;
+      return { ...entry, sectionStart };
+    });
+}
+
+function contentText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map((part) => typeof part === "string" ? part
+    : part && typeof part === "object" && "text" in part ? String(part.text ?? "") : "").join("");
+  return "";
+}
+
+function agentText(event: CachedEvent["event"]): string {
+  if (event.type === "error") return `Error: ${contentText(event.error) || "Unknown agent error"}`;
+  if (event.kind === "AgentErrorEvent") return `Error: ${contentText(event.error) || "Unknown agent error"}`;
+  if (event.kind === "MessageEvent") {
+    const message = event.llm_message as { role?: string; content?: unknown } | undefined;
+    const content = message?.content;
+    const textOnly = typeof content === "string" || (Array.isArray(content) && content.every((part) =>
+      typeof part === "string" || (part && typeof part === "object" && (part.type === "text" || part.type == null) && typeof part.text === "string")));
+    return message?.role === "assistant" && textOnly ? contentText(content) : "";
+  }
+  if (event.kind === "ActionEvent") {
+    const action = event.action as { kind?: string; message?: unknown } | undefined;
+    return action?.kind === "FinishAction" ? contentText(action.message) : "";
+  }
+  return "";
+}
+
+function isConversationEvent(event: CachedEvent["event"]) {
+  return event.kind === "MessageEvent" || event.kind === "StreamingDeltaEvent" || Boolean(agentText(event));
+}
+
+function isUserMessage(event: CachedEvent["event"]) {
+  return event.kind === "MessageEvent" && (event.llm_message as { role?: string } | undefined)?.role === "user";
+}
+
+function activityLabel(event: CachedEvent["event"]): string {
+  if (event.kind === "ActionEvent") {
+    const action = event.action as { command?: string; kind?: string; path?: string } | undefined;
+    return action?.command ? `Ran ${action.command}` : action?.path ? `Edited ${action.path}` : `Tool: ${action?.kind ?? "action"}`;
+  }
+  if (event.kind === "ObservationEvent") return "Tool result";
+  if (event.type === "tool_call") return `${String(event.tool ?? "Tool")} · ${String(event.status ?? "working")}`;
+  return String(event.type ?? event.kind ?? "Update").replaceAll("_", " ");
+}
+
+function groupEntries(entries: Entry[]): DisplayEntry[] {
+  const grouped: DisplayEntry[] = [];
+  for (const entry of entries) {
+    if (entry.kind === "message" || isConversationEvent(entry.event)) { grouped.push(entry); continue; }
+    const kind = entry.event.type === "token" ? "tokens" : "activity";
+    const previous = grouped[grouped.length - 1];
+    if (previous && (previous.kind === "activity" || previous.kind === "tokens") && previous.kind === kind
+      && previous.series === entry.series && previous.bead_seq === entry.bead_seq && !entry.sectionStart) {
+      previous.events.push(entry);
+    } else if (kind === "tokens") grouped.push({ kind: "tokens", events: [entry], series: entry.series, bead_seq: entry.bead_seq, sectionStart: entry.sectionStart });
+    else grouped.push({ kind: "activity", events: [entry], series: entry.series, bead_seq: entry.bead_seq, sectionStart: entry.sectionStart });
+  }
+  return grouped;
+}
+
+function sectionLabel(thread: Thread, series: number, beadSeq: number) {
+  const plan = thread.bead_plans?.find((p) => p.series === series);
+  const title = plan?.beads.find((b) => b.seq === beadSeq)?.title ?? "";
+  return beadSeq === 0 ? `Planning · series ${series + 1}` :
+    `Bead ${beadSeq}/${plan?.beads.length ?? 0}: ${title} · series ${series + 1}`;
+}
+
+function ActivityBlock({ events, all, visibleLength }: { events: EventEntry[]; all: CachedEvent["event"][]; visibleLength: number }) {
+  const [open, setOpen] = useState(false);
+  return <details className="activity-group group rounded-xl border border-white/8 bg-white/[.025] text-xs text-slate-400"
+    onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5"><ChevronDown size={15} className="transition group-open:rotate-180" />
+      <span>Agent activity · {events.length} update{events.length === 1 ? "" : "s"}</span><span className="ml-auto truncate text-slate-500 max-sm:hidden">{activityLabel(events[0].event)}</span></summary>
+    {open && <div className="space-y-3 border-t border-white/8 px-4 py-3">{events.map((item) => <div key={String(item.event.id)} className="min-w-0 overflow-hidden">
+      <div className="mb-1 truncate text-xs text-slate-400">{activityLabel(item.event)}</div>
+      {openCodeTypes.has(String(item.event.type ?? "")) ? <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[#0a1020] p-3 text-xs text-slate-300">{String(item.event.output ?? item.event.error ?? item.event.content ?? "").slice(0, 4000)}</pre> :
+        <EventMessage event={item.event as never} messages={all as never} isLastMessage={item.index === visibleLength - 1} isInLast10Actions={item.index >= visibleLength - 10} />}
+    </div>)}</div>}
+  </details>;
+}
+
+export function ThreadView({ threadId, contact, onBack, onAuthLost }:
+  { threadId: string; contact: Contact | null; onBack: () => void; onAuthLost: () => void }) {
+  const [thread, setThread] = useState<Thread | null>(null);
+  const [events, setEvents] = useState<CachedEvent[]>([]);
+  const [text, setText] = useState("");
+  const [notice, setNotice] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [sending, setSending] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState("");
+  const [disconnected, setDisconnected] = useState(false);
+
+  useEffect(() => {
+    let closed = false, close = () => {};
+    (async () => {
+      const first = await api.thread(threadId);
+      if (closed) return;
+      setThread(first);
+      let after = 0, all: CachedEvent[] = [];
+      for (;;) {
+        const page = await api.events(threadId, after);
+        all = all.concat(page.items);
+        if (page.items.length === 0) break;
+        after = page.next;
+      }
+      if (closed) return;
+      setEvents(all);
+      close = stream(threadId, after,
+        (e) => setEvents((prev) => (prev.some((p) => p.seq === e.seq) ? prev : [...prev, e])),
+        (t) => setThread((prev) => ({ ...prev, ...t })),
+        (connected) => setDisconnected(!connected));
+    })().catch((err) => {
+      if (closed) return;
+      if (isAuthLost(err)) onAuthLost();
+      else setLoadError(`Could not load thread: ${err.message}`);
+    });
+    return () => { closed = true; close(); };
+  }, [threadId]);
+
+  const displayEvents = useMemo(() => events.map((e) => ({ ...e, event: displayEvent(e.event) })), [events]);
+  const all = useMemo(() => displayEvents.map((e) => e.event), [displayEvents]);
+  const visible = useMemo(() => displayEvents.filter((e) => e.event.kind === "AgentErrorEvent"
+    || openCodeTypes.has(String(e.event.type ?? "")) || shouldRenderEvent(e.event as never)), [displayEvents]);
+  const entries = useMemo(() => timeline(visible, thread?.messages ?? []), [visible, thread?.messages]);
+  const grouped = useMemo(() => groupEntries(entries), [entries]);
+
+  const send = (e: FormEvent) => {
+    e.preventDefault();
+    if (!text.trim()) return;
+    setSending(true);
+    api.message(threadId, text)
+      .then((r) => {
+        setText("");
+        setNotice(r.result !== "queued" ? ""
+          : thread?.state === "running" ? "queued — will be sent to the agent shortly"
+          : "queued — will be sent as a follow-up");
+        return api.thread(threadId).then((t) => setThread((prev) => ({ ...prev, ...t })));
+      })
+      .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setNotice(err.message); })
+      .finally(() => setSending(false));
+  };
+
+  const retry = () => {
+    setRetrying(true);
+    setRetryError("");
+    api.retry(threadId)
+      .then(() => api.thread(threadId))
+      .then((t) => setThread((prev) => ({ ...prev, ...t })))
+      .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setRetryError(err.message); })
+      .finally(() => setRetrying(false));
+  };
+
+  if (!thread) return loadError ? <div className="p-6 text-red-400" role="alert">{loadError}</div>
+    : <div className="p-6 text-sm text-neutral-400" role="status">Loading task…</div>;
+  const identity = agentIdentity(contact ?? thread.contact ?? "agent");
+  return (
+    <main className="flex h-full min-h-0 flex-col bg-[#0c1221]">
+      <header className="flex min-h-20 items-center gap-3 border-b border-white/8 bg-[#111827] px-5">
+        <button onClick={onBack} aria-label="Back to conversations" className="mr-1 hidden rounded-lg p-2 text-slate-400 hover:bg-white/5 max-sm:block"><ArrowLeft size={19} /></button>
+        <AgentAvatar contact={contact ?? thread.contact ?? "agent"} size={42} />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2"><span className="truncate text-sm font-semibold text-white">{identity.name}</span>
+            <span className={`state-pill state-${thread.state}`} data-testid="state">{thread.state.replaceAll("_", " ")}</span></div>
+          <div className="mt-1 truncate text-xs text-slate-400">{thread.repo || "New repository"}{thread.repo_created && thread.repo ? " · new" : ""}</div>
+        </div>
+        {thread.pr_url && <a className="inline-flex items-center gap-1 rounded-xl border border-white/10 px-3 py-2 text-xs text-violet-200 hover:bg-white/5" href={thread.pr_url} target="_blank" rel="noreferrer">PR #{thread.pr_number}<ExternalLink size={13} /></a>}
+        {thread.state === "stalled" && <button onClick={retry} disabled={retrying} aria-label="Retry" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{retrying ? "Retrying…" : "Retry"}</span></button>}
+      </header>
+      {loadError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{loadError}</div>}
+      {disconnected && <div className="px-5 py-2 text-sm text-amber-300">Disconnected · reconnecting</div>}
+      {retryError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{retryError}</div>}
+      {thread.reason && <div className="border-b border-amber-400/15 bg-amber-400/8 px-5 py-2 text-sm text-amber-200">{thread.reason}</div>}
+      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-6 sm:px-7">
+        <div className="mx-auto max-w-4xl space-y-5">
+        {thread.instruction && <section className="rounded-2xl border border-violet-300/15 bg-violet-300/8 p-5">
+          <div className="mb-2 text-[11px] font-semibold uppercase tracking-[.16em] text-violet-200">Your task</div>
+          <div className="whitespace-pre-wrap text-sm leading-6 text-slate-100">{thread.instruction}</div>
+        </section>}
+        {thread.state === "planning" && <section className="rounded-2xl border border-violet-300/15 bg-violet-300/7 p-5" role="status" aria-label="Planning in progress">
+          <div className="mb-3 text-sm font-medium text-violet-100">Planning your task… <span className="font-normal text-slate-400">Reading the repository and drafting steps can take a few minutes.</span></div>
+          <div className="h-1.5 overflow-hidden rounded bg-[#282c42]" role="progressbar" aria-label="Planning in progress">
+            <div className="planning-progress h-full w-1/3 rounded bg-violet-400" />
+          </div>
+        </section>}
+        {thread.beads?.length > 0 && <details aria-label="Bead plan" className="group rounded-2xl border border-white/10 bg-[#161e2e] p-5" open={thread.beads.length <= 8}>
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-3 text-sm font-semibold text-slate-100">
+            <span>Plan{thread.planner ? ` · planned by ${thread.planner === "local" ? "Local/fallback" : thread.planner === "claude" ? "Claude" : thread.planner === "codex" ? "Codex" : thread.planner}` : ""}</span>
+            <span className="flex items-center gap-2 text-xs font-normal text-slate-400">{Math.min(thread.bead_seq, thread.beads.length)}/{thread.beads.length} steps <ChevronDown size={16} className="transition group-open:rotate-180" /></span>
+          </summary>
+          <ol className="mt-4 space-y-2 border-t border-white/8 pt-4">{thread.beads.map((bead) => {
+            const current = bead.seq === thread.bead_seq;
+            const live = ["starting", "running", "publishing"].includes(thread.state);
+            const stopped = ["stalled", "failed"].includes(thread.state);
+            const icon = current && live ? "▶" : current && stopped ? "✗"
+              : bead.state === "done" ? "✓" : bead.state === "running" ? "▶" : bead.state === "failed" ? "✗" : "•";
+            return <li key={bead.seq} className="flex items-start gap-3 text-sm leading-5">
+            <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-xs ${bead.state === "done" ? "bg-emerald-400/15 text-emerald-300" : current ? "bg-violet-400/20 text-violet-200" : "bg-white/5 text-slate-500"}`} aria-hidden="true" data-testid={`bead-status-${bead.seq}`}>{icon}</span>
+            <span className="text-slate-200">{bead.title}{bead.note && <span className="ml-2 text-xs text-slate-400">{bead.note}</span>}</span>
+          </li>})}</ol>
+        </details>}
+        {grouped.map((entry, position) => {
+          const hasSection = entry.kind !== "message" && entry.sectionStart &&
+            (thread.bead_plans?.some((plan) => plan.series === entry.series)
+              || (thread.state === "planning" && entry.series === thread.followups && entry.bead_seq === 0));
+          return <div key={entry.kind === "message" ? `m-${entry.key}` : entry.kind === "event" ? String(entry.event.id) : `${entry.kind}-${position}`}>
+            {hasSection && <div className="flex items-center gap-3 py-2 text-xs font-medium text-slate-500"><span className="h-px flex-1 bg-white/10" />
+              <span>{sectionLabel(thread, entry.series, entry.bead_seq)}</span><span className="h-px flex-1 bg-white/10" /></div>}
+            {entry.kind === "message" ? <div data-testid="owner-message" className="ml-auto w-fit max-w-[85%] rounded-2xl rounded-tr-sm bg-violet-400/16 px-4 py-3 text-sm leading-6 text-slate-100 ring-1 ring-violet-300/15">
+              <div className="whitespace-pre-wrap">{entry.message.text}</div>
+              <div className="mt-1 text-right text-[11px] text-slate-400">{new Date(when(entry.message.created_at)).toLocaleString()}
+                {!entry.message.delivered && <span className="ml-2 rounded bg-amber-400/15 px-1.5 py-0.5 text-amber-200">queued</span>}</div>
+            </div> : entry.kind === "activity" ? <ActivityBlock events={entry.events} all={all} visibleLength={visible.length} /> : entry.kind === "event" && isUserMessage(entry.event) ?
+              <div data-testid="owner-event" className="ml-auto w-fit max-w-[85%] rounded-2xl rounded-tr-sm bg-violet-400/16 px-4 py-3 text-sm leading-6 text-slate-100 ring-1 ring-violet-300/15">
+                <div className="mb-1 text-xs font-semibold text-violet-200">You</div>
+                <EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />
+              </div> : <div className="flex items-start gap-3"><AgentAvatar contact={contact ?? thread.contact ?? "agent"} size={32} />
+              <div className={`min-w-0 max-w-[88%] rounded-2xl rounded-tl-sm border px-4 py-3 text-sm leading-6 text-slate-100 ${entry.kind === "event" && (entry.event.kind === "AgentErrorEvent" || entry.event.type === "error") ? "border-rose-300/25 bg-rose-300/10" : "border-white/8 bg-[#1b2436]"}`}>
+                <div className="mb-1 text-xs font-semibold text-violet-200">{identity.name}</div>
+                {entry.kind === "tokens" ? <div className="whitespace-pre-wrap">{entry.events.map((item) => contentText(item.event.content)).join("")}</div> :
+                  agentText(entry.event) ? <div className="chat-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{agentText(entry.event)}</ReactMarkdown></div> :
+                  <EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />}
+              </div></div>}
+          </div>;
+        })}
+        </div>
+      </div>
+      {thread.readonly ? (
+        <div className="border-t border-white/8 bg-[#111827] px-6 py-4 text-center text-sm text-slate-500">Ticket thread · discuss on the Gitea issue</div>
+      ) : (
+        <form onSubmit={send} className="border-t border-white/8 bg-[#111827] px-4 py-4 sm:px-7">
+          <div className="mx-auto max-w-4xl">
+            {notice && <p className="mb-2 text-sm text-amber-200" role="status">{notice}</p>}
+            <div className="flex items-center gap-2 rounded-2xl border border-white/10 bg-[#20283a] p-1.5 focus-within:border-violet-300/50">
+              <input aria-label="Message" value={text} onChange={(e) => setText(e.target.value)} maxLength={8000}
+                className="h-10 min-w-0 flex-1 bg-transparent px-3 text-sm text-white outline-none placeholder:text-slate-400" placeholder="Steer or follow up…" />
+              <button disabled={sending || !text.trim()} aria-label="Send message" className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-400 text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-40"><ArrowUp size={18} /></button>
+            </div>
+          </div>
+        </form>
+      )}
+    </main>
+  );
+}

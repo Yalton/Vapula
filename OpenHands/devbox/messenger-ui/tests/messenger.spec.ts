@@ -1,0 +1,184 @@
+import { expect, test } from "@playwright/test";
+
+test("login, open a contact, start a task, see it queued", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(11, 16, 32)");
+  await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible();
+  await page.getByLabel("Password").fill("pw");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("button", { name: /Local/ })).toBeVisible();
+  await expect(page.getByText("Forge", { exact: true }).first()).toBeVisible();
+  await page.getByRole("button", { name: "New task" }).click();
+  await page.getByLabel("Repository").fill("yalt/agent-integration-lab");
+  await page.getByLabel("Instruction").fill("Add a --version flag");
+  await page.getByRole("button", { name: "Start task" }).click();
+  await expect(page.getByTestId("state")).toHaveText(/queued|starting|running/);
+});
+
+async function signIn(page: import("@playwright/test").Page) {
+  await page.goto("/");
+  await page.getByLabel("Password").fill("pw");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("img", { name: "Forge avatar" }).first()).toBeVisible();
+}
+
+test("each agent has a distinct displayed name and avatar", async ({ page }) => {
+  let calls = 0;
+  await page.route("**/api/contacts", (route) => {
+    if (++calls === 1) return route.continue();
+    return route.fulfill({ json: [
+    { id: "local", name: "Local", tier: "local", provider: null, modes: ["direct"] },
+    { id: "claude", name: "Claude", tier: "frontier", provider: "claude", modes: ["direct"] },
+    { id: "codex", name: "Codex", tier: "frontier", provider: "codex", modes: ["direct"] },
+    { id: "frontier", name: "Frontier", tier: "frontier", provider: null, modes: ["direct"] },
+    ] });
+  });
+  await signIn(page);
+  for (const name of ["Forge", "Clio", "Vector", "Nova"]) {
+    const avatar = page.getByRole("img", { name: `${name} avatar` });
+    await expect(avatar).toBeVisible();
+    await expect(avatar).toHaveAttribute("src", `/avatars/${name.toLowerCase()}.webp`);
+    await expect(avatar).toHaveJSProperty("naturalWidth", 256);
+  }
+});
+
+test("new task dialog supports keyboard focus, escape, and submission", async ({ page }) => {
+  await signIn(page);
+  const trigger = page.getByRole("button", { name: "New task" });
+  await trigger.focus();
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "New task" });
+  await expect(dialog).toBeVisible();
+  await expect(page.getByLabel("Instruction")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("dialog")).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.getByLabel("Instruction").fill("Keyboard task");
+  await page.getByRole("button", { name: "Start task" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByText("Keyboard task").first()).toBeVisible();
+});
+
+test("narrow layout can return from a conversation to the task list", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await signIn(page);
+  await page.getByRole("button", { name: /Seeded direct task/ }).click();
+  await expect(page.getByText("seeded-agent-text")).toBeVisible();
+  await page.getByRole("button", { name: "Back to conversations" }).click();
+  await expect(page.getByRole("button", { name: /Seeded direct task/ })).toBeVisible();
+});
+
+test("planning shows activity before a bead plan is available", async ({ page }) => {
+  await signIn(page);
+  const threads = await page.evaluate(async () =>
+    (await fetch("/api/contacts/local/threads")).json());
+  const thread = threads.find((item: { instruction: string }) =>
+    item.instruction === "Beaded progress task");
+  await page.route(`**/api/threads/${thread.id}`, (route) =>
+    route.fulfill({ json: { ...thread, state: "planning", beads: [], bead_plans: [], messages: [] } }));
+  await page.route(`**/api/threads/${thread.id}/events?*`, (route) =>
+    route.fulfill({ json: { items: [], next: 0 } }));
+  await page.route(`**/api/threads/${thread.id}/stream?*`, (route) =>
+    route.fulfill({ status: 200, contentType: "text/event-stream", body: ": idle\n\n" }));
+  await page.getByRole("button", { name: /Beaded progress task/ }).click();
+  await expect(page.getByRole("status", { name: "Planning in progress" })).toBeVisible();
+  await expect(page.getByRole("progressbar", { name: "Planning in progress" })).toBeVisible();
+});
+
+test("known HTTPS fallback notice does not obscure a finished message", async ({ page }) => {
+  await signIn(page);
+  await page.getByRole("button", { name: /Seeded direct task/ }).click();
+  await expect(page.getByText("Planner finished safely.")).toBeVisible();
+  await expect(page.getByText(/Falling back from WebSockets/)).toHaveCount(0);
+});
+
+test("seeded direct thread renders agent events, stalled reason, retry, and queues a message", async ({ page }) => {
+  await signIn(page);
+  await page.getByRole("button", { name: /Seeded direct task/ }).click();
+  await expect(page.getByText("seeded-agent-text")).toBeVisible();
+  await expect(page.getByText("Error: seeded-opencode-error")).toBeVisible();
+  await expect(page.getByText("Error: seeded-agent-error")).toBeVisible();
+  await expect(page.getByText("seeded-streaming-text")).toBeVisible();
+  await expect(page.getByText("seeded-image-caption")).toBeVisible();
+  await expect(page.getByTestId("image-carousel")).toBeVisible();
+  const ownerEvent = page.getByTestId("owner-event");
+  await expect(ownerEvent.getByText("You", { exact: true })).toBeVisible();
+  await expect(ownerEvent.getByText("seeded-user-event")).toBeVisible();
+  await expect(ownerEvent.getByRole("img", { name: "Forge avatar" })).toHaveCount(0);
+  await expect(page.getByText(/^Planning · series/)).toHaveCount(0);
+  await expect(page.getByText(/Bead \d+\/\d+:/)).toHaveCount(0);
+  await expect(page.getByText(/Agent activity · 2 updates/)).toBeVisible();
+  await expect(page.locator("details.activity-group")).not.toHaveAttribute("open");
+  await page.getByText(/Agent activity · 2 updates/).click();
+  await expect(page.locator("details.activity-group")).toHaveAttribute("open");
+  await expect(page.getByText("echo seeded-command").first()).toBeVisible();
+  await expect(page.getByText("seeded stall reason").first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Retry" })).toBeVisible();
+
+  await page.getByLabel("Message", { exact: true }).fill("please also add tests");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(page.getByText("queued — will be sent as a follow-up")).toBeVisible();
+  const queued = page.getByTestId("owner-message").filter({ hasText: "please also add tests" });
+  await expect(queued).toBeVisible();
+  await expect(queued.getByText("queued", { exact: true })).toBeVisible();
+});
+
+test("the owner's delivered messages render in the thread without a queued mark", async ({ page }) => {
+  await signIn(page);
+  await page.getByRole("button", { name: /Seeded direct task/ }).click();
+  const delivered = page.getByTestId("owner-message").filter({ hasText: "seeded-delivered-message" });
+  await expect(delivered).toBeVisible();
+  await expect(delivered.getByText("queued", { exact: true })).toHaveCount(0);
+});
+
+test("seeded ticket thread is read-only", async ({ page }) => {
+  await signIn(page);
+  await page.getByRole("button", { name: /#7 Seeded ticket/ }).click();
+  await expect(page.getByText(/discuss on the Gitea issue/)).toBeVisible();
+  await expect(page.getByLabel("Message", { exact: true })).toHaveCount(0);
+});
+
+test("seeded bead plan shows planner, active checklist, historical series dividers, and list progress", async ({ page }) => {
+  await signIn(page);
+  const row = page.getByRole("button", { name: /Beaded progress task/ });
+  await expect(row.locator(".state-pill")).toHaveText("running");
+  await expect(row.getByText("2/2 steps")).toBeVisible();
+  await row.click();
+  await expect(page.getByText("planned by Claude")).toBeVisible();
+  await expect(page.getByTestId("bead-status-2")).toHaveText("▶");
+  await expect(page.getByText("Current UI", { exact: true })).toBeVisible();
+  await expect(page.getByText("Planning · series 1", { exact: true })).toBeVisible();
+  await expect(page.getByText("Bead 1/2: Core · series 1", { exact: true })).toBeVisible();
+  await expect(page.getByText("Planning · series 2", { exact: true })).toBeVisible();
+  await expect(page.getByText("Bead 1/2: Current Core · series 2", { exact: true })).toBeVisible();
+  await expect(page.getByText("Bead 2/2: Current UI · series 2", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: /Stalled bead task/ }).click();
+  await expect(page.getByTestId("bead-status-2")).toHaveText("✗");
+});
+
+test("completed task progress stops at the plan length", async ({ page }) => {
+  await signIn(page);
+  const threads = await page.evaluate(async () =>
+    (await fetch("/api/contacts/local/threads")).json());
+  const task = threads.find((item: { instruction: string }) => item.instruction === "Beaded progress task");
+  const completed = { ...task, state: "merged", bead_seq: task.beads.length + 1 };
+  await page.route("**/api/contacts/local/threads", (route) => route.fulfill({ json: [completed] }));
+  await page.route(`**/api/threads/${task.id}`, (route) => route.fulfill({ json: completed }));
+  await page.reload();
+  const row = page.getByRole("button", { name: /Beaded progress task/ });
+  await expect(row.getByText("2/2 steps")).toBeVisible();
+  await row.click();
+  await expect(page.getByText("2/2 steps")).toHaveCount(2);
+});
+
+test("an empty repository field starts a new-repository thread", async ({ page }) => {
+  await page.goto("/");
+  await page.getByLabel("Password").fill("pw");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("button", { name: "New task" }).click();
+  await page.getByLabel("Instruction").fill("Make a calculator in python");
+  await page.getByRole("button", { name: "Start task" }).click();
+  await expect(page.getByText("new repository").first()).toBeVisible();
+});

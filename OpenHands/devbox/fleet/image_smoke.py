@@ -46,7 +46,10 @@ def main() -> None:
                 raise RuntimeError("worker server allowed unauthenticated conversation access")
             if isolation._run(["inspect", name, "--format", "{{.State.Running}}"]).stdout.strip() != "true":
                 raise RuntimeError("worker server exited after becoming ready")
-            print("worker image smoke: server ready, authenticated, and running")
+            version = isolation._run(["exec", name, "opencode", "--version"]).stdout.strip()
+            if not version:
+                raise RuntimeError("worker image has no opencode")
+            print(f"worker image smoke: server ready, authenticated, and running; opencode {version}")
         except BaseException:
             if launched:
                 logs = isolation._run(["logs", "--tail", "40", name]).stdout

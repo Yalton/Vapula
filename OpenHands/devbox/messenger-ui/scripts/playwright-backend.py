@@ -1,0 +1,125 @@
+"""Test-only: write the scratch config for the Playwright run, then exec the backend."""
+import json, os, sys
+from pathlib import Path
+
+root = Path("/tmp/claude-1000/fm-task12")
+root.mkdir(parents=True, exist_ok=True)
+here = Path(__file__).resolve().parent.parent          # messenger-ui
+devhost = here.parent
+sys.path.insert(0, str(devhost))
+from messenger import config  # noqa: E402
+
+(root / "messenger.json").write_text(json.dumps({
+    "contacts": [{"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["tickets", "direct"]}],
+    "repos": ["yalt/agent-integration-lab"],
+    "max_direct_workers": 1,
+    "password_scrypt": config.hash_password("pw"),
+}))
+(root / "token").write_text("dummy-token\n")
+(root / "messenger.db").unlink(missing_ok=True)
+(root / "ws").mkdir(exist_ok=True)
+
+# Pre-seed the store (agent-server event shapes) so the UI tests exercise the real renderer.
+from messenger.store import Store  # noqa: E402
+
+TS = "2026-10-01T10:00:0%dZ"
+text = lambda t: [{"type": "text", "text": t}]
+store = Store(root / "messenger.db")
+seeded = store.create_direct("local", "yalt/agent-integration-lab", "Seeded direct task")
+store.set_state(seeded, "stalled", "seeded stall reason")
+store.mark_delivered(store.add_message(seeded, "seeded-delivered-message"),
+                     store.new_attempt(seeded, f"direct/{seeded}", str(root / "ws" / "seeded"), "local"))
+store.add_events(seeded, [
+    {"id": "ev-msg", "timestamp": TS % 1, "source": "agent", "kind": "MessageEvent",
+     "llm_message": {"role": "assistant", "content": text("seeded-agent-text")},
+     "activated_skills": [], "extended_content": []},
+    {"id": "ev-act", "timestamp": TS % 2, "source": "agent", "kind": "ActionEvent",
+     "thought": text("run it"), "thinking_blocks": [], "reasoning_content": None,
+     "action": {"kind": "TerminalAction", "command": "echo seeded-command", "is_input": False,
+                "timeout": None, "reset": False},
+     "tool_name": "terminal", "tool_call_id": "call-1",
+     "tool_call": {"id": "call-1", "name": "terminal",
+                   "arguments": "{\"command\": \"echo seeded-command\"}", "origin": "completion"},
+     "llm_response_id": "resp-1", "security_risk": "LOW", "summary": None},
+    {"id": "ev-obs", "timestamp": TS % 3, "source": "environment", "kind": "ObservationEvent",
+     "tool_name": "terminal", "tool_call_id": "call-1", "action_id": "ev-act",
+     "observation": {"kind": "TerminalObservation", "content": text("seeded-output"),
+                     "command": "echo seeded-command", "exit_code": 0, "is_error": False,
+                     "timeout": False, "metadata": {}}},
+])
+store.add_events(seeded, [{
+    "id": "ev-fallback", "timestamp": TS % 4, "source": "agent", "kind": "ActionEvent",
+    "thought": [], "thinking_blocks": [],
+    "action": {"kind": "FinishAction", "message":
+               "Warning: Falling back from WebSockets to HTTPS transport. "
+               "unexpected status 403 Forbidden: protocol upgrade not allowed, "
+               "url: ws://172.17.0.1:8790/v1/responses\n\nPlanner finished safely."},
+    "tool_name": "finish", "tool_call_id": "call-fallback",
+    "tool_call": {"id": "call-fallback", "name": "finish", "arguments": "{}",
+                  "origin": "completion"},
+    "llm_response_id": "resp-fallback", "security_risk": "LOW",
+}])
+store.add_events(seeded, [{"id": "ev-opencode-error", "timestamp": TS % 5,
+                           "source": "agent", "type": "error", "error": "seeded-opencode-error"}])
+store.add_events(seeded, [
+    {"id": "ev-agent-error", "timestamp": TS % 6, "source": "agent",
+     "kind": "AgentErrorEvent", "error": "seeded-agent-error"},
+    {"id": "ev-stream", "timestamp": TS % 7, "source": "agent",
+     "kind": "StreamingDeltaEvent", "content": "seeded-streaming-text", "reasoning_content": None},
+    {"id": "ev-rich", "timestamp": TS % 8, "source": "agent", "kind": "MessageEvent",
+     "llm_message": {"role": "assistant", "content": [
+         {"type": "text", "text": "seeded-image-caption"},
+         {"type": "image", "image_urls": ["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lAAAAABJRU5ErkJggg=="]},
+     ]}, "activated_skills": [], "extended_content": []},
+    {"id": "ev-user", "timestamp": TS % 9, "source": "user", "kind": "MessageEvent",
+     "llm_message": {"role": "user", "content": text("seeded-user-event")},
+     "activated_skills": [], "extended_content": []},
+])
+# A separate active bead run exercises plan rendering and per-bead timeline markers.
+beaded = store.create_direct("local", "yalt/agent-integration-lab", "Beaded progress task")
+store.set_plan(beaded, 0, [
+    {"title": "Core", "description": "Implement core", "acceptance": "Core passes"},
+    {"title": "UI", "description": "Implement UI", "acceptance": "UI renders"},
+], "claude")
+store.update_bead(beaded, 0, 1, state="done")
+store.set_state(beaded, "running", bead_seq=2)
+for seq, bead_seq in enumerate((0, 1, 2), 1):
+    store.add_events(beaded, [{
+        "id": f"bead-event-{seq}", "timestamp": TS % seq, "source": "agent", "kind": "MessageEvent",
+        "llm_message": {"role": "assistant", "content": text(f"bead-progress-{seq}")},
+        "activated_skills": [], "extended_content": [],
+    }], bead_seq=bead_seq)
+store.set_plan(beaded, 1, [
+    {"title": "Current Core", "description": "Implement core", "acceptance": "Core passes"},
+    {"title": "Current UI", "description": "Implement UI", "acceptance": "UI renders"},
+], "claude")
+store.set_state(beaded, "running", followups=1, bead_seq=2)
+for seq, bead_seq in enumerate((0, 1, 2), 4):
+    store.add_events(beaded, [{
+        "id": f"followup-event-{seq}", "timestamp": TS % seq, "source": "agent", "kind": "MessageEvent",
+        "llm_message": {"role": "assistant", "content": text(f"followup-progress-{seq}")},
+        "activated_skills": [], "extended_content": [],
+    }], bead_seq=bead_seq, series=1)
+stalled_beads = store.create_direct("local", "yalt/agent-integration-lab", "Stalled bead task")
+store.set_plan(stalled_beads, 0, [
+    {"title": "Recovery core", "description": "core", "acceptance": "passes"},
+    {"title": "Recovery UI", "description": "ui", "acceptance": "renders"},
+], "codex")
+store.set_state(stalled_beads, "stalled", bead_seq=2)
+store.upsert_ticket("t-seeded", contact_tier="local", repo="yalt/agent-integration-lab",
+                    title="Seeded ticket", issue=7, container="fleet-worker-seeded",
+                    started_at="2026-10-01T09:00:00Z", stopped_at="2026-10-01T09:30:00Z")
+
+os.environ.update({
+    "FLEET_MESSENGER_CONFIG": str(root / "messenger.json"),
+    "FLEET_MESSENGER_DB": str(root / "messenger.db"),
+    "FLEET_GITEA_TOKEN_FILE": str(root / "token"),
+    "FLEET_WORKSPACE_ROOT": str(root / "ws"),
+    "FLEET_MESSENGER_UI": str(here / "dist"),
+    "FLEET_MESSENGER_HOST": "127.0.0.1",
+    "FLEET_MESSENGER_PORT": "8899",
+    "FLEET_MESSENGER_SKIP_WRITE_CHECK": "1",   # test only: dummy token cannot reach Gitea
+    "GITEA_URL": "http://127.0.0.1:1",
+})
+os.chdir(devhost)
+os.execvp(sys.executable, [sys.executable, "-m", "messenger"])

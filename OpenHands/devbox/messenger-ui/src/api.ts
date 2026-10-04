@@ -1,0 +1,76 @@
+export type Contact = { id: string; name: string; tier: string; provider: string | null; modes: string[] };
+export type Thread = {
+  id: string; kind: "direct" | "ticket"; contact: string | null; repo: string; title: string | null;
+  issue: number | null;
+  instruction: string | null; state: string; reason: string; pr_number: number | null; pr_url: string | null;
+  followups: number; repo_created: boolean; created_at: string; updated_at: string; readonly: boolean;
+  planner: string; bead_seq: number; beads: Bead[]; bead_plans?: BeadPlan[];
+  messages?: OwnerMessage[];
+};
+export type Bead = { seq: number; title: string; state: string; note: string };
+export type BeadPlan = { series: number; beads: Bead[] };
+export type OwnerMessage = { text: string; created_at: string; delivered: boolean };
+export type CachedEvent = { seq: number; series: number; bead_seq: number; event: { id: string; kind?: string; [k: string]: unknown } };
+export type MessageResult = { ok: true; result: "delivered" | "queued" };
+
+async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, { credentials: "same-origin", headers: { "Content-Type": "application/json" }, ...init });
+  if (res.status === 401) throw new Error("login");
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+  return body as T;
+}
+
+export const api = {
+  login: (password: string) => call<{ ok: true }>("/login", { method: "POST", body: JSON.stringify({ password }) }),
+  contacts: () => call<Contact[]>("/api/contacts"),
+  threads: (contact: string) => call<Thread[]>(`/api/contacts/${contact}/threads`),
+  thread: (id: string) => call<Thread>(`/api/threads/${id}`),
+  events: (id: string, after = 0) => call<{ items: CachedEvent[]; next: number }>(`/api/threads/${id}/events?after=${after}`),
+  create: (contact: string, repo: string, instruction: string) =>
+    call<Thread>(`/api/contacts/${contact}/threads`, { method: "POST", body: JSON.stringify({ repo, instruction }) }),
+  message: (id: string, text: string) =>
+    call<MessageResult>(`/api/threads/${id}/messages`, { method: "POST", body: JSON.stringify({ text }) }),
+  retry: (id: string) => call(`/api/threads/${id}/retry`, { method: "POST", body: "{}" }),
+};
+
+export const isAuthLost = (err: unknown) => err instanceof Error && err.message === "login";
+
+export function stream(
+  id: string, after: number,
+  onEvent: (e: CachedEvent) => void, onThread: (t: Thread) => void,
+  onConnection: (connected: boolean) => void = () => {},
+) {
+  // Firefox sometimes gives up on an EventSource for good (readyState CLOSED,
+  // no automatic retry). Reopen it ourselves from the last event we saw.
+  let last = after;
+  let source: EventSource | null = null;
+  let retry: ReturnType<typeof setTimeout> | null = null;
+  let stopped = false;
+  const open = () => {
+    source = new EventSource(`/api/threads/${id}/stream?after=${last}`);
+    source.onopen = () => onConnection(true);
+    source.onerror = () => {
+      onConnection(false);
+      if (source && source.readyState === EventSource.CLOSED && !stopped && retry === null) {
+        retry = setTimeout(() => { retry = null; if (!stopped) open(); }, 3000);
+      }
+    };
+    source.onmessage = (msg) => {
+      let data: { type?: string; seq?: number; series?: number; bead_seq?: number; event?: CachedEvent["event"]; thread?: Thread };
+      try { data = JSON.parse(msg.data); } catch { return; }  // ignore bad frames
+      onConnection(true);
+      if (data.type === "event" && data.event && typeof data.seq === "number") {
+        last = Math.max(last, data.seq);
+        onEvent({ seq: data.seq, series: data.series ?? 0, bead_seq: data.bead_seq ?? 0, event: data.event });
+      }
+      if (data.type === "thread" && data.thread) onThread(data.thread);
+    };
+  };
+  open();
+  return () => {
+    stopped = true;
+    if (retry !== null) clearTimeout(retry);
+    source?.close();
+  };
+}

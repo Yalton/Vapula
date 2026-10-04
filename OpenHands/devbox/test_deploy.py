@@ -39,6 +39,7 @@ FAKE_SSH = textwrap.dedent("""\
     elif "network inspect -f" in command:
         print(os.environ.get("FAKE_ICC", "false"))
 """)
+FAKE_NPM = "#!/bin/sh\nmkdir -p dist\n"
 FAKE_SCP = "#!/bin/sh\necho \"scp $*\" >> \"$FAKE_STATE/log\"\n"
 
 
@@ -47,7 +48,7 @@ class DeployTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
-            for name, body in (("ssh", FAKE_SSH), ("scp", FAKE_SCP)):
+            for name, body in (("ssh", FAKE_SSH), ("scp", FAKE_SCP), ("npm", FAKE_NPM)):
                 (bin_dir / name).write_text(body)
                 (bin_dir / name).chmod(0o755)
             env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_STATE": tmp,
@@ -135,6 +136,34 @@ class DeployTests(unittest.TestCase):
         result, log = self.deploy(active="no", before="a", after="b")
         self.assertTrue(any("enable --now fleet-broker.service" in line for line in log))
         self.assertFalse(any("restart fleet-broker.service" in line for line in log))
+
+    def test_messenger_modules_ui_and_unit_are_shipped_and_started_only_when_configured(self):
+        script = (SRC / "deploy.sh").read_text()
+        self.assertIn("find \"$SRC/messenger\" -name '*.py'", script)
+        _, log = self.deploy()
+        staged = self.index(log, "cat > /tmp/fleet-deploy.tar")
+        self.assertTrue(any(line.startswith("sudo sha256sum ") and
+                            line.endswith("/controller/messenger/engine.py") for line in log))
+        self.assertTrue(any("py_compile" in line and "/messenger/engine.py" in line for line in log))
+        self.assertNotIn("playwright-backend", script)
+        self.assertIn("messenger-ui/dist", script)
+        ui = self.index(log, "agent-fleet/messenger-ui")
+        unit = self.index(log, "fleet-messenger.service")
+        self.assertLess(staged, ui)
+        self.assertLess(ui, unit)
+        start = next(line for line in log if "enable fleet-messenger.service" in line)
+        self.assertIn("if [ -f $HOME/.config/agent-fleet/messenger.json ]", start)
+        self.assertIn("not started", start)
+
+    def test_messenger_unit_is_a_plain_lan_service_without_test_overrides(self):
+        unit = (SRC / "fleet-messenger.service").read_text()
+        self.assertNotIn("FLEET_MESSENGER_SKIP_WRITE_CHECK", unit)
+        self.assertIn("FLEET_MESSENGER_PORT=8800", unit)
+        self.assertIn("Restart=on-failure", unit)
+        self.assertIn("-m messenger", unit)
+        self.assertIn("FLEET_GITEA_TOKEN_FILE=%h/.config/agent-fleet/messenger-gitea-token", unit)
+        self.assertIn("Environment=FLEET_MESSENGER_BEADS_DIR=%h/agent-fleet/beads/messenger", unit)
+        self.assertIn("Environment=BD_BIN=%h/.local/bin/bd", unit)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from broker import grants
+from fleet import isolation
 
 WORKER = "fleet-worker-0123456789abcdef"
 
@@ -110,6 +111,15 @@ class GrantTableTests(unittest.TestCase):
     def test_revoke_of_an_unknown_worker_is_empty(self):
         self.assertEqual(self.table.revoke(WORKER), {})
         self.assertEqual(self.table.revoke("../../etc/passwd"), {})
+
+    def test_a_messenger_direct_worker_registers_and_revokes(self):
+        name = isolation.new_direct_name()
+        token = self.table.register(name, "codex", 100, 60)
+        self.table.charge(self.table.check(token), 3, 4)
+        record = self.table.revoke(name)
+        self.assertEqual((record["worker"], record["output_tokens"]), (name, 4))
+        self.refused(401, "unknown token", self.table.check, token)
+        self.assertEqual(self.table.revoke("fleet-direct-xyz"), {})
 
 
 if __name__ == "__main__":

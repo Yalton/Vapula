@@ -19,7 +19,7 @@ from pathlib import Path
 from fleet.subscription import write_json_atomically
 
 WORKER_NAME = re.compile(
-    r"(?:fleet-worker-[0-9a-f]{16}|"
+    r"(?:fleet-worker-[0-9a-f]{16}|fleet-direct-[0-9a-f]{16}|"
     r"fleet-canvas-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
 )
 PROVIDERS = ("claude", "codex")

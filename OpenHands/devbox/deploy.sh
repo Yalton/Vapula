@@ -18,6 +18,9 @@ done < <(find "$SRC/fleet" -name '*.py' -type f | sort)
 while IFS= read -r module; do
   files+=("${module#"$SRC"/}")
 done < <(find "$SRC/broker" -name '*.py' -type f | sort)
+while IFS= read -r module; do
+  files+=("${module#"$SRC"/}")
+done < <(find "$SRC/messenger" -name '*.py' -type f | sort)
 
 # Everything the running broker executes. A deploy restarts the broker only if
 # one of these changed, because a restart drops every in-flight grant.
@@ -38,10 +41,10 @@ fi
 echo "staging to ${HOST}"
 tar -C "$SRC" -cf - "${files[@]}" | ssh "$HOST" "cat > /tmp/fleet-deploy.tar"
 
-ssh "$HOST" "sudo mkdir -p ${DEST}/fleet ${DEST}/broker \
+ssh "$HOST" "sudo mkdir -p ${DEST}/fleet ${DEST}/broker ${DEST}/messenger \
 && sudo tar -C ${DEST} -xf /tmp/fleet-deploy.tar \
 && rm -f /tmp/fleet-deploy.tar \
-&& sudo chown -R yalt:yalt ${DEST}/agent-fleet-scan.py ${DEST}/fleet ${DEST}/broker \
+&& sudo chown -R yalt:yalt ${DEST}/agent-fleet-scan.py ${DEST}/fleet ${DEST}/broker ${DEST}/messenger \
 && sudo chmod 755 ${DEST}/agent-fleet-scan.py"
 
 # Seed host-owned Beads state once.  Canvas's copy is retained unchanged for
@@ -108,7 +111,7 @@ elif [ "$broker_before" = "$broker_after" ]; then
   echo "broker unchanged; not restarted"
 else
   # Fail closed: if Docker cannot be asked, assume workers are running.
-  if ! running_workers="$(ssh "$HOST" "docker ps -q --filter name=^fleet-worker-")"; then
+  if ! running_workers="$(ssh "$HOST" "docker ps -q --filter name=^fleet-worker- --filter name=^fleet-direct-")"; then
     running_workers="unknown"
   fi
   if [ -z "$running_workers" ]; then
@@ -161,4 +164,18 @@ ssh "$HOST" "install -m 0644 /tmp/agent-fleet-watchdog.service \$HOME/.config/sy
  && rm -f /tmp/agent-fleet-watchdog.service /tmp/agent-fleet-watchdog.timer \
  && systemctl --user daemon-reload \
  && systemctl --user enable --now agent-fleet-watchdog.timer"
+
+# Fleet Messenger. The UI is built here, never on the host, and only dist/ is
+# shipped. The unit starts only once ~/.config/agent-fleet/messenger.json
+# exists: contacts and password hashes are the owner's to create. Restarting is
+# safe while direct workers run because recover() resumes them.
+(cd "$SRC/messenger-ui" && npm ci && npm run build)
+tar -C "$SRC/messenger-ui/dist" -cf - . | ssh "$HOST" "rm -rf \$HOME/agent-fleet/messenger-ui \
+  && mkdir -p \$HOME/agent-fleet/messenger-ui && tar -C \$HOME/agent-fleet/messenger-ui -xf -"
+scp "$SRC/fleet-messenger.service" "$HOST:/tmp/fleet-messenger.service"
+ssh "$HOST" "install -m 0644 /tmp/fleet-messenger.service \$HOME/.config/systemd/user/fleet-messenger.service \
+  && rm -f /tmp/fleet-messenger.service && systemctl --user daemon-reload \
+  && if [ -f \$HOME/.config/agent-fleet/messenger.json ]; then systemctl --user enable fleet-messenger.service \
+       && systemctl --user restart fleet-messenger.service; \
+     else echo 'messenger: no ~/.config/agent-fleet/messenger.json; not started'; fi"
 echo "deploy OK"

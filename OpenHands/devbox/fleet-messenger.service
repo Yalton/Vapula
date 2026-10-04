@@ -1,0 +1,26 @@
+[Unit]
+Description=Fleet Messenger: contacts, direct tasks, and live agent threads
+After=network-online.target fleet-broker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/agent-fleet/controller
+Environment=PYTHONPATH=%h/agent-fleet/controller
+Environment=FLEET_WORKSPACE_ROOT=%h/openhands/projects
+Environment=FLEET_BROKER_SOCKET=%h/agent-fleet/broker/admin.sock
+Environment=FLEET_BROKER_URL=http://172.17.0.1:8790
+Environment=FLEET_MESSENGER_UI=%h/agent-fleet/messenger-ui
+Environment=FLEET_MESSENGER_PORT=8800
+Environment=FLEET_MESSENGER_BEADS_DIR=%h/agent-fleet/beads/messenger
+Environment=BD_BIN=%h/.local/bin/bd
+Environment=FLEET_GITEA_TOKEN_FILE=%h/.config/agent-fleet/messenger-gitea-token
+EnvironmentFile=-%h/.config/agent-fleet/worker-image.env
+ExecStart=/usr/bin/python3 -u -m messenger
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

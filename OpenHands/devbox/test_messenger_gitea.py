@@ -1,0 +1,127 @@
+"""Small Gitea client used by the messenger."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import sys
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+from messenger import gitea
+
+
+class Resp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def reply(obj):
+    return Resp(json.dumps(obj).encode())
+
+
+class GiteaTests(unittest.TestCase):
+    def setUp(self):
+        self.client = gitea.Client("https://git.example", "SECRET")
+
+    def test_sends_token_header(self):
+        with patch("urllib.request.urlopen", return_value=reply({"login": "bot"})) as opened:
+            self.assertEqual(self.client.bot_login(), "bot")
+        req = opened.call_args.args[0]
+        self.assertEqual(req.get_header("Authorization"), "token SECRET")
+        self.assertEqual(req.full_url, "https://git.example/api/v1/user")
+
+    def test_errors_never_carry_the_token(self):
+        err = urllib.error.HTTPError("u", 500, "x", {}, io.BytesIO(b"boom SECRET"))
+        with patch("urllib.request.urlopen", side_effect=err):
+            with self.assertRaises(gitea.GiteaError) as caught:
+                self.client.request("/user")
+        self.assertEqual(caught.exception.status, 500)
+        self.assertNotIn("SECRET", str(caught.exception))
+
+    def test_a_token_straddling_the_detail_limit_is_still_redacted(self):
+        body = ("x" * 297 + "SECRET").encode()  # the token crosses byte 300
+        err = urllib.error.HTTPError("u", 500, "x", {}, io.BytesIO(body))
+        with patch("urllib.request.urlopen", side_effect=err):
+            with self.assertRaises(gitea.GiteaError) as caught:
+                self.client.request("/user")
+        self.assertNotIn("SEC", str(caught.exception))
+
+    def test_an_empty_token_does_not_mangle_error_detail(self):
+        client = gitea.Client("https://git.example", "")
+        err = urllib.error.HTTPError("u", 500, "x", {}, io.BytesIO(b"boom"))
+        with patch("urllib.request.urlopen", side_effect=err):
+            with self.assertRaises(gitea.GiteaError) as caught:
+                client.request("/user")
+        self.assertIn(": boom", str(caught.exception))
+        self.assertNotIn("[redacted]", str(caught.exception))
+
+    def test_fetch_file_decodes_and_tolerates_absence(self):
+        content = base64.b64encode(b'{"tier": "local"}').decode()
+        with patch("urllib.request.urlopen", return_value=reply({"encoding": "base64", "content": content})):
+            self.assertEqual(self.client.fetch_file("o/r", ".fleet.json"), '{"tier": "local"}')
+        err = urllib.error.HTTPError("u", 404, "x", {}, io.BytesIO(b""))
+        with patch("urllib.request.urlopen", side_effect=err):
+            self.assertIsNone(self.client.fetch_file("o/r", ".fleet.json"))
+
+    def test_repo_exists_is_false_only_for_a_404(self):
+        with patch("urllib.request.urlopen", return_value=reply({"name": "r"})):
+            self.assertTrue(self.client.repo_exists("o/r"))
+        gone = urllib.error.HTTPError("u", 404, "x", {}, io.BytesIO(b""))
+        with patch("urllib.request.urlopen", side_effect=gone):
+            self.assertFalse(self.client.repo_exists("o/r"))
+        down = urllib.error.HTTPError("u", 502, "x", {}, io.BytesIO(b""))
+        with patch("urllib.request.urlopen", side_effect=down), self.assertRaises(gitea.GiteaError):
+            self.client.repo_exists("o/r")
+
+    def test_open_pull_reuses_an_open_one(self):
+        existing = [{"number": 7, "head": {"ref": "direct/d-1"}, "base": {"ref": "integration"}}]
+        with patch.object(self.client, "request", return_value=existing) as req:
+            got = self.client.open_pull("o/r", head="direct/d-1", base="integration", title="t", body="b")
+        self.assertEqual(got["number"], 7)
+        self.assertEqual(req.call_count, 1)  # no POST
+
+    def test_check_state_uses_fail_closed_merge_gate(self):
+        with patch.object(self.client, "request", return_value={"statuses": []}):
+            self.assertEqual(self.client.check_state("o/r", "abc"), "none")
+        with patch.object(self.client, "request", return_value={"statuses": [{"status": "success"}]}):
+            self.assertEqual(self.client.check_state("o/r", "abc"), "green")
+
+    def test_close_pull_comments_then_closes(self):
+        with patch.object(self.client, "request") as req:
+            self.client.close_pull("o/r", 9, "superseded")
+        self.assertEqual(req.call_args_list[0].args,
+                         ("/repos/o/r/issues/9/comments", "POST", {"body": "superseded"}))
+        self.assertEqual(req.call_args_list[1].args,
+                         ("/repos/o/r/pulls/9", "PATCH", {"state": "closed"}))
+
+    def test_can_write_reads_push_permission(self):
+        with patch.object(self.client, "request", return_value={"permissions": {"push": True}}):
+            self.assertTrue(self.client.can_write("o/r"))
+        with patch.object(self.client, "request", side_effect=gitea.GiteaError(404, "nope")):
+            self.assertFalse(self.client.can_write("o/r"))
+
+    def test_create_org_repo_is_private_and_initialised(self):
+        with patch.object(self.client, "request", return_value={"full_name": "fleet/calc-ab12"}) as req:
+            got = self.client.create_org_repo("fleet", "calc-ab12", "A calculator")
+        self.assertEqual(got["full_name"], "fleet/calc-ab12")
+        path, method, body = req.call_args.args
+        self.assertEqual((path, method), ("/orgs/fleet/repos", "POST"))
+        self.assertEqual(body, {"name": "calc-ab12", "description": "A calculator", "private": True,
+                                "auto_init": True, "default_branch": "main", "gitignores": "Python"})
+
+    def test_rename_and_describe(self):
+        with patch.object(self.client, "request", return_value={"full_name": "fleet/py-calculator"}) as req:
+            self.assertEqual(self.client.rename_repo("fleet/calc-ab12", "py-calculator")["full_name"],
+                             "fleet/py-calculator")
+            self.client.set_description("fleet/py-calculator", "A calculator")
+        self.assertEqual(req.call_args_list[0].args, ("/repos/fleet/calc-ab12", "PATCH", {"name": "py-calculator"}))
+        self.assertEqual(req.call_args_list[1].args,
+                         ("/repos/fleet/py-calculator", "PATCH", {"description": "A calculator"}))

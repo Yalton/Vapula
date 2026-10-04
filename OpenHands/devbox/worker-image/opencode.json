@@ -1,0 +1,19 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "autoupdate": false,
+  "share": "disabled",
+  "provider": {
+    "fleet": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Fleet local model (Headroom -> Ollama on mlbox)",
+      "options": { "baseURL": "http://172.17.0.1:8787/v1", "apiKey": "headroom-local" },
+      "models": {
+        "nemotron-lightning:128k": {
+          "name": "Nemotron 3.5 Lightning 128k",
+          "limit": { "context": 131072, "output": 16384 }
+        }
+      }
+    }
+  },
+  "model": "fleet/nemotron-lightning:128k"
+}

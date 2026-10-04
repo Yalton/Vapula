@@ -1,0 +1,125 @@
+"""The worker prompt for a direct task. Unattended by design: the agent decides
+and records its assumptions instead of asking."""
+
+from __future__ import annotations
+
+from messenger import naming
+
+DIRECT_PROMPT = """You are working unattended on the repository {repo}, checked out at /workspace on its own branch.
+
+Task from the owner:
+{instruction}
+{follow_ups}
+Rules:
+1. Never ask the owner a question and never wait for an answer. Nobody is watching live.
+   When something is ambiguous, choose the most reasonable option, continue, and add one
+   line describing that choice to `.fleet-assumptions.md` at the repository root.
+2. cd /workspace. Do not delete it or change its remote. Write only inside it.
+3. Add or update tests for the change. Run the project's verification command:
+   {verify_command}
+   Fix and re-run until it passes.
+4. Do not commit, push, open a pull request, or use credentials. The controller verifies
+   and publishes your work after you finish.
+5. When done, report what you changed and the exact test command and result, then finish.
+"""
+
+
+EMPTY_REPO = "This is a new, empty repository created for this task. Build the project from scratch."
+EXISTING_WORK = ("This repository was created for this task and already holds earlier work. "
+                 "Build on it; do not start over.")
+
+NEW_REPO_NOTE = """{opening}
+Put the tests in a top-level `tests/` directory as `tests/test_*.py` files, and as your last step
+run exactly the verification command above from /workspace; the controller runs that same command.
+If you want a better repository name than {repo}, write `{request}` at the repository root:
+{{"name": "short-lowercase-name", "description": "one sentence"}}. Names use lowercase letters,
+digits and dashes, 3-50 characters.
+"""
+
+
+PREVIOUS_FAILURE = """
+The previous attempt was not published because: {reason}
+Avoid repeating that. Do not leave trailing whitespace or whitespace-only lines in files you write.
+"""
+
+
+def direct_prompt(*, repo, instruction, follow_ups, verify_command, new_repo=False,
+                  existing_work=False, previous_failure=""):
+    """*existing_work*: a created repository that an earlier attempt already pushed to.
+    *previous_failure*: why the attempt before this one was refused, for a retry."""
+    extra = ""
+    if follow_ups:
+        extra = "\nLater messages from the owner (newest last; they refine the task):\n" + "\n".join(
+            f"- {text}" for text in follow_ups) + "\n"
+    text = DIRECT_PROMPT.format(repo=repo, instruction=instruction, follow_ups=extra,
+                                verify_command=verify_command)
+    if new_repo:
+        text = text.replace("checked out at /workspace on its own branch.",
+                            "checked out at /workspace.") + "\n" + NEW_REPO_NOTE.format(
+                                opening=EXISTING_WORK if existing_work else EMPTY_REPO,
+                                repo=repo, request=naming.REQUEST_FILE)
+    if previous_failure:
+        text += PREVIOUS_FAILURE.format(reason=previous_failure[:500])
+    return text
+
+
+PLANNING_PROMPT = """You are planning work on the repository {repo}, checked out at /workspace.
+{state}
+Task from the owner:
+{instruction}
+{follow_ups}
+Break the task into as many small, ordered steps ("beads") as it needs. Do not split work
+arbitrarily. Each bead must be doable by a small coding model in one short session, must leave
+the project working, and must be checkable.
+Read the repository first. Do not change any project file. Never ask the owner a question.
+
+Write the plan to `{plan_file}` at the repository root as JSON, then finish:
+{{"beads": [{{"title": "short title", "description": "what to build and where",
+  "acceptance": "what must be true or tested when it is done"}}]}}
+"""
+
+BEAD_PROMPT = """You are working unattended on the repository {repo}, checked out at /workspace.
+
+Overall task: {task_line}
+You are doing bead {n} of {total}: {title}
+{description}
+Done when: {acceptance}
+{done}{follow_ups}
+Rules:
+1. Do only this bead. Never ask the owner a question and never wait for an answer. When something is
+   ambiguous, choose the most reasonable option and add one line about it to `.fleet-assumptions.md`.
+2. cd /workspace. Write only inside it. Do not commit, push, or use credentials.
+3. Keep earlier work working. Put tests in a top-level `tests/` directory as `tests/test_*.py`, and as
+   your last step run exactly: {verify_command}
+   Do not leave trailing whitespace or whitespace-only lines.
+4. If this bead is already fully done by earlier work, change nothing and write `{bead_file}`:
+   {{"done_already": true, "why": "one sentence"}}
+5. When done, report what you changed and the test result, then finish.
+"""
+
+
+def planning_prompt(*, repo, instruction, follow_ups, existing_work):
+    from messenger import plan
+    state = ("This repository already holds earlier work for this task; plan only what the newest "
+             "messages ask for.\n" if existing_work else "")
+    extra = ("\nLater messages from the owner (newest last):\n" + "\n".join(f"- {t}" for t in follow_ups) + "\n"
+             if follow_ups else "")
+    return PLANNING_PROMPT.format(repo=repo, state=state, instruction=instruction, follow_ups=extra,
+                                  plan_file=plan.PLAN_FILE)
+
+
+def bead_prompt(*, repo, task_line, bead, n, total, done_titles, verify_command, new_repo,
+                follow_ups, previous_failure):
+    from messenger import plan
+    done = ("Already done: " + "; ".join(done_titles) + "\n") if done_titles else ""
+    extra = ("Messages from the owner (newest last):\n" + "\n".join(f"- {t}" for t in follow_ups) + "\n"
+             if follow_ups else "")
+    text = BEAD_PROMPT.format(repo=repo, task_line=task_line, n=n, total=total, title=bead["title"],
+                              description=bead["description"], acceptance=bead["acceptance"], done=done,
+                              follow_ups=extra, verify_command=verify_command, bead_file=plan.BEAD_FILE)
+    if new_repo and n == 1 and not done_titles:
+        text += ("\nThe repository is new. If you want a better name than " + repo + ", write `"
+                 + naming.REQUEST_FILE + "`: {\"name\": \"short-lowercase-name\", \"description\": \"one sentence\"}.\n")
+    if previous_failure:
+        text += PREVIOUS_FAILURE.format(reason=previous_failure[:500])
+    return text
