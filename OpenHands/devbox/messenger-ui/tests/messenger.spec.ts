@@ -245,34 +245,28 @@ test("controller alerts show in the agent rail, link their ticket, and can be di
 test("a running thread shows the worker's live broker usage and keeps it current", async ({ page }) => {
   await page.clock.install();
   await signIn(page);
-  const row = page.getByRole("button", { name: /Beaded progress task/ });
-  await row.click();
+  // A running thread whose worker has no grant shows no usage.
+  await page.getByRole("button", { name: /Beaded progress task/ }).click();
   await expect(page.getByText("planned by Claude")).toBeVisible();
-  // The test backend has no broker: a running thread simply shows no usage.
   await expect(page.getByTestId("live-usage")).toHaveCount(0);
-  await page.getByRole("button", { name: /Seeded direct task/ }).click();
-  await expect(page.getByText("seeded-agent-text")).toBeVisible();
 
-  const thread = await page.evaluate(async () => {
-    const threads = await (await fetch("/api/contacts/local/threads")).json();
-    const id = threads.find((item: { instruction: string }) => item.instruction === "Beaded progress task").id;
-    return (await fetch(`/api/threads/${id}`)).json();
-  });
-  let input = 12000;
-  await page.route(`**/api/threads/${thread.id}`, (route) => {
-    route.fulfill({ json: { ...thread, live_usage: { provider: "claude", input_tokens: input, output_tokens: 3400,
-      requests: 9, denied: 0, budget: 500000, active: 1 } } });
-    input += 100000;
-  });
-  // The real stream's thread frame would replace the stubbed usage with the backend's (none).
-  await page.route(`**/api/threads/${thread.id}/stream?*`, (route) =>
-    route.fulfill({ status: 200, contentType: "text/event-stream", body: ": idle\n\n" }));
-  await row.click();
+  // The seeded running ticket's worker holds a grant at the test backend's stand-in broker.
+  await page.getByRole("button", { name: /#8 Live usage ticket/ }).click();
   const usage = page.getByTestId("live-usage");
-  await expect(usage).toContainText("15.4K / 500K tokens");
-  await expect(usage).toContainText("in 12,000 · out 3,400 · 9 requests · 1 open");
-  await expect(page.getByRole("progressbar", { name: "Token budget used" })).toHaveAttribute("aria-valuenow", "15400");
+  await expect(usage).toContainText(/K \/ 500K tokens/);
+  await expect(usage).toContainText(/in [\d,]+ · out 3,400 · 9 requests · 1 open/);
+  await expect(page.getByRole("progressbar", { name: "Token budget used" })).toHaveAttribute("aria-valuemax", "500000");
+  // Live usage is decoration: no error banner and the stream stays connected.
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByText(/object is not subscriptable/)).toHaveCount(0);
+  await expect(page.getByText("Disconnected · reconnecting")).toHaveCount(0);
   await page.screenshot({ path: "test-results/live-usage.png" });
-  await page.clock.fastForward(10_000);
-  await expect(usage).toContainText("115.4K / 500K tokens");
+
+  // The stand-in broker reports more tokens on every call; the view polls while the worker runs.
+  const before = await usage.textContent();
+  await expect(async () => {
+    await page.clock.fastForward(10_000);
+    expect(await usage.textContent()).not.toEqual(before);
+  }).toPass({ timeout: 20_000 });
+  await expect(page.getByText("Disconnected · reconnecting")).toHaveCount(0);
 });
