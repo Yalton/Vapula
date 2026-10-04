@@ -98,15 +98,32 @@ class GrantTable:
         under budget could otherwise open several huge requests at once. The
         reservation is held until finish() releases it.
         """
-        reservation = max(0, int(reservation))
+        self.acquire(grant)
+        try:
+            self.reserve(grant, reservation)
+        except Refused:
+            self.finish(grant, 0)
+            raise
+
+    def acquire(self, grant: Grant) -> None:
+        """Take one of the grant's concurrency slots; finish() frees it.
+
+        The proxy takes the slot before it reads a request body, so a worker
+        cannot hold more than MAX_CONCURRENT connections mid-upload.
+        """
         with self._lock:
             if grant.active >= MAX_CONCURRENT:
                 raise Refused(403, "too many concurrent requests")
+            grant.active += 1
+
+    def reserve(self, grant: Grant, reservation: int) -> None:
+        """Reserve an acquired request's worst case and count it as a request."""
+        reservation = max(0, int(reservation))
+        with self._lock:
             spent = grant.input_tokens + grant.output_tokens
             if spent + grant.reserved + reservation > grant.budget:
                 raise Refused(429, "budget exhausted")
             grant.reserved += reservation
-            grant.active += 1
             grant.requests += 1
 
     def finish(self, grant: Grant, reservation: int) -> None:

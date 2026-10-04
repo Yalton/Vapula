@@ -327,6 +327,33 @@ class ProxyTests(unittest.TestCase):
             time.sleep(0.02)
         self.assertEqual((grant.requests, grant.active, grant.reserved), (1, 0, 0))
 
+    def test_stalled_uploads_hold_concurrency_slots_until_they_time_out(self):
+        # The slot is taken before the body is read, so a worker cannot park
+        # unlimited handler threads mid-upload; the socket timeout frees them.
+        self.server.RequestHandlerClass.timeout = 0.5
+        stalled = []
+        for _ in range(grants.MAX_CONCURRENT):
+            sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10)
+            self.addCleanup(sock.close)
+            sock.sendall((f"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                          f"Authorization: Bearer {self.token}\r\nContent-Type: application/json\r\n"
+                          f"Content-Length: 100\r\n\r\n{{").encode())
+            stalled.append(sock)
+        grant = self.table.check(self.token)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and grant.active < grants.MAX_CONCURRENT:
+            time.sleep(0.02)
+        self.assertEqual(grant.active, grants.MAX_CONCURRENT)
+        status, body = self.request()
+        self.assertEqual(status, 403)
+        self.assertIn(b"too many concurrent requests", body)
+        grant = self.settled()
+        self.assertEqual((grant.active, grant.reserved, grant.requests), (0, 0, 0))
+        for sock in stalled:
+            self.assertEqual(sock.recv(65536), b"")  # closed without an answer
+        self.assertEqual(self.request()[0], 200)
+        self.assertEqual(len(self.seen), 1)
+
     def test_count_tokens_reserves_nothing(self):
         self.table.charge(self.table.check(self.token), 999, 0)
         self.upstream_response = (json.dumps({"input_tokens": 100000}).encode(), "application/json")

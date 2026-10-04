@@ -36,7 +36,15 @@ UPSTREAM_TIMEOUT = 1800
 # After a worker hangs up, upstream keeps generating (and billing). The proxy
 # keeps reading so the vendor-reported usage is still charged, up to this much.
 DRAIN_LIMIT = 64 * 1024 * 1024
-CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+# A worker socket that stalls this long while the broker reads its request,
+# waits for its next keep-alive request, or writes to it is given up on. Its
+# concurrency slot is taken before its body is read, so stalled uploads cannot
+# hold more than MAX_CONCURRENT handler threads per grant.
+CLIENT_TIMEOUT = 60
+# TimeoutError covers a worker that stopped reading (or an upstream read that
+# timed out mid-stream): either way the stream is abandoned without its
+# terminal chunk and the request is charged what the meter can tell.
+CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)
 
 # Request headers are an allow-list, not a deny-list: only what a legitimate
 # API client needs crosses the broker. Everything else -- Authorization,
@@ -68,6 +76,7 @@ def make_handler(grants, credentials, upstream: str, log=print):
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = CLIENT_TIMEOUT
 
         def _refuse(self, status: int, reason: str, grant=None, deny: bool = True) -> None:
             if grant is not None and deny:
@@ -138,31 +147,14 @@ def make_handler(grants, credentials, upstream: str, log=print):
                 return self._refuse(403, "invalid content-length", grant)
             if length < 0 or length > MAX_BODY:
                 return self._refuse(403, "request body too large", grant)
-            body = self.rfile.read(length) if length else b""
+            # The concurrency slot comes before the body is read: reading up
+            # to MAX_BODY from a slow worker must count against its limit.
             try:
-                parsed = json.loads(body or b"{}")
-            except ValueError:
-                return self._refuse(403, "request body is not JSON", grant)
-            model = parsed.get("model") if isinstance(parsed, dict) else None
-            if not (isinstance(model, str) and model.startswith(MODEL_PREFIXES[provider])):
-                return self._refuse(403, "model not allowed", grant)
-            # count_tokens is free: no Meter is built, nothing is reserved and
-            # nothing is ever charged for it, but everything else (admission,
-            # header swap, streaming, the request count) proceeds as normal.
-            free = parts.path == COUNT_TOKENS_PATH
-            output_limit = Meter.max_tokens_from(provider, parsed)
-            if provider == "claude" and not free and output_limit is None:
-                return self._refuse(403, "max_tokens required", grant)
-            # Reserve the request's worst case -- the same input floor and
-            # output limit the meter charges a truncated stream -- so that
-            # concurrent requests cannot together overshoot the budget.
-            reservation = 0 if free else (math.ceil(len(body) / 4) +
-                                          (output_limit or CODEX_OUTPUT_ESTIMATE))
-            try:
-                grants.admit(grant, reservation)
+                grants.acquire(grant)
             except Refused as refusal:
                 return self._refuse(refusal.status, refusal.reason, grant)
             status, charged = 0, (0, 0)
+            reservation, forwarded = 0, False
             settled = False
 
             def settle() -> None:
@@ -173,6 +165,38 @@ def make_handler(grants, credentials, upstream: str, log=print):
                     settled = True
                     grants.finish(grant, reservation)
             try:
+                try:
+                    body = self.rfile.read(length) if length else b""
+                except OSError:  # stalled past CLIENT_TIMEOUT, or reset
+                    body = b""
+                if len(body) != length:
+                    # The worker stalled or hung up mid-body: no one to answer.
+                    self.close_connection = True
+                    return
+                try:
+                    parsed = json.loads(body or b"{}")
+                except ValueError:
+                    return self._refuse(403, "request body is not JSON", grant)
+                model = parsed.get("model") if isinstance(parsed, dict) else None
+                if not (isinstance(model, str) and model.startswith(MODEL_PREFIXES[provider])):
+                    return self._refuse(403, "model not allowed", grant)
+                # count_tokens is free: no Meter is built, nothing is reserved and
+                # nothing is ever charged for it, but everything else (admission,
+                # header swap, streaming, the request count) proceeds as normal.
+                free = parts.path == COUNT_TOKENS_PATH
+                output_limit = Meter.max_tokens_from(provider, parsed)
+                if provider == "claude" and not free and output_limit is None:
+                    return self._refuse(403, "max_tokens required", grant)
+                # Reserve the request's worst case -- the same input floor and
+                # output limit the meter charges a truncated stream -- so that
+                # concurrent requests cannot together overshoot the budget.
+                need = 0 if free else (math.ceil(len(body) / 4) +
+                                       (output_limit or CODEX_OUTPUT_ESTIMATE))
+                try:
+                    grants.reserve(grant, need)
+                except Refused as refusal:
+                    return self._refuse(refusal.status, refusal.reason, grant)
+                reservation, forwarded = need, True
                 try:
                     connection, response = self._send_upstream(provider, body, target_path)
                     if response.status == 401:
@@ -251,10 +275,11 @@ def make_handler(grants, credentials, upstream: str, log=print):
                 # Every path above (success, upstream error, 502, 503,
                 # disconnect, exception) has settled by here, exactly once.
                 settle()
-                log(json.dumps({"worker": grant.worker, "provider": provider,
-                                "path": urlsplit(self.path).path, "status": status,
-                                "input_tokens": charged[0], "output_tokens": charged[1],
-                                "seconds": round(time.monotonic() - started, 3)}))
+                if forwarded:
+                    log(json.dumps({"worker": grant.worker, "provider": provider,
+                                    "path": urlsplit(self.path).path, "status": status,
+                                    "input_tokens": charged[0], "output_tokens": charged[1],
+                                    "seconds": round(time.monotonic() - started, 3)}))
 
         do_POST = do_GET = do_PUT = do_DELETE = do_PATCH = _handle
 

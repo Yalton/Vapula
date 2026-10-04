@@ -73,6 +73,16 @@ class GrantTableTests(unittest.TestCase):
         self.table.admit(grant, 300)
         self.assertEqual((grant.reserved, grant.active, grant.requests), (300, 1, 2))
 
+    def test_acquire_takes_only_a_slot_and_reserve_counts_the_request(self):
+        grant = self.table.check(self.table.register(WORKER, "claude", 1000, 60))
+        for _ in range(grants.MAX_CONCURRENT):
+            self.table.acquire(grant)
+        self.refused(403, "too many concurrent requests", self.table.acquire, grant)
+        self.assertEqual((grant.active, grant.reserved, grant.requests), (grants.MAX_CONCURRENT, 0, 0))
+        self.refused(429, "budget exhausted", self.table.reserve, grant, 1001)
+        self.table.reserve(grant, 400)
+        self.assertEqual((grant.reserved, grant.requests), (400, 1))
+
     def test_a_reservation_that_exactly_fits_is_admitted(self):
         grant = self.table.check(self.table.register(WORKER, "claude", 1000, 60))
         self.table.charge(grant, 400, 0)
