@@ -5,6 +5,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, stream, Thread } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
+import { latestSnapshots, toolSummary } from "./timeline";
 
 /** Milliseconds for an ISO time; a time without a zone is UTC (the agent server's). */
 function when(iso: unknown): number {
@@ -120,8 +121,8 @@ function ActivityBlock({ events, all, visibleLength }: { events: EventEntry[]; a
   return <details className="activity-group group rounded-xl border border-white/8 bg-white/[.025] text-xs text-slate-400"
     onToggle={(event) => setOpen(event.currentTarget.open)}>
     <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5"><ChevronDown size={15} className="transition group-open:rotate-180" />
-      <span>Agent activity · {events.length} update{events.length === 1 ? "" : "s"}</span><span className="ml-auto truncate text-slate-500 max-sm:hidden">{activityLabel(events[0].event)}</span></summary>
-    {open && <div className="space-y-3 border-t border-white/8 px-4 py-3">{events.map((item) => <div key={String(item.event.id)} className="min-w-0 overflow-hidden">
+      <span>Agent activity · {events.length} update{events.length === 1 ? "" : "s"}</span><span className="ml-auto truncate text-slate-500 max-sm:hidden">{toolSummary(events.map((item) => item.event)) || activityLabel(events[0].event)}</span></summary>
+    {open && <div className="space-y-3 border-t border-white/8 px-4 py-3">{events.map((item) => <div key={String(item.event.id)} data-event-id={String(item.event.id)} className="min-w-0 overflow-hidden">
       <div className="mb-1 truncate text-xs text-slate-400">{activityLabel(item.event)}</div>
       {openCodeTypes.has(String(item.event.type ?? "")) ? <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[#0a1020] p-3 text-xs text-slate-300">{String(item.event.output ?? item.event.error ?? item.event.content ?? "").slice(0, 4000)}</pre> :
         <EventMessage event={item.event as never} messages={all as never} isLastMessage={item.index === visibleLength - 1} isInLast10Actions={item.index >= visibleLength - 10} />}
@@ -205,14 +206,9 @@ export function ThreadView({ threadId, contact, onBack, onAuthLost }:
   const displayEvents = useMemo(() => events.map((e) => ({ ...e, event: displayEvent(e.event) })), [events]);
   const all = useMemo(() => displayEvents.map((e) => e.event), [displayEvents]);
   const visible = useMemo(() => {
-    const latestToken = new Map<string, number>();
-    displayEvents.forEach(({ event }, index) => {
-      if (event.type === "token") latestToken.set(`${String(event.messageId)}:${String(event.partId)}`, index);
-    });
-    return displayEvents.filter(({ event, origin }, index) => {
+    return latestSnapshots(displayEvents).filter(({ event, origin }) => {
       // The owner's message already has its own bubble; its echo would show it twice.
       if (origin === "owner" && isUserMessage(event)) return false;
-      if (event.type === "token" && latestToken.get(`${String(event.messageId)}:${String(event.partId)}`) !== index) return false;
       return event.kind === "AgentErrorEvent" || openCodeTypes.has(String(event.type ?? "")) || shouldRenderEvent(event as never);
     });
   }, [displayEvents]);
@@ -316,7 +312,7 @@ export function ThreadView({ threadId, contact, onBack, onAuthLost }:
               </div> : <div className="flex items-start gap-3"><AgentAvatar contact={contact ?? thread.contact ?? "agent"} size={32} />
               <div className={`min-w-0 max-w-[88%] rounded-2xl rounded-tl-sm border px-4 py-3 text-sm leading-6 text-slate-100 ${entry.kind === "event" && (entry.event.kind === "AgentErrorEvent" || entry.event.type === "error") ? "border-rose-300/25 bg-rose-300/10" : "border-white/8 bg-[#1b2436]"}`}>
                 <div className="mb-1 text-xs font-semibold text-violet-200">{identity.name}</div>
-                {entry.kind === "tokens" ? <div data-testid="opencode-token" className="whitespace-pre-wrap">{entry.events.map((item) => contentText(item.event.content)).join("")}</div> :
+                {entry.kind === "tokens" ? <div data-testid="opencode-token" className="whitespace-pre-wrap">{entry.events.map((item) => contentText(item.event.content)).join("\n\n")}</div> :
                   agentText(entry.event) ? <div className="chat-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{agentText(entry.event)}</ReactMarkdown></div> :
                   <EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />}
               </div></div>}
