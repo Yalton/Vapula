@@ -203,7 +203,7 @@ class OpenCodeEventTranslator:
                 for saved in pending:
                     output.extend(self._part(saved))
             if info.get("error"):
-                self.error = str(info["error"])
+                self.error = error_message(info["error"]) or "OpenCode message error"
                 output.extend(self._unique("error:" + message_id, {"type": "error", "error": self.error}))
             return output, False
         if kind == "message.part.delta":
@@ -240,7 +240,7 @@ class OpenCodeEventTranslator:
                 # Kept so an idle that never compacted still fails the turn.
                 self.pending_overflow = error_message(error) or "Context overflow"
                 return [], False
-            self.error = str(error) if error else "OpenCode session error"
+            self.error = error_message(error) or "OpenCode session error"
             return self._unique("session-error:" + self.error, {"type": "error", "error": self.error}), True
         if kind == "session.idle" or (kind == "session.status" and isinstance(props.get("status"), dict) and props["status"].get("type") == "idle"):
             done = cancelled or bool(self.assistants)
@@ -276,7 +276,7 @@ class OpenCodeEventTranslator:
             if is_context_overflow(props.get("error")):
                 return []  # The child compacts and carries on, as the parent does.
             # The parent carries on after a failed sub-task; show it, never fail the turn.
-            error = str(props.get("error") or "Sub-task error")
+            error = error_message(props.get("error")) or "Sub-task error"
             task_call_id = self.children.task_for_activity(child)
             if not task_call_id:
                 self.children.queue_error(child, error)
