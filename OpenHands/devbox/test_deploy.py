@@ -23,6 +23,9 @@ FAKE_SSH = textwrap.dedent("""\
         log.write(command.replace("\\n", " ") + "\\n")
     if not sys.stdin.isatty():
         sys.stdin.buffer.read()
+    if "is-enabled" in command and "agent-fleet-scan.timer" in command:
+        print(os.environ.get("FAKE_TIMER", "enabled active"))
+        sys.exit(0)
     if "is-active" in command:
         sys.exit(0 if os.environ["FAKE_ACTIVE"] == "yes" else 3)
     if "| sha256sum" in command:
@@ -49,7 +52,7 @@ FAKE_SCP = "#!/bin/sh\necho \"scp $*\" >> \"$FAKE_STATE/log\"\n"
 
 class DeployTests(unittest.TestCase):
     def deploy(self, *, active="yes", before="a", after="b", workers="", direct="", icc="false",
-               ok=True, script=None):
+               ok=True, script=None, timer="enabled active"):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
@@ -59,7 +62,7 @@ class DeployTests(unittest.TestCase):
             env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_STATE": tmp,
                    "FAKE_SRC": str(SRC), "FAKE_ACTIVE": active, "FAKE_BEFORE": before,
                    "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_DIRECT": direct,
-                   "FAKE_ICC": icc}
+                   "FAKE_ICC": icc, "FAKE_TIMER": timer}
             result = subprocess.run(["bash", str(script or SRC / "deploy.sh")], env=env, text=True,
                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
             log_path = Path(tmp) / "log"
@@ -157,6 +160,32 @@ class DeployTests(unittest.TestCase):
         start = next(line for line in log if "enable fleet-messenger.service" in line)
         self.assertIn("if [ -f $HOME/.config/agent-fleet/messenger.json ]", start)
         self.assertIn("not started", start)
+
+    def test_scan_timer_keeps_its_pre_deploy_state(self):
+        cases = {"new": "systemctl --user enable --now agent-fleet-scan.timer",
+                 "enabled active": "systemctl --user enable --now agent-fleet-scan.timer",
+                 "enabled inactive": "systemctl --user enable agent-fleet-scan.timer",
+                 "disabled active": "systemctl --user start agent-fleet-scan.timer"}
+        for state, expected in cases.items():
+            with self.subTest(state=state):
+                result, log = self.deploy(timer=state)
+                install = self.index(log, "install -m 0644 /tmp/agent-fleet-scan.timer")
+                self.assertTrue(log[install].endswith(expected), log[install])
+                self.assertLess(self.index(log, "is-enabled --quiet $unit"),
+                                self.index(log, "cat > /tmp/fleet-deploy.tar"))
+
+    def test_a_paused_scan_timer_stays_paused(self):
+        result, log = self.deploy(timer="disabled inactive")
+        install = log[self.index(log, "install -m 0644 /tmp/agent-fleet-scan.timer")]
+        self.assertNotIn("enable", install.split("daemon-reload", 1)[1])
+        self.assertNotIn("start", install.split("daemon-reload", 1)[1])
+        self.assertIn("left stopped", result.stderr)
+
+    def test_unreadable_scan_timer_state_stops_the_deploy_before_staging(self):
+        result, log = self.deploy(timer="", ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not read agent-fleet-scan.timer state", result.stderr)
+        self.assertFalse([line for line in log if "fleet-deploy.tar" in line])
 
     def test_untracked_modules_are_never_shipped(self):
         probe = SRC / "fleet" / f"untracked_probe_{os.getpid()}.py"

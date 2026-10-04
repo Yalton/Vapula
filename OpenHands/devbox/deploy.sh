@@ -36,6 +36,21 @@ if ssh "$HOST" "systemctl --user is-active --quiet fleet-broker.service"; then
   broker_was_active=yes
 fi
 
+# A deploy keeps the scan timer as it found it: an operator who paused the
+# fleet must not have it resumed by a redeploy. Only a first install enables it.
+scan_timer_state="$(ssh "$HOST" "unit=agent-fleet-scan.timer; \
+  if [ ! -f \$HOME/.config/systemd/user/\$unit ]; then echo new; exit 0; fi; \
+  e=disabled; systemctl --user is-enabled --quiet \$unit && e=enabled; \
+  a=inactive; systemctl --user is-active --quiet \$unit && a=active; \
+  echo \$e \$a")"
+case "$scan_timer_state" in
+  new|"enabled active") scan_timer_restore="systemctl --user enable --now agent-fleet-scan.timer" ;;
+  "enabled inactive") scan_timer_restore="systemctl --user enable agent-fleet-scan.timer" ;;
+  "disabled active") scan_timer_restore="systemctl --user start agent-fleet-scan.timer" ;;
+  "disabled inactive") scan_timer_restore="true" ;;
+  *) echo "could not read agent-fleet-scan.timer state: ${scan_timer_state}" >&2; exit 1 ;;
+esac
+
 echo "staging to ${HOST}"
 tar -C "$SRC" -cf - "${files[@]}" | ssh "$HOST" "cat > /tmp/fleet-deploy.tar"
 
@@ -144,14 +159,17 @@ ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fle
 
 # Keep the host timer and the deployed scanner in lockstep.  The unit runs the
 # scanner on the host from the controller directory against host-owned Beads
-# state. Enabled last: image and broker exist.
+# state. Restored last, to its pre-deploy state: image and broker exist.
 scp "$SRC/agent-fleet-scan.service" "$HOST:/tmp/agent-fleet-scan.service"
 scp "$SRC/agent-fleet-scan.timer" "$HOST:/tmp/agent-fleet-scan.timer"
 ssh "$HOST" "install -m 0644 /tmp/agent-fleet-scan.service \$HOME/.config/systemd/user/agent-fleet-scan.service \
   && install -m 0644 /tmp/agent-fleet-scan.timer \$HOME/.config/systemd/user/agent-fleet-scan.timer \
   && rm -f /tmp/agent-fleet-scan.service /tmp/agent-fleet-scan.timer \
   && systemctl --user daemon-reload \
-  && systemctl --user enable --now agent-fleet-scan.timer"
+  && ${scan_timer_restore}"
+if [ "$scan_timer_state" != new ] && [ "${scan_timer_state#* }" = inactive ]; then
+  echo "scan timer was stopped before this deploy; left stopped" >&2
+fi
 scp "$SRC/agent-fleet-watchdog.service" "$HOST:/tmp/agent-fleet-watchdog.service"
 scp "$SRC/agent-fleet-watchdog.timer" "$HOST:/tmp/agent-fleet-watchdog.timer"
 ssh "$HOST" "install -m 0644 /tmp/agent-fleet-watchdog.service \$HOME/.config/systemd/user/agent-fleet-watchdog.service \
