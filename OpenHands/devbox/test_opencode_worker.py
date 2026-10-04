@@ -251,6 +251,16 @@ class MessengerTests(unittest.TestCase):
         self.assertTrue(all(event["messageId"] == "msg_1" for event in first))
         self.assertTrue(first[0]["timestamp"].startswith("2026-10-04T"))
 
+    def test_message_errors_report_the_named_error_message(self):
+        messages = [
+            {"info": {"role": "user", "id": "msg_1"}, "parts": []},
+            {"info": {"role": "assistant", "id": "msg_2", "parentID": "msg_1", "time": {"created": 1791126830000},
+                      "error": {"name": "APIError", "data": {"message": "rate limited"}}}, "parts": []},
+        ]
+        with patch.object(opencode_worker, "_request", return_value=messages):
+            events = opencode_worker.fetch_events(WORKER)
+        self.assertEqual([event["error"] for event in events if event["type"] == "error"], ["rate limited"])
+
     def test_messenger_polls_opencode_ticket_workers_through_opencode(self):
         with patch.object(opencode_worker, "fetch_events", return_value=[{"id": "e"}]) as fetch:
             self.assertEqual(worker_events.fetch_events(WORKER, None), [{"id": "e"}])

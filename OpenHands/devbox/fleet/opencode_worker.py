@@ -28,7 +28,7 @@ from fleet.harness_contract import stable_event_id
 from fleet.opencode_config import local_model_config
 from fleet.opencode_docker import start_opencode_worker
 from fleet.opencode_attribution import created_epoch_ms
-from fleet.opencode_harness import child_part_activity, part_activity, task_child_session
+from fleet.opencode_harness import child_part_activity, error_message, part_activity, task_child_session
 from fleet.opencode_identifier import OpenCodeIdentifier
 
 MODEL = os.environ.get("FLEET_OPENCODE_MODEL", "nemotron-lightning:128k")
@@ -249,7 +249,7 @@ def fetch_events(worker: isolation.Worker, timeout: float = 4) -> list[dict]:
                     tasks.append((prompt_id, str(part["callID"]), child))
                 found.append(part_activity(part, prompt_id, {"childSessionId": child} if child else None))
         if info.get("error"):
-            error = json.dumps(info["error"], default=str)[:2000]
+            error = (error_message(info["error"]) or json.dumps(info["error"], default=str))[:2000]
             found.append(("error:" + str(info.get("id")), {"type": "error", "error": error,
                                                          "messageId": prompt_id}))
         events.extend(_stamped(found, prompt_id, info))
