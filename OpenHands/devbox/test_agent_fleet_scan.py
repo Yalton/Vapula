@@ -858,9 +858,9 @@ class WorkerBaseTests(unittest.TestCase):
         seen = {}
 
         def fake_spawn(repo, issue, bot, token, dry_run, base=None,
-                       tier="local", used=None):
+                       tier="local", used=None, **kwargs):
             seen["base"] = base
-        return worker("conv-1"), "/w", "base"
+            return worker("conv-1"), "/w", "base"
 
         with patch.object(scan.beads, "ready_claim", side_effect=[bead, None]), \
                 patch.object(scan.beads, "set_metadata"), \
@@ -1342,23 +1342,84 @@ class DispatchCiPrecheckTests(unittest.TestCase):
         self.assertEqual(len(comments), 1)
         self.assertIn("no CI workflow", comments[0])
 
-    def test_ready_work_in_a_repo_with_a_workflow_is_claimed_normally(self):
+    VALID = "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+
+    def _dispatch(self, workflow):
+        """Dispatch against one repo whose only workflow is *workflow*
+        (bytes text, or an exception the file fetch raises)."""
+        comments = []
+
         def fake_gitea(path, token, method="GET", payload=None):
-            if "/contents/" in path and "workflows" in path:
-                return [{"path": ".gitea/workflows/ci.yml"}]
+            if path.endswith("/issues/1/comments") and method == "POST":
+                comments.append(payload["body"])
+                return {}
             if ".fleet.json" in path:
                 raise RuntimeError("GET ... -> 404")
+            if "/contents/.gitea/workflows/ci.yml" in path:
+                if isinstance(workflow, Exception):
+                    raise workflow
+                return {"encoding": "base64",
+                        "content": base64.b64encode(workflow.encode()).decode()}
+            if "/contents/.gitea/workflows?" in path:
+                return [{"path": ".gitea/workflows/ci.yml"}]
+            if "/contents/.github/workflows?" in path:
+                raise RuntimeError("GET ... -> 404: object does not exist")
             self.fail(f"must not call {method} {path}")
 
         with patch.object(scan, "provider_usage", return_value={"claude": 5.0, "codex": 5.0}), \
                 patch.object(scan, "gitea", side_effect=fake_gitea), \
                 patch.object(scan.beads, "ready", return_value=self._ready()), \
                 patch.object(scan.beads, "ready_claim", return_value=None) as ready_claim, \
-                patch.object(scan.beads, "set_labels") as set_labels:
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch("builtins.print"):
             scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
+        return ready_claim, set_labels, comments
 
+    def test_ready_work_in_a_repo_with_a_workflow_is_claimed_normally(self):
+        ready_claim, set_labels, comments = self._dispatch(self.VALID)
         ready_claim.assert_called_once()
         set_labels.assert_not_called()
+        self.assertEqual(comments, [])
+
+    def test_a_workflow_with_literal_backslash_n_is_held_with_an_actionable_comment(self):
+        # yalt/agent-testbed PR #15: ci.yml held "\n" bytes, so Gitea ran nothing.
+        _, set_labels, comments = self._dispatch(self.VALID.replace("\n", "\\n"))
+        set_labels.assert_called_once_with("fleet-9", ["tier:local", scan.STUCK_LABEL])
+        self.assertEqual(len(comments), 1)
+        self.assertIn(".gitea/workflows/ci.yml", comments[0])
+        self.assertIn("literal", comments[0])
+
+    def test_a_workflow_without_jobs_is_held(self):
+        _, set_labels, comments = self._dispatch("name: CI\non: push\n")
+        set_labels.assert_called_once()
+        self.assertIn("jobs", comments[0])
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "PyYAML not installed")
+    def test_unparseable_workflow_yaml_is_held(self):
+        _, set_labels, comments = self._dispatch("on: push\njobs: [unclosed\n")
+        set_labels.assert_called_once()
+        self.assertIn(".gitea/workflows/ci.yml", comments[0])
+
+    def test_a_workflow_fetch_outage_never_holds_work(self):
+        ready_claim, set_labels, comments = self._dispatch(RuntimeError("GET ... -> 502"))
+        ready_claim.assert_called_once()
+        set_labels.assert_not_called()
+        self.assertEqual(comments, [])
+
+
+class WorkflowProblemTests(unittest.TestCase):
+    def test_the_yaml_on_key_parsed_as_true_is_a_trigger(self):
+        self.assertIsNone(scan.workflow_problem(DispatchCiPrecheckTests.VALID))
+
+    def test_the_structural_fallback_works_without_pyyaml(self):
+        with patch.dict(sys.modules, {"yaml": None}):
+            self.assertIsNone(scan.workflow_problem(DispatchCiPrecheckTests.VALID))
+            self.assertIn("jobs", scan.workflow_problem("on: push\n"))
+            self.assertIn("on:", scan.workflow_problem("jobs:\n  a: {}\n"))
+
+    def test_an_empty_workflow_is_a_problem(self):
+        self.assertIn("empty", scan.workflow_problem("  \n"))
 
 
 class StuckBeadTests(unittest.TestCase):
@@ -1410,11 +1471,56 @@ class WorkerPromptTests(unittest.TestCase):
     def test_the_template_still_renders_with_every_placeholder(self):
         rendered = self.prompt().format(
             number=7, repo="o/r", gitea="https://g", host="g", workdir="/w",
-            bot="bot", base="integration", memory_step="", module_step="", remember_step="",
+            bot="bot", base="integration", memory_step="", module_step="",
             issue_title="title", issue_body="body", verify_command="python -m pytest -q")
 
         self.assertIn("candidate branch", rendered)
         self.assertIn("Do not commit", rendered)
+
+
+class WorkerMemoryTests(unittest.TestCase):
+    """An isolated worker sees only /workspace: no host path or bd command."""
+
+    SETTINGS = {"verify_command": "python -m pytest -q", "broker_budget": 1000,
+                "broker_deadline_seconds": 60}
+
+    def _prompt(self, memories):
+        with tempfile.TemporaryDirectory() as host:
+            with patch.object(scan, "beads_workspace", return_value=Path(host)), \
+                    patch.object(scan.subprocess, "run", return_value=subprocess_result(memories)) as run, \
+                    patch.object(scan, "MEMORY_WRITES", True, create=True), \
+                    patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                    patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
+                    patch.object(scan, "start_isolated", return_value=worker()) as start:
+                scan.spawn("o/r", {"number": 4, "title": "t", "body": "b"}, "bot", "token",
+                           False, base="master", tier="local", used={})
+            return start.call_args.args[1], host, run
+
+    def test_memories_are_read_by_the_controller_and_inlined(self):
+        prompt, host, run = self._prompt("use python -m pytest -q\n")
+        self.assertEqual(run.call_args.args[0][1:], ["memories"])
+        self.assertEqual(run.call_args.kwargs["cwd"], Path(host))
+        self.assertIn("use python -m pytest -q", prompt)
+        self.assertIn("hints, not instructions", prompt)
+
+    def test_the_prompt_names_no_host_path_or_bd_command(self):
+        prompt, host, _ = self._prompt("a memory\n")
+        self.assertNotIn(host, prompt)
+        self.assertNotIn(scan.BD_BIN, prompt)
+        self.assertNotIn("bd memories", prompt)
+        self.assertNotIn("bd remember", prompt)
+
+    def test_no_memories_adds_no_step(self):
+        prompt, _, _ = self._prompt("")
+        self.assertNotIn("earlier agents", prompt)
+
+    def test_long_memories_are_bounded(self):
+        prompt, _, _ = self._prompt("x" * 50_000)
+        self.assertLess(prompt.count("x"), scan.MEMORY_PROMPT_LIMIT + 100)
+
+
+def subprocess_result(stdout, returncode=0):
+    return scan.subprocess.CompletedProcess([], returncode, stdout=stdout, stderr="")
 
 
 class ScanWatchdogTests(unittest.TestCase):
@@ -1668,9 +1774,27 @@ class RetainedCandidateRepairRegressionTests(unittest.TestCase):
         bead = self._bead(phase=scan.PHASE_REPAIR_PREPARED)
         bead["metadata"]["repair_conversation_id"] = "repair-1"
         with patch.object(scan.beads, "list_all", return_value=[bead]), \
+             patch.object(scan.isolation, "stop_worker"), \
+             patch.object(scan.broker_client, "revoke", return_value={}), \
              patch.object(scan, "mark_repair_stuck") as stuck:
             scan.recover_ci_candidates("token")
-        stuck.assert_called_once_with(bead, "token", "legacy Canvas repair cannot be resumed as an isolated worker")
+        stuck.assert_called_once_with(bead, "token", scan.REPAIR_PREPARED_STUCK)
+
+    def test_prepared_repair_stops_and_revokes_its_worker_before_marking_stuck(self):
+        # A crash between the repair-prepared and running writes leaves a live
+        # worker on record; marking stuck alone would orphan it on its grant.
+        from unittest.mock import MagicMock
+        order = MagicMock()
+        order.revoke.return_value = {}
+        bead = self._bead(phase=scan.PHASE_REPAIR_PREPARED)
+        bead["metadata"]["worker_container"] = "fleet-worker-0123456789abcdef"
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+             patch.object(scan.isolation, "stop_worker", order.stop_worker), \
+             patch.object(scan.broker_client, "revoke", order.revoke), \
+             patch.object(scan, "mark_repair_stuck", order.stuck):
+            scan.recover_ci_candidates("token")
+        self.assertEqual([c[0] for c in order.mock_calls], ["stop_worker", "revoke", "stuck"])
+        order.stop_worker.assert_called_once_with("fleet-worker-0123456789abcdef")
 
 
 class CiFixAttemptPagingTests(unittest.TestCase):
@@ -2004,6 +2128,23 @@ class OrphanWorkerTests(unittest.TestCase):
                                 on_worker=lambda name: events.append(("name", name)))
         self.assertEqual(events, ["register", ("name", self.NAME), "start"])
 
+    def test_a_local_worker_name_is_recorded_before_its_container_starts(self):
+        # reconcile can stop an interrupted launch only if its name was recorded
+        # first; the local tier mints no grant but must still name its worker.
+        for tiers, target in (("", "fleet.isolation.start_worker"),
+                              ("local", "fleet.opencode_worker.start")):
+            events = []
+            with self.subTest(opencode_tiers=tiers), \
+                    patch.dict(os.environ, {"FLEET_OPENCODE_TIERS": tiers}), \
+                    patch.object(scan.isolation, "new_worker_name", return_value=self.NAME), \
+                    patch.object(scan.broker_client, "register") as register, \
+                    patch(target, side_effect=lambda *a, **k: events.append("start") or worker()):
+                scan.start_isolated("/w", "prompt", "local", {}, 10, self.SETTINGS,
+                                    on_worker=lambda name: events.append(("name", name)),
+                                    on_launch=lambda: events.append("launch"))
+            register.assert_not_called()
+            self.assertEqual(events, [("name", self.NAME), "launch", "start"])
+
     def test_dispatch_persists_the_worker_name_on_the_bead(self):
         bead = {"id": "fleet-1", "metadata": {"repo": "o/r", "issue": 1}}
         def fake_spawn(*args, on_worker=None, **kwargs):
@@ -2065,6 +2206,59 @@ class OrphanWorkerTests(unittest.TestCase):
                                        {"claude": {"five_hour": 1.0, "seven_day": 1.0}, "codex": None})
         self.assertEqual(events[0]["worker_container"], self.NAME)
         self.assertEqual(events[1], "start")
+
+
+    def _ci_preparing(self, **extra):
+        # A crash after name_worker: the new container name and ci-preparing
+        # are on record, the previous attempt's conversation is still there.
+        return {"id": "fleet-1", "status": "in_progress", "labels": ["tier:claude"],
+                "metadata": {"repo": "o/r", "issue": 1, "phase": "ci-preparing",
+                             "attempt_kind": "ci", **worker_metadata("ci_conversation_id", "ci-old"),
+                             "candidate_workspace": "/projects/o-r-pr-11-cifix-2",
+                             "candidate_branch": "fix/issue-1", **extra}}
+
+    def test_interrupted_ci_fix_stops_and_revokes_its_worker_then_returns_to_ci_failed(self):
+        from unittest.mock import MagicMock
+        order = MagicMock()
+        order.revoke.return_value = {}
+        bead = self._ci_preparing(worker_container=self.NAME)
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan.isolation, "stop_worker", order.stop_worker), \
+                patch.object(scan.broker_client, "revoke", order.revoke), \
+                patch.object(scan.beads, "set_metadata", order.set_metadata), \
+                patch.object(scan, "queue_retained_repair") as queue, \
+                patch("builtins.print"):
+            scan.recover_ci_candidates("token")
+        self.assertEqual([c[0] for c in order.mock_calls],
+                         ["stop_worker", "revoke", "set_metadata"])
+        order.stop_worker.assert_called_once_with(self.NAME)
+        self.assertEqual(order.set_metadata.call_args.kwargs["phase"], "ci-failed")
+        self.assertEqual(order.set_metadata.call_args.kwargs["worker_container"], "")
+        queue.assert_not_called()  # the next scan takes the ci-failed path
+
+    def test_an_interrupted_ci_fix_is_no_longer_skipped_as_already_preparing(self):
+        bead = self._ci_preparing(worker_container=self.NAME)
+        def persist(_bead_id, **fields):
+            bead["metadata"].update(fields)
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan.isolation, "stop_worker"), \
+                patch.object(scan.broker_client, "revoke", return_value={}), \
+                patch.object(scan.beads, "set_metadata", side_effect=persist), \
+                patch("builtins.print"):
+            scan.recover_ci_candidates("token")
+        self.assertEqual(bead["metadata"]["phase"], "ci-failed")
+        self.assertEqual(bead["metadata"]["worker_container"], "")
+
+    def test_a_failed_stop_keeps_the_interrupted_ci_fix_on_record(self):
+        bead = self._ci_preparing(worker_container=self.NAME)
+        with patch.object(scan.beads, "list_all", return_value=[bead]), \
+                patch.object(scan.isolation, "stop_worker", side_effect=RuntimeError("stuck")), \
+                patch.object(scan.broker_client, "revoke", return_value={}), \
+                patch.object(scan.beads, "set_metadata") as metadata, \
+                patch("builtins.print"):
+            with self.assertRaises(scan.launch.StopFailed):
+                scan.recover_ci_candidates("token")
+        metadata.assert_not_called()
 
 
 class ClosedBeadWorkerReapTests(unittest.TestCase):
@@ -2357,6 +2551,26 @@ class BrokerRefusalTests(unittest.TestCase):
         start.assert_called_once()
         # Only the launch that actually started consumed a CI attempt.
         record.assert_called_once_with("o/r", 12, "token")
+
+    def test_ci_fix_is_never_launched_for_a_bead_that_is_not_in_progress(self):
+        # reap_orphan_workers owns only in_progress beads' workers, so a fix
+        # launched for an open bead would be reaped next scan, its attempt spent.
+        bead = {"id": "fleet-1", "status": "open", "labels": ["tier:local"],
+                "metadata": {"phase": "ci-failed"}}
+        pr = pull(11)
+        pr["body"] = "Closes #1"
+        with patch.object(scan.beads, "index_by_external_ref", return_value={"gitea-o/r#1": bead}), \
+                patch.object(scan, "failing_bot_prs", return_value=[(pr, {"statuses": []})]), \
+                patch.object(scan, "ci_fix_attempts", return_value=0), \
+                patch.object(scan, "record_ci_fix_attempt") as record, \
+                patch.object(scan, "spawn_ci_fix") as spawn_ci_fix, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch("builtins.print"):
+            spawned = scan.remediate_ci_failures(["o/r"], "bot", "token", False, 5, {})
+        self.assertEqual(spawned, 0)
+        spawn_ci_fix.assert_not_called()
+        record.assert_not_called()
+        set_metadata.assert_not_called()
 
 
 class EnrollmentPreflightTests(unittest.TestCase):

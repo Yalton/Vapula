@@ -10,6 +10,7 @@ import json
 import os
 import secrets
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -43,8 +44,20 @@ PUSH_REJECTED = ("[rejected]", "non-fast-forward", "fetch first")
 RETRY_REQUESTED = "retry requested"
 # Verifier output meaning the agent's tests were not where the verify command looks.
 NO_TESTS_SIGNS = ("discovered zero tests", "Ran 0 tests", "NO TESTS RAN", "Start directory is not importable")
+# git stderr meaning the remote was unreachable or failing, not that the repository is wrong.
+GIT_NETWORK_SIGNS = ("Could not resolve host", "Failed to connect", "Connection refused", "Connection timed out",
+                     "Operation timed out", "Connection reset", "unable to access", "RPC failed",
+                     "early EOF", "returned error: 50", "remote end hung up")
 TERMINAL = {"FINISHED", "STOPPED", "PAUSED", "ERROR", "FAILED"}
 GONE = "GONE"  # the worker's API is unreachable and Docker no longer runs it
+# attempts.runtime for a worker from fleet.launch, by the worker's own runtime.
+# "opencode" already names Messenger's in-process runtime, hence "opencode-worker".
+ATTEMPT_RUNTIMES = {isolation.AGENT_SERVER: "openhands", isolation.OPENCODE: "opencode-worker",
+                    isolation.CLAUDE_CODE: "claude-code"}
+WORKER_RUNTIMES = {name: runtime for runtime, name in ATTEMPT_RUNTIMES.items()}
+CLAUDE_QUEUED = "message queued: Claude takes it when its current turn ends"
+CLAUDE_FOLLOW_UP = ("The owner sent these messages while you worked (newest last). "
+                    "Apply them to the same task, then finish as before:\n")
 
 
 def extract_assumptions(workspace):
@@ -192,7 +205,11 @@ class Engine:
         self.lock = threading.RLock()
         self.wake = wake  # an Event-like with set(); wakes the engine loop early
         self._failures = {}  # thread id -> (consecutive raising steps, first failure time)
+        self._launch_failures = {}  # thread id -> (consecutive failed launches, first failure time)
         self._unmergeable = {}  # thread id -> (head sha, first seen unmergeable)
+        # container -> broker token of a live Claude Code attempt, for its resumed
+        # turns. Memory only: after a restart queued messages become a follow-up task.
+        self._grants = {}
 
     def _clean(self, exc, limit=500):
         """Error text safe to store or log: the Gitea token never leaves the engine."""
@@ -225,6 +242,23 @@ class Engine:
             return exc.status in (0, 429) or exc.status >= 500
         return isinstance(exc, OSError)
 
+    @staticmethod
+    def _network(exc):
+        """Errors that say Gitea or the network is away; narrower than _transient.
+
+        A worker-owned file the controller cannot read is an OSError too, but it
+        is the candidate's fault, so only connection errors and git's own
+        unreachable-remote messages count.
+        """
+        if isinstance(exc, GiteaError):
+            return exc.status in (0, 429) or exc.status >= 500
+        if isinstance(exc, subprocess.CalledProcessError):
+            text = f"{exc.stderr or ''}{exc.output or ''}"
+            if isinstance(text, bytes):
+                text = text.decode(errors="replace")
+            return any(sign in text for sign in GIT_NETWORK_SIGNS)
+        return isinstance(exc, (ConnectionError, TimeoutError, socket.gaierror))
+
     def _step_failed(self, thread, exc):
         """Record one raising step; give the thread up after too many in a row."""
         detail = self._clean(exc)
@@ -233,8 +267,10 @@ class Engine:
         if current is None or current["state"] != thread["state"]:
             self._failures.pop(thread["id"], None)  # it moved on before failing
             return
-        if thread["state"] in {"queued", "awaiting-ci"} and self._transient(exc):
+        if (thread["state"] in {"queued", "awaiting-ci"} and self._transient(exc)
+                or thread["state"] == "publishing" and self._network(exc)):
             # A network blip or Gitea restart: note it, but never count toward giving up.
+            # A publishing thread keeps the agent's work until Gitea is back.
             self.store.set_state(thread["id"], thread["state"], detail)
             return
         count, first_at = self._failures.get(thread["id"], (0, self.clock()))
@@ -386,6 +422,8 @@ class Engine:
                                             bead_seq=n, runtime="opencode" if use_opencode else "openhands")
         self.store.set_state(thread["id"], "starting")
         name = isolation.new_direct_name()
+        # Recorded before Docker can run it: the reaper stops only containers this store knows.
+        self.store.update_attempt(attempt_id, container=name)
         try:
             _, starting_sha = recovery.prepare(workdir, clone, branch, token=self.token, source=source)
             self.store.update_attempt(attempt_id, starting_sha=starting_sha)
@@ -394,8 +432,7 @@ class Engine:
             if bead is None:
                 prompt = direct_prompt(repo=repo, instruction=thread["instruction"], follow_ups=follow_ups,
                                        verify_command=settings["verify_command"], new_repo=created,
-                                       existing_work=created and (thread["followups"] > 0 or
-                                                                  self.store.has_pushed_attempt(thread["id"])),
+                                       existing_work=self._existing_work(thread),
                                        previous_failure=previous_failure)
             else:
                 prompt = bead_prompt(repo=repo, task_line=thread["instruction"].splitlines()[0],
@@ -404,15 +441,21 @@ class Engine:
                                      verify_command=settings["verify_command"], new_repo=created,
                                      follow_ups=follow_ups, previous_failure=previous_failure)
             if use_opencode:
-                self.store.update_attempt(attempt_id, container=name)
                 worker = self.opencode_runtime.launch(str(workdir), name)
                 self.store.update_attempt(attempt_id, endpoint=worker.endpoint,
                                           key=worker.key, conversation=worker.conversation, stage="launched")
                 self.opencode_runtime.start_turn(self.store.attempt(attempt_id), prompt)
             else:
-                worker, _ = launch.start(str(workdir), prompt, provider, used=None,
-                                         max_iterations=MAX_ITERATIONS, settings=settings, name=name,
-                                         on_worker=lambda n: self.store.update_attempt(attempt_id, container=n))
+                claude_state = None
+                if provider == "claude" and launch.claude_code_direct():
+                    from fleet import claude_worker
+                    claude_state = claude_worker.ensure_state_dir(claude_worker.state_dir(workdir))
+                worker, token = launch.start(str(workdir), prompt, provider, used=None,
+                                             max_iterations=MAX_ITERATIONS, settings=settings, name=name,
+                                             on_worker=lambda n: self.store.update_attempt(attempt_id, container=n),
+                                             claude_state=claude_state)
+                if worker.runtime == isolation.CLAUDE_CODE and token:
+                    self._grants[worker.container] = token
         except Exception as exc:  # noqa: BLE001 - hand the thread back to the queue
             cleanup = ""
             try:
@@ -425,15 +468,33 @@ class Engine:
             # Finished, with the name kept: the next tick waits for it and the reaper stops it.
             self.store.update_attempt(attempt_id, status="launch-failed", container=name,
                                       detail=self._clean(exc) + cleanup, finished_at=now())
-            self.store.set_state(thread["id"], "queued",
-                                 f"launch failed: {self._clean(exc, 300)}{cleanup}")
+            reason = f"launch failed: {self._clean(exc, 300)}{cleanup}"
+            # step() never sees this failure, so count it here: a launch that
+            # always fails (bad clone, broken image) must not relaunch forever.
+            count, first_at = self._launch_failures.get(thread["id"], (0, self.clock()))
+            count += 1
+            if count >= MAX_STEP_FAILURES and self.clock() - first_at >= GIVE_UP_AFTER_SECONDS:
+                self._launch_failures.pop(thread["id"], None)
+                self.store.set_state(thread["id"], "stalled", f"gave up after {count} failed launches; {reason}")
+                return
+            self._launch_failures[thread["id"]] = (count, first_at)
+            self.store.set_state(thread["id"], "queued", reason)
             return
+        self._launch_failures.pop(thread["id"], None)
         for message in pending:
             self.store.mark_delivered(message["id"], attempt_id)
         if not use_opencode:
             self.store.update_attempt(attempt_id, container=worker.container, endpoint=worker.endpoint,
-                                      key=worker.key, conversation=worker.conversation, stage="launched")
+                                      key=worker.key, conversation=worker.conversation, stage="launched",
+                                      runtime=ATTEMPT_RUNTIMES.get(worker.runtime, "openhands"))
         self.store.set_state(thread["id"], "running")
+
+    def _existing_work(self, thread):
+        """True for a created repository whose main holds more than its initial commit:
+        earlier work of this thread, or whatever moved main and refused its push."""
+        tid = thread["id"]
+        return bool(thread["repo_created"]) and (thread["followups"] > 0 or self.store.has_pushed_attempt(tid)
+                                                 or self.store.has_rejected_push(tid))
 
     def _delivered(self, thread):
         """Messages already given to earlier attempts; a follow-up repeats them."""
@@ -441,13 +502,29 @@ class Engine:
 
     def worker(self, attempt):
         return isolation.Worker(attempt["container"], attempt["endpoint"], attempt["key"],
-                                attempt["conversation"])
+                                attempt["conversation"],
+                                WORKER_RUNTIMES.get(attempt.get("runtime"), isolation.AGENT_SERVER))
 
     def _stop_attempt(self, attempt):
         if attempt["runtime"] == "opencode":
             self.opencode_runtime.stop(attempt)
         else:
             launch.stop_and_revoke(attempt["container"])
+        self._grants.pop(attempt["container"], None)
+        if attempt["runtime"] == "claude-code":
+            self._drop_claude_state(attempt)
+
+    def _drop_claude_state(self, attempt):
+        """Remove a stopped Claude Code attempt's session directory; never blocks the thread."""
+        from fleet import claude_worker
+        state = claude_worker.state_dir(attempt["workspace"])
+        try:
+            if os.path.lexists(state):
+                if state.is_dir() and not state.is_symlink():
+                    isolation.reclaim_candidate(state)  # worker-written, possibly mode 0600
+                _remove_tree(state)
+        except Exception as exc:  # noqa: BLE001
+            print(f"messenger: could not remove {state}: {self._clean(exc)}", file=sys.stderr)
 
     # Beaded threads: queued -> planning -> queued at bead 1
     def thread_repo(self, thread):
@@ -496,7 +573,7 @@ class Engine:
         attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), planner, bead_seq=0)
         self.store.set_state(thread["id"], "planning")
         name = isolation.new_direct_name()
-        created = bool(thread["repo_created"])
+        self.store.update_attempt(attempt_id, container=name)  # before Docker can run it, as in _launch
         try:
             recovery.prepare(workdir, str(self.thread_repo(thread)), branch, token=self.token, source=sha)
             self.store.update_attempt(attempt_id, starting_sha=sha)
@@ -505,8 +582,7 @@ class Engine:
                 repo=thread["repo"], instruction=thread["instruction"],
                 follow_ups=[m["text"] for m in self._delivered(thread)] +
                            [m["text"] for m in self.store.pending_messages(thread["id"])],
-                existing_work=created and (thread["followups"] > 0 or
-                                           self.store.has_pushed_attempt(thread["id"])))
+                existing_work=self._existing_work(thread))
             budget = min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), PLANNER_BUDGET)
             worker, _ = launch.start(str(workdir), prompt, planner, used=None, max_iterations=MAX_ITERATIONS,
                                      settings=dict(settings, broker_budget=budget), name=name,
@@ -525,7 +601,7 @@ class Engine:
             return
         self.store.update_attempt(attempt_id, container=worker.container, endpoint=worker.endpoint,
                                   key=worker.key, conversation=worker.conversation, stage="launched",
-                                  starting_sha=sha)
+                                  starting_sha=sha, runtime=ATTEMPT_RUNTIMES.get(worker.runtime, "openhands"))
 
     def _on_planning(self, thread):
         attempt = self.store.current_attempt(thread["id"])
@@ -600,7 +676,11 @@ class Engine:
         Only an unreachable API with Docker reporting the container exited or
         missing means "gone" (a host or messenger restart): its checkout is
         finalized like a finished one. A status the API reports is believed.
+        OpenCode and Claude Code workers report through fleet's own readers,
+        which never need agent-server.
         """
+        if worker.runtime != isolation.AGENT_SERVER:
+            return isolation.terminal_status(worker)
         try:
             status = isolation.worker_status(worker).upper()
         except (OSError, RuntimeError):
@@ -610,13 +690,19 @@ class Engine:
 
     def _deliver_pending(self, thread, attempt):
         """Send the owner's queued messages to the live worker, oldest first."""
+        if attempt["runtime"] == "claude-code":
+            # Headless Claude Code takes no input mid-turn: say so, and resume later.
+            if self.store.pending_messages(thread["id"]):
+                self._wait(thread, CLAUDE_QUEUED)
+            return True
         for message in self.store.pending_messages(thread["id"]):
             try:
                 if attempt["runtime"] == "opencode":
                     if not self.opencode_runtime.steer(attempt, message["id"], message["text"]):
                         return True  # The finished turn leaves this for a follow-up.
                 else:
-                    worker_events.send_message(self.worker(attempt), message["text"])
+                    worker_events.send_message(self.worker(attempt), message["text"],
+                                               provider=attempt["provider"])
             except Exception as exc:  # noqa: BLE001 - stays pending: next tick or a follow-up
                 print(f"messenger: {thread['id']} could not deliver a message: {self._clean(exc)}",
                       file=sys.stderr)
@@ -647,6 +733,8 @@ class Engine:
             return
         if attempt["runtime"] == "opencode" and not self._deliver_pending(thread, attempt):
             return  # An accepted turn still needs its durable delivery mark.
+        if status == "FINISHED" and attempt["runtime"] == "claude-code" and self._resume_claude(thread, attempt):
+            return
         if status != GONE and attempt["runtime"] != "opencode":
             self._cache_final_events(thread, attempt)
         # StopFailed propagates to step(): an unquiesced checkout is never imported.
@@ -656,6 +744,35 @@ class Engine:
         if status not in {"FINISHED", GONE}:
             return self._fail_attempt(thread, self.store.attempt(attempt["id"]), f"the agent ended {status}")
         self.store.set_state(thread["id"], "publishing")
+
+    def _resume_claude(self, thread, attempt):
+        """Run the owner's queued messages as the next turn of a finished Claude Code session.
+
+        A fresh container under the same name, grant and checkout resumes the
+        session from its controller-owned state directory. Without the grant
+        (a messenger restart) or on any failure, the finished turn is published
+        and the messages stay pending, becoming a follow-up task as before.
+        """
+        from fleet import claude_worker
+        pending = self.store.pending_messages(thread["id"])
+        token = self._grants.get(attempt["container"])
+        state = claude_worker.state_dir(attempt["workspace"])
+        if not pending or not token or state.is_symlink() or not state.is_dir():
+            return False
+        self._cache_final_events(thread, attempt)
+        text = CLAUDE_FOLLOW_UP + "\n".join(f"- {m['text']}" for m in pending)
+        try:
+            isolation.stop_worker(attempt["container"])  # the grant stays: same worker, next turn
+            claude_worker.start(attempt["workspace"], text, name=attempt["container"], token=token,
+                                state=state, resume=attempt["conversation"])
+        except Exception as exc:  # noqa: BLE001 - publish the finished turn instead
+            print(f"messenger: {thread['id']} could not resume Claude Code: {self._clean(exc)}",
+                  file=sys.stderr)
+            return False
+        for message in pending:
+            self.store.mark_delivered(message["id"], attempt["id"])
+        self.store.set_state(thread["id"], "running", "")
+        return True
 
     # publishing -> awaiting-ci (resumable by stage)
     def _on_publishing(self, thread):
@@ -679,6 +796,8 @@ class Engine:
                     candidate = recovery.inspect_trusted(candidate.workspace)
                 rejected = bool(candidate and candidate.changed and recovery.publication_rejected(candidate))
             except Exception as exc:  # noqa: BLE001 - an unimportable candidate is a failed attempt
+                if self._network(exc):
+                    raise  # the clone from Gitea failed: step() keeps the thread waiting
                 return self._fail_attempt(thread, attempt,
                                           f"the candidate could not be imported: {self._clean(exc, 300)}")
             if not candidate or not candidate.changed:
@@ -712,7 +831,7 @@ class Engine:
                 if thread["repo_created"] and any(word in text for word in PUSH_REJECTED):
                     reason = ("main changed while the agent worked; "
                               "retry to start again from the current main")
-                    self.store.update_attempt(attempt["id"], detail=reason)
+                    self.store.update_attempt(attempt["id"], stage="push-rejected", detail=reason)
                     self.store.set_state(thread["id"], "stalled", reason)
                     return
                 raise
@@ -947,6 +1066,7 @@ class Engine:
 
     def _requeue_stalled(self, thread, reason):
         """Requeue a stalled thread; one that already has a PR gets a fresh branch."""
+        self._launch_failures.pop(thread["id"], None)  # the owner asked: launches start counting afresh
         if self.beaded(thread):
             beads = self.store.plan(thread["id"], thread["followups"])
             n = thread["bead_seq"]
@@ -1003,15 +1123,21 @@ class Engine:
                     self._on_planning(thread)
 
     def reap_orphans(self):
+        """Stop running workers whose attempt this store finished, interrupted or abandoned.
+
+        Every name is recorded before its container can start, so a worker this
+        controller lost track of is still among them. A fleet-direct container
+        this store never named belongs to another controller (or predates
+        recording) and is left alone: Docker is shared.
+        """
         try:
             from fleet import opencode_docker
             for name in opencode_docker.reconcile_unconfirmed():
                 print(f"messenger: confirmed removal of uncertain OpenCode worker {name}", file=sys.stderr)
         except Exception as exc:  # noqa: BLE001 - try again next minute
             print(f"messenger: could not reconcile uncertain OpenCode workers ({exc})", file=sys.stderr)
-        owned = self.store.live_containers()
         stopped = []
-        for name in sorted(isolation.running_containers("fleet-direct-") - owned):
+        for name in sorted(isolation.running_containers("fleet-direct-") & self.store.finished_containers()):
             try:
                 launch.stop_and_revoke(name)
                 stopped.append(name)

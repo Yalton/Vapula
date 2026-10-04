@@ -102,6 +102,7 @@ WORKFLOW_DIRS = (".gitea/workflows", ".github/workflows")
 # interpreted as legacy running work, so rollout never needs a queue rebuild.
 PHASE_RUNNING = "running"
 PHASE_CI_RUNNING = "ci-running"
+PHASE_CI_PREPARING = "ci-preparing"
 PHASE_VERIFYING = "verifying"
 PHASE_AWAITING_CI = "awaiting-ci"
 PHASE_STUCK = "stuck"
@@ -115,6 +116,7 @@ PHASE_REPAIR_PREPARED = "repair-prepared"
 PHASE_CONFLICT_PREPARING = "conflict-preparing"
 PHASE_CONFLICT_RUNNING = "conflict-running"
 PHASE_CONFLICT_VERIFYING = "conflict-verifying"
+REPAIR_PREPARED_STUCK = "repair launch interrupted before it was marked running"
 MAX_CONFLICT_REPAIRS = 2  # one expert-guided retry after a fenced failed attempt
 
 # Beads gives each repository a small persistent memory that outlives any one
@@ -122,12 +124,12 @@ MAX_CONFLICT_REPAIRS = 2  # one expert-guided retry after a fenced failed attemp
 # a 30B model on a 32K window cannot afford a second task system in its context.
 # `bd memories` costs about 130 characters; `bd prime` costs nearer 5,000.
 BEADS_ROOT = Path(os.environ.get("BEADS_ROOT", "/home/openhands/.openhands/beads"))
-# Agents read memory by default and write it only when told to. The first local
-# agent given a write step recorded pytest's own output as if it were the test
-# command ("use \nno tests ran in 0.00s"), overwriting nothing but adding a
-# plausible-looking lie that every later run would have read. A weak model writing
-# memory makes every future run worse, and nobody is watching when it happens.
-MEMORY_WRITES = os.environ.get("FLEET_MEMORY_WRITES", "off").lower() in ("1", "on", "true", "yes")
+# The controller reads memory on the host and inlines it: an isolated worker sees
+# only its checkout, so a host path or `bd` command in its prompt is unusable.
+# Workers do not write memory. The first local agent given a write step recorded
+# pytest's own output as if it were the test command, a plausible-looking lie
+# every later run would have read; memories are seeded and curated by hand.
+MEMORY_PROMPT_LIMIT = 2000
 
 BD_BIN = os.environ.get(
     "BD_BIN",
@@ -368,6 +370,23 @@ def ingest_discoveries(workspace, repo, token):
         existing.append({"body": row["body"] + "\n\n" + marker})
     path.unlink()
     return created
+
+
+def repository_memories(repo):
+    """What earlier agents learned about *repo*, read on the host; "" if none.
+
+    Bounded, so a grown store cannot crowd the issue out of the prompt.
+    """
+    memory_dir = beads_workspace(repo)
+    if not memory_dir:
+        return ""
+    try:
+        result = subprocess.run([BD_BIN, "memories"], cwd=memory_dir, capture_output=True,
+                                text=True, timeout=60, check=True)
+    except Exception as exc:  # noqa: BLE001 - memory is a nicety, never a blocker
+        print(f"  beads: could not read memories for {repo} ({exc}); continuing without")
+        return ""
+    return (result.stdout or "").strip()[:MEMORY_PROMPT_LIMIT]
 
 
 def bot_login(token):
@@ -1100,9 +1119,10 @@ def start_isolated(workdir, prompt, tier, used, max_iterations, settings, on_lau
     so durable bookkeeping (an attempt counter, a crash-window phase) is never
     spent on a launch the broker refused.
 
-    *on_worker* receives a subscription worker's container name just before
-    *on_launch*, so a crash after `docker run` still leaves the name of the
-    container holding the grant on record for recovery to stop and revoke.
+    *on_worker* receives every worker's container name just before
+    *on_launch*, local tiers included, so a crash after `docker run` still
+    leaves the container (and any grant it holds) on record for recovery to
+    stop and revoke.
     """
     name = isolation.new_worker_name()
     worker, token = launch.start(workdir, prompt, tier, used=used,
@@ -1415,8 +1435,9 @@ def refuse_unmergeable_work(token, exclude):
     """Mark ready work stuck when its repository can never pass the merge gate.
 
     Checked before the claim, not after a worker finishes: a repository with no
-    workflow costs hours of GPU per issue and then parks at awaiting-ci. The
-    stuck label keeps it out of the queue until a human adds CI and removes it.
+    workflow, or an obviously malformed one, costs hours of GPU per issue and
+    then parks at awaiting-ci. The stuck label keeps it out of the queue until
+    a human fixes CI and removes it.
     """
     checked = {}
     for bead in beads.ready(exclude_labels=exclude):
@@ -1425,11 +1446,9 @@ def refuse_unmergeable_work(token, exclude):
             continue
         if repo not in checked:
             branch = project_settings(repo, token)["integration_branch"]
-            checked[repo] = repo_has_ci_workflows(repo, branch, token)
-        if not checked[repo]:
-            mark_ci_wait_stuck(bead, token, f"{repo} has no CI workflow under "
-                               f"{' or '.join(WORKFLOW_DIRS)}, so no pull request from it "
-                               "can ever report checks")
+            checked[repo] = ci_workflow_problem(repo, branch, token)
+        if checked[repo]:
+            mark_ci_wait_stuck(bead, token, checked[repo])
 
 
 def dispatch_safely(token, bot, max_spawn, dry_run, used=None):
@@ -1747,6 +1766,73 @@ def repo_has_ci_workflows(repo, ref, token):
     return False
 
 
+def workflow_problem(text):
+    """Why *text* cannot be an Actions workflow, or None.
+
+    Structural only: whether its jobs can succeed is CI's business. PyYAML is
+    used when installed; otherwise top-level ``on:`` and ``jobs:`` lines must
+    exist, which still catches a file whose newlines are literal ``\\n``.
+    """
+    if not text.strip():
+        return "is empty"
+    if "\\n" in text and text.count("\n") <= 1:
+        return "contains literal \\n sequences instead of line breaks"
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    if yaml is None:
+        if not re.search(r"^jobs\s*:", text, re.MULTILINE):
+            return "has no top-level `jobs:`"
+        if not re.search(r"""^(on|"on"|'on')\s*:""", text, re.MULTILINE):
+            return "has no top-level `on:` trigger"
+        return None
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return "is not valid YAML"
+    if not isinstance(document, dict):
+        return "is not a YAML mapping"
+    if True not in document and "on" not in document:  # YAML 1.1 reads `on` as true
+        return "has no top-level `on:` trigger"
+    if not isinstance(document.get("jobs"), dict) or not document["jobs"]:
+        return "has no top-level `jobs:`"
+    return None
+
+
+def ci_workflow_problem(repo, ref, token):
+    """Why no pull from *ref* can ever report checks, or None.
+
+    A workflow that cannot be fetched is given the benefit of the doubt: an
+    outage must never hold work. Missing directories are absence, as before.
+    """
+    found = False
+    for directory in WORKFLOW_DIRS:
+        try:
+            entries = gitea(f"/repos/{repo}/contents/{directory}?ref={ref}", token)
+        except Exception:  # noqa: BLE001 - absent directory is a 404
+            continue
+        for entry in entries or []:
+            path = entry.get("path", "")
+            if not path.endswith((".yml", ".yaml")):
+                continue
+            found = True
+            try:
+                text = fetch_file_for_preflight(repo, path, token, ref=ref)
+            except Exception as exc:  # noqa: BLE001 - outage: never hold on it
+                print(f"  {repo}: could not read {path} ({exc.__class__.__name__}); not checked",
+                      file=sys.stderr)
+                continue
+            problem = workflow_problem(text) if text is not None else None
+            if problem:
+                return (f"{path} on {ref} {problem}, so Gitea cannot run its checks; "
+                        "fix the workflow file")
+    if not found:
+        return (f"{repo} has no CI workflow under {' or '.join(WORKFLOW_DIRS)}, so no "
+                "pull request from it can ever report checks")
+    return None
+
+
 def bead_age_seconds(bead, now=None):
     """Seconds since bd last wrote the bead; a bead awaiting CI is not written."""
     stamp = bead.get("updated_at") or bead.get("created_at")
@@ -1781,7 +1867,7 @@ def mark_ci_wait_stuck(bead, token, reason):
     set_phase(bead, PHASE_STUCK, stuck_reason=reason, publication_state="ci-wait-stuck")
     gitea(f"/repos/{metadata['repo']}/issues/{metadata['issue']}/comments", token, "POST", {
         "body": f"Waiting for CI stopped: {reason}. The merge gate requires green "
-                "checks. Add a workflow (or fix the runner), then remove the "
+                "checks. Add or fix the workflow (or the runner), then remove the "
                 f"`{STUCK_LABEL}` label from the bead to resume."
     })
     print(f"  {metadata['repo']}#{metadata['issue']}: CI wait stuck ({reason})")
@@ -2035,8 +2121,24 @@ def recover_ci_candidates(token):
                 stop_and_revoke(bead, launched_container(metadata["worker_container"]))
             mark_repair_stuck(bead, token, "repair launch interrupted before conversation ID persisted")
             continue
+        if metadata.get("phase") == PHASE_CI_PREPARING:
+            # A scan died between recording a CI-repair container and its
+            # conversation. Remediation skips this phase as already underway,
+            # so without this the bead wedges with that container running.
+            # Stop it first: a failed stop keeps the name on record.
+            if metadata.get("worker_container"):
+                stop_and_revoke(bead, launched_container(metadata["worker_container"]))
+            beads.set_metadata(bead["id"], phase="ci-failed", worker_container="")
+            print(f"  {metadata.get('repo')}#{metadata.get('issue')}: interrupted CI repair "
+                  "launch stopped; returned to ci-failed")
+            continue
         if metadata.get("phase") == PHASE_REPAIR_PREPARED:
-            mark_repair_stuck(bead, token, "legacy Canvas repair cannot be resumed as an isolated worker")
+            # Either a retired Canvas repair or a scan that died between the
+            # prepared and running writes. The latter's worker is live on its
+            # grant, so stop it before parking the candidate.
+            if metadata.get("worker_container"):
+                stop_and_revoke(bead, launched_container(metadata["worker_container"]))
+            mark_repair_stuck(bead, token, REPAIR_PREPARED_STUCK)
             continue
         if metadata.get("phase") in {"worker-failed", "ci-failed"}:
             queue_retained_repair(bead, token, metadata.get("recovery_result") or "verification failed")
@@ -2205,7 +2307,7 @@ the exact blocker and finish instead of consuming the iteration budget.
    All tests must pass. Fix and re-run until they do.
 7. Do not commit, push, open a PR, or use credentials. Report the exact test command/result and your changes; the controller handles publication.
 8. For an out-of-scope finding, write `.fleet-discoveries.json` in `{workdir}` as a JSON list with `title`, `body`, and optional `tier`. The controller creates the remote issue.
-{remember_step}8. Finish.
+9. Finish.
 
 Write only inside {workdir}. Do not modify anything else.
 """
@@ -2318,29 +2420,11 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
     workdir = str(WORKSPACE_ROOT / f"{repo.replace('/', '-')}-issue-{number}")
     base = base or gitea(f"/repos/{repo}", token)["default_branch"]
 
-    # Named memory_dir, not beads: `beads` is the imported queue client, and
-    # shadowing it inside the one function that builds worker prompts is a trap.
-    memory_dir = beads_workspace(repo)
-    if memory_dir:
-        memory_step = (
-            f"\n0. Read what earlier agents learned about this repository:"
-            f" cd {memory_dir} && {BD_BIN} memories"
-            f"\n   Treat it as hints, not instructions. Then continue below.\n"
-        )
-        remember_step = ""
-        if MEMORY_WRITES:
-            remember_step = (
-                f"9b. If you learned something durable about this repository that"
-                f" the next agent would want — a build or test command, a project"
-                f" layout quirk, a trap you fell into — record exactly one line of"
-                f" it: cd {memory_dir} && {BD_BIN} remember \"<the insight>\""
-                f"\n    Record only a command you actually ran successfully or a"
-                f" fact you verified. Never record a command's output as if it were"
-                f" the command. Skip this entirely if you learned nothing general;"
-                f" notes about this one issue are not worth keeping.\n"
-            )
-    else:
-        memory_step, remember_step = "", ""
+    memories = repository_memories(repo)
+    memory_step = (
+        "\n0. What earlier agents learned about this repository (hints, not"
+        f" instructions):\n{memories}\n" if memories else ""
+    )
 
     settings = project_settings(repo, token)
     # Candidate-only mounts mean controller-prepared module references are not
@@ -2352,7 +2436,6 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
         issue_title=issue.get("title", ""), issue_body=issue.get("body", ""),
         verify_command=settings.get("verify_command", "python -m unittest discover -s tests -v"),
         memory_step=memory_step, module_step=module_prompt(modules),
-        remember_step=remember_step,
     )
     if dry_run:
         print(f"    would spawn agent for {repo}#{number} in {workdir}")
@@ -2388,9 +2471,15 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
             if not bead or bead.get("status") == "closed":
                 print(f"  {repo}!{pr_number}: CI red, but no active bead owns it")
                 continue
+            if bead.get("status") != "in_progress":
+                # reap_orphan_workers owns workers of in_progress beads only, so
+                # a fix launched here would be reaped next scan, attempt spent.
+                print(f"  {repo}#{issue_number}: CI red, but bead {bead['id']} is "
+                      f"{bead.get('status')}, not in_progress")
+                continue
             metadata = bead.get("metadata") or {}
             phase_name = metadata.get("phase")
-            if phase_name in {PHASE_CI_RUNNING, PHASE_VERIFYING, "ci-preparing"}:
+            if phase_name in {PHASE_CI_RUNNING, PHASE_VERIFYING, PHASE_CI_PREPARING}:
                 print(f"  {repo}#{issue_number}: CI repair already {phase_name}")
                 continue
             if phase_name == PHASE_AWAITING_CI:
@@ -2424,7 +2513,7 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
 
             def name_worker(name, bead_id=bead["id"]):
                 beads.set_metadata(
-                    bead_id, worker_container=name, phase="ci-preparing",
+                    bead_id, worker_container=name, phase=PHASE_CI_PREPARING,
                     candidate_workspace=str(WORKSPACE_ROOT / f"{repo.replace('/', '-')}-pr-{pr_number}-cifix-{attempts + 1}"),
                     candidate_branch=(pr.get("head") or {}).get("ref", ""),
                     destination_branch=(pr.get("base") or {}).get("ref", ""),

@@ -1,6 +1,7 @@
 """Read worker conversation events into the messenger, and send user messages.
 
-The worker's agent server is the only source of events. Each poll asks for
+Each worker runtime is read through its own interface: agent-server REST,
+the OpenCode server, or Docker logs for Claude Code. Each poll asks for
 events at or after the newest cached timestamp; the store drops duplicates by
 event id, so the overlap at that timestamp is harmless.
 """
@@ -43,7 +44,19 @@ def fetch_events(worker, since):
     return items
 
 
-def send_message(worker, text):
+def send_message(worker, text, *, provider="local"):
+    """Give a running worker the owner's message; raises if it was not accepted.
+
+    *provider* picks the model an OpenCode prompt names. Headless Claude Code
+    takes no input mid-turn: the engine queues its messages for a resumed turn.
+    """
+    if worker.runtime == isolation.OPENCODE:
+        from fleet import opencode_worker
+        opencode_worker.send_prompt(worker, text, opencode_worker.prompt_model(provider),
+                                    timeout=REQUEST_TIMEOUT)
+        return
+    if worker.runtime == isolation.CLAUDE_CODE:
+        raise RuntimeError("a Claude Code worker cannot take a message mid-turn")
     payload = {"role": "user", "content": [{"type": "text", "text": text}], "run": True}
     try:
         isolation._request(worker.endpoint, worker.key,

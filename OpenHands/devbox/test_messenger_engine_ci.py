@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
+from fleet.isolation import Worker
 from messenger import engine
 from messenger.config import Config, Contact
 from messenger.store import Store
@@ -429,19 +430,56 @@ class RecoveryTests(unittest.TestCase):
         imp.assert_not_called()
         self.assertEqual(self.store.thread(tid)["state"], "awaiting-ci")
 
-    def test_orphan_direct_containers_are_stopped(self):
+    def test_a_container_this_store_never_named_is_left_alone(self):
         tid = self.store.create_direct("local", "o/r", "x")
         aid = self.store.new_attempt(tid, "b", str(self.root / "w"), "local")
         self.store.update_attempt(aid, container="fleet-direct-live")
         with patch("fleet.isolation.running_containers",
-                   return_value={"fleet-direct-live", "fleet-direct-orphan"}) as listed, \
+                   return_value={"fleet-direct-live", "fleet-direct-foreign"}) as listed, \
              patch("fleet.launch.stop_and_revoke") as stop:
             stopped = self.eng.reap_orphans()
         listed.assert_called_once_with("fleet-direct-")
-        stop.assert_called_once_with("fleet-direct-orphan")
-        self.assertEqual(stopped, ["fleet-direct-orphan"])
+        stop.assert_not_called()
+        self.assertEqual(stopped, [])
+
+    def test_two_controllers_sharing_docker_reap_only_their_own_orphans(self):
+        class Crash(BaseException):
+            """The controller process dying between `docker run` and recording the worker."""
+
+        def controller(name):
+            store = Store(self.root / name / "m.db")
+            cap = MagicMock()
+            cap.decide.return_value = ("local", "")
+            return store, engine.Engine(store, CFG, self.git, cap, workspace_root=self.root / name, token="T")
+
+        store_a, eng_a = controller("a")
+        store_b, eng_b = controller("b")
+        live, lost = "fleet-direct-aaaaaaaaaaaaaaaa", "fleet-direct-bbbbbbbbbbbbbbbb"
+        worker = Worker(live, "http://e", "k", "conv")
+        ta, tb = store_a.create_direct("local", "o/r", "x"), store_b.create_direct("local", "o/r", "y")
+        with patch("fleet.isolation.running_containers", return_value=set()), \
+             patch("fleet.recovery.prepare", return_value=(Path("/w"), "sha0")):
+            with patch("fleet.isolation.new_direct_name", return_value=live), \
+                 patch("fleet.launch.start", return_value=(worker, "")):
+                eng_a.step(store_a.thread(ta))
+            with patch("fleet.isolation.new_direct_name", return_value=lost), \
+                 patch("fleet.launch.start", side_effect=Crash), self.assertRaises(Crash):
+                eng_b.step(store_b.thread(tb))
+        self.assertEqual(store_a.thread(ta)["state"], "running")
+        # Controller B restarts: its half-launched worker is now a confirmed orphan.
+        cap = MagicMock()
+        eng_b = engine.Engine(store_b, CFG, self.git, cap, workspace_root=self.root / "b", token="T")
+        eng_b.recover()
+        for eng, expected in ((eng_a, []), (eng_b, [lost])):
+            with patch("fleet.isolation.running_containers", return_value={live, lost}), \
+                 patch("fleet.launch.stop_and_revoke") as stop:
+                self.assertEqual(eng.reap_orphans(), expected)
+            self.assertEqual([c.args[0] for c in stop.call_args_list], expected)
 
     def test_reap_reconciles_uncertain_opencode_launches_first(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        aid = self.store.new_attempt(tid, "b", str(self.root / "w"), "local")
+        self.store.update_attempt(aid, container="fleet-direct-orphan", finished_at="t")
         with patch("fleet.opencode_docker.reconcile_unconfirmed",
                    side_effect=RuntimeError("daemon")) as reconcile, \
              patch("fleet.isolation.running_containers", return_value={"fleet-direct-orphan"}), \
