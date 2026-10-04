@@ -2857,5 +2857,32 @@ class EnrollmentPreflightTests(unittest.TestCase):
         self.assertIn("recovered", api.call_args.args[3]["body"])
 
 
+class UndefinedNameTests(unittest.TestCase):
+    def test_every_global_a_function_reads_is_defined(self):
+        """A function that names an undefined global only fails when called.
+
+        The retired usage gate called subscription_usage(), which no longer
+        existed, so the bug sat silent until that branch ran (lads-do0).
+        """
+        import builtins
+        import symtable
+
+        table = symtable.symtable(MODULE_PATH.read_text(), str(MODULE_PATH), "exec")
+        missing = set()
+
+        def walk(node):
+            for child in node.get_children():
+                if child.get_type() == "function":
+                    for sym in child.get_symbols():
+                        if (sym.is_global() and sym.is_referenced()
+                                and not hasattr(scan, sym.get_name())
+                                and not hasattr(builtins, sym.get_name())):
+                            missing.add(f"{child.get_name()}: {sym.get_name()}")
+                walk(child)
+
+        walk(table)
+        self.assertEqual(sorted(missing), [])
+
+
 if __name__ == "__main__":
     unittest.main()

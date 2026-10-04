@@ -127,23 +127,6 @@ BD_BIN = os.environ.get(
                       str(Path.home() / ".local/bin/bd")) if Path(p).exists()), "bd"),
 )
 
-# Which paid backend this fleet spends against: "local", "claude" or "codex".
-# The local fleet has nothing to meter, so its gate is a no-op.
-BACKEND = os.environ.get("FLEET_BACKEND", "local")
-
-# Refuse to start work once this share of the subscription window is gone.
-USAGE_THRESHOLD = float(os.environ.get("FLEET_USAGE_THRESHOLD", "75"))
-
-# Headroom polls both vendors and republishes the figures here.
-HEADROOM_STATS = os.environ.get("HEADROOM_STATS_URL", "http://172.17.0.1:8787/stats")
-
-# What an unknown percentage means. Headroom has no figure until traffic has
-# flowed through it, so a strict gate would never let a fleet start:
-#   allow-once  spend one blind run per backend, then require a reading
-#   allow       never block on a missing figure
-#   block       never spend blind; the first run must be primed by hand
-ON_UNKNOWN_USAGE = os.environ.get("FLEET_ON_UNKNOWN_USAGE", "allow-once")
-
 def _default_state_dir():
     """Prefer the legacy openhands volume when it exists, so state recorded
     before the controller moved to the host is kept; otherwise use the host's
@@ -236,70 +219,6 @@ def beads_workspace(repo):
         print(f"  beads: could not initialise for {repo} ({exc}); continuing without memory")
         return None
     return path
-
-
-def _legacy_subscription_usage():
-    """Return (percent_used, reset_iso, label) for this fleet's backend.
-
-    A percent of None means Headroom has no figure yet, which is not the same as
-    zero and must not be treated as one.
-    """
-    if BACKEND == "local":
-        return None, None, "local backend, nothing metered"
-    try:
-        with urllib.request.urlopen(HEADROOM_STATS, timeout=15) as resp:
-            stats = json.loads(resp.read().decode())
-    except Exception as exc:  # noqa: BLE001 - a missing proxy must not crash the scan
-        return None, None, f"stats unreachable: {exc}"
-
-    latest = (stats.get("subscription_window") or {}).get("latest")
-    if not latest:
-        return None, None, "no usage polled yet"
-
-    if BACKEND == "claude":
-        window = latest.get("seven_day") or {}
-        return window.get("utilization_pct"), window.get("resets_at"), "claude seven-day window"
-    if BACKEND == "codex":
-        window = ((latest.get("rate_limit") or {}).get("primary_window")) or {}
-        return window.get("used_percent"), window.get("reset_at"), "codex primary window"
-    return None, None, f"unknown backend {BACKEND!r}"
-
-
-def _legacy_usage_gate_blocks():
-    """True when this fleet should claim nothing this cycle.
-
-    Checked before any claim, so a closed gate leaves issues untouched for the
-    next cycle rather than parking them assigned but unworked.
-    """
-    percent, resets_at, label = subscription_usage()
-
-    if percent is not None:
-        if percent >= USAGE_THRESHOLD:
-            when = f", resets {resets_at}" if resets_at else ""
-            print(f"usage gate: {label} at {percent:.1f}% >= {USAGE_THRESHOLD}%{when} -- not starting work")
-            return True
-        print(f"usage gate: {label} at {percent:.1f}%, under {USAGE_THRESHOLD}%")
-        return False
-
-    if BACKEND == "local":
-        return False
-
-    if ON_UNKNOWN_USAGE == "allow":
-        print(f"usage gate: {label}; proceeding because policy is 'allow'")
-        return False
-    if ON_UNKNOWN_USAGE == "block":
-        print(f"usage gate: {label}; blocking because policy is 'block'")
-        return True
-
-    marker = STATE_DIR / f"blind-run-{BACKEND}"
-    if marker.exists():
-        print(f"usage gate: {label}; the one blind run was already spent on "
-              f"{marker.read_text().strip()} -- blocking until a figure exists")
-        return True
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    marker.write_text(datetime.now(timezone.utc).isoformat())
-    print(f"usage gate: {label}; spending the one allowed blind run to prime the poller")
-    return False
 
 
 def gitea(path, token, method="GET", payload=None):
@@ -2468,16 +2387,6 @@ def known_repos():
         for bead in beads.list_all()
         if (bead.get("metadata") or {}).get("repo")
     }
-
-
-def _legacy_provider_usage():
-    """Percent of each frontier window consumed, or None where never polled."""
-    try:
-        with urllib.request.urlopen(HEADROOM_STATS, timeout=15) as resp:
-            return usage.percent_used(json.loads(resp.read().decode()))
-    except Exception as exc:  # noqa: BLE001 - a missing proxy must not crash the scan
-        print(f"usage: stats unreachable ({exc}); treating both windows as unknown")
-        return {name: None for name in usage.PROVIDERS}
 
 
 def provider_usage():
