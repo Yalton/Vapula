@@ -98,6 +98,8 @@ def make_handler(grants, credentials, upstream: str, log=print):
         def _upstream_headers(self, provider: str) -> dict[str, str]:
             headers = {k: v for k, v in self.headers.items() if _allowed_request_header(k)}
             injected = credentials.headers(provider)
+            # Remembered so a 401 refreshes only if no one else already has.
+            self._sent_token = injected.get("Authorization", "").removeprefix("Bearer ")
             # Credential headers injected here always win: a worker-supplied
             # header of the same name (in any case) can never coexist with,
             # let alone override, the real one.
@@ -209,7 +211,7 @@ def make_handler(grants, credentials, upstream: str, log=print):
                     if response.status == 401:
                         response.read()
                         connection.close()
-                        credentials.refresh(provider)
+                        credentials.refresh(provider, stale_token=self._sent_token)
                         connection, response = self._send_upstream(provider, body, target_path)
                 except NeedsLogin:
                     return self._refuse(503, f"{provider} needs login", grant)

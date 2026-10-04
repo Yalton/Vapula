@@ -71,7 +71,8 @@ class ClientTests(unittest.TestCase):
     def test_status_waits_longer_than_register(self):
         with patch.object(broker_client, "call", return_value={"providers": {}}) as call:
             broker_client.status()
-        self.assertEqual(call.call_args.kwargs["timeout"], 60)
+        self.assertEqual(call.call_args.kwargs["timeout"], broker_client.STATUS_TIMEOUT)
+        self.assertGreaterEqual(broker_client.STATUS_TIMEOUT, 8 * 15)
 
     def test_worker_env_per_provider(self):
         with patch.object(broker_client, "BROKER_URL", "http://172.17.0.1:8790"):

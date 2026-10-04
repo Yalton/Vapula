@@ -28,6 +28,7 @@ STREAM = (b'event: message_start\ndata: {"type":"message_start","message":{"usag
 class FakeCredentials:
     def __init__(self):
         self.refreshed = 0
+        self.stale_tokens = []
         self.login = True
 
     def headers(self, provider):
@@ -37,7 +38,8 @@ class FakeCredentials:
         extra = {"ChatGPT-Account-Id": "acct"} if provider == "codex" else {}
         return {"Authorization": f"Bearer {token}", **extra}
 
-    def refresh(self, provider):
+    def refresh(self, provider, stale_token=None):
+        self.stale_tokens.append(stale_token)
         self.refreshed += 1
 
 
@@ -180,6 +182,8 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(self.request()[0], 200)
         self.assertEqual(self.creds.refreshed, 1)
         self.assertEqual(self.seen[1][1]["Authorization"], "Bearer fresh-access")
+        # The refresh names the rejected token, so concurrent 401s refresh once.
+        self.assertEqual(self.creds.stale_tokens, ["real-access"])
 
     def test_upstream_5xx_passes_through_uncharged(self):
         self.upstream_status[:] = [502]

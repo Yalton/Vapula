@@ -50,8 +50,10 @@ def revoke(worker: str) -> dict:
     return call({"op": "revoke", "worker": worker})["usage"]
 
 
-# A status poll makes up to four vendor HTTP calls (15 s timeout each).
-STATUS_TIMEOUT = 60
+# A status poll makes up to eight vendor HTTP calls, 15 s timeout each (per
+# provider: refresh, usage, refresh after a 401, usage again) -- 120 s at
+# worst. A poll that still times out degrades to no frontier capacity.
+STATUS_TIMEOUT = 130
 
 
 def status() -> dict:
