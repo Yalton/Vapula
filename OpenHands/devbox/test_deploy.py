@@ -34,6 +34,10 @@ FAKE_SSH = textwrap.dedent("""\
         relative = command.split()[2].split("/controller/", 1)[1]
         digest = hashlib.sha256((Path(os.environ["FAKE_SRC"]) / relative).read_bytes()).hexdigest()
         print(f"{digest}  {relative}")
+    elif "enable fleet-messenger.service" in command:
+        print("messenger: enabled")
+    elif "docker ps" in command and "fleet-worker-" not in command:
+        print(os.environ.get("FAKE_DIRECT", ""))
     elif "docker ps" in command:
         print(os.environ["FAKE_WORKERS"])
     elif "network inspect -f" in command:
@@ -44,7 +48,8 @@ FAKE_SCP = "#!/bin/sh\necho \"scp $*\" >> \"$FAKE_STATE/log\"\n"
 
 
 class DeployTests(unittest.TestCase):
-    def deploy(self, *, active="yes", before="a", after="b", workers="", icc="false", ok=True):
+    def deploy(self, *, active="yes", before="a", after="b", workers="", direct="", icc="false",
+               ok=True):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
@@ -53,7 +58,8 @@ class DeployTests(unittest.TestCase):
                 (bin_dir / name).chmod(0o755)
             env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_STATE": tmp,
                    "FAKE_SRC": str(SRC), "FAKE_ACTIVE": active, "FAKE_BEFORE": before,
-                   "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_ICC": icc}
+                   "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_DIRECT": direct,
+                   "FAKE_ICC": icc}
             result = subprocess.run(["bash", str(SRC / "deploy.sh")], env=env, text=True,
                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
             log = (Path(tmp) / "log").read_text().splitlines()
@@ -103,7 +109,7 @@ class DeployTests(unittest.TestCase):
     def test_unchanged_broker_is_never_restarted(self):
         result, log = self.deploy(before="same", after="same")
         self.assertFalse(any("restart fleet-broker.service" in line for line in log))
-        self.assertFalse(any("docker ps" in line for line in log))
+        self.assertFalse(any("name=^fleet-worker-" in line for line in log))
         self.assertIn("broker unchanged", result.stdout)
 
     def test_fleet_view_dirs_then_service_then_extension(self):
@@ -156,6 +162,15 @@ class DeployTests(unittest.TestCase):
         start = next(line for line in log if "enable fleet-messenger.service" in line)
         self.assertIn("if [ -f $HOME/.config/agent-fleet/messenger.json ]", start)
         self.assertIn("not started", start)
+
+    def test_messenger_restarts_only_with_no_direct_workers_running(self):
+        result, log = self.deploy(direct="")
+        self.assertLess(self.index(log, "enable fleet-messenger.service"),
+                        self.index(log, "systemctl --user restart fleet-messenger.service"))
+        self.assertIn("messenger restarted", result.stdout)
+        result, log = self.deploy(direct="abc123")
+        self.assertFalse([line for line in log if "restart fleet-messenger.service" in line])
+        self.assertIn("messenger restart pending", result.stderr)
 
     def test_messenger_unit_is_a_plain_lan_service_without_test_overrides(self):
         unit = (SRC / "fleet-messenger.service").read_text()

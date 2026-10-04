@@ -74,6 +74,10 @@ store.add_events(seeded, [
     {"id": "ev-user", "timestamp": TS % 9, "source": "user", "kind": "MessageEvent",
      "llm_message": {"role": "user", "content": text("seeded-user-event")},
      "activated_skills": [], "extended_content": []},
+    # The agent's echo of the delivered owner message above.
+    {"id": "ev-echo", "timestamp": TS % 9, "source": "user", "kind": "MessageEvent",
+     "llm_message": {"role": "user", "content": text("seeded-delivered-message")},
+     "activated_skills": [], "extended_content": []},
 ])
 # A separate active bead run exercises plan rendering and per-bead timeline markers.
 beaded = store.create_direct("local", "yalt/agent-integration-lab", "Beaded progress task")

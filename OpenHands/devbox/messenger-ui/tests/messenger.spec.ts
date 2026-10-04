@@ -134,10 +134,15 @@ test("seeded direct thread renders agent events, stalled reason, retry, and queu
   await expect(page.getByText("seeded-streaming-text")).toBeVisible();
   await expect(page.getByText("seeded-image-caption")).toBeVisible();
   await expect(page.getByTestId("image-carousel")).toBeVisible();
-  const ownerEvent = page.getByTestId("owner-event");
-  await expect(ownerEvent.getByText("You", { exact: true })).toBeVisible();
-  await expect(ownerEvent.getByText("seeded-user-event")).toBeVisible();
-  await expect(ownerEvent.getByRole("img", { name: "Forge avatar" })).toHaveCount(0);
+  // A prompt the controller generated is not attributed to the owner.
+  await expect(page.getByTestId("owner-event")).toHaveCount(0);
+  const prompt = page.getByTestId("controller-prompt");
+  await expect(prompt).toHaveCount(1);
+  await expect(prompt.getByText("Instructions sent to agent")).toBeVisible();
+  await expect(prompt.getByText("seeded-user-event")).toBeHidden();
+  await prompt.getByText("Instructions sent to agent").click();
+  await expect(prompt.getByText("seeded-user-event")).toBeVisible();
+  await expect(prompt.getByRole("img", { name: "Forge avatar" })).toHaveCount(0);
   await expect(page.getByText(/^Planning · series/)).toHaveCount(0);
   await expect(page.getByText(/Bead \d+\/\d+:/)).toHaveCount(0);
   await expect(page.getByText(/Agent activity · 2 updates/)).toBeVisible();
@@ -162,6 +167,8 @@ test("the owner's delivered messages render in the thread without a queued mark"
   const delivered = page.getByTestId("owner-message").filter({ hasText: "seeded-delivered-message" });
   await expect(delivered).toBeVisible();
   await expect(delivered.getByText("queued", { exact: true })).toHaveCount(0);
+  // The agent's echo of the same message does not show it a second time.
+  await expect(page.getByText("seeded-delivered-message")).toHaveCount(1);
 });
 
 test("seeded ticket thread is read-only", async ({ page }) => {
