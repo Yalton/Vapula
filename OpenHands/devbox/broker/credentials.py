@@ -94,6 +94,10 @@ class CredentialStore:
             self._refresh_locked(provider)
 
     def headers(self, provider: str) -> dict[str, str]:
+        # A successful read proves nothing about the login, so it never marks
+        # the provider ok: after a rejected refresh the unchanged file still
+        # holds the dead token, and only a refresh, a status poll or a
+        # rewritten file (see state()) may clear needs-login.
         if provider == "claude":
             if self._claude_expiring():
                 self._refresh_once("claude")
@@ -101,13 +105,11 @@ class CredentialStore:
             if not oauth.get("accessToken"):
                 self._mark("claude", "needs-login")
                 raise NeedsLogin("claude")
-            self._mark("claude", "ok")
             return {"Authorization": f"Bearer {oauth['accessToken']}"}
         tokens = self._read("codex").get("tokens") or {}
         if not tokens.get("access_token"):
             self._mark("codex", "needs-login")
             raise NeedsLogin("codex")
-        self._mark("codex", "ok")
         return {"Authorization": f"Bearer {tokens['access_token']}",
                 "ChatGPT-Account-Id": tokens.get("account_id") or ""}
 

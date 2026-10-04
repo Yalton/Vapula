@@ -80,6 +80,19 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(store.state("claude"), "needs-login")
         self.assertEqual(path.read_text(), before)
 
+    def test_a_dead_login_stays_needs_login_across_proxied_reads(self):
+        # The proxy's 401 path refreshes; a rejected refresh token must keep
+        # the register gate closed even though the next headers() read of
+        # the unchanged file succeeds.
+        self.claude(10_000_000)
+        store = self.store(http=lambda *args: (400, b"{}"))
+        with self.assertRaises(credentials.NeedsLogin):
+            store.refresh("claude")
+        self.assertEqual(store.headers("claude"), {"Authorization": "Bearer real-access"})
+        self.assertEqual(store.state("claude"), "needs-login")
+        self.claude(100_000_000)  # broker.login rewrites the file (new size)
+        self.assertEqual(store.state("claude"), "ok")
+
     def test_status_reports_windows_and_login_state(self):
         self.claude(10_000_000)
         def http(method, url, headers, body):
