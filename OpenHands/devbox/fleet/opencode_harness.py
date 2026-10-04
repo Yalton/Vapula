@@ -18,6 +18,44 @@ from fleet.opencode_event_size import truncate_tool_call
 from fleet.opencode_identifier import OpenCodeIdentifier
 
 
+def part_activity(part: dict[str, Any], message_id: str) -> tuple[str, dict[str, Any]] | None:
+    """One OpenCode message part as an activity and its content-addressed source ID.
+
+    A part is re-sent as it grows, so the source ID covers its content: each
+    new version is a new activity, and Messenger shows the latest per part.
+    """
+    part_id = part.get("id")
+    if not isinstance(part_id, str) or not part_id:
+        return None
+    kind = part.get("type")
+    if kind == "text":
+        content = part.get("text")
+        if not isinstance(content, str) or not content:
+            return None
+        activity = {"type": "token", "content": content, "messageId": message_id, "partId": part_id}
+    elif kind == "tool":
+        state = part.get("state")
+        if not isinstance(state, dict):
+            return None
+        if state.get("status") in (None, "pending") and not state.get("input"):
+            return None
+        activity = {
+            "type": "tool_call", "tool": part.get("tool", ""), "args": state.get("input", {}),
+            "callId": part.get("callID", ""), "status": state.get("status", ""),
+            "output": state.get("output", ""), "messageId": message_id,
+        }
+        activity = truncate_tool_call(activity)
+    elif kind == "step-start":
+        activity = {"type": "step_start", "messageId": message_id, "stepId": part_id}
+    elif kind == "step-finish":
+        activity = {"type": "step_finish", "messageId": message_id, "stepId": part_id,
+                    "tokens": part.get("tokens", {}), "cost": part.get("cost", 0)}
+    else:
+        return None
+    encoded = json.dumps(activity, sort_keys=True, default=str)
+    return part_id + ":" + hashlib.sha256(encoded.encode()).hexdigest(), activity
+
+
 class OpenCodeEventTranslator:
     """Attribute parent-session events to one prompt and deduplicate SSE replays."""
 
@@ -78,37 +116,8 @@ class OpenCodeEventTranslator:
         return [], False
 
     def _part(self, part: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-        part_id = part.get("id")
-        if not isinstance(part_id, str) or not part_id:
-            return []
-        kind = part.get("type")
-        if kind == "text":
-            content = part.get("text")
-            if not isinstance(content, str) or not content:
-                return []
-            activity = {"type": "token", "content": content, "messageId": self.message_id, "partId": part_id}
-        elif kind == "tool":
-            state = part.get("state")
-            if not isinstance(state, dict):
-                return []
-            if state.get("status") in (None, "pending") and not state.get("input"):
-                return []
-            activity = {
-                "type": "tool_call", "tool": part.get("tool", ""), "args": state.get("input", {}),
-                "callId": part.get("callID", ""), "status": state.get("status", ""),
-                "output": state.get("output", ""), "messageId": self.message_id,
-            }
-            activity = truncate_tool_call(activity)
-        elif kind == "step-start":
-            activity = {"type": "step_start", "messageId": self.message_id, "stepId": part_id}
-        elif kind == "step-finish":
-            activity = {"type": "step_finish", "messageId": self.message_id, "stepId": part_id,
-                        "tokens": part.get("tokens", {}), "cost": part.get("cost", 0)}
-        else:
-            return []
-        encoded = json.dumps(activity, sort_keys=True, default=str)
-        source_id = part_id + ":" + hashlib.sha256(encoded.encode()).hexdigest()
-        return self._unique(source_id, activity)
+        translated = part_activity(part, self.message_id)
+        return self._unique(*translated) if translated else []
 
     def _unique(self, source_id: str, activity: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
         if source_id in self.seen:

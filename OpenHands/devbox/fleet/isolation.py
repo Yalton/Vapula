@@ -33,12 +33,19 @@ VERIFY_TIMEOUT_SECONDS = int(os.environ.get("FLEET_VERIFY_TIMEOUT", "300"))
 WORKER_NETWORK = os.environ.get("FLEET_WORKER_NETWORK", "fleet-workers")
 
 
+# A worker's runtime decides how its status is read. Both run in the same
+# hardened container under the same name prefix, so stop and reap are shared.
+AGENT_SERVER = "agent-server"
+OPENCODE = "opencode"
+
+
 @dataclass(frozen=True)
 class Worker:
     container: str
     endpoint: str
     key: str
     conversation: str
+    runtime: str = AGENT_SERVER
 
 
 def metadata(worker: Worker, conversation_key: str) -> dict[str, str]:
@@ -48,12 +55,15 @@ def metadata(worker: Worker, conversation_key: str) -> dict[str, str]:
     retained-candidate repair); the container connection facts deliberately use
     one stable set of names because only one worker may own a bead at a time.
     """
-    return {
+    values = {
         "worker_container": worker.container,
         "worker_endpoint": worker.endpoint,
         "worker_key": worker.key,
         conversation_key: worker.conversation,
     }
+    if worker.runtime != AGENT_SERVER:
+        values["worker_runtime"] = worker.runtime
+    return values
 
 
 def from_metadata(values: dict, conversation_key: str) -> Worker | None:
@@ -62,11 +72,15 @@ def from_metadata(values: dict, conversation_key: str) -> Worker | None:
     if not all(isinstance(values.get(field), str) and values[field] for field in fields):
         return None
     return Worker(values["worker_container"], values["worker_endpoint"],
-                  values["worker_key"], values[conversation_key])
+                  values["worker_key"], values[conversation_key],
+                  values.get("worker_runtime") or AGENT_SERVER)
 
 
 def terminal_status(worker: Worker) -> str | None:
     """Return a terminal status, or ``None`` while the worker is still running."""
+    if worker.runtime == OPENCODE:
+        from fleet import opencode_worker  # Needs httpx; agent-server workers do not.
+        return opencode_worker.terminal_status(worker)
     try:
         status = worker_status(worker).upper()
     except (OSError, RuntimeError):

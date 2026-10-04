@@ -7,6 +7,7 @@ immediately and never lets the grant token escape in an error message.
 
 from __future__ import annotations
 
+import os
 import sys
 
 from fleet import broker_client, isolation, usage
@@ -64,6 +65,15 @@ def worker_payload(prompt, tier, used, max_iterations):
     }
 
 
+def local_runtime():
+    """The local tier's runtime: OpenCode served directly, or OpenCode behind agent-server.
+
+    Read per call so one process (the scanner, through its unit) can switch
+    without affecting another that shares this module (the messenger).
+    """
+    return os.environ.get("FLEET_LOCAL_RUNTIME", isolation.AGENT_SERVER)
+
+
 def start(workdir, prompt, tier, *, used, max_iterations, settings, name,
           on_worker=None, on_launch=None):
     """Launch one isolated worker; return it with its broker token ("" for local)."""
@@ -73,6 +83,9 @@ def start(workdir, prompt, tier, *, used, max_iterations, settings, name,
             on_worker(name)
         if on_launch:
             on_launch()
+        if local_runtime() == isolation.OPENCODE:
+            from fleet import opencode_worker  # Needs httpx; agent-server launches do not.
+            return opencode_worker.start(workdir, prompt, name=name), ""
         return isolation.start_worker(workdir, body, name=name), ""
     token = broker_client.register(name, tier, settings["broker_budget"],
                                    settings["broker_deadline_seconds"])
