@@ -2873,7 +2873,7 @@ class UndefinedNameTests(unittest.TestCase):
         """A function that names an undefined global only fails when called.
 
         The retired usage gate called subscription_usage(), which no longer
-        existed, so the bug sat silent until that branch ran (lads-do0).
+        existed, so the bug sat silent until that branch ran (vap-do0).
         """
         import builtins
         import symtable

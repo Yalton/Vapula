@@ -1003,7 +1003,7 @@ EOF
 - [ ] **Step 1: Ask the owner** to approve pushing `feat/fleet-messenger` and running `deploy.sh`.
 - [ ] **Step 2:** `git push` and `bash OpenHands/devhost/deploy.sh`; confirm `fleet-messenger.service` active and the journal shows no traceback.
 - [ ] **Step 3:** Remove `repos` from `~/.config/agent-fleet/messenger.json` on devhost (it is ignored, keep the file tidy) only if the owner agrees; it is harmless to leave.
-- [ ] **Step 4: Live:** as Local, send "Make a calculator in python" with no repository. Expected: a `fleet/...` repository appears in Gitea, the thread runs, ends `merged`, and `main` has code and tests. Record the thread id and repository in bead `lads-186`.
+- [ ] **Step 4: Live:** as Local, send "Make a calculator in python" with no repository. Expected: a `fleet/...` repository appears in Gitea, the thread runs, ends `merged`, and `main` has code and tests. Record the thread id and repository in bead `vap-186`.
 
 ---
 

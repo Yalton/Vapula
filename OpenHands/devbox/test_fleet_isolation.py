@@ -162,7 +162,7 @@ class IsolationTests(unittest.TestCase):
 
     def test_verifier_is_created_by_name_before_it_runs(self):
         # `docker run` killed by a timeout could leave the daemon still
-        # creating the container, past any removal (lads-2hp). Creating first
+        # creating the container, past any removal (vap-2hp). Creating first
         # means the name exists before anything can time out.
         def docker(args, **kwargs):
             if args[1] == "inspect":

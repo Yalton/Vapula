@@ -1701,7 +1701,7 @@ def workflow_problem(text):
     return None
 
 
-# Test-dependency preflight (lads-oad). Deliberately narrow: a job is flagged
+# Test-dependency preflight (vap-oad). Deliberately narrow: a job is flagged
 # only when every step before its pytest call is known not to install
 # anything. Any unrecognised command, action, container or runner label is
 # given the benefit of the doubt, because it may install pytest.

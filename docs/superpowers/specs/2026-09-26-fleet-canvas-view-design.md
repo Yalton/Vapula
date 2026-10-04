@@ -2,7 +2,7 @@
 
 Status: approved design, spike complete, not yet implemented
 Date: 2026-09-26
-Bead: `lads-mcj`
+Bead: `vap-mcj`
 Extends: [2026-09-23-fleet-credential-broker-design.md](2026-09-23-fleet-credential-broker-design.md)
 
 ## Why
@@ -204,9 +204,9 @@ authority, so a forged file can only mislead the viewer. Accepted.
 
 - Steering workers from Canvas (pause, message).
 - Live broker token use for running workers: the broker reports usage only on
-  revoke. Tracked as `lads-wcp`.
+  revoke. Tracked as `vap-wcp`.
 - Mirroring into Canvas's conversation list.
-- Removing the old Canvas "Agent fleet scan" automation (`lads-jug`).
+- Removing the old Canvas "Agent fleet scan" automation (`vap-jug`).
 
 ## Testing
 
