@@ -10,6 +10,7 @@ import json
 import os
 import secrets
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -43,6 +44,10 @@ PUSH_REJECTED = ("[rejected]", "non-fast-forward", "fetch first")
 RETRY_REQUESTED = "retry requested"
 # Verifier output meaning the agent's tests were not where the verify command looks.
 NO_TESTS_SIGNS = ("discovered zero tests", "Ran 0 tests", "NO TESTS RAN", "Start directory is not importable")
+# git stderr meaning the remote was unreachable or failing, not that the repository is wrong.
+GIT_NETWORK_SIGNS = ("Could not resolve host", "Failed to connect", "Connection refused", "Connection timed out",
+                     "Operation timed out", "Connection reset", "unable to access", "RPC failed",
+                     "early EOF", "returned error: 50", "remote end hung up")
 TERMINAL = {"FINISHED", "STOPPED", "PAUSED", "ERROR", "FAILED"}
 GONE = "GONE"  # the worker's API is unreachable and Docker no longer runs it
 # attempts.runtime for a worker from fleet.launch, by the worker's own runtime.
@@ -200,6 +205,7 @@ class Engine:
         self.lock = threading.RLock()
         self.wake = wake  # an Event-like with set(); wakes the engine loop early
         self._failures = {}  # thread id -> (consecutive raising steps, first failure time)
+        self._launch_failures = {}  # thread id -> (consecutive failed launches, first failure time)
         self._unmergeable = {}  # thread id -> (head sha, first seen unmergeable)
         # container -> broker token of a live Claude Code attempt, for its resumed
         # turns. Memory only: after a restart queued messages become a follow-up task.
@@ -236,6 +242,23 @@ class Engine:
             return exc.status in (0, 429) or exc.status >= 500
         return isinstance(exc, OSError)
 
+    @staticmethod
+    def _network(exc):
+        """Errors that say Gitea or the network is away; narrower than _transient.
+
+        A worker-owned file the controller cannot read is an OSError too, but it
+        is the candidate's fault, so only connection errors and git's own
+        unreachable-remote messages count.
+        """
+        if isinstance(exc, GiteaError):
+            return exc.status in (0, 429) or exc.status >= 500
+        if isinstance(exc, subprocess.CalledProcessError):
+            text = f"{exc.stderr or ''}{exc.output or ''}"
+            if isinstance(text, bytes):
+                text = text.decode(errors="replace")
+            return any(sign in text for sign in GIT_NETWORK_SIGNS)
+        return isinstance(exc, (ConnectionError, TimeoutError, socket.gaierror))
+
     def _step_failed(self, thread, exc):
         """Record one raising step; give the thread up after too many in a row."""
         detail = self._clean(exc)
@@ -244,8 +267,10 @@ class Engine:
         if current is None or current["state"] != thread["state"]:
             self._failures.pop(thread["id"], None)  # it moved on before failing
             return
-        if thread["state"] in {"queued", "awaiting-ci"} and self._transient(exc):
+        if (thread["state"] in {"queued", "awaiting-ci"} and self._transient(exc)
+                or thread["state"] == "publishing" and self._network(exc)):
             # A network blip or Gitea restart: note it, but never count toward giving up.
+            # A publishing thread keeps the agent's work until Gitea is back.
             self.store.set_state(thread["id"], thread["state"], detail)
             return
         count, first_at = self._failures.get(thread["id"], (0, self.clock()))
@@ -397,6 +422,8 @@ class Engine:
                                             bead_seq=n, runtime="opencode" if use_opencode else "openhands")
         self.store.set_state(thread["id"], "starting")
         name = isolation.new_direct_name()
+        # Recorded before Docker can run it: the reaper stops only containers this store knows.
+        self.store.update_attempt(attempt_id, container=name)
         try:
             _, starting_sha = recovery.prepare(workdir, clone, branch, token=self.token, source=source)
             self.store.update_attempt(attempt_id, starting_sha=starting_sha)
@@ -405,8 +432,7 @@ class Engine:
             if bead is None:
                 prompt = direct_prompt(repo=repo, instruction=thread["instruction"], follow_ups=follow_ups,
                                        verify_command=settings["verify_command"], new_repo=created,
-                                       existing_work=created and (thread["followups"] > 0 or
-                                                                  self.store.has_pushed_attempt(thread["id"])),
+                                       existing_work=self._existing_work(thread),
                                        previous_failure=previous_failure)
             else:
                 prompt = bead_prompt(repo=repo, task_line=thread["instruction"].splitlines()[0],
@@ -415,7 +441,6 @@ class Engine:
                                      verify_command=settings["verify_command"], new_repo=created,
                                      follow_ups=follow_ups, previous_failure=previous_failure)
             if use_opencode:
-                self.store.update_attempt(attempt_id, container=name)
                 worker = self.opencode_runtime.launch(str(workdir), name)
                 self.store.update_attempt(attempt_id, endpoint=worker.endpoint,
                                           key=worker.key, conversation=worker.conversation, stage="launched")
@@ -443,9 +468,19 @@ class Engine:
             # Finished, with the name kept: the next tick waits for it and the reaper stops it.
             self.store.update_attempt(attempt_id, status="launch-failed", container=name,
                                       detail=self._clean(exc) + cleanup, finished_at=now())
-            self.store.set_state(thread["id"], "queued",
-                                 f"launch failed: {self._clean(exc, 300)}{cleanup}")
+            reason = f"launch failed: {self._clean(exc, 300)}{cleanup}"
+            # step() never sees this failure, so count it here: a launch that
+            # always fails (bad clone, broken image) must not relaunch forever.
+            count, first_at = self._launch_failures.get(thread["id"], (0, self.clock()))
+            count += 1
+            if count >= MAX_STEP_FAILURES and self.clock() - first_at >= GIVE_UP_AFTER_SECONDS:
+                self._launch_failures.pop(thread["id"], None)
+                self.store.set_state(thread["id"], "stalled", f"gave up after {count} failed launches; {reason}")
+                return
+            self._launch_failures[thread["id"]] = (count, first_at)
+            self.store.set_state(thread["id"], "queued", reason)
             return
+        self._launch_failures.pop(thread["id"], None)
         for message in pending:
             self.store.mark_delivered(message["id"], attempt_id)
         if not use_opencode:
@@ -453,6 +488,13 @@ class Engine:
                                       key=worker.key, conversation=worker.conversation, stage="launched",
                                       runtime=ATTEMPT_RUNTIMES.get(worker.runtime, "openhands"))
         self.store.set_state(thread["id"], "running")
+
+    def _existing_work(self, thread):
+        """True for a created repository whose main holds more than its initial commit:
+        earlier work of this thread, or whatever moved main and refused its push."""
+        tid = thread["id"]
+        return bool(thread["repo_created"]) and (thread["followups"] > 0 or self.store.has_pushed_attempt(tid)
+                                                 or self.store.has_rejected_push(tid))
 
     def _delivered(self, thread):
         """Messages already given to earlier attempts; a follow-up repeats them."""
@@ -531,7 +573,7 @@ class Engine:
         attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), planner, bead_seq=0)
         self.store.set_state(thread["id"], "planning")
         name = isolation.new_direct_name()
-        created = bool(thread["repo_created"])
+        self.store.update_attempt(attempt_id, container=name)  # before Docker can run it, as in _launch
         try:
             recovery.prepare(workdir, str(self.thread_repo(thread)), branch, token=self.token, source=sha)
             self.store.update_attempt(attempt_id, starting_sha=sha)
@@ -540,8 +582,7 @@ class Engine:
                 repo=thread["repo"], instruction=thread["instruction"],
                 follow_ups=[m["text"] for m in self._delivered(thread)] +
                            [m["text"] for m in self.store.pending_messages(thread["id"])],
-                existing_work=created and (thread["followups"] > 0 or
-                                           self.store.has_pushed_attempt(thread["id"])))
+                existing_work=self._existing_work(thread))
             budget = min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), PLANNER_BUDGET)
             worker, _ = launch.start(str(workdir), prompt, planner, used=None, max_iterations=MAX_ITERATIONS,
                                      settings=dict(settings, broker_budget=budget), name=name,
@@ -755,6 +796,8 @@ class Engine:
                     candidate = recovery.inspect_trusted(candidate.workspace)
                 rejected = bool(candidate and candidate.changed and recovery.publication_rejected(candidate))
             except Exception as exc:  # noqa: BLE001 - an unimportable candidate is a failed attempt
+                if self._network(exc):
+                    raise  # the clone from Gitea failed: step() keeps the thread waiting
                 return self._fail_attempt(thread, attempt,
                                           f"the candidate could not be imported: {self._clean(exc, 300)}")
             if not candidate or not candidate.changed:
@@ -788,7 +831,7 @@ class Engine:
                 if thread["repo_created"] and any(word in text for word in PUSH_REJECTED):
                     reason = ("main changed while the agent worked; "
                               "retry to start again from the current main")
-                    self.store.update_attempt(attempt["id"], detail=reason)
+                    self.store.update_attempt(attempt["id"], stage="push-rejected", detail=reason)
                     self.store.set_state(thread["id"], "stalled", reason)
                     return
                 raise
@@ -1023,6 +1066,7 @@ class Engine:
 
     def _requeue_stalled(self, thread, reason):
         """Requeue a stalled thread; one that already has a PR gets a fresh branch."""
+        self._launch_failures.pop(thread["id"], None)  # the owner asked: launches start counting afresh
         if self.beaded(thread):
             beads = self.store.plan(thread["id"], thread["followups"])
             n = thread["bead_seq"]
@@ -1079,9 +1123,15 @@ class Engine:
                     self._on_planning(thread)
 
     def reap_orphans(self):
-        owned = self.store.live_containers()
+        """Stop running workers whose attempt this store finished, interrupted or abandoned.
+
+        Every name is recorded before its container can start, so a worker this
+        controller lost track of is still among them. A fleet-direct container
+        this store never named belongs to another controller (or predates
+        recording) and is left alone: Docker is shared.
+        """
         stopped = []
-        for name in sorted(isolation.running_containers("fleet-direct-") - owned):
+        for name in sorted(isolation.running_containers("fleet-direct-") & self.store.finished_containers()):
             try:
                 launch.stop_and_revoke(name)
                 stopped.append(name)

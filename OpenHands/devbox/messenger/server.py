@@ -167,8 +167,11 @@ class App:
         if "repo" in payload and not isinstance(payload["repo"], str):
             # A falsy non-string must never read as "create a new repository".
             return self._json(400, {"error": "repository must be a string"})
+        instruction = payload.get("instruction", "")
+        if not isinstance(instruction, str):
+            return self._json(400, {"error": "instruction must be a string"})
         repo = payload.get("repo", "").strip()
-        instruction = (payload.get("instruction") or "").strip()
+        instruction = instruction.strip()
         if repo:
             if not config.REPO.match(repo):
                 return self._json(400, {"error": "repository must look like owner/name"})

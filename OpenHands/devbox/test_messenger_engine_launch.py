@@ -96,6 +96,47 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("broker down", thread["reason"])
         self.assertIsNotNone(self.store.current_attempt(tid)["finished_at"])
 
+    def fail_launches(self, eng, tid, times, gap):
+        clock = [1000.0]
+        eng.clock = lambda: clock[0]
+        with patch("fleet.recovery.prepare", side_effect=RuntimeError("clone failed: bad ref")), \
+             patch("fleet.isolation.new_direct_name", return_value="fleet-direct-0123456789abcdef"), \
+             patch("fleet.isolation.running_containers", return_value=set()), \
+             patch("fleet.launch.stop_and_revoke"):
+            for _ in range(times):
+                eng.step(self.store.thread(tid))
+                clock[0] += gap
+
+    def test_an_always_failing_launch_stalls_with_its_last_reason(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.fail_launches(self.eng, tid, engine.MAX_STEP_FAILURES, gap=engine.GIVE_UP_AFTER_SECONDS / 4)
+        thread = self.store.thread(tid)
+        self.assertEqual(thread["state"], "stalled")
+        self.assertIn(f"gave up after {engine.MAX_STEP_FAILURES} failed launches", thread["reason"])
+        self.assertIn("bad ref", thread["reason"])
+
+    def test_launch_failures_inside_the_window_keep_the_thread_queued(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.fail_launches(self.eng, tid, engine.MAX_STEP_FAILURES * 2, gap=10)
+        self.assertEqual(self.store.thread(tid)["state"], "queued")
+
+    def test_a_successful_launch_resets_the_launch_failure_count(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.fail_launches(self.eng, tid, engine.MAX_STEP_FAILURES - 1, gap=engine.GIVE_UP_AFTER_SECONDS)
+        with patch("fleet.isolation.running_containers", return_value=set()):
+            self.launch(tid)
+        self.assertEqual(self.store.thread(tid)["state"], "running")
+        self.assertNotIn(tid, self.eng._launch_failures)
+
+    def test_a_retry_after_giving_up_counts_launches_afresh(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.fail_launches(self.eng, tid, engine.MAX_STEP_FAILURES, gap=engine.GIVE_UP_AFTER_SECONDS)
+        self.assertEqual(self.store.thread(tid)["state"], "stalled")
+        self.eng.retry(tid)
+        self.eng._start_follow_ups()
+        self.fail_launches(self.eng, tid, 1, gap=0)
+        self.assertEqual(self.store.thread(tid)["state"], "queued")
+
     def test_token_never_reaches_reason_detail_or_stderr(self):
         import contextlib
         import io

@@ -133,12 +133,12 @@ Done on devhost.
 Chosen 2026-09-10. Gitea remains the only tracker and the only place a claim is
 recorded. Beads gives each repository a small persistent memory and nothing else.
 
-Two lines were added to the worker prompt:
+The worker prompt gets one step:
 
-- **Step 0** — `bd memories` for what earlier agents learned about this
-  repository, framed as hints rather than instructions.
-- **Step 9b** — record one line if something durable was learned. **Off by
-  default**; see below.
+- **Step 0** — what earlier agents learned about this repository, framed as
+  hints rather than instructions. The controller runs `bd memories` on the host
+  and inlines the output (capped at 2,000 characters): an isolated worker sees
+  only its checkout, so a host path or `bd` command in its prompt is unusable.
 
 The memory lives at `~/.openhands/beads/<owner>-<repo>/`, deliberately outside
 the agent's clone: every run begins by deleting and re-cloning its workspace, so
@@ -151,8 +151,8 @@ needs, so `memories` is the right call here.
 
 ## Agents read memory; they do not write it
 
-`FLEET_MEMORY_WRITES` defaults to `off`, and the reason is a measured result
-rather than caution.
+Agents never write memory, and the reason is a measured result rather than
+caution.
 
 The first local agent given a write step produced correct code — `median`
 implemented and exported, five tests passing, pull request opened — and then
@@ -172,11 +172,9 @@ line; it is a plausible-looking instruction that every later agent reads first,
 and nobody is watching when it is written. The value of memory depends entirely
 on what is allowed to enter it.
 
-So: memories are seeded and curated by hand, and agents read them. Writes can be
-enabled per fleet with `FLEET_MEMORY_WRITES=on`, which is far more defensible for
-the Claude and Codex fleets than for a Q4 30B. The prompt in that mode now also
-says to record only a command actually run successfully, and never a command's
-output.
+So: memories are seeded and curated by hand, and agents read them. Isolated
+workers cannot reach the host store at all, so `FLEET_MEMORY_WRITES` was
+retired with the write step.
 
 ## If we deploy it further
 
