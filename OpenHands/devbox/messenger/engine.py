@@ -576,8 +576,7 @@ class Engine:
             # Messages stay pending: the beads get them, the planner only reads them.
             prompt = planning_prompt(
                 repo=thread["repo"], instruction=thread["instruction"],
-                follow_ups=[m["text"] for m in self._delivered(thread)] +
-                           [m["text"] for m in self.store.pending_messages(thread["id"])],
+                follow_ups=self._planning_messages(thread),
                 existing_work=self._existing_work(thread))
             budget = min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), PLANNER_BUDGET)
             worker, _ = launch.start(str(workdir), prompt, planner,
@@ -592,12 +591,25 @@ class Engine:
             # Finished, with the name kept: the next tick waits for it and the reaper stops it.
             self.store.update_attempt(attempt_id, status="launch-failed", container=name,
                                       detail=self._clean(exc) + cleanup, finished_at=now())
-            self._store_plan(thread, plan.fallback_plan(thread["instruction"]), "fallback",
+            self._store_plan(thread, self._fallback_plan(thread), "fallback",
                              f"planner could not start: {self._clean(exc, 300)}{cleanup}")
             return
         self.store.update_attempt(attempt_id, container=worker.container, endpoint=worker.endpoint,
                                   key=worker.key, conversation=worker.conversation, stage="launched",
                                   starting_sha=sha, runtime=ATTEMPT_RUNTIMES.get(worker.runtime, "openhands"))
+
+    def _planning_messages(self, thread):
+        """The owner's messages a planner reads: delivered ones, then pending ones."""
+        return ([m["text"] for m in self._delivered(thread)] +
+                [m["text"] for m in self.store.pending_messages(thread["id"])])
+
+    def _fallback_plan(self, thread):
+        """One bead when the planner gives none; a follow-up series' bead is its messages."""
+        if thread["followups"] > 0:
+            follow_ups = self._planning_messages(thread)
+            if follow_ups:
+                return plan.fallback_plan(thread["instruction"], follow_ups)
+        return plan.fallback_plan(thread["instruction"])
 
     def _on_planning(self, thread):
         attempt = self.store.current_attempt(thread["id"])
@@ -623,7 +635,7 @@ class Engine:
         else:
             beads, note = None, f"planner ended {status}"
         if beads is None:
-            self._store_plan(thread, plan.fallback_plan(thread["instruction"]), "fallback",
+            self._store_plan(thread, self._fallback_plan(thread), "fallback",
                              f"planned as one bead: {note}")
             return
         self._store_plan(thread, beads, attempt["provider"], note)
