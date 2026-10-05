@@ -379,6 +379,8 @@ class App:
             return self._json(400, {"error": "callback_url must be a string"})
         if callback and not client.may_call_back(callback):
             return self._json(400, {"error": "callback_url must be an http(s) URL on an allowed host"})
+        if callback and not client.callback_secret:
+            return self._json(400, {"error": "this client has no callback secret; mint one with messenger.apitoken"})
         new_repo, repo = payload.get("new_repo", False), payload.get("repo")
         if not isinstance(new_repo, bool):
             return self._json(400, {"error": "new_repo must be true or false"})

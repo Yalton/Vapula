@@ -30,7 +30,7 @@ def sha(token):
 def client(name="ancilla", token=TOKEN, **scope):
     return ApiClient(name, sha(token), tuple(scope.get("contacts", ("local",))),
                      tuple(scope.get("repos", ("yalt/*",))), scope.get("may_create_repo", False),
-                     tuple(scope.get("callback_hosts", ())))
+                     tuple(scope.get("callback_hosts", ())), scope.get("callback_secret", "s" * 40))
 
 
 class ConfigTests(unittest.TestCase):

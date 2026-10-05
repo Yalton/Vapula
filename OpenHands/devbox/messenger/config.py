@@ -8,7 +8,7 @@ import json
 import os
 import re
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -21,6 +21,7 @@ ORG = re.compile(r"^[A-Za-z0-9_.-]+$")
 SCRYPT = {"n": 2**14, "r": 8, "p": 1, "dklen": 32}
 CLIENT_NAME = re.compile(r"^[a-z0-9-]{1,40}$")
 SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+SECRET = re.compile(r"^[!-~]{32,256}$")
 HOST = re.compile(r"^[a-z0-9.-]+(:[0-9]{1,5})?$")
 TOKEN_PREFIX = "vap_"
 
@@ -48,6 +49,8 @@ class ApiClient:
     repos: tuple[str, ...]  # owner/name globs
     may_create_repo: bool = False
     callback_hosts: tuple[str, ...] = ()  # empty: any host; else host or host:port
+    # Signs callbacks, so it is kept as is (messenger.json is 0600); never in a repr.
+    callback_secret: str = field(default="", repr=False)
 
     def may_use_repo(self, repo):
         return any(fnmatchcase(repo, pattern) for pattern in self.repos)
@@ -137,7 +140,10 @@ def _api_client(raw, contact_ids) -> ApiClient:
     hosts = raw.get("callback_hosts", [])
     if not isinstance(hosts, list) or any(not isinstance(h, str) or not HOST.match(h) for h in hosts):
         raise ConfigError(f"api client {name}: callback_hosts must be a list of lowercase host or host:port")
-    return ApiClient(name, digest, tuple(contacts), tuple(repos), may_create, tuple(hosts))
+    secret = raw.get("callback_secret", "")
+    if not isinstance(secret, str) or secret and not SECRET.match(secret):
+        raise ConfigError(f"api client {name}: callback_secret must be 32-256 printable characters")
+    return ApiClient(name, digest, tuple(contacts), tuple(repos), may_create, tuple(hosts), secret)
 
 
 def load(path: Path | None = None) -> Config:
@@ -184,6 +190,10 @@ def new_token() -> tuple[str, str]:
     """A fresh bearer token and the SHA-256 hex that is all the config keeps of it."""
     token = TOKEN_PREFIX + secrets.token_urlsafe(32)
     return token, hashlib.sha256(token.encode()).hexdigest()
+
+
+def new_callback_secret() -> str:
+    return secrets.token_hex(32)
 
 
 def hash_password(password: str) -> str:

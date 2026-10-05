@@ -3,7 +3,9 @@
 A new client needs --contact and --repo (or --may-create-repo). Running it
 for an existing client replaces its token and keeps its scopes unless new
 ones are given. The token is printed once; messenger.json keeps only its
-SHA-256. Restart fleet-messenger to apply.
+SHA-256. A new client also gets a callback signing secret, printed once and
+kept in messenger.json (it must sign); --rotate-secret replaces it.
+Restart fleet-messenger to apply.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ def main(argv=None, path=None) -> None:
     parser.add_argument("--may-create-repo", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--callback-host", action="append", default=None,
                         help="host or host:port callbacks may go to (repeatable; none: any host)")
+    parser.add_argument("--rotate-secret", action="store_true", help="also replace the callback signing secret")
     parser.add_argument("--revoke", action="store_true", help="remove the client and its token")
     args = parser.parse_args(argv)
     if not config.CLIENT_NAME.match(args.name):
@@ -59,6 +62,9 @@ def main(argv=None, path=None) -> None:
     entry.setdefault("repos", [])
     entry.setdefault("may_create_repo", False)
     token, entry["token_sha256"] = config.new_token()
+    secret = None
+    if args.rotate_secret or not entry.get("callback_secret"):
+        secret = entry["callback_secret"] = config.new_callback_secret()
     # Validate the result before writing: a bad scope must not lock the service out.
     probe = path.with_name(f".{path.name}.check")
     try:
@@ -70,6 +76,9 @@ def main(argv=None, path=None) -> None:
         probe.unlink(missing_ok=True)
     _save(path, data)
     print(f"updated {args.name} in {path}; restart fleet-messenger to apply")
+    if secret:
+        print("callback secret (shown once; verifies X-Vapula-Signature-256):")
+        print(secret)
     print("token (shown once; send it as Authorization: Bearer <token>):")
     print(token)
 

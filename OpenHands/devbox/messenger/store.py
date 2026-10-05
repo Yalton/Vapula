@@ -11,11 +11,14 @@ import json
 import os
 import secrets
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
 FINAL = {"merged", "stalled", "failed"}
+# A job thread entering one of these queues a callback to its client.
+CALLBACK_EVENTS = {"merged": "job.finished", "failed": "job.finished", "stalled": "job.stalled"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
 INSERT OR IGNORE INTO meta VALUES ('version', 0);
@@ -52,6 +55,13 @@ CREATE TABLE IF NOT EXISTS beads (
   state TEXT NOT NULL DEFAULT 'pending', commit_sha TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (thread_id, series, seq));
 CREATE INDEX IF NOT EXISTS events_thread ON events (thread_id, seq);
+CREATE TABLE IF NOT EXISTS callbacks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL,
+  client TEXT NOT NULL, url TEXT NOT NULL, event TEXT NOT NULL, snapshot TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+  next_at REAL NOT NULL, first_at REAL NOT NULL, last_error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL, delivered_at TEXT);
+CREATE INDEX IF NOT EXISTS callbacks_due ON callbacks (status, next_at);
 """
 ATTEMPT_FIELDS = {"container", "endpoint", "key", "conversation", "starting_sha", "stage",
                   "commit_sha", "status", "detail", "finished_at", "runtime"}
@@ -186,18 +196,28 @@ class Store:
 
     def set_state(self, thread_id, state, reason="", held=False, **fields):
         """Move a thread; *held* marks a queued thread waiting for room, and any
-        other change clears it."""
+        other change clears it. A job thread that enters a callback state queues
+        its callback in the same transaction, so a change is reported exactly
+        once and survives a restart."""
         unknown = set(fields) - THREAD_FIELDS
         if unknown:
             raise ValueError(f"unknown thread fields: {sorted(unknown)}")
         sets = ", ".join(f"{k} = ?" for k in fields)
         with closing(self._connect()) as db, db:
-            if not db.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone():
+            before = db.execute("SELECT state, callback_url FROM threads WHERE id = ?", (thread_id,)).fetchone()
+            if not before:
                 raise KeyError(thread_id)
             v = self._bump(db)
             db.execute(f"UPDATE threads SET state = ?, reason = ?, held = ?, updated_at = ?, version = ?"
                        f"{', ' + sets if sets else ''} WHERE id = ?",
                        (state, reason, 1 if held else 0, now(), v, *fields.values(), thread_id))
+            if before["callback_url"] and state in CALLBACK_EVENTS and before["state"] != state:
+                row = dict(db.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone())
+                at = time.time()
+                db.execute("INSERT INTO callbacks (event_id, thread_id, client, url, event, snapshot,"
+                           " next_at, first_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (f"{thread_id}.{v}", thread_id, row["api_client"], row["callback_url"],
+                            CALLBACK_EVENTS[state], json.dumps(row), at, at, now()))
 
     def set_plan(self, thread_id, series, beads, planner):
         with closing(self._connect()) as db, db:
@@ -378,3 +398,20 @@ class Store:
 
     def changes_since(self, seq):
         return self._rows("SELECT * FROM threads WHERE version > ? ORDER BY version", (seq,))
+
+    # -- job callbacks (the outbox; only the callback deliverer reads it)
+    def due_callbacks(self, at, limit=20):
+        return self._rows("SELECT * FROM callbacks WHERE status = 'pending' AND next_at <= ?"
+                          " ORDER BY next_at, id LIMIT ?", (at, limit))
+
+    def callbacks(self, thread_id):
+        return self._rows("SELECT * FROM callbacks WHERE thread_id = ? ORDER BY id", (thread_id,))
+
+    def callback_tried(self, callback_id, *, status, next_at=None, error=""):
+        """Record one delivery attempt: status delivered, pending (retry at *next_at*) or failed."""
+        if status not in {"delivered", "pending", "failed"}:
+            raise ValueError(f"unknown callback status: {status}")
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE callbacks SET status = ?, attempts = attempts + 1, next_at = COALESCE(?, next_at),"
+                       " last_error = ?, delivered_at = ? WHERE id = ?",
+                       (status, next_at, error, now() if status == "delivered" else None, callback_id))
