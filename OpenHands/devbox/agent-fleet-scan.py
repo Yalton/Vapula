@@ -500,8 +500,8 @@ def current_tier(bead):
     for label in bead.get("labels") or []:
         if label.startswith("tier:"):
             tier = label.split(":", 1)[1]
-            return {"local": "local", "frontier": "frontier", "claude": "frontier",
-                    "codex": "frontier", "local-coder": "local"}.get(tier, "local")
+            return {"local-small": "local-small", "local": "local", "frontier": "frontier",
+                    "claude": "frontier", "codex": "frontier", "local-coder": "local"}.get(tier, "local")
     return "local"
 
 
@@ -944,7 +944,7 @@ def ensure_integration_branch(repo, branch, token):
     print(f"  {repo}: created {branch} from {default}")
 
 
-TIER_LABELS = {"tier:local": "2da44e", "tier:frontier": "7c3aed"}
+TIER_LABELS = {"tier:local-small": "8bc34a", "tier:local": "2da44e", "tier:frontier": "7c3aed"}
 HEALTH_LABELS = {"agent-stuck": "d73a49", "agent-blocked": "d29922"}
 
 
@@ -994,7 +994,9 @@ def record_view(worker, tier, broker_token, view):
     never fails a launch."""
     if view is not None:
         try:
-            public_tier = "frontier" if tier in usage.PROVIDERS else "local"
+            # Each local tier keeps its own name, so Messenger shows Pip's tickets under Pip.
+            public_tier = ("frontier" if tier in usage.PROVIDERS
+                           else tier if tier in usage.LOCAL_TIERS else "local")
             view_registry.record(worker, tier=public_tier, broker_token=broker_token, **view)
         except Exception as exc:  # noqa: BLE001 - visibility must not block a scan
             print(f"  fleet view: could not record {worker.container} ({exc})", file=sys.stderr)
@@ -1013,8 +1015,9 @@ def note_view_stopped(container, usage):
 # loaded them (tests, tools); _main refuses to dispatch without them.
 FLEET_SETTINGS = None
 # A resolved launch tier and the ticket provider whose agent it runs: frontier
-# tickets resolve to claude or codex before launch. Every other tier is local.
-TICKET_PROVIDERS = {"claude": "frontier", "codex": "frontier"}
+# tickets resolve to claude or codex before launch, local-small runs its own
+# agent (Pip). Every other tier is local.
+TICKET_PROVIDERS = {"claude": "frontier", "codex": "frontier", "local-small": "local-small"}
 
 
 def load_fleet_settings():
@@ -1044,14 +1047,14 @@ def ticket_engine(tier):
     if agent is None:
         print(f"  no settings agent takes {provider} tickets; launching on the runtime defaults")
         return None
-    return FLEET_SETTINGS.engine_for(agent, tier if provider == "frontier" else "local")
+    return FLEET_SETTINGS.engine_for(agent, tier if provider == "frontier" else provider)
 
 
 def tiers_without_agent():
     """Ticket tier labels no active settings agent takes; dispatch leaves them unclaimed."""
     if FLEET_SETTINGS is None:
         return []
-    return [f"tier:{provider}" for provider in ("local", "frontier")
+    return [f"tier:{provider}" for provider in project.TIERS
             if FLEET_SETTINGS.ticket_agent(provider) is None]
 
 

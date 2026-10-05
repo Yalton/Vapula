@@ -18,7 +18,18 @@ class ConfigTests(unittest.TestCase):
 
         self.assertEqual(result["integration_branch"], "integration")
         self.assertEqual(result["tier"], "local")
+        self.assertEqual(result["ladder"], ["local-small", "local", "frontier"])
+
+    def test_a_two_tier_ladder_still_validates(self):
+        result = project.config("o/r", lambda path: json.dumps({"ladder": ["local", "frontier"]}))
+
         self.assertEqual(result["ladder"], ["local", "frontier"])
+
+    def test_a_project_may_default_to_the_small_tier(self):
+        result = project.config("o/r", lambda path: json.dumps({"tier": "local-small"}))
+
+        self.assertEqual(result["tier"], "local-small")
+        self.assertEqual(result["ladder"], ["local-small", "local", "frontier"])
 
     def test_declared_values_override_the_defaults(self):
         raw = json.dumps({"tier": "frontier", "integration_branch": "staging"})
@@ -27,13 +38,13 @@ class ConfigTests(unittest.TestCase):
 
         self.assertEqual(result["tier"], "frontier")
         self.assertEqual(result["integration_branch"], "staging")
-        self.assertEqual(result["ladder"], ["local", "frontier"])
+        self.assertEqual(result["ladder"], ["local-small", "local", "frontier"])
 
     def test_legacy_tiers_are_rejected_from_project_configuration(self):
         result = project.config("o/r", lambda path: json.dumps({"tier": "claude", "ladder": ["local", "local-coder", "frontier"]}))
 
         self.assertEqual(result["tier"], "local")
-        self.assertEqual(result["ladder"], ["local", "frontier"])
+        self.assertEqual(result["ladder"], ["local-small", "local", "frontier"])
 
     def test_unparseable_config_falls_back_to_defaults_rather_than_failing(self):
         result = project.config("o/r", lambda path: "{not json")

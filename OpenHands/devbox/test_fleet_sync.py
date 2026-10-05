@@ -127,6 +127,17 @@ class TierLabelTests(unittest.TestCase):
         for p in self.patches:
             p.stop()
 
+    def test_a_declared_small_tier_is_kept_and_local_coder_still_maps_to_local(self):
+        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"]),
+                               self._issue(2, ["agent", "tier:local-coder"])], lambda n: [], existing={})
+
+        self.assertEqual(self.created, [("gitea-o/r#1", ["tier:local-small"]), ("gitea-o/r#2", ["tier:local"])])
+
+    def test_a_project_defaulting_to_the_small_tier_labels_new_beads_with_it(self):
+        sync.sync_repo("o/r", [self._issue(1, ["agent"])], lambda n: [], existing={}, default_tier="local-small")
+
+        self.assertEqual(self.created, [("gitea-o/r#1", ["tier:local-small"])])
+
     def _create(self, title, *, body, external_ref, metadata, labels=None):
         self.created.append((external_ref, labels))
         return "bead-new"

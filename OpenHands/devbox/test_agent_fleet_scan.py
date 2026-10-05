@@ -902,6 +902,35 @@ class WorkerBaseTests(unittest.TestCase):
 class EscalationTests(unittest.TestCase):
     LADDER = ["local", "frontier"]
 
+    def test_small_fails_twice_to_local_then_twice_to_frontier_then_stuck(self):
+        ladder = scan.project.DEFAULTS["ladder"]
+        steps = [("local-small", "attempts_local_small", ["tier:local"]),
+                 ("local", "attempts_local", ["tier:frontier"]),
+                 ("frontier", "attempts_frontier", ["tier:frontier", scan.STUCK_LABEL])]
+        for tier, key, labels in steps:
+            bead = {"id": "fleet-1", "labels": [f"tier:{tier}"],
+                    "metadata": {"repo": "o/r", "issue": 1, key: 2}}
+            with self.subTest(tier=tier):
+                with patch.object(scan.beads, "set_labels") as set_labels, \
+                        patch.object(scan, "gitea") as gitea, patch("builtins.print"):
+                    scan.escalate(bead, {"ladder": ladder}, "token")
+                set_labels.assert_called_once_with("fleet-1", labels)
+                self.assertIn(f"tier `{tier}`", gitea.call_args.args[3]["body"])
+
+    def test_one_small_failure_does_not_escalate(self):
+        bead = {"id": "fleet-1", "labels": ["tier:local-small"],
+                "metadata": {"repo": "o/r", "issue": 1, "attempts_local_small": 1}}
+        with patch.object(scan.beads, "set_labels") as set_labels, patch.object(scan, "gitea"):
+            scan.escalate(bead, {"ladder": scan.project.DEFAULTS["ladder"]}, "token")
+        set_labels.assert_not_called()
+
+    def test_a_small_ticket_in_a_two_tier_project_escalates_to_local(self):
+        self.assertEqual(scan.next_tier("local-small", self.LADDER), "local")
+
+    def test_the_small_label_is_its_own_tier_and_local_coder_is_still_local(self):
+        self.assertEqual(scan.current_tier({"labels": ["tier:local-small"]}), "local-small")
+        self.assertEqual(scan.current_tier({"labels": ["tier:local-coder"]}), "local")
+
     def test_next_tier_moves_up_the_ladder(self):
         self.assertEqual(scan.next_tier("local", self.LADDER), "frontier")
 
@@ -1178,8 +1207,8 @@ class KnownReposTests(unittest.TestCase):
 
 
 class LocalTierModelTests(unittest.TestCase):
-    def test_public_tier_set_is_local_and_frontier(self):
-        self.assertEqual(set(scan.project.DEFAULTS["ladder"]), {"local", "frontier"})
+    def test_the_default_ladder_is_small_then_local_then_frontier(self):
+        self.assertEqual(scan.project.DEFAULTS["ladder"], ["local-small", "local", "frontier"])
 
     def test_a_local_tier_needs_no_broker_grant(self):
         with patch.object(scan.broker_client, "register") as register, \
@@ -1212,10 +1241,13 @@ class AttemptsKeyTests(unittest.TestCase):
     def test_a_plain_tier_is_unchanged(self):
         self.assertEqual(scan.attempts_key("local"), "attempts_local")
 
+    def test_the_small_tier_counts_under_attempts_local_small(self):
+        self.assertEqual(scan.attempts_key("local-small"), "attempts_local_small")
+
     def test_every_configured_tier_produces_a_key_bd_accepts(self):
         import re
         pattern = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_.]*$")
-        for tier in ("local", "frontier"):
+        for tier in scan.project.TIERS:
             self.assertRegex(scan.attempts_key(tier), pattern)
 
     def test_escalation_reads_the_sanitised_key(self):
@@ -2971,8 +3003,51 @@ class FleetSettingsTests(unittest.TestCase):
         scan.load_fleet_settings()
         self.assertEqual(scan.usage.THRESHOLD, 55.0)
 
+    def test_small_tickets_run_pips_engine_on_the_small_endpoint(self):
+        from settings_fixture import with_pip
+        self.write(with_pip)
+        scan.load_fleet_settings()
+        self.assertEqual(scan.ticket_engine("local-small"), scan.fleet_settings.ResolvedEngine(
+            "opencode", "local-small", "nemotron-lightning:128k", "http://mlbox:8787/v1"))
+        self.assertEqual(scan.tiers_without_agent(), [])
+        with patch.object(scan.broker_client, "register") as register, \
+                worker_start(return_value=worker()) as start, \
+                patch.object(scan.view_registry, "record") as record:
+            scan.start_isolated("/w", "prompt", "local-small", BrokerLaunchTests.SETTINGS,
+                                view=BrokerLaunchTests.VIEW)
+        register.assert_not_called()
+        self.assertEqual((start.call_args.kwargs["model"], start.call_args.kwargs["base_url"]),
+                         ("nemotron-lightning:128k", "http://mlbox:8787/v1"))
+        self.assertEqual(record.call_args.kwargs["tier"], "local-small")
+
+    def test_small_tickets_stay_unclaimed_without_pip(self):
+        self.write()
+        scan.load_fleet_settings()
+        self.assertEqual(scan.tiers_without_agent(), ["tier:local-small"])
+        with patch.object(scan.beads, "ready_claim", return_value=None) as claim, \
+                patch.object(scan, "refuse_unmergeable_work"), patch("builtins.print") as printed:
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used=LOW_USAGE)
+        excluded = claim.call_args.kwargs["exclude_labels"]
+        self.assertIn("tier:local-small", excluded)
+        self.assertNotIn("tier:local", excluded)
+        self.assertIn("no settings agent takes local-small tickets",
+                      " ".join(str(c) for c in printed.call_args_list))
+
+    def test_a_claimed_small_ticket_without_pip_still_launches_on_the_runtime_defaults(self):
+        self.write()
+        scan.load_fleet_settings()
+        with patch("builtins.print") as printed:
+            self.assertIsNone(scan.ticket_engine("local-small"))
+        self.assertIn("local-small", " ".join(str(c) for c in printed.call_args_list))
+        with patch.object(scan.broker_client, "register") as register, \
+                worker_start(return_value=worker()) as start, patch("builtins.print"):
+            scan.start_isolated("/w", "prompt", "local-small", BrokerLaunchTests.SETTINGS)
+        register.assert_not_called()
+        self.assertEqual(start.call_args.kwargs, {"name": start.call_args.kwargs["name"]})
+
     def test_a_tier_with_no_ticket_agent_is_left_unclaimed(self):
-        self.write(lambda raw: raw["agents"][3].update(modes=["direct"]))
+        from settings_fixture import with_pip
+        self.write(lambda raw: (with_pip(raw), raw["agents"][3].update(modes=["direct"])))
         scan.load_fleet_settings()
         self.assertEqual(scan.tiers_without_agent(), ["tier:frontier"])
         with patch("builtins.print") as logged:

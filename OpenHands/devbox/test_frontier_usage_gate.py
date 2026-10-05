@@ -36,9 +36,9 @@ class ScannerUsageGateTests(unittest.TestCase):
             if method == "GET": return [{"name": "tier:frontier"}]
             created.append(payload); return {}
         with patch.object(scan, "gitea", side_effect=gitea):
-            self.assertEqual(scan.ensure_tier_labels("o/r", "token"), 3)
+            self.assertEqual(scan.ensure_tier_labels("o/r", "token"), 4)
         self.assertEqual({item["name"] for item in created},
-                         {"tier:local", "agent-stuck", "agent-blocked"})
+                         {"tier:local-small", "tier:local", "agent-stuck", "agent-blocked"})
 
     def test_frontier_ci_fix_launches_the_resolved_provider_with_a_broker_grant(self):
         pull = {"number": 7, "head": {"ref": "fix/issue-7", "sha": "abc"}, "base": {"ref": "integration"}}

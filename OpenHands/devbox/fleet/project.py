@@ -12,10 +12,14 @@ import tomllib
 
 CONFIG_PATH = ".fleet.json"
 
+# Every ticket tier, cheapest first. local-small is opt-in (a tier:local-small
+# label or a project "tier"); unlabelled tickets start at "tier".
+TIERS = ("local-small", "local", "frontier")
+
 DEFAULTS = {
     "integration_branch": "integration",
     "tier": "local",
-    "ladder": ["local", "frontier"],
+    "ladder": list(TIERS),
     # The controller, not a candidate-authored test, decides publication.  A
     # repository may override this with its documented CI-equivalent command.
     "verify_command": "python -m unittest discover -s tests -v",
@@ -85,7 +89,7 @@ def config(repo, fetch):
         return dict(DEFAULTS)
     merged = dict(DEFAULTS)
     merged.update({k: v for k, v in declared.items() if k in DEFAULTS})
-    allowed_tiers = {"local", "frontier"}
+    allowed_tiers = set(TIERS)
     if not isinstance(merged["tier"], str) or merged["tier"] not in allowed_tiers:
         merged["tier"] = DEFAULTS["tier"]
     if (not isinstance(merged["ladder"], list)
