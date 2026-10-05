@@ -1,7 +1,11 @@
-"""Fleet Messenger HTTP: login, JSON API, server-sent events, and the UI.
+"""Fleet Messenger HTTP: login, JSON API, server-sent events, the UI, and the job API.
 
 `App.handle` is a pure function of the request so it is tested without
 sockets; `serve` adapts it to http.server and adds the streaming route.
+
+Browser routes take only the session cookie. /api/v1/ (the job API) takes
+only a client's bearer token, and no bearer token reaches any other route.
+A bearer token is never sent by a browser on its own, so CSRF does not apply.
 """
 
 from __future__ import annotations
@@ -19,10 +23,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from fleet import view_registry
-from messenger import capacity, config, tickets
+from messenger import capacity, config, jobs, tickets
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
-                 "pr_number", "pr_url", "followups", "repo_created", "planner", "bead_seq", "created_at", "updated_at")
+                 "pr_number", "pr_url", "followups", "repo_created", "planner", "bead_seq", "api_client",
+                 "created_at", "updated_at")
 COOKIE = "fm_session"
 MAX_BODY = 65536
 KEEPALIVE_SECONDS = 5
@@ -58,6 +63,7 @@ def public_thread(row):
     data["repo_created"] = bool(row.get("repo_created"))
     data["planner"] = row.get("planner", "")
     data["bead_seq"] = row.get("bead_seq", 0)
+    data["api_client"] = row.get("api_client") or None
     data["beads"] = []
     return data
 
@@ -70,8 +76,10 @@ def _after(query):
 
 
 class App:
-    def __init__(self, cfg, store, engine, *, wake, ui_dir, can_write=lambda repo: True, live_usage=None):
+    def __init__(self, cfg, store, engine, *, wake, ui_dir, can_write=lambda repo: True, live_usage=None,
+                 gitea_url=""):
         self.cfg, self.store, self.engine, self.wake = cfg, store, engine, wake
+        self.gitea_url = gitea_url
         self.live_usage = live_usage or capacity.LiveUsage()
         self.ui_dir = Path(ui_dir) if ui_dir else None
         self.can_write = can_write
@@ -90,6 +98,8 @@ class App:
     def handle(self, method, path, headers, body):
         url = urlsplit(path)
         query = parse_qs(url.query)
+        if url.path.startswith("/api/v1/"):
+            return self._job_api(method, url.path, headers, body)
         if method == "POST":
             denied = self._csrf(headers, login=url.path == "/login")
             if denied:
@@ -192,8 +202,24 @@ class App:
         ]} for r in rows])
 
     def _create(self, contact_id, payload=None, query=None):
+        checked = self._direct_task(contact_id, payload)
+        if not isinstance(checked[1], str):
+            return checked  # an error response
+        repo, instruction = checked
+        tid = self.store.create_direct(contact_id, repo, instruction)
+        self.wake.set()
+        return self._json(201, public_thread(self.store.thread(tid)))
+
+    def _direct_task(self, contact_id, payload, *, scope=None):
+        """(repo, instruction) for a valid new direct task, else an error response.
+
+        Shared by the owner's form and the job API, so both refuse the same
+        things. *scope* is the ApiClient whose limits also apply; they are
+        checked before the Gitea write check so a client cannot use it to probe
+        repositories outside its scope.
+        """
         contact = self.cfg.contact(contact_id)
-        if contact is None:
+        if contact is None or scope is not None and contact_id not in scope.contacts:
             return self._json(404, {"error": "no such contact"})
         if "direct" not in contact.modes:
             return self._json(403, {"error": f"{contact.name} only works tickets"})
@@ -209,13 +235,15 @@ class App:
         if repo:
             if not config.REPO.match(repo):
                 return self._json(400, {"error": "repository must look like owner/name"})
+            if scope is not None and not scope.may_use_repo(repo):
+                return self._json(403, {"error": f"this client may not work in {repo}"})
             if not self.can_write(repo):
                 return self._json(403, {"error": f"the bot cannot write to {repo}"})
+        elif scope is not None and not scope.may_create_repo:
+            return self._json(403, {"error": "this client may not create repositories"})
         if not instruction or len(instruction) > 8000:
             return self._json(400, {"error": "instruction must be 1-8000 characters"})
-        tid = self.store.create_direct(contact_id, repo, instruction)
-        self.wake.set()
-        return self._json(201, public_thread(self.store.thread(tid)))
+        return repo, instruction
 
     def _thread(self, thread_id, payload=None, query=None):
         row = self.store.thread(thread_id)
@@ -298,6 +326,90 @@ class App:
         self.engine.retry(thread_id)
         self.wake.set()
         return self._json(202, {"ok": True})
+
+    # -- job API (bearer token)
+    def _job_api(self, method, path, headers, body):
+        h = {k.lower(): v for k, v in headers.items()}
+        scheme, _, token = (h.get("authorization") or "").partition(" ")
+        client = self.cfg.api_client(token.strip()) if scheme.lower() == "bearer" else None
+        if client is None:
+            return self._json(401, {"error": "a valid bearer token is required"},
+                              {"WWW-Authenticate": 'Bearer realm="vapula"'})
+        if method == "POST" and not (h.get("content-type") or "").lower().startswith("application/json"):
+            return self._json(415, {"error": "Content-Type must be application/json"})
+        try:
+            payload = json.loads(body or b"null")
+        except ValueError:
+            return self._json(400, {"error": "invalid JSON"})
+        routes = [
+            ("POST", r"/api/v1/jobs", self._job_create),
+            ("GET", r"/api/v1/jobs/([A-Za-z0-9_.-]+)", self._job_get),
+            ("POST", r"/api/v1/jobs/([A-Za-z0-9_.-]+)/messages", self._job_message),
+        ]
+        for verb, pattern, handler in routes:
+            match = re.fullmatch(pattern, path)
+            if match and verb == method:
+                return handler(client, *match.groups(), payload=payload)
+        return self._json(404, {"error": "not found"})
+
+    def _job(self, row):
+        return jobs.view(row, gitea_url=self.gitea_url, public_url=self.cfg.public_url)
+
+    def _owned(self, client, job_id):
+        """The client's own job thread, or None: another client's job reads as missing."""
+        row = self.store.thread(job_id)
+        if row is None or row.get("kind") != "direct" or row.get("api_client") != client.name:
+            return None
+        return row
+
+    def _job_create(self, client, payload=None):
+        if not isinstance(payload, dict):
+            return self._json(400, {"error": "body must be a JSON object"})
+        contact_id, ref = payload.get("contact"), payload.get("client_ref", "")
+        callback = payload.get("callback_url", "")
+        if not isinstance(contact_id, str):
+            return self._json(400, {"error": "contact must be a string"})
+        if not isinstance(ref, str) or len(ref) > jobs.CLIENT_REF_LIMIT or not ref.isprintable():
+            return self._json(400, {"error": f"client_ref must be a printable string of at most "
+                                             f"{jobs.CLIENT_REF_LIMIT} characters"})
+        if ref:
+            existing = self.store.job_for(client.name, ref)
+            if existing is not None:  # a retried submission: the job it already made
+                return self._json(200, self._job(existing))
+        if not isinstance(callback, str) or len(callback) > jobs.CALLBACK_URL_LIMIT:
+            return self._json(400, {"error": "callback_url must be a string"})
+        if callback and not client.may_call_back(callback):
+            return self._json(400, {"error": "callback_url must be an http(s) URL on an allowed host"})
+        if callback and not client.callback_secret:
+            return self._json(400, {"error": "this client has no callback secret; mint one with messenger.apitoken"})
+        new_repo, repo = payload.get("new_repo", False), payload.get("repo")
+        if not isinstance(new_repo, bool):
+            return self._json(400, {"error": "new_repo must be true or false"})
+        if new_repo == (isinstance(repo, str) and bool(repo.strip())):
+            return self._json(400, {"error": "give exactly one of repo or new_repo: true"})
+        if new_repo:
+            # The owner's form reads a missing repo as "create one"; here it must be asked for.
+            payload = {key: value for key, value in payload.items() if key != "repo"}
+        checked = self._direct_task(contact_id, payload, scope=client)
+        if not isinstance(checked[1], str):
+            return checked
+        repo, instruction = checked
+        tid, created = self.store.create_job(client.name, ref, contact_id, repo, instruction, callback)
+        if created:
+            self.wake.set()
+        return self._json(201 if created else 200, self._job(self.store.thread(tid)))
+
+    def _job_get(self, client, job_id, payload=None):
+        row = self._owned(client, job_id)
+        if row is None:
+            return self._json(404, {"error": "no such job"})
+        return self._json(200, self._job(row))
+
+    def _job_message(self, client, job_id, payload=None):
+        """Steer the client's own job, exactly as the owner's message box does."""
+        if self._owned(client, job_id) is None:
+            return self._json(404, {"error": "no such job"})
+        return self._message(job_id, payload=payload)
 
     def _static(self, path):
         if self.ui_dir is None:

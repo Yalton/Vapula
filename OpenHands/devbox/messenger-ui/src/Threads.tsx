@@ -67,7 +67,8 @@ export function Threads({ contact, selected, onSelect, onAuthLost }:
           <span className="line-clamp-2 text-sm font-medium leading-5 text-slate-100">{t.kind === "ticket" ? `#${t.issue ?? ""} ${t.title ?? ""}` : t.instruction}</span>
           <span className={`state-pill state-${t.state} shrink-0`}>{stateLabel(t.state)}</span>
         </span>
-        <span className="mt-2 block truncate text-xs text-slate-400">{t.repo || "New repository"}{t.readonly ? " · ticket" : ""}</span>
+        <span className="mt-2 flex items-center gap-2 text-xs text-slate-400"><span className="truncate">{t.repo || "New repository"}{t.readonly ? " · ticket" : ""}</span>
+          {t.api_client && <span className="shrink-0 rounded-full border border-sky-300/20 bg-sky-400/10 px-2 py-0.5 text-[11px] text-sky-200" title={`Submitted by API client ${t.api_client}`}>via {t.api_client}</span>}</span>
         {t.beads?.length > 0 && <span className="mt-2 block text-[11px] text-slate-500">{Math.min(t.bead_seq, t.beads.length)}/{t.beads.length} steps</span>}
       </button></li>)}
       {filtered.length === 0 && <li className="px-5 py-10 text-center text-sm text-slate-500">{query ? "No conversations match your search." : "No conversations yet. Start a task to begin."}</li>}

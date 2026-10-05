@@ -310,3 +310,19 @@ test("the seeded running bead task survives engine ticks without an error banner
   await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(page.getByText(/object is not subscriptable/)).toHaveCount(0);
 });
+
+test("a job API thread shows its client and opens from its job link", async ({ page }) => {
+  await signIn(page);
+  const item = page.getByRole("button", { name: /Seeded API job/ });
+  await expect(item.getByText("via ancilla")).toBeVisible();
+  await expect(page.getByRole("button", { name: /Seeded direct task/ }).getByText(/^via /)).toHaveCount(0);
+  const job = await page.evaluate(async () => {
+    const threads: { instruction: string; id: string; api_client: string | null }[] =
+      await (await fetch("/api/contacts/local/threads")).json();
+    return threads.find((t) => t.instruction === "Seeded API job")!;
+  });
+  expect(job.api_client).toBe("ancilla");
+  await page.goto(`/?contact=local&thread=${job.id}`);
+  await expect(page.getByText("seeded api stall")).toBeVisible();
+  await expect(page).toHaveURL(/\/$/);
+});

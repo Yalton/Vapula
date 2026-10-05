@@ -1,4 +1,4 @@
-"""Messenger configuration: who the contacts are, where new repositories go, and the owner's login hash. Hand-edited; any invalid field refuses startup."""
+"""Messenger configuration: who the contacts are, where new repositories go, the owner's login hash, and the job API's clients. Hand-edited (clients via messenger.apitoken); any invalid field refuses startup."""
 
 from __future__ import annotations
 
@@ -8,8 +8,10 @@ import json
 import os
 import re
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path
+from urllib.parse import urlsplit
 
 TIERS = {"local", "frontier"}
 PROVIDERS = {"claude", "codex"}
@@ -17,6 +19,11 @@ MODES = {"tickets", "direct"}
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ORG = re.compile(r"^[A-Za-z0-9_.-]+$")
 SCRYPT = {"n": 2**14, "r": 8, "p": 1, "dklen": 32}
+CLIENT_NAME = re.compile(r"^[a-z0-9-]{1,40}$")
+SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+SECRET = re.compile(r"^[!-~]{32,256}$")
+HOST = re.compile(r"^[a-z0-9.-]+(:[0-9]{1,5})?$")
+TOKEN_PREFIX = "vap_"
 
 
 class ConfigError(ValueError):
@@ -33,15 +40,62 @@ class Contact:
 
 
 @dataclass(frozen=True)
+class ApiClient:
+    """A service that submits jobs. Only the token's SHA-256 is kept; the token
+    is 256 random bits, so a fast hash is enough and no salt is needed."""
+    name: str
+    token_sha256: str
+    contacts: tuple[str, ...]
+    repos: tuple[str, ...]  # owner/name globs
+    may_create_repo: bool = False
+    callback_hosts: tuple[str, ...] = ()  # host or host:port; empty: no callbacks
+    # Signs callbacks, so it is kept as is (messenger.json is 0600); never in a repr.
+    callback_secret: str = field(default="", repr=False)
+
+    def may_use_repo(self, repo):
+        return any(fnmatchcase(repo, pattern) for pattern in self.repos)
+
+    def may_call_back(self, url):
+        """True for an http(s) URL with a host, no credentials, inside callback_hosts."""
+        if not url.isprintable() or any(ch.isspace() for ch in url):
+            return False  # http.client would refuse it at every delivery
+        try:
+            parts = urlsplit(url)
+            port = parts.port
+        except ValueError:
+            return False
+        if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
+            return False
+        if not self.callback_hosts:
+            return False  # an allowlist is the SSRF control, so none means no callbacks
+        host = parts.hostname.lower()
+        return host in self.callback_hosts or (port is not None and f"{host}:{port}" in self.callback_hosts)
+
+
+@dataclass(frozen=True)
 class Config:
     contacts: tuple[Contact, ...]
     repos: tuple[str, ...]
     password_scrypt: str
     max_direct_workers: int
     new_repo_org: str = "fleet"
+    api_clients: tuple[ApiClient, ...] = ()
+    public_url: str = ""  # the Messenger's own address, for links handed to API clients
 
     def contact(self, contact_id):
         return next((c for c in self.contacts if c.id == contact_id), None)
+
+    def api_client(self, token):
+        """The client holding bearer *token*, or None. Every client is compared,
+        in constant time, so the answer's timing says nothing about which matched."""
+        if not isinstance(token, str) or not token:
+            return None
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        found = None
+        for client in self.api_clients:
+            if hmac.compare_digest(digest, client.token_sha256):
+                found = client
+        return found
 
 
 def default_path() -> Path:
@@ -66,6 +120,32 @@ def _contact(raw) -> Contact:
             or len(set(modes)) != len(modes)):
         raise ConfigError(f"contact {cid}: modes must be a non-empty subset of {sorted(MODES)}")
     return Contact(cid, name.strip(), tier, provider, tuple(modes))
+
+
+def _api_client(raw, contact_ids) -> ApiClient:
+    if not isinstance(raw, dict):
+        raise ConfigError("api client must be an object")
+    name = raw.get("name")
+    if not (isinstance(name, str) and CLIENT_NAME.match(name)):
+        raise ConfigError(f"bad api client name: {name!r}")
+    digest = raw.get("token_sha256")
+    if not (isinstance(digest, str) and SHA256_HEX.match(digest)):
+        raise ConfigError(f"api client {name}: token_sha256 missing; run: python3 -m messenger.apitoken {name}")
+    contacts, repos = raw.get("contacts", []), raw.get("repos", [])
+    if not isinstance(contacts, list) or any(c not in contact_ids for c in contacts):
+        raise ConfigError(f"api client {name}: contacts must be a list of contact ids")
+    if not isinstance(repos, list) or any(not isinstance(r, str) or not r or "/" not in r for r in repos):
+        raise ConfigError(f"api client {name}: repos must be a list of owner/name globs")
+    may_create = raw.get("may_create_repo", False)
+    if not isinstance(may_create, bool):
+        raise ConfigError(f"api client {name}: may_create_repo must be true or false")
+    hosts = raw.get("callback_hosts", [])
+    if not isinstance(hosts, list) or any(not isinstance(h, str) or not HOST.match(h) for h in hosts):
+        raise ConfigError(f"api client {name}: callback_hosts must be a list of lowercase host or host:port")
+    secret = raw.get("callback_secret", "")
+    if not isinstance(secret, str) or secret and not SECRET.match(secret):
+        raise ConfigError(f"api client {name}: callback_secret must be 32-256 printable characters")
+    return ApiClient(name, digest, tuple(contacts), tuple(repos), may_create, tuple(hosts), secret)
 
 
 def load(path: Path | None = None) -> Config:
@@ -94,7 +174,28 @@ def load(path: Path | None = None) -> Config:
     stored = raw.get("password_scrypt")
     if not (isinstance(stored, str) and ":" in stored):
         raise ConfigError("password_scrypt missing; run: python3 -m messenger.passwd")
-    return Config(contacts, tuple(repos), stored, workers, org)
+    clients = raw.get("api_clients", [])
+    if not isinstance(clients, list):
+        raise ConfigError("api_clients must be a list")
+    clients = tuple(_api_client(c, set(ids)) for c in clients)
+    if len({c.name for c in clients}) != len(clients):
+        raise ConfigError("duplicate api client name")
+    if len({c.token_sha256 for c in clients}) != len(clients):
+        raise ConfigError("two api clients share a token")
+    public_url = raw.get("public_url", "")
+    if not isinstance(public_url, str) or public_url and urlsplit(public_url).scheme not in ("http", "https"):
+        raise ConfigError("public_url must be an http(s) URL")
+    return Config(contacts, tuple(repos), stored, workers, org, clients, public_url.rstrip("/"))
+
+
+def new_token() -> tuple[str, str]:
+    """A fresh bearer token and the SHA-256 hex that is all the config keeps of it."""
+    token = TOKEN_PREFIX + secrets.token_urlsafe(32)
+    return token, hashlib.sha256(token.encode()).hexdigest()
+
+
+def new_callback_secret() -> str:
+    return secrets.token_hex(32)
 
 
 def hash_password(password: str) -> str:

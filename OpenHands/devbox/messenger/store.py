@@ -11,11 +11,14 @@ import json
 import os
 import secrets
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
 FINAL = {"merged", "stalled", "failed"}
+# A job thread entering one of these queues a callback to its client.
+CALLBACK_EVENTS = {"merged": "job.finished", "failed": "job.finished", "stalled": "job.stalled"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
 INSERT OR IGNORE INTO meta VALUES ('version', 0);
@@ -26,6 +29,8 @@ CREATE TABLE IF NOT EXISTS threads (
   followups INTEGER NOT NULL DEFAULT 0, pr_number INTEGER, pr_url TEXT,
   repo_created INTEGER NOT NULL DEFAULT 0,
   planner TEXT NOT NULL DEFAULT '', bead_seq INTEGER NOT NULL DEFAULT 0,
+  api_client TEXT NOT NULL DEFAULT '', client_ref TEXT NOT NULL DEFAULT '',
+  callback_url TEXT NOT NULL DEFAULT '', held INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS attempts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, branch TEXT NOT NULL,
@@ -50,6 +55,13 @@ CREATE TABLE IF NOT EXISTS beads (
   state TEXT NOT NULL DEFAULT 'pending', commit_sha TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (thread_id, series, seq));
 CREATE INDEX IF NOT EXISTS events_thread ON events (thread_id, seq);
+CREATE TABLE IF NOT EXISTS callbacks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL,
+  client TEXT NOT NULL, url TEXT NOT NULL, event TEXT NOT NULL, snapshot TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+  next_at REAL NOT NULL, first_at REAL NOT NULL, last_error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL, delivered_at TEXT);
+CREATE INDEX IF NOT EXISTS callbacks_due ON callbacks (status, next_at);
 """
 ATTEMPT_FIELDS = {"container", "endpoint", "key", "conversation", "starting_sha", "stage",
                   "commit_sha", "status", "detail", "finished_at", "runtime"}
@@ -57,11 +69,21 @@ THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", 
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 MIGRATIONS = {
     "threads": {"repo_created": "INTEGER NOT NULL DEFAULT 0", "planner": "TEXT NOT NULL DEFAULT ''",
-                "bead_seq": "INTEGER NOT NULL DEFAULT 0"},
+                "bead_seq": "INTEGER NOT NULL DEFAULT 0",
+                # Job API: which client asked, its own reference, where to report back.
+                "api_client": "TEXT NOT NULL DEFAULT ''", "client_ref": "TEXT NOT NULL DEFAULT ''",
+                "callback_url": "TEXT NOT NULL DEFAULT ''",
+                # 1 while a queued thread waits for room (usage gate, worker limit, cleanup).
+                "held": "INTEGER NOT NULL DEFAULT 0"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0"},
 }
+# After MIGRATIONS: an upgraded database has no api_client column until then.
+INDEXES = """
+CREATE UNIQUE INDEX IF NOT EXISTS threads_client_ref ON threads (api_client, client_ref)
+  WHERE api_client != '' AND client_ref != '';
+"""
 
 
 def now() -> str:
@@ -82,6 +104,7 @@ class Store:
                 for name, decl in columns.items():
                     if name not in have:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+            db.executescript(INDEXES)
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=30)
@@ -97,14 +120,37 @@ class Store:
         with closing(self._connect()) as db:
             return [dict(r) for r in db.execute(sql, args).fetchall()]
 
-    def create_direct(self, contact, repo, instruction):
+    def create_direct(self, contact, repo, instruction, *, api_client="", client_ref="", callback_url=""):
         tid = f"d-{secrets.token_hex(6)}"
         with closing(self._connect()) as db, db:
             v, at = self._bump(db), now()
-            db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, created_at,"
-                       " updated_at, version) VALUES (?, 'direct', ?, ?, ?, 'queued', ?, ?, ?)",
-                       (tid, contact, repo, instruction, at, at, v))
+            db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, api_client,"
+                       " client_ref, callback_url, created_at, updated_at, version)"
+                       " VALUES (?, 'direct', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+                       (tid, contact, repo, instruction, api_client, client_ref, callback_url, at, at, v))
         return tid
+
+    def create_job(self, api_client, client_ref, contact, repo, instruction, callback_url=""):
+        """A direct thread for an API client: (id, True), or (existing id, False) when
+        the client already has a job under *client_ref*. Concurrent duplicates meet
+        the unique index, so exactly one is created."""
+        if client_ref:
+            existing = self.job_for(api_client, client_ref)
+            if existing is not None:
+                return existing["id"], False
+        try:
+            return self.create_direct(contact, repo, instruction, api_client=api_client,
+                                      client_ref=client_ref, callback_url=callback_url), True
+        except sqlite3.IntegrityError:
+            existing = self.job_for(api_client, client_ref) if client_ref else None
+            if existing is None:
+                raise
+            return existing["id"], False
+
+    def job_for(self, api_client, client_ref):
+        rows = self._rows("SELECT * FROM threads WHERE api_client = ? AND client_ref = ?",
+                          (api_client, client_ref))
+        return rows[0] if rows else None
 
     def upsert_ticket(self, thread_id, *, contact_tier, repo, title, issue, container,
                       started_at, stopped_at):
@@ -148,18 +194,30 @@ class Store:
         return self._rows(f"SELECT * FROM threads WHERE kind = 'direct' AND state IN ({marks})"
                           f" ORDER BY created_at, id", tuple(states))
 
-    def set_state(self, thread_id, state, reason="", **fields):
+    def set_state(self, thread_id, state, reason="", held=False, **fields):
+        """Move a thread; *held* marks a queued thread waiting for room, and any
+        other change clears it. A job thread that enters a callback state queues
+        its callback in the same transaction, so a change is reported exactly
+        once and survives a restart."""
         unknown = set(fields) - THREAD_FIELDS
         if unknown:
             raise ValueError(f"unknown thread fields: {sorted(unknown)}")
         sets = ", ".join(f"{k} = ?" for k in fields)
         with closing(self._connect()) as db, db:
-            if not db.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone():
+            before = db.execute("SELECT state, callback_url FROM threads WHERE id = ?", (thread_id,)).fetchone()
+            if not before:
                 raise KeyError(thread_id)
             v = self._bump(db)
-            db.execute(f"UPDATE threads SET state = ?, reason = ?, updated_at = ?, version = ?"
+            db.execute(f"UPDATE threads SET state = ?, reason = ?, held = ?, updated_at = ?, version = ?"
                        f"{', ' + sets if sets else ''} WHERE id = ?",
-                       (state, reason, now(), v, *fields.values(), thread_id))
+                       (state, reason, 1 if held else 0, now(), v, *fields.values(), thread_id))
+            if before["callback_url"] and state in CALLBACK_EVENTS and before["state"] != state:
+                row = dict(db.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone())
+                at = time.time()
+                db.execute("INSERT INTO callbacks (event_id, thread_id, client, url, event, snapshot,"
+                           " next_at, first_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (f"{thread_id}.{v}", thread_id, row["api_client"], row["callback_url"],
+                            CALLBACK_EVENTS[state], json.dumps(row), at, at, now()))
 
     def set_plan(self, thread_id, series, beads, planner):
         with closing(self._connect()) as db, db:
@@ -340,3 +398,20 @@ class Store:
 
     def changes_since(self, seq):
         return self._rows("SELECT * FROM threads WHERE version > ? ORDER BY version", (seq,))
+
+    # -- job callbacks (the outbox; only the callback deliverer reads it)
+    def due_callbacks(self, at, limit=20):
+        return self._rows("SELECT * FROM callbacks WHERE status = 'pending' AND next_at <= ?"
+                          " ORDER BY next_at, id LIMIT ?", (at, limit))
+
+    def callbacks(self, thread_id):
+        return self._rows("SELECT * FROM callbacks WHERE thread_id = ? ORDER BY id", (thread_id,))
+
+    def callback_tried(self, callback_id, *, status, next_at=None, error=""):
+        """Record one delivery attempt: status delivered, pending (retry at *next_at*) or failed."""
+        if status not in {"delivered", "pending", "failed"}:
+            raise ValueError(f"unknown callback status: {status}")
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE callbacks SET status = ?, attempts = attempts + 1, next_at = COALESCE(?, next_at),"
+                       " last_error = ?, delivered_at = ? WHERE id = ?",
+                       (status, next_at, error, now() if status == "delivered" else None, callback_id))
