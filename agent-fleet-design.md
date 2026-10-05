@@ -1,6 +1,6 @@
 # Agent fleet design — many repos, many agents, no double work
 
-Status: built. The local, codex and claude tiers all run on devhost. This began
+Status: built. The local-small, local, codex and claude tiers all run on devhost. This began
 as a design written around OpenHands Agent Canvas; Canvas was retired on
 2026-10-04 (PRs #8, #9 and #19), and the sections below say where the design
 changed. The running deployment is in `devhost-agents-runbook.md`.
@@ -122,18 +122,40 @@ worth paying for.
 
 ## Backends
 
-A bead carries a tier label, `tier:local` or `tier:frontier`; frontier resolves
-at launch to whichever subscription has more room (`fleet/usage.py`).
+A bead carries a tier label: `tier:local-small`, `tier:local` or
+`tier:frontier`. Frontier resolves at launch to whichever subscription has more
+room (`fleet/usage.py`). `local-small` is opt-in. A ticket gets it only when
+the owner labels it `tier:local-small`, or when its repository's `.fleet.json`
+says `"tier": "local-small"`. Unlabelled tickets start at `local`.
 
-- **local** — OpenCode in a detached worker container, pointed at the Headroom
-  proxy on devhost and the models on mlbox. Zero cost per token.
-- **codex** — the same OpenCode runtime, reaching the ChatGPT subscription
+- **local-small**: OpenCode in a detached worker container, pointed at the
+  Headroom proxy on devhost (`fleet.local_small_endpoint`) and Nemotron on mlbox.
+  Pip, its own ticket agent, runs it. This is for the simplest tasks. Zero cost
+  per token.
+- **local**: the same OpenCode runtime pointed at the llama.cpp server
+  (`fleet.local_endpoint`, `http://192.168.1.174:8080/v1`, `qwen3.6-35b-a3b`).
+  It takes everything else that is not worth paying for. Zero cost per token.
+- **codex**: the same OpenCode runtime, reaching the ChatGPT subscription
   through the credential broker.
-- **claude** — the Claude Code CLI run headless (`claude -p`) in the worker
+- **claude**: the Claude Code CLI run headless (`claude -p`) in the worker
   container, through the broker. The Claude subscription serves only Claude
   Code, so this tier cannot share OpenCode.
 
-All three use one image, `fleet-worker:latest`, built from
+A repository's `.fleet.json` may set the tier its new tickets start at and the
+ladder failures climb:
+
+```json
+{
+  "tier": "local-small",
+  "ladder": ["local-small", "local", "frontier"]
+}
+```
+
+The default is `"tier": "local"` with that three-step ladder. A two-step
+`["local", "frontier"]` ladder written before `local-small` existed still
+validates; a `tier:local-small` ticket in such a project escalates to `local`.
+
+All four use one image, `fleet-worker:latest`, built from
 `OpenHands/devhost/worker-image/Dockerfile` (`python:3.13-slim-trixie`, Node 22,
 `opencode-ai`, `@anthropic-ai/claude-code`).
 
@@ -229,7 +251,7 @@ What survives is escalation across **cost tiers**, which was always the valuable
 half:
 
 ```
-Nemotron (free, local)  --fails-->  Claude / Codex (subscription)
+Nemotron (local-small, opt-in)  --fails twice-->  qwen3.6 (local)  --fails twice-->  Claude / Codex (frontier)
 ```
 
 A 30B model quantised to 4 bits will not solve everything, and when it fails the

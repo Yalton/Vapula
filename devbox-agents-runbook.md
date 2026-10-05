@@ -7,7 +7,8 @@ still apply.
 
 The fleet now runs without Canvas. A scanner and Fleet Messenger launch
 disposable worker containers through one contract (`OpenHands/devhost/fleet/launch.py`);
-local work goes to the models on mlbox through the Headroom proxy, and frontier
+local work goes to the llama.cpp server (`qwen3.6-35b-a3b`), the opt-in
+local-small work to Nemotron on mlbox through the Headroom proxy, and frontier
 work goes to the Claude and ChatGPT subscriptions through a credential broker.
 
 ## What is running
@@ -26,7 +27,8 @@ work goes to the Claude and ChatGPT subscriptions through a credential broker.
 Fleet Messenger (devhost:8800)    agent-fleet-scan.timer
               \                    /
                fleet/launch.py  (one worker container per task)
-                 |-- local tier:  OpenCode --> headroom (172.17.0.1:8787) --> ollama on mlbox
+                 |-- local tier:        OpenCode --> llama.cpp (192.168.1.174:8080) --> qwen3.6-35b-a3b
+                 |-- local-small tier:  OpenCode --> headroom (172.17.0.1:8787) --> ollama on mlbox
                  |-- codex tier:  OpenCode --> fleet-broker (172.17.0.1:8790) --> ChatGPT subscription
                  `-- claude tier: Claude Code CLI, headless --> fleet-broker --> Claude subscription
 ```
@@ -192,12 +194,18 @@ login.
 
 ## Agent backends
 
-A bead carries `tier:local` or `tier:frontier`. Frontier resolves at launch to
-whichever subscription has more room (`fleet/usage.py`).
+A bead carries `tier:local-small`, `tier:local` or `tier:frontier`. Frontier
+resolves at launch to whichever subscription has more room (`fleet/usage.py`).
+`tier:local-small` is opt-in: the owner adds the label, or a repository's
+`.fleet.json` sets `"tier": "local-small"`. Two failures on a tier escalate to
+the next (`local-small`, then `local`, then `frontier`), and failing at the top
+marks the ticket `agent-stuck`. While no active agent takes local-small tickets
+(Pip archived), `tier:local-small` tickets stay unclaimed.
 
 | Tier | Runtime | Model path | Cost |
 |---|---|---|---|
-| local | OpenCode, detached container | Headroom to ollama on mlbox | free |
+| local-small | OpenCode, detached container | Headroom to ollama on mlbox (`fleet.local_small_endpoint`, Pip) | free |
+| local | OpenCode, detached container | llama.cpp server on 192.168.1.174:8080 (`fleet.local_endpoint`) | free |
 | codex | OpenCode, detached container | broker to the ChatGPT subscription | subscription |
 | claude | Claude Code CLI, headless (`claude -p`) | broker to the Claude subscription | subscription |
 
