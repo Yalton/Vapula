@@ -1,19 +1,14 @@
 import { Contact } from "./api";
 
-const identities: Record<string, { name: string; handle: string; avatar: string }> = {
-  local: { name: "Forge", handle: "@forge", avatar: "/avatars/forge.webp" },
-  claude: { name: "Clio", handle: "@clio", avatar: "/avatars/clio.webp" },
-  codex: { name: "Vector", handle: "@vector", avatar: "/avatars/vector.webp" },
-  frontier: { name: "Nova", handle: "@nova", avatar: "/avatars/nova.webp" },
-};
+type Identified = Pick<Contact, "id" | "name"> & Partial<Pick<Contact, "handle" | "avatar">>;
 
-export function agentIdentity(contact: Pick<Contact, "id" | "name"> | string) {
-  const id = typeof contact === "string" ? contact : contact.id;
-  const fallback = typeof contact === "string" ? contact : contact.name;
-  return identities[id] ?? { name: fallback, handle: `@${id}`, avatar: "" };
+/** The name, @handle and picture the fleet settings give an agent. A bare id has no picture. */
+export function agentIdentity(contact: Identified | string) {
+  if (typeof contact === "string") return { name: contact, handle: `@${contact}`, avatar: "" };
+  return { name: contact.name, handle: `@${contact.handle || contact.id}`, avatar: contact.avatar ?? "" };
 }
 
-export function AgentAvatar({ contact, size = 44 }: { contact: Pick<Contact, "id" | "name"> | string; size?: number }) {
+export function AgentAvatar({ contact, size = 44 }: { contact: Identified | string; size?: number }) {
   const identity = agentIdentity(contact);
   const className = "shrink-0 rounded-2xl object-cover ring-1 ring-white/10";
   return identity.avatar

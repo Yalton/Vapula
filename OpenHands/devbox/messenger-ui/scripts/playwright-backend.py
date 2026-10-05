@@ -2,7 +2,7 @@
 
 MESSENGER_UI_TEST_ROOT (scratch dir) and MESSENGER_UI_TEST_PORT let suites run side by side.
 """
-import json, os, socket, sys
+import json, os, shutil, socket, sys
 from pathlib import Path
 
 root = Path(os.environ.get("MESSENGER_UI_TEST_ROOT") or "/tmp/claude-1000/fm-task12")
@@ -14,11 +14,24 @@ sys.path.insert(0, str(devhost))
 from messenger import config  # noqa: E402
 
 (root / "messenger.json").write_text(json.dumps({
-    "contacts": [{"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["tickets", "direct"]}],
+    "contacts": [
+        {"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["tickets", "direct"]},
+        {"id": "claude", "name": "Claude", "tier": "frontier", "provider": "claude", "modes": ["direct"]},
+        {"id": "codex", "name": "Codex", "tier": "frontier", "provider": "codex", "modes": ["direct"]},
+        {"id": "frontier", "name": "Frontier", "tier": "frontier", "provider": None, "modes": ["tickets", "direct"]},
+    ],
     "repos": ["yalt/agent-integration-lab"],
     "max_direct_workers": 1,
     "password_scrypt": config.hash_password("pw"),
 }))
+# Fleet settings: migrated afresh from messenger.json on every run (portraits copied
+# from dist/avatars), with today's default models whatever the developer's env says.
+settings_file = root / "fleet-settings.json"
+for stale in (settings_file, settings_file.with_name(settings_file.name + ".last-good")):
+    stale.unlink(missing_ok=True)
+shutil.rmtree(root / "avatars", ignore_errors=True)
+for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL", "FLEET_OPENCODE_BASE_URL", "FLEET_USAGE_THRESHOLD"):
+    os.environ.pop(name, None)
 (root / "token").write_text("dummy-token\n")
 (root / "messenger.db").unlink(missing_ok=True)
 (root / "ws").mkdir(exist_ok=True)
@@ -130,7 +143,7 @@ for seq, bead_seq in enumerate((0, 1, 2), 4):
 # so the engine leaves the thread running instead of failing every tick.
 BEADED_WORKER = "fleet-direct-seededbeaded0000"
 beaded_attempt = store.new_attempt(beaded, f"direct/{beaded}", str(root / "ws" / "beaded"), "local",
-                                   bead_seq=2, runtime="claude-code")
+                                   bead_seq=2, runtime="claude-code", model="seeded-model:7b")
 store.update_attempt(beaded_attempt, container=BEADED_WORKER, endpoint="claude-code",
                      conversation="seeded-session", stage="launched")
 stalled_beads = store.create_direct("local", "yalt/agent-integration-lab", "Stalled bead task")
@@ -217,6 +230,8 @@ os.environ.update({
     "FLEET_MESSENGER_SKIP_WRITE_CHECK": "1",   # test only: dummy token cannot reach Gitea
     "GITEA_URL": "http://127.0.0.1:1",
     "FLEET_DOCKER": str(fake_docker),
+    "FLEET_SETTINGS": str(settings_file),
+    "FLEET_AVATARS_DIR": str(root / "avatars"),
 })
 os.chdir(devhost)
 os.execvp(sys.executable, [sys.executable, "-m", "messenger"])

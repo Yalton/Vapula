@@ -175,8 +175,8 @@ function LiveUsageBar({ usage }: { usage: LiveUsage }) {
   </div>;
 }
 
-export function ThreadView({ threadId, contact, onBack, onAuthLost }:
-  { threadId: string; contact: Contact | null; onBack: () => void; onAuthLost: () => void }) {
+export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
+  { threadId: string; contact: Contact | null; contacts: Contact[]; onBack: () => void; onAuthLost: () => void }) {
   const [thread, setThread] = useState<Thread | null>(null);
   const [events, setEvents] = useState<CachedEvent[]>([]);
   const [text, setText] = useState("");
@@ -266,16 +266,19 @@ export function ThreadView({ threadId, contact, onBack, onAuthLost }:
 
   if (!thread) return loadError ? <div className="p-6 text-red-400" role="alert">{loadError}</div>
     : <div className="p-6 text-sm text-neutral-400" role="status">Loading task…</div>;
-  const identity = agentIdentity(contact ?? thread.contact ?? "agent");
+  // The thread's own agent from the settings, so a bare id never loses the persona name or picture.
+  const agent = contacts.find((c) => c.id === thread.contact) ?? contact ?? thread.contact ?? "agent";
+  const identity = agentIdentity(agent);
   return (
     <main className="flex h-full min-h-0 flex-col bg-[#0c1221]">
       <header className="flex min-h-20 items-center gap-3 border-b border-white/8 bg-[#111827] px-5">
         <button onClick={onBack} aria-label="Back to conversations" className="mr-1 hidden rounded-lg p-2 text-slate-400 hover:bg-white/5 max-sm:block"><ArrowLeft size={19} /></button>
-        <AgentAvatar contact={contact ?? thread.contact ?? "agent"} size={42} />
+        <AgentAvatar contact={agent} size={42} />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2"><span className="truncate text-sm font-semibold text-white">{identity.name}</span>
             <span className={`state-pill state-${thread.state}`} data-testid="state">{thread.state.replaceAll("_", " ")}</span></div>
-          <div className="mt-1 truncate text-xs text-slate-400">{thread.repo || "New repository"}{thread.repo_created && thread.repo ? " · new" : ""}</div>
+          <div className="mt-1 truncate text-xs text-slate-400">{thread.repo || "New repository"}{thread.repo_created && thread.repo ? " · new" : ""}
+            {thread.model ? <span data-testid="thread-model"> · {thread.model}</span> : null}</div>
         </div>
         {thread.pr_url && <a className="inline-flex items-center gap-1 rounded-xl border border-white/10 px-3 py-2 text-xs text-violet-200 hover:bg-white/5" href={thread.pr_url} target="_blank" rel="noreferrer">PR #{thread.pr_number}<ExternalLink size={13} /></a>}
         {thread.state === "stalled" && <button onClick={retry} disabled={retrying} aria-label="Retry" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{retrying ? "Retrying…" : "Retry"}</span></button>}
@@ -332,7 +335,7 @@ export function ThreadView({ threadId, contact, onBack, onAuthLost }:
               <div data-testid="owner-event" className="ml-auto w-fit max-w-[85%] rounded-2xl rounded-tr-sm bg-violet-400/16 px-4 py-3 text-sm leading-6 text-slate-100 ring-1 ring-violet-300/15">
                 <div className="mb-1 text-xs font-semibold text-violet-200">You</div>
                 <EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />
-              </div> : <div className="flex items-start gap-3"><AgentAvatar contact={contact ?? thread.contact ?? "agent"} size={32} />
+              </div> : <div className="flex items-start gap-3"><AgentAvatar contact={agent} size={32} />
               <div className={`min-w-0 max-w-[88%] rounded-2xl rounded-tl-sm border px-4 py-3 text-sm leading-6 text-slate-100 ${entry.kind === "event" && (entry.event.kind === "AgentErrorEvent" || entry.event.type === "error") ? "border-rose-300/25 bg-rose-300/10" : "border-white/8 bg-[#1b2436]"}`}>
                 <div className="mb-1 text-xs font-semibold text-violet-200">{identity.name}</div>
                 {entry.kind === "tokens" ? <div data-testid="opencode-token" className="whitespace-pre-wrap">{entry.events.map((item) => contentText(item.event.content)).join("\n\n")}</div> :

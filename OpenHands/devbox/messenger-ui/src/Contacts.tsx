@@ -20,7 +20,7 @@ export function Contacts({ contacts, selected, onSelect, alerts }:
           <AgentAvatar contact={c} size={42} />
           <span className="min-w-0 max-lg:hidden">
             <span className="block truncate text-sm font-semibold text-slate-100">{identity.name}</span>
-            <span className="block truncate text-xs text-slate-400">{identity.handle} · {c.name}</span>
+            <span className="block truncate text-xs text-slate-400">{identity.handle} · {c.engine || c.provider || c.tier}</span>
           </span>
         </button>;
       })}

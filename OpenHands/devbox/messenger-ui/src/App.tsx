@@ -49,7 +49,7 @@ export function App() {
       <Threads contact={contact} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />
     </div>}
     {thread ? <div className="min-w-0 max-sm:col-start-2">
-      <ThreadView key={thread.id} threadId={thread.id} contact={contact} onBack={() => setThread(null)} onAuthLost={() => setAuthed(false)} />
+      <ThreadView key={thread.id} threadId={thread.id} contact={contact} contacts={contacts} onBack={() => setThread(null)} onAuthLost={() => setAuthed(false)} />
     </div> : <main className="flex min-w-0 items-center justify-center bg-[#0c1221] max-sm:hidden">
       <div className="max-w-md px-8 text-center">
         <div className="mx-auto mb-7 flex h-20 w-20 items-center justify-center rounded-3xl bg-violet-400/10 text-violet-200 ring-1 ring-violet-300/15"><MessageCircleMore size={35} /></div>

@@ -1,4 +1,8 @@
-export type Contact = { id: string; name: string; tier: string; provider: string | null; modes: string[] };
+/** An agent from the fleet settings. handle, avatar (a URL or "") and engine (a short label) come from the server. */
+export type Contact = {
+  id: string; name: string; tier: string; provider: string | null; modes: string[];
+  handle?: string; avatar?: string; engine?: string;
+};
 export type Thread = {
   id: string; kind: "direct" | "ticket"; contact: string | null; repo: string; title: string | null;
   issue: number | null;
@@ -8,6 +12,8 @@ export type Thread = {
   /** The job API client that submitted this thread; null for the owner's own. */
   api_client?: string | null;
   messages?: OwnerMessage[]; live_usage?: LiveUsage | null;
+  /** The model the current attempt launched with; "" before the first launch. */
+  model?: string;
 };
 /** The running worker's broker grant so far (frontier workers only). */
 export type LiveUsage = { provider: string | null; input_tokens: number; output_tokens: number; requests: number; denied: number; budget: number; active: number };

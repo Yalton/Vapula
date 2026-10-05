@@ -6,7 +6,7 @@ test("login, open a contact, start a task, see it queued", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible();
   await page.getByLabel("Password").fill("pw");
   await page.getByRole("button", { name: "Sign in" }).click();
-  await expect(page.getByRole("button", { name: /Local/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Forge/ })).toBeVisible();
   await expect(page.getByText("Forge", { exact: true }).first()).toBeVisible();
   await page.getByRole("button", { name: "New task" }).click();
   await page.getByLabel("Repository").fill("yalt/agent-integration-lab");
@@ -22,24 +22,29 @@ async function signIn(page: import("@playwright/test").Page) {
   await expect(page.getByRole("img", { name: "Forge avatar" }).first()).toBeVisible();
 }
 
-test("each agent has a distinct displayed name and avatar", async ({ page }) => {
-  let calls = 0;
-  await page.route("**/api/contacts", (route) => {
-    if (++calls === 1) return route.continue();
-    return route.fulfill({ json: [
-    { id: "local", name: "Local", tier: "local", provider: null, modes: ["direct"] },
-    { id: "claude", name: "Claude", tier: "frontier", provider: "claude", modes: ["direct"] },
-    { id: "codex", name: "Codex", tier: "frontier", provider: "codex", modes: ["direct"] },
-    { id: "frontier", name: "Frontier", tier: "frontier", provider: null, modes: ["direct"] },
-    ] });
-  });
+test("each agent shows its settings name, handle, engine and avatar", async ({ page }) => {
   await signIn(page);
-  for (const name of ["Forge", "Clio", "Vector", "Nova"]) {
-    const avatar = page.getByRole("img", { name: `${name} avatar` });
+  for (const [name, id] of [["Forge", "local"], ["Clio", "claude"], ["Vector", "codex"], ["Nova", "frontier"]]) {
+    const avatar = page.getByRole("navigation", { name: "Agents" }).getByRole("img", { name: `${name} avatar` });
     await expect(avatar).toBeVisible();
-    await expect(avatar).toHaveAttribute("src", `/avatars/${name.toLowerCase()}.webp`);
+    await expect(avatar).toHaveAttribute("src", new RegExp(`^/avatars/${id}-[0-9a-f]{12}\\.webp$`));
     await expect(avatar).toHaveJSProperty("naturalWidth", 256);
   }
+  const forge = page.getByRole("navigation", { name: "Agents" }).getByRole("button", { name: /Forge/ });
+  await expect(forge).toContainText("@forge · OpenCode · local · nemotron-lightning:128k");
+  await expect(page.getByRole("heading", { name: "Forge" })).toBeVisible();
+  await expect(page.getByText("@forge · OpenCode · local · nemotron-lightning:128k").last()).toBeVisible();
+});
+
+test("an agent without a picture shows its initial", async ({ page }) => {
+  await signIn(page);
+  await page.route("**/api/contacts", (route) => route.fulfill({ json: [
+    { id: "anvil", name: "Anvil", tier: "local", provider: null, modes: ["direct"], handle: "anvil", avatar: "",
+      engine: "OpenCode · local · qwen3-coder:30b" },
+  ] }));
+  await page.reload();
+  const avatar = page.getByRole("navigation", { name: "Agents" }).getByRole("img", { name: "Anvil avatar" });
+  await expect(avatar).toHaveText("A");
 });
 
 test("new task dialog supports keyboard focus, escape, and submission", async ({ page }) => {
@@ -325,4 +330,10 @@ test("a job API thread shows its client and opens from its job link", async ({ p
   await page.goto(`/?contact=local&thread=${job.id}`);
   await expect(page.getByText("seeded api stall")).toBeVisible();
   await expect(page).toHaveURL(/\/$/);
+});
+
+test("a thread header names the model its attempt runs", async ({ page }) => {
+  await signIn(page);
+  await page.getByRole("button", { name: /Beaded progress task/ }).click();
+  await expect(page.getByTestId("thread-model")).toHaveText(/seeded-model:7b/);
 });
