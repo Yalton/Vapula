@@ -3,12 +3,18 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import usage
 
 def window(five, seven): return {"five_hour": five, "seven_day": seven}
 
 class UsageTests(unittest.TestCase):
+    def test_set_threshold_moves_the_gate(self):
+        with patch.object(usage, "THRESHOLD", usage.THRESHOLD):
+            usage.set_threshold(40)
+            self.assertEqual(usage.THRESHOLD, 40.0)
+            self.assertFalse(usage.available("codex", {"five_hour": 0, "seven_day": 45}))
     def test_threshold_is_seventy(self): self.assertEqual(usage.THRESHOLD, 70.0)
     def test_unknown_is_unavailable(self):
         self.assertFalse(usage.available("claude", None)); self.assertFalse(usage.available("codex", None))

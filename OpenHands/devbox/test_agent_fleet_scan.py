@@ -2895,5 +2895,112 @@ class UndefinedNameTests(unittest.TestCase):
         self.assertEqual(sorted(missing), [])
 
 
+LOW_USAGE = {"claude": {"five_hour": 1, "seven_day": 1}, "codex": {"five_hour": 1, "seven_day": 1}}
+
+
+class FleetSettingsTests(unittest.TestCase):
+    """Ticket workers run their ticket agent's engine; the scanner never writes the settings."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        root = Path(self.dir.name)
+        self.path = root / "fleet-settings.json"
+        self.avatars = root / "avatars"
+        (root / "ui" / "avatars").mkdir(parents=True)
+        (root / "ui" / "avatars" / "forge.webp").write_bytes(b"portrait")
+        (root / "messenger.json").write_text(json.dumps({"contacts": [
+            {"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["tickets", "direct"]},
+            {"id": "frontier", "name": "Frontier", "tier": "frontier", "provider": None, "modes": ["tickets"]}]}))
+        env = patch.dict(os.environ, {"FLEET_SETTINGS": str(self.path),
+                                      "FLEET_MESSENGER_CONFIG": str(root / "messenger.json"),
+                                      "FLEET_MESSENGER_UI": str(root / "ui"),
+                                      "FLEET_AVATARS_DIR": str(self.avatars)})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("FLEET_OPENCODE_MODEL", "FLEET_OPENCODE_BASE_URL", "FLEET_CLAUDE_MODEL"):
+            os.environ.pop(name, None)  # patch.dict restores them
+        for target, value in ((scan, "FLEET_SETTINGS"), (scan.usage, "THRESHOLD")):
+            patcher = patch.object(target, value, getattr(target, value))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        scan.fleet_settings._cache.clear()
+        scan.fleet_settings._errors.clear()
+
+    def write(self, change=None):
+        from settings_fixture import sample, write_settings
+        raw = sample()
+        if change:
+            change(raw)
+        write_settings(self.path, raw)
+
+    def test_a_run_before_messenger_migrated_reads_settings_in_memory_and_writes_nothing(self):
+        settings = scan.load_fleet_settings()
+        self.assertEqual(settings.agent("local").name, "Forge")
+        self.assertFalse(self.path.exists())
+        self.assertFalse(scan.fleet_settings.last_good_path(self.path).exists())
+        self.assertFalse(self.avatars.exists())
+        with worker_start(return_value=worker()) as start:
+            scan.start_isolated("/w", "prompt", "local", BrokerLaunchTests.SETTINGS)
+        self.assertEqual(start.call_args.kwargs["model"], "nemotron-lightning:128k")
+        self.assertEqual(start.call_args.kwargs["base_url"], "http://172.17.0.1:8787/v1")
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.avatars.exists())
+
+    def test_local_tickets_run_the_local_ticket_agents_model_and_endpoint(self):
+        self.write(lambda raw: (raw["agents"][0]["engine"].update(model="qwen3-coder:30b"),
+                                raw["fleet"].update(local_endpoint="http://mlbox:11434/v1")))
+        scan.load_fleet_settings()
+        with worker_start(return_value=worker()) as start:
+            scan.start_isolated("/w", "prompt", "local", BrokerLaunchTests.SETTINGS)
+        self.assertEqual((start.call_args.kwargs["model"], start.call_args.kwargs["base_url"]),
+                         ("qwen3-coder:30b", "http://mlbox:11434/v1"))
+
+    def test_frontier_tickets_run_the_auto_agents_model_for_the_chosen_provider(self):
+        self.write(lambda raw: raw["agents"][3]["engine"]["models"].update(codex="gpt-6"))
+        scan.load_fleet_settings()
+        with patch.object(scan.broker_client, "register", return_value="grant"), \
+                worker_start(return_value=worker()) as start:
+            scan.start_isolated("/w", "prompt", "codex", BrokerLaunchTests.SETTINGS)
+        self.assertEqual(start.call_args.kwargs["model"], "gpt-6")
+
+    def test_the_usage_threshold_comes_from_the_settings(self):
+        self.write(lambda raw: raw["fleet"].update(usage_threshold=55))
+        scan.load_fleet_settings()
+        self.assertEqual(scan.usage.THRESHOLD, 55.0)
+
+    def test_a_tier_with_no_ticket_agent_is_left_unclaimed(self):
+        self.write(lambda raw: raw["agents"][3].update(modes=["direct"]))
+        scan.load_fleet_settings()
+        self.assertEqual(scan.tiers_without_agent(), ["tier:frontier"])
+        with patch("builtins.print") as logged:
+            self.assertIsNone(scan.ticket_engine("claude"))  # repairs of claimed beads still launch
+        self.assertIn("frontier", " ".join(str(c) for c in logged.call_args_list))
+        with patch.object(scan.beads, "ready_claim", return_value=None) as claim, \
+                patch.object(scan, "refuse_unmergeable_work"), patch("builtins.print") as printed:
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used=LOW_USAGE)
+        self.assertIn("tier:frontier", claim.call_args.kwargs["exclude_labels"])
+        self.assertIn("no settings agent takes frontier tickets",
+                      " ".join(str(c) for c in printed.call_args_list))
+
+    def test_unusable_settings_abort_the_run(self):
+        self.path.write_text("{broken")
+        before = self.path.read_text()
+        with patch("sys.stderr", new_callable=io.StringIO) as err, \
+                patch("sys.argv", ["agent-fleet-scan.py"]), \
+                patch.object(scan, "arm_watchdog"), patch.object(scan, "phase"), \
+                patch.object(scan, "bot_login") as login, \
+                patch.object(scan, "dispatch") as dispatch:
+            with self.assertRaises(scan.fleet_settings.SettingsError):
+                scan.load_fleet_settings()
+            self.assertEqual(scan._main(), 1)
+        self.assertIn("refusing to run", err.getvalue())
+        login.assert_not_called()
+        dispatch.assert_not_called()
+        self.assertEqual(self.path.read_text(), before)
+        self.assertFalse(scan.fleet_settings.last_good_path(self.path).exists())
+        self.assertFalse(self.avatars.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

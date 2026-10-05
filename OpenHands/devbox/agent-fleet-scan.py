@@ -41,6 +41,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fleet import beads, broker_client, isolation, launch, merge, project, recovery, subscription, sync, usage, view_registry
+from fleet import settings as fleet_settings
 
 # Configuration comes from the environment when present, so tests and the host
 # systemd timer can point the same script at different services.
@@ -1008,6 +1009,52 @@ def note_view_stopped(container, usage):
         print(f"  fleet view: could not mark {container} stopped ({exc})", file=sys.stderr)
 
 
+# This run's fleet settings (load_fleet_settings). None only before a run has
+# loaded them (tests, tools); _main refuses to dispatch without them.
+FLEET_SETTINGS = None
+# A resolved launch tier and the ticket provider whose agent it runs: frontier
+# tickets resolve to claude or codex before launch. Every other tier is local.
+TICKET_PROVIDERS = {"claude": "frontier", "codex": "frontier"}
+
+
+def load_fleet_settings():
+    """Read the fleet settings once for this run; never writes them.
+
+    Before Messenger has created the file the migration is used in memory.
+    Settings that are invalid with no last-good copy raise SettingsError:
+    the run must not dispatch on guessed defaults.
+    """
+    global FLEET_SETTINGS
+    FLEET_SETTINGS = fleet_settings.current(create=False)
+    usage.set_threshold(FLEET_SETTINGS.fleet.usage_threshold)
+    return FLEET_SETTINGS
+
+
+def ticket_engine(tier):
+    """The ticket agent's engine for a launch on *tier*; None for runtime defaults.
+
+    None also when no ticket agent takes the provider: repair, CI-fix and
+    conflict launches of already-claimed beads must not fail. New tickets
+    for such tiers are kept unclaimed by tiers_without_agent().
+    """
+    if FLEET_SETTINGS is None or tier == "frontier":
+        return None
+    provider = TICKET_PROVIDERS.get(tier, "local")
+    agent = FLEET_SETTINGS.ticket_agent(provider)
+    if agent is None:
+        print(f"  no settings agent takes {provider} tickets; launching on the runtime defaults")
+        return None
+    return FLEET_SETTINGS.engine_for(agent, tier if provider == "frontier" else "local")
+
+
+def tiers_without_agent():
+    """Ticket tier labels no active settings agent takes; dispatch leaves them unclaimed."""
+    if FLEET_SETTINGS is None:
+        return []
+    return [f"tier:{provider}" for provider in ("local", "frontier")
+            if FLEET_SETTINGS.ticket_agent(provider) is None]
+
+
 def start_isolated(workdir, prompt, tier, settings, on_launch=None, on_worker=None, view=None):
     """Launch one worker, minting a broker grant first for subscription tiers.
 
@@ -1024,8 +1071,10 @@ def start_isolated(workdir, prompt, tier, settings, on_launch=None, on_worker=No
     stop and revoke.
     """
     name = isolation.new_worker_name()
+    engine = ticket_engine(tier)
+    extra = {"engine": engine} if engine is not None else {}
     worker, token = launch.start(workdir, prompt, tier, settings=settings,
-                                 name=name, on_worker=on_worker, on_launch=on_launch)
+                                 name=name, on_worker=on_worker, on_launch=on_launch, **extra)
     return record_view(worker, tier, token, view)
 
 
@@ -1242,7 +1291,11 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     immediately rather than left in_progress with nothing working it.
     """
     used = provider_usage() if used is None else used
-    exclude = usage.unavailable_tiers(used) + ["tier:claude", "tier:codex", "tier:local-coder", STUCK_LABEL]
+    missing = tiers_without_agent()
+    for label in missing:
+        print(f"  no settings agent takes {label.split(':', 1)[1]} tickets; left unclaimed")
+    exclude = (usage.unavailable_tiers(used) + missing
+               + ["tier:claude", "tier:codex", "tier:local-coder", STUCK_LABEL])
     if dry_run:
         # Read-only: claiming here would leave beads in_progress with no worker
         # behind them, which is the opposite of what a dry run is for.
@@ -2580,6 +2633,13 @@ def _main():
     args = parser.parse_args()
 
     arm_watchdog()
+
+    phase("settings")
+    try:
+        load_fleet_settings()
+    except fleet_settings.SettingsError as exc:
+        print(f"fleet settings unusable, refusing to run: {exc}", file=sys.stderr)
+        return 1
 
     phase("usage-gate")
     # Direct usage filtering is per tier at dispatch and CI remediation time.

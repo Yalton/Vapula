@@ -28,3 +28,9 @@ def choose_provider(used, allowed=PROVIDERS, threshold=None):
 def unavailable_tiers(used, threshold=None):
     # Providers are an implementation detail of the one public frontier tier.
     return ["tier:frontier"] if choose_provider(used, threshold=threshold) is None else []
+
+
+def set_threshold(value):
+    """Use the fleet settings' usage gate (percent) for the rest of this process."""
+    global THRESHOLD
+    THRESHOLD = float(value)
