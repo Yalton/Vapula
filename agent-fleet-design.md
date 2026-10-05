@@ -195,7 +195,9 @@ measures them. Before claiming, the scanner reads each provider's windows from
 the broker (`provider_usage()` in `agent-fleet-scan.py`):
 
 - a provider is usable while its seven-day window is under
-  `FLEET_USAGE_THRESHOLD` (default 70%);
+  the usage threshold (default 70%), which comes from `fleet-settings.json`
+  (`fleet.usage_threshold`, editable on the settings page; the
+  `FLEET_USAGE_THRESHOLD` env var is only a test fallback);
 - Claude also needs its five-hour window under the threshold;
 - a broker that is down, or a provider that needs login, gives that provider no
   capacity, so frontier work stays queued rather than running blind.
@@ -234,7 +236,7 @@ A 30B model quantised to 4 bits will not solve everything, and when it fails the
 next attempt should be made by a stronger model rather than by the same one
 again. The pieces already exist: a run ending without a pull request, or reaching
 `agent-stuck` after `MAX_ATTEMPTS`, is the escalation signal; `tier:frontier` is
-the higher tier; and `FLEET_USAGE_THRESHOLD` already stops escalation once a
+the higher tier; and the usage threshold (`fleet.usage_threshold` in `fleet-settings.json`; the env var `FLEET_USAGE_THRESHOLD` is only a test fallback) already stops escalation once a
 subscription window is spent. No difficulty classifier is needed, because failure
 is a better signal than a prediction — and it is free to collect.
 

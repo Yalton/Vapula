@@ -224,6 +224,23 @@ class ModelsAndContactsTests(SettingsApiCase):
         clio = self.call("GET", "/api/contacts")[1][1]
         self.assertEqual(clio["avatar"], "")
 
+    def test_archived_agents_stay_listed_marked_archived_and_still_refuse_tasks(self):
+        raw = self.settings()
+        raw["agents"][1]["archived"] = True
+        self.put(raw)
+        listed = {c["id"]: c for c in self.call("GET", "/api/contacts")[1]}
+        self.assertTrue(listed["claude"]["archived"])
+        self.assertFalse(listed["local"]["archived"])
+        status, body = self.call("POST", "/api/contacts/claude/threads", {"repo": "o/r", "instruction": "x"})
+        self.assertEqual((status, body), (403, {"error": "Clio is archived"}))
+        raw = self.settings()
+        raw["agents"][2]["archived"] = True
+        self.put(raw)
+        status, _, body = self.app.handle(
+            "POST", "/api/v1/jobs", {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"},
+            json.dumps({"contact": "codex", "repo": "o/r", "instruction": "x"}).encode())
+        self.assertEqual((status, json.loads(body)), (403, {"error": "Vector is archived"}))
+
 
 class ModelListTests(unittest.TestCase):
     def test_successes_are_cached_for_the_ttl_and_failures_are_not(self):

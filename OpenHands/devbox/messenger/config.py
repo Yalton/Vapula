@@ -91,6 +91,10 @@ class Config:
     api_clients: tuple[ApiClient, ...] = ()
     public_url: str = ""  # the Messenger's own address, for links handed to API clients
 
+    @property
+    def all_contacts(self):
+        return self.contacts
+
     def contact(self, contact_id):
         return next((c for c in self.contacts if c.id == contact_id), None)
 

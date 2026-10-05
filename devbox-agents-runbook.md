@@ -215,8 +215,9 @@ profiles, adapters and mounts are gone.
 
 The scanner asks the broker for each provider's measured windows before it
 claims frontier work. A provider is usable while its seven-day window is under
-`FLEET_USAGE_THRESHOLD` (default 70%), and Claude also needs its five-hour
-window under it. A broker that is down, or a provider that needs login, gives
+the usage threshold (default 70%; `fleet.usage_threshold` in
+`fleet-settings.json`, editable on the settings page; `FLEET_USAGE_THRESHOLD`
+is only a test fallback), and Claude also needs its five-hour window under it. A broker that is down, or a provider that needs login, gives
 that provider no capacity, so frontier work stays queued rather than running
 blind. Each scan logs `usage: claude 5h ..% / 7d ..%` and the codex figures.
 

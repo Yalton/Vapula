@@ -188,7 +188,7 @@ class App:
         return self._json(200, [{"id": c.id, "name": c.name, "tier": c.tier, "provider": c.provider,
                                  "modes": list(c.modes), "handle": c.handle or c.id,
                                  "avatar": f"/avatars/{c.avatar}" if c.avatar else "",
-                                 "engine": c.engine} for c in self.cfg.contacts])
+                                 "engine": c.engine, "archived": c.archived} for c in self.cfg.all_contacts])
 
     def _alerts(self, payload=None, query=None):
         """Controller alerts, newest first, each linked to its ticket thread when one is named."""
@@ -201,7 +201,7 @@ class App:
                 row = self.store.ticket_for(item["repo"], item["issue"])
                 if row is not None:
                     item["thread"] = row["id"]
-                    item["contact"] = next((c.id for c in self.cfg.contacts
+                    item["contact"] = next((c.id for c in sorted(self.cfg.all_contacts, key=lambda c: c.archived)
                                             if row.get("tier") in tickets.ticket_tiers(c)), None)
             result.append(item)
         return self._json(200, result)

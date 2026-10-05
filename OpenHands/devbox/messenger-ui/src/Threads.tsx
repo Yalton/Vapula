@@ -49,7 +49,7 @@ export function Threads({ contact, selected, onSelect, onAuthLost }:
         <div><div className="text-xs font-medium uppercase tracking-[.15em] text-violet-300">Conversations</div>
           <h1 className="mt-1 text-2xl font-semibold tracking-tight text-white">{identity.name}</h1>
           <p className="mt-1 text-xs text-slate-400">{identity.handle} · {contact.engine || contact.provider || contact.tier}</p></div>
-        {contact.modes.includes("direct") && <button ref={newTaskButtonRef} onClick={() => setComposing(true)} aria-label="New task" title="New task"
+        {contact.modes.includes("direct") && !contact.archived && <button ref={newTaskButtonRef} onClick={() => setComposing(true)} aria-label="New task" title="New task"
           className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-400 text-slate-950 transition hover:bg-violet-300"><Plus size={20} /></button>}
       </div>
       <label className="mt-5 flex h-10 items-center gap-2 rounded-xl border border-white/8 bg-[#0e1422] px-3 text-slate-500 focus-within:border-violet-300/50">

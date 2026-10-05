@@ -9,6 +9,8 @@ import { Threads } from "./Threads";
 import { ThreadView } from "./ThreadView";
 import { Settings } from "./Settings";
 
+const firstActive = (list: Contact[]) => list.find((c) => !c.archived) ?? list[0] ?? null;
+
 export function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
   const [contacts, setContacts] = useState<Contact[]>([]);
@@ -24,7 +26,7 @@ export function App() {
 
   useEffect(() => {
     if (authed !== null) return;
-    api.contacts().then((c) => { setContacts(c); setContact(c[0] ?? null); setAuthed(true); openLinked(c); })
+    api.contacts().then((c) => { setContacts(c); setContact(firstActive(c)); setAuthed(true); openLinked(c); })
       .catch(() => setAuthed(false));
   }, [authed]);
 
@@ -57,7 +59,7 @@ export function App() {
   const refreshContacts = () => {
     api.contacts().then((list) => {
       setContacts(list);
-      setContact((current) => list.find((c) => c.id === current?.id) ?? list[0] ?? null);
+      setContact((current) => list.find((c) => c.id === current?.id) ?? firstActive(list));
     }).catch((err) => { if (isAuthLost(err)) setAuthed(false); });
   };
 

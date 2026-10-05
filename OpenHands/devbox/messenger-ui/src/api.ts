@@ -2,6 +2,8 @@
 export type Contact = {
   id: string; name: string; tier: string; provider: string | null; modes: string[];
   handle?: string; avatar?: string; engine?: string;
+  /** Archived agents are listed only so their threads stay reachable. */
+  archived?: boolean;
 };
 export type Thread = {
   id: string; kind: "direct" | "ticket"; contact: string | null; repo: string; title: string | null;

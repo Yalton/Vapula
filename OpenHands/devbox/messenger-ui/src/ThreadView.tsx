@@ -267,7 +267,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
   if (!thread) return loadError ? <div className="p-6 text-red-400" role="alert">{loadError}</div>
     : <div className="p-6 text-sm text-neutral-400" role="status">Loading task…</div>;
   // The thread's own agent from the settings, so a bare id never loses the persona name or picture.
-  const agent = contacts.find((c) => c.id === thread.contact) ?? contact ?? thread.contact ?? "agent";
+  const agent = contacts.find((c) => c.id === thread.contact) ?? thread.contact ?? "agent";
   const identity = agentIdentity(agent);
   return (
     <main className="flex h-full min-h-0 flex-col bg-[#0c1221]">

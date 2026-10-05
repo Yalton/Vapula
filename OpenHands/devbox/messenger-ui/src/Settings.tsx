@@ -30,13 +30,20 @@ function engineSummary(engine: EngineSettings) {
   return `${RUNTIME_LABELS[engine.runtime] ?? engine.runtime} · ${engine.provider} · ${model}`;
 }
 
-function withEngine(current: EngineSettings, key: string): EngineSettings {
+// Where a switched engine's model comes from: an agent already on that provider, else these (the migration defaults).
+const DEFAULT_MODELS: Record<string, string> = { claude: "opus", codex: "gpt-5.6-terra" };
+
+/** The new engine for *key*; a provider change prefills that provider's model, never the old one's. */
+function withEngine(current: EngineSettings, key: string, agents: AgentSettings[], localModel: string): EngineSettings {
   const [runtime, provider] = key.split("/") as [EngineSettings["runtime"], EngineSettings["provider"]];
-  if (runtime === "auto") {
-    const model = current.model ?? "";
-    return { runtime, provider, models: current.models ?? { claude: model, codex: model } };
+  const modelFor = (target: string) => agents.find((a) => a.engine.provider === target && a.engine.model)?.engine.model
+    ?? (target === "local" ? localModel : DEFAULT_MODELS[target] ?? "");
+  if (provider === current.provider) {
+    if (runtime === "auto") return { runtime, provider, models: current.models ?? { claude: modelFor("claude"), codex: modelFor("codex") } };
+    return { runtime, provider, model: current.model ?? "" };
   }
-  return { runtime, provider, model: current.model ?? current.models?.claude ?? "" };
+  if (runtime === "auto") return { runtime, provider, models: { claude: modelFor("claude"), codex: modelFor("codex") } };
+  return { runtime, provider, model: modelFor(provider) };
 }
 
 const blankAgent = (model: string): AgentSettings => ({
@@ -249,7 +256,7 @@ export function Settings({ onBack, onSaved, onAuthLost }:
         <div>
           <label htmlFor="agent-engine" className={label}>Engine</label>
           <select id="agent-engine" className={input} value={engineKey(draft.engine)}
-            onChange={(e) => update({ engine: withEngine(draft.engine, e.target.value) })}>
+            onChange={(e) => update({ engine: withEngine(draft.engine, e.target.value, settings.agents, localModel) })}>
             {ENGINES.map((engine) => <option key={engine.value} value={engine.value}>{engine.label}</option>)}
           </select>
           <FieldMessage error={error} field={at("engine")} name="engine" />

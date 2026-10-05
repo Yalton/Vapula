@@ -52,6 +52,15 @@ test("rename an agent and the agent list follows", async ({ page }) => {
   await expect(nav(page).getByRole("button", { name: /Anvil Prime/ })).toBeVisible();
 });
 
+test("switching the engine prefills that provider's model", async ({ page }) => {
+  await editAnvil(page);
+  await page.getByLabel("Engine").selectOption("claude-code/claude");
+  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("opus");
+  await page.getByLabel("Engine").selectOption("auto/frontier");
+  await expect(page.getByLabel("Claude model")).toHaveValue("opus");
+  await expect(page.getByLabel("Codex model")).toHaveValue("gpt-5.6-terra");
+});
+
 test("upload a picture, cropped to a 256 pixel square", async ({ page }) => {
   await editAnvil(page);
   await page.getByLabel("Picture").setInputFiles({ name: "anvil.png", mimeType: "image/png", buffer: PNG_1x1 });
@@ -96,6 +105,20 @@ test("archive an agent with threads; delete is refused", async ({ page }) => {
   await expect(page.getByRole("alert")).toContainText("Anvil Prime has threads; archive it instead");
   await page.getByRole("button", { name: "Archive" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved Anvil Prime");
-  await expect(nav(page).getByRole("button", { name: /Anvil/ })).toHaveCount(0);
-  await expect(page.getByText("Archived (1)")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Agent list" }).getByText("Archived (1)")).toBeVisible();
+  await expect(nav(page).getByText("Archived (1)")).toBeVisible();
+  await expect(nav(page).getByRole("button", { name: /Anvil/ })).toBeHidden();
+});
+
+test("an archived agent's thread still opens, without New task", async ({ page }) => {
+  await openSettings(page);
+  await page.getByRole("button", { name: "Back to conversations" }).click();
+  await expect(nav(page).getByRole("button", { name: /Anvil/ })).toBeHidden();
+  await nav(page).getByText("Archived (1)").click();
+  await nav(page).getByRole("button", { name: /Anvil/ }).click();
+  await expect(page.getByRole("heading", { name: "Anvil Prime" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "New task" })).toHaveCount(0);
+  await page.getByText("Anvil's first task").first().click();
+  await expect(page.getByTestId("state")).toBeVisible();
+  await expect(page.getByRole("img", { name: "Anvil Prime avatar" }).first()).toBeVisible();
 });

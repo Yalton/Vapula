@@ -51,6 +51,11 @@ class LiveConfig:
         return tuple(contact(agent) for agent in self.settings().active())
 
     @property
+    def all_contacts(self):
+        """Every agent, archived ones included: what the UI lists. Dispatch uses `contacts`."""
+        return tuple(contact(agent) for agent in self.settings().agents)
+
+    @property
     def max_direct_workers(self):
         return self.settings().fleet.max_direct_workers
 
