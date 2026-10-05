@@ -30,7 +30,8 @@ settings_file = root / "fleet-settings.json"
 for stale in (settings_file, settings_file.with_name(settings_file.name + ".last-good")):
     stale.unlink(missing_ok=True)
 shutil.rmtree(root / "avatars", ignore_errors=True)
-for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL", "FLEET_OPENCODE_BASE_URL", "FLEET_USAGE_THRESHOLD"):
+for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL", "FLEET_OPENCODE_BASE_URL", "FLEET_USAGE_THRESHOLD",
+             "FLEET_OPENCODE_SMALL_MODEL", "FLEET_OPENCODE_SMALL_BASE_URL"):
     os.environ.pop(name, None)
 (root / "token").write_text("dummy-token\n")
 (root / "messenger.db").unlink(missing_ok=True)

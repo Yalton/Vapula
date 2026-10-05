@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import settings as fleet_settings
-from settings_fixture import sample
+from settings_fixture import sample, with_pip
 
 
 def field_of(raw):
@@ -61,6 +61,9 @@ class ValidationTests(unittest.TestCase):
             (lambda r: r["fleet"].update(local_endpoint="ftp://host/v1"), "fleet.local_endpoint"),
             (lambda r: r["fleet"].update(local_endpoint="http://user@host/v1"), "fleet.local_endpoint"),
             (lambda r: r["fleet"].update(local_endpoint="http:///v1"), "fleet.local_endpoint"),
+            (lambda r: r["fleet"].pop("local_small_endpoint"), "fleet"),
+            (lambda r: r["fleet"].update(local_small_endpoint="ftp://host/v1"), "fleet.local_small_endpoint"),
+            (lambda r: r["fleet"].update(local_small_endpoint="http://user@host/v1"), "fleet.local_small_endpoint"),
         ]
         for change, field in cases:
             raw = sample()
@@ -78,10 +81,11 @@ class ValidationTests(unittest.TestCase):
         raw["agents"][3]["engine"]["models"]["claude"] = "opus\n"
         self.assertEqual(field_of(raw), "agents.3.engine.models.claude")
 
-    def test_only_the_four_engine_pairs_are_allowed(self):
+    def test_only_the_five_engine_pairs_are_allowed(self):
         for runtime, provider in (("opencode", "claude"), ("claude-code", "local"), ("auto", "local"),
                                   ("opencode", "frontier"), ("claude-code", "codex"), ("docker", "local"),
-                                  (["opencode"], "local")):
+                                  ("claude-code", "local-small"), ("auto", "local-small"),
+                                  ("opencode", "local-big"), (["opencode"], "local")):
             raw = sample()
             raw["agents"][0]["engine"] = {"runtime": runtime, "provider": provider, "model": "m"}
             with self.subTest(runtime=runtime, provider=provider):
@@ -90,6 +94,17 @@ class ValidationTests(unittest.TestCase):
         raw["agents"][1]["engine"] = {"runtime": "claude-code", "provider": "claude",
                                       "models": {"claude": "opus", "codex": "x"}}
         self.assertEqual(field_of(raw), "agents.1.engine")
+        raw = sample()
+        raw["agents"][0]["engine"] = {"runtime": "opencode", "provider": "local-small", "model": "m"}
+        self.assertIsNone(field_of(raw))
+
+    def test_local_small_is_a_provider_with_one_ticket_agent(self):
+        raw = with_pip()
+        self.assertIsNone(field_of(raw))
+        raw["agents"].append({**raw["agents"][4], "id": "tiny", "name": "Tiny", "handle": "tiny"})
+        self.assertEqual(field_of(raw), "agents.5.modes")
+        raw["agents"][5]["modes"] = ["direct"]
+        self.assertIsNone(field_of(raw))
 
     def test_one_active_ticket_agent_per_provider(self):
         raw = sample()
@@ -116,10 +131,13 @@ class ValidationTests(unittest.TestCase):
         raw["agents"][1]["archived"] = True
         self.assertIsNone(field_of(raw))
 
-    def test_endpoint_loses_its_trailing_slash(self):
+    def test_endpoints_lose_their_trailing_slash(self):
         raw = sample()
         raw["fleet"]["local_endpoint"] = "http://mlbox:11434/v1/"
-        self.assertEqual(fleet_settings.validate(raw).fleet.local_endpoint, "http://mlbox:11434/v1")
+        raw["fleet"]["local_small_endpoint"] = "http://mlbox:8787/v1/"
+        fleet = fleet_settings.validate(raw).fleet
+        self.assertEqual((fleet.local_endpoint, fleet.local_small_endpoint),
+                         ("http://mlbox:11434/v1", "http://mlbox:8787/v1"))
 
 
 class EngineTests(unittest.TestCase):
@@ -147,6 +165,21 @@ class EngineTests(unittest.TestCase):
     def test_pinned_engines_need_no_endpoint(self):
         self.assertEqual(self.settings.engine_for(self.settings.agent("codex"), "codex"),
                          fleet_settings.ResolvedEngine("opencode", "codex", "gpt-5.6-terra"))
+
+    def test_each_local_provider_runs_on_its_own_endpoint(self):
+        settings = fleet_settings.validate(with_pip())
+        pip = settings.agent("pip")
+        self.assertEqual(settings.engine_for(pip), fleet_settings.ResolvedEngine(
+            "opencode", "local-small", "nemotron-lightning:128k", "http://mlbox:8787/v1"))
+        self.assertEqual(settings.engine_for(pip, "local-small").endpoint, "http://mlbox:8787/v1")
+        self.assertEqual(settings.engine_for(settings.agent("local")).endpoint, "http://172.17.0.1:8787/v1")
+        with self.assertRaises(ValueError):
+            settings.engine_for(pip, "local")
+        self.assertEqual(settings.ticket_agent("local-small"), pip)
+        self.assertEqual([settings.fleet.endpoint(p) for p in fleet_settings.PROVIDERS],
+                         ["http://172.17.0.1:8787/v1", "http://mlbox:8787/v1", "", "", ""])
+        self.assertEqual(pip.engine.summary(), "OpenCode · local-small · nemotron-lightning:128k")
+        self.assertIs(fleet_settings.LOCAL_PROVIDERS, fleet_settings.usage.LOCAL_TIERS)
 
     def test_ticket_agent_is_the_active_tickets_agent_of_a_provider(self):
         self.assertEqual(self.settings.ticket_agent("local").id, "local")
@@ -198,7 +231,8 @@ class FileTests(unittest.TestCase):
                                       "FLEET_AVATARS_DIR": str(self.avatars)})
         env.start()
         self.addCleanup(env.stop)
-        for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL", "FLEET_OPENCODE_BASE_URL"):
+        for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL", "FLEET_OPENCODE_BASE_URL",
+                     "FLEET_OPENCODE_SMALL_MODEL", "FLEET_OPENCODE_SMALL_BASE_URL"):
             os.environ.pop(name, None)  # patch.dict restores them
         # usage.THRESHOLD is read from FLEET_USAGE_THRESHOLD at import: pin it too.
         threshold = patch.object(fleet_settings.usage, "THRESHOLD", 70.0)
@@ -210,13 +244,19 @@ class FileTests(unittest.TestCase):
         fleet_settings._cache.clear()
         fleet_settings._errors.clear()
 
-    def test_migration_keeps_todays_agents_models_and_portraits(self):
+    def test_migration_keeps_todays_agents_and_adds_pip_on_the_small_engine(self):
         settings = fleet_settings.validate(fleet_settings.migrate())
         self.assertEqual(settings.version, 1)
         self.assertEqual([(a.id, a.name, a.handle) for a in settings.agents],
-                         [("local", "Forge", "forge"), ("claude", "Clio", "clio"), ("frontier", "Nova", "nova")])
+                         [("local", "Forge", "forge"), ("claude", "Clio", "clio"), ("frontier", "Nova", "nova"),
+                          ("pip", "Pip", "pip")])
         self.assertEqual(settings.engine_for(settings.agent("local")), fleet_settings.ResolvedEngine(
-            "opencode", "local", "nemotron-lightning:128k", "http://172.17.0.1:8787/v1"))
+            "opencode", "local", "qwen3.6-35b-a3b", "http://192.168.1.174:8080/v1"))
+        pip = settings.agent("pip")
+        self.assertEqual(settings.engine_for(pip), fleet_settings.ResolvedEngine(
+            "opencode", "local-small", "nemotron-lightning:128k", "http://172.17.0.1:8787/v1"))
+        self.assertEqual((pip.avatar, pip.modes, pip.archived), ("", ("tickets",), False))
+        self.assertEqual(settings.ticket_agent("local-small"), pip)
         self.assertEqual(settings.agent("claude").engine.model, "opus")
         self.assertEqual(dict(settings.agent("frontier").engine.models), {"claude": "opus", "codex": "gpt-5.6-terra"})
         self.assertEqual(settings.agent("frontier").modes, ("tickets",))
@@ -229,11 +269,24 @@ class FileTests(unittest.TestCase):
     def test_migration_reads_model_env_and_defaults_without_messenger_json(self):
         os.environ["FLEET_MESSENGER_CONFIG"] = str(Path(self.dir.name) / "missing.json")
         os.environ["FLEET_OPENCODE_MODEL"] = "qwen3-coder:30b"
+        os.environ["FLEET_OPENCODE_SMALL_MODEL"] = "tiny:1b"
+        os.environ["FLEET_OPENCODE_SMALL_BASE_URL"] = "http://mlbox:8787/v1/"
         settings = fleet_settings.validate(fleet_settings.migrate(copy_avatars=False))
-        self.assertEqual([a.id for a in settings.agents], ["local", "claude", "codex", "frontier"])
+        self.assertEqual([a.id for a in settings.agents], ["local", "claude", "codex", "frontier", "pip"])
         self.assertEqual(settings.agent("local").engine.model, "qwen3-coder:30b")
+        self.assertEqual(settings.agent("pip").engine.model, "tiny:1b")
+        self.assertEqual(settings.fleet.local_small_endpoint, "http://mlbox:8787/v1")
         self.assertEqual({a.avatar for a in settings.agents}, {""})
         self.assertFalse(self.avatars.exists())
+
+    def test_migration_gives_pip_a_free_handle_and_id(self):
+        taken = dict(MESSENGER_JSON, contacts=MESSENGER_JSON["contacts"] + [
+            {"id": "pip", "name": "Pip", "tier": "frontier", "provider": "codex", "modes": ["direct"]}])
+        (Path(self.dir.name) / "messenger.json").write_text(json.dumps(taken))
+        settings = fleet_settings.validate(fleet_settings.migrate(copy_avatars=False))
+        small = settings.ticket_agent("local-small")
+        self.assertEqual((small.id, small.handle, small.name), ("pip-2", "pip_2", "Pip"))
+        self.assertEqual(settings.agent("pip").engine.provider, "codex")
 
     def test_migration_adds_a_ticket_agent_a_tier_would_otherwise_lose(self):
         only_direct = dict(MESSENGER_JSON, contacts=[MESSENGER_JSON["contacts"][1]])

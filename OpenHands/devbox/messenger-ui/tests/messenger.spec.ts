@@ -31,9 +31,9 @@ test("each agent shows its settings name, handle, engine and avatar", async ({ p
     await expect(avatar).toHaveJSProperty("naturalWidth", 256);
   }
   const forge = page.getByRole("navigation", { name: "Agents" }).getByRole("button", { name: /Forge/ });
-  await expect(forge).toContainText("@forge · OpenCode · local · nemotron-lightning:128k");
+  await expect(forge).toContainText("@forge · OpenCode · local · qwen3.6-35b-a3b");
   await expect(page.getByRole("heading", { name: "Forge" })).toBeVisible();
-  await expect(page.getByText("@forge · OpenCode · local · nemotron-lightning:128k").last()).toBeVisible();
+  await expect(page.getByText("@forge · OpenCode · local · qwen3.6-35b-a3b").last()).toBeVisible();
 });
 
 test("an agent without a picture shows its initial", async ({ page }) => {

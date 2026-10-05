@@ -25,13 +25,27 @@ SAMPLE = {
          "modes": ["direct", "tickets"], "archived": False},
     ],
     "fleet": {"max_direct_workers": 2, "usage_threshold": 70,
-              "local_endpoint": "http://172.17.0.1:8787/v1"},
+              "local_endpoint": "http://172.17.0.1:8787/v1",
+              "local_small_endpoint": "http://mlbox:8787/v1"},
 }
 
 
 def sample():
     """A fresh copy of SAMPLE to change freely."""
     return copy.deepcopy(SAMPLE)
+
+
+# The local-small ticket agent the migration and the upgrade add.
+PIP = {"id": "pip", "name": "Pip", "handle": "pip", "avatar": "",
+       "engine": {"runtime": "opencode", "provider": "local-small", "model": "nemotron-lightning:128k"},
+       "modes": ["tickets"], "archived": False}
+
+
+def with_pip(raw=None):
+    """*raw* (default: a fresh sample) with a copy of PIP appended; returns *raw*."""
+    raw = sample() if raw is None else raw
+    raw["agents"].append(copy.deepcopy(PIP))
+    return raw
 
 
 def write_settings(path, raw=None):

@@ -2918,7 +2918,8 @@ class FleetSettingsTests(unittest.TestCase):
                                       "FLEET_AVATARS_DIR": str(self.avatars)})
         env.start()
         self.addCleanup(env.stop)
-        for name in ("FLEET_OPENCODE_MODEL", "FLEET_OPENCODE_BASE_URL", "FLEET_CLAUDE_MODEL"):
+        for name in ("FLEET_OPENCODE_MODEL", "FLEET_OPENCODE_BASE_URL", "FLEET_CLAUDE_MODEL",
+                     "FLEET_OPENCODE_SMALL_MODEL", "FLEET_OPENCODE_SMALL_BASE_URL"):
             os.environ.pop(name, None)  # patch.dict restores them
         for target, value in ((scan, "FLEET_SETTINGS"), (scan.usage, "THRESHOLD")):
             patcher = patch.object(target, value, getattr(target, value))
@@ -2942,8 +2943,9 @@ class FleetSettingsTests(unittest.TestCase):
         self.assertFalse(self.avatars.exists())
         with worker_start(return_value=worker()) as start:
             scan.start_isolated("/w", "prompt", "local", BrokerLaunchTests.SETTINGS)
-        self.assertEqual(start.call_args.kwargs["model"], "nemotron-lightning:128k")
-        self.assertEqual(start.call_args.kwargs["base_url"], "http://172.17.0.1:8787/v1")
+        self.assertEqual(start.call_args.kwargs["model"], "qwen3.6-35b-a3b")
+        self.assertEqual(start.call_args.kwargs["base_url"], "http://192.168.1.174:8080/v1")
+        self.assertEqual(settings.ticket_agent("local-small").id, "pip")
         self.assertFalse(self.path.exists())
         self.assertFalse(self.avatars.exists())
 

@@ -4,7 +4,8 @@ from __future__ import annotations
 import os
 
 PROVIDERS = ("claude", "codex")
-LOCAL_TIERS = ("local",)
+# Ticket tiers (and settings providers) that run OpenCode on a fleet endpoint: never usage-gated.
+LOCAL_TIERS = ("local", "local-small")
 THRESHOLD = float(os.environ.get("FLEET_USAGE_THRESHOLD", "70"))
 
 

@@ -24,11 +24,14 @@ HANDLE = re.compile(r"[a-z0-9_]{1,24}")
 # <agent id>-<12 hex of the image's sha256>.<kind>, as avatar_name() makes them.
 AVATAR = re.compile(r"[a-z][a-z0-9-]{0,31}-[0-9a-f]{12}\.(?:webp|png)")
 MODES = ("direct", "tickets")
-PROVIDERS = ("local", "claude", "codex", "frontier")
+PROVIDERS = ("local", "local-small", "claude", "codex", "frontier")
+# The providers that run OpenCode on a fleet endpoint (fleet.local_endpoint, fleet.local_small_endpoint).
+LOCAL_PROVIDERS = usage.LOCAL_TIERS
 # The one table of allowed engines: (runtime, provider) -> the model field it takes.
 # A new engine type is added here (and taught to fleet/launch.py), nowhere else.
-ENGINES = {("opencode", "local"): "model", ("opencode", "codex"): "model",
-           ("claude-code", "claude"): "model", ("auto", "frontier"): "models"}
+# messenger-ui/src/Settings.tsx copies this list as ENGINES.
+ENGINES = {("opencode", "local"): "model", ("opencode", "local-small"): "model",
+           ("opencode", "codex"): "model", ("claude-code", "claude"): "model", ("auto", "frontier"): "models"}
 AUTO_PROVIDERS = ("claude", "codex")
 RUNTIME_LABELS = {"opencode": "OpenCode", "claude-code": "Claude Code", "auto": "Auto"}
 MODEL_LIMIT = 200
@@ -36,9 +39,13 @@ NAME_LIMIT = 40
 ENDPOINT_LIMIT = 500
 # Migration defaults. ChatGPT-plan accounts reject the older *-codex models (probe, 2026-09-23).
 CODEX_MODEL = "gpt-5.6-terra"
-DEFAULT_LOCAL_MODEL = "nemotron-lightning:128k"
+DEFAULT_LOCAL_MODEL = "qwen3.6-35b-a3b"  # the llama.cpp server
+DEFAULT_SMALL_MODEL = "nemotron-lightning:128k"  # Nemotron on mlbox, the simplest tasks
 DEFAULT_CLAUDE_MODEL = "opus"  # an alias for the current Opus model
-DEFAULT_ENDPOINT = "http://172.17.0.1:8787/v1"
+DEFAULT_ENDPOINT = "http://192.168.1.174:8080/v1"
+DEFAULT_SMALL_ENDPOINT = "http://172.17.0.1:8787/v1"  # Headroom, in front of mlbox
+# The local-small ticket agent the migration (and the upgrade) adds: (name, handle).
+SMALL_AGENT = ("Pip", "pip")
 # Today's personas, by contact id: (name, handle, bundled portrait in the UI build).
 PERSONAS = {"local": ("Forge", "forge", "forge.webp"), "claude": ("Clio", "clio", "clio.webp"),
             "codex": ("Vector", "vector", "vector.webp"), "frontier": ("Nova", "nova", "nova.webp")}
@@ -51,7 +58,7 @@ DEFAULT_CONTACTS = (
 )
 TOP_KEYS = {"version", "agents", "fleet"}
 AGENT_KEYS = {"id", "name", "handle", "avatar", "engine", "modes", "archived"}
-FLEET_KEYS = {"max_direct_workers", "usage_threshold", "local_endpoint"}
+FLEET_KEYS = {"max_direct_workers", "usage_threshold", "local_endpoint", "local_small_endpoint"}
 
 
 class SettingsError(ValueError):
@@ -118,15 +125,20 @@ class Fleet:
     max_direct_workers: int
     usage_threshold: int
     local_endpoint: str
+    local_small_endpoint: str
+
+    def endpoint(self, provider):
+        """The fleet endpoint *provider* runs on: one per local provider, "" for the others."""
+        return {"local": self.local_endpoint, "local-small": self.local_small_endpoint}.get(provider, "")
 
     def to_json(self):
         return {"max_direct_workers": self.max_direct_workers, "usage_threshold": self.usage_threshold,
-                "local_endpoint": self.local_endpoint}
+                "local_endpoint": self.local_endpoint, "local_small_endpoint": self.local_small_endpoint}
 
 
 @dataclass(frozen=True)
 class ResolvedEngine:
-    """What one launch runs: the runtime, the provider it bills, the model and (local only) the endpoint."""
+    """What one launch runs: the runtime, the provider it bills, the model and (local providers only) the endpoint."""
     runtime: str
     provider: str
     model: str
@@ -164,7 +176,7 @@ class Settings:
             return ResolvedEngine(runtime, provider, engine.model_for(provider))
         if provider not in (None, engine.provider):
             raise ValueError(f"{agent.id} runs {engine.provider}, not {provider}")
-        endpoint = self.fleet.local_endpoint if engine.provider == "local" else ""
+        endpoint = self.fleet.endpoint(engine.provider)
         return ResolvedEngine(engine.runtime, engine.provider, engine.model, endpoint)
 
     def to_json(self):
@@ -285,7 +297,8 @@ def validate(raw) -> Settings:
     fleet_raw = _object(raw["fleet"], FLEET_KEYS, "fleet")
     fleet = Fleet(_int(fleet_raw["max_direct_workers"], 1, 16, "fleet.max_direct_workers"),
                   _int(fleet_raw["usage_threshold"], 1, 100, "fleet.usage_threshold"),
-                  _endpoint(fleet_raw["local_endpoint"], "fleet.local_endpoint"))
+                  _endpoint(fleet_raw["local_endpoint"], "fleet.local_endpoint"),
+                  _endpoint(fleet_raw["local_small_endpoint"], "fleet.local_small_endpoint"))
     return Settings(version, tuple(agents), fleet)
 
 
@@ -327,12 +340,17 @@ def last_good_path(path) -> Path:
 def default_models():
     """Today's models: the env values the runtimes read, else their defaults."""
     return {"local": os.environ.get("FLEET_OPENCODE_MODEL") or DEFAULT_LOCAL_MODEL,
+            "local-small": os.environ.get("FLEET_OPENCODE_SMALL_MODEL") or DEFAULT_SMALL_MODEL,
             "claude": os.environ.get("FLEET_CLAUDE_MODEL") or DEFAULT_CLAUDE_MODEL,
             "codex": CODEX_MODEL}
 
 
 def default_endpoint():
     return os.environ.get("FLEET_OPENCODE_BASE_URL") or DEFAULT_ENDPOINT
+
+
+def default_small_endpoint():
+    return os.environ.get("FLEET_OPENCODE_SMALL_BASE_URL") or DEFAULT_SMALL_ENDPOINT
 
 
 def avatar_name(agent_id, data, kind):
@@ -399,13 +417,39 @@ def _portrait(agent_id, portrait, ui, avatars):
     return name
 
 
+def _has_small_ticket_agent(agents):
+    """True when an active agent in the raw *agents* list already takes local-small tickets."""
+    return any(isinstance(a, dict) and not a.get("archived") and "tickets" in (a.get("modes") or [])
+               and isinstance(a.get("engine"), dict) and a["engine"].get("provider") == "local-small"
+               for a in agents)
+
+
+def _small_agent(agents, model):
+    """Pip, the local-small ticket agent, with a handle and id no agent in raw *agents* uses.
+
+    Handles allow no hyphen, so a taken "pip" becomes "pip_2", "pip_3", ...;
+    the id comes from the handle as for any new agent ("pip-2").
+    """
+    name, base = SMALL_AGENT
+    handles = {a.get("handle") for a in agents if isinstance(a, dict)}
+    ids = {a.get("id") for a in agents if isinstance(a, dict)}
+    handle, n = base, 1
+    while handle in handles:
+        n += 1
+        handle = f"{base}_{n}"
+    return {"id": new_agent_id(handle, ids), "name": name, "handle": handle, "avatar": "",
+            "engine": {"runtime": "opencode", "provider": "local-small", "model": model},
+            "modes": ["tickets"], "archived": False}
+
+
 def migrate(messenger_config=None, *, ui=None, avatars=None, copy_avatars=True) -> dict:
     """Today's fleet as a settings document (version 1).
 
     messenger.json contacts (or today's four when it has none) with the
     hard-coded personas, the env/default models, the worker limit and the
     usage threshold. Every ticket tier keeps an agent, because the scanner
-    works local and frontier tickets today whatever the contacts say.
+    works local and frontier tickets today whatever the contacts say, and
+    Pip takes the opt-in local-small tickets.
     *copy_avatars* copies the bundled portraits from the UI build into the
     avatars directory; without it every agent shows its initial.
     """
@@ -441,10 +485,13 @@ def migrate(messenger_config=None, *, ui=None, avatars=None, copy_avatars=True) 
         agents.append({"id": provider, "name": name, "handle": handle,
                        "avatar": _portrait(provider, portrait, ui, avatars) if copy_avatars else "",
                        "engine": _contact_engine(contact, models), "modes": ["tickets"], "archived": False})
+    if not _has_small_ticket_agent(agents):
+        agents.append(_small_agent(agents, models["local-small"]))
     return {"version": 1, "agents": agents,
             "fleet": {"max_direct_workers": min(max(workers, 1), 16),
                       "usage_threshold": min(max(int(round(usage.THRESHOLD)), 1), 100),
-                      "local_endpoint": default_endpoint()}}
+                      "local_endpoint": default_endpoint(),
+                      "local_small_endpoint": default_small_endpoint()}}
 
 
 def _read(path):
