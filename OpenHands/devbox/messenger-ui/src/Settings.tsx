@@ -1,20 +1,23 @@
 import { ChangeEvent, useEffect, useState } from "react";
 import { Archive, ArrowLeft, Plus, Trash2, Upload } from "lucide-react";
-import { AgentSettings, ApiError, api, EngineSettings, FleetLimits, FleetSettings, isAuthLost } from "./api";
+import { AgentSettings, ApiError, api, EngineSettings, FleetLimits, FleetSettings, isAuthLost, LocalProvider, ModelsReply } from "./api";
 import { AgentAvatar } from "./AgentIdentity";
 
 // Copied from ENGINES in fleet/settings.py, the source of truth; keep the two in step.
 const ENGINES = [
   { value: "opencode/local", label: "OpenCode · local" },
+  { value: "opencode/local-small", label: "OpenCode · local (small)" },
   { value: "opencode/codex", label: "OpenCode · codex" },
   { value: "claude-code/claude", label: "Claude Code · claude" },
   { value: "auto/frontier", label: "Auto · frontier" },
 ];
+const LOCAL_PROVIDERS: string[] = ["local", "local-small"];
+const isLocal = (provider: string): provider is LocalProvider => LOCAL_PROVIDERS.includes(provider);
 const RUNTIME_LABELS: Record<string, string> = { opencode: "OpenCode", "claude-code": "Claude Code", auto: "Auto" };
 const MODES = [{ value: "direct", label: "Direct tasks" }, { value: "tickets", label: "Tickets" }];
 const AGENT_FIELDS = ["name", "handle", "engine", "engine.model", "engine.models.claude", "engine.models.codex",
   "modes", "archived"];
-const FLEET_FIELDS = ["fleet.max_direct_workers", "fleet.usage_threshold", "fleet.local_endpoint"];
+const FLEET_FIELDS = ["fleet.max_direct_workers", "fleet.usage_threshold", "fleet.local_endpoint", "fleet.local_small_endpoint"];
 const CONFLICT = "settings changed elsewhere; reload and reapply";
 const AVATAR_SIZE = 256;
 const input = "mt-1 w-full rounded-xl border border-white/10 bg-[#0e1422] px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
@@ -30,14 +33,17 @@ function engineSummary(engine: EngineSettings) {
   return `${RUNTIME_LABELS[engine.runtime] ?? engine.runtime} · ${engine.provider} · ${model}`;
 }
 
-// Where a switched engine's model comes from: an agent already on that provider, else these (the migration defaults).
-const DEFAULT_MODELS: Record<string, string> = { claude: "opus", codex: "gpt-5.6-terra" };
+// Where a switched engine's model comes from: an agent already on that provider, else these
+// (the migration defaults in fleet/settings.py).
+const DEFAULT_MODELS: Record<string, string> = {
+  local: "qwen3.6-35b-a3b", "local-small": "nemotron-lightning:128k", claude: "opus", codex: "gpt-5.6-terra",
+};
 
 /** The new engine for *key*; a provider change prefills that provider's model, never the old one's. */
-function withEngine(current: EngineSettings, key: string, agents: AgentSettings[], localModel: string): EngineSettings {
+function withEngine(current: EngineSettings, key: string, agents: AgentSettings[]): EngineSettings {
   const [runtime, provider] = key.split("/") as [EngineSettings["runtime"], EngineSettings["provider"]];
   const modelFor = (target: string) => agents.find((a) => a.engine.provider === target && a.engine.model)?.engine.model
-    ?? (target === "local" ? localModel : DEFAULT_MODELS[target] ?? "");
+    ?? DEFAULT_MODELS[target] ?? "";
   if (provider === current.provider) {
     if (runtime === "auto") return { runtime, provider, models: current.models ?? { claude: modelFor("claude"), codex: modelFor("codex") } };
     return { runtime, provider, model: current.model ?? "" };
@@ -92,8 +98,8 @@ export function Settings({ onBack, onSaved, onAuthLost }:
   const [fleet, setFleet] = useState<FleetLimits | null>(null);
   const [draft, setDraft] = useState<AgentSettings | null>(null);
   const [tab, setTab] = useState<"agents" | "fleet">("agents");
-  const [models, setModels] = useState<string[]>([]);
-  const [modelError, setModelError] = useState("");
+  // Each local engine's own server lists its models, fetched once per page.
+  const [models, setModels] = useState<Partial<Record<LocalProvider, ModelsReply>>>({});
   const [picture, setPicture] = useState("");
   const [error, setError] = useState<FieldError | null>(null);
   const [conflict, setConflict] = useState(false);
@@ -114,10 +120,14 @@ export function Settings({ onBack, onSaved, onAuthLost }:
     }).catch(fail);
   };
 
+  useEffect(() => { load(null); }, []);
+
+  const draftLocal: LocalProvider | null = draft && isLocal(draft.engine.provider) ? draft.engine.provider : null;
+  const listProvider: LocalProvider = draftLocal ?? "local";
   useEffect(() => {
-    load(null);
-    api.models().then((reply) => { setModels(reply.models); setModelError(reply.error); }).catch(() => {});
-  }, []);
+    if (models[listProvider]) return;
+    api.models(listProvider).then((reply) => setModels((known) => ({ ...known, [listProvider]: reply }))).catch(() => {});
+  }, [listProvider]);
 
   const begin = () => { setBusy(true); setError(null); setNotice(""); };
 
@@ -200,7 +210,8 @@ export function Settings({ onBack, onSaved, onAuthLost }:
     </button>;
   const active = settings.agents.filter((a) => !a.archived);
   // "Add agent" starts from OpenCode + local and the model the local agent runs today.
-  const localModel = active.find((a) => a.engine.provider === "local")?.engine.model ?? models[0] ?? "";
+  const localModel = active.find((a) => a.engine.provider === "local")?.engine.model ?? DEFAULT_MODELS.local;
+  const listing = draftLocal ? models[draftLocal] : undefined;
   const archived = settings.agents.filter((a) => a.archived);
 
   return <main className="flex h-full min-h-0 flex-col overflow-y-auto bg-[#0c1221]">
@@ -256,7 +267,7 @@ export function Settings({ onBack, onSaved, onAuthLost }:
         <div>
           <label htmlFor="agent-engine" className={label}>Engine</label>
           <select id="agent-engine" className={input} value={engineKey(draft.engine)}
-            onChange={(e) => update({ engine: withEngine(draft.engine, e.target.value, settings.agents, localModel) })}>
+            onChange={(e) => update({ engine: withEngine(draft.engine, e.target.value, settings.agents) })}>
             {ENGINES.map((engine) => <option key={engine.value} value={engine.value}>{engine.label}</option>)}
           </select>
           <FieldMessage error={error} field={at("engine")} name="engine" />
@@ -270,10 +281,11 @@ export function Settings({ onBack, onSaved, onAuthLost }:
         </div>) : <div>
           <label htmlFor="agent-model" className={label}>Model</label>
           <input id="agent-model" className={input} value={draft.engine.model ?? ""}
-            list={draft.engine.provider === "local" ? "local-models" : undefined}
+            list={draftLocal ? `models-${draftLocal}` : undefined}
             onChange={(e) => update({ engine: { ...draft.engine, model: e.target.value } })} />
-          <datalist id="local-models">{models.map((model) => <option key={model} value={model} />)}</datalist>
-          {draft.engine.provider === "local" && modelError && <p className="mt-1 text-xs text-amber-300">{modelError}</p>}
+          {draftLocal && <datalist id={`models-${draftLocal}`}>
+            {(listing?.models ?? []).map((model) => <option key={model} value={model} />)}</datalist>}
+          {draftLocal && listing?.error && <p className="mt-1 text-xs text-amber-300">{listing.error}</p>}
           <FieldMessage error={error} field={at("engine.model")} name="model" />
         </div>}
         <fieldset>
@@ -283,7 +295,7 @@ export function Settings({ onBack, onSaved, onAuthLost }:
               <input type="checkbox" checked={draft.modes.includes(mode.value)} onChange={(e) => toggleMode(mode.value, e.target.checked)} />
               {mode.label}</label>)}
             {["claude", "codex"].includes(draft.engine.provider) &&
-              <span className="self-center text-xs text-amber-300">only the local and frontier ticket tiers exist today</span>}
+              <span className="self-center text-xs text-amber-300">only the local (small), local and frontier ticket tiers exist today</span>}
           </div>
           <FieldMessage error={error} field={at("modes")} name="modes" />
           <FieldMessage error={error} field={at("archived")} name="archived" />
@@ -314,6 +326,12 @@ export function Settings({ onBack, onSaved, onAuthLost }:
         <input id="fleet-endpoint" className={input} value={fleet.local_endpoint}
           onChange={(e) => setFleet({ ...fleet, local_endpoint: e.target.value })} />
         <FieldMessage error={error} field="fleet.local_endpoint" name="local_endpoint" />
+      </div>
+      <div>
+        <label htmlFor="fleet-small-endpoint" className={label}>Small local endpoint</label>
+        <input id="fleet-small-endpoint" className={input} value={fleet.local_small_endpoint}
+          onChange={(e) => setFleet({ ...fleet, local_small_endpoint: e.target.value })} />
+        <FieldMessage error={error} field="fleet.local_small_endpoint" name="local_small_endpoint" />
       </div>
       <button onClick={saveFleet} disabled={busy}
         className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save fleet settings</button>

@@ -61,6 +61,44 @@ test("switching the engine prefills that provider's model", async ({ page }) => 
   await expect(page.getByLabel("Codex model")).toHaveValue("gpt-5.6-terra");
 });
 
+test("the small engine fills in the small model and lists its own server's models", async ({ page }) => {
+  const asked: string[] = [];
+  await page.route((url) => url.pathname === "/api/models", (route) => {
+    const provider = new URL(route.request().url()).searchParams.get("provider") ?? "";
+    asked.push(provider);
+    return route.fulfill({ json: provider === "local-small"
+      ? { models: ["nemotron-lightning:128k", "tiny:1b"], error: "" }
+      : { models: ["qwen3.6-35b-a3b"], error: "" } });
+  });
+  await editAnvil(page);
+  await page.getByLabel("Engine").selectOption("opencode/local-small");
+  await expect(page.getByLabel("Engine").locator("option:checked")).toHaveText("OpenCode · local (small)");
+  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("nemotron-lightning:128k");
+  await expect(page.locator("#models-local-small option[value='tiny:1b']")).toHaveCount(1);
+  expect(asked).toContain("local-small");
+  await page.getByLabel("Engine").selectOption("opencode/local");
+  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("qwen3.6-35b-a3b");
+  await expect(page.locator("#models-local option[value='qwen3.6-35b-a3b']")).toHaveCount(1);
+  await expect(page.locator("#models-local option[value='tiny:1b']")).toHaveCount(0);
+});
+
+test("the fleet tab edits both local endpoints, each with its own error", async ({ page }) => {
+  await openSettings(page);
+  await page.getByRole("tab", { name: "Fleet" }).click();
+  await expect(page.getByLabel("Local endpoint", { exact: true })).toHaveValue("http://192.168.1.174:8080/v1");
+  await expect(page.getByLabel("Small local endpoint")).toHaveValue("http://172.17.0.1:8787/v1");
+  await page.getByLabel("Small local endpoint").fill("ftp://mlbox/v1");
+  await page.getByRole("button", { name: "Save fleet settings" }).click();
+  await expect(page.getByTestId("error-local_small_endpoint")).toHaveText("must be an http(s) URL with a host");
+  await expect(page.getByTestId("error-local_endpoint")).toHaveCount(0);
+});
+
+test("the ticket hint names all three tiers", async ({ page }) => {
+  await editAnvil(page);
+  await page.getByLabel("Engine").selectOption("claude-code/claude");
+  await expect(page.getByText("only the local (small), local and frontier ticket tiers exist today")).toBeVisible();
+});
+
 test("upload a picture, cropped to a 256 pixel square", async ({ page }) => {
   await editAnvil(page);
   await page.getByLabel("Picture").setInputFiles({ name: "anvil.png", mimeType: "image/png", buffer: PNG_1x1 });
