@@ -10,7 +10,7 @@ from fleet import isolation
 from fleet.opencode_client import OpenCodeClient
 from fleet.opencode_docker import start_opencode_worker
 from fleet.opencode_event_size import MAX_EVENT_BYTES, event_size_bytes
-from fleet.opencode_config import local_model_config
+from fleet.opencode_config import REJECT_MESSAGE, local_model_config
 from fleet.opencode_harness import OpenCodeEventTranslator, OpenCodeHarness
 
 
@@ -99,6 +99,9 @@ class FakeClient:
         if self.post_gate is not None:
             await self.post_gate.wait()
 
+    async def reject_permission(self, request_id, message):
+        self.calls.append(("reject", request_id, message))
+
     async def abort(self, _session):
         self.calls.append("abort")
         self.abort_entered.set()
@@ -172,6 +175,19 @@ class HarnessTimingTests(unittest.IsolatedAsyncioTestCase):
             "id": "assistant", "role": "assistant", "parentID": self.client.user_id}}})
         await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
         self.assertTrue((await asyncio.wait_for(running, 2)).success)
+
+    async def test_permission_request_is_rejected_so_the_turn_continues(self):
+        self.client.open_gate.set()
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "prompt"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        await self.client.queue.put({"type": "permission.asked", "properties": {
+            "id": "per_1", "sessionID": "ses_child", "permission": "doom_loop", "patterns": ["read"]}})
+        await self.client.queue.put({"type": "permission.asked", "properties": {}})
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant", "role": "assistant", "parentID": self.client.user_id}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        self.assertTrue((await asyncio.wait_for(running, 2)).success)
+        self.assertEqual(self.client.calls, ["post", ("reject", "per_1", REJECT_MESSAGE)])
 
     async def test_abort_before_assistant_settles_cancelled_on_idle(self):
         self.client.open_gate.set()

@@ -17,12 +17,15 @@ import json
 import time
 from typing import Any, Callable
 
+import httpx
+
 from fleet.harness_contract import EventSink, HarnessPrompt, TurnOutcome, forward_activity
 from fleet.opencode_attribution import (
     AssistantMessageDisposition, ChildActivityCorrelator, MessageAttribution, MessageDisposition,
     PendingChildActivity, PendingChildError, created_epoch_ms,
 )
 from fleet.opencode_client import OpenCodeClient
+from fleet.opencode_config import REJECT_MESSAGE
 from fleet.opencode_event_size import truncate_tool_call
 from fleet.opencode_identifier import OpenCodeIdentifier
 
@@ -455,6 +458,8 @@ class OpenCodeHarness:
                     turn.may_have_submitted = True
                     await self.client.post_prompt(turn.session_id, body)
                 async for event in stream:
+                    if event.get("type") == "permission.asked":
+                        await self._reject_permission(event)
                     activities, done = translator.feed(event, cancelled=turn.abort_requested)
                     for source_id, activity in activities:
                         await forward_activity(activity, emit, message_id=prompt.message_id, source_event_id=source_id)
@@ -484,6 +489,22 @@ class OpenCodeHarness:
             await turn.stops_done.wait()
             if self._turn is turn:
                 self._turn = None
+
+    async def _reject_permission(self, event: dict[str, Any]) -> None:
+        """Refuse a permission request: no one is there to answer it.
+
+        The worker's configuration never asks (headless_permission); this is a
+        backstop so a new `ask` rule cannot hold the turn until its timeout.
+        The server is this worker's alone, so child sessions' requests count.
+        """
+        props = event.get("properties")
+        request_id = props.get("id") if isinstance(props, dict) else None
+        if not isinstance(request_id, str) or not request_id:
+            return
+        try:
+            await self.client.reject_permission(request_id, REJECT_MESSAGE)
+        except httpx.HTTPError:
+            pass  # Already answered; otherwise the turn's timeout still ends it.
 
     async def _abort_after_failure(self, turn: _TurnState) -> None:
         """Bound cleanup after a possibly submitted prompt."""

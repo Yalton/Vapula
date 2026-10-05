@@ -25,7 +25,7 @@ import urllib.request
 
 from fleet import broker_client, isolation, launch, usage
 from fleet.harness_contract import stable_event_id
-from fleet.opencode_config import local_model_config
+from fleet.opencode_config import REJECT_MESSAGE, headless_permission, local_model_config
 from fleet.opencode_docker import start_opencode_worker
 from fleet.opencode_attribution import created_epoch_ms
 from fleet.opencode_harness import child_part_activity, error_message, part_activity, task_child_session
@@ -54,21 +54,23 @@ def read_only_permission(writable: tuple[str, ...] = ()) -> dict:
     Bash is denied outright rather than allowlisted: read, glob and grep cover
     reading, and a shell allowlist still lets redirections and `find -exec`
     write. Everything is denied, never `ask`: a headless server has no one to
-    answer, and a denial reaches the model as a tool error it can act on. That
-    includes doom_loop, which a model retrying a denied call would trip.
+    answer, and a denial reaches the model as a tool error it can act on. The
+    headless_permission() rules (doom_loop and external_directory denied,
+    reads allowed) still apply.
     """
     edit = {"*": "deny"}
     for name in launch.writable_names(writable):
         edit[name] = edit[f"workspace/{name}"] = "allow"
-    return {"edit": edit, "bash": "deny", "webfetch": "deny", "websearch": "deny",
-            "external_directory": "deny", "doom_loop": "deny"}
+    return {**headless_permission(), "edit": edit, "bash": "deny", "webfetch": "deny",
+            "websearch": "deny"}
 
 
 def config(provider: str = "local", token: str | None = None, *, read_only: bool = False,
            writable: tuple[str, ...] = ()) -> tuple[str, dict]:
     """OPENCODE_CONFIG_CONTENT and the prompt's model for one tier.
 
-    *read_only* adds read_only_permission(*writable*) for every agent.
+    Every agent gets headless_permission(), so nothing waits on an answer;
+    *read_only* uses read_only_permission(*writable*) instead.
 
     Codex reaches the subscription only through the broker: the grant token is
     its API key, and the broker swaps in the real credential on the host. The
@@ -82,6 +84,7 @@ def config(provider: str = "local", token: str | None = None, *, read_only: bool
             "model": model, "small_model": model,
             "provider": {"openai": {"options": {"baseURL": f"{broker_client.BROKER_URL}/v1",
                                                 "apiKey": token}}},
+            "permission": headless_permission(),
         })
         return _limited(content, read_only, writable), prompt_model(provider)
     if provider in usage.PROVIDERS:
@@ -183,6 +186,7 @@ def terminal_status(worker: isolation.Worker) -> str | None:
     # An unreadable start time fails closed: past the grace and the deadline,
     # rather than never timing out a stuck worker.
     elapsed = time.time() - started if started is not None else float("inf")
+    reject_permissions(worker)
     try:
         busy = (_request(worker, "/session/status") or {}).get(worker.conversation)
         if not busy or busy.get("type") == "idle":
@@ -211,6 +215,32 @@ def terminal_status(worker: isolation.Worker) -> str | None:
             pass  # The controller's stop removes the container regardless.
         return "ERROR"
     return None
+
+
+def reject_permissions(worker: isolation.Worker) -> int:
+    """Refuse every pending OpenCode permission request; return how many.
+
+    The worker's configuration never asks (headless_permission), so this is
+    a backstop for a rule a future OpenCode adds: an unanswered request would
+    hold the turn until the deadline. The container serves only this worker,
+    so every request, including a Task child session's, is its own.
+    """
+    try:
+        pending = _request(worker, "/permission") or []
+    except (OSError, ValueError, RuntimeError):
+        return 0
+    rejected = 0
+    for request in pending:
+        request_id = request.get("id") if isinstance(request, dict) else None
+        if not isinstance(request_id, str) or not request_id:
+            continue
+        try:
+            _request(worker, f"/permission/{request_id}/reply", "POST",
+                     payload={"reply": "reject", "message": REJECT_MESSAGE})
+            rejected += 1
+        except (OSError, ValueError, RuntimeError):
+            pass  # Already answered, or the next scan retries.
+    return rejected
 
 
 def send_prompt(worker: isolation.Worker, text: str, model: dict, timeout: float = REQUEST_TIMEOUT) -> None:
