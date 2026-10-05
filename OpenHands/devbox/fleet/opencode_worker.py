@@ -24,6 +24,7 @@ import urllib.error
 import urllib.request
 
 from fleet import broker_client, isolation, launch, usage
+from fleet import settings as fleet_settings
 from fleet.harness_contract import stable_event_id
 from fleet.opencode_config import REJECT_MESSAGE, headless_permission, local_model_config
 from fleet.opencode_docker import start_opencode_worker
@@ -31,8 +32,8 @@ from fleet.opencode_attribution import created_epoch_ms
 from fleet.opencode_harness import child_part_activity, error_message, part_activity, task_child_session
 from fleet.opencode_identifier import OpenCodeIdentifier
 
-MODEL = os.environ.get("FLEET_OPENCODE_MODEL", "nemotron-lightning:128k")
-BASE_URL = os.environ.get("FLEET_OPENCODE_BASE_URL", "http://172.17.0.1:8787/v1")
+MODEL = os.environ.get("FLEET_OPENCODE_MODEL", fleet_settings.DEFAULT_LOCAL_MODEL)
+BASE_URL = os.environ.get("FLEET_OPENCODE_BASE_URL", fleet_settings.DEFAULT_ENDPOINT)
 # The 2026-10-03 spike finished a real multi-file issue in about five minutes.
 MAX_SECONDS = int(os.environ.get("FLEET_OPENCODE_MAX_SECONDS", "3600"))
 # OpenCode can report the session idle for a moment after prompt_async returns,

@@ -116,6 +116,26 @@ class LaunchTests(unittest.TestCase):
         start.assert_called_once_with("/w", "p", name=worker.container, model="qwen3-coder:30b",
                                       base_url="http://mlbox:11434/v1")
 
+    def test_a_small_engine_launches_opencode_on_its_own_endpoint_without_a_grant(self):
+        worker = isolation.Worker("fleet-worker-0123456789abcdef", "http://e", "k", "c", isolation.OPENCODE)
+        engine = ResolvedEngine("opencode", "local-small", "nemotron-lightning:128k", "http://172.17.0.1:8787/v1")
+        with patch("fleet.broker_client.register") as register, \
+             patch("fleet.opencode_worker.start", return_value=worker) as start:
+            self.assertEqual(launch.start("/w", "p", "local-small", settings={}, name=worker.container,
+                                          engine=engine), (worker, ""))
+        register.assert_not_called()
+        start.assert_called_once_with("/w", "p", name=worker.container, model="nemotron-lightning:128k",
+                                      base_url="http://172.17.0.1:8787/v1")
+
+    def test_the_two_local_engines_cannot_swap_tiers(self):
+        big = ResolvedEngine("opencode", "local", "qwen3.6-35b-a3b", "http://192.168.1.174:8080/v1")
+        small = ResolvedEngine("opencode", "local-small", "nemotron-lightning:128k", "http://172.17.0.1:8787/v1")
+        for tier, engine in (("local-small", big), ("local", small)):
+            with self.subTest(tier=tier):
+                with patch("fleet.opencode_worker.start") as start, self.assertRaises(ValueError):
+                    launch.start("/w", "p", tier, settings={}, name="fleet-worker-0123456789abcdef", engine=engine)
+                start.assert_not_called()
+
     def test_a_frontier_engine_passes_only_its_model(self):
         settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
         claude = isolation.Worker("fleet-direct-0123456789abcdef", "docker:logs", "none", "c",

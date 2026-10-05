@@ -9,6 +9,7 @@ import os
 import threading
 
 from fleet.harness_contract import HarnessPrompt, TurnOutcome, TurnSettlement
+from fleet import settings as fleet_settings
 from fleet.opencode_config import local_model_config
 from fleet.opencode_docker import OpenCodeDockerWorker, start_opencode_worker
 from fleet.opencode_harness import OpenCodeHarness
@@ -42,8 +43,8 @@ class OpenCodeRuntime:
     def __init__(self, store, *, wake=None, model=None, base_url=None, image=None, network=None):
         self.store = store
         self.wake = wake
-        self.model = model or os.environ.get("FLEET_OPENCODE_MODEL", "nemotron-lightning:128k")
-        self.base_url = base_url or os.environ.get("FLEET_OPENCODE_BASE_URL", "http://172.17.0.1:8787/v1")
+        self.model = model or os.environ.get("FLEET_OPENCODE_MODEL", fleet_settings.DEFAULT_LOCAL_MODEL)
+        self.base_url = base_url or os.environ.get("FLEET_OPENCODE_BASE_URL", fleet_settings.DEFAULT_ENDPOINT)
         self.image = image or os.environ.get("FLEET_OPENCODE_IMAGE")
         self.network = network
         self._loop = asyncio.new_event_loop()

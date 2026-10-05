@@ -32,13 +32,14 @@ def writable_names(names):
 
 
 def _engine_args(tier, engine):
-    """The model (and local endpoint) keyword arguments for one runtime; {} without an engine."""
+    """The model (and, for a local provider, its endpoint) keyword arguments for one runtime; {} without an engine."""
     if engine is None:
         return {}
-    provider = tier if tier in usage.PROVIDERS else "local"
+    known = tier in usage.PROVIDERS or tier in usage.LOCAL_TIERS
+    provider = tier if known else "local"
     if engine.provider != provider:
         raise ValueError(f"engine for {engine.provider} cannot launch {provider}")
-    if provider == "local":
+    if provider in usage.LOCAL_TIERS:
         return {"model": engine.model, "base_url": engine.endpoint}
     return {"model": engine.model}
 
