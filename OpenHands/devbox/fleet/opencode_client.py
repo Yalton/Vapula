@@ -51,6 +51,12 @@ class OpenCodeClient:
         response = await self.http.post(f"{self.base_url}/session/{session_id}/abort")
         response.raise_for_status()
 
+    async def reject_permission(self, request_id: str, message: str) -> None:
+        """Refuse a pending permission request; *message* reaches the model."""
+        response = await self.http.post(f"{self.base_url}/permission/{request_id}/reply",
+                                        json={"reply": "reject", "message": message})
+        response.raise_for_status()
+
     async def messages(self, session_id: str) -> list[dict[str, Any]]:
         response = await self.http.get(f"{self.base_url}/session/{session_id}/message")
         response.raise_for_status()

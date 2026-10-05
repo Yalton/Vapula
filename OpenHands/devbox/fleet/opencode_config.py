@@ -9,6 +9,35 @@ from __future__ import annotations
 
 import json
 
+# Why a permission request was refused; the model reads it as the tool error.
+# Replying with a message lets the turn continue instead of stopping it.
+REJECT_MESSAGE = ("No one can approve permission requests in this headless worker. "
+                  "The request was refused; continue without it.")
+
+
+def headless_permission() -> dict:
+    """OpenCode permission rules that never `ask`.
+
+    OpenCode 1.18 asks before a doom loop (the same tool call three times in
+    a row), before reading `*.env`/`*.env.*`, and before touching a path
+    outside the working directory. A fleet worker runs `opencode serve` with
+    no one to answer, so an `ask` waits until the worker's deadline. Each
+    rule is decided up front instead:
+
+    - doom_loop: deny. OpenCode then ends the turn with the denial as the
+      reply's error, so a stuck worker reports ERROR at once; allowing it
+      would let the model repeat the call until the deadline.
+    - read: allow, including `*.env`. The workspace is a throwaway checkout
+      of the repository, which the worker can already read in full; the
+      broker never writes credentials into it.
+    - external_directory: deny. A worker's business is its checkout. OpenCode
+      re-adds its own allow for its tool-output directory after these rules.
+
+    These rules come after OpenCode's defaults, and the last matching rule
+    wins, so the `"*"` rules replace the default `ask` ones.
+    """
+    return {"read": "allow", "doom_loop": "deny", "external_directory": "deny"}
+
 
 def local_model_config(
     model_id: str, base_url: str, *, context_tokens: int, output_tokens: int,
@@ -34,4 +63,5 @@ def local_model_config(
                 },
             }
         },
+        "permission": headless_permission(),
     })

@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
-from fleet import isolation, launch, opencode_worker
+from fleet import isolation, launch, opencode_config, opencode_worker
 from fleet.opencode_docker import OpenCodeDockerWorker
 from messenger import tickets, worker_events
 
@@ -24,11 +24,11 @@ def reply(**info):
 
 class StatusTests(unittest.TestCase):
     def status(self, responses, *, state="running", age=60):
-        def request(worker, path, method="GET", timeout=15):
-            if path.endswith("/abort"):
-                calls.append(path)
+        def request(worker, path, method="GET", timeout=15, payload=None):
+            if path.endswith(("/abort", "/reply")):
+                calls.append(path if payload is None else (path, payload))
                 return True
-            value = responses[path]
+            value = responses.get(path, []) if path == "/permission" else responses[path]
             if isinstance(value, Exception):
                 raise value
             return value
@@ -85,6 +85,19 @@ class StatusTests(unittest.TestCase):
         user["info"]["time"]["created"] = (time.time() - opencode_worker.START_GRACE_SECONDS - 1) * 1000
         self.assertEqual(self.status(responses)[0], "ERROR")
 
+    def test_a_pending_permission_request_is_rejected_with_a_reason(self):
+        status, calls = self.status({"/permission": [{"id": "per_1", "permission": "read"}, {"bad": 1}],
+                                     "/session/status": {"ses_1": {"type": "busy"}}})
+        self.assertIsNone(status)
+        self.assertEqual(calls, [("/permission/per_1/reply",
+                                  {"reply": "reject", "message": opencode_config.REJECT_MESSAGE})])
+
+    def test_an_unreadable_permission_list_does_not_change_the_status(self):
+        status, calls = self.status({"/permission": OSError("refused"),
+                                     "/session/status": {"ses_1": {"type": "busy"}}})
+        self.assertIsNone(status)
+        self.assertEqual(calls, [])
+
     def test_isolation_dispatches_by_runtime(self):
         with patch.object(opencode_worker, "terminal_status", return_value="FINISHED") as status:
             self.assertEqual(isolation.terminal_status(WORKER), "FINISHED")
@@ -132,7 +145,7 @@ class StartTests(unittest.TestCase):
             opencode_worker.start("/w", "fix it", name=WORKER.container)
         planner, worker = (json.loads(call.args[1]) for call in start.call_args_list)
         self.assertEqual(planner["permission"], opencode_worker.read_only_permission((".fleet-plan.json",)))
-        self.assertNotIn("permission", worker)
+        self.assertEqual(worker["permission"], opencode_config.headless_permission())
 
     def test_a_failed_prompt_removes_the_worker(self):
         client = MagicMock()
@@ -239,7 +252,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(parsed["permission"], {
             "edit": {"*": "deny", ".fleet-plan.json": "allow", "workspace/.fleet-plan.json": "allow"},
             "bash": "deny", "webfetch": "deny", "websearch": "deny", "external_directory": "deny",
-            "doom_loop": "deny"})
+            "doom_loop": "deny", "read": "allow"})
         self.assertEqual(list(parsed["permission"]["edit"])[0], "*")  # last match wins: deny first
         self.assertIn("fleet", parsed["provider"])
         self.assertEqual(model, opencode_worker.prompt_model("local"))
@@ -247,9 +260,28 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(codex["permission"]["edit"], {"*": "deny"})
         self.assertEqual(codex["provider"]["openai"]["options"]["apiKey"], "tok")
 
-    def test_worker_config_has_no_permission_rules(self):
-        self.assertNotIn("permission", json.loads(opencode_worker.config()[0]))
-        self.assertNotIn("permission", json.loads(opencode_worker.config("codex", "tok")[0]))
+    def test_worker_config_decides_every_default_ask_rule(self):
+        # OpenCode 1.18.29 asks for doom_loop, *.env reads and external_directory.
+        for content in (opencode_worker.config()[0], opencode_worker.config("codex", "tok")[0]):
+            self.assertEqual(json.loads(content)["permission"],
+                             {"read": "allow", "doom_loop": "deny", "external_directory": "deny"})
+
+    def test_no_generated_config_asks(self):
+        configs = [opencode_worker.config()[0], opencode_worker.config("codex", "tok")[0],
+                   opencode_worker.config("local", read_only=True, writable=(".fleet-plan.json",))[0],
+                   opencode_worker.config("codex", "tok", read_only=True)[0],
+                   opencode_config.local_model_config("m", "http://h/v1", context_tokens=10, output_tokens=5)]
+        for content in configs:
+            permission = json.loads(content)["permission"]
+            self.assertNotIn("ask", _actions(permission))
+            for rule in ("read", "doom_loop", "external_directory"):
+                self.assertIn(rule, permission)  # a "*" rule replaces OpenCode's default ask
+
+
+def _actions(permission):
+    for value in permission.values():
+        yield from (value.values() if isinstance(value, dict) else [value])
+
 
 class MetadataTests(unittest.TestCase):
     def test_runtime_round_trips_through_bead_metadata(self):
