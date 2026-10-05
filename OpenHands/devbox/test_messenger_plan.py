@@ -169,7 +169,8 @@ class PromptTests(unittest.TestCase):
     def test_planning_prompt(self):
         text = prompts.planning_prompt(repo="fleet/x", instruction="Make a calculator", follow_ups=[],
                                        existing_work=False)
-        for needle in (plan.PLAN_FILE, "as many small", "Do not change", "acceptance", "Never ask"):
+        for needle in (plan.PLAN_FILE, "as many small", "do not\nchange any project file", "acceptance",
+                       "Never ask", "do not run commands or tests", "cannot edit project files"):
             self.assertIn(needle, text)
         self.assertNotIn("1 to 8", text)
 

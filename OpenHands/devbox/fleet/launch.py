@@ -7,6 +7,7 @@ immediately and never lets the grant token escape in an error message.
 
 from __future__ import annotations
 
+import re
 import sys
 
 from fleet import broker_client, isolation, usage
@@ -15,8 +16,21 @@ from fleet import broker_client, isolation, usage
 CODEX_MODEL = "gpt-5.6-terra"
 
 
+def writable_names(names):
+    """Validate the files a read-only worker may still write: plain names at the checkout root.
+
+    Plain names only, so they read the same as an OpenCode permission pattern
+    and a Claude Code path rule: no directories, globs or dot-only names.
+    """
+    names = tuple(names)
+    for name in names:
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", name) or set(name) == {"."}:
+            raise ValueError(f"not a plain file name at the checkout root: {name!r}")
+    return names
+
+
 def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=None,
-          claude_state=None):
+          claude_state=None, read_only=False, writable=()):
     """Launch one isolated worker; return it with its broker token ("" for local).
 
     Local (any non-subscription tier) and codex workers serve OpenCode
@@ -26,9 +40,20 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
 
     *claude_state*: a controller-owned directory a Claude Code worker keeps its
     session in, so the caller can resume it later (claude_worker.state_dir).
+
+    *read_only*: the worker may read the checkout but not change it, run
+    commands or fetch from the web, except that it may write the plain files
+    named in *writable* at the checkout root (a planner's plan file). Enforced
+    by the agent's own permission system (OpenCode permission rules; Claude
+    Code's tool list and dontAsk mode), not just asked for in the prompt.
+    Worker launches leave it off and run as before.
     """
     if tier == "frontier":
         raise RuntimeError("tier:frontier must be resolved to a provider before launch")
+    if writable and not read_only:
+        raise ValueError("writable files only narrow a read-only launch")
+    # Passed only when set, so worker launches call the runtimes exactly as before.
+    limits = {"read_only": True, "writable": writable_names(writable)} if read_only else {}
     # Imported per call: opencode_worker imports this module.
     from fleet import claude_worker, opencode_worker
     if tier not in usage.PROVIDERS:
@@ -36,7 +61,7 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
             on_worker(name)
         if on_launch:
             on_launch()
-        return opencode_worker.start(workdir, prompt, name=name), ""
+        return opencode_worker.start(workdir, prompt, name=name, **limits), ""
     token = broker_client.register(name, tier, settings["broker_budget"],
                                    settings["broker_deadline_seconds"])
     try:
@@ -46,9 +71,9 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
             on_launch()
         if tier == "claude":
             extra = {"state": claude_state} if claude_state is not None else {}
-            worker = claude_worker.start(workdir, prompt, name=name, token=token, **extra)
+            worker = claude_worker.start(workdir, prompt, name=name, token=token, **extra, **limits)
         else:
-            worker = opencode_worker.start(workdir, prompt, name=name, provider=tier, token=token)
+            worker = opencode_worker.start(workdir, prompt, name=name, provider=tier, token=token, **limits)
     except BaseException as exc:
         try:
             broker_client.revoke(name)

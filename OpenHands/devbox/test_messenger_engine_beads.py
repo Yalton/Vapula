@@ -94,6 +94,16 @@ class PlanningTests(unittest.TestCase):
         self.assertIn(".fleet-plan.json", args[1])
         self.assertEqual(self.store.current_attempt(self.tid)["bead_seq"], 0)
 
+    def test_planner_launch_is_read_only_except_the_plan_file(self):
+        for frontier in ("claude", None):
+            with self.subTest(frontier=frontier):
+                self.cap.decide.side_effect = (lambda c, f=frontier: (f, "") if c.tier == "frontier"
+                                               else ("local", ""))
+                self.store.set_state(self.tid, "queued", "")
+                self.step()
+                kwargs = self.start.call_args.kwargs
+                self.assertEqual((kwargs["read_only"], kwargs["writable"]), (True, (".fleet-plan.json",)))
+
     def test_planner_falls_back_to_local_when_frontier_unavailable(self):
         self.cap.decide.side_effect = lambda c: (None, "over gate") if c.tier == "frontier" else ("local", "")
         self.step()
@@ -290,6 +300,8 @@ class PlanningTests(unittest.TestCase):
         self.eng.step(self.store.thread(tid))
         self.assertEqual(self.store.thread(tid)["state"], "running")
         self.assertNotIn(".fleet-plan.json", self.start.call_args.args[1])
+        self.assertNotIn("read_only", self.start.call_args.kwargs)  # workers launch as before
+        self.assertNotIn("writable", self.start.call_args.kwargs)
 
     def test_planning_is_off_unless_enabled(self):
         eng = engine.Engine(self.store, CFG, self.git, self.cap, workspace_root=self.root, token="T")

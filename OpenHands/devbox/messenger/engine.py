@@ -579,9 +579,12 @@ class Engine:
                 follow_ups=self._planning_messages(thread),
                 existing_work=self._existing_work(thread))
             budget = min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), PLANNER_BUDGET)
+            # Read-only, enforced by the agent's permissions: a planner that
+            # implements the task instead of planning it does the work twice.
             worker, _ = launch.start(str(workdir), prompt, planner,
                                      settings=dict(settings, broker_budget=budget), name=name,
-                                     on_worker=lambda n: self.store.update_attempt(attempt_id, container=n))
+                                     on_worker=lambda n: self.store.update_attempt(attempt_id, container=n),
+                                     read_only=True, writable=(plan.PLAN_FILE,))
         except Exception as exc:  # noqa: BLE001 - a planner that cannot start means one bead
             cleanup = ""
             try:

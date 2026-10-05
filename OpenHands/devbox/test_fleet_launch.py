@@ -42,6 +42,32 @@ class LaunchTests(unittest.TestCase):
         opencode.assert_not_called()
         self.assertEqual((got, token), (worker, "tok"))
 
+    def test_read_only_launch_reaches_every_runtime_and_worker_launches_do_not(self):
+        local = isolation.Worker("fleet-direct-0123456789abcdef", "http://e", "k", "c", isolation.OPENCODE)
+        settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
+        limits = {"read_only": True, "writable": (".fleet-plan.json",)}
+        with patch("fleet.opencode_worker.start", return_value=local) as opencode, \
+             patch("fleet.claude_worker.start", return_value=local) as claude, \
+             patch("fleet.broker_client.register", return_value="tok"):
+            for tier in ("local", "codex", "claude"):
+                launch.start("/w", "p", tier, settings=settings, name=local.container,
+                             read_only=True, writable=[".fleet-plan.json"])
+        self.assertEqual(opencode.call_args_list[0].kwargs, {"name": local.container, **limits})
+        self.assertEqual(opencode.call_args_list[1].kwargs,
+                         {"name": local.container, "provider": "codex", "token": "tok", **limits})
+        self.assertEqual(claude.call_args.kwargs, {"name": local.container, "token": "tok", **limits})
+
+    def test_writable_files_need_read_only_and_plain_names(self):
+        with patch("fleet.opencode_worker.start") as start:
+            with self.assertRaises(ValueError):
+                launch.start("/w", "p", "local", settings={}, name="fleet-direct-0123456789abcdef",
+                             writable=(".fleet-plan.json",))
+            for bad in ("sub/plan.json", "*", "../x", "..", "/etc/passwd", "a b", ""):
+                with self.subTest(name=bad), self.assertRaises(ValueError):
+                    launch.start("/w", "p", "local", settings={}, name="fleet-direct-0123456789abcdef",
+                                 read_only=True, writable=(bad,))
+        start.assert_not_called()
+
     def test_failed_start_revokes_and_redacts_token(self):
         settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
         with patch("fleet.broker_client.register", return_value="secret-tok"), \

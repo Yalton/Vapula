@@ -118,6 +118,22 @@ class StartTests(unittest.TestCase):
         self.assertEqual(body["model"], {"providerID": "fleet", "modelID": opencode_worker.MODEL})
         client.aclose.assert_awaited()
 
+    def test_read_only_start_runs_opencode_with_the_read_only_config(self):
+        client = MagicMock()
+        client.create_session = AsyncMock(return_value="ses_9")
+        client.post_prompt = AsyncMock()
+        client.aclose = AsyncMock()
+        docker = MagicMock(spec=OpenCodeDockerWorker, container=WORKER.container,
+                           endpoint=WORKER.endpoint, password="pw")
+        docker.client.return_value = client
+        with patch.object(opencode_worker, "start_opencode_worker", AsyncMock(return_value=docker)) as start:
+            opencode_worker.start("/w", "plan it", name=WORKER.container, read_only=True,
+                                  writable=(".fleet-plan.json",))
+            opencode_worker.start("/w", "fix it", name=WORKER.container)
+        planner, worker = (json.loads(call.args[1]) for call in start.call_args_list)
+        self.assertEqual(planner["permission"], opencode_worker.read_only_permission((".fleet-plan.json",)))
+        self.assertNotIn("permission", worker)
+
     def test_a_failed_prompt_removes_the_worker(self):
         client = MagicMock()
         client.create_session = AsyncMock(return_value="ses_9")
@@ -216,6 +232,24 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("fleet", json.loads(content)["provider"])
         self.assertEqual(model, {"providerID": "fleet", "modelID": opencode_worker.MODEL})
 
+
+    def test_read_only_config_denies_edits_shell_and_web_but_the_named_file(self):
+        content, model = opencode_worker.config("local", read_only=True, writable=(".fleet-plan.json",))
+        parsed = json.loads(content)
+        self.assertEqual(parsed["permission"], {
+            "edit": {"*": "deny", ".fleet-plan.json": "allow", "workspace/.fleet-plan.json": "allow"},
+            "bash": "deny", "webfetch": "deny", "websearch": "deny", "external_directory": "deny",
+            "doom_loop": "deny"})
+        self.assertEqual(list(parsed["permission"]["edit"])[0], "*")  # last match wins: deny first
+        self.assertIn("fleet", parsed["provider"])
+        self.assertEqual(model, opencode_worker.prompt_model("local"))
+        codex = json.loads(opencode_worker.config("codex", "tok", read_only=True)[0])
+        self.assertEqual(codex["permission"]["edit"], {"*": "deny"})
+        self.assertEqual(codex["provider"]["openai"]["options"]["apiKey"], "tok")
+
+    def test_worker_config_has_no_permission_rules(self):
+        self.assertNotIn("permission", json.loads(opencode_worker.config()[0]))
+        self.assertNotIn("permission", json.loads(opencode_worker.config("codex", "tok")[0]))
 
 class MetadataTests(unittest.TestCase):
     def test_runtime_round_trips_through_bead_metadata(self):
