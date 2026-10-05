@@ -7,12 +7,20 @@ import { Contacts } from "./Contacts";
 import { Alerts } from "./Alerts";
 import { Threads } from "./Threads";
 import { ThreadView } from "./ThreadView";
+import { Settings } from "./Settings";
 
 export function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [contact, setContact] = useState<Contact | null>(null);
   const [thread, setThread] = useState<Thread | null>(null);
+  const [page, setPage] = useState<"main" | "settings">(window.location.pathname === "/settings" ? "settings" : "main");
+
+  useEffect(() => {
+    const onPop = () => setPage(window.location.pathname === "/settings" ? "settings" : "main");
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
 
   useEffect(() => {
     if (authed !== null) return;
@@ -40,13 +48,30 @@ export function App() {
       .catch((err) => { if (isAuthLost(err)) setAuthed(false); });
   };
 
+  const go = (next: "main" | "settings") => {
+    if (next !== page) window.history.pushState(null, "", next === "settings" ? "/settings" : "/");
+    setPage(next);
+  };
+
+  // After a settings save: new names, pictures and agents, keeping the selected agent when it remains.
+  const refreshContacts = () => {
+    api.contacts().then((list) => {
+      setContacts(list);
+      setContact((current) => list.find((c) => c.id === current?.id) ?? list[0] ?? null);
+    }).catch((err) => { if (isAuthLost(err)) setAuthed(false); });
+  };
+
   if (authed === false) return <Login onDone={() => setAuthed(null)} />;
   if (authed === null) return <div className="flex min-h-screen items-center justify-center bg-[#0b1020] text-slate-400" role="status">Opening Fleet Messenger…</div>;
   return <div className="messenger-shell grid h-dvh min-h-[36rem] grid-cols-[14rem_22rem_minmax(0,1fr)] text-slate-100 max-lg:grid-cols-[5.5rem_20rem_minmax(0,1fr)] max-sm:grid-cols-[4.5rem_minmax(0,1fr)]">
-    <Contacts contacts={contacts} selected={contact} onSelect={(c) => { setContact(c); setThread(null); }}
-      alerts={<Alerts onOpenThread={openThread} onAuthLost={() => setAuthed(false)} />} />
+    <Contacts contacts={contacts} selected={page === "settings" ? null : contact}
+      onSelect={(c) => { setContact(c); setThread(null); go("main"); }} onSettings={() => go("settings")}
+      alerts={<Alerts onOpenThread={(contactId, threadId) => { go("main"); openThread(contactId, threadId); }} onAuthLost={() => setAuthed(false)} />} />
+    {page === "settings" ? <div className="col-span-2 min-h-0 min-w-0 max-sm:col-span-1">
+      <Settings onBack={() => go("main")} onSaved={refreshContacts} onAuthLost={() => setAuthed(false)} />
+    </div> : <>
     {contact && <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
-      <Threads contact={contact} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />
+      <Threads key={contact.id} contact={contact} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />
     </div>}
     {thread ? <div className="min-w-0 max-sm:col-start-2">
       <ThreadView key={thread.id} threadId={thread.id} contact={contact} contacts={contacts} onBack={() => setThread(null)} onAuthLost={() => setAuthed(false)} />
@@ -58,5 +83,6 @@ export function App() {
         <div className="mt-7 inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-4 py-2 text-xs text-slate-400"><Sparkles size={14} /> Your agents are ready when you are</div>
       </div>
     </main>}
+    </>}
   </div>;
 }

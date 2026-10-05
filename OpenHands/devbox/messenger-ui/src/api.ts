@@ -24,11 +24,40 @@ export type CachedEvent = { seq: number; series: number; bead_seq: number; origi
 export type Alert = { text: string; time: string; repo: string | null; issue: number | null; thread: string | null; contact: string | null };
 export type MessageResult = { ok: true; result: "delivered" | "queued" };
 
+export type EngineSettings = {
+  runtime: "opencode" | "claude-code" | "auto"; provider: "local" | "claude" | "codex" | "frontier";
+  model?: string; models?: { claude: string; codex: string };
+};
+export type AgentSettings = {
+  id: string; name: string; handle: string; avatar: string; engine: EngineSettings; modes: string[]; archived: boolean;
+};
+export type FleetLimits = { max_direct_workers: number; usage_threshold: number; local_endpoint: string };
+/** The settings document; its version rides inside and is also sent at the top level of a save. */
+export type FleetSettings = { version: number; agents: AgentSettings[]; fleet: FleetLimits };
+export type ModelsReply = { models: string[]; error: string };
+export type AvatarReply = { avatar: string; version: number };
+
+/** A refused request: *field* names the bad value (400), *version* is the file's current one (409). */
+export class ApiError extends Error {
+  status: number;
+  field: string;
+  version: number | null;
+  constructor(message: string, status: number, field = "", version: number | null = null) {
+    super(message);
+    this.status = status;
+    this.field = field;
+    this.version = version;
+  }
+}
+
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, { credentials: "same-origin", headers: { "Content-Type": "application/json" }, ...init });
   if (res.status === 401) throw new Error("login");
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+  if (!res.ok) {
+    throw new ApiError(body.error ?? `HTTP ${res.status}`, res.status, typeof body.field === "string" ? body.field : "",
+      typeof body.version === "number" ? body.version : null);
+  }
   return body as T;
 }
 
@@ -47,6 +76,15 @@ export const api = {
   message: (id: string, text: string) =>
     call<MessageResult>(`/api/threads/${id}/messages`, { method: "POST", body: JSON.stringify({ text }) }),
   retry: (id: string) => call(`/api/threads/${id}/retry`, { method: "POST", body: "{}" }),
+  settings: () => call<{ settings: FleetSettings; version: number }>("/api/settings").then((reply) => reply.settings),
+  saveSettings: (settings: FleetSettings) =>
+    call<{ settings: FleetSettings; version: number }>("/api/settings",
+      { method: "PUT", body: JSON.stringify({ settings, version: settings.version }) }).then((reply) => reply.settings),
+  // The server answers 204 with no body; call() reads that as {}.
+  deleteAgent: (id: string) => call<Record<string, never>>(`/api/agents/${id}`, { method: "DELETE" }),
+  models: () => call<ModelsReply>("/api/models"),
+  uploadAvatar: (id: string, image: string) =>
+    call<AvatarReply>(`/api/agents/${id}/avatar`, { method: "POST", body: JSON.stringify({ image }) }),
 };
 
 export const isAuthLost = (err: unknown) => err instanceof Error && err.message === "login";

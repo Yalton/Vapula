@@ -1,0 +1,315 @@
+import { ChangeEvent, useEffect, useState } from "react";
+import { Archive, ArrowLeft, Plus, Trash2, Upload } from "lucide-react";
+import { AgentSettings, ApiError, api, EngineSettings, FleetLimits, FleetSettings, isAuthLost } from "./api";
+import { AgentAvatar } from "./AgentIdentity";
+
+// Copied from ENGINES in fleet/settings.py, the source of truth; keep the two in step.
+const ENGINES = [
+  { value: "opencode/local", label: "OpenCode · local" },
+  { value: "opencode/codex", label: "OpenCode · codex" },
+  { value: "claude-code/claude", label: "Claude Code · claude" },
+  { value: "auto/frontier", label: "Auto · frontier" },
+];
+const RUNTIME_LABELS: Record<string, string> = { opencode: "OpenCode", "claude-code": "Claude Code", auto: "Auto" };
+const MODES = [{ value: "direct", label: "Direct tasks" }, { value: "tickets", label: "Tickets" }];
+const AGENT_FIELDS = ["name", "handle", "engine", "engine.model", "engine.models.claude", "engine.models.codex",
+  "modes", "archived"];
+const FLEET_FIELDS = ["fleet.max_direct_workers", "fleet.usage_threshold", "fleet.local_endpoint"];
+const CONFLICT = "settings changed elsewhere; reload and reapply";
+const AVATAR_SIZE = 256;
+const input = "mt-1 w-full rounded-xl border border-white/10 bg-[#0e1422] px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
+const label = "block text-xs font-medium text-slate-300";
+const button = "inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50";
+
+type FieldError = { field: string; message: string };
+
+const engineKey = (engine: EngineSettings) => `${engine.runtime}/${engine.provider}`;
+
+function engineSummary(engine: EngineSettings) {
+  const model = engine.runtime === "auto" ? `${engine.models?.claude ?? ""} / ${engine.models?.codex ?? ""}` : engine.model ?? "";
+  return `${RUNTIME_LABELS[engine.runtime] ?? engine.runtime} · ${engine.provider} · ${model}`;
+}
+
+function withEngine(current: EngineSettings, key: string): EngineSettings {
+  const [runtime, provider] = key.split("/") as [EngineSettings["runtime"], EngineSettings["provider"]];
+  if (runtime === "auto") {
+    const model = current.model ?? "";
+    return { runtime, provider, models: current.models ?? { claude: model, codex: model } };
+  }
+  return { runtime, provider, model: current.model ?? current.models?.claude ?? "" };
+}
+
+const blankAgent = (model: string): AgentSettings => ({
+  id: "", name: "", handle: "", avatar: "", engine: { runtime: "opencode", provider: "local", model },
+  modes: ["direct"], archived: false,
+});
+
+/** The agent as AgentAvatar draws it: a stored picture's URL, or its initial. */
+const face = (agent: AgentSettings) => ({
+  id: agent.id || "new", name: agent.name || "New agent", handle: agent.handle,
+  avatar: agent.avatar ? `/avatars/${agent.avatar}` : "",
+});
+
+/** Crop the picture to a centred square at 256x256: WebP, or PNG where the browser cannot encode WebP. */
+function cropToAvatar(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const image = new Image();
+    image.onload = () => {
+      URL.revokeObjectURL(url);
+      const side = Math.min(image.naturalWidth, image.naturalHeight);
+      const canvas = document.createElement("canvas");
+      canvas.width = AVATAR_SIZE;
+      canvas.height = AVATAR_SIZE;
+      const context = canvas.getContext("2d");
+      if (!context || side === 0) { reject(new Error("could not read the picture")); return; }
+      context.imageSmoothingQuality = "high";
+      context.drawImage(image, (image.naturalWidth - side) / 2, (image.naturalHeight - side) / 2, side, side,
+        0, 0, AVATAR_SIZE, AVATAR_SIZE);
+      const webp = canvas.toDataURL("image/webp", 0.9);
+      resolve(webp.startsWith("data:image/webp") ? webp : canvas.toDataURL("image/png"));
+    };
+    image.onerror = () => { URL.revokeObjectURL(url); reject(new Error("not a picture this browser can read")); };
+    image.src = url;
+  });
+}
+
+function FieldMessage({ error, field, name }: { error: FieldError | null; field: string; name: string }) {
+  if (!error || error.field !== field) return null;
+  return <p className="mt-1 text-xs text-rose-300" role="alert" data-testid={`error-${name}`}>{error.message}</p>;
+}
+
+export function Settings({ onBack, onSaved, onAuthLost }:
+  { onBack: () => void; onSaved: () => void; onAuthLost: () => void }) {
+  const [settings, setSettings] = useState<FleetSettings | null>(null);
+  const [fleet, setFleet] = useState<FleetLimits | null>(null);
+  const [draft, setDraft] = useState<AgentSettings | null>(null);
+  const [tab, setTab] = useState<"agents" | "fleet">("agents");
+  const [models, setModels] = useState<string[]>([]);
+  const [modelError, setModelError] = useState("");
+  const [picture, setPicture] = useState("");
+  const [error, setError] = useState<FieldError | null>(null);
+  const [conflict, setConflict] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const fail = (err: unknown) => {
+    if (isAuthLost(err)) { onAuthLost(); return; }
+    if (err instanceof ApiError && err.status === 409 && err.version !== null) { setConflict(true); return; }
+    if (err instanceof ApiError) { setError({ field: err.field, message: err.message }); return; }
+    setError({ field: "", message: err instanceof Error ? err.message : String(err) });
+  };
+
+  const load = (keep: string | null) => {
+    api.settings().then((loaded) => {
+      setSettings(loaded); setFleet(loaded.fleet); setConflict(false); setError(null); setPicture("");
+      setDraft(keep ? loaded.agents.find((a) => a.id === keep) ?? null : null);
+    }).catch(fail);
+  };
+
+  useEffect(() => {
+    load(null);
+    api.models().then((reply) => { setModels(reply.models); setModelError(reply.error); }).catch(() => {});
+  }, []);
+
+  const begin = () => { setBusy(true); setError(null); setNotice(""); };
+
+  const accept = (saved: FleetSettings, id: string | null, message: string) => {
+    setSettings(saved); setFleet(saved.fleet); setNotice(message);
+    setDraft(id ? saved.agents.find((a) => a.id === id) ?? null : null);
+    onSaved();
+  };
+
+  const saveAgent = (agent: AgentSettings) => {
+    if (!settings) return;
+    begin();
+    const exists = agent.id !== "" && settings.agents.some((a) => a.id === agent.id);
+    const agents = exists ? settings.agents.map((a) => (a.id === agent.id ? agent : a)) : [...settings.agents, agent];
+    api.saveSettings({ ...settings, agents }).then((saved) => {
+      // A new agent's id is the server's; it is the active agent with this handle.
+      const id = exists ? agent.id : saved.agents.find((a) => !a.archived && a.handle === agent.handle)?.id ?? null;
+      accept(saved, id, `Saved ${agent.name.trim()}`);
+    }).catch(fail).finally(() => setBusy(false));
+  };
+
+  const saveFleet = () => {
+    if (!settings || !fleet) return;
+    begin();
+    api.saveSettings({ ...settings, fleet })
+      .then((saved) => accept(saved, draft?.id || null, "Saved fleet settings"))
+      .catch(fail).finally(() => setBusy(false));
+  };
+
+  const deleteAgent = () => {
+    if (!draft || !window.confirm(`Delete ${draft.name}? This cannot be undone.`)) return;
+    const name = draft.name;
+    begin();
+    api.deleteAgent(draft.id).then(() => { load(null); setNotice(`Deleted ${name}`); onSaved(); })
+      .catch(fail).finally(() => setBusy(false));
+  };
+
+  const choosePicture = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    cropToAvatar(file).then(setPicture).catch((err: Error) => setError({ field: "avatar", message: err.message }));
+  };
+
+  const usePicture = () => {
+    if (!settings || !draft || !picture) return;
+    const id = draft.id;
+    begin();
+    api.uploadAvatar(id, picture).then((reply) => {
+      setSettings({ ...settings, version: reply.version,
+        agents: settings.agents.map((a) => (a.id === id ? { ...a, avatar: reply.avatar } : a)) });
+      setDraft({ ...draft, avatar: reply.avatar });
+      setPicture(""); setNotice("Picture updated"); onSaved();
+    }).catch(fail).finally(() => setBusy(false));
+  };
+
+  const select = (agent: AgentSettings) => { setDraft(agent); setPicture(""); setError(null); setNotice(""); };
+
+  if (!settings || !fleet) {
+    return <main className="flex h-full items-center justify-center bg-[#0c1221] text-sm text-slate-400">
+      {error ? <span role="alert" className="text-rose-300">{error.message}</span> : <span role="status">Loading settings…</span>}
+    </main>;
+  }
+
+  const index = !draft ? -1 : draft.id === "" ? settings.agents.length : settings.agents.findIndex((a) => a.id === draft.id);
+  const at = (name: string) => `agents.${index}.${name}`;
+  const rendered = tab === "fleet" ? FLEET_FIELDS : draft ? [...AGENT_FIELDS.map(at), "avatar"] : [];
+  const placed = error !== null && rendered.includes(error.field);
+  const update = (change: Partial<AgentSettings>) => { if (draft) setDraft({ ...draft, ...change }); };
+  const toggleMode = (mode: string, on: boolean) => {
+    if (draft) update({ modes: MODES.map((m) => m.value).filter((m) => (m === mode ? on : draft.modes.includes(m))) });
+  };
+  const card = (agent: AgentSettings) =>
+    <button key={agent.id} onClick={() => select(agent)} aria-current={draft?.id === agent.id ? "true" : undefined}
+      className={`flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left transition ${draft?.id === agent.id ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
+      <AgentAvatar contact={face(agent)} size={36} />
+      <span className="min-w-0">
+        <span className="block truncate text-sm font-semibold text-slate-100">{agent.name}</span>
+        <span className="block truncate text-xs text-slate-400">@{agent.handle} · {engineSummary(agent.engine)}</span>
+      </span>
+    </button>;
+  const active = settings.agents.filter((a) => !a.archived);
+  // "Add agent" starts from OpenCode + local and the model the local agent runs today.
+  const localModel = active.find((a) => a.engine.provider === "local")?.engine.model ?? models[0] ?? "";
+  const archived = settings.agents.filter((a) => a.archived);
+
+  return <main className="flex h-full min-h-0 flex-col overflow-y-auto bg-[#0c1221]">
+    <header className="flex flex-wrap items-center gap-3 border-b border-white/8 bg-[#111827] px-5 py-4">
+      <button onClick={onBack} aria-label="Back to conversations" className="rounded-lg p-2 text-slate-400 hover:bg-white/5"><ArrowLeft size={19} /></button>
+      <h1 className="text-lg font-semibold tracking-tight text-white">Fleet settings</h1>
+      <div role="tablist" aria-label="Settings sections" className="ml-auto flex gap-1 rounded-xl bg-white/5 p-1">
+        {(["agents", "fleet"] as const).map((name) =>
+          <button key={name} role="tab" aria-selected={tab === name} onClick={() => { setTab(name); setError(null); setNotice(""); }}
+            className={`rounded-lg px-3 py-1.5 text-xs font-medium ${tab === name ? "bg-violet-400 text-slate-950" : "text-slate-300 hover:bg-white/5"}`}>
+            {name === "agents" ? "Agents" : "Fleet"}</button>)}
+      </div>
+    </header>
+    {conflict && <div role="alert" className="flex items-center gap-3 border-b border-amber-300/20 bg-amber-300/10 px-5 py-3 text-sm text-amber-200">
+      <span className="flex-1">{CONFLICT}</span>
+      <button onClick={() => load(draft?.id || null)} className={button}>Reload</button>
+    </div>}
+    {error && !placed && <div role="alert" className="border-b border-rose-300/20 bg-rose-300/10 px-5 py-3 text-sm text-rose-200">{error.message}</div>}
+    {notice && <p role="status" className="px-5 pt-3 text-sm text-emerald-300">{notice}</p>}
+    {tab === "agents" ? <div className="grid grid-cols-1 gap-5 p-5 lg:grid-cols-[18rem_minmax(0,1fr)]">
+      <section aria-label="Agent list" className="space-y-1.5">
+        {active.map(card)}
+        <button onClick={() => select(blankAgent(localModel))} className={`${button} mt-2 w-full justify-center`}><Plus size={15} />Add agent</button>
+        {archived.length > 0 && <details className="mt-4">
+          <summary className="cursor-pointer px-3 text-xs font-semibold uppercase tracking-[.14em] text-slate-500">Archived ({archived.length})</summary>
+          <div className="mt-2 space-y-1.5">{archived.map(card)}</div>
+        </details>}
+      </section>
+      {draft ? <section aria-label="Edit agent" className="max-w-xl space-y-4">
+        <div className="flex items-center gap-4">
+          <AgentAvatar contact={face(draft)} size={64} />
+          {draft.id ? <div className="space-y-2">
+            <label htmlFor="agent-picture" className={label}>Picture</label>
+            <input id="agent-picture" type="file" accept="image/*" onChange={choosePicture} className="text-xs text-slate-400" />
+            {picture && <div className="flex items-center gap-3">
+              <img src={picture} alt="Picture preview" width={64} height={64} className="rounded-2xl ring-1 ring-white/10" />
+              <button onClick={usePicture} disabled={busy} className={button}><Upload size={14} />Use picture</button>
+            </div>}
+            <FieldMessage error={error} field="avatar" name="avatar" />
+          </div> : <p className="text-xs text-slate-400">Save the agent first, then add its picture.</p>}
+        </div>
+        <div>
+          <label htmlFor="agent-name" className={label}>Name</label>
+          <input id="agent-name" className={input} value={draft.name} maxLength={40} onChange={(e) => update({ name: e.target.value })} />
+          <FieldMessage error={error} field={at("name")} name="name" />
+        </div>
+        <div>
+          <label htmlFor="agent-handle" className={label}>Handle</label>
+          <input id="agent-handle" className={input} value={draft.handle} maxLength={24}
+            onChange={(e) => update({ handle: e.target.value.toLowerCase() })} />
+          <FieldMessage error={error} field={at("handle")} name="handle" />
+        </div>
+        <div>
+          <label htmlFor="agent-engine" className={label}>Engine</label>
+          <select id="agent-engine" className={input} value={engineKey(draft.engine)}
+            onChange={(e) => update({ engine: withEngine(draft.engine, e.target.value) })}>
+            {ENGINES.map((engine) => <option key={engine.value} value={engine.value}>{engine.label}</option>)}
+          </select>
+          <FieldMessage error={error} field={at("engine")} name="engine" />
+        </div>
+        {draft.engine.runtime === "auto" ? (["claude", "codex"] as const).map((provider) => <div key={provider}>
+          <label htmlFor={`agent-model-${provider}`} className={label}>{provider === "claude" ? "Claude model" : "Codex model"}</label>
+          <input id={`agent-model-${provider}`} className={input} value={draft.engine.models?.[provider] ?? ""}
+            onChange={(e) => update({ engine: { ...draft.engine, models: { claude: "", codex: "",
+              ...draft.engine.models, [provider]: e.target.value } } })} />
+          <FieldMessage error={error} field={at(`engine.models.${provider}`)} name={`model-${provider}`} />
+        </div>) : <div>
+          <label htmlFor="agent-model" className={label}>Model</label>
+          <input id="agent-model" className={input} value={draft.engine.model ?? ""}
+            list={draft.engine.provider === "local" ? "local-models" : undefined}
+            onChange={(e) => update({ engine: { ...draft.engine, model: e.target.value } })} />
+          <datalist id="local-models">{models.map((model) => <option key={model} value={model} />)}</datalist>
+          {draft.engine.provider === "local" && modelError && <p className="mt-1 text-xs text-amber-300">{modelError}</p>}
+          <FieldMessage error={error} field={at("engine.model")} name="model" />
+        </div>}
+        <fieldset>
+          <legend className={label}>Works on</legend>
+          <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
+            {MODES.map((mode) => <label key={mode.value} className="flex items-center gap-2 text-sm text-slate-200">
+              <input type="checkbox" checked={draft.modes.includes(mode.value)} onChange={(e) => toggleMode(mode.value, e.target.checked)} />
+              {mode.label}</label>)}
+            {["claude", "codex"].includes(draft.engine.provider) &&
+              <span className="self-center text-xs text-amber-300">only the local and frontier ticket tiers exist today</span>}
+          </div>
+          <FieldMessage error={error} field={at("modes")} name="modes" />
+          <FieldMessage error={error} field={at("archived")} name="archived" />
+        </fieldset>
+        <div className="flex flex-wrap gap-2 pt-2">
+          <button onClick={() => saveAgent(draft)} disabled={busy}
+            className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save agent</button>
+          {draft.id && <button onClick={() => saveAgent({ ...draft, archived: !draft.archived })} disabled={busy} className={button}>
+            <Archive size={14} />{draft.archived ? "Unarchive" : "Archive"}</button>}
+          {draft.id && <button onClick={deleteAgent} disabled={busy} className={`${button} text-rose-200`}><Trash2 size={14} />Delete</button>}
+        </div>
+      </section> : <p className="text-sm text-slate-400">Choose an agent to edit it, or add one.</p>}
+    </div> : <section aria-label="Fleet limits" className="max-w-xl space-y-4 p-5">
+      <div>
+        <label htmlFor="fleet-workers" className={label}>Direct worker limit</label>
+        <input id="fleet-workers" type="number" min={1} max={16} className={input} value={fleet.max_direct_workers}
+          onChange={(e) => setFleet({ ...fleet, max_direct_workers: Number(e.target.value) })} />
+        <FieldMessage error={error} field="fleet.max_direct_workers" name="max_direct_workers" />
+      </div>
+      <div>
+        <label htmlFor="fleet-threshold" className={label}>Usage threshold (%)</label>
+        <input id="fleet-threshold" type="number" min={1} max={100} className={input} value={fleet.usage_threshold}
+          onChange={(e) => setFleet({ ...fleet, usage_threshold: Number(e.target.value) })} />
+        <FieldMessage error={error} field="fleet.usage_threshold" name="usage_threshold" />
+      </div>
+      <div>
+        <label htmlFor="fleet-endpoint" className={label}>Local endpoint</label>
+        <input id="fleet-endpoint" className={input} value={fleet.local_endpoint}
+          onChange={(e) => setFleet({ ...fleet, local_endpoint: e.target.value })} />
+        <FieldMessage error={error} field="fleet.local_endpoint" name="local_endpoint" />
+      </div>
+      <button onClick={saveFleet} disabled={busy}
+        className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save fleet settings</button>
+    </section>}
+  </main>;
+}

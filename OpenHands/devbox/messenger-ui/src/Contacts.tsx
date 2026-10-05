@@ -1,9 +1,11 @@
 import { ReactNode } from "react";
+import { Settings as SettingsIcon } from "lucide-react";
 import { Contact } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 
-export function Contacts({ contacts, selected, onSelect, alerts }:
-  { contacts: Contact[]; selected: Contact | null; onSelect: (c: Contact) => void; alerts?: ReactNode }) {
+export function Contacts({ contacts, selected, onSelect, alerts, onSettings }:
+  { contacts: Contact[]; selected: Contact | null; onSelect: (c: Contact) => void; alerts?: ReactNode;
+    onSettings?: () => void }) {
   return <nav aria-label="Agents" className="flex min-h-0 flex-col border-r border-white/8 bg-[#101626] px-2 py-5 max-sm:px-1.5">
     <div className="mb-5 flex items-center gap-3 px-3 max-lg:justify-center max-lg:px-0">
       <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-violet-400/15 text-xl text-violet-200 ring-1 ring-violet-300/20">✦</div>
@@ -26,5 +28,8 @@ export function Contacts({ contacts, selected, onSelect, alerts }:
       })}
     </div>
     <div className="mt-auto px-3 pt-5 text-xs leading-5 text-slate-500 max-lg:hidden">Choose an agent to view their tasks and conversations.</div>
+    {onSettings && <button onClick={onSettings} aria-label="Settings" title="Settings"
+      className="mt-3 flex items-center gap-2 rounded-xl px-2.5 py-2 text-xs text-slate-400 transition hover:bg-white/5 hover:text-slate-200 max-lg:mt-auto max-lg:justify-center">
+      <SettingsIcon size={16} aria-hidden="true" /><span className="max-lg:hidden">Settings</span></button>}
   </nav>;
 }
