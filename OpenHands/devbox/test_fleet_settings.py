@@ -213,7 +213,9 @@ MESSENGER_JSON = {
 }
 
 
-class FileTests(unittest.TestCase):
+class FileCase(unittest.TestCase):
+    """A temp settings path, messenger.json, UI portraits and avatars directory, and no model env."""
+
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
@@ -244,6 +246,7 @@ class FileTests(unittest.TestCase):
         fleet_settings._cache.clear()
         fleet_settings._errors.clear()
 
+class FileTests(FileCase):
     def test_migration_keeps_todays_agents_and_adds_pip_on_the_small_engine(self):
         settings = fleet_settings.validate(fleet_settings.migrate())
         self.assertEqual(settings.version, 1)
@@ -381,6 +384,117 @@ class FileTests(unittest.TestCase):
         self.assertEqual(served, good)
         self.assertEqual(fleet_settings.save(served, served.version).version, 2)
         self.assertEqual(fleet_settings.last_error(), "")
+
+
+def old_settings():
+    """A settings document as it was written before the second local engine."""
+    raw = sample()
+    del raw["fleet"]["local_small_endpoint"]
+    return raw
+
+
+class UpgradeTests(FileCase):
+    def write_old(self, raw=None):
+        raw = old_settings() if raw is None else raw
+        self.path.write_text(json.dumps(raw))
+        fleet_settings.last_good_path(self.path).write_text(json.dumps(raw))
+        return raw
+
+    def test_the_old_endpoint_becomes_the_small_one_and_the_new_server_the_local_one(self):
+        self.write_old()
+        fleet = fleet_settings.load().fleet
+        self.assertEqual((fleet.local_endpoint, fleet.local_small_endpoint),
+                         ("http://192.168.1.174:8080/v1", "http://172.17.0.1:8787/v1"))
+
+    def test_old_default_models_move_to_qwen_and_custom_models_stay(self):
+        raw = old_settings()
+        raw["agents"].append({"id": "anvil", "name": "Anvil", "handle": "anvil", "avatar": "",
+                              "engine": {"runtime": "opencode", "provider": "local", "model": "qwen3-coder:30b"},
+                              "modes": ["direct"], "archived": False})
+        self.write_old(raw)
+        settings = fleet_settings.load()
+        self.assertEqual(settings.agent("local").engine.model, "qwen3.6-35b-a3b")
+        self.assertEqual(settings.agent("anvil").engine.model, "qwen3-coder:30b")
+        self.assertEqual(settings.agent("claude").engine.model, "opus")
+
+    def test_pip_is_added_on_the_small_engine(self):
+        self.write_old()
+        settings = fleet_settings.load()
+        self.assertEqual([a.id for a in settings.agents], ["local", "claude", "codex", "frontier", "pip"])
+        pip = settings.ticket_agent("local-small")
+        self.assertEqual((pip.id, pip.name, pip.handle, pip.avatar, pip.modes, pip.archived),
+                         ("pip", "Pip", "pip", "", ("tickets",), False))
+        self.assertEqual(settings.engine_for(pip), fleet_settings.ResolvedEngine(
+            "opencode", "local-small", "nemotron-lightning:128k", "http://172.17.0.1:8787/v1"))
+
+    def test_a_taken_pip_handle_gives_the_next_free_one(self):
+        raw = old_settings()
+        raw["agents"][1]["handle"] = "pip"  # Clio renamed @pip
+        self.write_old(raw)
+        pip = fleet_settings.load().ticket_agent("local-small")
+        self.assertEqual((pip.id, pip.handle, pip.name), ("pip-2", "pip_2", "Pip"))
+
+    def test_an_archived_pip_and_a_taken_pip_2_give_pip_3(self):
+        raw = old_settings()
+        raw["agents"].append({"id": "pip", "name": "Old Pip", "handle": "pip", "avatar": "",
+                              "engine": {"runtime": "opencode", "provider": "local", "model": "m"},
+                              "modes": ["direct"], "archived": True})
+        raw["agents"][1]["handle"] = "pip_2"
+        self.write_old(raw)
+        pip = fleet_settings.load().ticket_agent("local-small")
+        self.assertEqual((pip.id, pip.handle), ("pip-3", "pip_3"))
+
+    def test_an_active_local_small_ticket_agent_means_no_pip(self):
+        raw = old_settings()
+        raw["agents"].append({"id": "tiny", "name": "Tiny", "handle": "tiny", "avatar": "",
+                              "engine": {"runtime": "opencode", "provider": "local-small", "model": "tiny:1b"},
+                              "modes": ["tickets"], "archived": False})
+        self.write_old(raw)
+        settings = fleet_settings.load()
+        self.assertIsNone(settings.agent("pip"))
+        self.assertEqual(settings.ticket_agent("local-small").id, "tiny")
+
+    def test_the_upgrade_is_written_once_as_the_next_version(self):
+        self.write_old()
+        first = fleet_settings.load()
+        self.assertEqual(first.version, 2)
+        self.assertEqual(json.loads(self.path.read_text()), first.to_json())
+        self.assertEqual(json.loads(fleet_settings.last_good_path(self.path).read_text()), first.to_json())
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o644)
+        with patch("fleet.settings.save") as save:
+            self.assertEqual(fleet_settings.load(), first)
+        save.assert_not_called()
+
+    def test_without_create_the_upgrade_stays_in_memory(self):
+        raw = self.write_old()
+        before = self.path.read_bytes()
+        settings = fleet_settings.load(create=False)
+        self.assertEqual(settings.version, 1)
+        self.assertEqual(settings.ticket_agent("local-small").id, "pip")
+        self.assertEqual(settings.fleet.local_small_endpoint, "http://172.17.0.1:8787/v1")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(json.loads(fleet_settings.last_good_path(self.path).read_text()), raw)
+
+    def test_a_broken_old_file_is_left_alone_and_the_old_last_good_copy_upgrades_in_memory(self):
+        good = self.write_old()
+        broken = old_settings()
+        broken["fleet"]["usage_threshold"] = 0
+        self.path.write_text(json.dumps(broken))
+        before = self.path.read_bytes()
+        with patch("sys.stderr"):
+            served = fleet_settings.current()
+        self.assertEqual(served.fleet.local_small_endpoint, "http://172.17.0.1:8787/v1")
+        self.assertEqual(served.ticket_agent("local-small").id, "pip")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(json.loads(fleet_settings.last_good_path(self.path).read_text()), good)
+
+    def test_upgrade_leaves_its_input_unchanged(self):
+        raw = old_settings()
+        fleet_settings.upgrade(raw)
+        self.assertEqual(raw, old_settings())
+        self.assertTrue(fleet_settings.needs_upgrade(raw))
+        self.assertFalse(fleet_settings.needs_upgrade(sample()))
+        self.assertFalse(fleet_settings.needs_upgrade([]))
 
 
 if __name__ == "__main__":

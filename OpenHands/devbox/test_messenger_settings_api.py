@@ -174,6 +174,20 @@ class ReadAndSaveTests(SettingsApiCase):
         self.assertEqual(self.read()[1], 1)
 
 
+class UpgradeThroughTheApiTests(SettingsApiCase):
+    def test_a_tab_opened_before_the_upgrade_gets_a_conflict(self):
+        old = sample()
+        del old["fleet"]["local_small_endpoint"]
+        self.path.write_text(json.dumps(old))
+        fleet_settings._cache.pop(self.path, None)
+        with patch("sys.stderr"):  # load() announces the upgrade
+            status, body = self.put(old, 1)
+        self.assertEqual((status, body), (409, {"error": server.CONFLICT, "version": 2}))
+        saved = json.loads(self.path.read_text())
+        self.assertEqual((saved["version"], saved["fleet"]["local_small_endpoint"]),
+                         (2, "http://172.17.0.1:8787/v1"))
+
+
 class DeleteTests(SettingsApiCase):
     def test_an_agent_with_no_threads_is_deleted(self):
         status, body = self.call("DELETE", "/api/agents/claude")

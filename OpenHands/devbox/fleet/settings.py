@@ -7,6 +7,7 @@ messenger.json, credentials with the broker.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -46,6 +47,8 @@ DEFAULT_ENDPOINT = "http://192.168.1.174:8080/v1"
 DEFAULT_SMALL_ENDPOINT = "http://172.17.0.1:8787/v1"  # Headroom, in front of mlbox
 # The local-small ticket agent the migration (and the upgrade) adds: (name, handle).
 SMALL_AGENT = ("Pip", "pip")
+# The local default before the second local engine; the upgrade moves agents still on it.
+OLD_LOCAL_MODEL = "nemotron-lightning:128k"
 # Today's personas, by contact id: (name, handle, bundled portrait in the UI build).
 PERSONAS = {"local": ("Forge", "forge", "forge.webp"), "claude": ("Clio", "clio", "clio.webp"),
             "codex": ("Vector", "vector", "vector.webp"), "frontier": ("Nova", "nova", "nova.webp")}
@@ -494,12 +497,50 @@ def migrate(messenger_config=None, *, ui=None, avatars=None, copy_avatars=True) 
                       "local_small_endpoint": default_small_endpoint()}}
 
 
-def _read(path):
+def needs_upgrade(raw):
+    """True for a settings document from before the second local engine (no fleet.local_small_endpoint)."""
+    return (isinstance(raw, dict) and isinstance(raw.get("fleet"), dict)
+            and "local_small_endpoint" not in raw["fleet"])
+
+
+def upgrade(raw) -> dict:
+    """A needs_upgrade() document moved to two local engines; *raw* itself is left as it was.
+
+    The old endpoint (Headroom to Nemotron) becomes the small endpoint and the
+    new server the local one. Local agents still on the old default model move
+    to the new default; any other model is the owner's choice and stays. Pip is
+    added unless an active agent already takes local-small tickets. The version
+    is unchanged: load() writes the result as the next version.
+    """
+    data = copy.deepcopy(raw)
+    fleet = data["fleet"]
+    fleet["local_small_endpoint"] = fleet.get("local_endpoint")
+    fleet["local_endpoint"] = default_endpoint()
+    agents = data.get("agents")
+    if not isinstance(agents, list):
+        return data  # validate() names the problem
+    models = default_models()
+    for agent in agents:
+        engine = agent.get("engine") if isinstance(agent, dict) else None
+        if (isinstance(engine, dict) and engine.get("provider") == "local"
+                and engine.get("model") == OLD_LOCAL_MODEL):
+            engine["model"] = models["local"]
+    if not _has_small_ticket_agent(agents):
+        agents.append(_small_agent(agents, models["local-small"]))
+    return data
+
+
+def _raw(path):
     try:
-        raw = json.loads(Path(path).read_text())
+        return json.loads(Path(path).read_text())
     except ValueError as exc:
         raise SettingsError(f"not valid JSON ({exc})") from None
-    return validate(raw)
+
+
+def _read(path):
+    """The settings in the file at *path*; one from before the second local engine is upgraded in memory."""
+    raw = _raw(path)
+    return validate(upgrade(raw) if needs_upgrade(raw) else raw)
 
 
 def load(path=None, *, create=True, messenger_config=None) -> Settings:
@@ -508,6 +549,10 @@ def load(path=None, *, create=True, messenger_config=None) -> Settings:
     A missing file is migrated from today's configuration. With *create* it
     is written (with its last-good copy, and the portraits copied); without
     it (the scanner, which never writes) the migration stays in memory.
+
+    A file from before the second local engine is upgraded (upgrade()). With
+    *create* the upgrade is saved as the next version, with its last-good
+    copy, so it runs once; without it the upgrade stays in memory.
     """
     path = Path(path or default_path())
     if not path.exists():
@@ -517,7 +562,18 @@ def load(path=None, *, create=True, messenger_config=None) -> Settings:
             _write_json(last_good_path(path), settings.to_json())
             print(f"fleet settings: created {path} from today's configuration", file=sys.stderr)
         return settings
-    return _read(path)
+    raw = _raw(path)
+    if not needs_upgrade(raw):
+        return validate(raw)
+    settings = validate(upgrade(raw))
+    if not create:
+        return settings
+    try:
+        settings = save(settings, settings.version, path)
+    except SettingsConflict:
+        return _read(path)  # another save won the race; serve what it wrote
+    print(f"fleet settings: upgraded {path} to two local engines (version {settings.version})", file=sys.stderr)
+    return settings
 
 
 _save_lock = threading.Lock()
