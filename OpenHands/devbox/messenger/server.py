@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from fleet import settings as fleet_settings
 from fleet import view_registry
-from messenger import capacity, config, jobs, models, tickets
+from messenger import avatars, capacity, config, jobs, models, tickets
 from messenger.store import JobLimit
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
@@ -45,7 +45,7 @@ class RequestError(Exception):
         self.status, self.message = status, message
 
 
-def body_length(headers):
+def body_length(headers, limit=MAX_BODY):
     """Validated Content-Length (0 when absent); raises RequestError(400/413)."""
     raw = headers.get("Content-Length")
     if raw is None or str(raw).strip() == "":
@@ -56,9 +56,19 @@ def body_length(headers):
         raise RequestError(400, "invalid Content-Length") from None
     if length < 0:
         raise RequestError(400, "invalid Content-Length")
-    if length > MAX_BODY:
+    if length > limit:
         raise RequestError(413, "request body too large")
     return length
+
+
+AVATAR_UPLOAD = re.compile(r"/api/agents/[a-z][a-z0-9-]{0,31}/avatar")
+
+
+def request_limit(method, path):
+    """The body cap for one request: the avatar upload's is larger; every other route keeps MAX_BODY."""
+    if method == "POST" and AVATAR_UPLOAD.fullmatch(urlsplit(path).path):
+        return avatars.MAX_BODY
+    return MAX_BODY
 
 
 def public_thread(row):
@@ -81,11 +91,13 @@ def _after(query):
 
 class App:
     def __init__(self, cfg, store, engine, *, wake, ui_dir, can_write=lambda repo: True, live_usage=None,
-                 gitea_url="", settings_path=None, model_list=None):
+                 gitea_url="", settings_path=None, model_list=None, avatars_dir=None):
         self.cfg, self.store, self.engine, self.wake = cfg, store, engine, wake
         self.gitea_url = gitea_url
         self.settings_path = settings_path  # None: fleet_settings.default_path()
         self.model_list = model_list or models.ModelList()
+        self.avatars_dir = Path(avatars_dir) if avatars_dir else fleet_settings.avatars_dir()
+        self.avatar_lock = threading.Lock()  # store, save and prune as one step
         self.live_usage = live_usage or capacity.LiveUsage()
         self.ui_dir = Path(ui_dir) if ui_dir else None
         self.can_write = can_write
@@ -112,6 +124,8 @@ class App:
                 return denied
         if method == "POST" and url.path == "/login":
             return self._login(body)
+        if method == "GET" and url.path.startswith("/avatars/"):
+            return self._avatar_file(url.path[len("/avatars/"):])
         if not url.path.startswith("/api/"):
             return self._static(url.path)
         if not self.authed(headers):
@@ -125,6 +139,7 @@ class App:
             ("GET", r"/api/settings", self._settings),
             ("PUT", r"/api/settings", self._put_settings),
             ("DELETE", r"/api/agents/([a-z][a-z0-9-]{0,31})", self._delete_agent),
+            ("POST", r"/api/agents/([a-z][a-z0-9-]{0,31})/avatar", self._avatar),
             ("GET", r"/api/models", self._models),
             ("GET", r"/api/alerts", self._alerts),
             ("POST", r"/api/alerts/dismiss", self._dismiss_alert),
@@ -315,11 +330,48 @@ class App:
                                              "change its contacts first"})
         raw = current.to_json()
         raw["agents"] = [item for item in raw["agents"] if item["id"] != agent_id]
-        saved = self._saved(raw, current.version)
-        if not isinstance(saved, fleet_settings.Settings):
-            return saved
+        with self.avatar_lock:
+            saved = self._saved(raw, current.version)
+            if not isinstance(saved, fleet_settings.Settings):
+                return saved
+            self._prune_avatars()
         self.wake.set()
         return 204, {"Content-Type": "application/json"}, b""
+
+    def _prune_avatars(self):
+        keep = {agent.avatar for agent in fleet_settings.current(self.settings_path).agents if agent.avatar}
+        avatars.prune(self.avatars_dir, keep)
+
+    def _avatar(self, agent_id, payload=None, query=None):
+        try:
+            data = avatars.decode(payload)
+        except avatars.AvatarError as exc:
+            return self._json(400, {"error": str(exc), "field": "avatar"})
+        with self.avatar_lock:
+            current = fleet_settings.current(self.settings_path)
+            if current.agent(agent_id) is None:
+                return self._json(404, {"error": "no such agent"})
+            try:
+                name = avatars.store(self.avatars_dir, agent_id, data)
+            except avatars.AvatarError as exc:
+                return self._json(400, {"error": str(exc), "field": "avatar"})
+            raw = current.to_json()
+            for item in raw["agents"]:
+                if item["id"] == agent_id:
+                    item["avatar"] = name
+            saved = self._saved(raw, current.version)
+            self._prune_avatars()  # the old picture, or this one when the save failed
+            if not isinstance(saved, fleet_settings.Settings):
+                return saved
+        return self._json(200, {"avatar": name, "version": saved.version})
+
+    def _avatar_file(self, name):
+        found = avatars.read(self.avatars_dir, name)
+        if found is None:
+            return 404, {"Content-Type": "text/plain"}, b"no such picture"
+        data, kind = found
+        return 200, {"Content-Type": kind, "Cache-Control": "public, max-age=31536000, immutable",
+                     "X-Content-Type-Options": "nosniff"}, data
 
     def _models(self, payload=None, query=None):
         return self._json(200, self.model_list.get(fleet_settings.current(self.settings_path).fleet.local_endpoint))
@@ -599,7 +651,7 @@ def serve(app, host, port):
             if method == "GET" and match:
                 return self._stream(match.group(1), url)
             try:
-                body = self.rfile.read(body_length(self.headers) or 0)
+                body = self.rfile.read(body_length(self.headers, request_limit(method, self.path)) or 0)
             except RequestError as exc:
                 self.close_connection = True  # the unread body must not be parsed as a request
                 return self._send(exc.status, {"Content-Type": "application/json"},
