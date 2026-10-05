@@ -24,6 +24,7 @@ SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 SECRET = re.compile(r"^[!-~]{32,256}$")
 HOST = re.compile(r"^[a-z0-9.-]+(:[0-9]{1,5})?$")
 TOKEN_PREFIX = "vap_"
+MAX_OPEN_JOBS = 10  # a client's default cap on jobs that are not done
 
 
 class ConfigError(ValueError):
@@ -51,6 +52,9 @@ class ApiClient:
     callback_hosts: tuple[str, ...] = ()  # host or host:port; empty: no callbacks
     # Signs callbacks, so it is kept as is (messenger.json is 0600); never in a repr.
     callback_secret: str = field(default="", repr=False)
+    # Jobs not yet done (queued through awaiting-ci) the client may have at once;
+    # bounds what a leaked or looping token can queue.
+    max_open_jobs: int = MAX_OPEN_JOBS
 
     def may_use_repo(self, repo):
         return any(fnmatchcase(repo, pattern) for pattern in self.repos)
@@ -145,7 +149,10 @@ def _api_client(raw, contact_ids) -> ApiClient:
     secret = raw.get("callback_secret", "")
     if not isinstance(secret, str) or secret and not SECRET.match(secret):
         raise ConfigError(f"api client {name}: callback_secret must be 32-256 printable characters")
-    return ApiClient(name, digest, tuple(contacts), tuple(repos), may_create, tuple(hosts), secret)
+    cap = raw.get("max_open_jobs", MAX_OPEN_JOBS)
+    if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
+        raise ConfigError(f"api client {name}: max_open_jobs must be a positive integer")
+    return ApiClient(name, digest, tuple(contacts), tuple(repos), may_create, tuple(hosts), secret, cap)
 
 
 def load(path: Path | None = None) -> Config:

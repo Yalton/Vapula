@@ -138,6 +138,8 @@ class DelivererTests(unittest.TestCase):
         self.assertEqual((job["id"], job["state"], job["done"], job["outcome"], job["client_ref"], job["pr_number"]),
                          (self.tid, "merged", True, "merged", "ref-1", 3))
         self.assertEqual(job["repo_url"], "https://repo.example/yalt/lab")
+        self.assertEqual(job["prs"], [{"series": 0, "pr_number": 3, "pr_url": "https://repo.example/yalt/lab/pulls/3",
+                                       "state": "merged"}])
         self.assertNotIn("callback_url", job)
         done = self.store.callbacks(self.tid)[0]
         self.assertEqual((done["status"], done["attempts"]), ("delivered", 1))

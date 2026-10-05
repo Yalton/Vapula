@@ -1011,7 +1011,8 @@ class Engine:
             self.store.set_state(thread["id"], "merged")
             return
         if pull.get("state") == "closed":
-            self.store.set_state(thread["id"], "stalled", f"pull request #{number} was closed unmerged")
+            self.store.set_state(thread["id"], "stalled", f"pull request #{number} was closed unmerged",
+                                 pr_closed=True)
             return
         state = self.git.check_state(repo, (pull.get("head") or {}).get("sha"))
         if state == "red":
