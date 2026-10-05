@@ -31,7 +31,7 @@ Each client is an entry in `~/.config/agent-fleet/messenger.json` under `api_cli
 | `name` | 1-40 of `a-z`, `0-9`, `-`. Shown on the thread in the UI. |
 | `token_sha256` | SHA-256 of the bearer token. The token itself is never stored. |
 | `callback_secret` | HMAC key for callbacks. Stored as-is because Messenger signs with it, so the file stays 0600. A client without one cannot name a `callback_url`. |
-| `contacts` | Contact ids the client may submit to. Any other contact reads as 404. |
+| `contacts` | Agent ids the client may submit to, from `~/.config/agent-fleet/fleet-settings.json` (the Settings page shows each agent; its id is fixed when the agent is created). Any other id reads as 404. Messenger refuses to start when a client names an id the settings do not have. |
 | `repos` | `owner/name` globs (`fnmatch`, case-sensitive) the client may work in. |
 | `may_create_repo` | Whether `new_repo: true` is allowed. Default false. |
 | `callback_hosts` | Required for callbacks. A callback URL's host must be one of these: either a bare `host` (any port) or `host:port`. When empty, the client cannot use `callback_url`; this allowlist is the SSRF control. |
@@ -72,7 +72,7 @@ Errors are JSON `{"error": "..."}`:
 | Status | When |
 | --- | --- |
 | 401 | Token missing or wrong (with `WWW-Authenticate: Bearer`) |
-| 403 | Repo outside `repos`, `new_repo` without `may_create_repo`, a contact that only works tickets, or the bot cannot write to the repo |
+| 403 | Repo outside `repos`, `new_repo` without `may_create_repo`, an agent that only works tickets, an archived agent, or the bot cannot write to the repo |
 | 404 | Unknown route, a contact outside `contacts`, or a job that is not yours |
 | 400 | Invalid body |
 | 415 | POST without a JSON content type |
@@ -93,7 +93,7 @@ curl -sS -X POST http://devhost:8800/api/v1/jobs \
 
 | Field | Required | Notes |
 | --- | --- | --- |
-| `contact` | yes | A contact id in the client's `contacts` that takes direct tasks |
+| `contact` | yes | An agent id in the client's `contacts` that takes direct tasks and is not archived |
 | `repo` | one of | `owner/name`, matching `repos`. The bot must be able to write to it. |
 | `new_repo` | one of | `true` creates a repository under `new_repo_org`. Needs `may_create_repo`. |
 | `instruction` | yes | 1-8000 characters |
@@ -244,4 +244,4 @@ To watch deliveries on the controller: `sqlite3 ~/.local/state/fleet-messenger/m
 1. Deploy as usual. On first start, the store adds the new thread columns and the `callbacks` and `pulls` tables, and copies each thread's current PR into `pulls`. No manual migration is needed.
 2. Optionally set `public_url` in `messenger.json` so job links are absolute.
 3. Mint a client with `python3 -m messenger.apitoken` (see above) and hand its token and callback secret to the client's operator.
-4. Restart `fleet-messenger.service`. Every config change needs a restart.
+4. Restart `fleet-messenger.service` after editing `messenger.json`. Agents, models, the direct worker limit and the usage threshold live in `fleet-settings.json` and change from the Settings page without a restart; `contacts` and `max_direct_workers` in `messenger.json` are read only once, to write the first `fleet-settings.json`, and are ignored after that.

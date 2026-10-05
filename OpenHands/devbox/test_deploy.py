@@ -369,6 +369,28 @@ class DeployTests(unittest.TestCase):
         self.assertIn("mkdir -p $HOME/.local/state/agent-fleet", log[watchdog])
         self.assertLess(self.index(log, "agent-fleet/beads/fleet/.beads"), watchdog)
 
+    def test_avatars_directory_exists_before_messenger_is_enabled(self):
+        _, log = self.deploy()
+        messenger = self.index(log, "install -m 0644 /tmp/fleet-messenger.service")
+        line = log[messenger]
+        self.assertIn("install -d -m 0755 $HOME/agent-fleet/avatars", line)
+        self.assertLess(line.index("agent-fleet/avatars"), line.index("enable fleet-messenger.service"))
+
+    def test_units_leave_models_endpoint_and_threshold_to_the_settings(self):
+        for unit in ("fleet-messenger.service", "agent-fleet-scan.service"):
+            text = (SRC / unit).read_text()
+            for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL", "FLEET_OPENCODE_BASE_URL",
+                         "FLEET_USAGE_THRESHOLD"):
+                self.assertNotIn(name, text, f"{unit} sets {name}; fleet-settings.json owns it")
+
+    def test_fleet_settings_modules_are_shipped(self):
+        _, log = self.deploy()
+        for module in ("fleet/settings.py", "messenger/agents.py", "messenger/models.py",
+                       "messenger/avatars.py"):
+            with self.subTest(module):
+                self.assertTrue(any(line.startswith("sudo sha256sum ") and
+                                    line.endswith("/controller/" + module) for line in log))
+
     def test_messenger_unit_is_a_plain_lan_service_without_test_overrides(self):
         unit = (SRC / "fleet-messenger.service").read_text()
         self.assertNotIn("FLEET_MESSENGER_SKIP_WRITE_CHECK", unit)

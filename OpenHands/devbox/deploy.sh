@@ -193,11 +193,16 @@ ssh "$HOST" "mkdir -p \$HOME/.local/state/agent-fleet \
 # exists: contacts and password hashes are the owner's to create. Unfinished
 # OpenCode turns cannot resume after a Messenger restart, so the restart waits
 # while any direct worker runs, and also when that cannot be checked.
+# Agent pictures live in ~/agent-fleet/avatars, outside the UI directory that
+# each deploy replaces. On first start Messenger writes
+# ~/.config/agent-fleet/fleet-settings.json from messenger.json and the
+# bundled portraits; after that the settings page owns agents and models.
 (cd "$SRC/messenger-ui" && npm ci && npm run build)
 tar -C "$SRC/messenger-ui/dist" -cf - . | ssh "$HOST" "rm -rf \$HOME/agent-fleet/messenger-ui \
   && mkdir -p \$HOME/agent-fleet/messenger-ui && tar -C \$HOME/agent-fleet/messenger-ui -xf -"
 scp "$SRC/fleet-messenger.service" "$HOST:/tmp/fleet-messenger.service"
-messenger_state="$(ssh "$HOST" "install -m 0644 /tmp/fleet-messenger.service \$HOME/.config/systemd/user/fleet-messenger.service \
+messenger_state="$(ssh "$HOST" "install -d -m 0755 \$HOME/agent-fleet/avatars \
+  && install -m 0644 /tmp/fleet-messenger.service \$HOME/.config/systemd/user/fleet-messenger.service \
   && rm -f /tmp/fleet-messenger.service && systemctl --user daemon-reload \
   && if [ -f \$HOME/.config/agent-fleet/messenger.json ]; then systemctl --user enable fleet-messenger.service \
        && echo 'messenger: enabled'; \
