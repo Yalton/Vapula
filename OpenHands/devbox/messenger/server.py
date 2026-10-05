@@ -22,8 +22,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from fleet import settings as fleet_settings
 from fleet import view_registry
-from messenger import capacity, config, jobs, tickets
+from messenger import capacity, config, jobs, models, tickets
 from messenger.store import JobLimit
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
@@ -35,6 +36,7 @@ KEEPALIVE_SECONDS = 5
 JOB_LIMIT_RETRY_SECONDS = 60  # a job takes minutes; sooner would only be refused again
 LIVE_STATES = {"starting", "planning", "running"}
 TICKET_REF = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
+CONFLICT = "settings changed elsewhere; reload and reapply"
 
 
 class RequestError(Exception):
@@ -79,9 +81,11 @@ def _after(query):
 
 class App:
     def __init__(self, cfg, store, engine, *, wake, ui_dir, can_write=lambda repo: True, live_usage=None,
-                 gitea_url=""):
+                 gitea_url="", settings_path=None, model_list=None):
         self.cfg, self.store, self.engine, self.wake = cfg, store, engine, wake
         self.gitea_url = gitea_url
+        self.settings_path = settings_path  # None: fleet_settings.default_path()
+        self.model_list = model_list or models.ModelList()
         self.live_usage = live_usage or capacity.LiveUsage()
         self.ui_dir = Path(ui_dir) if ui_dir else None
         self.can_write = can_write
@@ -102,7 +106,7 @@ class App:
         query = parse_qs(url.query)
         if url.path.startswith("/api/v1/"):
             return self._job_api(method, url.path, headers, body)
-        if method == "POST":
+        if method in ("POST", "PUT", "DELETE"):
             denied = self._csrf(headers, login=url.path == "/login")
             if denied:
                 return denied
@@ -118,6 +122,10 @@ class App:
             return self._json(400, {"error": "invalid JSON"})
         routes = [
             ("GET", r"/api/contacts", self._contacts),
+            ("GET", r"/api/settings", self._settings),
+            ("PUT", r"/api/settings", self._put_settings),
+            ("DELETE", r"/api/agents/([a-z][a-z0-9-]{0,31})", self._delete_agent),
+            ("GET", r"/api/models", self._models),
             ("GET", r"/api/alerts", self._alerts),
             ("POST", r"/api/alerts/dismiss", self._dismiss_alert),
             ("GET", r"/api/contacts/([a-z0-9-]+)/threads", self._threads),
@@ -163,7 +171,9 @@ class App:
 
     def _contacts(self, payload=None, query=None):
         return self._json(200, [{"id": c.id, "name": c.name, "tier": c.tier, "provider": c.provider,
-                                 "modes": list(c.modes)} for c in self.cfg.contacts])
+                                 "modes": list(c.modes), "handle": c.handle or c.id,
+                                 "avatar": f"/avatars/{c.avatar}" if c.avatar else "",
+                                 "engine": c.engine} for c in self.cfg.contacts])
 
     def _alerts(self, payload=None, query=None):
         """Controller alerts, newest first, each linked to its ticket thread when one is named."""
@@ -211,6 +221,108 @@ class App:
         tid = self.store.create_direct(contact_id, repo, instruction)
         self.wake.set()
         return self._json(201, public_thread(self.store.thread(tid)))
+
+
+    # -- fleet settings (owner only: cookie session; job-API bearer tokens never reach these)
+    def _settings(self, payload=None, query=None):
+        current = fleet_settings.current(self.settings_path)
+        return self._json(200, {"settings": current.to_json(), "version": current.version})
+
+    def _conflict(self, version):
+        return self._json(409, {"error": CONFLICT, "version": version})
+
+    def _saved(self, document, version):
+        """Save *document*; the response for a bad document or a lost race, or None when it saved."""
+        try:
+            return fleet_settings.save(document, version, self.settings_path)
+        except fleet_settings.SettingsConflict as exc:
+            return self._conflict(exc.current_version)
+        except fleet_settings.SettingsError as exc:
+            return self._json(400, {"error": exc.message, "field": exc.field})
+
+    def _prepared(self, document, current):
+        """The document to save: new agents get ids, avatars stay the server's, none goes missing.
+
+        Pictures change only through the avatar upload, ids never change, and an
+        agent leaves only by DELETE, so a stale or hand-made PUT cannot orphan
+        threads or borrow another agent's picture.
+        """
+        items = document.get("agents")
+        if not isinstance(items, list):
+            raise fleet_settings.SettingsError("agents must be a list", "agents")
+        taken = {agent.id for agent in current.agents}
+        seen, prepared = set(), []
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise fleet_settings.SettingsError("must be an object", f"agents.{index}")
+            item = dict(item)
+            if isinstance(item.get("name"), str):
+                item["name"] = item["name"].strip()
+            agent_id = item.get("id")
+            if agent_id in (None, ""):
+                handle = item.get("handle")
+                if not isinstance(handle, str) or not fleet_settings.HANDLE.fullmatch(handle):
+                    raise fleet_settings.SettingsError("handle must be 1-24 of a-z, 0-9 and _",
+                                                       f"agents.{index}.handle")
+                item["id"] = fleet_settings.new_agent_id(handle, taken)
+                taken.add(item["id"])
+                item["avatar"] = ""
+            else:
+                existing = current.agent(agent_id) if isinstance(agent_id, str) else None
+                if existing is None:
+                    raise fleet_settings.SettingsError("unknown agent; ids never change", f"agents.{index}.id")
+                item["avatar"] = existing.avatar
+            seen.add(item["id"])
+            prepared.append(item)
+        missing = [agent.name for agent in current.agents if agent.id not in seen]
+        if missing:
+            raise fleet_settings.SettingsError(f"{missing[0]} is missing; archive or delete it instead", "agents")
+        return {**document, "agents": prepared}
+
+    def _put_settings(self, payload=None, query=None):
+        payload = payload if isinstance(payload, dict) else {}
+        version = payload.get("version")
+        if not isinstance(version, int) or isinstance(version, bool):
+            return self._json(400, {"error": "version must be an integer", "field": "version"})
+        document = payload.get("settings")
+        if not isinstance(document, dict):
+            return self._json(400, {"error": "settings must be an object", "field": "settings"})
+        current = fleet_settings.current(self.settings_path)
+        if version != current.version:
+            return self._conflict(current.version)
+        try:
+            prepared = self._prepared(document, current)
+        except fleet_settings.SettingsError as exc:
+            return self._json(400, {"error": exc.message, "field": exc.field})
+        saved = self._saved(prepared, version)
+        if not isinstance(saved, fleet_settings.Settings):
+            return saved
+        self.wake.set()  # a queued task may now fit the new limits
+        return self._json(200, {"settings": saved.to_json(), "version": saved.version})
+
+    def _delete_agent(self, agent_id, payload=None, query=None):
+        current = fleet_settings.current(self.settings_path)
+        agent = current.agent(agent_id)
+        if agent is None:
+            return self._json(404, {"error": "no such agent"})
+        contact = self.cfg.contact(agent_id)
+        tiers = tickets.ticket_tiers(contact) if contact is not None else set()
+        if self.store.threads_for(agent_id, tiers):
+            return self._json(409, {"error": f"{agent.name} has threads; archive it instead"})
+        users = [client.name for client in self.cfg.api_clients if agent_id in client.contacts]
+        if users:
+            return self._json(409, {"error": f"API client {users[0]} uses {agent.name}; "
+                                             "change its contacts first"})
+        raw = current.to_json()
+        raw["agents"] = [item for item in raw["agents"] if item["id"] != agent_id]
+        saved = self._saved(raw, current.version)
+        if not isinstance(saved, fleet_settings.Settings):
+            return saved
+        self.wake.set()
+        return 204, {"Content-Type": "application/json"}, b""
+
+    def _models(self, payload=None, query=None):
+        return self._json(200, self.model_list.get(fleet_settings.current(self.settings_path).fleet.local_endpoint))
 
     def _direct_task(self, contact_id, payload, *, scope=None):
         """(repo, instruction) for a valid new direct task, else an error response.
@@ -533,6 +645,12 @@ def serve(app, host, port):
 
         def do_POST(self):
             self._respond("POST")
+
+        def do_PUT(self):
+            self._respond("PUT")
+
+        def do_DELETE(self):
+            self._respond("DELETE")
 
         def log_message(self, fmt, *args):
             pass  # requests carry cookies; keep them out of the journal

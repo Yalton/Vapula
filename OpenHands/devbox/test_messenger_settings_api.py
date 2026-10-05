@@ -1,0 +1,266 @@
+"""Owner-only settings routes: read, save with a version check, delete, models and contacts."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fleet import broker_client
+from fleet import settings as fleet_settings
+from messenger import agents, config, models, server
+from messenger.config import ApiClient
+from messenger.store import Store
+from settings_fixture import sample, write_settings
+
+
+class SettingsApiCase(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        root = Path(self.dir.name)
+        self.path = root / "fleet-settings.json"
+        env = patch.dict(os.environ, {"FLEET_SETTINGS": str(self.path), "FLEET_AVATARS_DIR": str(root / "avatars"),
+                                      "FLEET_VIEW_REGISTRY": str(root / "view" / "registry.json")})
+        env.start()
+        self.addCleanup(env.stop)
+        no_broker = patch.object(broker_client, "SOCKET", root / "no-broker.sock")
+        no_broker.start()
+        self.addCleanup(no_broker.stop)
+        write_settings(self.path)
+        self.fetches = []
+        self.listing = ["qwen3-coder:30b", "nemotron-lightning:128k"]
+        self.store = Store(root / "m.db")
+        self.wake = threading.Event()
+        self.token = "vap_" + "b" * 60  # a real job-API token
+        clients = (ApiClient("ancilla", hashlib.sha256(self.token.encode()).hexdigest(), ("codex",), ("o/*",)),)
+        cfg = config.Config((), ("o/r",), config.hash_password("pw"), 2, api_clients=clients)
+        self.app = server.App(agents.LiveConfig(cfg, self.path), self.store, MagicMock(), wake=self.wake,
+                              ui_dir=None, settings_path=self.path,
+                              model_list=models.ModelList(fetch=self.fetch))
+        _, headers, _ = self.app.handle("POST", "/login", {"Content-Type": "application/json"},
+                                        json.dumps({"password": "pw"}).encode())
+        self.cookie = headers["Set-Cookie"].split(";")[0]
+
+    def fetch(self, endpoint):
+        self.fetches.append(endpoint)
+        return list(self.listing)
+
+    def call(self, method, path, body=None, headers=None):
+        sent = {"Content-Type": "application/json", "Cookie": self.cookie, **(headers or {})}
+        raw = json.dumps(body).encode() if body is not None else b""
+        status, _, payload = self.app.handle(method, path, sent, raw)
+        return status, json.loads(payload) if payload else None
+
+    def read(self):
+        """The (document, version) a client would hold after GET /api/settings."""
+        body = self.call("GET", "/api/settings")[1]
+        return body["settings"], body["version"]
+
+    def put(self, document, version=None):
+        version = document["version"] if version is None else version
+        return self.call("PUT", "/api/settings", {"settings": document, "version": version})
+
+    def settings(self):
+        return self.read()[0]
+
+
+class ReadAndSaveTests(SettingsApiCase):
+    def test_get_returns_the_settings(self):
+        self.assertEqual(self.call("GET", "/api/settings"), (200, {"settings": sample(), "version": 1}))
+
+    def test_a_save_bumps_the_version_wakes_the_engine_and_shows_in_contacts(self):
+        raw = self.settings()
+        raw["agents"][0]["name"] = "  Smith "
+        status, body = self.put(raw)
+        self.assertEqual((status, body["version"], body["settings"]["agents"][0]["name"]), (200, 2, "Smith"))
+        self.assertEqual(body["settings"]["version"], 2)
+        self.assertEqual(json.loads(self.path.read_text())["version"], 2)
+        self.assertTrue(self.wake.is_set())
+        contacts = self.call("GET", "/api/contacts")[1]
+        self.assertEqual(contacts[0]["name"], "Smith")
+
+    def test_a_stale_version_gets_409_with_the_current_version(self):
+        raw = self.settings()
+        self.put(raw)
+        status, body = self.put(raw)
+        self.assertEqual(status, 409)
+        self.assertEqual(body, {"error": server.CONFLICT, "version": 2})
+
+    def test_a_bad_field_gets_400_naming_it_and_changes_nothing(self):
+        raw = self.settings()
+        raw["agents"][0]["engine"]["model"] = "qwen3\n"
+        before = self.path.read_text()
+        status, body = self.put(raw)
+        self.assertEqual((status, body["field"]), (400, "agents.0.engine.model"))
+        self.assertEqual(self.path.read_text(), before)
+        self.assertFalse(self.wake.is_set())
+        status, body = self.call("PUT", "/api/settings", {"settings": raw})
+        self.assertEqual((status, body["field"]), (400, "version"))
+        status, body = self.call("PUT", "/api/settings", {"settings": raw, "version": "1"})
+        self.assertEqual((status, body["field"]), (400, "version"))
+        status, body = self.call("PUT", "/api/settings", {"version": 1})
+        self.assertEqual((status, body["field"]), (400, "settings"))
+
+    def test_the_top_level_version_wins_over_the_documents_own(self):
+        raw = self.settings()
+        raw["version"] = 99
+        status, body = self.put(raw, 1)
+        self.assertEqual((status, body["version"]), (200, 2))
+        self.assertEqual(self.put(raw, 1)[0], 409)
+
+    def test_a_new_agent_gets_an_id_from_its_handle_and_no_avatar(self):
+        raw = self.settings()
+        raw["agents"].append({"name": "Anvil", "handle": "anvil", "avatar": "local-3f9a1c0b2d4e.webp",
+                              "engine": {"runtime": "opencode", "provider": "local", "model": "qwen3-coder:30b"},
+                              "modes": ["direct"], "archived": False})
+        status, body = self.put(raw)
+        saved = body["settings"]
+        self.assertEqual(status, 200)
+        self.assertEqual((saved["agents"][4]["id"], saved["agents"][4]["avatar"]), ("anvil", ""))
+        raw = body["settings"]
+        raw["agents"].append({"id": "", "name": "Anvil 2", "handle": "anvil_two", "avatar": "",
+                              "engine": {"runtime": "opencode", "provider": "local", "model": "m"},
+                              "modes": ["direct"], "archived": False})
+        self.assertEqual(self.put(raw)[1]["settings"]["agents"][5]["id"], "anvil-two")
+        raw = self.settings()
+        raw["agents"].append({"name": "Bad", "handle": "Bad Handle", "avatar": "",
+                              "engine": {"runtime": "opencode", "provider": "local", "model": "m"},
+                              "modes": ["direct"], "archived": False})
+        self.assertEqual(self.put(raw)[1]["field"], "agents.6.handle")
+
+    def test_a_put_cannot_drop_an_agent_or_change_an_id_or_avatar(self):
+        raw = self.settings()
+        del raw["agents"][1]
+        status, body = self.put(raw)
+        self.assertEqual((status, body["field"]), (400, "agents"))
+        raw = self.settings()
+        raw["agents"][1]["id"] = "clio"
+        status, body = self.put(raw)
+        self.assertEqual((status, body["field"]), (400, "agents.1.id"))
+        raw = self.settings()
+        raw["agents"][1]["avatar"] = "local-3f9a1c0b2d4e.webp"  # Forge's picture
+        status, body = self.put(raw)
+        self.assertEqual((status, body["settings"]["agents"][1]["avatar"]), (200, ""))
+
+    def test_settings_routes_are_owner_only(self):
+        for method, path in (("GET", "/api/settings"), ("PUT", "/api/settings"),
+                             ("DELETE", "/api/agents/codex"), ("GET", "/api/models")):
+            with self.subTest(method=method, path=path):
+                status, _, _ = self.app.handle(method, path, {"Content-Type": "application/json",
+                                                              "Authorization": "Bearer vap_x"}, b"{}")
+                self.assertEqual(status, 401)
+        status, _ = self.call("PUT", "/api/settings", {"settings": self.settings(), "version": 1},
+                              {"Content-Type": "text/plain"})
+        self.assertEqual(status, 415)
+        status, _ = self.call("DELETE", "/api/agents/codex", None, {"Origin": "https://evil.example",
+                                                                     "Host": "messenger.lan"})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.read()[1], 1)
+
+    def test_a_job_api_token_cannot_read_or_change_settings(self):
+        token = self.token
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+        for method, path in (("GET", "/api/settings"), ("PUT", "/api/settings"), ("GET", "/api/models"),
+                             ("DELETE", "/api/agents/claude")):
+            self.assertEqual(self.app.handle(method, path, headers, b"{}")[0], 401)
+        self.assertEqual(self.read()[1], 1)
+
+
+class DeleteTests(SettingsApiCase):
+    def test_an_agent_with_no_threads_is_deleted(self):
+        status, body = self.call("DELETE", "/api/agents/claude")
+        self.assertEqual((status, body), (204, None))
+        self.assertIsNone(fleet_settings.current(self.path).agent("claude"))
+        self.assertEqual(self.call("DELETE", "/api/agents/claude")[0], 404)
+
+    def test_an_agent_with_threads_must_be_archived_instead(self):
+        self.store.create_direct("claude", "o/r", "x")
+        status, body = self.call("DELETE", "/api/agents/claude")
+        self.assertEqual(status, 409)
+        self.assertIn("archive it instead", body["error"])
+
+    def test_an_agent_with_only_ticket_threads_is_kept(self):
+        # local takes tickets, so its ticket-tier thread counts as its history
+        self.store.upsert_ticket("t-fleet-worker-1", contact_tier="local", repo="o/r", title="Fix", issue=7,
+                                 container="c", started_at="2026-10-05T00:00:00Z", stopped_at="")
+        status, body = self.call("DELETE", "/api/agents/local")
+        self.assertEqual(status, 409)
+        self.assertIn("archive it instead", body["error"])
+        self.assertIsNotNone(fleet_settings.current(self.path).agent("local"))
+
+    def test_an_agent_an_api_client_uses_is_kept(self):
+        status, body = self.call("DELETE", "/api/agents/codex")
+        self.assertEqual(status, 409)
+        self.assertIn("ancilla", body["error"])
+
+    def test_the_last_direct_agent_cannot_be_deleted(self):
+        raw = self.settings()
+        for agent in raw["agents"][1:]:
+            agent["archived"] = True
+        self.put(raw)
+        status, body = self.call("DELETE", "/api/agents/local")
+        self.assertEqual(status, 400)
+
+
+class ModelsAndContactsTests(SettingsApiCase):
+    def test_models_come_from_the_local_endpoint(self):
+        status, body = self.call("GET", "/api/models")
+        self.assertEqual((status, body), (200, {"models": ["qwen3-coder:30b", "nemotron-lightning:128k"],
+                                                "error": ""}))
+        self.assertEqual(self.fetches, ["http://172.17.0.1:8787/v1"])
+
+    def test_contacts_carry_handle_avatar_url_and_engine(self):
+        forge = self.call("GET", "/api/contacts")[1][0]
+        self.assertEqual((forge["handle"], forge["avatar"], forge["engine"]),
+                         ("forge", "/avatars/local-3f9a1c0b2d4e.webp", "OpenCode · local · nemotron-lightning:128k"))
+        clio = self.call("GET", "/api/contacts")[1][1]
+        self.assertEqual(clio["avatar"], "")
+
+
+class ModelListTests(unittest.TestCase):
+    def test_successes_are_cached_for_the_ttl_and_failures_are_not(self):
+        now, calls = [0.0], []
+
+        def fetch(endpoint):
+            calls.append(endpoint)
+            if len(calls) == 1:
+                raise OSError("connection refused")
+            return ["a"]
+
+        listing = models.ModelList(fetch=fetch, ttl=60.0, clock=lambda: now[0])
+        failed = listing.get("http://h/v1")
+        self.assertEqual(failed["models"], [])
+        self.assertIn("connection refused", failed["error"])
+        self.assertEqual(listing.get("http://h/v1"), {"models": ["a"], "error": ""})
+        now[0] = 59.0
+        listing.get("http://h/v1")
+        self.assertEqual(len(calls), 2)
+        now[0] = 61.0
+        listing.get("http://h/v1")
+        self.assertEqual(len(calls), 3)
+
+    def test_fetch_models_reads_the_openai_listing(self):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(
+            {"data": [{"id": "b"}, {"id": "a"}, {"id": "b"}, {"name": "no id"}]}).encode()
+        with patch("urllib.request.urlopen", return_value=response) as urlopen:
+            self.assertEqual(models.fetch_models("http://172.17.0.1:8787/v1"), ["a", "b"])
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "http://172.17.0.1:8787/v1/models")
+        self.assertEqual(request.get_header("Authorization"), "Bearer headroom-local")
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 5)
+        with patch("urllib.request.urlopen", return_value=response) as urlopen:
+            models.fetch_models("http://mlbox:11434/v1")
+        self.assertIsNone(urlopen.call_args.args[0].get_header("Authorization"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from fleet import settings as fleet_settings
-from messenger import agents, callbacks, capacity, config, engine, gitea, server, tickets, worker_events
+from messenger import agents, callbacks, capacity, config, engine, gitea, models, server, tickets, worker_events
 from messenger.bd_mirror import BeadsMirror
 from messenger.opencode_runtime import OpenCodeRuntime
 from messenger.store import Store
@@ -93,7 +93,8 @@ def main():
     deliverer = callbacks.Deliverer(store, cfg, gitea_url=gitea_url)
     threading.Thread(target=_loop, args=("callbacks", 5, None, deliverer.run_once, eng._clean), daemon=True).start()
     app = server.App(cfg, store, eng, wake=wake, ui_dir=os.environ.get("FLEET_MESSENGER_UI"),
-                     can_write=can_write_override(client), gitea_url=gitea_url)
+                     can_write=can_write_override(client), gitea_url=gitea_url,
+                     model_list=models.ModelList())
     try:
         server.serve(app, os.environ.get("FLEET_MESSENGER_HOST", "0.0.0.0"),
                      int(os.environ.get("FLEET_MESSENGER_PORT", "8800")))
