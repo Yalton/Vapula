@@ -96,7 +96,8 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(c.may_call_back("http://ANCILLA.lan:8443/hook"))
         self.assertTrue(c.may_call_back("http://hooks.lan:9000/x"))
         for bad in ("http://hooks.lan:9001/x", "http://evil.lan/x", "file:///etc/passwd", "gopher://ancilla.lan/",
-                    "http://user:pw@ancilla.lan/", "http:///nohost", "http://ancilla.lan:99999/", "ancilla.lan/x"):
+                    "http://user:pw@ancilla.lan/", "http:///nohost", "http://ancilla.lan:99999/", "ancilla.lan/x",
+                    "https://ancilla.lan/a b", "https://ancilla.lan/\r\nX-Injected: 1"):
             self.assertFalse(c.may_call_back(bad), bad)
         anywhere = client()
         self.assertTrue(anywhere.may_call_back("http://10.0.0.5:8080/hook"))

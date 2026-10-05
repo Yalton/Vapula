@@ -57,6 +57,8 @@ class ApiClient:
 
     def may_call_back(self, url):
         """True for an http(s) URL with a host, no credentials, inside callback_hosts."""
+        if not url.isprintable() or any(ch.isspace() for ch in url):
+            return False  # http.client would refuse it at every delivery
         try:
             parts = urlsplit(url)
             port = parts.port
