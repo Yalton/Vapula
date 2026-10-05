@@ -11,8 +11,10 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import launch as launch_mod
 from fleet.isolation import Worker
+from fleet.settings import ResolvedEngine
 from messenger import engine
 from messenger.config import Config, Contact
+from messenger.opencode_runtime import RuntimeWorker
 from messenger.store import Store
 
 CFG = Config((Contact("local", "Local", "local", None, ("direct",)),
@@ -20,6 +22,19 @@ CFG = Config((Contact("local", "Local", "local", None, ("direct",)),
              ("o/r",), "x:y", 1)
 SETTINGS = {"integration_branch": "integration", "verify_command": "make test",
             "broker_budget": 10, "broker_deadline_seconds": 60}
+
+LOCAL_ENGINE = ResolvedEngine("opencode", "local", "qwen3-coder:30b", "http://mlbox:11434/v1")
+CLAUDE_ENGINE = ResolvedEngine("claude-code", "claude", "sonnet")
+
+
+class SettingsCfg(Config):
+    """CFG with fleet settings engines, as messenger.agents.LiveConfig answers them."""
+
+    def engine_for(self, contact_id, provider):
+        return {("local", "local"): LOCAL_ENGINE, ("claude", "claude"): CLAUDE_ENGINE}.get((contact_id, provider))
+
+
+SETTINGS_CFG = SettingsCfg(CFG.contacts, CFG.repos, CFG.password_scrypt, CFG.max_direct_workers)
 
 
 class LaunchTests(unittest.TestCase):
@@ -391,3 +406,105 @@ class DirectRuntimeTests(unittest.TestCase):
         self.assertEqual(self.store.thread(tid)["state"], "publishing")
         self.assertEqual(len(self.store.pending_messages(tid)), 1)
         self.assertEqual(self.eng._grants, {})
+
+
+class SettingsEngineTests(unittest.TestCase):
+    """Launches use the agent's engine and every attempt records the model it ran."""
+
+    NAME = "fleet-direct-0123456789abcdef"
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.root = Path(self.dir.name)
+        self.store = Store(self.root / "m.db")
+        self.git = MagicMock()
+        self.git.settings.return_value = SETTINGS
+        self.git.clone_url.return_value = "https://g/o/r.git"
+        self.cap = MagicMock()
+
+    def engine(self, cfg, runtime=None):
+        return engine.Engine(self.store, cfg, self.git, self.cap, workspace_root=self.root, token="T",
+                             opencode_runtime=runtime)
+
+    def step(self, eng, contact, provider, worker=None):
+        self.cap.decide.return_value = (provider, "")
+        tid = self.store.create_direct(contact, "o/r", "x")
+        worker = worker or Worker(self.NAME, "http://e", "k", "conv")
+        with patch("fleet.recovery.prepare", return_value=(Path("/w"), "sha0")), \
+             patch("fleet.isolation.new_direct_name", return_value=self.NAME), \
+             patch("fleet.launch.start", return_value=(worker, "")) as start:
+            eng.step(self.store.thread(tid))
+        return tid, start
+
+    def test_a_local_launch_runs_and_records_the_agents_model(self):
+        tid, start = self.step(self.engine(SETTINGS_CFG), "local", "local")
+        self.assertEqual(start.call_args.kwargs["engine"], LOCAL_ENGINE)
+        self.assertEqual(self.store.current_attempt(tid)["model"], "qwen3-coder:30b")
+
+    def test_without_settings_the_launch_is_unchanged_and_records_the_default(self):
+        from fleet import opencode_worker
+        tid, start = self.step(self.engine(CFG), "local", "local")
+        self.assertNotIn("engine", start.call_args.kwargs)
+        self.assertEqual(self.store.current_attempt(tid)["model"], opencode_worker.MODEL)
+
+    def test_a_claude_launch_records_the_claude_model(self):
+        from fleet import claude_worker
+        worker = Worker(self.NAME, claude_worker.ENDPOINT, claude_worker.KEY, "sess-1", "claude-code")
+        tid, start = self.step(self.engine(SETTINGS_CFG), "claude", "claude", worker)
+        self.assertEqual(start.call_args.kwargs["engine"], CLAUDE_ENGINE)
+        self.assertEqual(self.store.current_attempt(tid)["model"], "sonnet")
+
+    def test_the_service_opencode_runtime_gets_the_model_and_endpoint(self):
+        runtime = MagicMock(model="runtime-default")
+        runtime.launch.return_value = RuntimeWorker(self.NAME, "http://e", "k", "ses_1")
+        tid, _ = self.step(self.engine(SETTINGS_CFG, runtime), "local", "local")
+        self.assertEqual(runtime.launch.call_args.kwargs,
+                         {"model": "qwen3-coder:30b", "base_url": "http://mlbox:11434/v1"})
+        self.assertEqual(runtime.start_turn.call_args.args[0]["model"], "qwen3-coder:30b")
+        self.store.set_state(tid, "failed", "done")  # free the one direct worker slot
+        runtime.reset_mock()
+        tid, _ = self.step(self.engine(CFG, runtime), "local", "local")
+        self.assertEqual(runtime.launch.call_args.kwargs, {})
+        self.assertEqual(self.store.current_attempt(tid)["model"], "runtime-default")
+
+    def running(self, runtime, provider, model):
+        tid = self.store.create_direct("claude", "o/r", "x")
+        workspace = self.root / f"ws-{tid}"
+        workspace.mkdir()
+        aid = self.store.new_attempt(tid, "b", str(workspace), provider, model=model)
+        self.store.update_attempt(aid, container=self.NAME, endpoint="docker:logs", key="none",
+                                  conversation="sess-1", stage="launched", runtime=runtime)
+        self.store.set_state(tid, "running")
+        return tid, workspace
+
+    def tick(self, eng, tid, status):
+        from fleet import claude_worker, opencode_worker
+        with patch.object(opencode_worker, "terminal_status", return_value=status), \
+             patch.object(claude_worker, "terminal_status", return_value=status), \
+             patch.object(claude_worker, "fetch_events", return_value=[]), \
+             patch.object(opencode_worker, "fetch_events", return_value=[]), \
+             patch.object(opencode_worker, "send_prompt") as send, \
+             patch.object(claude_worker, "start") as resume, \
+             patch("fleet.isolation.stop_worker"), patch("fleet.launch.stop_and_revoke"), \
+             patch("fleet.isolation.reclaim_candidate"):
+            eng.step(self.store.thread(tid))
+        return send, resume
+
+    def test_a_steering_message_names_the_attempt_model_not_the_new_setting(self):
+        eng = self.engine(SETTINGS_CFG)  # the codex agent now names a different model
+        tid, _ = self.running("opencode-worker", "codex", "gpt-old")
+        self.store.add_message(tid, "use pytest")
+        send, _ = self.tick(eng, tid, None)
+        self.assertEqual(send.call_args.args[2], {"providerID": "openai", "modelID": "gpt-old"})
+
+    def test_a_resumed_claude_turn_keeps_the_model_it_started_with(self):
+        from fleet import claude_worker
+        eng = self.engine(SETTINGS_CFG)  # Claude's setting is now "sonnet"
+        tid, workspace = self.running("claude-code", "claude", "opus")
+        claude_worker.ensure_state_dir(claude_worker.state_dir(workspace))
+        eng._grants[self.NAME] = "grant"
+        self.store.add_message(tid, "also add docs")
+        self.tick(eng, tid, None)
+        _, resume = self.tick(eng, tid, "FINISHED")
+        self.assertEqual(resume.call_args.kwargs["model"], "opus")

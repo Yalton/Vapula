@@ -415,8 +415,17 @@ class Engine:
             if previous and previous["bead_seq"] != n:
                 previous_failure = ""  # another bead's (or the planner's) outcome
         use_opencode = provider == "local" and self.opencode_runtime is not None
+        # The agent's engine from the fleet settings (None: the runtime defaults).
+        resolved = self.cfg.engine_for(thread["contact"], provider)
+        if resolved is not None:
+            model = resolved.model
+        elif use_opencode:
+            model = self.opencode_runtime.model
+        else:
+            model = launch.launched_model(provider)
         attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), provider,
-                                            bead_seq=n, runtime="opencode" if use_opencode else "openhands")
+                                            bead_seq=n, runtime="opencode" if use_opencode else "openhands",
+                                            model=model)
         self.store.set_state(thread["id"], "starting")
         name = isolation.new_direct_name()
         # Recorded before Docker can run it: the reaper stops only containers this store knows.
@@ -438,7 +447,8 @@ class Engine:
                                      verify_command=settings["verify_command"], new_repo=created,
                                      follow_ups=follow_ups, previous_failure=previous_failure)
             if use_opencode:
-                worker = self.opencode_runtime.launch(str(workdir), name)
+                models = {"model": resolved.model, "base_url": resolved.endpoint} if resolved else {}
+                worker = self.opencode_runtime.launch(str(workdir), name, **models)
                 self.store.update_attempt(attempt_id, endpoint=worker.endpoint,
                                           key=worker.key, conversation=worker.conversation, stage="launched")
                 self.opencode_runtime.start_turn(self.store.attempt(attempt_id), prompt)
@@ -447,9 +457,10 @@ class Engine:
                 if provider == "claude":
                     from fleet import claude_worker
                     claude_state = claude_worker.ensure_state_dir(claude_worker.state_dir(workdir))
+                extra = {"engine": resolved} if resolved is not None else {}
                 worker, token = launch.start(str(workdir), prompt, provider, settings=settings, name=name,
                                              on_worker=lambda n: self.store.update_attempt(attempt_id, container=n),
-                                             claude_state=claude_state)
+                                             claude_state=claude_state, **extra)
                 if worker.runtime == isolation.CLAUDE_CODE and token:
                     self._grants[worker.container] = token
         except Exception as exc:  # noqa: BLE001 - hand the thread back to the queue
@@ -565,8 +576,10 @@ class Engine:
         sha = self._ensure_thread_repo(thread, base, branch)
         provider, _ = self.capacity.decide(PLANNER_CONTACT)
         planner = provider or "local"
+        resolved = self.cfg.planner_engine(planner, thread["contact"])
         workdir = self.workspace_root / f"{thread['id']}-{thread['followups'] + 1}-plan"
-        attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), planner, bead_seq=0)
+        attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), planner, bead_seq=0,
+                                            model=launch.launched_model(planner, resolved))
         self.store.set_state(thread["id"], "planning")
         name = isolation.new_direct_name()
         self.store.update_attempt(attempt_id, container=name)  # before Docker can run it, as in _launch
@@ -581,10 +594,11 @@ class Engine:
             budget = min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), PLANNER_BUDGET)
             # Read-only, enforced by the agent's permissions: a planner that
             # implements the task instead of planning it does the work twice.
+            extra = {"engine": resolved} if resolved is not None else {}
             worker, _ = launch.start(str(workdir), prompt, planner,
                                      settings=dict(settings, broker_budget=budget), name=name,
                                      on_worker=lambda n: self.store.update_attempt(attempt_id, container=n),
-                                     read_only=True, writable=(plan.PLAN_FILE,))
+                                     read_only=True, writable=(plan.PLAN_FILE,), **extra)
         except Exception as exc:  # noqa: BLE001 - a planner that cannot start means one bead
             cleanup = ""
             try:
@@ -702,8 +716,10 @@ class Engine:
                     if not self.opencode_runtime.steer(attempt, message["id"], message["text"]):
                         return True  # The finished turn leaves this for a follow-up.
                 else:
+                    # The attempt's own model: a settings change never reaches a running job.
+                    extra = {"model": attempt["model"]} if attempt["model"] else {}
                     worker_events.send_message(self.worker(attempt), message["text"],
-                                               provider=attempt["provider"])
+                                               provider=attempt["provider"], **extra)
             except Exception as exc:  # noqa: BLE001 - stays pending: next tick or a follow-up
                 print(f"messenger: {thread['id']} could not deliver a message: {self._clean(exc)}",
                       file=sys.stderr)
@@ -769,8 +785,9 @@ class Engine:
         text = CLAUDE_FOLLOW_UP + "\n".join(f"- {m['text']}" for m in pending)
         try:
             isolation.stop_worker(attempt["container"])  # the grant stays: same worker, next turn
+            extra = {"model": attempt["model"]} if attempt["model"] else {}
             claude_worker.start(attempt["workspace"], text, name=attempt["container"], token=token,
-                                state=state, resume=attempt["conversation"])
+                                state=state, resume=attempt["conversation"], **extra)
         except Exception as exc:  # noqa: BLE001 - publish the finished turn instead
             print(f"messenger: {thread['id']} could not resume Claude Code: {self._clean(exc)}",
                   file=sys.stderr)

@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import recovery
 from fleet.isolation import Worker
+from fleet.settings import ResolvedEngine
 from messenger import engine
 from messenger.config import Config, Contact
 from messenger.store import Store
@@ -631,6 +632,61 @@ class LandingTests(BeadFixture, unittest.TestCase):
         self.assertEqual(self.thread()["state"], "planning")
         self.assertTrue(prompt.call_args.kwargs["existing_work"])
         self.assertIn("add docs", prompt.call_args.kwargs["follow_ups"])
+
+
+class SettingsPlanningTests(unittest.TestCase):
+    """A planner runs the settings' engine for its provider and records the model."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.root = Path(self.dir.name)
+        self.store = Store(self.root / "m.db")
+        self.git = MagicMock()
+        self.git.settings.return_value = SETTINGS
+        self.git.clone_url.return_value = "https://g/o/r.git"
+        self.cap = MagicMock()
+        self.calls = []
+
+        test = self
+
+        class Cfg(Config):
+            def planner_engine(self, provider, contact_id=None):
+                test.calls.append((provider, contact_id))
+                return {"claude": ResolvedEngine("claude-code", "claude", "sonnet"),
+                        "local": ResolvedEngine("opencode", "local", "qwen3-coder:30b",
+                                                "http://mlbox:11434/v1")}[provider]
+
+        cfg = Cfg(CFG.contacts, CFG.repos, CFG.password_scrypt, CFG.max_direct_workers)
+        self.eng = engine.Engine(self.store, cfg, self.git, self.cap, workspace_root=self.root, token="T",
+                                 mirror=MagicMock(), beads=True)
+        self.tid = self.store.create_direct("local", "o/r", "Make a calculator")
+        for target, kwargs in (("fleet.recovery.prepare", {"side_effect": _prepared}),
+                               ("fleet.isolation.new_direct_name", {"return_value": PLANNER.container}),
+                               ("fleet.isolation.running_containers", {"return_value": set()})):
+            patcher = patch(target, **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch("fleet.launch.start", return_value=(PLANNER, ""))
+        self.start = patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = patch.object(self.eng, "_head", return_value="sha0")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_frontier_planner_runs_the_settings_engine(self):
+        self.cap.decide.side_effect = lambda c: ("claude", "") if c.tier == "frontier" else ("local", "")
+        self.eng.step(self.store.thread(self.tid))
+        self.assertEqual(self.calls, [("claude", "local")])
+        self.assertEqual(self.start.call_args.kwargs["engine"].model, "sonnet")
+        self.assertEqual(self.store.current_attempt(self.tid)["model"], "sonnet")
+
+    def test_a_local_planner_runs_the_threads_local_engine(self):
+        self.cap.decide.side_effect = lambda c: (None, "busy") if c.tier == "frontier" else ("local", "")
+        self.eng.step(self.store.thread(self.tid))
+        self.assertEqual(self.calls, [("local", "local")])
+        self.assertEqual(self.start.call_args.args[2], "local")
+        self.assertEqual(self.store.current_attempt(self.tid)["model"], "qwen3-coder:30b")
 
 
 if __name__ == "__main__":

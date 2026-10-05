@@ -271,3 +271,25 @@ class StoreTests(unittest.TestCase):
         db.close()
         thread = store_module.Store(path).thread("d-old")
         self.assertEqual((thread["repo"], thread["state"], thread["repo_created"]), ("o/r", "merged", 0))
+
+    def test_attempts_record_their_model(self):
+        tid = self.store.create_direct("local", "yalt/lab", "x")
+        aid = self.store.new_attempt(tid, "b", "/w", "local", model="qwen3-coder:30b")
+        self.assertEqual(self.store.attempt(aid)["model"], "qwen3-coder:30b")
+        other = self.store.new_attempt(tid, "b", "/w", "local")
+        self.assertEqual(self.store.attempt(other)["model"], "")
+        self.store.update_attempt(other, model="m2")
+        self.assertEqual(self.store.attempt(other)["model"], "m2")
+
+    def test_existing_database_gains_the_model_column(self):
+        import sqlite3
+        path = Path(self.dir.name) / "old-model.db"
+        db = sqlite3.connect(path)
+        db.executescript(SCHEMA_WITHOUT_BEADS)
+        db.execute("INSERT INTO threads (id, kind, repo, state, created_at, updated_at, version)"
+                   " VALUES ('d-old', 'direct', 'o/r', 'merged', 't', 't', 1)")
+        db.execute("INSERT INTO attempts (thread_id, branch, workspace, provider, created_at)"
+                   " VALUES ('d-old', 'b', '/w', 'local', 't')")
+        db.commit(); db.close()
+        store = Store(path)
+        self.assertEqual(store.current_attempt("d-old")["model"], "")

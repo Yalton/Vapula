@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS threads (
 CREATE TABLE IF NOT EXISTS attempts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, branch TEXT NOT NULL,
   workspace TEXT NOT NULL, provider TEXT NOT NULL, container TEXT NOT NULL DEFAULT '',
-  runtime TEXT NOT NULL DEFAULT 'openhands',
+  runtime TEXT NOT NULL DEFAULT 'openhands', model TEXT NOT NULL DEFAULT '',
   endpoint TEXT NOT NULL DEFAULT '', key TEXT NOT NULL DEFAULT '', conversation TEXT NOT NULL DEFAULT '',
   starting_sha TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT '', commit_sha TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS pulls (
   PRIMARY KEY (thread_id, pr_number));
 """
 ATTEMPT_FIELDS = {"container", "endpoint", "key", "conversation", "starting_sha", "stage",
-                  "commit_sha", "status", "detail", "finished_at", "runtime"}
+                  "commit_sha", "status", "detail", "finished_at", "runtime", "model"}
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq"}
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 MIGRATIONS = {
@@ -83,7 +83,9 @@ MIGRATIONS = {
                 # 1 while a queued thread waits for room (usage gate, worker limit, cleanup).
                 "held": "INTEGER NOT NULL DEFAULT 0"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
-                 "runtime": "TEXT NOT NULL DEFAULT 'openhands'"},
+                 "runtime": "TEXT NOT NULL DEFAULT 'openhands'",
+                 # The model the attempt launched with; steering and resumes keep it.
+                 "model": "TEXT NOT NULL DEFAULT ''"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0"},
 }
 # After MIGRATIONS: an upgraded database has no api_client column until then.
@@ -335,11 +337,12 @@ class Store:
                        " updated_at = ?, version = ? WHERE id = ?",
                        (repo, 1 if created else 0, now(), v, thread_id))
 
-    def new_attempt(self, thread_id, branch, workspace, provider, bead_seq=0, runtime="openhands"):
+    def new_attempt(self, thread_id, branch, workspace, provider, bead_seq=0, runtime="openhands", model=""):
         with closing(self._connect()) as db, db:
             cur = db.execute("INSERT INTO attempts (thread_id, branch, workspace, provider, created_at,"
-                             " bead_seq, series, runtime) SELECT ?, ?, ?, ?, ?, ?, followups, ? FROM threads WHERE id = ?",
-                             (thread_id, branch, workspace, provider, now(), bead_seq, runtime, thread_id))
+                             " bead_seq, series, runtime, model)"
+                             " SELECT ?, ?, ?, ?, ?, ?, followups, ?, ? FROM threads WHERE id = ?",
+                             (thread_id, branch, workspace, provider, now(), bead_seq, runtime, model, thread_id))
             if cur.rowcount != 1:
                 raise KeyError(thread_id)
             return cur.lastrowid

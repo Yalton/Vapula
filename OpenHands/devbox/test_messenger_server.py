@@ -330,6 +330,13 @@ class ServerTests(unittest.TestCase):
                 t.join()
         self.assertEqual(peak[0], 1)
 
+    def test_thread_json_names_the_current_attempts_model(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        status, data = self.json("GET", f"/api/threads/{tid}")
+        self.assertEqual((status, data["model"]), (200, ""))
+        self.store.new_attempt(tid, "b", "/w", "local", model="qwen3-coder:30b")
+        self.assertEqual(self.json("GET", f"/api/threads/{tid}")[1]["model"], "qwen3-coder:30b")
+
 
 class AlertTests(unittest.TestCase):
     """Controller alerts (fleet/view_registry) are shown and dismissed through the API."""

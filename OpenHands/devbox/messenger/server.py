@@ -269,6 +269,8 @@ class App:
                       for bead in self.store.plan(row["id"], series)],
         } for series in range(row.get("followups", 0) + 1)
             if self.store.plan(row["id"], series)]
+        attempt = self.store.current_attempt(row["id"]) if row.get("kind") != "ticket" else None
+        data["model"] = attempt["model"] if attempt else ""
         data["live_usage"] = self._live_usage(row)
         return data
 
