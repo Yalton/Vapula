@@ -16,9 +16,22 @@ export function App() {
 
   useEffect(() => {
     if (authed !== null) return;
-    api.contacts().then((c) => { setContacts(c); setContact(c[0] ?? null); setAuthed(true); })
+    api.contacts().then((c) => { setContacts(c); setContact(c[0] ?? null); setAuthed(true); openLinked(c); })
       .catch(() => setAuthed(false));
   }, [authed]);
+
+  // Job API links are /?contact=<id>&thread=<id>; the query is kept until the
+  // thread opens, so a link that needed a login still lands on it.
+  const openLinked = (list: Contact[]) => {
+    const query = new URLSearchParams(window.location.search);
+    const target = list.find((c) => c.id === query.get("contact"));
+    const threadId = query.get("thread");
+    if (!target || !threadId) return;
+    api.thread(threadId).then((t) => {
+      setContact(target); setThread(t);
+      window.history.replaceState(null, "", window.location.pathname);
+    }).catch(() => {});
+  };
 
   const openThread = (contactId: string, threadId: string) => {
     const target = contacts.find((c) => c.id === contactId);

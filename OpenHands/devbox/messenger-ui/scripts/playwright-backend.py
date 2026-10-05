@@ -139,6 +139,9 @@ store.set_plan(stalled_beads, 0, [
     {"title": "Recovery UI", "description": "ui", "acceptance": "renders"},
 ], "codex")
 store.set_state(stalled_beads, "stalled", bead_seq=2)
+# A job an API client submitted; stalled so the engine leaves it alone.
+api_job, _ = store.create_job("ancilla", "seeded-ref", "local", "yalt/agent-integration-lab", "Seeded API job")
+store.set_state(api_job, "stalled", "seeded api stall")
 store.upsert_ticket("t-seeded", contact_tier="local", repo="yalt/agent-integration-lab",
                     title="Seeded ticket", issue=7, container="fleet-worker-seeded",
                     started_at="2026-10-01T09:00:00Z", stopped_at="2026-10-01T09:30:00Z")

@@ -5,6 +5,8 @@ export type Thread = {
   instruction: string | null; state: string; reason: string; pr_number: number | null; pr_url: string | null;
   followups: number; repo_created: boolean; created_at: string; updated_at: string; readonly: boolean;
   planner: string; bead_seq: number; beads: Bead[]; bead_plans?: BeadPlan[];
+  /** The job API client that submitted this thread; null for the owner's own. */
+  api_client?: string | null;
   messages?: OwnerMessage[]; live_usage?: LiveUsage | null;
 };
 /** The running worker's broker grant so far (frontier workers only). */
