@@ -8,7 +8,8 @@ import threading
 import time
 from pathlib import Path
 
-from messenger import callbacks, capacity, config, engine, gitea, server, tickets, worker_events
+from fleet import settings as fleet_settings
+from messenger import agents, callbacks, capacity, config, engine, gitea, server, tickets, worker_events
 from messenger.bd_mirror import BeadsMirror
 from messenger.opencode_runtime import OpenCodeRuntime
 from messenger.store import Store
@@ -36,8 +37,18 @@ def can_write_override(client):
     return client.can_write
 
 
+def load_config(settings_path=None, messenger_config=None):
+    """messenger.json wrapped in the live fleet settings (created from today's config on first run)."""
+    try:
+        settings = fleet_settings.current(settings_path, messenger_config=messenger_config)
+    except fleet_settings.SettingsError as exc:
+        raise SystemExit(f"messenger: no usable fleet settings ({exc})") from None
+    cfg = config.load(messenger_config, agent_ids={agent.id for agent in settings.agents})
+    return agents.LiveConfig(cfg, settings_path)
+
+
 def main():
-    cfg = config.load()
+    cfg = load_config()
     token_file = Path(os.environ.get("FLEET_GITEA_TOKEN_FILE")
                       or Path.home() / ".config/agent-fleet/gitea-token")
     token = token_file.read_text().strip()
@@ -50,7 +61,7 @@ def main():
     mirror = BeadsMirror(Path(os.environ.get("FLEET_MESSENGER_BEADS_DIR")
                               or Path.home() / "agent-fleet/beads/messenger"),
                          bd_bin=os.environ.get("BD_BIN", "bd"))
-    eng = engine.Engine(store, cfg, client, capacity.Capacity(),
+    eng = engine.Engine(store, cfg, client, capacity.Capacity(threshold=cfg.usage_threshold),
                         workspace_root=Path(os.environ["FLEET_WORKSPACE_ROOT"]), token=token, wake=wake,
                         mirror=mirror, beads=True, opencode_runtime=opencode_runtime)
     eng.recover()

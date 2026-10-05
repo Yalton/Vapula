@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -111,6 +112,9 @@ class ConfigTests(unittest.TestCase):
 
 class ApiTokenCliTests(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ, {"FLEET_SETTINGS": str(Path(tempfile.gettempdir()) / "no-such-fleet-settings.json")})
+        env.start()
+        self.addCleanup(env.stop)
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.path = Path(self.dir.name) / "messenger.json"

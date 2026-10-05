@@ -223,6 +223,8 @@ class App:
         contact = self.cfg.contact(contact_id)
         if contact is None or scope is not None and contact_id not in scope.contacts:
             return self._json(404, {"error": "no such contact"})
+        if contact.archived:
+            return self._json(403, {"error": f"{contact.name} is archived"})
         if "direct" not in contact.modes:
             return self._json(403, {"error": f"{contact.name} only works tickets"})
         payload = payload if isinstance(payload, dict) else {}

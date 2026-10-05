@@ -50,3 +50,13 @@ class CapacityTests(unittest.TestCase):
         t[0] = 61
         cap.decide(contact("frontier"))
         self.assertEqual(len(calls), 2)
+
+    def test_the_gate_threshold_comes_from_the_settings(self):
+        mid = {"state": "ok", "window": {"five_hour": 60, "seven_day": 55}}
+        cap = capacity.Capacity(status=lambda: {"claude": mid, "codex": mid}, threshold=lambda: 50)
+        provider, reason = cap.decide(contact("frontier", "claude"))
+        self.assertIsNone(provider)
+        self.assertIn("gate 50%", reason)
+        self.assertIsNone(cap.decide(contact("frontier"))[0])
+        cap = capacity.Capacity(status=lambda: {"claude": mid, "codex": mid})
+        self.assertEqual(cap.decide(contact("frontier", "claude")), ("claude", ""))

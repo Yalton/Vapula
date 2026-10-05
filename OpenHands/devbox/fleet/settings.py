@@ -455,7 +455,7 @@ def _read(path):
     return validate(raw)
 
 
-def load(path=None, *, create=True) -> Settings:
+def load(path=None, *, create=True, messenger_config=None) -> Settings:
     """Read and validate the settings file.
 
     A missing file is migrated from today's configuration. With *create* it
@@ -464,7 +464,7 @@ def load(path=None, *, create=True) -> Settings:
     """
     path = Path(path or default_path())
     if not path.exists():
-        settings = validate(migrate(copy_avatars=create))
+        settings = validate(migrate(messenger_config, copy_avatars=create))
         if create:
             _write_json(path, settings.to_json())
             _write_json(last_good_path(path), settings.to_json())
@@ -486,7 +486,7 @@ def _stamp(path):
     return stat.st_mtime_ns, stat.st_size
 
 
-def current(path=None, *, create=True) -> Settings:
+def current(path=None, *, create=True, messenger_config=None) -> Settings:
     """load(), re-read only when the file's mtime or size changes.
 
     A failed re-read is logged once and the last good value keeps serving:
@@ -499,7 +499,7 @@ def current(path=None, *, create=True) -> Settings:
     if cached and stamp is not None and cached[0] == stamp:
         return cached[1]
     try:
-        settings = load(path, create=create)
+        settings = load(path, create=create, messenger_config=messenger_config)
     except (OSError, SettingsError) as exc:
         message = f"{path}: {exc}"
         if _errors.get(path) != message:

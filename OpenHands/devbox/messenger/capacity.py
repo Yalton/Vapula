@@ -13,9 +13,14 @@ from fleet import broker_client, usage
 
 
 class Capacity:
-    def __init__(self, status=broker_client.status, ttl=60.0, clock=time.monotonic):
+    def __init__(self, status=broker_client.status, ttl=60.0, clock=time.monotonic, threshold=None):
         self._status, self._ttl, self._clock = status, ttl, clock
+        self._threshold = threshold  # a callable: the settings' usage gate; None: usage.THRESHOLD
         self._cached, self._at, self._error = None, None, ""
+
+    def _gate(self):
+        value = self._threshold() if self._threshold is not None else None
+        return usage.THRESHOLD if value is None else float(value)
 
     def _usage(self):
         if self._at is not None and self._clock() - self._at < self._ttl:
@@ -37,15 +42,16 @@ class Capacity:
         used, error = self._usage()
         if error:
             return None, error
+        gate = self._gate()
         if contact.provider:
             window = used.get(contact.provider)
-            if usage.available(contact.provider, window):
+            if usage.available(contact.provider, window, gate):
                 return contact.provider, ""
             if not window:
                 return None, f"{contact.provider} usage unknown (needs login?)"
             return None, (f"{contact.provider} at 5h {window['five_hour']:.0f}% / "
-                          f"7d {window['seven_day']:.0f}% (gate {usage.THRESHOLD:.0f}%)")
-        chosen = usage.choose_provider(used)
+                          f"7d {window['seven_day']:.0f}% (gate {gate:.0f}%)")
+        chosen = usage.choose_provider(used, threshold=gate)
         return (chosen, "") if chosen else (None, "no frontier provider under the usage gate")
 
 

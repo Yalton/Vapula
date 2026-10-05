@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 
+from fleet import settings as fleet_settings
 from messenger import config
 
 
@@ -23,6 +24,13 @@ def _save(path, data):
     with os.fdopen(fd, "w") as handle:
         handle.write(json.dumps(data, indent=2) + "\n")
     os.replace(temporary, path)
+
+
+def _agent_ids():
+    """The settings' agent ids once the settings file exists; None (messenger.json contacts) before."""
+    if not fleet_settings.default_path().exists():
+        return None
+    return {agent.id for agent in fleet_settings.current(create=False).agents}
 
 
 def main(argv=None, path=None) -> None:
@@ -72,8 +80,8 @@ def main(argv=None, path=None) -> None:
     probe = path.with_name(f".{path.name}.check")
     try:
         _save(probe, data)
-        config.load(probe)
-    except config.ConfigError as exc:
+        config.load(probe, agent_ids=_agent_ids())
+    except (config.ConfigError, fleet_settings.SettingsError) as exc:
         raise SystemExit(f"refused, nothing changed: {exc}") from None
     finally:
         probe.unlink(missing_ok=True)

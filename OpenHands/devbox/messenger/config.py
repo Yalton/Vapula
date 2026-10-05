@@ -38,6 +38,11 @@ class Contact:
     tier: str
     provider: str | None
     modes: tuple[str, ...]
+    # From the fleet settings (messenger.agents.contact); empty for a messenger.json contact.
+    handle: str = ""
+    avatar: str = ""
+    engine: str = ""  # a short label, e.g. "OpenCode · local · qwen3-coder:30b"
+    archived: bool = False
 
 
 @dataclass(frozen=True)
@@ -88,6 +93,17 @@ class Config:
 
     def contact(self, contact_id):
         return next((c for c in self.contacts if c.id == contact_id), None)
+
+    # A plain Config has no fleet settings: launches use the runtime defaults
+    # and the gate uses usage.THRESHOLD. messenger.agents.LiveConfig overrides them.
+    def engine_for(self, contact_id, provider):
+        return None
+
+    def planner_engine(self, provider, contact_id=None):
+        return None
+
+    def usage_threshold(self):
+        return None
 
     def api_client(self, token):
         """The client holding bearer *token*, or None. Every client is compared,
@@ -155,7 +171,9 @@ def _api_client(raw, contact_ids) -> ApiClient:
     return ApiClient(name, digest, tuple(contacts), tuple(repos), may_create, tuple(hosts), secret, cap)
 
 
-def load(path: Path | None = None) -> Config:
+def load(path: Path | None = None, *, agent_ids=None) -> Config:
+    """messenger.json. With *agent_ids* (the fleet settings' agents) its contacts and
+    max_direct_workers are superseded and skipped; API client contacts must be agents."""
     path = path or default_path()
     try:
         raw = json.loads(Path(path).read_text())
@@ -163,19 +181,22 @@ def load(path: Path | None = None) -> Config:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise ConfigError("config must be an object")
-    contacts = tuple(_contact(c) for c in raw.get("contacts") or [])
-    if not contacts:
-        raise ConfigError("at least one contact is required")
-    ids = [c.id for c in contacts]
-    if len(set(ids)) != len(ids):
-        raise ConfigError("duplicate contact id")
+    if agent_ids is None:
+        contacts = tuple(_contact(c) for c in raw.get("contacts") or [])
+        if not contacts:
+            raise ConfigError("at least one contact is required")
+        ids = [c.id for c in contacts]
+        if len(set(ids)) != len(ids):
+            raise ConfigError("duplicate contact id")
+    else:
+        contacts, ids = (), sorted(agent_ids)
     repos = raw.get("repos", [])
     if not isinstance(repos, list) or any(not isinstance(r, str) or not REPO.match(r) for r in repos):
         raise ConfigError("repos must be a list of owner/name")
     org = raw.get("new_repo_org", "fleet")
     if not isinstance(org, str) or not ORG.match(org):
         raise ConfigError("new_repo_org must be a Gitea org name")
-    workers = raw.get("max_direct_workers", 2)
+    workers = raw.get("max_direct_workers", 2) if agent_ids is None else 2
     if not isinstance(workers, int) or isinstance(workers, bool) or workers < 1:
         raise ConfigError("max_direct_workers must be a positive integer")
     stored = raw.get("password_scrypt")
