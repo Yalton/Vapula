@@ -1,0 +1,376 @@
+"""Job API: client config, the token CLI, bearer auth and the /api/v1/jobs routes."""
+
+from __future__ import annotations
+
+import io
+import json
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fleet import broker_client
+from messenger import apitoken, config, jobs, server
+from messenger.config import ApiClient, Config, Contact
+from messenger.store import Store
+
+TOKEN, OTHER_TOKEN = "vap_test-token-one", "vap_test-token-two"
+
+
+def sha(token):
+    import hashlib
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def client(name="ancilla", token=TOKEN, **scope):
+    return ApiClient(name, sha(token), tuple(scope.get("contacts", ("local",))),
+                     tuple(scope.get("repos", ("yalt/*",))), scope.get("may_create_repo", False),
+                     tuple(scope.get("callback_hosts", ())))
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = Path(self.dir.name) / "messenger.json"
+        self.data = {
+            "contacts": [{"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["direct"]},
+                         {"id": "claude", "name": "Claude", "tier": "frontier", "provider": "claude",
+                          "modes": ["direct"]}],
+            "password_scrypt": config.hash_password("pw"),
+            "api_clients": [{"name": "ancilla", "token_sha256": sha(TOKEN), "contacts": ["local"],
+                             "repos": ["yalt/*"], "callback_hosts": ["ancilla.lan"]}],
+            "public_url": "http://devhost:8800/",
+        }
+
+    def load(self):
+        self.path.write_text(json.dumps(self.data))
+        return config.load(self.path)
+
+    def test_loads_clients_and_finds_them_by_token(self):
+        cfg = self.load()
+        self.assertEqual(cfg.public_url, "http://devhost:8800")
+        found = cfg.api_client(TOKEN)
+        self.assertEqual((found.name, found.contacts, found.may_create_repo), ("ancilla", ("local",), False))
+        for bad in ("", None, OTHER_TOKEN, TOKEN + "x", sha(TOKEN)):
+            self.assertIsNone(cfg.api_client(bad))
+
+    def test_clients_are_optional(self):
+        del self.data["api_clients"], self.data["public_url"]
+        cfg = self.load()
+        self.assertEqual((cfg.api_clients, cfg.public_url), ((), ""))
+
+    def test_invalid_clients_refuse_startup(self):
+        good = self.data["api_clients"][0]
+        for bad in ({**good, "name": "Bad Name"}, {**good, "token_sha256": "abc"},
+                    {**good, "contacts": ["nobody"]}, {**good, "repos": ["noslash"]},
+                    {**good, "may_create_repo": "yes"}, {**good, "callback_hosts": ["http://x"]},
+                    "not-an-object"):
+            with self.subTest(bad=bad):
+                self.data["api_clients"] = [bad]
+                with self.assertRaises(config.ConfigError):
+                    self.load()
+        self.data["api_clients"] = [good, {**good}]
+        with self.assertRaises(config.ConfigError):
+            self.load()  # duplicate name
+        self.data["api_clients"] = [good, {**good, "name": "other"}]
+        with self.assertRaises(config.ConfigError):
+            self.load()  # shared token
+        self.data["api_clients"] = [good]
+        self.data["public_url"] = "ftp://x"
+        with self.assertRaises(config.ConfigError):
+            self.load()
+
+    def test_repo_globs_and_callback_hosts(self):
+        c = client(repos=("yalt/agent-*", "fleet/exact"), callback_hosts=("ancilla.lan", "hooks.lan:9000"))
+        self.assertTrue(c.may_use_repo("yalt/agent-lab"))
+        self.assertTrue(c.may_use_repo("fleet/exact"))
+        self.assertFalse(c.may_use_repo("yalt/other"))
+        self.assertFalse(c.may_use_repo("Fleet/exact"))
+        self.assertTrue(c.may_call_back("https://ancilla.lan/hook"))
+        self.assertTrue(c.may_call_back("http://ANCILLA.lan:8443/hook"))
+        self.assertTrue(c.may_call_back("http://hooks.lan:9000/x"))
+        for bad in ("http://hooks.lan:9001/x", "http://evil.lan/x", "file:///etc/passwd", "gopher://ancilla.lan/",
+                    "http://user:pw@ancilla.lan/", "http:///nohost", "http://ancilla.lan:99999/", "ancilla.lan/x"):
+            self.assertFalse(c.may_call_back(bad), bad)
+        anywhere = client()
+        self.assertTrue(anywhere.may_call_back("http://10.0.0.5:8080/hook"))
+        self.assertFalse(anywhere.may_call_back("javascript:alert(1)"))
+
+
+class ApiTokenCliTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = Path(self.dir.name) / "messenger.json"
+        self.path.write_text(json.dumps({
+            "contacts": [{"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["direct"]}],
+            "password_scrypt": config.hash_password("pw")}))
+
+    def run_cli(self, *argv):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            apitoken.main(list(argv), path=self.path)
+        return out.getvalue()
+
+    def test_mints_a_token_stores_only_its_hash_and_rotates(self):
+        out = self.run_cli("ancilla", "--contact", "local", "--repo", "yalt/*", "--callback-host", "Ancilla.lan")
+        token = out.strip().splitlines()[-1]
+        self.assertTrue(token.startswith("vap_"))
+        raw = self.path.read_text()
+        self.assertNotIn(token, raw)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        cfg = config.load(self.path)
+        self.assertEqual(cfg.api_client(token).callback_hosts, ("ancilla.lan",))
+        rotated = self.run_cli("ancilla").strip().splitlines()[-1]
+        cfg = config.load(self.path)
+        self.assertIsNone(cfg.api_client(token))
+        self.assertEqual(cfg.api_client(rotated).repos, ("yalt/*",))  # scopes kept
+
+    def test_new_client_needs_scopes_and_bad_scopes_change_nothing(self):
+        before = self.path.read_text()
+        with self.assertRaises(SystemExit):
+            self.run_cli("ancilla")
+        with self.assertRaises(SystemExit):
+            self.run_cli("ancilla", "--contact", "nobody", "--repo", "yalt/*")
+        with self.assertRaises(SystemExit):
+            self.run_cli("Bad Name", "--contact", "local", "--repo", "yalt/*")
+        self.assertEqual(self.path.read_text(), before)
+
+    def test_revoke(self):
+        self.run_cli("ancilla", "--contact", "local", "--may-create-repo")
+        self.run_cli("ancilla", "--revoke")
+        self.assertEqual(config.load(self.path).api_clients, ())
+        with self.assertRaises(SystemExit):
+            self.run_cli("ancilla", "--revoke")
+
+
+class JobApiTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        no_broker = patch.object(broker_client, "SOCKET", Path(self.dir.name) / "no-broker.sock")
+        no_broker.start()
+        self.addCleanup(no_broker.stop)
+        self.store = Store(Path(self.dir.name) / "m.db")
+        self.cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),
+                           Contact("claude", "Claude", "frontier", "claude", ("direct",)),
+                           Contact("frontier", "Frontier", "frontier", None, ("tickets",))),
+                          (), config.hash_password("pw"), 2,
+                          api_clients=(client(contacts=("local", "claude", "frontier"),
+                                              callback_hosts=("ancilla.lan",)),
+                                       client("other", OTHER_TOKEN, may_create_repo=True)),
+                          public_url="http://devhost:8800")
+        self.engine = MagicMock()
+        self.engine.post_message.return_value = "delivered"
+        self.wake = threading.Event()
+        self.writable = []
+        self.app = server.App(self.cfg, self.store, self.engine, wake=self.wake, ui_dir=None,
+                              can_write=lambda repo: self.writable.append(repo) or True,
+                              gitea_url="https://repo.example/")
+
+    def call(self, method, path, body=None, token=TOKEN, headers=None):
+        h = {"Content-Type": "application/json", **(headers or {})}
+        if token is not None:
+            h["Authorization"] = f"Bearer {token}"
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode() if body is not None else b""
+        status, out_headers, payload = self.app.handle(method, path, h, raw)
+        return status, json.loads(payload or b"null"), out_headers
+
+    def submit(self, token=TOKEN, **body):
+        body = {"contact": "local", "repo": "yalt/lab", "instruction": "add a test", **body}
+        return self.call("POST", "/api/v1/jobs", body, token=token)
+
+    def test_bearer_token_is_required_and_checked(self):
+        for token in (None, "", "vap_wrong", TOKEN.upper()):
+            with self.subTest(token=token):
+                status, body, headers = self.call("GET", "/api/v1/jobs/d-1", token=token)
+                self.assertEqual(status, 401)
+                self.assertIn("Bearer", headers["WWW-Authenticate"])
+        status, _, _ = self.call("GET", "/api/v1/jobs/d-1", headers={"Authorization": f"Basic {TOKEN}"}, token=None)
+        self.assertEqual(status, 401)
+
+    def test_a_session_cookie_does_not_open_the_job_api(self):
+        status, headers, _ = self.app.handle("POST", "/login", {"Content-Type": "application/json"},
+                                             json.dumps({"password": "pw"}).encode())
+        cookie = headers["Set-Cookie"].split(";")[0]
+        status, _, _ = self.app.handle("GET", "/api/v1/jobs/d-1", {"Cookie": cookie}, b"")
+        self.assertEqual(status, 401)
+
+    def test_a_bearer_token_opens_no_browser_route(self):
+        for method, path in (("GET", "/api/contacts"), ("GET", "/api/alerts"),
+                             ("POST", "/api/contacts/local/threads"), ("GET", "/api/threads/d-1")):
+            with self.subTest(path=path):
+                status, _, _ = self.call(method, path, {"repo": "yalt/lab", "instruction": "x"})
+                self.assertEqual(status, 401)
+        self.assertEqual(self.store.open_direct(), [])
+
+    def test_cross_site_rules_do_not_apply_to_bearer_requests(self):
+        status, _, _ = self.call("POST", "/api/v1/jobs", {"contact": "local", "repo": "yalt/lab", "instruction": "x"},
+                                 headers={"Origin": "https://elsewhere.example"})
+        self.assertEqual(status, 201)
+        status, _, _ = self.call("POST", "/api/v1/jobs", b"{}", headers={"Content-Type": "text/plain"})
+        self.assertEqual(status, 415)
+
+    def test_submit_creates_a_direct_thread_and_wakes_the_engine(self):
+        status, job, _ = self.submit(client_ref="ticket-7", callback_url="https://ancilla.lan/hook")
+        self.assertEqual(status, 201)
+        self.assertTrue(self.wake.is_set())
+        row = self.store.thread(job["id"])
+        self.assertEqual((row["kind"], row["contact"], row["repo"], row["instruction"]),
+                         ("direct", "local", "yalt/lab", "add a test"))
+        self.assertEqual((row["api_client"], row["client_ref"], row["callback_url"]),
+                         ("ancilla", "ticket-7", "https://ancilla.lan/hook"))
+        self.assertEqual(job, {
+            "id": row["id"], "state": "queued", "reason": "", "held": False, "contact": "local",
+            "repo": "yalt/lab", "repo_url": "https://repo.example/yalt/lab", "pr_number": None, "pr_url": None,
+            "client_ref": "ticket-7", "created_at": row["created_at"], "updated_at": row["updated_at"],
+            "done": False, "outcome": None, "url": f"http://devhost:8800/?contact=local&thread={row['id']}"})
+        self.assertNotIn("callback_url", job)
+
+    def test_the_ui_sees_which_client_made_a_thread(self):
+        _, job, _ = self.submit()
+        self.assertEqual(server.public_thread(self.store.thread(job["id"]))["api_client"], "ancilla")
+        tid = self.store.create_direct("local", "yalt/lab", "by hand")
+        self.assertIsNone(server.public_thread(self.store.thread(tid))["api_client"])
+
+    def test_same_client_ref_returns_the_existing_job(self):
+        _, first, _ = self.submit(client_ref="r1")
+        self.wake.clear()
+        status, again, _ = self.submit(client_ref="r1", instruction="different text")
+        self.assertEqual((status, again["id"]), (200, first["id"]))
+        self.assertFalse(self.wake.is_set())
+        status, other, _ = self.submit(token=OTHER_TOKEN, client_ref="r1")
+        self.assertEqual(status, 201)  # refs are per client
+        self.assertNotEqual(other["id"], first["id"])
+        status, third, _ = self.submit()
+        status2, fourth, _ = self.submit()
+        self.assertNotEqual(third["id"], fourth["id"])  # no ref: no deduplication
+
+    def test_store_dedupes_a_racing_duplicate(self):
+        tid, created = self.store.create_job("ancilla", "r", "local", "yalt/lab", "x")
+        with patch.object(self.store, "job_for", side_effect=[None, self.store.thread(tid)]):
+            again, created_again = self.store.create_job("ancilla", "r", "local", "yalt/lab", "x")
+        self.assertEqual((again, created, created_again), (tid, True, False))
+
+    def test_scopes_are_enforced_before_the_gitea_write_check(self):
+        cases = [({"contact": "codex"}, 404), ({"contact": "claude", "repo": "elsewhere/x"}, 403),
+                 ({"repo": None, "new_repo": True}, 403), ({"contact": "frontier"}, 403)]
+        for body, code in cases:
+            with self.subTest(body=body):
+                status, _, _ = self.submit(**body)
+                self.assertEqual(status, code)
+        self.assertEqual(self.writable, [])
+        status, _, _ = self.submit(token=OTHER_TOKEN, contact="claude")
+        self.assertEqual(status, 404)  # "other" is scoped to local only
+
+    def test_new_repo_needs_the_scope_and_excludes_repo(self):
+        status, job, _ = self.call("POST", "/api/v1/jobs", {"contact": "local", "new_repo": True,
+                                                            "instruction": "make a calculator"}, token=OTHER_TOKEN)
+        self.assertEqual(status, 201)
+        self.assertEqual((job["repo"], job["repo_url"]), (None, None))
+        for body in ({"contact": "local", "instruction": "x"},
+                     {"contact": "local", "repo": "", "instruction": "x"},
+                     {"contact": "local", "repo": "yalt/a", "new_repo": True, "instruction": "x"},
+                     {"contact": "local", "new_repo": "yes", "instruction": "x"}):
+            with self.subTest(body=body):
+                status, _, _ = self.call("POST", "/api/v1/jobs", body, token=OTHER_TOKEN)
+                self.assertEqual(status, 400)
+
+    def test_validation_matches_the_owner_form(self):
+        self.app.can_write = lambda repo: False
+        status, body, _ = self.submit()
+        self.assertEqual(status, 403)
+        self.assertIn("cannot write", body["error"])
+        self.app.can_write = lambda repo: True
+        for body in ({"instruction": ""}, {"instruction": "x" * 8001}, {"instruction": 5},
+                     {"repo": "not a repo"}, {"contact": 3}, {"client_ref": 7}, {"client_ref": "x" * 201},
+                     {"client_ref": "line\nbreak"}, {"callback_url": "ftp://ancilla.lan/"},
+                     {"callback_url": "https://evil.lan/hook"}, {"callback_url": ["x"]}):
+            with self.subTest(body=body):
+                status, _, _ = self.submit(**body)
+                self.assertEqual(status, 400)
+        for raw in (b"[1]", b"not json"):
+            status, _, _ = self.call("POST", "/api/v1/jobs", raw)
+            self.assertEqual(status, 400)
+        self.assertEqual(self.store.open_direct(), [])
+
+    def test_a_client_reads_only_its_own_jobs(self):
+        _, job, _ = self.submit()
+        status, got, _ = self.call("GET", f"/api/v1/jobs/{job['id']}")
+        self.assertEqual((status, got), (200, job))
+        status, _, _ = self.call("GET", f"/api/v1/jobs/{job['id']}", token=OTHER_TOKEN)
+        self.assertEqual(status, 404)
+        owner = self.store.create_direct("local", "yalt/lab", "by hand")
+        status, _, _ = self.call("GET", f"/api/v1/jobs/{owner}")
+        self.assertEqual(status, 404)
+        status, _, _ = self.call("GET", "/api/v1/jobs/d-missing")
+        self.assertEqual(status, 404)
+        status, _, _ = self.call("DELETE", f"/api/v1/jobs/{job['id']}")
+        self.assertEqual(status, 404)
+
+    def test_states_held_done_and_outcome(self):
+        _, job, _ = self.submit(contact="claude")
+        tid = job["id"]
+        self.store.set_state(tid, "queued", "claude at 5h 95% / 7d 40% (gate 90%)", held=True)
+        _, got, _ = self.call("GET", f"/api/v1/jobs/{tid}")
+        self.assertEqual((got["state"], got["held"], got["done"]), ("queued", True, False))
+        self.assertIn("gate", got["reason"])
+        self.store.set_state(tid, "running")
+        _, got, _ = self.call("GET", f"/api/v1/jobs/{tid}")
+        self.assertEqual((got["held"], got["done"], got["outcome"]), (False, False, None))
+        for state in ("merged", "failed", "stalled"):
+            self.store.set_state(tid, state, pr_number=4, pr_url="https://repo.example/yalt/lab/pulls/4")
+            _, got, _ = self.call("GET", f"/api/v1/jobs/{tid}")
+            self.assertEqual((got["done"], got["outcome"], got["pr_number"]), (True, state, 4))
+
+    def test_link_is_relative_without_public_url(self):
+        row = {"id": "d-1", "contact": "local", "state": "queued"}
+        self.assertEqual(jobs.view(row)["url"], "/?contact=local&thread=d-1")
+
+
+class StoreMigrationTests(unittest.TestCase):
+    def test_an_old_database_gains_the_job_columns(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "m.db"
+            db = sqlite3.connect(path)
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, kind TEXT NOT NULL, contact TEXT, tier TEXT,"
+                       " repo TEXT NOT NULL, instruction TEXT, title TEXT, issue INTEGER, container TEXT,"
+                       " state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', retries_used INTEGER NOT NULL"
+                       " DEFAULT 0, followups INTEGER NOT NULL DEFAULT 0, pr_number INTEGER, pr_url TEXT,"
+                       " created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL)")
+            db.execute("INSERT INTO threads (id, kind, contact, repo, state, created_at, updated_at, version)"
+                       " VALUES ('d-old', 'direct', 'local', 'o/r', 'merged', 't', 't', 1)")
+            db.commit()
+            db.close()
+            store = Store(path)
+            row = store.thread("d-old")
+            self.assertEqual((row["api_client"], row["client_ref"], row["callback_url"], row["held"]), ("", "", "", 0))
+            tid, _ = store.create_job("ancilla", "r", "local", "o/r", "x")
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.create_direct("local", "o/r", "y", api_client="ancilla", client_ref="r")
+            Store(path)  # reopening is a no-op
+
+
+class EngineHeldTests(unittest.TestCase):
+    def test_wait_marks_the_thread_held_once(self):
+        from messenger import engine
+        eng = engine.Engine.__new__(engine.Engine)
+        eng.store = MagicMock()
+        eng._wait({"id": "d-1", "state": "queued", "reason": "", "held": 0}, "no frontier provider under the usage gate")
+        eng.store.set_state.assert_called_once_with("d-1", "queued", "no frontier provider under the usage gate",
+                                                    held=True)
+        eng.store.reset_mock()
+        eng._wait({"id": "d-1", "state": "queued", "reason": "same", "held": 1}, "same")
+        eng.store.set_state.assert_not_called()
+        eng._wait({"id": "d-1", "state": "queued", "reason": "same", "held": 0}, "same")
+        eng.store.set_state.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

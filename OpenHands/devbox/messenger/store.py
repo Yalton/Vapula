@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS threads (
   followups INTEGER NOT NULL DEFAULT 0, pr_number INTEGER, pr_url TEXT,
   repo_created INTEGER NOT NULL DEFAULT 0,
   planner TEXT NOT NULL DEFAULT '', bead_seq INTEGER NOT NULL DEFAULT 0,
+  api_client TEXT NOT NULL DEFAULT '', client_ref TEXT NOT NULL DEFAULT '',
+  callback_url TEXT NOT NULL DEFAULT '', held INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS attempts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, branch TEXT NOT NULL,
@@ -57,11 +59,21 @@ THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", 
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 MIGRATIONS = {
     "threads": {"repo_created": "INTEGER NOT NULL DEFAULT 0", "planner": "TEXT NOT NULL DEFAULT ''",
-                "bead_seq": "INTEGER NOT NULL DEFAULT 0"},
+                "bead_seq": "INTEGER NOT NULL DEFAULT 0",
+                # Job API: which client asked, its own reference, where to report back.
+                "api_client": "TEXT NOT NULL DEFAULT ''", "client_ref": "TEXT NOT NULL DEFAULT ''",
+                "callback_url": "TEXT NOT NULL DEFAULT ''",
+                # 1 while a queued thread waits for room (usage gate, worker limit, cleanup).
+                "held": "INTEGER NOT NULL DEFAULT 0"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0"},
 }
+# After MIGRATIONS: an upgraded database has no api_client column until then.
+INDEXES = """
+CREATE UNIQUE INDEX IF NOT EXISTS threads_client_ref ON threads (api_client, client_ref)
+  WHERE api_client != '' AND client_ref != '';
+"""
 
 
 def now() -> str:
@@ -82,6 +94,7 @@ class Store:
                 for name, decl in columns.items():
                     if name not in have:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+            db.executescript(INDEXES)
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=30)
@@ -97,14 +110,37 @@ class Store:
         with closing(self._connect()) as db:
             return [dict(r) for r in db.execute(sql, args).fetchall()]
 
-    def create_direct(self, contact, repo, instruction):
+    def create_direct(self, contact, repo, instruction, *, api_client="", client_ref="", callback_url=""):
         tid = f"d-{secrets.token_hex(6)}"
         with closing(self._connect()) as db, db:
             v, at = self._bump(db), now()
-            db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, created_at,"
-                       " updated_at, version) VALUES (?, 'direct', ?, ?, ?, 'queued', ?, ?, ?)",
-                       (tid, contact, repo, instruction, at, at, v))
+            db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, api_client,"
+                       " client_ref, callback_url, created_at, updated_at, version)"
+                       " VALUES (?, 'direct', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+                       (tid, contact, repo, instruction, api_client, client_ref, callback_url, at, at, v))
         return tid
+
+    def create_job(self, api_client, client_ref, contact, repo, instruction, callback_url=""):
+        """A direct thread for an API client: (id, True), or (existing id, False) when
+        the client already has a job under *client_ref*. Concurrent duplicates meet
+        the unique index, so exactly one is created."""
+        if client_ref:
+            existing = self.job_for(api_client, client_ref)
+            if existing is not None:
+                return existing["id"], False
+        try:
+            return self.create_direct(contact, repo, instruction, api_client=api_client,
+                                      client_ref=client_ref, callback_url=callback_url), True
+        except sqlite3.IntegrityError:
+            existing = self.job_for(api_client, client_ref) if client_ref else None
+            if existing is None:
+                raise
+            return existing["id"], False
+
+    def job_for(self, api_client, client_ref):
+        rows = self._rows("SELECT * FROM threads WHERE api_client = ? AND client_ref = ?",
+                          (api_client, client_ref))
+        return rows[0] if rows else None
 
     def upsert_ticket(self, thread_id, *, contact_tier, repo, title, issue, container,
                       started_at, stopped_at):
@@ -148,7 +184,9 @@ class Store:
         return self._rows(f"SELECT * FROM threads WHERE kind = 'direct' AND state IN ({marks})"
                           f" ORDER BY created_at, id", tuple(states))
 
-    def set_state(self, thread_id, state, reason="", **fields):
+    def set_state(self, thread_id, state, reason="", held=False, **fields):
+        """Move a thread; *held* marks a queued thread waiting for room, and any
+        other change clears it."""
         unknown = set(fields) - THREAD_FIELDS
         if unknown:
             raise ValueError(f"unknown thread fields: {sorted(unknown)}")
@@ -157,9 +195,9 @@ class Store:
             if not db.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone():
                 raise KeyError(thread_id)
             v = self._bump(db)
-            db.execute(f"UPDATE threads SET state = ?, reason = ?, updated_at = ?, version = ?"
+            db.execute(f"UPDATE threads SET state = ?, reason = ?, held = ?, updated_at = ?, version = ?"
                        f"{', ' + sets if sets else ''} WHERE id = ?",
-                       (state, reason, now(), v, *fields.values(), thread_id))
+                       (state, reason, 1 if held else 0, now(), v, *fields.values(), thread_id))
 
     def set_plan(self, thread_id, series, beads, planner):
         with closing(self._connect()) as db, db:

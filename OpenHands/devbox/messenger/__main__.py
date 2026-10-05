@@ -43,7 +43,8 @@ def main():
     token = token_file.read_text().strip()
     store = Store(Path(os.environ.get("FLEET_MESSENGER_DB")
                        or Path.home() / ".local/state/fleet-messenger/messenger.db"))
-    client = gitea.Client(os.environ.get("GITEA_URL", "https://gitea.example"), token)
+    gitea_url = os.environ.get("GITEA_URL", "https://gitea.example")
+    client = gitea.Client(gitea_url, token)
     wake = threading.Event()
     opencode_runtime = OpenCodeRuntime(store, wake=wake)
     mirror = BeadsMirror(Path(os.environ.get("FLEET_MESSENGER_BEADS_DIR")
@@ -78,7 +79,7 @@ def main():
     threading.Thread(target=_loop, args=("engine", 5, wake, run_engine, eng._clean), daemon=True).start()
     threading.Thread(target=_loop, args=("poller", 2, None, poll, eng._clean), daemon=True).start()
     app = server.App(cfg, store, eng, wake=wake, ui_dir=os.environ.get("FLEET_MESSENGER_UI"),
-                     can_write=can_write_override(client))
+                     can_write=can_write_override(client), gitea_url=gitea_url)
     try:
         server.serve(app, os.environ.get("FLEET_MESSENGER_HOST", "0.0.0.0"),
                      int(os.environ.get("FLEET_MESSENGER_PORT", "8800")))

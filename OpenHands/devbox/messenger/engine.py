@@ -293,9 +293,9 @@ class Engine:
         self.store.set_state(thread["id"], "stalled", reason)
 
     def _wait(self, thread, reason):
-        """Keep a queued thread waiting; touch its row only when the reason changes."""
-        if thread["reason"] != reason:
-            self.store.set_state(thread["id"], thread["state"], reason)
+        """Keep a queued thread waiting (held); touch its row only when that changes."""
+        if thread["reason"] != reason or not thread.get("held"):
+            self.store.set_state(thread["id"], thread["state"], reason, held=True)
 
     def _ensure_repo(self, thread):
         """Create the private repository of a thread that named none; idempotent.
