@@ -230,7 +230,7 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual(job, {
             "id": row["id"], "state": "queued", "reason": "", "held": False, "contact": "local",
             "repo": "yalt/lab", "repo_url": "https://repo.example/yalt/lab", "pr_number": None, "pr_url": None,
-            "client_ref": "ticket-7", "created_at": row["created_at"], "updated_at": row["updated_at"],
+            "prs": [], "client_ref": "ticket-7", "created_at": row["created_at"], "updated_at": row["updated_at"],
             "done": False, "outcome": None, "url": f"http://devhost:8800/?contact=local&thread={row['id']}"})
         self.assertNotIn("callback_url", job)
 
@@ -348,6 +348,46 @@ class JobApiTests(unittest.TestCase):
             _, got, _ = self.call("GET", f"/api/v1/jobs/{tid}")
             self.assertEqual((got["done"], got["outcome"], got["pr_number"]), (True, state, 4))
 
+    def test_a_follow_up_keeps_the_earlier_prs(self):
+        """The live case: series 0 merged PR #51, the follow-up stalled without one."""
+        _, job, _ = self.submit(callback_url="https://ancilla.lan/hook")
+        tid = job["id"]
+        url = "https://repo.example/yalt/lab/pulls/"
+        self.store.set_state(tid, "awaiting-ci", pr_number=51, pr_url=url + "51")
+        _, got, _ = self.call("GET", f"/api/v1/jobs/{tid}")
+        self.assertEqual(got["prs"], [{"series": 0, "pr_number": 51, "pr_url": url + "51", "state": "open"}])
+        self.store.set_state(tid, "merged")
+        # Engine._start_follow_ups: a message on a merged job starts series 1.
+        self.store.set_state(tid, "queued", "follow-up requested", followups=1, pr_number=None, pr_url=None)
+        self.store.set_state(tid, "stalled", "the agent made no changes")
+        _, got, _ = self.call("GET", f"/api/v1/jobs/{tid}")
+        self.assertEqual((got["pr_number"], got["pr_url"]), (None, None))  # the current series has none
+        self.assertEqual(got["prs"], [{"series": 0, "pr_number": 51, "pr_url": url + "51", "state": "merged"}])
+        stalled = json.loads(self.store.callbacks(tid)[-1]["snapshot"])
+        self.assertEqual(jobs.view(stalled)["prs"], got["prs"])  # the callback carries the history too
+        # A retry opens PR #52, which is closed unmerged; the next retry supersedes nothing more.
+        self.store.set_state(tid, "queued", "retry", followups=2)
+        self.store.set_state(tid, "awaiting-ci", pr_number=52, pr_url=url + "52")
+        self.store.set_state(tid, "stalled", "pull request #52 was closed unmerged", pr_closed=True)
+        self.store.set_state(tid, "queued", "retry", followups=3, pr_number=None, pr_url=None)
+        self.store.set_state(tid, "awaiting-ci", pr_number=53, pr_url="")
+        _, got, _ = self.call("GET", f"/api/v1/jobs/{tid}")
+        self.assertEqual(got["pr_number"], 53)
+        self.assertEqual([(p["series"], p["pr_number"], p["pr_url"], p["state"]) for p in got["prs"]],
+                         [(0, 51, url + "51", "merged"), (2, 52, url + "52", "closed"), (3, 53, None, "open")])
+
+    def test_superseding_a_stalled_pr_marks_it_closed(self):
+        tid, _ = self.store.create_job("ancilla", "", "local", "yalt/lab", "x")
+        self.store.set_state(tid, "awaiting-ci", pr_number=7, pr_url="u7")
+        self.store.set_state(tid, "stalled", "CI failed on pull request #7")
+        self.store.set_state(tid, "queued", "retry", followups=1, pr_number=None, pr_url=None)
+        self.assertEqual(self.store.pulls(tid), [{"series": 0, "pr_number": 7, "pr_url": "u7", "state": "closed"}])
+
+    def test_an_old_callback_snapshot_shows_its_own_pr(self):
+        row = {"id": "d-1", "contact": "local", "state": "merged", "followups": 1, "pr_number": 9, "pr_url": "u"}
+        self.assertEqual(jobs.view(row)["prs"], [{"series": 1, "pr_number": 9, "pr_url": "u", "state": "merged"}])
+        self.assertEqual(jobs.view({"id": "d-1", "state": "queued"})["prs"], [])
+
     def test_link_is_relative_without_public_url(self):
         row = {"id": "d-1", "contact": "local", "state": "queued"}
         self.assertEqual(jobs.view(row)["url"], "/?contact=local&thread=d-1")
@@ -365,6 +405,9 @@ class StoreMigrationTests(unittest.TestCase):
                        " created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL)")
             db.execute("INSERT INTO threads (id, kind, contact, repo, state, created_at, updated_at, version)"
                        " VALUES ('d-old', 'direct', 'local', 'o/r', 'merged', 't', 't', 1)")
+            db.execute("INSERT INTO threads (id, kind, contact, repo, state, followups, pr_number, pr_url,"
+                       " created_at, updated_at, version)"
+                       " VALUES ('d-pr', 'direct', 'local', 'o/r', 'awaiting-ci', 2, 5, 'u5', 't', 't', 2)")
             db.commit()
             db.close()
             store = Store(path)
@@ -373,7 +416,11 @@ class StoreMigrationTests(unittest.TestCase):
             tid, _ = store.create_job("ancilla", "r", "local", "o/r", "x")
             with self.assertRaises(sqlite3.IntegrityError):
                 store.create_direct("local", "o/r", "y", api_client="ancilla", client_ref="r")
+            self.assertEqual(store.pulls("d-pr"), [{"series": 2, "pr_number": 5, "pr_url": "u5", "state": "open"}])
+            self.assertEqual(store.pulls("d-old"), [])
+            store.set_state("d-pr", "merged")
             Store(path)  # reopening is a no-op
+            self.assertEqual(store.pulls("d-pr")[0]["state"], "merged")
 
 
 class EngineHeldTests(unittest.TestCase):

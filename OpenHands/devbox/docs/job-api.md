@@ -116,6 +116,10 @@ curl -sS http://devhost:8800/api/v1/jobs/d-3f2a9c1b7e04 -H "Authorization: Beare
   "repo_url": "https://gitea.example/yalt/agent-integration-lab",
   "pr_number": 12,
   "pr_url": "https://gitea.example/yalt/agent-integration-lab/pulls/12",
+  "prs": [
+    {"series": 0, "pr_number": 11, "pr_url": "https://gitea.example/yalt/agent-integration-lab/pulls/11", "state": "merged"},
+    {"series": 1, "pr_number": 12, "pr_url": "https://gitea.example/yalt/agent-integration-lab/pulls/12", "state": "open"}
+  ],
   "client_ref": "ancilla-task-42",
   "created_at": "2026-10-04T10:00:00+00:00",
   "updated_at": "2026-10-04T10:21:13+00:00",
@@ -126,6 +130,17 @@ curl -sS http://devhost:8800/api/v1/jobs/d-3f2a9c1b7e04 -H "Authorization: Beare
 ```
 
 `repo` is null until a `new_repo` job has created its repository. `url` opens the thread in the Messenger UI (after login).
+
+Each run of a job is a series: the first is series 0, and every follow-up message or retry that needs a fresh branch starts the next one.
+
+- `pr_number` and `pr_url` belong to the current series only. They go back to null when a follow-up starts and stay null until that series opens its own pull request. A series that stalls before opening one leaves them null.
+- `prs` lists every pull request the job has opened, oldest series first, so earlier PRs stay linkable after a follow-up. Each entry has `series`, `pr_number`, `pr_url` (null if Gitea gave no link), and `state`:
+  - `open`: not merged or closed yet, as far as Messenger knows.
+  - `merged`: merged into the integration branch.
+  - `closed`: closed unmerged, either on Gitea or because a retry replaced it with a new series. Messenger closes the replaced PR on Gitea on a best-effort basis.
+- A job on a repository it created itself pushes straight to main and opens no pull requests, so its `prs` stays empty.
+
+Jobs from before PR history was kept list only the PR they had at upgrade time.
 
 ### POST /api/v1/jobs/{id}/messages
 
@@ -219,7 +234,7 @@ To watch deliveries on the controller: `sqlite3 ~/.local/state/fleet-messenger/m
 
 ## Deploying
 
-1. Deploy as usual. On first start, the store adds the new thread columns and the `callbacks` table. No manual migration is needed.
+1. Deploy as usual. On first start, the store adds the new thread columns and the `callbacks` and `pulls` tables, and copies each thread's current PR into `pulls`. No manual migration is needed.
 2. Optionally set `public_url` in `messenger.json` so job links are absolute.
 3. Mint a client with `python3 -m messenger.apitoken` (see above) and hand its token and callback secret to the client's operator.
 4. Restart `fleet-messenger.service`. Every config change needs a restart.

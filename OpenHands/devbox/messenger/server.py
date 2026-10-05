@@ -353,6 +353,7 @@ class App:
         return self._json(404, {"error": "not found"})
 
     def _job(self, row):
+        row = {**row, "prs": self.store.pulls(row["id"])}
         return jobs.view(row, gitea_url=self.gitea_url, public_url=self.cfg.public_url)
 
     def _owned(self, client, job_id):

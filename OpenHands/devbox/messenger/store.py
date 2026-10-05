@@ -62,6 +62,13 @@ CREATE TABLE IF NOT EXISTS callbacks (
   next_at REAL NOT NULL, first_at REAL NOT NULL, last_error TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL, delivered_at TEXT);
 CREATE INDEX IF NOT EXISTS callbacks_due ON callbacks (status, next_at);
+-- Every pull request a thread has opened, one series each; threads.pr_* is only
+-- the current series' and is cleared when a follow-up starts. state: open,
+-- merged, or closed (unmerged, or superseded by a new series).
+CREATE TABLE IF NOT EXISTS pulls (
+  thread_id TEXT NOT NULL, series INTEGER NOT NULL, pr_number INTEGER NOT NULL,
+  pr_url TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'open',
+  PRIMARY KEY (thread_id, pr_number));
 """
 ATTEMPT_FIELDS = {"container", "endpoint", "key", "conversation", "starting_sha", "stage",
                   "commit_sha", "status", "detail", "finished_at", "runtime"}
@@ -83,6 +90,11 @@ MIGRATIONS = {
 INDEXES = """
 CREATE UNIQUE INDEX IF NOT EXISTS threads_client_ref ON threads (api_client, client_ref)
   WHERE api_client != '' AND client_ref != '';
+-- A database from before the pulls table: keep the current PR of each thread.
+INSERT OR IGNORE INTO pulls (thread_id, series, pr_number, pr_url, state)
+  SELECT id, followups, pr_number, COALESCE(pr_url, ''),
+         CASE WHEN state = 'merged' THEN 'merged' ELSE 'open' END
+  FROM threads WHERE pr_number IS NOT NULL;
 """
 
 
@@ -194,30 +206,63 @@ class Store:
         return self._rows(f"SELECT * FROM threads WHERE kind = 'direct' AND state IN ({marks})"
                           f" ORDER BY created_at, id", tuple(states))
 
-    def set_state(self, thread_id, state, reason="", held=False, **fields):
+    def set_state(self, thread_id, state, reason="", held=False, pr_closed=False, **fields):
         """Move a thread; *held* marks a queued thread waiting for room, and any
         other change clears it. A job thread that enters a callback state queues
         its callback in the same transaction, so a change is reported exactly
-        once and survives a restart."""
+        once and survives a restart.
+
+        The pulls history follows along: a new pr_number is recorded under the
+        current series, merging marks it merged, and *pr_closed* or clearing
+        pr_number (a new series) marks a still-open one closed."""
         unknown = set(fields) - THREAD_FIELDS
         if unknown:
             raise ValueError(f"unknown thread fields: {sorted(unknown)}")
         sets = ", ".join(f"{k} = ?" for k in fields)
         with closing(self._connect()) as db, db:
-            before = db.execute("SELECT state, callback_url FROM threads WHERE id = ?", (thread_id,)).fetchone()
+            before = db.execute("SELECT state, callback_url, pr_number FROM threads WHERE id = ?",
+                                (thread_id,)).fetchone()
             if not before:
                 raise KeyError(thread_id)
             v = self._bump(db)
             db.execute(f"UPDATE threads SET state = ?, reason = ?, held = ?, updated_at = ?, version = ?"
                        f"{', ' + sets if sets else ''} WHERE id = ?",
                        (state, reason, 1 if held else 0, now(), v, *fields.values(), thread_id))
+            self._track_pull(db, thread_id, state, before["pr_number"], pr_closed)
             if before["callback_url"] and state in CALLBACK_EVENTS and before["state"] != state:
                 row = dict(db.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone())
+                row["prs"] = self._pulls(db, thread_id)
                 at = time.time()
                 db.execute("INSERT INTO callbacks (event_id, thread_id, client, url, event, snapshot,"
                            " next_at, first_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            (f"{thread_id}.{v}", thread_id, row["api_client"], row["callback_url"],
                             CALLBACK_EVENTS[state], json.dumps(row), at, at, now()))
+
+    @staticmethod
+    def _track_pull(db, thread_id, state, old_number, closed):
+        after = db.execute("SELECT followups, pr_number, pr_url FROM threads WHERE id = ?", (thread_id,)).fetchone()
+        number = after["pr_number"]
+        if old_number is not None and old_number != number:
+            db.execute("UPDATE pulls SET state = 'closed' WHERE thread_id = ? AND pr_number = ? AND state = 'open'",
+                       (thread_id, old_number))
+        if number is None:
+            return
+        db.execute("INSERT INTO pulls (thread_id, series, pr_number, pr_url) VALUES (?, ?, ?, ?)"
+                   " ON CONFLICT (thread_id, pr_number) DO UPDATE SET pr_url = excluded.pr_url",
+                   (thread_id, after["followups"], number, after["pr_url"] or ""))
+        if state == "merged" or closed:
+            db.execute("UPDATE pulls SET state = ? WHERE thread_id = ? AND pr_number = ?",
+                       ("merged" if state == "merged" else "closed", thread_id, number))
+
+    @staticmethod
+    def _pulls(db, thread_id):
+        return [dict(r) for r in db.execute("SELECT series, pr_number, pr_url, state FROM pulls"
+                                            " WHERE thread_id = ? ORDER BY series, pr_number", (thread_id,))]
+
+    def pulls(self, thread_id):
+        """Every pull request the thread has opened, oldest series first."""
+        with closing(self._connect()) as db:
+            return self._pulls(db, thread_id)
 
     def set_plan(self, thread_id, series, beads, planner):
         with closing(self._connect()) as db, db:

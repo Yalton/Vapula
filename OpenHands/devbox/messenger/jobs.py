@@ -21,12 +21,26 @@ def thread_link(public_url, row):
             f"&thread={quote(row['id'], safe='')}")
 
 
+def prs(row):
+    """The job's PR history. A callback snapshot from before the pulls table has
+    no "prs"; it then shows just the PR it names."""
+    pulls = row.get("prs")
+    if pulls is None:
+        pulls = [] if row.get("pr_number") is None else [{
+            "series": row.get("followups") or 0, "pr_number": row["pr_number"], "pr_url": row.get("pr_url"),
+            "state": "merged" if row.get("state") == "merged" else "open"}]
+    return [{"series": p["series"], "pr_number": p["pr_number"], "pr_url": p.get("pr_url") or None,
+             "state": p["state"]} for p in pulls]
+
+
 def view(row, *, gitea_url="", public_url=""):
     """The job body: GET /api/v1/jobs/{id} and the callback's "job".
 
     done: no further progress without help. A merged or failed job is over; a
     stalled one waits for a message or a retry and becomes not-done again if
     it gets one. held: queued and waiting for room (usage gate, worker limit).
+    pr_number/pr_url: the current series' PR, null again once a follow-up
+    starts; prs: every PR the job has opened, from row["prs"] (Store.pulls).
     """
     state, repo = row["state"], row.get("repo") or ""
     return {
@@ -39,6 +53,7 @@ def view(row, *, gitea_url="", public_url=""):
         "repo_url": f"{gitea_url.rstrip('/')}/{repo}" if repo and gitea_url else None,
         "pr_number": row.get("pr_number"),
         "pr_url": row.get("pr_url"),
+        "prs": prs(row),
         "client_ref": row.get("client_ref") or None,
         "created_at": row.get("created_at"),
         "updated_at": row.get("updated_at"),
