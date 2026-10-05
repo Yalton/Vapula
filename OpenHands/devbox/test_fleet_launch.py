@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import isolation, launch
+from fleet.settings import ResolvedEngine
 
 
 class LaunchTests(unittest.TestCase):
@@ -104,6 +105,50 @@ class LaunchTests(unittest.TestCase):
             run.return_value.stdout = ""
             isolation.running_workers()
         self.assertIn("name=^fleet-worker-", run.call_args.args[0])
+
+
+
+    def test_an_engine_passes_its_model_and_local_endpoint(self):
+        worker = isolation.Worker("fleet-direct-0123456789abcdef", "http://e", "k", "c", isolation.OPENCODE)
+        engine = ResolvedEngine("opencode", "local", "qwen3-coder:30b", "http://mlbox:11434/v1")
+        with patch("fleet.opencode_worker.start", return_value=worker) as start:
+            launch.start("/w", "p", "local", settings={}, name=worker.container, engine=engine)
+        start.assert_called_once_with("/w", "p", name=worker.container, model="qwen3-coder:30b",
+                                      base_url="http://mlbox:11434/v1")
+
+    def test_a_frontier_engine_passes_only_its_model(self):
+        settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
+        claude = isolation.Worker("fleet-direct-0123456789abcdef", "docker:logs", "none", "c",
+                                  isolation.CLAUDE_CODE)
+        with patch("fleet.broker_client.register", return_value="tok"), \
+             patch("fleet.claude_worker.start", return_value=claude) as start:
+            launch.start("/w", "p", "claude", settings=settings, name=claude.container,
+                         engine=ResolvedEngine("claude-code", "claude", "sonnet"))
+        start.assert_called_once_with("/w", "p", name=claude.container, token="tok", model="sonnet")
+        codex = isolation.Worker(claude.container, "http://e", "k", "c", isolation.OPENCODE)
+        with patch("fleet.broker_client.register", return_value="tok"), \
+             patch("fleet.opencode_worker.start", return_value=codex) as start:
+            launch.start("/w", "p", "codex", settings=settings, name=codex.container,
+                         engine=ResolvedEngine("opencode", "codex", "gpt-6"))
+        start.assert_called_once_with("/w", "p", name=codex.container, provider="codex", token="tok",
+                                      model="gpt-6")
+
+    def test_an_engine_for_another_provider_is_refused_before_a_grant(self):
+        with patch("fleet.broker_client.register") as register, \
+             patch("fleet.claude_worker.start") as start, self.assertRaises(ValueError):
+            launch.start("/w", "p", "claude", settings={"broker_budget": 1, "broker_deadline_seconds": 1},
+                         name="fleet-direct-0123456789abcdef",
+                         engine=ResolvedEngine("opencode", "codex", "gpt-6"))
+        register.assert_not_called()
+        start.assert_not_called()
+
+    def test_launched_model_names_the_engine_or_the_default(self):
+        from fleet import claude_worker, opencode_worker
+        self.assertEqual(launch.launched_model("local"), opencode_worker.MODEL)
+        self.assertEqual(launch.launched_model("claude"), claude_worker.MODEL)
+        self.assertEqual(launch.launched_model("codex"), launch.CODEX_MODEL)
+        self.assertEqual(launch.launched_model("local", ResolvedEngine("opencode", "local", "m", "http://h/v1")),
+                         "m")
 
 
 if __name__ == "__main__":

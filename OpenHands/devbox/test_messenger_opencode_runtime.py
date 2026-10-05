@@ -367,5 +367,43 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                     runtime.close()
 
 
+class RuntimeModelTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.store = Store(Path(self.dir.name) / "messenger.db")
+        self.runtime = OpenCodeRuntime(self.store, model="default-model", base_url="http://127.0.0.1:1/v1")
+        self.addCleanup(self.runtime.close)
+
+    def test_launch_uses_the_given_model_and_endpoint(self):
+        worker = MagicMock(container="c", endpoint="http://e", password="pw")
+        worker.client.return_value.aclose = AsyncMock()
+        harness = MagicMock(session_id="ses_1")
+        harness.create_session = AsyncMock()
+        with patch("messenger.opencode_runtime.start_opencode_worker", AsyncMock(return_value=worker)) as start, \
+             patch("messenger.opencode_runtime.OpenCodeHarness", return_value=harness) as make:
+            self.runtime.launch("/w", "c", model="qwen3-coder:30b", base_url="http://mlbox:11434/v1")
+        fleet = json.loads(start.call_args.args[1])["provider"]["fleet"]
+        self.assertEqual(fleet["options"]["baseURL"], "http://mlbox:11434/v1")
+        self.assertIn("qwen3-coder:30b", fleet["models"])
+        self.assertEqual(make.call_args.kwargs["model"], "qwen3-coder:30b")
+
+    def test_a_turn_runs_the_model_its_attempt_recorded(self):
+        harness = MagicMock()
+        harness.resume_session = AsyncMock(return_value=False)
+        harness_client = MagicMock(aclose=AsyncMock())
+        attempt = {"container": "c", "endpoint": "http://e", "key": "k", "conversation": "ses_1",
+                   "thread_id": "t", "id": 1, "bead_seq": 0, "series": 0, "model": "qwen3-coder:30b"}
+        with patch("messenger.opencode_runtime.OpenCodeDockerWorker") as docker, \
+             patch("messenger.opencode_runtime.OpenCodeHarness", return_value=harness) as make:
+            docker.return_value.client.return_value = harness_client
+            with self.assertRaises(RuntimeError):  # the session vanished; the model was still chosen
+                self.runtime.start_turn(attempt, "go")
+            self.assertEqual(make.call_args.kwargs["model"], "qwen3-coder:30b")
+            with self.assertRaises(RuntimeError):
+                self.runtime.start_turn(dict(attempt, model=""), "go")
+            self.assertEqual(make.call_args.kwargs["model"], "default-model")
+
+
 if __name__ == "__main__":
     unittest.main()

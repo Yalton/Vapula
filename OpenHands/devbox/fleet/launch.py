@@ -11,9 +11,11 @@ import re
 import sys
 
 from fleet import broker_client, isolation, usage
+from fleet import settings as fleet_settings
 
 # ChatGPT-plan accounts reject the older *-codex models (probe, 2026-09-23).
-CODEX_MODEL = "gpt-5.6-terra"
+# The settings file now names each agent's model; this is the default it migrates.
+CODEX_MODEL = fleet_settings.CODEX_MODEL
 
 
 def writable_names(names):
@@ -29,8 +31,32 @@ def writable_names(names):
     return names
 
 
+def _engine_args(tier, engine):
+    """The model (and local endpoint) keyword arguments for one runtime; {} without an engine."""
+    if engine is None:
+        return {}
+    provider = tier if tier in usage.PROVIDERS else "local"
+    if engine.provider != provider:
+        raise ValueError(f"engine for {engine.provider} cannot launch {provider}")
+    if provider == "local":
+        return {"model": engine.model, "base_url": engine.endpoint}
+    return {"model": engine.model}
+
+
+def launched_model(tier, engine=None):
+    """The model a launch on *tier* runs: the engine's, else the runtime's env default."""
+    if engine is not None:
+        return engine.model
+    from fleet import claude_worker, opencode_worker
+    if tier == "claude":
+        return claude_worker.MODEL
+    if tier == "codex":
+        return CODEX_MODEL
+    return opencode_worker.MODEL
+
+
 def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=None,
-          claude_state=None, read_only=False, writable=()):
+          claude_state=None, read_only=False, writable=(), engine=None):
     """Launch one isolated worker; return it with its broker token ("" for local).
 
     Local (any non-subscription tier) and codex workers serve OpenCode
@@ -47,6 +73,10 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
     by the agent's own permission system (OpenCode permission rules; Claude
     Code's tool list and dontAsk mode), not just asked for in the prompt.
     Worker launches leave it off and run as before.
+
+    *engine*: the agent's fleet_settings.ResolvedEngine for this provider; its
+    model (and, for local, its endpoint) replace the runtime's env defaults.
+    None launches exactly as before.
     """
     if tier == "frontier":
         raise RuntimeError("tier:frontier must be resolved to a provider before launch")
@@ -54,6 +84,7 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
         raise ValueError("writable files only narrow a read-only launch")
     # Passed only when set, so worker launches call the runtimes exactly as before.
     limits = {"read_only": True, "writable": writable_names(writable)} if read_only else {}
+    models = _engine_args(tier, engine)
     # Imported per call: opencode_worker imports this module.
     from fleet import claude_worker, opencode_worker
     if tier not in usage.PROVIDERS:
@@ -61,7 +92,7 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
             on_worker(name)
         if on_launch:
             on_launch()
-        return opencode_worker.start(workdir, prompt, name=name, **limits), ""
+        return opencode_worker.start(workdir, prompt, name=name, **models, **limits), ""
     token = broker_client.register(name, tier, settings["broker_budget"],
                                    settings["broker_deadline_seconds"])
     try:
@@ -71,9 +102,10 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
             on_launch()
         if tier == "claude":
             extra = {"state": claude_state} if claude_state is not None else {}
-            worker = claude_worker.start(workdir, prompt, name=name, token=token, **extra, **limits)
+            worker = claude_worker.start(workdir, prompt, name=name, token=token, **extra, **models, **limits)
         else:
-            worker = opencode_worker.start(workdir, prompt, name=name, provider=tier, token=token, **limits)
+            worker = opencode_worker.start(workdir, prompt, name=name, provider=tier, token=token,
+                                           **models, **limits)
     except BaseException as exc:
         try:
             broker_client.revoke(name)

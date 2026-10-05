@@ -187,6 +187,16 @@ class LaunchTests(unittest.TestCase):
             worker_events.send_message(WORKER, "more")
 
 
+    def test_the_model_rides_in_the_environment(self):
+        _, envs = claude_worker.launch_args(WORKER.container, Path("/w"), "p", "tok", "sess", model="sonnet")
+        self.assertEqual(envs["FLEET_CLAUDE_MODEL"], "sonnet")
+        _, envs = claude_worker.launch_args(WORKER.container, Path("/w"), "p", "tok", "sess")
+        self.assertEqual(envs["FLEET_CLAUDE_MODEL"], claude_worker.MODEL)
+        with patch.object(isolation, "_run") as run:
+            claude_worker.start(".", "p", name=WORKER.container, token="tok", model="haiku")
+        self.assertEqual(run.call_args.kwargs["env"]["FLEET_CLAUDE_MODEL"], "haiku")
+
+
 class EventTests(unittest.TestCase):
     STREAM = logs(
         {"type": "system", "subtype": "init"},

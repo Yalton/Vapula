@@ -224,6 +224,12 @@ class SteeringTests(unittest.TestCase):
                          {"providerID": "fleet", "modelID": opencode_worker.MODEL})
 
 
+    def test_messenger_steers_with_the_attempt_model_when_given(self):
+        with patch.object(opencode_worker, "send_prompt") as send:
+            worker_events.send_message(WORKER, "use pytest", provider="local", model="qwen3-coder:30b")
+        self.assertEqual(send.call_args.args[2], {"providerID": "fleet", "modelID": "qwen3-coder:30b"})
+
+
 class ConfigTests(unittest.TestCase):
     def test_codex_config_routes_through_the_broker_with_the_grant(self):
         content, model = opencode_worker.config("codex", "tok")
@@ -276,6 +282,18 @@ class ConfigTests(unittest.TestCase):
             self.assertNotIn("ask", _actions(permission))
             for rule in ("read", "doom_loop", "external_directory"):
                 self.assertIn(rule, permission)  # a "*" rule replaces OpenCode's default ask
+
+    def test_local_config_takes_the_model_and_endpoint(self):
+        content, model = opencode_worker.config(model="qwen3-coder:30b", base_url="http://mlbox:11434/v1")
+        fleet = json.loads(content)["provider"]["fleet"]
+        self.assertEqual(fleet["options"], {"baseURL": "http://mlbox:11434/v1"})
+        self.assertIn("qwen3-coder:30b", fleet["models"])
+        self.assertEqual(model, {"providerID": "fleet", "modelID": "qwen3-coder:30b"})
+
+    def test_codex_config_takes_the_model(self):
+        content, model = opencode_worker.config("codex", "tok", model="gpt-6")
+        self.assertEqual(json.loads(content)["model"], "openai/gpt-6")
+        self.assertEqual(model, {"providerID": "openai", "modelID": "gpt-6"})
 
 
 def _actions(permission):

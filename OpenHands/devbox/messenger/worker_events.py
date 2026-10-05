@@ -27,15 +27,16 @@ def fetch_events(worker, since):
     return []
 
 
-def send_message(worker, text, *, provider="local"):
+def send_message(worker, text, *, provider="local", model=None):
     """Give a running worker the owner's message; raises if it was not accepted.
 
-    *provider* picks the model an OpenCode prompt names. Headless Claude Code
-    takes no input mid-turn: the engine queues its messages for a resumed turn.
+    *provider* picks the model an OpenCode prompt names; *model*, when given,
+    is the model the attempt launched with. Headless Claude Code takes no
+    input mid-turn: the engine queues its messages for a resumed turn.
     """
     if worker.runtime == isolation.OPENCODE:
         from fleet import opencode_worker
-        opencode_worker.send_prompt(worker, text, opencode_worker.prompt_model(provider),
+        opencode_worker.send_prompt(worker, text, opencode_worker.prompt_model(provider, model),
                                     timeout=REQUEST_TIMEOUT)
         return
     if worker.runtime == isolation.CLAUDE_CODE:

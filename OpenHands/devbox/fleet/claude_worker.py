@@ -84,14 +84,17 @@ def ensure_state_dir(path: Path) -> Path:
 
 def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str, *,
                 state: Path | None = None, resume: bool = False, read_only: bool = False,
-                writable: tuple[str, ...] = ()) -> tuple[list[str], dict[str, str]]:
-    """The docker argv and the environment values it forwards (`isolation.env_args`)."""
+                writable: tuple[str, ...] = (), model: str | None = None) -> tuple[list[str], dict[str, str]]:
+    """The docker argv and the environment values it forwards (`isolation.env_args`).
+
+    *model* is the agent's model from the settings; MODEL (the env default) otherwise.
+    """
     command = RESUME_COMMAND if resume else COMMAND
     if read_only:
         command = command.replace("--dangerously-skip-permissions", read_only_flags(writable))
     env = {
         **broker_client.worker_env("claude", token),
-        "FLEET_PROMPT": prompt, "FLEET_CLAUDE_MODEL": MODEL, "FLEET_SESSION": session,
+        "FLEET_PROMPT": prompt, "FLEET_CLAUDE_MODEL": model or MODEL, "FLEET_SESSION": session,
         # Nothing but model traffic, which the broker carries, leaves the worker.
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
     }
@@ -106,7 +109,7 @@ def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str
 
 def start(workspace: str | Path, prompt: str, *, name: str, token: str,
           state: Path | None = None, resume: str | None = None, read_only: bool = False,
-          writable: tuple[str, ...] = ()) -> isolation.Worker:
+          writable: tuple[str, ...] = (), model: str | None = None) -> isolation.Worker:
     """Start Claude Code on *prompt*; return once its container is running.
 
     *state* keeps Claude Code's session files in a controller-owned directory,
@@ -120,7 +123,7 @@ def start(workspace: str | Path, prompt: str, *, name: str, token: str,
     session = resume or str(uuid.uuid4())
     try:
         args, values = launch_args(name, checkout, prompt, token, session, state=state, resume=bool(resume),
-                                   read_only=read_only, writable=writable)
+                                   read_only=read_only, writable=writable, model=model)
         isolation._run(args, env=values, timeout=60)
     except subprocess.CalledProcessError as exc:
         # Keep docker's reply short; the grant is in the environment, not the argv.

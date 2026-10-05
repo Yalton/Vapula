@@ -63,24 +63,29 @@ class OpenCodeRuntime:
             future.cancel()
             raise
 
-    def _config(self) -> str:
+    def _config(self, model=None, base_url=None) -> str:
+        url = base_url or self.base_url
         return local_model_config(
-            self.model, self.base_url, context_tokens=131072, output_tokens=16384,
-            api_key="headroom-local" if "8787" in self.base_url else None,
+            model or self.model, url, context_tokens=131072, output_tokens=16384,
+            api_key="headroom-local" if "8787" in url else None,
         )
 
-    def launch(self, workspace: str, name: str) -> RuntimeWorker:
-        """Return only after health and session creation; prompt submission is separate."""
-        return self._call(self._launch(workspace, name), timeout=75)
+    def launch(self, workspace: str, name: str, *, model=None, base_url=None) -> RuntimeWorker:
+        """Return only after health and session creation; prompt submission is separate.
 
-    async def _launch(self, workspace: str, name: str) -> RuntimeWorker:
+        *model* and *base_url* are the agent's settings; this runtime's defaults otherwise.
+        """
+        return self._call(self._launch(workspace, name, model, base_url), timeout=75)
+
+    async def _launch(self, workspace: str, name: str, model=None, base_url=None) -> RuntimeWorker:
         worker = await start_opencode_worker(
-            workspace, self._config(), image=self.image, network=self.network, name=name,
+            workspace, self._config(model, base_url), image=self.image, network=self.network, name=name,
             health_timeout=45,
         )
         client = worker.client()
         try:
-            harness = OpenCodeHarness(client, provider="fleet", model=self.model, max_duration_seconds=1800)
+            harness = OpenCodeHarness(client, provider="fleet", model=model or self.model,
+                                      max_duration_seconds=1800)
             await harness.create_session()
             return RuntimeWorker(worker.container, worker.endpoint, worker.password, harness.session_id)
         except BaseException:
@@ -100,7 +105,9 @@ class OpenCodeRuntime:
             raise RuntimeError("OpenCode attempt already running")
         worker = OpenCodeDockerWorker(name, attempt["endpoint"], attempt["key"])
         client = worker.client()
-        harness = OpenCodeHarness(client, provider="fleet", model=self.model, max_duration_seconds=1800)
+        # The model the attempt launched with, so a settings change never reaches a running job.
+        harness = OpenCodeHarness(client, provider="fleet", model=attempt.get("model") or self.model,
+                                  max_duration_seconds=1800)
         if not await harness.resume_session(attempt["conversation"]):
             await client.aclose()
             raise RuntimeError("OpenCode session vanished before prompt submission")

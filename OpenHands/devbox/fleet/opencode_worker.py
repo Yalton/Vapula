@@ -66,7 +66,8 @@ def read_only_permission(writable: tuple[str, ...] = ()) -> dict:
 
 
 def config(provider: str = "local", token: str | None = None, *, read_only: bool = False,
-           writable: tuple[str, ...] = ()) -> tuple[str, dict]:
+           writable: tuple[str, ...] = (), model: str | None = None,
+           base_url: str | None = None) -> tuple[str, dict]:
     """OPENCODE_CONFIG_CONTENT and the prompt's model for one tier.
 
     Every agent gets headless_permission(), so nothing waits on an answer;
@@ -75,25 +76,29 @@ def config(provider: str = "local", token: str | None = None, *, read_only: bool
     Codex reaches the subscription only through the broker: the grant token is
     its API key, and the broker swaps in the real credential on the host. The
     title model is pinned to the same model, which the broker allows.
+
+    *model* and *base_url* (local only) come from the agent's settings; the
+    env defaults serve when they are not given.
     """
     if provider == "codex":
         if not token:
             raise ValueError("a codex worker needs a broker grant")
-        model = f"openai/{launch.CODEX_MODEL}"
+        name = f"openai/{model or launch.CODEX_MODEL}"
         content = json.dumps({
-            "model": model, "small_model": model,
+            "model": name, "small_model": name,
             "provider": {"openai": {"options": {"baseURL": f"{broker_client.BROKER_URL}/v1",
                                                 "apiKey": token}}},
             "permission": headless_permission(),
         })
-        return _limited(content, read_only, writable), prompt_model(provider)
+        return _limited(content, read_only, writable), prompt_model(provider, model)
     if provider in usage.PROVIDERS:
         raise ValueError(f"no OpenCode configuration for {provider}")
+    url = base_url or BASE_URL
     content = local_model_config(
-        MODEL, BASE_URL, context_tokens=131072, output_tokens=16384,
-        api_key="headroom-local" if "8787" in BASE_URL else None,
+        model or MODEL, url, context_tokens=131072, output_tokens=16384,
+        api_key="headroom-local" if "8787" in url else None,
     )
-    return _limited(content, read_only, writable), prompt_model(provider)
+    return _limited(content, read_only, writable), prompt_model(provider, model)
 
 
 def _limited(content: str, read_only: bool, writable: tuple[str, ...]) -> str:
@@ -102,19 +107,20 @@ def _limited(content: str, read_only: bool, writable: tuple[str, ...]) -> str:
     return json.dumps({**json.loads(content), "permission": read_only_permission(writable)})
 
 
-def prompt_model(provider: str = "local") -> dict:
+def prompt_model(provider: str = "local", model: str | None = None) -> dict:
     """The model a prompt to this tier's worker names; needs no grant."""
     if provider == "codex":
-        return {"providerID": "openai", "modelID": launch.CODEX_MODEL}
-    return {"providerID": "fleet", "modelID": MODEL}
+        return {"providerID": "openai", "modelID": model or launch.CODEX_MODEL}
+    return {"providerID": "fleet", "modelID": model or MODEL}
 
 
 def start(workspace: str | Path, prompt: str, *, name: str, provider: str = "local",
-          token: str | None = None, read_only: bool = False,
-          writable: tuple[str, ...] = ()) -> isolation.Worker:
+          token: str | None = None, read_only: bool = False, writable: tuple[str, ...] = (),
+          model: str | None = None, base_url: str | None = None) -> isolation.Worker:
     """Start the worker and submit *prompt*; return once OpenCode has accepted it."""
     return asyncio.run(_start(workspace, prompt, name,
-                              *config(provider, token, read_only=read_only, writable=writable)))
+                              *config(provider, token, read_only=read_only, writable=writable,
+                                      model=model, base_url=base_url)))
 
 
 async def _start(workspace, prompt, name, content, model):
