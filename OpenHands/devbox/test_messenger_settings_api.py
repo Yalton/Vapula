@@ -231,6 +231,36 @@ class ModelsAndContactsTests(SettingsApiCase):
                                                 "error": ""}))
         self.assertEqual(self.fetches, ["http://172.17.0.1:8787/v1"])
 
+    def test_models_come_from_each_local_providers_own_endpoint(self):
+        self.assertEqual(self.call("GET", "/api/models?provider=local")[0], 200)
+        status, body = self.call("GET", "/api/models?provider=local-small")
+        self.assertEqual((status, body["error"]), (200, ""))
+        self.assertEqual(self.fetches, ["http://172.17.0.1:8787/v1", "http://mlbox:8787/v1"])
+        self.call("GET", "/api/models?provider=local-small")
+        self.call("GET", "/api/models")
+        self.assertEqual(len(self.fetches), 2)  # each endpoint cached on its own
+
+    def test_a_down_small_server_reports_only_under_the_small_engine(self):
+        def fetch(endpoint):
+            self.fetches.append(endpoint)
+            if "mlbox" in endpoint:
+                raise OSError("connection refused")
+            return list(self.listing)
+        self.app.model_list = models.ModelList(fetch=fetch)
+        small = self.call("GET", "/api/models?provider=local-small")[1]
+        self.assertEqual(small["models"], [])
+        self.assertIn("connection refused", small["error"])
+        self.assertEqual(self.call("GET", "/api/models?provider=local")[1],
+                         {"models": ["qwen3-coder:30b", "nemotron-lightning:128k"], "error": ""})
+
+    def test_any_other_provider_is_refused(self):
+        for query in ("provider=claude", "provider=frontier", "provider=local-big", "provider=LOCAL",
+                      "provider=local&provider=local-small"):
+            with self.subTest(query=query):
+                self.assertEqual(self.call("GET", f"/api/models?{query}"),
+                                 (400, {"error": "provider must be local or local-small", "field": "provider"}))
+        self.assertEqual(self.fetches, [])
+
     def test_contacts_carry_handle_avatar_url_and_engine(self):
         forge = self.call("GET", "/api/contacts")[1][0]
         self.assertEqual((forge["handle"], forge["avatar"], forge["engine"]),

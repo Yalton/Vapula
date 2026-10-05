@@ -37,8 +37,8 @@ class Capacity:
         return self._cached, self._error
 
     def decide(self, contact):
-        if contact.tier == "local":
-            return "local", ""
+        if contact.tier in usage.LOCAL_TIERS:
+            return contact.tier, ""
         used, error = self._usage()
         if error:
             return None, error

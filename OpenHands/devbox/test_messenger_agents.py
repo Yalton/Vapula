@@ -18,9 +18,9 @@ from fleet import broker_client
 from fleet import settings as fleet_settings
 from fleet.settings import ResolvedEngine
 from messenger import __main__ as entry
-from messenger import agents, apitoken, config, server
+from messenger import agents, apitoken, config, server, tickets
 from messenger.store import Store
-from settings_fixture import sample, write_settings
+from settings_fixture import sample, with_pip, write_settings
 
 
 class LiveSettingsCase(unittest.TestCase):
@@ -64,6 +64,14 @@ class ContactTests(unittest.TestCase):
                          ("Forge", "forge", "local-3f9a1c0b2d4e.webp", ("direct", "tickets"), False))
         self.assertEqual(local.engine, "OpenCode · local · nemotron-lightning:128k")
 
+    def test_a_small_engine_agent_is_its_own_local_tier(self):
+        settings = fleet_settings.validate(with_pip())
+        pip = agents.contact(settings.agent("pip"))
+        self.assertEqual((pip.tier, pip.provider, pip.modes), ("local-small", None, ("tickets",)))
+        self.assertEqual(pip.engine, "OpenCode · local-small · nemotron-lightning:128k")
+        self.assertEqual(tickets.ticket_tiers(pip), {"local-small"})
+        self.assertEqual(tickets.ticket_tiers(agents.contact(settings.agent("local"))), {"local"})
+
 
 class LiveConfigTests(LiveSettingsCase):
     def setUp(self):
@@ -78,6 +86,12 @@ class LiveConfigTests(LiveSettingsCase):
         self.assertEqual(self.cfg.usage_threshold(), 70.0)
         self.assertEqual(self.cfg.repos, ("o/r",))
         self.assertTrue(config.check_password(self.cfg.password_scrypt, "pw"))
+
+    def test_a_small_agent_runs_on_the_small_endpoint(self):
+        self.write(with_pip)
+        self.assertEqual(self.cfg.engine_for("pip", "local-small"), ResolvedEngine(
+            "opencode", "local-small", "nemotron-lightning:128k", "http://mlbox:8787/v1"))
+        self.assertEqual(self.cfg.contact("pip").tier, "local-small")
 
     def test_a_saved_change_is_seen_on_the_next_read(self):
         self.write(lambda raw: (raw["agents"][0].update(name="Smith"),

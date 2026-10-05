@@ -17,8 +17,9 @@ from messenger.config import Contact
 def contact(agent) -> Contact:
     """The Contact the engine, capacity and ticket code already understand, for one agent."""
     provider = agent.engine.provider
-    if provider == "local":
-        tier, pinned = "local", None
+    if provider in fleet_settings.LOCAL_PROVIDERS:
+        # "local" or "local-small": no usage gate, and its own ticket threads.
+        tier, pinned = provider, None
     elif provider == "frontier":
         tier, pinned = "frontier", None
     else:

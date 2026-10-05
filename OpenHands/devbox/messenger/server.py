@@ -374,7 +374,12 @@ class App:
                      "X-Content-Type-Options": "nosniff"}, data
 
     def _models(self, payload=None, query=None):
-        return self._json(200, self.model_list.get(fleet_settings.current(self.settings_path).fleet.local_endpoint))
+        """The models one local engine's server lists: ?provider=local (the default) or local-small."""
+        values = (query or {}).get("provider") or ["local"]
+        if len(values) != 1 or values[0] not in fleet_settings.LOCAL_PROVIDERS:
+            return self._json(400, {"error": "provider must be local or local-small", "field": "provider"})
+        fleet = fleet_settings.current(self.settings_path).fleet
+        return self._json(200, self.model_list.get(fleet.endpoint(values[0])))
 
     def _direct_task(self, contact_id, payload, *, scope=None):
         """(repo, instruction) for a valid new direct task, else an error response.

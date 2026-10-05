@@ -19,7 +19,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from fleet import isolation, launch, project, recovery
+from fleet import isolation, launch, project, recovery, usage
 from messenger import naming, plan, tidy, worker_events
 from messenger.config import Contact
 from messenger.gitea import GiteaError
@@ -349,9 +349,9 @@ class Engine:
         self._launch(thread, provider)
 
     def beaded(self, thread):
-        """True for a direct task that is planned into beads: Local contacts only."""
+        """True for a direct task that is planned into beads: local contacts (either local engine) only."""
         contact = self.cfg.contact(thread["contact"])
-        return bool(self.beads and contact is not None and contact.tier == "local")
+        return bool(self.beads and contact is not None and contact.tier in usage.LOCAL_TIERS)
 
     def _settings(self, thread):
         """The repository's settings, with a created repository held to the defaults.
@@ -414,7 +414,7 @@ class Engine:
             clone, source = str(thread_repo), self._head(thread_repo)
             if previous and previous["bead_seq"] != n:
                 previous_failure = ""  # another bead's (or the planner's) outcome
-        use_opencode = provider == "local" and self.opencode_runtime is not None
+        use_opencode = provider in usage.LOCAL_TIERS and self.opencode_runtime is not None
         # The agent's engine from the fleet settings (None: the runtime defaults).
         resolved = self.cfg.engine_for(thread["contact"], provider)
         if resolved is not None:

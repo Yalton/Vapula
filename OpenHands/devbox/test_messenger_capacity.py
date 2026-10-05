@@ -23,6 +23,10 @@ class CapacityTests(unittest.TestCase):
         cap = capacity.Capacity(status=lambda: (_ for _ in ()).throw(AssertionError("no call")))
         self.assertEqual(cap.decide(contact("local")), ("local", ""))
 
+    def test_a_small_local_contact_needs_no_usage_and_keeps_its_provider(self):
+        cap = capacity.Capacity(status=lambda: (_ for _ in ()).throw(AssertionError("no call")))
+        self.assertEqual(cap.decide(contact("local-small")), ("local-small", ""))
+
     def test_pinned_provider_waits_instead_of_switching(self):
         cap = capacity.Capacity(status=lambda: {"claude": HIGH, "codex": LOW})
         provider, reason = cap.decide(contact("frontier", "claude"))
