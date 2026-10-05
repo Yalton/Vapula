@@ -55,7 +55,7 @@ tier for the small one.
     (`nemotron-lightning:128k`) switches to the local default model. Agents
     on any other model keep it.
   - Pip is added unless an active agent already holds `local-small` tickets.
-    If the handle `pip` is taken, use `pip-2`, `pip-3`, and so on.
+    If the handle `pip` is taken, use handle `pip_2`, `pip_3`, and so on (handles allow no hyphen), with ids `pip-2`, `pip-3`.
   - The upgraded file is written back (version + 1, atomic, `.last-good`
     refreshed) when `load(create=True)`; with `create=False` (the scanner)
     the upgrade happens in memory only, matching how migration behaves.
