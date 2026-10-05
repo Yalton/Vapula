@@ -262,5 +262,17 @@ class ModelListTests(unittest.TestCase):
         self.assertIsNone(urlopen.call_args.args[0].get_header("Authorization"))
 
 
+    def test_an_oversized_reply_is_a_failure_and_is_not_cached(self):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b"x" * (models.MAX_LISTING + 1)
+        with patch("urllib.request.urlopen", return_value=response):
+            listing = models.ModelList()
+            result = listing.get("http://h/v1")
+        self.assertEqual(result["models"], [])
+        self.assertIn("too large", result["error"])
+        response.__enter__.return_value.read.assert_called_with(models.MAX_LISTING + 1)
+        self.assertEqual(listing._cache, {})
+
+
 if __name__ == "__main__":
     unittest.main()

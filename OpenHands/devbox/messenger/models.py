@@ -6,6 +6,8 @@ import json
 import time
 import urllib.request
 
+MAX_LISTING = 1_000_000  # bytes; a model list is a few KB, anything bigger is a bad endpoint
+
 
 def fetch_models(endpoint, timeout=5):
     """Sorted unique model ids from GET {endpoint}/models; raises on any failure."""
@@ -13,7 +15,10 @@ def fetch_models(endpoint, timeout=5):
     if "8787" in endpoint:
         request.add_header("Authorization", "Bearer headroom-local")  # Headroom's local key
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        data = json.loads(response.read())
+        body = response.read(MAX_LISTING + 1)
+    if len(body) > MAX_LISTING:
+        raise ValueError("model list reply too large")
+    data = json.loads(body)
     items = data.get("data") if isinstance(data, dict) else None
     if not isinstance(items, list):
         raise ValueError("no model list in the reply")
