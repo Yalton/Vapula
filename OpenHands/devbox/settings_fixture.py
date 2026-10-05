@@ -1,0 +1,31 @@
+"""Test-only: a valid fleet settings document with today's four agents."""
+
+from __future__ import annotations
+
+import copy
+
+SAMPLE = {
+    "version": 1,
+    "agents": [
+        {"id": "local", "name": "Forge", "handle": "forge", "avatar": "local-3f9a1c0b2d4e.webp",
+         "engine": {"runtime": "opencode", "provider": "local", "model": "nemotron-lightning:128k"},
+         "modes": ["direct", "tickets"], "archived": False},
+        {"id": "claude", "name": "Clio", "handle": "clio", "avatar": "",
+         "engine": {"runtime": "claude-code", "provider": "claude", "model": "opus"},
+         "modes": ["direct"], "archived": False},
+        {"id": "codex", "name": "Vector", "handle": "vector", "avatar": "",
+         "engine": {"runtime": "opencode", "provider": "codex", "model": "gpt-5.6-terra"},
+         "modes": ["direct"], "archived": False},
+        {"id": "frontier", "name": "Nova", "handle": "nova", "avatar": "",
+         "engine": {"runtime": "auto", "provider": "frontier",
+                    "models": {"claude": "opus", "codex": "gpt-5.6-terra"}},
+         "modes": ["direct", "tickets"], "archived": False},
+    ],
+    "fleet": {"max_direct_workers": 2, "usage_threshold": 70,
+              "local_endpoint": "http://172.17.0.1:8787/v1"},
+}
+
+
+def sample():
+    """A fresh copy of SAMPLE to change freely."""
+    return copy.deepcopy(SAMPLE)
