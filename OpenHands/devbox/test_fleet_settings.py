@@ -170,5 +170,165 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(fleet_settings.ID.fullmatch(long), long)
 
 
+MESSENGER_JSON = {
+    "contacts": [
+        {"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["tickets", "direct"]},
+        {"id": "claude", "name": "Claude", "tier": "frontier", "provider": "claude", "modes": ["direct"]},
+        {"id": "frontier", "name": "Frontier", "tier": "frontier", "provider": None, "modes": ["tickets"]},
+    ],
+    "max_direct_workers": 3, "password_scrypt": "a:b", "repos": [],
+}
+
+
+class FileTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        root = Path(self.dir.name)
+        self.path = root / "fleet-settings.json"
+        self.ui = root / "ui"
+        (self.ui / "avatars").mkdir(parents=True)
+        for name in ("forge", "clio", "vector", "nova"):
+            (self.ui / "avatars" / f"{name}.webp").write_bytes(f"portrait-{name}".encode())
+        self.avatars = root / "avatars"
+        (root / "messenger.json").write_text(json.dumps(MESSENGER_JSON))
+        env = patch.dict(os.environ, {"FLEET_SETTINGS": str(self.path),
+                                      "FLEET_MESSENGER_CONFIG": str(root / "messenger.json"),
+                                      "FLEET_MESSENGER_UI": str(self.ui),
+                                      "FLEET_AVATARS_DIR": str(self.avatars)})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL", "FLEET_OPENCODE_BASE_URL"):
+            os.environ.pop(name, None)  # patch.dict restores them
+        # usage.THRESHOLD is read from FLEET_USAGE_THRESHOLD at import: pin it too.
+        threshold = patch.object(fleet_settings.usage, "THRESHOLD", 70.0)
+        threshold.start()
+        self.addCleanup(threshold.stop)
+        quiet = patch("sys.stderr")  # load() announces the file it creates
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        fleet_settings._cache.clear()
+        fleet_settings._errors.clear()
+
+    def test_migration_keeps_todays_agents_models_and_portraits(self):
+        settings = fleet_settings.validate(fleet_settings.migrate())
+        self.assertEqual(settings.version, 1)
+        self.assertEqual([(a.id, a.name, a.handle) for a in settings.agents],
+                         [("local", "Forge", "forge"), ("claude", "Clio", "clio"), ("frontier", "Nova", "nova")])
+        self.assertEqual(settings.engine_for(settings.agent("local")), fleet_settings.ResolvedEngine(
+            "opencode", "local", "nemotron-lightning:128k", "http://172.17.0.1:8787/v1"))
+        self.assertEqual(settings.agent("claude").engine.model, "opus")
+        self.assertEqual(dict(settings.agent("frontier").engine.models), {"claude": "opus", "codex": "gpt-5.6-terra"})
+        self.assertEqual(settings.agent("frontier").modes, ("tickets",))
+        self.assertEqual((settings.fleet.max_direct_workers, settings.fleet.usage_threshold), (3, 70))
+        forge = settings.agent("local").avatar
+        self.assertRegex(forge, r"^local-[0-9a-f]{12}\.webp$")
+        self.assertEqual((self.avatars / forge).read_bytes(), b"portrait-forge")
+        self.assertEqual((self.avatars / forge).stat().st_mode & 0o777, 0o644)
+
+    def test_migration_reads_model_env_and_defaults_without_messenger_json(self):
+        os.environ["FLEET_MESSENGER_CONFIG"] = str(Path(self.dir.name) / "missing.json")
+        os.environ["FLEET_OPENCODE_MODEL"] = "qwen3-coder:30b"
+        settings = fleet_settings.validate(fleet_settings.migrate(copy_avatars=False))
+        self.assertEqual([a.id for a in settings.agents], ["local", "claude", "codex", "frontier"])
+        self.assertEqual(settings.agent("local").engine.model, "qwen3-coder:30b")
+        self.assertEqual({a.avatar for a in settings.agents}, {""})
+        self.assertFalse(self.avatars.exists())
+
+    def test_migration_adds_a_ticket_agent_a_tier_would_otherwise_lose(self):
+        only_direct = dict(MESSENGER_JSON, contacts=[MESSENGER_JSON["contacts"][1]])
+        (Path(self.dir.name) / "messenger.json").write_text(json.dumps(only_direct))
+        settings = fleet_settings.validate(fleet_settings.migrate(copy_avatars=False))
+        self.assertEqual(settings.ticket_agent("local").id, "local")
+        self.assertEqual(settings.ticket_agent("frontier").id, "frontier")
+        self.assertEqual(settings.agent("local").modes, ("tickets",))
+
+    def test_load_creates_the_file_and_its_last_good_copy(self):
+        settings = fleet_settings.load()
+        self.assertEqual(json.loads(self.path.read_text()), settings.to_json())
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(json.loads(fleet_settings.last_good_path(self.path).read_text()), settings.to_json())
+        self.assertEqual(fleet_settings.load(), settings)
+
+    def test_load_without_create_writes_nothing(self):
+        settings = fleet_settings.load(create=False)
+        self.assertEqual(settings.agent("local").name, "Forge")
+        self.assertEqual(settings.agent("local").avatar, "")
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.avatars.exists())
+
+    def test_save_bumps_the_version_and_refuses_a_stale_one(self):
+        first = fleet_settings.load()
+        renamed = replace(first, agents=(replace(first.agents[0], name="Smith"),) + first.agents[1:])
+        saved = fleet_settings.save(renamed, first.version)
+        self.assertEqual((saved.version, saved.agents[0].name), (2, "Smith"))
+        self.assertEqual(fleet_settings.current(), saved)
+        with self.assertRaises(fleet_settings.SettingsConflict) as caught:
+            fleet_settings.save(renamed, first.version)
+        self.assertEqual(caught.exception.current_version, 2)
+
+    def test_save_validates_before_writing(self):
+        first = fleet_settings.load()
+        bad = replace(first, fleet=replace(first.fleet, max_direct_workers=99))
+        with self.assertRaises(fleet_settings.SettingsError):
+            fleet_settings.save(bad, first.version)
+        self.assertEqual(fleet_settings.load().version, 1)
+
+    def test_save_replaces_the_file_atomically_from_a_temp_in_the_same_directory(self):
+        first = fleet_settings.load()
+        real, moves = os.replace, []
+
+        def move(source, target):
+            moves.append((Path(source), Path(target)))
+            real(source, target)
+
+        with patch("fleet.settings.os.replace", side_effect=move):
+            fleet_settings.save(first, first.version)
+        self.assertEqual([target for _, target in moves], [self.path, fleet_settings.last_good_path(self.path)])
+        for source, target in moves:
+            self.assertEqual(source.parent, target.parent)
+            self.assertFalse(source.exists())
+        self.assertEqual([p.name for p in self.path.parent.iterdir() if p.name.startswith(".")], [])
+
+    def test_current_rereads_only_when_the_file_changes(self):
+        first = fleet_settings.current()
+        with patch("fleet.settings.load", wraps=fleet_settings.load) as load:
+            self.assertIs(fleet_settings.current(), first)
+            load.assert_not_called()
+            raw = first.to_json()
+            raw["agents"][0]["name"] = "Smith"
+            self.path.write_text(json.dumps(raw))
+            stat = self.path.stat()
+            os.utime(self.path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+            self.assertEqual(fleet_settings.current().agents[0].name, "Smith")
+            load.assert_called_once()
+
+    def test_a_broken_file_keeps_the_last_good_settings(self):
+        good = fleet_settings.current()
+        self.path.write_text("{not json")
+        with patch("sys.stderr"):
+            self.assertEqual(fleet_settings.current(), good)
+        self.assertIn("not valid JSON", fleet_settings.last_error())
+        fleet_settings._cache.clear()  # a fresh process: the last-good copy serves
+        with patch("sys.stderr"):
+            self.assertEqual(fleet_settings.current(), good)
+
+    def test_no_good_settings_at_all_raises(self):
+        self.path.write_text(json.dumps({"version": 1}))
+        with patch("sys.stderr"), self.assertRaises(fleet_settings.SettingsError):
+            fleet_settings.current()
+
+    def test_a_save_repairs_a_broken_file_that_kept_its_version(self):
+        good = fleet_settings.current()
+        raw = good.to_json()
+        raw["fleet"]["usage_threshold"] = 0
+        self.path.write_text(json.dumps(raw))
+        with patch("sys.stderr"):
+            served = fleet_settings.current()
+        self.assertEqual(served, good)
+        self.assertEqual(fleet_settings.save(served, served.version).version, 2)
+        self.assertEqual(fleet_settings.last_error(), "")
+
+
 if __name__ == "__main__":
     unittest.main()

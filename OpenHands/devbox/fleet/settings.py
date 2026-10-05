@@ -7,9 +7,17 @@ messenger.json, credentials with the broker.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
+import sys
+import threading
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
+
+from fleet import usage
 
 ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
 HANDLE = re.compile(r"[a-z0-9_]{1,24}")
@@ -293,3 +301,273 @@ def new_agent_id(handle, taken):
         if candidate not in taken:
             return candidate
         n += 1
+
+
+def default_path() -> Path:
+    return Path(os.environ.get("FLEET_SETTINGS") or Path.home() / ".config/agent-fleet/fleet-settings.json")
+
+
+def avatars_dir() -> Path:
+    return Path(os.environ.get("FLEET_AVATARS_DIR") or Path.home() / "agent-fleet/avatars")
+
+
+def messenger_config_path() -> Path:
+    return Path(os.environ.get("FLEET_MESSENGER_CONFIG") or Path.home() / ".config/agent-fleet/messenger.json")
+
+
+def ui_dir() -> Path:
+    return Path(os.environ.get("FLEET_MESSENGER_UI") or Path.home() / "agent-fleet/messenger-ui")
+
+
+def last_good_path(path) -> Path:
+    path = Path(path)
+    return path.with_name(path.name + ".last-good")
+
+
+def default_models():
+    """Today's models: the env values the runtimes read, else their defaults."""
+    return {"local": os.environ.get("FLEET_OPENCODE_MODEL") or DEFAULT_LOCAL_MODEL,
+            "claude": os.environ.get("FLEET_CLAUDE_MODEL") or DEFAULT_CLAUDE_MODEL,
+            "codex": CODEX_MODEL}
+
+
+def default_endpoint():
+    return os.environ.get("FLEET_OPENCODE_BASE_URL") or DEFAULT_ENDPOINT
+
+
+def avatar_name(agent_id, data, kind):
+    """<id>-<12 hex of sha256>.<kind>: a new picture gets a new name, which busts caches."""
+    return f"{agent_id}-{hashlib.sha256(data).hexdigest()[:12]}.{kind}"
+
+
+def _replace_atomically(path, write):
+    """Write through *write(handle)* into a temp file beside *path*, fsync, chmod 0644, os.replace."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "wb") as handle:
+            write(handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def write_avatar(directory, name, data):
+    """Store one portrait as *directory*/*name*, mode 0644, atomically."""
+    return _replace_atomically(Path(directory) / name, lambda handle: handle.write(data))
+
+
+def _write_json(path, data):
+    _replace_atomically(path, lambda handle: handle.write((json.dumps(data, indent=2) + "\n").encode()))
+
+
+def _contact_engine(contact, models):
+    if contact.get("tier") == "local":
+        return {"runtime": "opencode", "provider": "local", "model": models["local"]}
+    provider = contact.get("provider")
+    if provider == "claude":
+        return {"runtime": "claude-code", "provider": "claude", "model": models["claude"]}
+    if provider == "codex":
+        return {"runtime": "opencode", "provider": "codex", "model": models["codex"]}
+    return {"runtime": "auto", "provider": "frontier",
+            "models": {"claude": models["claude"], "codex": models["codex"]}}
+
+
+def _persona(agent_id, fallback_name):
+    if agent_id in PERSONAS:
+        return PERSONAS[agent_id]
+    handle = re.sub(r"[^a-z0-9_]", "_", str(agent_id).lower())[:24] or "agent"
+    return str(fallback_name or agent_id).strip()[:NAME_LIMIT], handle, ""
+
+
+def _portrait(agent_id, portrait, ui, avatars):
+    """Copy a bundled portrait from the UI build into the avatars directory; "" when it is missing."""
+    source = Path(ui or ui_dir()) / "avatars" / portrait
+    try:
+        data = source.read_bytes()
+    except OSError:
+        print(f"fleet settings: no portrait at {source}; {agent_id} shows its initial", file=sys.stderr)
+        return ""
+    name = avatar_name(agent_id, data, "webp")
+    write_avatar(avatars or avatars_dir(), name, data)
+    return name
+
+
+def migrate(messenger_config=None, *, ui=None, avatars=None, copy_avatars=True) -> dict:
+    """Today's fleet as a settings document (version 1).
+
+    messenger.json contacts (or today's four when it has none) with the
+    hard-coded personas, the env/default models, the worker limit and the
+    usage threshold. Every ticket tier keeps an agent, because the scanner
+    works local and frontier tickets today whatever the contacts say.
+    *copy_avatars* copies the bundled portraits from the UI build into the
+    avatars directory; without it every agent shows its initial.
+    """
+    try:
+        raw = json.loads(Path(messenger_config or messenger_config_path()).read_text())
+    except (OSError, ValueError):
+        raw = {}
+    raw = raw if isinstance(raw, dict) else {}
+    contacts = ([c for c in raw.get("contacts") or [] if isinstance(c, dict)]
+                or [dict(c) for c in DEFAULT_CONTACTS])
+    workers = raw.get("max_direct_workers", 2)
+    if not isinstance(workers, int) or isinstance(workers, bool):
+        workers = 2
+    models = default_models()
+    agents = []
+    for contact in contacts:
+        agent_id = contact.get("id")
+        name, handle, portrait = _persona(agent_id, contact.get("name"))
+        agents.append({"id": agent_id, "name": name, "handle": handle,
+                       "avatar": _portrait(agent_id, portrait, ui, avatars) if copy_avatars and portrait else "",
+                       "engine": _contact_engine(contact, models),
+                       "modes": list(contact.get("modes") or ["direct"]), "archived": False})
+    for provider in ("local", "frontier"):
+        if any(a["engine"]["provider"] == provider and "tickets" in a["modes"] for a in agents):
+            continue
+        same = next((a for a in agents if a["id"] == provider), None)
+        if same is not None:
+            if same["engine"]["provider"] == provider:
+                same["modes"].append("tickets")
+            continue
+        contact = next(c for c in DEFAULT_CONTACTS if c["id"] == provider)
+        name, handle, portrait = PERSONAS[provider]
+        agents.append({"id": provider, "name": name, "handle": handle,
+                       "avatar": _portrait(provider, portrait, ui, avatars) if copy_avatars else "",
+                       "engine": _contact_engine(contact, models), "modes": ["tickets"], "archived": False})
+    return {"version": 1, "agents": agents,
+            "fleet": {"max_direct_workers": min(max(workers, 1), 16),
+                      "usage_threshold": min(max(int(round(usage.THRESHOLD)), 1), 100),
+                      "local_endpoint": default_endpoint()}}
+
+
+def _read(path):
+    try:
+        raw = json.loads(Path(path).read_text())
+    except ValueError as exc:
+        raise SettingsError(f"not valid JSON ({exc})") from None
+    return validate(raw)
+
+
+def load(path=None, *, create=True) -> Settings:
+    """Read and validate the settings file.
+
+    A missing file is migrated from today's configuration. With *create* it
+    is written (with its last-good copy, and the portraits copied); without
+    it (the scanner, which never writes) the migration stays in memory.
+    """
+    path = Path(path or default_path())
+    if not path.exists():
+        settings = validate(migrate(copy_avatars=create))
+        if create:
+            _write_json(path, settings.to_json())
+            _write_json(last_good_path(path), settings.to_json())
+            print(f"fleet settings: created {path} from today's configuration", file=sys.stderr)
+        return settings
+    return _read(path)
+
+
+_save_lock = threading.Lock()
+_cache = {}  # path -> ((mtime_ns, size) or None, Settings)
+_errors = {}  # path -> the last load error, until a load succeeds
+
+
+def _stamp(path):
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
+def current(path=None, *, create=True) -> Settings:
+    """load(), re-read only when the file's mtime or size changes.
+
+    A failed re-read is logged once and the last good value keeps serving:
+    the one this process cached, else the last-good copy beside the file.
+    With neither, SettingsError.
+    """
+    path = Path(path or default_path())
+    stamp = _stamp(path)
+    cached = _cache.get(path)
+    if cached and stamp is not None and cached[0] == stamp:
+        return cached[1]
+    try:
+        settings = load(path, create=create)
+    except (OSError, SettingsError) as exc:
+        message = f"{path}: {exc}"
+        if _errors.get(path) != message:
+            print(f"fleet settings: {message}; keeping the last good settings", file=sys.stderr)
+        _errors[path] = message
+        if cached:
+            return cached[1]
+        try:
+            good = _read(last_good_path(path))
+        except (OSError, SettingsError):
+            raise SettingsError(message) from None
+        _cache[path] = (None, good)
+        return good
+    _errors.pop(path, None)
+    _cache[path] = (_stamp(path), settings)
+    return settings
+
+
+def last_error(path=None) -> str:
+    """Why the file at *path* is not being served as written; "" when it is."""
+    return _errors.get(Path(path or default_path()), "")
+
+
+def _disk_version(path):
+    """The version the file says it is: 0 when missing, the last-good copy's when unreadable."""
+    try:
+        raw = json.loads(path.read_text())
+        version = raw.get("version")
+        if isinstance(version, int) and not isinstance(version, bool):
+            return version
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        return int(json.loads(last_good_path(path).read_text())["version"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+
+
+def save(new, expected_version, path=None) -> Settings:
+    """Validate *new*, check the file is still *expected_version*, write it as expected_version + 1.
+
+    Messenger is the only writer; the lock and the version check together
+    keep two saves from silently overwriting each other.
+    """
+    path = Path(path or default_path())
+    data = new.to_json() if isinstance(new, Settings) else dict(new)
+    data["version"] = expected_version + 1
+    settings = validate(data)
+    with _save_lock:
+        found = _disk_version(path)
+        if found != expected_version:
+            raise SettingsConflict(found)
+        _write_json(path, settings.to_json())
+        _write_json(last_good_path(path), settings.to_json())
+        _cache[path] = (_stamp(path), settings)
+        _errors.pop(path, None)
+    return settings
+
+
+def agent(agent_id, path=None):
+    return current(path).agent(agent_id)
+
+
+def ticket_agent(provider, path=None):
+    return current(path).ticket_agent(provider)
+
+
+def engine_for(agent, provider=None, path=None):
+    return current(path).engine_for(agent, provider)

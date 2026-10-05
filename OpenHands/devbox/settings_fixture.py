@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import copy
+from pathlib import Path
+
+from fleet import settings as fleet_settings
 
 SAMPLE = {
     "version": 1,
@@ -29,3 +32,13 @@ SAMPLE = {
 def sample():
     """A fresh copy of SAMPLE to change freely."""
     return copy.deepcopy(SAMPLE)
+
+
+def write_settings(path, raw=None):
+    """Write *raw* (default: SAMPLE) as a fresh settings file at *path*, version 1; return the Settings."""
+    raw = sample() if raw is None else raw
+    path = Path(path)
+    path.unlink(missing_ok=True)
+    fleet_settings._cache.pop(path, None)
+    fleet_settings._errors.pop(path, None)
+    return fleet_settings.save(fleet_settings.validate(dict(raw, version=0)), 0, path)
