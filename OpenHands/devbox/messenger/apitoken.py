@@ -33,6 +33,8 @@ def main(argv=None, path=None) -> None:
     parser.add_argument("--may-create-repo", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--callback-host", action="append", default=None,
                         help="host or host:port callbacks may go to (repeatable; none: no callbacks)")
+    parser.add_argument("--max-open-jobs", type=int, default=None,
+                        help=f"jobs not yet done it may have at once (default {config.MAX_OPEN_JOBS})")
     parser.add_argument("--rotate-secret", action="store_true", help="also replace the callback signing secret")
     parser.add_argument("--revoke", action="store_true", help="remove the client and its token")
     args = parser.parse_args(argv)
@@ -55,7 +57,8 @@ def main(argv=None, path=None) -> None:
         entry = {"name": args.name}
         clients.append(entry)
     for key, value in (("contacts", args.contact), ("repos", args.repo),
-                       ("may_create_repo", args.may_create_repo), ("callback_hosts", args.callback_host)):
+                       ("may_create_repo", args.may_create_repo), ("callback_hosts", args.callback_host),
+                       ("max_open_jobs", args.max_open_jobs)):
         if value is not None:
             entry[key] = [v.lower() for v in value] if key == "callback_hosts" else value
     entry.setdefault("contacts", [])

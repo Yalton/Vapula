@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from fleet import view_registry
 from messenger import capacity, config, jobs, tickets
+from messenger.store import JobLimit
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
                  "pr_number", "pr_url", "followups", "repo_created", "planner", "bead_seq", "api_client",
@@ -31,6 +32,7 @@ PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction
 COOKIE = "fm_session"
 MAX_BODY = 65536
 KEEPALIVE_SECONDS = 5
+JOB_LIMIT_RETRY_SECONDS = 60  # a job takes minutes; sooner would only be refused again
 LIVE_STATES = {"starting", "planning", "running"}
 TICKET_REF = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
 
@@ -395,7 +397,13 @@ class App:
         if not isinstance(checked[1], str):
             return checked
         repo, instruction = checked
-        tid, created = self.store.create_job(client.name, ref, contact_id, repo, instruction, callback)
+        try:
+            tid, created = self.store.create_job(client.name, ref, contact_id, repo, instruction, callback,
+                                                 max_open=client.max_open_jobs)
+        except JobLimit as exc:
+            return self._json(429, {"error": f"this client already has {exc.open_jobs} jobs that are not done"
+                                             f" (max_open_jobs {exc.limit}); retry once one finishes"},
+                              {"Retry-After": str(JOB_LIMIT_RETRY_SECONDS)})
         if created:
             self.wake.set()
         return self._json(201 if created else 200, self._job(self.store.thread(tid)))

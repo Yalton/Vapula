@@ -19,7 +19,8 @@ Each client is an entry in `~/.config/agent-fleet/messenger.json` under `api_cli
       "contacts": ["local", "claude"],
       "repos": ["yalt/*", "fleet/agent-integration-lab"],
       "may_create_repo": false,
-      "callback_hosts": ["ancilla.lan", "hooks.lan:9000"]
+      "callback_hosts": ["ancilla.lan", "hooks.lan:9000"],
+      "max_open_jobs": 10
     }
   ]
 }
@@ -34,6 +35,7 @@ Each client is an entry in `~/.config/agent-fleet/messenger.json` under `api_cli
 | `repos` | `owner/name` globs (`fnmatch`, case-sensitive) the client may work in. |
 | `may_create_repo` | Whether `new_repo: true` is allowed. Default false. |
 | `callback_hosts` | Required for callbacks. A callback URL's host must be one of these: either a bare `host` (any port) or `host:port`. When empty, the client cannot use `callback_url`; this allowlist is the SSRF control. |
+| `max_open_jobs` | Optional positive integer, default 10. How many of the client's jobs may be not done (any state but `merged`, `stalled` or `failed`) at once. A POST past the cap gets 429. This bounds what a leaked or looping token can queue. |
 | `public_url` | Top-level and optional. The Messenger address used to build each job's `url`. Without it, `url` is a relative path. |
 
 Mint, rotate and revoke tokens with the CLI. Run it on the controller host from the controller directory:
@@ -43,6 +45,8 @@ cd ~/agent-fleet/controller
 # new client: needs --contact and --repo (or --may-create-repo)
 python3 -m messenger.apitoken ancilla --contact local --contact claude \
     --repo 'yalt/*' --callback-host ancilla.lan
+# change the open-job cap (kept across rotations like the other scopes)
+python3 -m messenger.apitoken ancilla --max-open-jobs 20
 # rotate the token (scopes are kept unless you pass new ones)
 python3 -m messenger.apitoken ancilla
 # rotate the callback secret as well
@@ -72,6 +76,7 @@ Errors are JSON `{"error": "..."}`:
 | 404 | Unknown route, a contact outside `contacts`, or a job that is not yours |
 | 400 | Invalid body |
 | 415 | POST without a JSON content type |
+| 429 | POST /api/v1/jobs when the client already has `max_open_jobs` jobs that are not done, with `Retry-After: 60` |
 
 ## Routes
 
@@ -98,6 +103,8 @@ curl -sS -X POST http://devhost:8800/api/v1/jobs \
 Validation is the same as the owner's New task form. Scope checks run before the Gitea write check, so a client cannot use the API to probe repositories outside its scope.
 
 The response is `201 Created` with the job body (below). A repeated `client_ref` gets `200 OK` instead.
+
+When the client already has `max_open_jobs` jobs that are not done, the response is `429 Too Many Requests` with `Retry-After: 60` and nothing is created. Stalled jobs count as done, so they do not hold a slot. A stalled or merged job that gets a follow-up message is open again and counts toward the cap. However, the cap never refuses a follow-up message itself. Resending a `client_ref` the client already used still returns that job with 200, even at the cap. The `client_ref` lookup, the count, and the insert run in one database write transaction, so concurrent submissions cannot exceed the cap.
 
 ### GET /api/v1/jobs/{id}
 

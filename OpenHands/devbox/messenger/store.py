@@ -98,6 +98,14 @@ INSERT OR IGNORE INTO pulls (thread_id, series, pr_number, pr_url, state)
 """
 
 
+class JobLimit(Exception):
+    """An API client already has as many open jobs as it may."""
+
+    def __init__(self, open_jobs, limit):
+        super().__init__(f"{open_jobs} open jobs, limit {limit}")
+        self.open_jobs, self.limit = open_jobs, limit
+
+
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -133,31 +141,40 @@ class Store:
             return [dict(r) for r in db.execute(sql, args).fetchall()]
 
     def create_direct(self, contact, repo, instruction, *, api_client="", client_ref="", callback_url=""):
-        tid = f"d-{secrets.token_hex(6)}"
         with closing(self._connect()) as db, db:
-            v, at = self._bump(db), now()
-            db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, api_client,"
-                       " client_ref, callback_url, created_at, updated_at, version)"
-                       " VALUES (?, 'direct', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
-                       (tid, contact, repo, instruction, api_client, client_ref, callback_url, at, at, v))
+            return self._insert_direct(db, contact, repo, instruction, api_client, client_ref, callback_url)
+
+    def _insert_direct(self, db, contact, repo, instruction, api_client, client_ref, callback_url):
+        tid = f"d-{secrets.token_hex(6)}"
+        v, at = self._bump(db), now()
+        db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, api_client,"
+                   " client_ref, callback_url, created_at, updated_at, version)"
+                   " VALUES (?, 'direct', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+                   (tid, contact, repo, instruction, api_client, client_ref, callback_url, at, at, v))
         return tid
 
-    def create_job(self, api_client, client_ref, contact, repo, instruction, callback_url=""):
+    def create_job(self, api_client, client_ref, contact, repo, instruction, callback_url="", max_open=None):
         """A direct thread for an API client: (id, True), or (existing id, False) when
-        the client already has a job under *client_ref*. Concurrent duplicates meet
-        the unique index, so exactly one is created."""
-        if client_ref:
-            existing = self.job_for(api_client, client_ref)
-            if existing is not None:
-                return existing["id"], False
-        try:
-            return self.create_direct(contact, repo, instruction, api_client=api_client,
-                                      client_ref=client_ref, callback_url=callback_url), True
-        except sqlite3.IntegrityError:
-            existing = self.job_for(api_client, client_ref) if client_ref else None
-            if existing is None:
-                raise
-            return existing["id"], False
+        the client already has a job under *client_ref*. Raises JobLimit when the
+        client already has *max_open* jobs that are not done.
+
+        One write transaction, taken before anything is read, holds the
+        client_ref lookup, the count and the insert, so neither a duplicate nor a
+        job past the cap can slip in between two concurrent submissions."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if client_ref:
+                existing = db.execute("SELECT id FROM threads WHERE api_client = ? AND client_ref = ?",
+                                      (api_client, client_ref)).fetchone()
+                if existing is not None:
+                    return existing["id"], False
+            if max_open is not None:
+                marks = ",".join("?" for _ in FINAL)
+                open_jobs = db.execute(f"SELECT COUNT(*) FROM threads WHERE kind = 'direct' AND api_client = ?"
+                                       f" AND state NOT IN ({marks})", (api_client, *sorted(FINAL))).fetchone()[0]
+                if open_jobs >= max_open:
+                    raise JobLimit(open_jobs, max_open)
+            return self._insert_direct(db, contact, repo, instruction, api_client, client_ref, callback_url), True
 
     def job_for(self, api_client, client_ref):
         rows = self._rows("SELECT * FROM threads WHERE api_client = ? AND client_ref = ?",

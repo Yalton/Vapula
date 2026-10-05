@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from fleet import broker_client
 from messenger import apitoken, config, jobs, server
 from messenger.config import ApiClient, Config, Contact
-from messenger.store import Store
+from messenger.store import JobLimit, Store
 
 TOKEN, OTHER_TOKEN = "vap_test-token-one", "vap_test-token-two"
 
@@ -30,7 +30,8 @@ def sha(token):
 def client(name="ancilla", token=TOKEN, **scope):
     return ApiClient(name, sha(token), tuple(scope.get("contacts", ("local",))),
                      tuple(scope.get("repos", ("yalt/*",))), scope.get("may_create_repo", False),
-                     tuple(scope.get("callback_hosts", ())), scope.get("callback_secret", "s" * 40))
+                     tuple(scope.get("callback_hosts", ())), scope.get("callback_secret", "s" * 40),
+                     scope.get("max_open_jobs", config.MAX_OPEN_JOBS))
 
 
 class ConfigTests(unittest.TestCase):
@@ -57,6 +58,9 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.public_url, "http://devhost:8800")
         found = cfg.api_client(TOKEN)
         self.assertEqual((found.name, found.contacts, found.may_create_repo), ("ancilla", ("local",), False))
+        self.assertEqual(found.max_open_jobs, config.MAX_OPEN_JOBS)
+        self.data["api_clients"][0]["max_open_jobs"] = 3
+        self.assertEqual(self.load().api_client(TOKEN).max_open_jobs, 3)
         for bad in ("", None, OTHER_TOKEN, TOKEN + "x", sha(TOKEN)):
             self.assertIsNone(cfg.api_client(bad))
 
@@ -70,6 +74,7 @@ class ConfigTests(unittest.TestCase):
         for bad in ({**good, "name": "Bad Name"}, {**good, "token_sha256": "abc"},
                     {**good, "contacts": ["nobody"]}, {**good, "repos": ["noslash"]},
                     {**good, "may_create_repo": "yes"}, {**good, "callback_hosts": ["http://x"]},
+                    {**good, "max_open_jobs": 0}, {**good, "max_open_jobs": True}, {**good, "max_open_jobs": "5"},
                     "not-an-object"):
             with self.subTest(bad=bad):
                 self.data["api_clients"] = [bad]
@@ -132,6 +137,18 @@ class ApiTokenCliTests(unittest.TestCase):
         cfg = config.load(self.path)
         self.assertIsNone(cfg.api_client(token))
         self.assertEqual(cfg.api_client(rotated).repos, ("yalt/*",))  # scopes kept
+
+    def test_max_open_jobs_is_set_kept_and_validated(self):
+        token = self.run_cli("ancilla", "--contact", "local", "--repo", "yalt/*").strip().splitlines()[-1]
+        self.assertEqual(config.load(self.path).api_client(token).max_open_jobs, config.MAX_OPEN_JOBS)
+        token = self.run_cli("ancilla", "--max-open-jobs", "3").strip().splitlines()[-1]
+        self.assertEqual(config.load(self.path).api_client(token).max_open_jobs, 3)
+        token = self.run_cli("ancilla").strip().splitlines()[-1]
+        self.assertEqual(config.load(self.path).api_client(token).max_open_jobs, 3)  # kept on rotation
+        before = self.path.read_text()
+        with self.assertRaises(SystemExit):
+            self.run_cli("ancilla", "--max-open-jobs", "0")
+        self.assertEqual(self.path.read_text(), before)
 
     def test_new_client_needs_scopes_and_bad_scopes_change_nothing(self):
         before = self.path.read_text()
@@ -253,11 +270,61 @@ class JobApiTests(unittest.TestCase):
         status2, fourth, _ = self.submit()
         self.assertNotEqual(third["id"], fourth["id"])  # no ref: no deduplication
 
+    def race(self, n, **kwargs):
+        """*n* concurrent create_job calls; returns their results (or JobLimit)."""
+        barrier, results = threading.Barrier(n), []
+
+        def submit():
+            barrier.wait()
+            try:
+                results.append(self.store.create_job("ancilla", kwargs.get("ref", ""), "local", "yalt/lab", "x",
+                                                     max_open=kwargs.get("max_open")))
+            except JobLimit as exc:
+                results.append(exc)
+        workers = [threading.Thread(target=submit) for _ in range(n)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        return results
+
     def test_store_dedupes_a_racing_duplicate(self):
-        tid, created = self.store.create_job("ancilla", "r", "local", "yalt/lab", "x")
-        with patch.object(self.store, "job_for", side_effect=[None, self.store.thread(tid)]):
-            again, created_again = self.store.create_job("ancilla", "r", "local", "yalt/lab", "x")
-        self.assertEqual((again, created, created_again), (tid, True, False))
+        results = self.race(8, ref="r")
+        self.assertEqual(sorted(created for _, created in results), [False] * 7 + [True])
+        self.assertEqual(len({tid for tid, _ in results}), 1)
+
+    def test_the_open_job_cap_holds_under_concurrent_submissions(self):
+        results = self.race(8, max_open=3)
+        made = [r for r in results if not isinstance(r, JobLimit)]
+        self.assertEqual(len(made), 3)
+        self.assertTrue(all(r.limit == 3 and r.open_jobs == 3 for r in results if isinstance(r, JobLimit)))
+
+    def test_a_client_past_max_open_jobs_gets_429(self):
+        self.cfg = Config(self.cfg.contacts, (), "x:y", 2,
+                          api_clients=(client(max_open_jobs=2), client("other", OTHER_TOKEN)))
+        self.app.cfg = self.cfg
+        self.store.create_direct("local", "yalt/lab", "the owner's own")  # not a client job: not counted
+        _, first, _ = self.submit(client_ref="a")
+        _, second, _ = self.submit(client_ref="b")
+        self.wake.clear()
+        status, body, headers = self.submit(client_ref="c")
+        self.assertEqual(status, 429)
+        self.assertIn("max_open_jobs 2", body["error"])
+        self.assertEqual(headers["Retry-After"], "60")
+        self.assertFalse(self.wake.is_set())
+        self.assertIsNone(self.store.job_for("ancilla", "c"))
+        status, again, _ = self.submit(client_ref="a")  # a resend is not a new job
+        self.assertEqual((status, again["id"]), (200, first["id"]))
+        status, _, _ = self.submit(token=OTHER_TOKEN)  # caps are per client
+        self.assertEqual(status, 201)
+        for done in ("merged", "stalled", "failed"):
+            with self.subTest(done=done):
+                self.store.set_state(first["id"], done)
+                status, third, _ = self.submit()
+                self.assertEqual(status, 201)
+                self.store.set_state(third["id"], "merged")
+        self.store.set_state(first["id"], "queued", "follow-up requested")  # a follow-up reopens it
+        self.assertEqual(self.submit()[0], 429)
 
     def test_scopes_are_enforced_before_the_gitea_write_check(self):
         cases = [({"contact": "codex"}, 404), ({"contact": "claude", "repo": "elsewhere/x"}, 403),
