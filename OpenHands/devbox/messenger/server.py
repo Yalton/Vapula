@@ -344,6 +344,7 @@ class App:
         routes = [
             ("POST", r"/api/v1/jobs", self._job_create),
             ("GET", r"/api/v1/jobs/([A-Za-z0-9_.-]+)", self._job_get),
+            ("POST", r"/api/v1/jobs/([A-Za-z0-9_.-]+)/messages", self._job_message),
         ]
         for verb, pattern, handler in routes:
             match = re.fullmatch(pattern, path)
@@ -403,6 +404,12 @@ class App:
         if row is None:
             return self._json(404, {"error": "no such job"})
         return self._json(200, self._job(row))
+
+    def _job_message(self, client, job_id, payload=None):
+        """Steer the client's own job, exactly as the owner's message box does."""
+        if self._owned(client, job_id) is None:
+            return self._json(404, {"error": "no such job"})
+        return self._message(job_id, payload=payload)
 
     def _static(self, path):
         if self.ui_dir is None:

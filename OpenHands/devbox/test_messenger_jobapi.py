@@ -314,6 +314,24 @@ class JobApiTests(unittest.TestCase):
         status, _, _ = self.call("DELETE", f"/api/v1/jobs/{job['id']}")
         self.assertEqual(status, 404)
 
+    def test_a_client_steers_only_its_own_jobs(self):
+        _, job, _ = self.submit()
+        self.wake.clear()
+        status, body, _ = self.call("POST", f"/api/v1/jobs/{job['id']}/messages", {"text": "also update the docs"})
+        self.assertEqual((status, body), (202, {"ok": True, "result": "delivered"}))
+        self.engine.post_message.assert_called_once_with(job["id"], "also update the docs")
+        self.assertTrue(self.wake.is_set())
+        self.engine.post_message.side_effect = ValueError("message must be 1-8000 characters")
+        status, _, _ = self.call("POST", f"/api/v1/jobs/{job['id']}/messages", {"text": ""})
+        self.assertEqual(status, 400)
+        self.engine.post_message.reset_mock(side_effect=True)
+        owner = self.store.create_direct("local", "yalt/lab", "by hand")
+        for token, target in ((OTHER_TOKEN, job["id"]), (TOKEN, owner), (TOKEN, "d-missing"), (None, job["id"])):
+            with self.subTest(target=target, token=token):
+                status, _, _ = self.call("POST", f"/api/v1/jobs/{target}/messages", {"text": "hi"}, token=token)
+                self.assertEqual(status, 401 if token is None else 404)
+        self.engine.post_message.assert_not_called()
+
     def test_states_held_done_and_outcome(self):
         _, job, _ = self.submit(contact="claude")
         tid = job["id"]
