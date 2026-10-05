@@ -32,7 +32,7 @@ def main(argv=None, path=None) -> None:
     parser.add_argument("--repo", action="append", default=None, help="owner/name glob it may use (repeatable)")
     parser.add_argument("--may-create-repo", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--callback-host", action="append", default=None,
-                        help="host or host:port callbacks may go to (repeatable; none: any host)")
+                        help="host or host:port callbacks may go to (repeatable; none: no callbacks)")
     parser.add_argument("--rotate-secret", action="store_true", help="also replace the callback signing secret")
     parser.add_argument("--revoke", action="store_true", help="remove the client and its token")
     args = parser.parse_args(argv)

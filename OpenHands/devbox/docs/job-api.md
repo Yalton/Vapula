@@ -33,7 +33,7 @@ Each client is an entry in `~/.config/agent-fleet/messenger.json` under `api_cli
 | `contacts` | Contact ids the client may submit to. Any other contact reads as 404. |
 | `repos` | `owner/name` globs (`fnmatch`, case-sensitive) the client may work in. |
 | `may_create_repo` | Whether `new_repo: true` is allowed. Default false. |
-| `callback_hosts` | Optional. When set, a callback URL's host must be one of these: either a bare `host` (any port) or `host:port`. When empty, any http(s) host is allowed. Set it: it is the SSRF control. |
+| `callback_hosts` | Required for callbacks. A callback URL's host must be one of these: either a bare `host` (any port) or `host:port`. When empty, the client cannot use `callback_url`; this allowlist is the SSRF control. |
 | `public_url` | Top-level and optional. The Messenger address used to build each job's `url`. Without it, `url` is a relative path. |
 
 Mint, rotate and revoke tokens with the CLI. Run it on the controller host from the controller directory:
@@ -93,7 +93,7 @@ curl -sS -X POST http://devhost:8800/api/v1/jobs \
 | `new_repo` | one of | `true` creates a repository under `new_repo_org`. Needs `may_create_repo`. |
 | `instruction` | yes | 1-8000 characters |
 | `client_ref` | no | Your own id, up to 200 printable characters. Resubmitting the same `client_ref` returns the existing job with 200 instead of 201, so a retried POST is safe. |
-| `callback_url` | no | An http(s) URL with no credentials, inside `callback_hosts` when that is set |
+| `callback_url` | no | An http(s) URL with no credentials, inside `callback_hosts` |
 
 Validation is the same as the owner's New task form. Scope checks run before the Gitea write check, so a client cannot use the API to probe repositories outside its scope.
 

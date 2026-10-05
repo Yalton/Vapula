@@ -48,7 +48,7 @@ class ApiClient:
     contacts: tuple[str, ...]
     repos: tuple[str, ...]  # owner/name globs
     may_create_repo: bool = False
-    callback_hosts: tuple[str, ...] = ()  # empty: any host; else host or host:port
+    callback_hosts: tuple[str, ...] = ()  # host or host:port; empty: no callbacks
     # Signs callbacks, so it is kept as is (messenger.json is 0600); never in a repr.
     callback_secret: str = field(default="", repr=False)
 
@@ -67,7 +67,7 @@ class ApiClient:
         if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
             return False
         if not self.callback_hosts:
-            return True
+            return False  # an allowlist is the SSRF control, so none means no callbacks
         host = parts.hostname.lower()
         return host in self.callback_hosts or (port is not None and f"{host}:{port}" in self.callback_hosts)
 

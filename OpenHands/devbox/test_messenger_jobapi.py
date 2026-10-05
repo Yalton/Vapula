@@ -99,9 +99,9 @@ class ConfigTests(unittest.TestCase):
                     "http://user:pw@ancilla.lan/", "http:///nohost", "http://ancilla.lan:99999/", "ancilla.lan/x",
                     "https://ancilla.lan/a b", "https://ancilla.lan/\r\nX-Injected: 1"):
             self.assertFalse(c.may_call_back(bad), bad)
-        anywhere = client()
-        self.assertTrue(anywhere.may_call_back("http://10.0.0.5:8080/hook"))
-        self.assertFalse(anywhere.may_call_back("javascript:alert(1)"))
+        nowhere = client()  # no callback_hosts: no callbacks at all
+        self.assertFalse(nowhere.may_call_back("http://10.0.0.5:8080/hook"))
+        self.assertFalse(nowhere.may_call_back("http://172.17.0.1:8790/"))
 
 
 class ApiTokenCliTests(unittest.TestCase):

@@ -277,7 +277,7 @@ class ApiSecretTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, patch.object(broker_client, "SOCKET", Path(d) / "none.sock"):
             store = Store(Path(d) / "m.db")
             cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), (), "x:y", 2,
-                         api_clients=(client(callback_secret=""),))
+                         api_clients=(client(callback_secret="", callback_hosts=("h",)),))
             app = server.App(cfg, store, MagicMock(), wake=threading.Event(), ui_dir=None)
             body = {"contact": "local", "repo": "yalt/lab", "instruction": "x", "callback_url": "http://h/hook"}
             status, _, payload = app.handle("POST", "/api/v1/jobs", {"Content-Type": "application/json",
