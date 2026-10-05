@@ -71,7 +71,10 @@ Task from the owner:
 Break the task into as many small, ordered steps ("beads") as it needs. Do not split work
 arbitrarily. Each bead must be doable by a small coding model in one short session, must leave
 the project working, and must be checkable.
-Read the repository first. Do not change any project file. Never ask the owner a question.
+Read the repository first with the read, glob and grep tools. You are only planning: do not
+change any project file, do not run commands or tests, and do not start on the work. This session
+cannot edit project files or run a shell; the plan file is the only file you can write.
+Never ask the owner a question.
 
 Write the plan to `{plan_file}` at the repository root as JSON, then finish:
 {{"beads": [{{"title": "short title", "description": "what to build and where",

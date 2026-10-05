@@ -94,6 +94,16 @@ class PlanningTests(unittest.TestCase):
         self.assertIn(".fleet-plan.json", args[1])
         self.assertEqual(self.store.current_attempt(self.tid)["bead_seq"], 0)
 
+    def test_planner_launch_is_read_only_except_the_plan_file(self):
+        for frontier in ("claude", None):
+            with self.subTest(frontier=frontier):
+                self.cap.decide.side_effect = (lambda c, f=frontier: (f, "") if c.tier == "frontier"
+                                               else ("local", ""))
+                self.store.set_state(self.tid, "queued", "")
+                self.step()
+                kwargs = self.start.call_args.kwargs
+                self.assertEqual((kwargs["read_only"], kwargs["writable"]), (True, (".fleet-plan.json",)))
+
     def test_planner_falls_back_to_local_when_frontier_unavailable(self):
         self.cap.decide.side_effect = lambda c: (None, "over gate") if c.tier == "frontier" else ("local", "")
         self.step()
@@ -179,6 +189,48 @@ class PlanningTests(unittest.TestCase):
         self.assertIn("planner could not start: docker run failed", thread["reason"])
         self.assertEqual(self.store.attempt(1)["status"], "launch-failed")
 
+    def follow_up_series(self):
+        """Series 1 of the thread, after a first run, with the owner's follow-up pending."""
+        self.store.set_state(self.tid, "queued", "follow-up requested", followups=1)
+        self.store.add_message(self.tid, "thanks, now add a --help flag")
+
+    def assert_follow_up_fallback(self):
+        thread = self.store.thread(self.tid)
+        self.assertEqual((thread["state"], thread["planner"], thread["bead_seq"]), ("queued", "fallback", 1))
+        self.assertEqual(self.store.plan(self.tid, 0), [])
+        (bead,) = self.store.plan(self.tid, 1)
+        self.assertEqual(bead["title"], "thanks, now add a --help flag")
+        self.assertTrue(bead["description"].startswith("Follow-up from the owner"))
+        self.assertIn("thanks, now add a --help flag", bead["description"])
+        self.assertIn("for context only: Make a calculator with a CLI", bead["description"])
+        return thread
+
+    def test_follow_up_planner_without_plan_falls_back_to_the_follow_up(self):
+        self.follow_up_series()
+        self.step()  # queued -> planning
+        with patch.object(engine.Engine, "_worker_outcome", return_value="FINISHED"), \
+             patch("fleet.launch.stop_and_revoke"), patch("fleet.isolation.reclaim_candidate"), \
+             patch("messenger.worker_events.fetch_events", return_value=[]):
+            self.step()  # no plan file written
+        self.assertIn("the planner wrote no .fleet-plan.json", self.assert_follow_up_fallback()["reason"])
+        self.assertEqual(len(self.store.pending_messages(self.tid)), 1)  # still for the bead
+
+    def test_follow_up_planner_that_errors_falls_back_to_the_follow_up(self):
+        self.follow_up_series()
+        self.step()
+        with patch.object(engine.Engine, "_worker_outcome", return_value="ERROR"), \
+             patch("fleet.launch.stop_and_revoke"), patch("fleet.isolation.reclaim_candidate"), \
+             patch("messenger.worker_events.fetch_events", return_value=[]):
+            self.step()
+        self.assertIn("planner ended ERROR", self.assert_follow_up_fallback()["reason"])
+
+    def test_follow_up_planner_launch_failure_falls_back_to_the_follow_up(self):
+        self.follow_up_series()
+        self.start.side_effect = RuntimeError("docker run failed")
+        with patch("fleet.launch.stop_and_revoke"):
+            self.step()
+        self.assertIn("planner could not start", self.assert_follow_up_fallback()["reason"])
+
     def test_mirror_failure_keeps_the_plan(self):
         self.mirror.ensure.side_effect = RuntimeError("bd init failed")
         self.step()
@@ -248,6 +300,8 @@ class PlanningTests(unittest.TestCase):
         self.eng.step(self.store.thread(tid))
         self.assertEqual(self.store.thread(tid)["state"], "running")
         self.assertNotIn(".fleet-plan.json", self.start.call_args.args[1])
+        self.assertNotIn("read_only", self.start.call_args.kwargs)  # workers launch as before
+        self.assertNotIn("writable", self.start.call_args.kwargs)
 
     def test_planning_is_off_unless_enabled(self):
         eng = engine.Engine(self.store, CFG, self.git, self.cap, workspace_root=self.root, token="T")

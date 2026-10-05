@@ -98,6 +98,36 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("--tmpfs", args)
         self.assertIn("--cap-drop", args)
 
+    def test_read_only_launch_has_only_reading_tools_and_the_named_file(self):
+        args, _ = claude_worker.launch_args(WORKER.container, Path("/w"), "plan", "tok", "sess",
+                                            read_only=True, writable=(".fleet-plan.json",))
+        command = args[-1]
+        self.assertNotIn("--dangerously-skip-permissions", command)
+        self.assertIn("--permission-mode dontAsk --tools Read,Glob,Grep,Write "
+                      "--allowedTools 'Read' 'Glob' 'Grep' 'Edit(//workspace/.fleet-plan.json)'", command)
+        for tool in ("Bash", "Edit,", "WebFetch", "Task"):
+            self.assertNotIn(tool, command.split("--tools ")[1].split(" ")[0])
+        self.assertIn('--session-id "$FLEET_SESSION"', command)
+        # Nothing writable: no Write tool at all.
+        bare, _ = claude_worker.launch_args(WORKER.container, Path("/w"), "p", "tok", "sess", read_only=True)
+        self.assertIn("--tools Read,Glob,Grep --allowedTools 'Read' 'Glob' 'Grep' --model", bare[-1])
+        resumed, _ = claude_worker.launch_args(WORKER.container, Path("/w"), "p", "tok", "sess",
+                                               state=Path("/s"), resume=True, read_only=True)
+        self.assertIn("--resume", resumed[-1])
+        self.assertIn("dontAsk", resumed[-1])
+
+    def test_worker_launch_keeps_skipping_permissions(self):
+        args, _ = claude_worker.launch_args(WORKER.container, Path("/w"), "fix it", "tok", "sess")
+        self.assertEqual(args[-1], claude_worker.COMMAND)
+        self.assertIn("--dangerously-skip-permissions", args[-1])
+        self.assertNotIn("dontAsk", args[-1])
+
+    def test_read_only_start_passes_the_limits_to_docker(self):
+        with patch.object(isolation, "_run") as run:
+            claude_worker.start(".", "plan", name=WORKER.container, token="tok", read_only=True,
+                                writable=(".fleet-plan.json",))
+        self.assertIn("Edit(//workspace/.fleet-plan.json)", run.call_args.args[0][-1])
+
     def test_resume_keeps_the_session_and_needs_a_state_directory(self):
         with patch.object(isolation, "_run") as run:
             worker = claude_worker.start(".", "more", name=WORKER.container, token="tok",

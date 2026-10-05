@@ -155,11 +155,22 @@ class ReadPlanTests(unittest.TestCase):
         self.assertIn("with tests", beads[0]["description"])
 
 
+    def test_follow_up_fallback_plan_is_the_follow_up_with_the_task_as_context(self):
+        (bead,) = plan.fallback_plan("Make a calculator\nwith tests", ["use argparse", "thanks"])
+        self.assertEqual(bead["title"], "thanks")
+        self.assertEqual(bead["description"], "Follow-up from the owner (newest last): use argparse | thanks. "
+                                              "Earlier task, already worked on, for context only: "
+                                              "Make a calculator with tests")
+        self.assertIn("change nothing", bead["acceptance"])
+        # Blank messages are no follow-up: the task itself is the bead.
+        self.assertEqual(plan.fallback_plan("Make a calculator", [" ", ""]), plan.fallback_plan("Make a calculator"))
+
 class PromptTests(unittest.TestCase):
     def test_planning_prompt(self):
         text = prompts.planning_prompt(repo="fleet/x", instruction="Make a calculator", follow_ups=[],
                                        existing_work=False)
-        for needle in (plan.PLAN_FILE, "as many small", "Do not change", "acceptance", "Never ask"):
+        for needle in (plan.PLAN_FILE, "as many small", "do not\nchange any project file", "acceptance",
+                       "Never ask", "do not run commands or tests", "cannot edit project files"):
             self.assertIn(needle, text)
         self.assertNotIn("1 to 8", text)
 

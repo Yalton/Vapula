@@ -98,8 +98,23 @@ def read_bead_note(workspace):
     return True, (_clean(why)[:500] if isinstance(why, str) else "")
 
 
-def fallback_plan(instruction):
+def fallback_plan(instruction, follow_ups=()):
+    """One bead for a series whose planner gave no plan.
+
+    A follow-up series (*follow_ups* given: the owner's messages, newest last)
+    is about those messages: the bead is built from them, and the original
+    instruction is only context, so the bead never redoes the first series' work.
+    """
+    acceptance = "The project's verification command passes and the task is done."
+    texts = [_clean(t) for t in follow_ups or () if _clean(t)]
+    if texts:
+        context = _clean(instruction or "")
+        description = ("Follow-up from the owner (newest last): " + " | ".join(texts) +
+                       (f". Earlier task, already worked on, for context only: {context}" if context else ""))
+        return [{"title": texts[-1][:80], "description": description[:2000],
+                 "acceptance": "What the follow-up asks for is done and the project's verification "
+                               "command passes; if it asks for nothing new, change nothing."}]
     lines = [line for line in (instruction or "").splitlines() if line.strip()] or ["The task"]
     return [{"title": _clean(lines[0])[:80] or "The task",
              "description": _clean(" ".join(lines))[:2000] or "The task",
-             "acceptance": "The project's verification command passes and the task is done."}]
+             "acceptance": acceptance}]

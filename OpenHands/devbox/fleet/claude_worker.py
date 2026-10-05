@@ -43,6 +43,25 @@ COMMAND = (
 # A follow-up turn continues the same session (Claude Code keeps its ID unless
 # --fork-session is given), so its transcript must outlive the first container.
 RESUME_COMMAND = COMMAND.replace('--session-id "$FLEET_SESSION"', '--resume "$FLEET_SESSION"')
+# A read-only worker (a planner): --tools leaves only the reading tools and
+# Write, so Bash, Edit, NotebookEdit, web and Task tools do not exist for it;
+# dontAsk denies every use not pre-approved, and --allowedTools approves Write
+# only for the named files, by absolute path inside the container. File-write
+# rules are spelled Edit(//abs/path) (they cover Write too); Write(...) path
+# rules never match. Checked against Claude Code 2.1.289 with a scripted fake
+# API: Write elsewhere, Edit and Bash were refused, the plan file was written.
+READ_TOOLS = ("Read", "Glob", "Grep")
+WORKSPACE = "/workspace"
+
+
+def read_only_flags(writable: tuple[str, ...] = ()) -> str:
+    """Claude Code flags replacing --dangerously-skip-permissions for a read-only worker."""
+    from fleet import launch
+    names = launch.writable_names(writable)
+    tools = READ_TOOLS + (("Write",) if names else ())
+    allowed = READ_TOOLS + tuple(f"Edit(/{WORKSPACE}/{name})" for name in names)
+    return ("--permission-mode dontAsk --tools " + ",".join(tools) +
+            " --allowedTools " + " ".join(f"'{rule}'" for rule in allowed))
 # Where a worker with a controller-owned state directory keeps CLAUDE_CONFIG_DIR.
 # /home stays an empty tmpfs; only this one extra directory is mounted.
 STATE_MOUNT = "/fleet-claude"
@@ -64,8 +83,12 @@ def ensure_state_dir(path: Path) -> Path:
 
 
 def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str, *,
-                state: Path | None = None, resume: bool = False) -> tuple[list[str], dict[str, str]]:
+                state: Path | None = None, resume: bool = False, read_only: bool = False,
+                writable: tuple[str, ...] = ()) -> tuple[list[str], dict[str, str]]:
     """The docker argv and the environment values it forwards (`isolation.env_args`)."""
+    command = RESUME_COMMAND if resume else COMMAND
+    if read_only:
+        command = command.replace("--dangerously-skip-permissions", read_only_flags(writable))
     env = {
         **broker_client.worker_env("claude", token),
         "FLEET_PROMPT": prompt, "FLEET_CLAUDE_MODEL": MODEL, "FLEET_SESSION": session,
@@ -77,13 +100,13 @@ def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str
         env["CLAUDE_CONFIG_DIR"] = STATE_MOUNT
         mount = ["--mount", f"type=bind,src={state},dst={STATE_MOUNT}"]
     return isolation._hardening_args(name, checkout, network=isolation.WORKER_NETWORK, detached=True) + [
-        *mount, *isolation.env_args(env), "--entrypoint", "/bin/sh", isolation.IMAGE, "-c",
-        RESUME_COMMAND if resume else COMMAND,
+        *mount, *isolation.env_args(env), "--entrypoint", "/bin/sh", isolation.IMAGE, "-c", command,
     ], env
 
 
 def start(workspace: str | Path, prompt: str, *, name: str, token: str,
-          state: Path | None = None, resume: str | None = None) -> isolation.Worker:
+          state: Path | None = None, resume: str | None = None, read_only: bool = False,
+          writable: tuple[str, ...] = ()) -> isolation.Worker:
     """Start Claude Code on *prompt*; return once its container is running.
 
     *state* keeps Claude Code's session files in a controller-owned directory,
@@ -96,7 +119,8 @@ def start(workspace: str | Path, prompt: str, *, name: str, token: str,
         raise ValueError("resuming a Claude Code session needs its state directory")
     session = resume or str(uuid.uuid4())
     try:
-        args, values = launch_args(name, checkout, prompt, token, session, state=state, resume=bool(resume))
+        args, values = launch_args(name, checkout, prompt, token, session, state=state, resume=bool(resume),
+                                   read_only=read_only, writable=writable)
         isolation._run(args, env=values, timeout=60)
     except subprocess.CalledProcessError as exc:
         # Keep docker's reply short; the grant is in the environment, not the argv.

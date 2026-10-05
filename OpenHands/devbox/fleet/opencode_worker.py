@@ -41,8 +41,34 @@ START_GRACE_SECONDS = 180
 REQUEST_TIMEOUT = 15
 
 
-def config(provider: str = "local", token: str | None = None) -> tuple[str, dict]:
+def read_only_permission(writable: tuple[str, ...] = ()) -> dict:
+    """OpenCode permission rules for a worker that may only read the checkout.
+
+    `edit` covers OpenCode's write, edit and patch tools; its patterns match
+    the path relative to OpenCode's worktree, and the last matching rule wins,
+    so the named files stay writable and nothing else is. The worktree is
+    /workspace only when git accepts the checkout; the controller owns it, so
+    git usually refuses (dubious ownership) and OpenCode falls back to "/",
+    making the path `workspace/<name>`. Both spellings are allowed.
+
+    Bash is denied outright rather than allowlisted: read, glob and grep cover
+    reading, and a shell allowlist still lets redirections and `find -exec`
+    write. Everything is denied, never `ask`: a headless server has no one to
+    answer, and a denial reaches the model as a tool error it can act on. That
+    includes doom_loop, which a model retrying a denied call would trip.
+    """
+    edit = {"*": "deny"}
+    for name in launch.writable_names(writable):
+        edit[name] = edit[f"workspace/{name}"] = "allow"
+    return {"edit": edit, "bash": "deny", "webfetch": "deny", "websearch": "deny",
+            "external_directory": "deny", "doom_loop": "deny"}
+
+
+def config(provider: str = "local", token: str | None = None, *, read_only: bool = False,
+           writable: tuple[str, ...] = ()) -> tuple[str, dict]:
     """OPENCODE_CONFIG_CONTENT and the prompt's model for one tier.
+
+    *read_only* adds read_only_permission(*writable*) for every agent.
 
     Codex reaches the subscription only through the broker: the grant token is
     its API key, and the broker swaps in the real credential on the host. The
@@ -57,14 +83,20 @@ def config(provider: str = "local", token: str | None = None) -> tuple[str, dict
             "provider": {"openai": {"options": {"baseURL": f"{broker_client.BROKER_URL}/v1",
                                                 "apiKey": token}}},
         })
-        return content, prompt_model(provider)
+        return _limited(content, read_only, writable), prompt_model(provider)
     if provider in usage.PROVIDERS:
         raise ValueError(f"no OpenCode configuration for {provider}")
     content = local_model_config(
         MODEL, BASE_URL, context_tokens=131072, output_tokens=16384,
         api_key="headroom-local" if "8787" in BASE_URL else None,
     )
-    return content, prompt_model(provider)
+    return _limited(content, read_only, writable), prompt_model(provider)
+
+
+def _limited(content: str, read_only: bool, writable: tuple[str, ...]) -> str:
+    if not read_only:
+        return content
+    return json.dumps({**json.loads(content), "permission": read_only_permission(writable)})
 
 
 def prompt_model(provider: str = "local") -> dict:
@@ -75,9 +107,11 @@ def prompt_model(provider: str = "local") -> dict:
 
 
 def start(workspace: str | Path, prompt: str, *, name: str, provider: str = "local",
-          token: str | None = None) -> isolation.Worker:
+          token: str | None = None, read_only: bool = False,
+          writable: tuple[str, ...] = ()) -> isolation.Worker:
     """Start the worker and submit *prompt*; return once OpenCode has accepted it."""
-    return asyncio.run(_start(workspace, prompt, name, *config(provider, token)))
+    return asyncio.run(_start(workspace, prompt, name,
+                              *config(provider, token, read_only=read_only, writable=writable)))
 
 
 async def _start(workspace, prompt, name, content, model):
