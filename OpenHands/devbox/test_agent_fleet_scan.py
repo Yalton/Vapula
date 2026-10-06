@@ -277,6 +277,7 @@ class DispatchTests(unittest.TestCase):
     def _bead(self, number):
         return {
             "id": f"fleet-{number}",
+            "labels": ["tier:local"],
             "metadata": {"repo": "o/r", "issue": number},
         }
 
@@ -879,7 +880,7 @@ class DirectPullTests(unittest.TestCase):
 
 class WorkerBaseTests(unittest.TestCase):
     def test_a_worker_is_launched_against_the_integration_branch(self):
-        bead = {"id": "fleet-1", "metadata": {"repo": "o/r", "issue": 1}}
+        bead = {"id": "fleet-1", "labels": ["tier:local"], "metadata": {"repo": "o/r", "issue": 1}}
         seen = {}
 
         def fake_spawn(repo, issue, bot, token, dry_run, base=None,
@@ -2269,7 +2270,7 @@ class OrphanWorkerTests(unittest.TestCase):
         self.assertEqual(events, [("name", self.NAME), "launch", "start"])
 
     def test_dispatch_persists_the_worker_name_on_the_bead(self):
-        bead = {"id": "fleet-1", "metadata": {"repo": "o/r", "issue": 1}}
+        bead = {"id": "fleet-1", "labels": ["tier:local"], "metadata": {"repo": "o/r", "issue": 1}}
         def fake_spawn(*args, on_worker=None, **kwargs):
             on_worker(self.NAME)
             return worker("conv-1"), "/w", "base"
@@ -3091,7 +3092,7 @@ class FleetSettingsTests(unittest.TestCase):
         reopen.assert_called_once_with("fleet-1")
         self.assertEqual(claim.call_count, 2)  # the retry runs, and bd now excludes the labelled bead
 
-    def test_an_unlabelled_bead_follows_a_repo_default_tier_that_has_an_agent(self):
+    def test_an_unlabelled_bead_launches_at_the_repo_default_tier_when_that_has_an_agent(self):
         self._without_local_ticket_agent()
         bead = {"id": "fleet-1", "labels": [], "metadata": {"repo": "o/r", "issue": 1}}
         settings = {"tier": "frontier", "integration_branch": "integration"}
@@ -3099,9 +3100,42 @@ class FleetSettingsTests(unittest.TestCase):
         count, _, set_labels, reopen, spawn = self._dispatch_claiming(bead, settings)
 
         self.assertEqual(count, 1)
-        spawn.assert_called_once()
-        set_labels.assert_not_called()
+        set_labels.assert_called_once_with("fleet-1", ["tier:frontier"])
         reopen.assert_not_called()
+        self.assertEqual(spawn.call_args.kwargs["tier"], "frontier")
+
+    def test_an_unreadable_config_hands_the_unlabelled_bead_back_unlabelled(self):
+        self._without_local_ticket_agent()
+        bead = {"id": "fleet-1", "labels": [], "metadata": {"repo": "o/r", "issue": 1}}
+        with patch.object(scan.beads, "ready_claim", return_value=bead) as claim, \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan, "project_settings", side_effect=RuntimeError("502")), \
+                patch.object(scan, "refuse_unmergeable_work"), \
+                patch.object(scan, "spawn") as spawn, patch("builtins.print"), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            count = scan.dispatch("token", "bot", max_spawn=2, dry_run=False, used=LOW_USAGE)
+        self.assertEqual(count, 0)
+        set_labels.assert_not_called()
+        reopen.assert_called_once_with("fleet-1")
+        spawn.assert_not_called()
+        self.assertEqual(claim.call_count, 1)  # the pass stops; no re-claim loop
+
+    def test_a_failed_label_write_reopens_the_bead_and_stops_the_pass(self):
+        self._without_local_ticket_agent()
+        bead = {"id": "fleet-1", "labels": [], "metadata": {"repo": "o/r", "issue": 1}}
+        with patch.object(scan.beads, "ready_claim", return_value=bead) as claim, \
+                patch.object(scan.beads, "set_labels", side_effect=RuntimeError("bd down")), \
+                patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan, "project_settings", return_value={"tier": "local"}), \
+                patch.object(scan, "refuse_unmergeable_work"), \
+                patch.object(scan, "spawn") as spawn, patch("builtins.print"), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            count = scan.dispatch("token", "bot", max_spawn=2, dry_run=False, used=LOW_USAGE)
+        self.assertEqual(count, 0)
+        reopen.assert_called_once_with("fleet-1")
+        spawn.assert_not_called()
+        self.assertEqual(claim.call_count, 1)
 
     def test_a_labelled_bead_is_not_resolved_again(self):
         self._without_local_ticket_agent()

@@ -73,10 +73,15 @@ def sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
             # A bead nobody has attempted cannot have been escalated, so a
             # differing label added late is adopted until its first attempt.
             desired_tier = declared or _canonical_bead_tier(known)
+            # Only an idle bead qualifies: a first run in flight has no attempt
+            # counter yet either.
             relabel = declared and declared != _canonical_bead_tier(known) \
-                and not _has_attempts(known)
+                and not _has_attempts(known) and known.get("status") == "open" \
+                and not known.get("assignee")
             if desired_tier and (not _has_tier(known) or _has_legacy_tier(known) or relabel):
-                beads.set_labels(known["id"], [desired_tier])
+                # Replace only the tier; agent-stuck and other labels stay.
+                kept = [l for l in known.get("labels") or [] if not str(l).startswith("tier:")]
+                beads.set_labels(known["id"], [*kept, desired_tier])
             continue
         ids[ref] = beads.create(
             issue["title"],

@@ -205,6 +205,8 @@ marks the ticket `agent-stuck`. While no active agent takes local-small tickets
 A `tier:*` label added to an issue after its bead was synced takes effect only
 while the bead has no attempts at any tier; once a worker has run it, the bead's
 tier belongs to escalation and later label changes are ignored.
+If an issue carries two tier labels, the first one Gitea lists wins. Removing a
+tier label does not revert the bead; it keeps the tier it has.
 
 | Tier | Runtime | Model path | Cost |
 |---|---|---|---|

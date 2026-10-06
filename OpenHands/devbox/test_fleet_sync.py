@@ -213,6 +213,27 @@ class TierLabelTests(unittest.TestCase):
 
         self.assertEqual(self.labelled, [])
 
+    def test_a_late_tier_label_keeps_the_beads_other_labels(self):
+        existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open",
+                                    "labels": ["agent-stuck", "tier:local"], "metadata": {}}}
+
+        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"])],
+                       lambda n: [], existing=existing)
+
+        self.assertEqual(self.labelled, [("bead-1", ["agent-stuck", "tier:local-small"])])
+
+    def test_a_bead_in_flight_is_not_relabelled_even_without_attempts(self):
+        for extra in ({"status": "in_progress"}, {"status": "open", "assignee": "fleet"}):
+            with self.subTest(extra=extra):
+                self.labelled.clear()
+                existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open", "labels": ["tier:local"],
+                                            "metadata": {}, **extra}}
+
+                sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"])],
+                               lambda n: [], existing=existing)
+
+                self.assertEqual(self.labelled, [])
+
 
 if __name__ == "__main__":
     unittest.main()

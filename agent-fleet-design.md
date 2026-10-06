@@ -130,6 +130,8 @@ says `"tier": "local-small"`. Unlabelled tickets start at `local`.
 A tier label added after the scanner first synced the ticket is adopted only
 while the bead has no `attempts_*` counters; after any attempt escalation owns
 the tier and the label is ignored.
+With two tier labels on one issue, the first one Gitea lists wins, and removing
+a tier label does not revert the bead.
 
 - **local-small**: OpenCode in a detached worker container, pointed at the
   Headroom proxy on devhost (`fleet.local_small_endpoint`) and Nemotron on mlbox.

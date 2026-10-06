@@ -1285,21 +1285,25 @@ def reconcile(token):
             print(f"could not reconcile {bead['id']} ({exc}); claim retained", file=sys.stderr)
 
 
-def unlabelled_tier_label(bead, blocked, token):
-    """The tier label an unlabelled *bead* resolves to, if *blocked* holds it.
+def has_tier_label(bead):
+    return any(str(l).startswith("tier:") for l in bead.get("labels") or [])
 
-    bd can only exclude by label, so a bead with none slips past every
-    exclusion and would launch on the runtime defaults. It resolves like sync
-    resolves a new ticket: the repo's `.fleet.json` tier, else local. Nothing is
-    read unless something is blocked, so the common scan costs no request.
-    """
-    if not blocked or any(str(l).startswith("tier:") for l in bead.get("labels") or []):
-        return None
+
+def resolved_tier_label(bead, token):
+    """The tier label an unlabelled *bead* resolves to: the repo's `.fleet.json`
+    tier, else local. Raises if the config cannot be read, so the caller can
+    retry next scan instead of pinning a guess onto the bead."""
+    repo = (bead.get("metadata") or {}).get("repo")
+    return f"tier:{project_settings(repo, token)['tier']}"
+
+
+def _held_tier(bead, blocked, token):
+    """Dry-run view of the hold: the unlabelled bead's resolved tier, if blocked."""
     try:
-        tier = project_settings((bead.get("metadata") or {}).get("repo"), token)["tier"]
-    except Exception:  # noqa: BLE001 - an unreadable config falls back to local
-        tier = "local"
-    return f"tier:{tier}" if f"tier:{tier}" in blocked else None
+        label = resolved_tier_label(bead, token)
+    except Exception:  # noqa: BLE001 - unreadable config: the live pass retries
+        return None
+    return label if label in blocked else None
 
 
 def dispatch(token, bot, max_spawn, dry_run, used=None):
@@ -1325,7 +1329,8 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         for bead in candidates:
             metadata = bead.get("metadata") or {}
             if (any(label in exclude for label in bead.get("labels") or [])
-                    or unlabelled_tier_label(bead, blocked, token)):
+                    or (blocked and not has_tier_label(bead)
+                        and _held_tier(bead, blocked, token))):
                 print(f"  {metadata.get('repo')}#{metadata.get('issue')}: held by capacity/policy gate")
             elif admitted < max_spawn:
                 print(f"  {metadata.get('repo')}#{metadata.get('issue')}: would spawn")
@@ -1366,16 +1371,23 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
             except Exception:  # noqa: BLE001 - a diagnostic must not break dispatch
                 pass
             break
-        held = unlabelled_tier_label(bead, blocked, token)
-        if held:
-            # Label it so bd excludes it from here on, then hand the claim back.
+        if not has_tier_label(bead):
+            # bd excludes by label only, and launch reads the tier from the
+            # label, so pin the resolved tier on the bead before deciding.
+            repo, number = bead["metadata"]["repo"], bead["metadata"]["issue"]
             try:
-                beads.set_labels(bead["id"], [*(bead.get("labels") or []), held])
-            finally:
+                resolved = resolved_tier_label(bead, token)
+                beads.set_labels(bead["id"], [*(bead.get("labels") or []), resolved])
+                bead["labels"] = [*(bead.get("labels") or []), resolved]
+            except Exception as exc:  # noqa: BLE001 - hand the claim back, retry next scan
                 beads.reopen(bead["id"])
-            print(f"  {bead['metadata']['repo']}#{bead['metadata']['issue']}: unlabelled, "
-                  f"resolves to {held}; left unclaimed")
-            continue
+                print(f"  {repo}#{number}: could not resolve its tier ({exc}); "
+                      "bead reopened", file=sys.stderr)
+                break
+            if resolved in blocked:
+                beads.reopen(bead["id"])
+                print(f"  {repo}#{number}: unlabelled, resolves to {resolved}; left unclaimed")
+                continue
         repo = bead["metadata"]["repo"]
         number = bead["metadata"]["issue"]
         try:
