@@ -225,6 +225,16 @@ class RealBdReopenTests(unittest.TestCase):
         # Another worker can take it again.
         self.assertEqual(beads.ready_claim(actor="next-worker")["id"], bead_id)
 
+    def test_close_finishes_a_bead_another_actor_claimed(self):
+        """The worker claims its mirror; the scanner closes it after merge.
+        bd >= 1.3 refuses a plain close when the assignee is not the actor."""
+        bead_id = beads.create("Work", body="b", external_ref="bead-o/r#t-2", metadata={})
+        self.assertEqual(beads.ready_claim(actor="local-fleet")["id"], bead_id)
+
+        beads.close(bead_id)
+
+        self.assertEqual(self._show(bead_id)["status"], "closed")
+
     def test_reopen_closed_makes_a_closed_claimed_bead_claimable_again(self):
         """A requeued mirror was closed while still assigned to the fleet.
         `bd reopen` alone keeps that assignee, and `bd ready --claim` skips
