@@ -83,9 +83,11 @@ export const api = {
     call<MessageResult>(`/api/threads/${id}/messages`, { method: "POST", body: JSON.stringify({ text }) }),
   retry: (id: string) => call(`/api/threads/${id}/retry`, { method: "POST", body: "{}" }),
   settings: () => call<{ settings: FleetSettings; version: number }>("/api/settings").then((reply) => reply.settings),
+  // warnings: models the credential broker would refuse; the save went through regardless.
   saveSettings: (settings: FleetSettings) =>
-    call<{ settings: FleetSettings; version: number }>("/api/settings",
-      { method: "PUT", body: JSON.stringify({ settings, version: settings.version }) }).then((reply) => reply.settings),
+    call<{ settings: FleetSettings; version: number; warnings?: { field: string; message: string }[] }>("/api/settings",
+      { method: "PUT", body: JSON.stringify({ settings, version: settings.version }) }).then((reply) => ({
+      settings: reply.settings, warnings: (reply.warnings ?? []).map((w) => w.message) })),
   // The server answers 204 with no body; call() reads that as {}.
   deleteAgent: (id: string) => call<Record<string, never>>(`/api/agents/${id}`, { method: "DELETE" }),
   models: (provider: LocalProvider = "local") => call<ModelsReply>(`/api/models?provider=${provider}`),

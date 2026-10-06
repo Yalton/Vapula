@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
 from fleet import view_registry
 from messenger import avatars, capacity, config, jobs, models, tickets
@@ -69,6 +70,33 @@ def request_limit(method, path):
     if method == "POST" and AVATAR_UPLOAD.fullmatch(urlsplit(path).path):
         return avatars.MAX_BODY
     return MAX_BODY
+
+
+# The claude CLI turns these aliases into a full model id before the broker sees the request.
+CLAUDE_ALIASES = ("opus", "sonnet", "haiku")
+
+
+def model_warnings(settings):
+    """One warning per configured Claude or Codex model the broker would refuse (403) at runtime.
+
+    Advisory only: the broker is deployed separately, so a save is never rejected for this.
+    """
+    found = []
+    for index, agent in enumerate(settings.agents):
+        engine = agent.engine
+        for provider in ("claude", "codex"):
+            if engine.runtime == "auto":
+                model, field = engine.model_for(provider), f"agents.{index}.engine.models.{provider}"
+            elif engine.provider == provider:
+                model, field = engine.model, f"agents.{index}.engine.model"
+            else:
+                continue
+            if model in CLAUDE_ALIASES and provider == "claude" or model.startswith(MODEL_PREFIXES[provider]):
+                continue
+            allowed = ", ".join(f"{prefix}*" for prefix in MODEL_PREFIXES[provider])
+            found.append({"field": field, "message": f"{agent.name}: the credential broker only allows "
+                                                     f"{provider} models matching {allowed}; {model!r} would be refused"})
+    return found
 
 
 def public_thread(row):
@@ -155,6 +183,24 @@ class App:
             if match and verb == method:
                 return handler(*match.groups(), payload=payload, query=query)
         return self._json(404, {"error": "not found"})
+
+    def precheck(self, method, path, headers):
+        """The refusal for a request that needs no body to be refused, else None.
+
+        serve() asks before it reads the avatar upload's larger body, so a caller
+        who is not logged in (or names no agent) cannot make the server read it.
+        """
+        url = urlsplit(path)
+        if method != "POST" or not AVATAR_UPLOAD.fullmatch(url.path):
+            return None
+        denied = self._csrf(headers)
+        if denied:
+            return denied
+        if not self.authed(headers):
+            return self._json(401, {"error": "login required"})
+        if fleet_settings.current(self.settings_path).agent(url.path.split("/")[3]) is None:
+            return self._json(404, {"error": "no such agent"})
+        return None
 
     def _csrf(self, headers, login=False):
         """Reject cross-site simple POSTs: JSON content type and same-origin."""
@@ -313,7 +359,8 @@ class App:
         if not isinstance(saved, fleet_settings.Settings):
             return saved
         self.wake.set()  # a queued task may now fit the new limits
-        return self._json(200, {"settings": saved.to_json(), "version": saved.version})
+        return self._json(200, {"settings": saved.to_json(), "version": saved.version,
+                                "warnings": model_warnings(saved)})
 
     def _delete_agent(self, agent_id, payload=None, query=None):
         current = fleet_settings.current(self.settings_path)
@@ -655,6 +702,10 @@ def serve(app, host, port):
             match = re.fullmatch(r"/api/threads/([A-Za-z0-9_.-]+)/stream", url.path)
             if method == "GET" and match:
                 return self._stream(match.group(1), url)
+            refused = app.precheck(method, self.path, dict(self.headers))
+            if refused:
+                self.close_connection = True  # the unread body must not be parsed as a request
+                return self._send(*refused)
             try:
                 body = self.rfile.read(body_length(self.headers, request_limit(method, self.path)) or 0)
             except RequestError as exc:

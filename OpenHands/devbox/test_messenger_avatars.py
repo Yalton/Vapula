@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import json
 import os
+import socket
 import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -123,6 +125,37 @@ class AvatarRouteTests(unittest.TestCase):
         self.assertEqual(self.path.read_text(), before)
         self.assertEqual(sorted(p.name for p in self.avatars.iterdir()), ["README", "local-3f9a1c0b2d4e.webp"])
         self.assertEqual(self.upload("nobody", png())[0], 404)
+
+    def request(self, path, headers, length=600_000):
+        """The status line of a raw POST that announces *length* bytes and sends none of them."""
+        if not hasattr(self, "port"):
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                self.port = probe.getsockname()[1]
+            threading.Thread(target=server.serve, args=(self.app, "127.0.0.1", self.port), daemon=True).start()
+        port = self.port
+        for _ in range(50):
+            try:
+                conn = socket.create_connection(("127.0.0.1", port), timeout=3)
+                break
+            except OSError:
+                time.sleep(0.1)
+        with conn:
+            lines = [f"POST {path} HTTP/1.1", f"Host: 127.0.0.1:{port}", f"Content-Length: {length}",
+                     *[f"{k}: {v}" for k, v in headers.items()], "", ""]
+            conn.sendall("\r\n".join(lines).encode())
+            return conn.recv(4096).split(b"\r\n", 1)[0].decode()
+
+    def test_the_body_is_not_read_before_the_request_is_authenticated(self):
+        # A read of the announced 600 KB would block on the missing body and time out.
+        json_type = {"Content-Type": "application/json"}
+        path = "/api/agents/local/avatar"
+        self.assertIn(" 401 ", self.request(path, json_type))
+        self.assertIn(" 401 ", self.request(path, {**json_type, "Cookie": "fm_session=forged"}))
+        self.assertIn(" 403 ", self.request(path, {**json_type, "Origin": "http://evil.example"}))
+        self.assertIn(" 415 ", self.request(path, {"Cookie": self.cookie}))
+        self.assertIn(" 404 ", self.request("/api/agents/nobody/avatar", {**json_type, "Cookie": self.cookie}))
+        self.assertIn(" 413 ", self.request(path, {**json_type, "Cookie": self.cookie}, length=10_000_000))
 
     def test_a_png_fallback_above_the_64_kb_body_cap_is_accepted_up_to_512_kb(self):
         big = png(pad=300 * 1024)

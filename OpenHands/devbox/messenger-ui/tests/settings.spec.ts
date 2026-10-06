@@ -52,6 +52,20 @@ test("rename an agent and the agent list follows", async ({ page }) => {
   await expect(nav(page).getByRole("button", { name: /Anvil Prime/ })).toBeVisible();
 });
 
+test("a model the broker would refuse saves with a warning that clears once fixed", async ({ page }) => {
+  await editAnvil(page);
+  await page.getByLabel("Engine").selectOption("claude-code/claude");
+  await page.getByLabel("Model", { exact: true }).fill("gpt-6");
+  await page.getByRole("button", { name: "Save agent" }).click();
+  await expect(page.getByRole("status")).toHaveText("Saved Anvil Prime");
+  await expect(page.getByTestId("warning")).toContainText("claude-opus-*");
+  await page.getByLabel("Engine").selectOption("opencode/local");
+  await page.getByLabel("Model", { exact: true }).fill("qwen3-coder:30b");
+  await page.getByRole("button", { name: "Save agent" }).click();
+  await expect(page.getByRole("status")).toHaveText("Saved Anvil Prime");
+  await expect(page.getByTestId("warning")).toHaveCount(0);
+});
+
 test("switching the engine prefills that provider's model", async ({ page }) => {
   await editAnvil(page);
   await page.getByLabel("Engine").selectOption("claude-code/claude");

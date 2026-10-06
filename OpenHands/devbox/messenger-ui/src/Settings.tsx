@@ -104,6 +104,7 @@ export function Settings({ onBack, onSaved, onAuthLost }:
   const [error, setError] = useState<FieldError | null>(null);
   const [conflict, setConflict] = useState(false);
   const [notice, setNotice] = useState("");
+  const [warnings, setWarnings] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
 
   const fail = (err: unknown) => {
@@ -129,10 +130,11 @@ export function Settings({ onBack, onSaved, onAuthLost }:
     api.models(listProvider).then((reply) => setModels((known) => ({ ...known, [listProvider]: reply }))).catch(() => {});
   }, [listProvider]);
 
-  const begin = () => { setBusy(true); setError(null); setNotice(""); };
+  const begin = () => { setBusy(true); setError(null); setNotice(""); setWarnings([]); };
 
-  const accept = (saved: FleetSettings, id: string | null, message: string) => {
-    setSettings(saved); setFleet(saved.fleet); setNotice(message);
+  const accept = ({ settings: saved, warnings: warned }: { settings: FleetSettings; warnings: string[] },
+                  id: string | null, message: string) => {
+    setSettings(saved); setFleet(saved.fleet); setNotice(message); setWarnings(warned);
     setDraft(id ? saved.agents.find((a) => a.id === id) ?? null : null);
     onSaved();
   };
@@ -142,10 +144,10 @@ export function Settings({ onBack, onSaved, onAuthLost }:
     begin();
     const exists = agent.id !== "" && settings.agents.some((a) => a.id === agent.id);
     const agents = exists ? settings.agents.map((a) => (a.id === agent.id ? agent : a)) : [...settings.agents, agent];
-    api.saveSettings({ ...settings, agents }).then((saved) => {
+    api.saveSettings({ ...settings, agents }).then((reply) => {
       // A new agent's id is the server's; it is the active agent with this handle.
-      const id = exists ? agent.id : saved.agents.find((a) => !a.archived && a.handle === agent.handle)?.id ?? null;
-      accept(saved, id, `Saved ${agent.name.trim()}`);
+      const id = exists ? agent.id : reply.settings.agents.find((a) => !a.archived && a.handle === agent.handle)?.id ?? null;
+      accept(reply, id, `Saved ${agent.name.trim()}`);
     }).catch(fail).finally(() => setBusy(false));
   };
 
@@ -153,7 +155,7 @@ export function Settings({ onBack, onSaved, onAuthLost }:
     if (!settings || !fleet) return;
     begin();
     api.saveSettings({ ...settings, fleet })
-      .then((saved) => accept(saved, draft?.id || null, "Saved fleet settings"))
+      .then((reply) => accept(reply, draft?.id || null, "Saved fleet settings"))
       .catch(fail).finally(() => setBusy(false));
   };
 
@@ -183,7 +185,7 @@ export function Settings({ onBack, onSaved, onAuthLost }:
     }).catch(fail).finally(() => setBusy(false));
   };
 
-  const select = (agent: AgentSettings) => { setDraft(agent); setPicture(""); setError(null); setNotice(""); };
+  const select = (agent: AgentSettings) => { setDraft(agent); setPicture(""); setError(null); setNotice(""); setWarnings([]); };
 
   if (!settings || !fleet) {
     return <main className="flex h-full items-center justify-center bg-[#0c1221] text-sm text-slate-400">
@@ -220,7 +222,7 @@ export function Settings({ onBack, onSaved, onAuthLost }:
       <h1 className="text-lg font-semibold tracking-tight text-white">Fleet settings</h1>
       <div role="tablist" aria-label="Settings sections" className="ml-auto flex gap-1 rounded-xl bg-white/5 p-1">
         {(["agents", "fleet"] as const).map((name) =>
-          <button key={name} role="tab" aria-selected={tab === name} onClick={() => { setTab(name); setError(null); setNotice(""); }}
+          <button key={name} role="tab" aria-selected={tab === name} onClick={() => { setTab(name); setError(null); setNotice(""); setWarnings([]); }}
             className={`rounded-lg px-3 py-1.5 text-xs font-medium ${tab === name ? "bg-violet-400 text-slate-950" : "text-slate-300 hover:bg-white/5"}`}>
             {name === "agents" ? "Agents" : "Fleet"}</button>)}
       </div>
@@ -231,6 +233,7 @@ export function Settings({ onBack, onSaved, onAuthLost }:
     </div>}
     {error && !placed && <div role="alert" className="border-b border-rose-300/20 bg-rose-300/10 px-5 py-3 text-sm text-rose-200">{error.message}</div>}
     {notice && <p role="status" className="px-5 pt-3 text-sm text-emerald-300">{notice}</p>}
+    {warnings.map((w) => <p key={w} data-testid="warning" className="px-5 pt-1 text-sm text-amber-300">{w}</p>)}
     {tab === "agents" ? <div className="grid grid-cols-1 gap-5 p-5 lg:grid-cols-[18rem_minmax(0,1fr)]">
       <section aria-label="Agent list" className="space-y-1.5">
         {active.map(card)}

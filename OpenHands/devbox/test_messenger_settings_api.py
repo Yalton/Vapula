@@ -87,6 +87,21 @@ class ReadAndSaveTests(SettingsApiCase):
         contacts = self.call("GET", "/api/contacts")[1]
         self.assertEqual(contacts[0]["name"], "Smith")
 
+    def test_a_model_the_broker_would_refuse_saves_with_a_warning(self):
+        raw = self.settings()
+        self.assertEqual(self.put(raw)[1]["warnings"], [])  # the shipped models, aliases included, are fine
+        raw = self.settings()
+        raw["agents"][2]["engine"]["model"] = "gpt-6"
+        raw["agents"][3]["engine"]["models"] = {"claude": "claude-opus-9", "codex": "o3"}
+        raw["agents"][0]["engine"]["model"] = "anything-local"  # the broker never sees local models
+        status, body = self.put(raw)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["settings"]["agents"][2]["engine"]["model"], "gpt-6")  # saved regardless
+        self.assertEqual([w["field"] for w in body["warnings"]],
+                         ["agents.2.engine.model", "agents.3.engine.models.codex"])
+        self.assertIn("gpt-6", body["warnings"][0]["message"])
+        self.assertIn("gpt-5", body["warnings"][0]["message"])
+
     def test_a_stale_version_gets_409_with_the_current_version(self):
         raw = self.settings()
         self.put(raw)
