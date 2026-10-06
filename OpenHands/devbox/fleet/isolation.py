@@ -35,6 +35,14 @@ STALE_VERIFIER_SECONDS = 3600
 # traffic disabled, so no worker can reach another worker's server.
 WORKER_NETWORK = os.environ.get("FLEET_WORKER_NETWORK", "fleet-workers")
 
+# The shared fleet-skills checkout (settings.skills_dir) is mounted read-only.
+# Never beneath ~/.claude: Docker would create that directory root-owned inside
+# the tmpfs home, where Claude Code must write. Claude Code instead loads
+# .claude/skills from a directory given to --add-dir; OpenCode reads
+# ~/.agents/skills, whose parent nothing writes.
+SKILLS_ADD_DIR = "/fleet-skills"
+CLAUDE_SKILLS_MOUNT = SKILLS_ADD_DIR + "/.claude/skills"
+OPENCODE_SKILLS_MOUNT = "/home/openhands/.agents/skills"
 
 # A worker's runtime decides how its status is read. All run in the same
 # hardened container under the same name prefix, so stop and reap are shared.
@@ -153,6 +161,20 @@ def _hardening_args(name: str, workspace: Path, *, network: str, detached: bool,
         "--workdir", "/workspace",
     ]
 
+
+def skills_mount(destination: str) -> list[str]:
+    """`--mount` flags exposing the shared skills checkout at *destination*.
+
+    A host without the checkout (before the repository is first cloned) gets
+    no mount and one warning, so a worker still starts without fleet skills.
+    """
+    from fleet import settings
+    source = settings.skills_dir()
+    if not source.is_dir():
+        print(f"  skills: no shared skills checkout at {source}; worker starts without fleet skills",
+              file=sys.stderr)
+        return []
+    return ["--mount", f"type=bind,src={source.resolve()},dst={destination},readonly"]
 
 # LEGACY openhands-agent-server workers persisted conversation state below
 # their working directory at exactly this candidate-relative path. Kept so a

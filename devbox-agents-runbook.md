@@ -21,6 +21,7 @@ work goes to the Claude and ChatGPT subscriptions through a credential broker.
 | Broker | `fleet-broker` user unit, 172.17.0.1:8790; sole holder of the frontier logins |
 | Workers | `fleet-worker:latest`, built from `OpenHands/devhost/worker-image/Dockerfile`; containers `fleet-worker-*`, verifiers `fleet-verifier-*` |
 | Proxy | headroom 0.37.0, uv tool, systemd user unit `headroom-proxy` |
+| Web search | Compose project `fleet-search`: SearXNG (127.0.0.1:8888) behind mcp-searxng, MCP at 172.17.0.1:8791/mcp |
 | Models | ollama 0.32.12 on mlbox, 192.168.1.210, RTX 4090 24 GiB |
 
 ```
@@ -49,6 +50,7 @@ units to it through `~/.config/agent-fleet/worker-image.env`.
 | `~/.config/systemd/user/headroom-proxy.service` | `Headroom/devhost/headroom-proxy.service` |
 | `~/.config/systemd/user/headroom-proxy.service.d/passthrough.conf` | `Headroom/devhost/headroom-proxy-passthrough.conf` |
 | `~/.config/systemd/user/headroom-loopback.{socket,service}` | `Headroom/devhost/` |
+| `~/agent-fleet/search/` | `OpenHands/devhost/search/` (`compose.yml`, `settings.yml`) |
 | `~/agent-fleet/controller/` | `OpenHands/devhost/` (scanner, `fleet/`, `broker/`, `messenger/`) |
 | `~/.config/systemd/user/{agent-fleet-scan,agent-fleet-watchdog,fleet-broker,fleet-messenger}.*` | `OpenHands/devhost/*.service`, `*.timer` |
 
@@ -228,6 +230,35 @@ History: under Canvas the frontier fleets were ACP profiles (`claude-fleet`,
 with credentials mounted from `~/agent-fleet/{claude,codex}-home`. Those
 profiles, adapters and mounts are gone.
 
+### Web search
+
+OpenCode workers (local, local-small, and Messenger's direct workers) search
+the web through a self-hosted SearXNG, never OpenCode's built-in `websearch`,
+which calls the hosted Exa service (`OPENCODE_ENABLE_EXA`; it has returned
+HTTP 402). `deploy.sh` starts `search/compose.yml` as Compose project
+`fleet-search`: SearXNG with JSON output enabled, and
+[mcp-searxng](https://github.com/ihor-sokoliuk/mcp-searxng) serving Streamable
+HTTP at `http://172.17.0.1:8791/mcp`, the bridge address workers already use for
+the broker and Headroom. The SearXNG secret is generated once into
+`~/.config/agent-fleet/searxng.env`.
+
+Only after `docker compose up --wait` succeeds does the deploy write
+`FLEET_SEARXNG_MCP_URL` to `~/.config/agent-fleet/search.env`, which the scanner
+and Messenger units load. `fleet/opencode_config.py` then adds a remote MCP
+entry named `searxng` (tools `searxng_*`) to every local OpenCode config; with
+the variable unset there is no entry and workers simply have no search.
+`webfetch` stays enabled. Read-only workers deny `searxng_*` along with
+`webfetch` and `websearch`. Checks on the host:
+
+```bash
+curl -s 'http://127.0.0.1:8888/search?q=searxng&format=json' | jq '.results | length'
+curl -s http://172.17.0.1:8791/health
+```
+
+To turn search off without a redeploy: remove `search.env`, restart
+`fleet-messenger` (the scanner reads it on its next run), then
+`docker compose -p fleet-search down`.
+
 ## Usage gating
 
 The scanner asks the broker for each provider's measured windows before it
@@ -249,7 +280,9 @@ The workstation's global Claude Code configuration was copied to devhost on
 
 - `~/.claude/settings.json` and `settings.local.json` — model, hooks, enabled
   plugins, known marketplaces, permissions.
-- `~/.claude/skills/` — `project-notes`, `notes-to-repo`, `notes-from-repo`.
+- `~/.claude/skills/` — no longer copied; see Shared skills below. The copy
+  made on 2026-09-10 holds symlinks into the workstation's
+  `ObsidianKnowledgeGraph` checkout, which dangle on devhost.
 - `~/.claude/plugins/` — the full 59 MB tree. `claude plugin list` on devhost
   reports `caveman`, `superpowers` and `typescript-lsp` enabled.
 - The `mcpServers` block (`headroom`, `serena`) merged into `~/.claude.json`.
@@ -265,7 +298,6 @@ credentials, which are a separate decision handled under Agent backends.
 Re-sync after changing configuration here:
 
 ```sh
-rsync -a --delete ~/.claude/skills/  192.168.1.154:~/.claude/skills/
 rsync -a --delete ~/.claude/plugins/ 192.168.1.154:~/.claude/plugins/
 scp ~/.claude/settings.json ~/.claude/settings.local.json 192.168.1.154:~/.claude/
 ```
@@ -273,6 +305,42 @@ scp ~/.claude/settings.json ~/.claude/settings.local.json 192.168.1.154:~/.claud
 Note the `SessionStart` hook in `settings.json` calls `lore`, which is not
 installed on devhost. It ends in `|| true`, so it fails silently rather than
 breaking sessions.
+
+## Shared skills
+
+Fleet workers get skills from one versioned Gitea repository,
+`yalt/fleet-skills` (one directory per skill, each with its `SKILL.md`, at the
+repository root). `deploy.sh` clones it to `~/agent-fleet/skills` on devhost, or
+fast-forwards an existing checkout, using devhost's own SSH key. Not the bot
+token: any repository the bot can see becomes a tracked fleet repository.
+`FLEET_SKILLS_REPO` overrides the clone URL for a deploy;
+`FLEET_SKILLS_DIR` overrides the checkout path the controller mounts
+(`fleet.settings.skills_dir`).
+
+Every worker mounts the checkout read-only:
+
+- Claude Code workers at `/fleet-skills/.claude/skills`, loaded with
+  `--add-dir /fleet-skills`. Nothing is mounted under `~/.claude`: Docker would
+  create that directory root-owned inside the tmpfs home, where Claude Code
+  must write.
+- OpenCode workers at `~/.agents/skills`, one of OpenCode's global skill
+  locations.
+
+A missing checkout (before the repository exists, or after a failed clone)
+mounts nothing: each launch logs `skills: no shared skills checkout at ...`
+and the worker starts without fleet skills. A failed clone or pull only warns,
+so it never stops a deploy.
+
+To add or change a skill: commit it to `fleet-skills`, push, and redeploy. To
+update the skills without a full deploy:
+
+```sh
+ssh 192.168.1.154 git -C agent-fleet/skills pull --ff-only
+```
+
+The mount is a live bind of the checkout, so running workers see the new
+files too; Claude Code watches `--add-dir` skills and reloads them, while
+OpenCode may only list a new skill to a worker started after the pull.
 
 ## The 32K ceiling was never a VRAM limit
 

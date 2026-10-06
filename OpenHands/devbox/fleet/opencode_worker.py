@@ -26,7 +26,8 @@ import urllib.request
 from fleet import broker_client, isolation, launch, usage
 from fleet import settings as fleet_settings
 from fleet.harness_contract import stable_event_id
-from fleet.opencode_config import REJECT_MESSAGE, headless_permission, local_model_config
+from fleet.opencode_config import (REJECT_MESSAGE, SEARCH_MCP_NAME, headless_permission,
+                                   local_model_config, mcp_servers)
 from fleet.opencode_docker import start_opencode_worker
 from fleet.opencode_attribution import created_epoch_ms
 from fleet.opencode_harness import child_part_activity, error_message, part_activity, task_child_session
@@ -63,7 +64,7 @@ def read_only_permission(writable: tuple[str, ...] = ()) -> dict:
     for name in launch.writable_names(writable):
         edit[name] = edit[f"workspace/{name}"] = "allow"
     return {**headless_permission(), "edit": edit, "bash": "deny", "webfetch": "deny",
-            "websearch": "deny"}
+            "websearch": "deny", f"{SEARCH_MCP_NAME}_*": "deny"}
 
 
 def config(provider: str = "local", token: str | None = None, *, read_only: bool = False,
@@ -90,6 +91,7 @@ def config(provider: str = "local", token: str | None = None, *, read_only: bool
             "provider": {"openai": {"options": {"baseURL": f"{broker_client.BROKER_URL}/v1",
                                                 "apiKey": token}}},
             "permission": headless_permission(),
+            "mcp": mcp_servers(),
         })
         return _limited(content, read_only, writable), prompt_model(provider, model)
     if provider in usage.PROVIDERS:
@@ -105,7 +107,9 @@ def config(provider: str = "local", token: str | None = None, *, read_only: bool
 def _limited(content: str, read_only: bool, writable: tuple[str, ...]) -> str:
     if not read_only:
         return content
-    return json.dumps({**json.loads(content), "permission": read_only_permission(writable)})
+    # The permission rules do not cover MCP tools, and Serena's can edit.
+    parsed = {key: value for key, value in json.loads(content).items() if key != "mcp"}
+    return json.dumps({**parsed, "permission": read_only_permission(writable)})
 
 
 def prompt_model(provider: str = "local", model: str | None = None) -> dict:

@@ -1,0 +1,40 @@
+# SearXNG for the fleet's web search MCP (compose.yml). Only the MCP server
+# talks to it, so it needs no limiter, image proxy or public base URL.
+# The secret comes from SEARXNG_SECRET in ~/.config/agent-fleet/searxng.env.
+use_default_settings:
+  # From devhost the stock general engines fail: Brave rate-limits, DuckDuckGo
+  # and Qwant answer with a CAPTCHA, Google CSE refuses the connection. Keep
+  # only engines that answer, weighted toward what coding workers look up.
+  engines:
+    keep_only:
+      - bing
+      - wikipedia
+      - github
+      - stackoverflow
+      - superuser
+      - askubuntu
+      - mdn
+      - pypi
+      - npm
+      - crates.io
+      - docker hub
+      - arch linux wiki
+
+server:
+  limiter: false
+  image_proxy: false
+
+search:
+  # mcp-searxng reads results as JSON; SearXNG serves only HTML by default.
+  formats:
+    - html
+    - json
+
+engines:
+  # Off by default upstream.
+  - name: bing
+    disabled: false
+  - name: npm
+    disabled: false
+  - name: crates.io
+    disabled: false

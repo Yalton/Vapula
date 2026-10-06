@@ -215,6 +215,7 @@ async def start_opencode_worker(
         name, checkout, network=network or isolation.WORKER_NETWORK, detached=True
     ) + [
         "--publish", "127.0.0.1::4096",
+        *isolation.skills_mount(isolation.OPENCODE_SKILLS_MOUNT),
         *isolation.env_args(values),
         "--entrypoint", "opencode",
         image or os.environ.get("FLEET_OPENCODE_IMAGE", isolation.IMAGE),
