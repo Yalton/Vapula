@@ -1,8 +1,9 @@
-# Serena's global config for fleet workers; the image sets SERENA_HOME to its
-# directory. Serena fills in its other defaults on first start.
+# Serena's global config for fleet workers, OpenCode and Claude Code alike; the
+# image sets SERENA_HOME to its directory (worker-image/Dockerfile). Serena
+# fills in its other defaults on first start.
 projects: []
-# Per-project data (caches, project.yml) stays out of the checkout, so a
-# worker never commits a .serena folder.
+# Per-project data (memories, caches, project.yml) stays out of the checkout,
+# which the controller imports whole, so a worker never commits a .serena folder.
 project_serena_folder_location: "/opt/serena/projects/$projectFolderName"
 # Headless: no dashboard, browser tab or log window.
 web_dashboard: false

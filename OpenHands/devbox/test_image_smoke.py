@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 import sys
 import unittest
@@ -9,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
-from fleet import image_smoke, isolation
+from fleet import claude_worker, image_smoke, isolation
 
 
 class ImageSmokeTests(unittest.TestCase):
@@ -28,10 +29,23 @@ class ImageSmokeTests(unittest.TestCase):
         for check in ("opencode --version", "claude --version", "python3 --version",
                       "python -m pytest --version", "git --version", "rg --version",
                       'test "$(id -u)" = 10001', "/workspace/.fleet-image-smoke",
-                      '"$HOME/.fleet-image-smoke"', "serena --version", "playwright-mcp --version"):
+                      '"$HOME/.fleet-image-smoke"'):
             self.assertIn(check, image_smoke.SCRIPT)
         self.assertTrue(image_smoke.SCRIPT.startswith("set -eu"))
         self.assertNotIn("agent-server", image_smoke.SCRIPT)
+
+    def test_the_smoke_starts_each_claude_worker_mcp_server_as_configured(self):
+        for name, server in claude_worker.MCP_SERVERS.items():
+            # The exact command a worker's Claude Code runs, answering an MCP initialize.
+            self.assertIn(shlex.join([server["command"], *server["args"]]), image_smoke.SCRIPT)
+            self.assertIn(f"echo mcp {name} ok", image_smoke.SCRIPT)
+        self.assertIn('"name":"Serena"', image_smoke.SCRIPT)
+        self.assertIn('"name":"Playwright"', image_smoke.SCRIPT)
+        self.assertIn('"method":"initialize"', image_smoke.SCRIPT)
+        # Playwright's server starts no browser until a tool call, so launch Chromium itself.
+        self.assertIn("chromium.launch", image_smoke.SCRIPT)
+        # Serena keeps its project data out of the checkout.
+        self.assertIn("test ! -e /workspace/.serena", image_smoke.SCRIPT)
 
     def test_success_prints_the_versions_and_removes_the_container(self):
         result = subprocess.CompletedProcess([], 0, "opencode 1.18.29\nclaude 2.1.289\n", "")

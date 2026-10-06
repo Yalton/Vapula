@@ -1,7 +1,8 @@
 # Fleet worker and verifier image: Python, Node, git, and the two agent CLIs the
 # fleet runs directly. OpenCode serves the local and codex tiers
 # (fleet/opencode_worker.py, messenger/opencode_runtime.py); the Claude Code CLI
-# serves the claude tier (fleet/claude_worker.py). Verifiers run the project's
+# serves the claude tier (fleet/claude_worker.py), with the Serena and Playwright
+# MCP servers it starts (claude_worker.MCP_SERVERS). Verifiers run the project's
 # own command (default `python -m unittest discover -s tests -v`) in it with no
 # network, so everything a check needs must already be here. Pin exact versions;
 # bases are pinned by digest.
@@ -28,8 +29,10 @@ RUN pip install --no-cache-dir uv==0.12.23 pytest==9.1.1
 RUN npm install -g --no-audit --no-fund \
         opencode-ai@1.18.29 \
         @anthropic-ai/claude-code@2.1.289 \
+        @playwright/mcp@0.0.83 \
     && npm cache clean --force
-# MCP servers for OpenCode workers (fleet/opencode_config.py mcp_servers()).
+# MCP servers for both agent CLIs: OpenCode workers (fleet/opencode_config.py
+# mcp_servers()) and Claude Code workers (claude_worker.MCP_SERVERS).
 # $HOME is an empty tmpfs at run time and verifiers have no network, so their
 # state and caches live in the image: Serena's config and per-project data in
 # SERENA_HOME, the pyright that Serena starts through uvx (pinned by
@@ -38,13 +41,16 @@ RUN npm install -g --no-audit --no-fund \
 ENV SERENA_HOME=/opt/serena \
     UV_CACHE_DIR=/opt/uv-cache \
     PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+# Serena as a uv tool on the image's Python, with `serena` on PATH, so starting
+# it fetches nothing (the image smoke starts it with no network).
 RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin \
         uv tool install --python /usr/local/bin/python3.13 serena-agent==1.7.0 \
     && uvx -p 3.13 --from pyright==1.1.403 pyright --version
 COPY serena_config.yml /opt/serena/serena_config.yml
-RUN npm install -g --no-audit --no-fund @playwright/mcp@0.0.83 \
-    && npm cache clean --force \
-    && /usr/local/lib/node_modules/@playwright/mcp/node_modules/.bin/playwright \
+# Playwright MCP (installed with the agent CLIs above): its headless Chromium
+# and system libraries, installed by the Playwright copy it bundles so the
+# browser build matches.
+RUN node /usr/local/lib/node_modules/@playwright/mcp/node_modules/playwright/cli.js \
         install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 # The worker user. fleet/isolation.py runs every container as 10001:1000 with

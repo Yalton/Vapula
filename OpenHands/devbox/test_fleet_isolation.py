@@ -281,6 +281,9 @@ class IsolationTests(unittest.TestCase):
                 args, _ = claude_worker.launch_args("fleet-worker-test", Path("/w"), "p", "tok", "sess")
         self.assertIn(f"type=bind,src={Path(skills).resolve()},dst={isolation.CLAUDE_SKILLS_MOUNT},readonly", args)
         self.assertTrue(args[-1].endswith(f" --add-dir {isolation.SKILLS_ADD_DIR}"))
+        # The default MCP servers stay alongside the skills directory.
+        self.assertEqual(args[-1], claude_worker.COMMAND + claude_worker.MCP_FLAG
+                         + f" --add-dir {isolation.SKILLS_ADD_DIR}")
         self.assertEqual(isolation.CLAUDE_SKILLS_MOUNT, isolation.SKILLS_ADD_DIR + "/.claude/skills")
         # Home stays the empty tmpfs: nothing is mounted beneath ~/.claude.
         self.assertNotIn("/home/openhands/.claude", " ".join(args))
@@ -291,7 +294,7 @@ class IsolationTests(unittest.TestCase):
             with patch.dict(os.environ, {"FLEET_SKILLS_DIR": str(Path(directory) / "none")}), \
                     patch("builtins.print"):
                 args, _ = claude_worker.launch_args("fleet-worker-test", Path("/w"), "p", "tok", "sess")
-        self.assertEqual(args[-1], claude_worker.COMMAND)
+        self.assertEqual(args[-1], claude_worker.COMMAND + claude_worker.MCP_FLAG)
         self.assertNotIn("readonly", " ".join(args))
 
 

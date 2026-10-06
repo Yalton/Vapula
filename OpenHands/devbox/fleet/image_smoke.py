@@ -4,19 +4,45 @@ The container gets the same boundary as every worker and verifier
 (isolation._hardening_args: UID 10001, GID 1000, no capabilities, tmpfs home,
 the checkout mounted at /workspace) with no network, and must show that both
 agent CLIs and the verifier toolchain run there, and that it can write both the
-checkout and its home. Stdlib only: deploy.sh runs it with the host's python3.
+checkout and its home. Each MCP server a Claude Code worker gets must answer
+an MCP initialize, started exactly as the worker's config starts it. Stdlib
+only: deploy.sh runs it with the host's python3.
 """
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 import tempfile
 import uuid
 from pathlib import Path
 
-from . import isolation
+from . import claude_worker, isolation
 
-TIMEOUT_SECONDS = 180
+TIMEOUT_SECONDS = 300
+# An MCP initialize request; stdin then closes and the server exits.
+MCP_INITIALIZE = ('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18",'
+                  '"capabilities":{},"clientInfo":{"name":"fleet-image-smoke","version":"1"}}}')
+# The serverInfo name each server answers with.
+MCP_NAMES = {"serena": "Serena", "playwright": "Playwright"}
+
+
+def _mcp_check(name: str) -> str:
+    """Start *name* as a worker does; its reply must name the server. Its
+    stderr (logs) reaches the deploy output only when the smoke fails."""
+    server = claude_worker.MCP_SERVERS[name]
+    started = shlex.join([server["command"], *server["args"]])
+    answer = shlex.quote('"name":"%s"' % MCP_NAMES[name])
+    return (f"printf '%s\\n' {shlex.quote(MCP_INITIALIZE)} | timeout 120 {started}"
+            f" | grep -q {answer}; echo mcp {name} ok")
+
+
+# Playwright's server starts no browser until a tool call; launch its Chromium
+# the way it will (headless, no sandbox) from the copy of Playwright it bundles.
+CHROMIUM = ("NODE_PATH=/usr/local/lib/node_modules/@playwright/mcp/node_modules node -e "
+            + shlex.quote("require('playwright-core').chromium.launch({args: ['--no-sandbox']})"
+                          ".then(async b => { console.log('chromium ' + b.version()); await b.close(); })"
+                          ".catch(e => { console.error(e.message); process.exit(1); })"))
 # Each line prints one fact; any failure stops the script nonzero.
 SCRIPT = "; ".join([
     "set -eu",
@@ -29,8 +55,9 @@ SCRIPT = "; ".join([
     "python -m pytest --version",
     "git --version",
     "rg --version | head -n 1",
-    "serena --version",
-    "playwright-mcp --version",
+    *(_mcp_check(name) for name in claude_worker.MCP_SERVERS),
+    "test ! -e /workspace/.serena",
+    CHROMIUM,
     "touch /workspace/.fleet-image-smoke && rm /workspace/.fleet-image-smoke",
     'touch "$HOME/.fleet-image-smoke"',
     "echo uid $(id -u):$(id -g)",
