@@ -39,13 +39,16 @@ restore() {
   rm -rf .beads
   if [ -n "$kept" ]; then mv "$kept" .beads; fi
 }
-trap restore EXIT
 
+# Arm the restore only after the move succeeded: a failed mv must leave the
+# original .beads untouched, not delete it.
 if [ -d .beads ]; then
-  kept=".beads.embedded-$(date +%Y%m%d%H%M%S)"
-  mv .beads "$kept"
+  target=".beads.embedded-$(date +%Y%m%d%H%M%S)"
+  mv .beads "$target"
+  kept="$target"
   echo "kept the embedded database at $kept"
 fi
+trap restore EXIT
 timeout 60 "$bd" init --server --external --server-host "$host" --server-port "$port" \
   --server-user "$user" --prefix "$prefix" --database "$prefix" \
   --non-interactive --stealth --skip-hooks --skip-agents

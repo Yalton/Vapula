@@ -98,6 +98,19 @@ class EnrollTests(unittest.TestCase):
         self.assertFalse((self.clone / ".beads" / "metadata.json").exists())
         self.assertEqual(self.kept(), [])
 
+    def test_failed_move_leaves_the_original_untouched(self):
+        shim = Path(self.temp.name, "shim")
+        shim.mkdir()
+        (shim / "date").write_text("#!/bin/sh\necho STAMP\n")
+        (shim / "date").chmod(0o755)
+        (self.clone / ".beads.embedded-STAMP").write_text("in the way")  # mv dir onto a file fails
+        (self.clone / ".beads" / "precious").write_text("only copy")
+        result = self.enroll(PATH=f"{shim}:{os.environ['PATH']}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.clone / ".beads" / "precious").read_text(), "only copy")
+        self.assertTrue((self.clone / ".beads" / "embeddeddolt").is_dir())
+        self.assertFalse(self.log.exists())
+
     def test_second_run_is_idempotent(self):
         (self.clone / ".beads" / "metadata.json").write_text(
             '{"dolt_mode": "server", "dolt_server_host": "127.0.0.1", "dolt_database": "vap"}')
