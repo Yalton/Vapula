@@ -3669,5 +3669,357 @@ class BeadPullTests(unittest.TestCase):
         fix.assert_called_once()
 
 
+class BeadStatusTests(unittest.TestCase):
+    def project(self, rows, *, reachable=True, open_pull=None):
+        server = MagicMock()
+        server.reachable.return_value = reachable
+        server.release.return_value = True
+        with patch.object(scan, "server_beads", server), \
+                patch.object(scan.beads, "list_all", return_value=rows), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "close") as close, \
+                patch.object(scan, "open_bead_pull", return_value=open_pull), \
+                patch("builtins.print") as printed:
+            scan.project_bead_status("token")
+        return server, set_metadata, close, printed
+
+    def test_merged_writes_memories_then_closes_with_the_pr_url(self):
+        row = mirror(status="closed", completion_pr=7, bead_pr_url="https://g/o/r/pulls/7",
+                     learned=json.dumps(["a fact", "another"]))
+        server, set_metadata, _, _ = self.project([row])
+        names = [c[0] for c in server.method_calls if c[0] in ("remember", "close")]
+        self.assertEqual(names, ["remember", "remember", "close"])
+        server.remember.assert_any_call("vap", "fleet-vap-1-1", "a fact")
+        server.remember.assert_any_call("vap", "fleet-vap-1-2", "another")
+        server.close.assert_called_once_with("vap", "vap-1", "https://g/o/r/pulls/7")
+        set_metadata.assert_called_once_with("fleet-9", bead_closed=1)
+
+    def test_a_settled_merge_is_not_written_twice(self):
+        server, _, _, _ = self.project([mirror(status="closed", completion_pr=7, bead_closed=1)])
+        server.close.assert_not_called()
+        server.reachable.assert_not_called()  # nothing pending, no server traffic
+
+    def test_unmerged_runs_never_write_memories(self):
+        rows = [mirror(status="in_progress", learned=json.dumps(["x"])),
+                mirror(status="closed", learned=json.dumps(["x"]), bead_give_up="r", bead_released=1)]
+        server, _, _, _ = self.project(rows)
+        server.remember.assert_not_called()
+
+    def test_a_failed_attempt_is_noted_once(self):
+        row = mirror(attempts_local=1, recovery_result="tests failed: 2 errors")
+        server, set_metadata, _, _ = self.project([row])
+        server.note.assert_called_once()
+        self.assertIn("attempt 1", server.note.call_args.args[2])
+        self.assertIn("tests failed", server.note.call_args.args[2])
+        set_metadata.assert_called_once_with("fleet-9", bead_noted_attempts=1)
+        server, _, _, _ = self.project([mirror(attempts_local=1, bead_noted_attempts=1)])
+        server.note.assert_not_called()
+
+    def test_an_opened_pull_request_is_noted_once(self):
+        row = mirror(phase=scan.PHASE_AWAITING_CI)
+        pull = {"number": 7, "html_url": "https://g/o/r/pulls/7"}
+        server, set_metadata, _, _ = self.project([row], open_pull=pull)
+        server.note.assert_called_once_with("vap", "vap-1", "Fleet opened pull request https://g/o/r/pulls/7")
+        set_metadata.assert_called_once_with("fleet-9", bead_noted_pr=7)
+        server, _, _, _ = self.project([mirror(phase=scan.PHASE_AWAITING_CI, bead_noted_pr=7)], open_pull=pull)
+        server.note.assert_not_called()
+
+    def test_giving_up_unclaims_labels_notes_and_closes_the_mirror(self):
+        row = mirror(status="open", bead_give_up="Failed 2 times at tier `frontier`")
+        server, set_metadata, close, _ = self.project([row])
+        server.note.assert_called_once()
+        self.assertIn("Failed 2 times", server.note.call_args.args[2])
+        server.release.assert_called_once_with("vap", "vap-1", "Failed 2 times at tier `frontier`")
+        server.add_labels.assert_called_once_with("vap", "vap-1", ["fleet:failed", "human"])
+        set_metadata.assert_called_once_with("fleet-9", bead_released=1)
+        close.assert_called_once_with("fleet-9")
+
+    def test_a_failed_release_still_labels_and_notes_the_bead(self):
+        server = MagicMock()
+        server.reachable.return_value = True
+        server.release.return_value = False
+        with patch.object(scan, "server_beads", server), \
+                patch.object(scan.beads, "list_all", return_value=[mirror(status="open", bead_give_up="r")]), \
+                patch.object(scan.beads, "set_metadata"), patch.object(scan.beads, "close") as close, \
+                patch("builtins.print"):
+            scan.project_bead_status("token")
+        server.note.assert_called_once()
+        server.add_labels.assert_called_once_with("vap", "vap-1", ["fleet:failed", "human"])
+        close.assert_called_once_with("fleet-9")
+
+    def test_unreachable_server_writes_nothing_and_retries_next_scan(self):
+        rows = [mirror(status="closed", completion_pr=7), mirror(status="open", bead_give_up="r")]
+        server, set_metadata, close, printed = self.project(rows, reachable=False)
+        for name in ("note", "close", "release", "add_labels", "remember"):
+            getattr(server, name).assert_not_called()
+        set_metadata.assert_not_called()
+        close.assert_not_called()
+        self.assertEqual(sum("unreachable" in str(c) for c in printed.call_args_list), 1)
+
+    def test_one_failing_bead_does_not_stop_the_others(self):
+        first = mirror(status="closed", completion_pr=7)
+        second = {**mirror(status="closed", completion_pr=8), "id": "fleet-10"}
+        second["metadata"] = {**second["metadata"], "source_bead": "vap-2"}
+        server = MagicMock()
+        server.reachable.return_value = True
+        server.close.side_effect = [RuntimeError("server hiccup"), None]
+        with patch.object(scan, "server_beads", server), \
+                patch.object(scan.beads, "list_all", return_value=[first, second]), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch("builtins.print"), patch("sys.stderr", new_callable=io.StringIO):
+            scan.project_bead_status("token")
+        set_metadata.assert_called_once_with("fleet-10", bead_closed=1)
+
+    def test_issue_beads_are_ignored(self):
+        server, _, _, _ = self.project([{"id": "fleet-1", "status": "closed",
+                                         "metadata": {"repo": "o/r", "issue": 4, "completion_pr": 3}}])
+        server.reachable.assert_not_called()
+
+
+class GiveUpRequeueTests(unittest.TestCase):
+    """A given-up mirror must come back fresh when a human requeues its bead."""
+
+    def test_a_given_up_mirror_is_claimed_and_requeued_fresh(self):
+        row = mirror(phase=scan.PHASE_STUCK, attempts_frontier=2, bead_noted_attempts=2,
+                     bead_give_up="Failed 2 times at tier `frontier`")
+        row["labels"] = ["tier:frontier", scan.STUCK_LABEL]
+        store = {row["id"]: row}
+
+        def set_metadata(bead_id, **fields):
+            store[bead_id]["metadata"] = {**store[bead_id]["metadata"], **fields}
+
+        def set_status(status):
+            return lambda bead_id: store[bead_id].update(status=status)
+
+        server = MagicMock()
+        server.reachable.return_value = True
+        server.release.return_value = True
+        claimed = {"id": "vap-1", "title": "Add X", "description": "Do X.", "labels": []}
+        server.claim.side_effect = [claimed, None]
+        settings = {"ladder": ["local", "frontier"], "beads": {"database": "vap"}}
+        with patch.object(scan, "server_beads", server), \
+                patch.object(scan.beads, "list_all", side_effect=lambda: list(store.values())), \
+                patch.object(scan.beads, "index_by_external_ref",
+                             side_effect=lambda: {"bead-o/r#vap-1": store["fleet-9"]}), \
+                patch.object(scan.beads, "set_metadata", side_effect=set_metadata), \
+                patch.object(scan.beads, "close", side_effect=set_status("closed")), \
+                patch.object(scan.beads, "reopen_closed", side_effect=set_status("open")), \
+                patch.object(scan.beads, "set_labels"), patch.object(scan.beads, "set_description"), \
+                patch.object(scan.beads, "create") as create, \
+                patch.object(scan, "project_settings", return_value=settings), \
+                patch.object(scan.usage, "unavailable_tiers", return_value=[]), \
+                patch.object(scan, "tiers_without_agent", return_value=[]), \
+                patch("builtins.print") as printed:
+            scan.project_bead_status("token")
+            self.assertEqual(store["fleet-9"]["status"], "closed")
+            server.reset_mock(return_value=False, side_effect=False)
+            self.assertEqual(scan.intake_repo_beads(["o/r"], "token", 1, {}), 1)
+            # The requeued run is not given up again on the next projection.
+            scan.project_bead_status("token")
+        create.assert_not_called()
+        self.assertEqual(store["fleet-9"]["status"], "open")
+        metadata = store["fleet-9"]["metadata"]
+        self.assertEqual((metadata["bead_give_up"], metadata["bead_released"]), ("", ""))
+        self.assertEqual(metadata["attempts_frontier"], 0)
+        self.assertFalse(any("claim kept" in str(c) for c in printed.call_args_list))
+        server.release.assert_not_called()
+        server.add_labels.assert_not_called()
+
+
+class BeadReportTests(unittest.TestCase):
+    def test_top_of_ladder_on_a_mirror_marks_give_up_and_posts_no_issue_comment(self):
+        bead = {**mirror(attempts_frontier=2), "labels": ["tier:frontier"]}
+        with patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan, "gitea") as gitea, patch("builtins.print"):
+            scan.escalate(bead, {"ladder": ["local", "frontier"]}, "token")
+        set_labels.assert_called_once_with("fleet-9", ["tier:frontier", scan.STUCK_LABEL])
+        self.assertIn("top of the ladder", set_metadata.call_args.kwargs["bead_give_up"])
+        gitea.assert_not_called()
+
+    def test_escalating_a_mirror_posts_nothing_to_gitea(self):
+        bead = {**mirror(attempts_local=2), "labels": ["tier:local"]}
+        with patch.object(scan.beads, "set_labels"), patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan, "gitea") as gitea, patch("builtins.print"):
+            scan.escalate(bead, {"ladder": ["local", "frontier"]}, "token")
+        gitea.assert_not_called()
+        set_metadata.assert_not_called()
+
+    def test_ci_and_repair_exhaustion_on_a_mirror_give_up(self):
+        for mark in (lambda b: scan.mark_ci_stuck(b, 3, "token"),
+                     lambda b: scan.mark_ci_wait_stuck(b, "token", "no workflow"),
+                     lambda b: scan.mark_repair_stuck(b, "token", "frontier exhausted")):
+            with self.subTest(), patch.object(scan.beads, "set_labels"), \
+                    patch.object(scan.beads, "set_metadata") as set_metadata, \
+                    patch.object(scan, "gitea") as gitea, patch("builtins.print"):
+                mark(mirror())
+            gitea.assert_not_called()
+            self.assertTrue(any(c.kwargs.get("bead_give_up") for c in set_metadata.call_args_list))
+
+    def test_a_dead_mirror_worker_is_reconciled_like_an_issue_worker(self):
+        rows = [mirror(**worker_metadata())]
+        with patch.object(scan.beads, "list_all", return_value=rows), \
+                patch.object(scan, "finalize_terminal_candidate", return_value=False), \
+                patch.object(scan, "has_open_work_pr", return_value=False), \
+                patch.object(scan.isolation, "terminal_status", return_value="ERROR"), \
+                patch.object(scan, "stop_and_revoke"), \
+                patch.object(scan, "gitea") as gitea, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan, "project_settings", return_value={"ladder": ["local", "frontier"]}), \
+                patch.object(scan.beads, "set_labels"), \
+                patch.object(scan.beads, "reopen") as reopen, patch("builtins.print"):
+            scan.reconcile("token")
+        reopen.assert_called_once_with("fleet-9")
+        set_metadata.assert_any_call("fleet-9", attempts_local=1)
+        gitea.assert_not_called()
+
+    def test_issue_comments_are_unchanged(self):
+        bead = {"id": "bead-1", "status": "in_progress", "labels": ["tier:local"],
+                "metadata": {"repo": "o/r", "issue": 4}}
+        cases = (
+            (lambda: scan.mark_ci_stuck(bead, 3, "t"),
+             "CI remediation exhausted after 3 local attempt(s); the bead is now agent-stuck "
+             "with its candidate artifacts retained.", "  o/r#4: CI red after 3 fix attempts -- marked stuck"),
+            (lambda: scan.mark_ci_wait_stuck(bead, "t", "why"),
+             "Waiting for CI stopped: why. The merge gate requires green checks. Add or fix the "
+             f"workflow (or the runner), then remove the `{scan.STUCK_LABEL}` label from the bead to resume.",
+             "  o/r#4: CI wait stuck (why)"),
+            (lambda: scan.mark_repair_stuck(bead, "t", "why"),
+             "Retained-candidate repair stopped: why. The candidate workspace was retained for "
+             "human inspection.", "  o/r#4: retained repair stuck (why)"),
+        )
+        for run, body, line in cases:
+            with self.subTest(line=line), patch.object(scan.beads, "set_labels"), \
+                    patch.object(scan.beads, "set_metadata") as set_metadata, \
+                    patch.object(scan, "gitea") as gitea, patch("builtins.print") as printed:
+                run()
+            gitea.assert_called_once_with("/repos/o/r/issues/4/comments", "t", "POST", {"body": body})
+            printed.assert_called_once_with(line)
+            self.assertFalse(any("bead_give_up" in c.kwargs for c in set_metadata.call_args_list))
+
+
+class MirrorPullPathTests(unittest.TestCase):
+    """Bead pull requests reach every merge, CI and conflict path without KeyError."""
+
+    def bead_pull(self, **extra):
+        return {"number": 7, "user": {"login": "bot"}, "mergeable": True,
+                "html_url": "https://g/o/r/pulls/7", "body": "Bead: vap-1",
+                "head": {"ref": "bead/vap-1", "sha": "c1"}, "base": {"ref": "integration", "sha": "b1"},
+                **extra}
+
+    def issue_pull(self, **extra):
+        return {**self.bead_pull(**extra), "body": "Closes #4",
+                "head": {"ref": "fix/issue-4", "sha": "c1"}}
+
+    def merge(self, row, pull, statuses):
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [pull]
+            if "/status" in path:
+                return {"statuses": statuses}
+            return {}
+        with patch.object(scan.beads, "index_by_external_ref", return_value={"bead-o/r#vap-1": row}), \
+                patch.object(scan, "gitea", side_effect=fake_gitea) as gitea, \
+                patch.object(scan, "repo_has_ci_workflows", return_value=False), \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print") as printed:
+            scan.merge_ready_pulls("o/r", "integration", "bot", "token")
+        self.assertFalse([c for c in gitea.call_args_list if "/issues/" in c.args[0]])
+        return set_labels, set_metadata, printed
+
+    def test_a_repeatedly_conflicting_bead_pull_is_marked_stuck(self):
+        row = mirror(phase=scan.PHASE_AWAITING_CI, merge_conflict_sha="c1")
+        set_labels, set_metadata, printed = self.merge(
+            row, self.bead_pull(mergeable=False), [{"status": "success"}])
+        set_labels.assert_called_once_with("fleet-9", ["tier:local", scan.STUCK_LABEL])
+        self.assertTrue(any(c.kwargs.get("publication_state") == "merge-conflict"
+                            for c in set_metadata.call_args_list))
+        self.assertIn("o/r vap-1: merge conflict stuck", str(printed.call_args_list))
+
+    def test_a_bead_pull_without_ci_gives_the_bead_up(self):
+        row = mirror(phase=scan.PHASE_AWAITING_CI)
+        _, set_metadata, printed = self.merge(row, self.bead_pull(), [])
+        self.assertTrue(any("no CI workflow" in (c.kwargs.get("bead_give_up") or "")
+                            for c in set_metadata.call_args_list))
+        self.assertIn("o/r vap-1: CI wait stuck", str(printed.call_args_list))
+
+    def remediate(self, row, pull, *, attempts=0, dry_run=True):
+        ref = "bead-o/r#vap-1" if row["metadata"].get("source_bead") else "gitea-o/r#4"
+        status = {"statuses": [{"status": "failure", "context": "ci"}]}
+        with patch.object(scan.beads, "index_by_external_ref", return_value={ref: row}), \
+                patch.object(scan, "failing_bot_prs", return_value=[(pull, status)]), \
+                patch.object(scan, "ci_fix_attempts", return_value=attempts), \
+                patch.object(scan, "spawn_ci_fix", return_value=None), \
+                patch.object(scan, "gitea") as gitea, \
+                patch.object(scan.beads, "set_labels"), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch("builtins.print") as printed:
+            scan.remediate_ci_failures(["o/r"], "bot", "token", dry_run, 1, {})
+        return gitea, set_metadata, [str(c.args[0]) for c in printed.call_args_list]
+
+    def test_ci_exhaustion_on_a_bead_pull_gives_up_without_raising(self):
+        gitea, set_metadata, lines = self.remediate(mirror(phase="ci-failed"), self.bead_pull(),
+                                                    attempts=scan.MAX_CI_FIXES, dry_run=False)
+        gitea.assert_not_called()
+        self.assertTrue(any(c.kwargs.get("bead_give_up") for c in set_metadata.call_args_list))
+        self.assertEqual(lines, ["  o/r vap-1: CI red after 3 fix attempts -- marked stuck"])
+
+    def test_ci_remediation_names_bead_and_issue_work(self):
+        _, _, lines = self.remediate(mirror(phase="ci-failed"), self.bead_pull())
+        self.assertEqual(lines, ["  o/r vap-1: CI red, spawned fix (dry run)"])
+        issue = {"id": "bead-1", "status": "in_progress", "labels": ["tier:local"],
+                 "metadata": {"repo": "o/r", "issue": 4, "phase": "ci-failed"}}
+        _, _, lines = self.remediate(issue, self.issue_pull())
+        self.assertEqual(lines, ["  o/r#4: CI red, spawned fix (dry run)"])
+
+    def conflict(self, row, pull):
+        ref = "bead-o/r#vap-1" if row["metadata"].get("source_bead") else "gitea-o/r#4"
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [pull]
+            return {"statuses": [{"status": "success"}]}
+        with patch.object(scan.beads, "index_by_external_ref", return_value={ref: row}), \
+                patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.recovery, "prepare_conflict"), \
+                patch.object(scan, "unmerged_paths", return_value="a.py"), \
+                patch.object(scan, "project_settings", return_value={"verify_command": "make test"}), \
+                patch.object(scan, "start_isolated", return_value=worker()) as start, \
+                patch.object(scan.beads, "set_metadata"), patch.object(scan.beads, "set_labels"), \
+                patch("builtins.print") as printed:
+            self.assertEqual(scan.recover_merge_conflicts(["o/r"], "bot", "token", 1, {}), 1)
+        return start.call_args.args[1], [str(c.args[0]) for c in printed.call_args_list]
+
+    def test_conflict_repair_names_the_work(self):
+        stuck = {"phase": scan.PHASE_STUCK, "publication_state": "merge-conflict", "merge_conflict_sha": "c1"}
+        prompt, lines = self.conflict(mirror(**stuck), self.bead_pull(mergeable=False))
+        self.assertTrue(prompt.startswith("Resolve the already-prepared merge conflict for o/r bead vap-1.\n"))
+        self.assertEqual(lines, ["  o/r vap-1: launched bounded conflict repair for PR #7"])
+        issue = {"id": "bead-1", "status": "in_progress", "labels": ["tier:local"],
+                 "metadata": {"repo": "o/r", "issue": 4, **stuck}}
+        prompt, lines = self.conflict(issue, self.issue_pull(mergeable=False))
+        self.assertTrue(prompt.startswith("Resolve the already-prepared merge conflict for o/r issue #4.\n"
+                                          "This checkout merges PR #7 head c1 with integration base b1.\n"))
+        self.assertEqual(lines, ["  o/r#4: launched bounded conflict repair for PR #7"])
+
+    def test_conflict_finalization_on_a_mirror_does_not_raise(self):
+        row = mirror(phase=scan.PHASE_CONFLICT_RUNNING)
+        with patch.object(scan.beads, "set_labels"), patch.object(scan, "gitea") as gitea, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print"):
+            self.assertTrue(scan.finalize_conflict_candidate(row, "token"))
+        gitea.assert_not_called()
+        self.assertTrue(any(c.kwargs.get("bead_give_up") for c in set_metadata.call_args_list))
+
+    def test_dry_run_dispatch_names_the_work(self):
+        issue = {"id": "bead-1", "labels": ["tier:local"], "metadata": {"repo": "o/r", "issue": 4}}
+        with patch.object(scan.beads, "ready", return_value=[mirror(status="open"), issue]), \
+                patch.object(scan, "tiers_without_agent", return_value=[]), \
+                patch.object(scan.usage, "unavailable_tiers", return_value=[]), \
+                patch("builtins.print") as printed:
+            scan.dispatch("token", "bot", 5, True, used={})
+        lines = [str(c.args[0]) for c in printed.call_args_list]
+        self.assertEqual(lines, ["  o/r vap-1: would spawn", "  o/r#4: would spawn"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -526,6 +526,19 @@ def next_tier(current, ladder):
     return ladder[position + 1] if position + 1 < len(ladder) else None
 
 
+def report_work(bead, body, token, *, give_up=False):
+    """Tell the work's owner. An issue gets a Gitea comment; a repo bead gets
+    nothing here -- project_bead_status writes its notes -- except that a
+    give-up is recorded so the projection hands the bead back to a human."""
+    metadata = bead.get("metadata") or {}
+    if bead_source(metadata):
+        if give_up:
+            beads.set_metadata(bead["id"], bead_give_up=body)
+        return
+    gitea(f"/repos/{metadata['repo']}/issues/{metadata['issue']}/comments", token, "POST",
+          {"body": body})
+
+
 def escalate(bead, settings, token):
     """Move a repeatedly failing bead up its ladder, or stop and ask for a human.
 
@@ -539,22 +552,18 @@ def escalate(bead, settings, token):
     if attempts < MAX_ATTEMPTS_PER_TIER:
         return
     ladder = settings["ladder"]
-    repo, number = metadata.get("repo"), metadata.get("issue")
     promoted = next_tier(tier, ladder)
     if promoted is None:
         # Keep the tier it died at: "stuck" alone loses the one fact that
         # explains why, and a re-read would treat it as an untried local issue.
         beads.set_labels(bead["id"], [f"tier:{tier}", STUCK_LABEL])
-        gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
-              {"body": f"Failed {attempts} times at tier `{tier}`, the top of the "
-                       f"ladder. Stopping and leaving this for a human."})
-        print(f"  {repo}#{number}: stuck at the top of the ladder")
+        report_work(bead, f"Failed {attempts} times at tier `{tier}`, the top of the "
+                          f"ladder. Stopping and leaving this for a human.", token, give_up=True)
+        print(f"  {work_name(metadata)}: stuck at the top of the ladder")
         return
     beads.set_labels(bead["id"], [f"tier:{promoted}"])
-    gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
-          {"body": f"Failed {attempts} times at tier `{tier}`; escalating to "
-                   f"`{promoted}`."})
-    print(f"  {repo}#{number}: escalated {tier} -> {promoted}")
+    report_work(bead, f"Failed {attempts} times at tier `{tier}`; escalating to `{promoted}`.", token)
+    print(f"  {work_name(metadata)}: escalated {tier} -> {promoted}")
 
 
 def requeue_unchanged_normal_worker(bead, token):
@@ -670,13 +679,12 @@ def handle_unmergeable_pull(repo, pull, bead, token):
     reason = f"pull request #{number} conflicts with {(pull.get('base') or {}).get('ref')}"
     beads.set_labels(bead["id"], [f"tier:{current_tier(bead)}", STUCK_LABEL])
     set_phase(bead, PHASE_STUCK, stuck_reason=reason, publication_state="merge-conflict")
-    gitea(f"/repos/{metadata['repo']}/issues/{metadata['issue']}/comments", token, "POST", {
-        "body": f"Merging stopped: {reason}. Resolve the conflict on the branch, "
-                f"then remove the `{STUCK_LABEL}` label from the bead to resume."})
-    print(f"  {metadata['repo']}#{metadata['issue']}: merge conflict stuck ({reason})")
+    report_work(bead, f"Merging stopped: {reason}. Resolve the conflict on the branch, "
+                      f"then remove the `{STUCK_LABEL}` label from the bead to resume.", token)
+    print(f"  {work_name(metadata)}: merge conflict stuck ({reason})")
 
 
-CONFLICT_PROMPT = """Resolve the already-prepared merge conflict for {repo} issue #{issue}.
+CONFLICT_PROMPT = """Resolve the already-prepared merge conflict for {repo} {work}.
 This checkout merges PR #{pr} head {head} with integration base {base}.
 Work only in /workspace. Do not clone, commit, push, change remotes, or open a PR.
 Resolve conflict markers while preserving the intended behavior of both parents.
@@ -739,13 +747,13 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
                 # A conflict-only local fallback is explicitly allowed. Keep
                 # the issue's frontier label; this one repair attempt is local.
                 resolved = "local"
-                print(f"  {repo}#{issue}: frontier capacity unavailable; "
+                print(f"  {work_name(metadata)}: frontier capacity unavailable; "
                       "using local model for bounded conflict repair")
             workspace = str(WORKSPACE_ROOT / f"{repo.replace('/', '-')}-pr-{pr['number']}-conflict-{attempts + 1}")
             try:
                 recovery.prepare_conflict(workspace, repo_url(repo), branch, head, base, token=token)
             except Exception as exc:  # noqa: BLE001 - retry preparation next scan
-                print(f"  {repo}#{issue}: conflict preparation deferred ({one_line(exc, token)})",
+                print(f"  {work_name(metadata)}: conflict preparation deferred ({one_line(exc, token)})",
                       file=sys.stderr)
                 continue
             settings = project_settings(repo, token)
@@ -761,14 +769,14 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
                           publication_state="conflict-preparing")
             try:
                 worker = start_isolated(
-                    workspace, CONFLICT_PROMPT.format(repo=repo, issue=issue, pr=pr["number"],
+                    workspace, CONFLICT_PROMPT.format(repo=repo, work=work_label(metadata), pr=pr["number"],
                 head=head, base=base, conflict_paths=conflict_paths,
                 verify_command=settings["verify_command"]),
                     resolved, settings, on_worker=names.append, on_launch=preparing,
                     view={"repo": repo, "issue": issue, "title": metadata.get("issue_title", ""),
                           "bead": bead["id"], "attempt": "merge-conflict"})
             except Exception as exc:  # noqa: BLE001 - preparing phase fences ambiguous launch
-                print(f"  {repo}#{issue}: conflict launch deferred ({one_line(exc, token)})",
+                print(f"  {work_name(metadata)}: conflict launch deferred ({one_line(exc, token)})",
                       file=sys.stderr)
                 continue
             set_phase(bead, PHASE_CONFLICT_RUNNING,
@@ -778,7 +786,7 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
                 beads.set_labels(bead["id"], [label for label in bead["labels"]
                                                if label != STUCK_LABEL])
             spawned += 1
-            print(f"  {repo}#{issue}: launched bounded conflict repair for PR #{pr['number']}")
+            print(f"  {work_name(metadata)}: launched bounded conflict repair for PR #{pr['number']}")
     return spawned
 
 
@@ -1258,9 +1266,9 @@ def reconcile(token):
                 stop_and_revoke(bead, launched_container(metadata["worker_container"]))
             beads.reopen(bead["id"])
             beads.set_metadata(bead["id"], phase="interrupted-launch")
-            print(f"  {repo}#{number}: interrupted pre-start launch; bead reopened")
+            print(f"  {work_name(metadata)}: interrupted pre-start launch; bead reopened")
             continue
-        if not (repo and number and conversation):
+        if not (repo and (number or bead_source(metadata)) and conversation):
             continue
         try:
             # Controller-owned finalization runs before the legacy reopen path.
@@ -1268,11 +1276,11 @@ def reconcile(token):
             # candidate, so no PR is not evidence that it failed.
             if finalize_terminal_candidate(bead, token):
                 continue
-            if has_open_pr(repo, number, token):
+            if has_open_work_pr(metadata, token):
                 continue
             worker = isolation.from_metadata(metadata, active_conversation_key(metadata))
             if not worker:
-                print(f"  {repo}#{number}: legacy worker has no isolated lifecycle metadata; claim retained",
+                print(f"  {work_name(metadata)}: legacy worker has no isolated lifecycle metadata; claim retained",
                       file=sys.stderr)
                 continue
             status = worker_terminal_status(worker)
@@ -1283,9 +1291,8 @@ def reconcile(token):
             attempts = int((bead.get("metadata") or {}).get(attempts_key(tier)) or 0) + 1
             beads.set_metadata(bead["id"], **{attempts_key(tier): attempts})
             beads.reopen(bead["id"])
-            gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
-                  {"body": "Worker ended without a pull request; returned to the queue."})
-            print(f"  {repo}#{number}: worker {status}; bead reopened (attempt {attempts} at {tier})")
+            report_work(bead, "Worker ended without a pull request; returned to the queue.", token)
+            print(f"  {work_name(metadata)}: worker {status}; bead reopened (attempt {attempts} at {tier})")
             # A model that has failed twice will fail again. Move the work up the
             # ladder rather than letting one hard issue stall the whole chain.
             escalate({**bead, "metadata": {**(bead.get("metadata") or {}),
@@ -1296,7 +1303,7 @@ def reconcile(token):
         except Exception as exc:  # noqa: BLE001 - one bad bead must not abort the scan
             try:
                 alert = str(exc).replace(token, "[redacted]")
-                view_registry.record_alert(f"Controller could not reconcile {repo}#{number}: {alert}")
+                view_registry.record_alert(f"Controller could not reconcile {work_name(metadata)}: {alert}")
             except Exception:  # alert visibility must not block reconciliation
                 pass
             print(f"could not reconcile {bead['id']} ({exc}); claim retained", file=sys.stderr)
@@ -1348,9 +1355,9 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
             if (any(label in exclude for label in bead.get("labels") or [])
                     or (blocked and not has_tier_label(bead)
                         and _held_tier(bead, blocked, token))):
-                print(f"  {metadata.get('repo')}#{metadata.get('issue')}: held by capacity/policy gate")
+                print(f"  {work_name(metadata)}: held by capacity/policy gate")
             elif admitted < max_spawn:
-                print(f"  {metadata.get('repo')}#{metadata.get('issue')}: would spawn")
+                print(f"  {work_name(metadata)}: would spawn")
                 admitted += 1
         return admitted
 
@@ -1961,6 +1968,96 @@ def give_up_on_closed_bead_pull(repo, pull, index):
     return True
 
 
+# What a given-up repo bead carries on the server: out of fleet's claim and in
+# front of a human until someone clears them.
+BEAD_GIVE_UP_LABELS = (server_beads.FAILED_LABEL, server_beads.HUMAN_LABEL)
+
+
+def total_attempts(metadata):
+    return sum(int(value or 0) for key, value in metadata.items()
+               if str(key).startswith("attempts_") and str(value or 0).isdigit())
+
+
+def _bead_status_pending(mirror):
+    metadata = mirror.get("metadata") or {}
+    if not bead_source(metadata):
+        return False
+    if mirror.get("status") != "closed":
+        return True
+    return bool((metadata.get("completion_pr") and not metadata.get("bead_closed"))
+                or (metadata.get("bead_give_up") and not metadata.get("bead_released")))
+
+
+def project_one_bead_status(mirror, token):
+    """Bring one repo bead on the server in line with its mirror.
+
+    Every step is guarded by a mirror flag written only after the server write
+    succeeded, so a failed or skipped scan simply repeats the step next time.
+    A give-up closes the mirror: intake then treats a human's requeue of the
+    server bead as new work rather than a claim the fleet still holds.
+    """
+    metadata = mirror.get("metadata") or {}
+    database, bead_id = bead_source(metadata)
+    repo = metadata["repo"]
+    if mirror.get("status") == "closed" and metadata.get("completion_pr") and not metadata.get("bead_closed"):
+        for key, line in bead_work.memory_entries(bead_id, bead_work.learned_from_metadata(metadata)):
+            server_beads.remember(database, key, line)
+        server_beads.close(database, bead_id, metadata.get("bead_pr_url")
+                           or f"{GITEA}/{repo}/pulls/{metadata['completion_pr']}")
+        beads.set_metadata(mirror["id"], bead_closed=1)
+        print(f"  {repo} {bead_id}: closed on the beads server")
+        return
+    if metadata.get("bead_give_up") and not metadata.get("bead_released"):
+        reason = metadata["bead_give_up"]
+        server_beads.note(database, bead_id, f"Fleet gave up: {reason}")
+        # release is False on any bd failure, not only a lost claim; the
+        # labels still keep the bead away from fleet and in front of a human.
+        if not server_beads.release(database, bead_id, reason):
+            print(f"  {repo} {bead_id}: unclaiming failed or fleet no longer held the claim")
+        server_beads.add_labels(database, bead_id, list(BEAD_GIVE_UP_LABELS))
+        beads.set_metadata(mirror["id"], bead_released=1)
+        if mirror.get("status") != "closed":
+            beads.close(mirror["id"])
+        print(f"  {repo} {bead_id}: handed back for a human ({reason})")
+        return
+    if mirror.get("status") == "closed":
+        return
+    attempts = total_attempts(metadata)
+    if attempts > int(metadata.get("bead_noted_attempts") or 0):
+        detail = (metadata.get("recovery_result") or "worker ended without a candidate")[-500:]
+        server_beads.note(database, bead_id, f"Fleet attempt {attempts} failed at tier "
+                                             f"{current_tier(mirror)}: {detail}")
+        beads.set_metadata(mirror["id"], bead_noted_attempts=attempts)
+    if metadata.get("phase") == PHASE_AWAITING_CI and not metadata.get("bead_noted_pr"):
+        pull = open_bead_pull(repo, bead_id, token)
+        if pull:
+            server_beads.note(database, bead_id, f"Fleet opened pull request {pull.get('html_url')}")
+            beads.set_metadata(mirror["id"], bead_noted_pr=pull["number"])
+
+
+def project_bead_status(token):
+    """Mirror bead-sourced progress onto the shared server, once per scan.
+
+    Nothing writes to the server mid-lifecycle; this pass derives every note,
+    close and hand-back from queue state, so a server outage only delays it.
+    """
+    pending = [row for row in beads.list_all() if _bead_status_pending(row)]
+    if not pending:
+        return
+    if not server_beads.reachable():
+        print(f"beads server {server_beads.HOST}:{server_beads.PORT} unreachable; "
+              "bead status updates wait for the next scan")
+        return
+    for mirror in pending:
+        try:
+            project_one_bead_status(mirror, token)
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one bead must not stop the others
+            print(f"  {work_name(mirror.get('metadata') or {})}: bead status deferred "
+                  f"({one_line(exc, token)})", file=sys.stderr)
+
+
 def ci_phase_allows_retry(bead, pull):
     """Whether a red status is eligible for another model attempt.
 
@@ -1984,23 +2081,21 @@ def ci_phase_allows_retry(bead, pull):
 def mark_ci_stuck(bead, attempts, token):
     """Make exhausted CI repair durable and visible, rather than merely logging it."""
     metadata = bead.get("metadata") or {}
-    repo, number = metadata["repo"], metadata["issue"]
     tier = current_tier(bead)
     beads.set_labels(bead["id"], [f"tier:{tier}", STUCK_LABEL])
     set_phase(bead, PHASE_STUCK, ci_attempts=attempts,
               stuck_reason="CI remediation exhausted")
-    gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST", {
-        "body": f"CI remediation exhausted after {attempts} local attempt(s); "
-                "the bead is now agent-stuck with its candidate artifacts retained."
-    })
-    print(f"  {repo}#{number}: CI red after {attempts} fix attempts -- marked stuck")
+    report_work(bead, f"CI remediation exhausted after {attempts} local attempt(s); "
+                      "the bead is now agent-stuck with its candidate artifacts retained.",
+                token, give_up=True)
+    print(f"  {work_name(metadata)}: CI red after {attempts} fix attempts -- marked stuck")
 
 
 def handle_ci_exhaustion(bead, attempts, token, dry_run):
     """Report exhaustion in dry-run mode; only a real scan may change Beads."""
     metadata = bead.get("metadata") or {}
     if dry_run:
-        print(f"  {metadata.get('repo')}#{metadata.get('issue')}: CI red after {attempts} "
+        print(f"  {work_name(metadata)}: CI red after {attempts} "
               "fix attempts -- would mark stuck")
     elif metadata.get("phase") != PHASE_STUCK:
         mark_ci_stuck(bead, attempts, token)
@@ -2233,12 +2328,10 @@ def mark_ci_wait_stuck(bead, token, reason):
     metadata = bead.get("metadata") or {}
     beads.set_labels(bead["id"], [f"tier:{current_tier(bead)}", STUCK_LABEL])
     set_phase(bead, PHASE_STUCK, stuck_reason=reason, publication_state="ci-wait-stuck")
-    gitea(f"/repos/{metadata['repo']}/issues/{metadata['issue']}/comments", token, "POST", {
-        "body": f"Waiting for CI stopped: {reason}. The merge gate requires green "
-                "checks. Add or fix the workflow (or the runner), then remove the "
-                f"`{STUCK_LABEL}` label from the bead to resume."
-    })
-    print(f"  {metadata['repo']}#{metadata['issue']}: CI wait stuck ({reason})")
+    report_work(bead, f"Waiting for CI stopped: {reason}. The merge gate requires green "
+                      "checks. Add or fix the workflow (or the runner), then remove the "
+                      f"`{STUCK_LABEL}` label from the bead to resume.", token, give_up=True)
+    print(f"  {work_name(metadata)}: CI wait stuck ({reason})")
 
 
 def mark_repair_stuck(bead, token, reason):
@@ -2247,11 +2340,10 @@ def mark_repair_stuck(bead, token, reason):
     beads.set_labels(bead["id"], [f"tier:{current_tier(bead)}", STUCK_LABEL])
     set_phase(bead, PHASE_STUCK, repair_stuck_reason=reason,
               publication_state="repair-stuck")
-    gitea(f"/repos/{metadata['repo']}/issues/{metadata['issue']}/comments", token, "POST", {
-        "body": f"Retained-candidate repair stopped: {reason}. "
-                "The candidate workspace was retained for human inspection."
-    })
-    print(f"  {metadata['repo']}#{metadata['issue']}: retained repair stuck ({reason})")
+    report_work(bead, f"Retained-candidate repair stopped: {reason}. "
+                      "The candidate workspace was retained for human inspection.",
+                token, give_up=True)
+    print(f"  {work_name(metadata)}: retained repair stuck ({reason})")
 
 
 def queue_retained_repair(bead, token, reason):
@@ -2389,7 +2481,8 @@ def finalize_conflict_candidate(bead, token):
     metadata = bead.get("metadata") or {}
     if metadata.get("phase") not in {PHASE_CONFLICT_RUNNING, PHASE_CONFLICT_VERIFYING}:
         return False
-    repo, number = metadata["repo"], metadata["issue"]
+    repo, source = metadata["repo"], bead_source(metadata)
+    subject = f"bead {source[1]}" if source else f"issue {metadata.get('issue')}"
     branch, head, base = (metadata.get(name) for name in
                           ("candidate_branch", "conflict_head_sha", "conflict_base_sha"))
     workspace = metadata.get("candidate_workspace")
@@ -2422,7 +2515,7 @@ def finalize_conflict_candidate(bead, token):
                                   + verification.detail[-1200:])
                 return True
             commit = recovery.commit_conflict(candidate, head, base,
-                                              f"Resolve integration conflict for issue {number}")
+                                              f"Resolve integration conflict for {subject}")
             set_phase(bead, PHASE_CONFLICT_VERIFYING, candidate_commit=commit,
                       conflict_trusted_workspace=str(trusted), publication_state="conflict-committed")
             metadata = {**metadata, "candidate_commit": commit,
@@ -2452,7 +2545,7 @@ def finalize_conflict_candidate(bead, token):
         if STUCK_LABEL in (bead.get("labels") or []):
             beads.set_labels(bead["id"], [label for label in bead["labels"]
                                            if label != STUCK_LABEL])
-        print(f"  {repo}#{number}: resolved PR #{metadata['conflict_pr']} with merge {commit[:12]}")
+        print(f"  {work_name(metadata)}: resolved PR #{metadata['conflict_pr']} with merge {commit[:12]}")
     except Exception as exc:  # noqa: BLE001 - retained commit can replay next scan
         detail = one_line(exc, token)
         failures = int(metadata.get("conflict_finalize_failures") or 0) + 1
@@ -2460,7 +2553,7 @@ def finalize_conflict_candidate(bead, token):
                            stuck_reason=f"conflict finalization retrying: {detail}")
         if failures >= 3 and STUCK_LABEL not in (bead.get("labels") or []):
             beads.set_labels(bead["id"], [*(bead.get("labels") or []), STUCK_LABEL])
-        print(f"  {repo}#{number}: conflict finalization deferred ({detail}); "
+        print(f"  {work_name(metadata)}: conflict finalization deferred ({detail}); "
               f"retry {failures}", file=sys.stderr)
     return True
 
@@ -2850,17 +2943,17 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
             if bead.get("status") != "in_progress":
                 # reap_orphan_workers owns workers of in_progress beads only, so
                 # a fix launched here would be reaped next scan, attempt spent.
-                print(f"  {repo}#{issue_number}: CI red, but bead {bead['id']} is "
+                print(f"  {work_name(bead.get('metadata') or {})}: CI red, but bead {bead['id']} is "
                       f"{bead.get('status')}, not in_progress")
                 continue
             metadata = bead.get("metadata") or {}
             phase_name = metadata.get("phase")
             if phase_name in {PHASE_CI_RUNNING, PHASE_VERIFYING, PHASE_CI_PREPARING}:
-                print(f"  {repo}#{issue_number}: CI repair already {phase_name}")
+                print(f"  {work_name(bead.get('metadata') or {})}: CI repair already {phase_name}")
                 continue
             if phase_name == PHASE_AWAITING_CI:
                 if not ci_phase_allows_retry(bead, pr):
-                    print(f"  {repo}#{issue_number}: waiting for published candidate CI")
+                    print(f"  {work_name(bead.get('metadata') or {})}: waiting for published candidate CI")
                     continue
                 # The current candidate, not a stale prior SHA, has terminally
                 # failed. It is now eligible for one evidence-backed retry.
@@ -2872,15 +2965,15 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
                 handle_ci_exhaustion(bead, attempts, token, dry_run)
                 continue
             if spawned >= max_spawn:
-                print(f"  {repo}#{issue_number}: CI red, but spawn cap reached")
+                print(f"  {work_name(bead.get('metadata') or {})}: CI red, but spawn cap reached")
                 continue
             tier = current_tier(bead)
             if tier == "frontier":
                 if usage.choose_provider(used) is None:
-                    print(f"  {repo}#{issue_number}: CI repair blocked; frontier usage unavailable")
+                    print(f"  {work_name(bead.get('metadata') or {})}: CI repair blocked; frontier usage unavailable")
                     continue
             elif tier in usage.PROVIDERS and not usage.available(tier, used.get(tier)):
-                print(f"  {repo}#{issue_number}: CI repair blocked; {tier} usage unavailable")
+                print(f"  {work_name(bead.get('metadata') or {})}: CI repair blocked; {tier} usage unavailable")
                 continue
             # The attempt marker is posted once the launch is certain (after any
             # broker grant), so a refused launch does not consume a CI attempt.
@@ -2906,7 +2999,7 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
             except Exception as exc:  # noqa: BLE001 - one PR must not stop the scan
                 if launch_recorded[0]:
                     beads.set_metadata(bead["id"], phase="ci-failed", worker_container="")
-                print(f"  {repo}#{issue_number}: CI repair launch failed ({one_line(exc, token)})",
+                print(f"  {work_name(bead.get('metadata') or {})}: CI repair launch failed ({one_line(exc, token)})",
                       file=sys.stderr)
                 continue
             if not dry_run:
@@ -2921,7 +3014,7 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
                           publication_state="prepared")
                 set_phase(bead, PHASE_CI_RUNNING, publication_state="running")
             spawned += 1
-            print(f"  {repo}#{issue_number}: CI red, spawned fix {(spawned_fix[0].conversation if spawned_fix else '(dry run)')}")
+            print(f"  {work_name(bead.get('metadata') or {})}: CI red, spawned fix {(spawned_fix[0].conversation if spawned_fix else '(dry run)')}")
     return spawned
 
 
@@ -3010,6 +3103,17 @@ def _main():
                 merge_ready_pulls(repo, settings["integration_branch"], bot, token)
             except Exception as exc:  # noqa: BLE001 - one repo must not stop the scan
                 print(f"  {repo}: integration phase failed ({exc})", file=sys.stderr)
+
+    # Merges and give-ups above are now settled in the queue; carry them to
+    # the shared beads server, where workstations see them (vap-y6j.6).
+    if not args.dry_run:
+        phase("bead-status")
+        try:
+            project_bead_status(token)
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - visibility must not stop the scan
+            print(f"bead status projection failed ({one_line(exc, token)})", file=sys.stderr)
 
     spawned = 0
     used = provider_usage()
