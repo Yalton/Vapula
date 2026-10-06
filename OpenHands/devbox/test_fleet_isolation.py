@@ -260,6 +260,40 @@ class IsolationTests(unittest.TestCase):
         isolation._run(["ps"])
         self.assertIsNone(run.call_args.kwargs["env"])
 
+    def test_shared_skills_checkout_is_mounted_read_only(self):
+        with tempfile.TemporaryDirectory() as skills:
+            with patch.dict(os.environ, {"FLEET_SKILLS_DIR": skills}):
+                args = isolation.skills_mount("/dst/skills")
+        self.assertEqual(args, ["--mount", f"type=bind,src={Path(skills).resolve()},dst=/dst/skills,readonly"])
+
+    def test_missing_skills_checkout_mounts_nothing_and_warns(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = str(Path(directory) / "fleet-skills")
+            with patch.dict(os.environ, {"FLEET_SKILLS_DIR": missing}), \
+                    patch("builtins.print") as warn:
+                self.assertEqual(isolation.skills_mount("/dst/skills"), [])
+        self.assertIn(missing, str(warn.call_args))
+
+    def test_claude_worker_loads_shared_skills_through_add_dir(self):
+        from fleet import claude_worker
+        with tempfile.TemporaryDirectory() as skills:
+            with patch.dict(os.environ, {"FLEET_SKILLS_DIR": skills}):
+                args, _ = claude_worker.launch_args("fleet-worker-test", Path("/w"), "p", "tok", "sess")
+        self.assertIn(f"type=bind,src={Path(skills).resolve()},dst={isolation.CLAUDE_SKILLS_MOUNT},readonly", args)
+        self.assertTrue(args[-1].endswith(f" --add-dir {isolation.SKILLS_ADD_DIR}"))
+        self.assertEqual(isolation.CLAUDE_SKILLS_MOUNT, isolation.SKILLS_ADD_DIR + "/.claude/skills")
+        # Home stays the empty tmpfs: nothing is mounted beneath ~/.claude.
+        self.assertNotIn("/home/openhands/.claude", " ".join(args))
+
+    def test_claude_worker_without_skills_checkout_is_unchanged(self):
+        from fleet import claude_worker
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(os.environ, {"FLEET_SKILLS_DIR": str(Path(directory) / "none")}), \
+                    patch("builtins.print"):
+                args, _ = claude_worker.launch_args("fleet-worker-test", Path("/w"), "p", "tok", "sess")
+        self.assertEqual(args[-1], claude_worker.COMMAND)
+        self.assertNotIn("readonly", " ".join(args))
+
 
 if __name__ == "__main__":
     unittest.main()

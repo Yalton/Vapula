@@ -145,6 +145,20 @@ else
   esac
 fi
 
+# Shared skills: a checkout of the fleet-skills repository that workers mount
+# read-only (fleet.settings.skills_dir). Fetched with devhost's own SSH key,
+# never the bot token: a repository the bot can see becomes a tracked fleet
+# repo. A repository that cannot be reached leaves the current checkout (or
+# none) in place and only warns; workers then start without fleet skills.
+SKILLS_REPO="${FLEET_SKILLS_REPO:-git@gitea.example:yalt/fleet-skills.git}"
+ssh "$HOST" "dir=\$HOME/agent-fleet/skills; \
+  if [ -d \$dir/.git ]; then \
+    if git -C \$dir pull --ff-only --quiet; then echo \"skills: \$(git -C \$dir rev-parse --short HEAD)\"; \
+    else echo 'skills: pull FAILED; keeping the current checkout' >&2; fi; \
+  elif [ -e \$dir ]; then echo \"skills: \$dir is not a git checkout; workers start without fleet skills\" >&2; \
+  elif git clone --quiet ${SKILLS_REPO} \$dir; then echo \"skills: cloned \$(git -C \$dir rev-parse --short HEAD)\"; \
+  else echo 'skills: could not clone ${SKILLS_REPO}; workers start without fleet skills' >&2; fi"
+
 # The worker registry Fleet Messenger reads holds worker keys and stays
 # controller-only.
 ssh "$HOST" "sudo install -d -o \$(id -u) -g \$(id -g) -m 0700 \$HOME/agent-fleet/view"

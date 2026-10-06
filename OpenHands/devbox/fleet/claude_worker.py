@@ -102,8 +102,11 @@ def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str
     if state is not None:
         env["CLAUDE_CONFIG_DIR"] = STATE_MOUNT
         mount = ["--mount", f"type=bind,src={state},dst={STATE_MOUNT}"]
+    skills = isolation.skills_mount(isolation.CLAUDE_SKILLS_MOUNT)
+    if skills:
+        command += f" --add-dir {isolation.SKILLS_ADD_DIR}"
     return isolation._hardening_args(name, checkout, network=isolation.WORKER_NETWORK, detached=True) + [
-        *mount, *isolation.env_args(env), "--entrypoint", "/bin/sh", isolation.IMAGE, "-c", command,
+        *mount, *skills, *isolation.env_args(env), "--entrypoint", "/bin/sh", isolation.IMAGE, "-c", command,
     ], env
 
 

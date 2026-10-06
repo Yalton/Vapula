@@ -192,6 +192,16 @@ class DeployTests(unittest.TestCase):
         self.assertFalse(any("name=^fleet-worker-" in line for line in log))
         self.assertIn("broker unchanged", result.stdout)
 
+    def test_shared_skills_checkout_is_cloned_or_pulled_before_the_scan_timer(self):
+        _, log = self.deploy()
+        skills = self.index(log, "agent-fleet/skills")
+        self.assertIn("pull --ff-only", log[skills])
+        self.assertIn("git clone", log[skills])
+        self.assertIn("git@gitea.example:yalt/fleet-skills.git", log[skills])
+        # A missing repository warns rather than failing the deploy.
+        self.assertIn("workers start without fleet skills", log[skills])
+        self.assertLess(skills, self.index(log, "enable --now agent-fleet-scan.timer"))
+
     def test_registry_dir_is_private_and_retired_fleet_view_is_removed(self):
         _, log = self.deploy()
         dirs = self.index(log, "agent-fleet/view")

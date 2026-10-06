@@ -333,6 +333,11 @@ def avatars_dir() -> Path:
     return Path(os.environ.get("FLEET_AVATARS_DIR") or Path.home() / "agent-fleet/avatars")
 
 
+def skills_dir() -> Path:
+    """The shared fleet-skills checkout deploy.sh keeps current; workers mount it read-only."""
+    return Path(os.environ.get("FLEET_SKILLS_DIR") or Path.home() / "agent-fleet/skills")
+
+
 def messenger_config_path() -> Path:
     return Path(os.environ.get("FLEET_MESSENGER_CONFIG") or Path.home() / ".config/agent-fleet/messenger.json")
 
