@@ -115,7 +115,20 @@ def reopen(bead_id):
     that already has one, even an open bead, so reopening without clearing it
     strands the work forever -- ready lists it, claim refuses it, and nothing
     ever picks it up again.
+
+    bd >= 1.3 refuses `assign <id> ""` on another actor's live in_progress
+    claim, and the fleet always reopens on a dead or abandoned worker's
+    behalf. `unclaim --force` releases it and resets status, assignee,
+    started_at and the lease in one step -- exactly the pre-claim state.
     """
+    try:
+        run_json(["unclaim", bead_id, "--force"])
+        return
+    except subprocess.CalledProcessError:
+        # bd 1.2.2 has no `unclaim` (and never refuses the assign below, though
+        # it leaves started_at behind); bd 1.3 refuses `unclaim` for a bead
+        # with no assignee, where the assign below is not refused either.
+        pass
     run_json(["assign", bead_id, ""])
     # `update --status open` reports an error for an already-open stale claim;
     # assignee clearing above is still the essential recovery action.

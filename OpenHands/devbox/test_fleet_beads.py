@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -132,17 +135,86 @@ class LabelTests(unittest.TestCase):
 
 
 class ReopenTests(unittest.TestCase):
-    def test_reopen_also_clears_the_assignee(self):
-        """`bd ready --claim` skips any bead that already has an assignee, even
-        an open one. Reopening without clearing it strands the bead forever:
-        ready lists it, claim refuses it, and nothing ever works it again."""
+    def test_reopen_force_unclaims_so_a_held_claim_cannot_refuse_it(self):
+        """bd >= 1.3 refuses `assign <id> ""` on another actor's in_progress
+        claim. The fleet reopens on the dead worker's behalf, so it releases
+        with `unclaim --force`, which also clears started_at and the lease."""
         calls = []
         with patch.object(beads, "run_json", side_effect=lambda a, actor=None: calls.append(a) or []):
             beads.reopen("fleet-1")
 
-        self.assertTrue(any("--status" in c for c in calls))
-        assign = [c for c in calls if c and c[0] == "assign"]
-        self.assertEqual(assign, [["assign", "fleet-1", ""]])
+        self.assertEqual(calls, [["unclaim", "fleet-1", "--force"]])
+
+    def test_reopen_falls_back_to_unassigning_when_unclaim_fails(self):
+        """bd 1.2.2 has no `unclaim`, and 1.3 refuses it for an unassigned bead.
+        `bd ready --claim` skips any bead that already has an assignee, even
+        an open one, so the fallback must still clear it and reopen."""
+        calls = []
+
+        def fake(args, actor=None):
+            calls.append(args)
+            if args[0] == "unclaim":
+                raise subprocess.CalledProcessError(1, args)
+            return []
+
+        with patch.object(beads, "run_json", side_effect=fake):
+            beads.reopen("fleet-1")
+
+        self.assertEqual(calls[1:], [
+            ["assign", "fleet-1", ""],
+            ["update", "fleet-1", "--status", "open"],
+        ])
+
+    def test_fallback_tolerates_update_refusing_an_already_open_bead(self):
+        def fake(args, actor=None):
+            if args[0] in ("unclaim", "update"):
+                raise subprocess.CalledProcessError(1, args)
+            return []
+
+        with patch.object(beads, "run_json", side_effect=fake):
+            beads.reopen("fleet-1")
+
+
+def _bd_path():
+    """The bd on PATH, so the integration test runs against whatever version
+    this machine has rather than a hard-coded install location."""
+    return shutil.which("bd")
+
+
+@unittest.skipUnless(_bd_path() and shutil.which("git"), "real bd and git required")
+class RealBdReopenTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        db = Path(self.temp.name)
+        subprocess.run(["git", "init", "-q", str(db)], check=True)
+        subprocess.run([_bd_path(), "init", "--prefix", "t", "--non-interactive",
+                        "--init-if-missing", "--stealth"], cwd=db, check=True,
+                       capture_output=True, text=True)
+        for name, value in (("BD_BIN", _bd_path()), ("DB_DIR", db)):
+            patcher = patch.object(beads, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _show(self, bead_id):
+        return beads._first(beads.run_json(["show", bead_id]))
+
+    def test_reopen_returns_a_claimed_bead_to_its_pre_claim_state(self):
+        bead_id = beads.create("Work", body="b", external_ref="gitea-o/r#1", metadata={})
+        self.assertEqual(beads.ready_claim(actor="dead-worker")["id"], bead_id)
+
+        beads.reopen(bead_id)
+
+        row = self._show(bead_id)
+        self.assertEqual(row["status"], "open")
+        self.assertFalse(row.get("assignee"))
+        has_unclaim = subprocess.run([_bd_path(), "unclaim", "--help"],
+                                     capture_output=True).returncode == 0
+        if has_unclaim:
+            # Older bd has no CLI way to clear started_at; newer bd must.
+            self.assertFalse(row.get("started_at"))
+        # Another worker can take it again.
+        self.assertEqual(beads.ready_claim(actor="next-worker")["id"], bead_id)
 
 
 if __name__ == "__main__":
