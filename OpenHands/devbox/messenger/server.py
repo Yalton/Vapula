@@ -32,6 +32,7 @@ PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction
                  "pr_number", "pr_url", "followups", "repo_created", "planner", "bead_seq", "api_client",
                  "created_at", "updated_at")
 COOKIE = "fm_session"
+DRAIN_TIMEOUT = 2  # seconds a refused request may take to hand over its unread body
 MAX_BODY = 65536
 KEEPALIVE_SECONDS = 5
 JOB_LIMIT_RETRY_SECONDS = 60  # a job takes minutes; sooner would only be refused again
@@ -83,6 +84,8 @@ def model_warnings(settings):
     """
     found = []
     for index, agent in enumerate(settings.agents):
+        if agent.archived:
+            continue
         engine = agent.engine
         for provider in ("claude", "codex"):
             if engine.runtime == "auto":
@@ -702,10 +705,15 @@ def serve(app, host, port):
             match = re.fullmatch(r"/api/threads/([A-Za-z0-9_.-]+)/stream", url.path)
             if method == "GET" and match:
                 return self._stream(match.group(1), url)
-            refused = app.precheck(method, self.path, dict(self.headers))
+            try:
+                refused = app.precheck(method, self.path, dict(self.headers))
+            except Exception as exc:  # noqa: BLE001
+                print(f"messenger: request failed ({type(exc).__name__})", file=sys.stderr)
+                refused = 500, {"Content-Type": "application/json"}, json.dumps({"error": "internal error"}).encode()
             if refused:
                 self.close_connection = True  # the unread body must not be parsed as a request
-                return self._send(*refused)
+                self._send(*refused)
+                return self._drain()
             try:
                 body = self.rfile.read(body_length(self.headers, request_limit(method, self.path)) or 0)
             except RequestError as exc:
@@ -719,6 +727,25 @@ def serve(app, host, port):
                 status, headers = 500, {"Content-Type": "application/json"}
                 payload = json.dumps({"error": "internal error"}).encode()
             self._send(status, headers, payload)
+
+        def _drain(self):
+            """Read and discard the announced body (avatar-sized at most, briefly) so closing does not reset the reply."""
+            try:
+                left = min(body_length(self.headers, avatars.MAX_BODY), avatars.MAX_BODY)
+            except RequestError:
+                return
+            old = self.connection.gettimeout()
+            self.connection.settimeout(DRAIN_TIMEOUT)
+            try:
+                while left > 0:
+                    chunk = self.rfile.read1(min(left, 65536))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+            except OSError:
+                pass
+            finally:
+                self.connection.settimeout(old)
 
         def _send(self, status, headers, payload):
             self.send_response(status)

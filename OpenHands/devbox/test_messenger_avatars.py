@@ -126,8 +126,8 @@ class AvatarRouteTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.avatars.iterdir()), ["README", "local-3f9a1c0b2d4e.webp"])
         self.assertEqual(self.upload("nobody", png())[0], 404)
 
-    def request(self, path, headers, length=600_000):
-        """The status line of a raw POST that announces *length* bytes and sends none of them."""
+    def request(self, path, headers, length=600_000, send=0):
+        """The status line of a raw POST that announces *length* bytes and sends *send* of them."""
         if not hasattr(self, "port"):
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
@@ -143,7 +143,7 @@ class AvatarRouteTests(unittest.TestCase):
         with conn:
             lines = [f"POST {path} HTTP/1.1", f"Host: 127.0.0.1:{port}", f"Content-Length: {length}",
                      *[f"{k}: {v}" for k, v in headers.items()], "", ""]
-            conn.sendall("\r\n".join(lines).encode())
+            conn.sendall("\r\n".join(lines).encode() + b"x" * send)
             return conn.recv(4096).split(b"\r\n", 1)[0].decode()
 
     def test_the_body_is_not_read_before_the_request_is_authenticated(self):
@@ -156,6 +156,18 @@ class AvatarRouteTests(unittest.TestCase):
         self.assertIn(" 415 ", self.request(path, {"Cookie": self.cookie}))
         self.assertIn(" 404 ", self.request("/api/agents/nobody/avatar", {**json_type, "Cookie": self.cookie}))
         self.assertIn(" 413 ", self.request(path, {**json_type, "Cookie": self.cookie}, length=10_000_000))
+
+    def test_a_refusal_survives_a_client_that_sends_the_whole_body(self):
+        # Closing with the body unread would reset the connection and the browser would never see the 401.
+        json_type = {"Content-Type": "application/json"}
+        for _ in range(3):
+            line = self.request("/api/agents/local/avatar", json_type, length=600_000, send=600_000)
+            self.assertIn(" 401 ", line)
+
+    def test_a_precheck_that_fails_is_a_500_not_a_dropped_connection(self):
+        with patch.object(self.app, "precheck", side_effect=RuntimeError("boom")):
+            line = self.request("/api/agents/local/avatar", {"Content-Type": "application/json"}, length=10)
+        self.assertIn(" 500 ", line)
 
     def test_a_png_fallback_above_the_64_kb_body_cap_is_accepted_up_to_512_kb(self):
         big = png(pad=300 * 1024)

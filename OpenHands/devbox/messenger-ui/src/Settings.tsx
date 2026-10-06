@@ -233,7 +233,7 @@ export function Settings({ onBack, onSaved, onAuthLost }:
     </div>}
     {error && !placed && <div role="alert" className="border-b border-rose-300/20 bg-rose-300/10 px-5 py-3 text-sm text-rose-200">{error.message}</div>}
     {notice && <p role="status" className="px-5 pt-3 text-sm text-emerald-300">{notice}</p>}
-    {warnings.map((w) => <p key={w} data-testid="warning" className="px-5 pt-1 text-sm text-amber-300">{w}</p>)}
+    {warnings.map((w, i) => <p key={`${i}:${w}`} data-testid="warning" className="px-5 pt-1 text-sm text-amber-300">{w}</p>)}
     {tab === "agents" ? <div className="grid grid-cols-1 gap-5 p-5 lg:grid-cols-[18rem_minmax(0,1fr)]">
       <section aria-label="Agent list" className="space-y-1.5">
         {active.map(card)}

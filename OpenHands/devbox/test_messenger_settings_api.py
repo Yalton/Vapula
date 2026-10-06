@@ -102,6 +102,12 @@ class ReadAndSaveTests(SettingsApiCase):
         self.assertIn("gpt-6", body["warnings"][0]["message"])
         self.assertIn("gpt-5", body["warnings"][0]["message"])
 
+    def test_archived_agents_are_not_warned_about(self):
+        raw = self.settings()
+        raw["agents"][2]["engine"]["model"] = "gpt-6"
+        raw["agents"][2]["archived"] = True
+        self.assertEqual(self.put(raw)[1]["warnings"], [])
+
     def test_a_stale_version_gets_409_with_the_current_version(self):
         raw = self.settings()
         self.put(raw)
