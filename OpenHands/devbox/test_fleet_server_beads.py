@@ -24,7 +24,7 @@ class FakeBd:
     """Records bd commands; answers by subcommand; can refuse some."""
 
     VERBS = ("init", "config", "ready", "show", "note", "close", "unclaim", "label",
-             "remember", "memories")
+             "remember", "memories", "update")
 
     def __init__(self, answers=None, fail=()):
         self.calls, self.answers, self.fail = [], answers or {}, set(fail)
@@ -119,6 +119,12 @@ class CommandTests(ServerBeadsTestCase):
         self.assertEqual(args[args.index("--exclude-label") + 1], "fleet:failed,human")
         self.assertEqual(args[-1], "--json")
 
+    def test_claim_never_takes_an_epic(self):
+        fake = self.bd(answers={"ready": "[]"})
+        server_beads.claim("vap")
+        args = fake.commands("ready")[0]
+        self.assertEqual(args[args.index("--exclude-type") + 1], "epic")
+
     def test_claim_returns_none_when_nothing_is_ready(self):
         self.bd(answers={"ready": "[]"})
         self.assertIsNone(server_beads.claim("vap"))
@@ -165,6 +171,12 @@ class CommandTests(ServerBeadsTestCase):
         fake = self.bd()
         server_beads.add_labels("vap", "vap-1", ["fleet:failed", "human"])
         self.assertEqual(fake.calls[-1][0][-4:], ["label", "add", "vap-1", "fleet:failed,human"])
+
+    def test_labels_are_removed_in_one_call(self):
+        fake = self.bd()
+        server_beads.remove_labels("vap", "vap-1", ["fleet:failed", "human"])
+        self.assertEqual(fake.calls[-1][0][-6:], ["update", "vap-1", "--remove-label", "fleet:failed",
+                                                  "--remove-label", "human"])
 
 
 class ReachableTests(unittest.TestCase):
@@ -241,6 +253,13 @@ class RealServerTests(unittest.TestCase):
         for thread in threads:
             thread.join(60)
         self.assertEqual(sum(1 for row in results if row), 1)
+
+    def test_a_claim_skips_an_epic_for_the_task_behind_it(self):
+        with self.as_stub(0):
+            server_beads.run("itest", ["create", "Big epic", "-p", "0", "-t", "epic"])
+            server_beads.run("itest", ["create", "Small task", "-p", "2", "-t", "task"])
+            claimed = server_beads.claim("itest")
+        self.assertEqual(claimed["title"], "Small task")
 
     def test_a_memory_written_through_one_stub_is_read_through_the_other(self):
         with self.as_stub(0):

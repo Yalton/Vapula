@@ -964,7 +964,7 @@ def preflight_enrolled_repos(repos, token):
             if previous != problem:
                 beads.set_metadata(bead["id"], phase=PHASE_STUCK,
                                    preflight_blocked=problem, stuck_reason=problem)
-                print(f"  {repo}#{metadata.get('issue')}: enrollment held ({problem})")
+                print(f"  {work_name(metadata)}: enrollment held ({problem})")
             if STUCK_LABEL not in labels:
                 beads.set_labels(bead["id"], [*labels, STUCK_LABEL])
         elif previous:
@@ -972,7 +972,7 @@ def preflight_enrolled_repos(repos, token):
                 beads.set_labels(bead["id"], [label for label in labels if label != STUCK_LABEL])
             beads.set_metadata(bead["id"], phase="queued", preflight_blocked="",
                                stuck_reason="")
-            print(f"  {repo}#{metadata.get('issue')}: enrollment configuration restored")
+            print(f"  {work_name(metadata)}: enrollment configuration restored")
 
 
 def ensure_integration_branch(repo, branch, token):
@@ -1269,7 +1269,7 @@ def reconcile(token):
         if retained_repair_owns(metadata):
             continue  # recover_ci_candidates owns the same claimed checkout.
         if legacy_canvas_claim(metadata):
-            print(f"  {metadata.get('repo')}#{metadata.get('issue')}: legacy Canvas worker; "
+            print(f"  {work_name(metadata)}: legacy Canvas worker; "
                   "claim retained for an operator", file=sys.stderr)
             continue
         if metadata.get("phase") == PHASE_CONFLICT_VERIFYING:
@@ -1440,9 +1440,12 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         bead_id = source[1] if source else None
         branch = work_branch(number, bead_id)
         try:
+            # A new attempt must not inherit lines a failed attempt learned:
+            # finalize only overwrites them when this attempt writes the file.
             beads.set_metadata(bead["id"], phase="preparing", attempt_kind="normal",
                                candidate_workspace=work_workspace(repo, number, bead_id),
-                               candidate_branch=branch, publication_state="preparing")
+                               candidate_branch=branch, publication_state="preparing",
+                               **({"learned": ""} if source else {}))
             issue = work_task(bead, token)
             settings = project_settings(repo, token)
             worker, workspace, starting_sha = spawn(
@@ -1542,6 +1545,8 @@ def queue_repo_bead(repo, database, claimed, tier, index):
     beads.set_metadata(existing["id"], phase="queued", issue_title=title, bead_intake_at=now,
                        bead_give_up="", bead_released="", bead_closed="", bead_noted_pr="",
                        bead_noted_attempts=0, learned="", completion_pr="",
+                       conflict_attempts=0, merge_conflict_sha="", recovery_result="",
+                       stuck_reason="", conflict_finalize_failures=0,
                        **{attempts_key(t): 0 for t in project.TIERS})
     print(f"  {repo} {claimed['id']}: requeued as {existing['id']} (tier {tier})")
     return existing["id"]
@@ -1966,10 +1971,13 @@ def complete_merged_bead_pull(repo, pull, bead_id, index):
     metadata = mirror.get("metadata") or {}
     if not merged_after_intake(pull, metadata):
         return False
-    if mirror.get("status") != "closed":
+    # Recorded even on a closed mirror: a give-up closes it, and a merge that
+    # lands afterwards must still close the bead on the server.
+    if not metadata.get("completion_pr"):
         beads.set_metadata(mirror["id"], completion_pr=pull["number"],
                            bead_pr_url=pull.get("html_url") or f"{GITEA}/{repo}/pulls/{pull['number']}")
-        beads.close(mirror["id"])
+        if mirror.get("status") != "closed":
+            beads.close(mirror["id"])
         print(f"  {repo}!{pull['number']}: completed {bead_id} and {mirror['id']}")
     return True
 
@@ -1981,7 +1989,8 @@ def give_up_on_closed_bead_pull(repo, pull, index):
     if not mirror or mirror.get("status") == "closed":
         return False
     metadata = mirror.get("metadata") or {}
-    if (metadata.get("bead_give_up") or metadata.get("phase") != PHASE_AWAITING_CI
+    # PHASE_STUCK: a pull stuck on a merge conflict keeps its candidate_commit.
+    if (metadata.get("bead_give_up") or metadata.get("phase") not in (PHASE_AWAITING_CI, PHASE_STUCK)
             or metadata.get("candidate_commit") != (pull.get("head") or {}).get("sha")):
         return False
     reason = f"pull request #{pull['number']} was closed without merging"
@@ -2009,8 +2018,9 @@ def _bead_status_pending(mirror):
         return False
     if mirror.get("status") != "closed":
         return True
-    return bool((metadata.get("completion_pr") and not metadata.get("bead_closed"))
-                or (metadata.get("bead_give_up") and not metadata.get("bead_released")))
+    if metadata.get("completion_pr"):
+        return not metadata.get("bead_closed")  # a merge outranks any give-up
+    return bool(metadata.get("bead_give_up") and not metadata.get("bead_released"))
 
 
 def project_one_bead_status(mirror, token):
@@ -2029,10 +2039,14 @@ def project_one_bead_status(mirror, token):
             server_beads.remember(database, key, line)
         server_beads.close(database, bead_id, metadata.get("bead_pr_url")
                            or f"{GITEA}/{repo}/pulls/{metadata['completion_pr']}")
+        if metadata.get("bead_released"):
+            # Merged after it was handed back: the give-up labels are now wrong.
+            server_beads.remove_labels(database, bead_id, list(BEAD_GIVE_UP_LABELS))
         beads.set_metadata(mirror["id"], bead_closed=1)
         print(f"  {repo} {bead_id}: closed on the beads server")
         return
-    if metadata.get("bead_give_up") and not metadata.get("bead_released"):
+    if (metadata.get("bead_give_up") and not metadata.get("bead_released")
+            and not metadata.get("completion_pr")):
         reason = metadata["bead_give_up"]
         server_beads.note(database, bead_id, f"Fleet gave up: {reason.rstrip('.')}. {BEAD_REQUEUE_HINT}")
         # release is False on any bd failure, not only a lost claim; the
@@ -2617,7 +2631,7 @@ def recover_ci_candidates(token):
             if metadata.get("worker_container"):
                 stop_and_revoke(bead, launched_container(metadata["worker_container"]))
             beads.set_metadata(bead["id"], phase="ci-failed", worker_container="")
-            print(f"  {metadata.get('repo')}#{metadata.get('issue')}: interrupted CI repair "
+            print(f"  {work_name(metadata)}: interrupted CI repair "
                   "launch stopped; returned to ci-failed")
             continue
         if metadata.get("phase") == PHASE_REPAIR_PREPARED:

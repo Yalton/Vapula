@@ -94,10 +94,12 @@ def run_json(database, args, *, actor=None):
 def claim(database):
     """Atomically claim the first ready bead for the fleet, or None.
 
-    `--claim` refuses `--assignee`; the claimant is the actor.
+    `--claim` refuses `--assignee`; the claimant is the actor. Epics are
+    containers, never a unit of work, so they are never claimed.
     """
     return beads._first(run_json(
-        database, ["ready", "--claim", "--exclude-label", ",".join(EXCLUDED_LABELS)],
+        database, ["ready", "--claim", "--exclude-label", ",".join(EXCLUDED_LABELS),
+                   "--exclude-type", "epic"],
         actor=ACTOR))
 
 
@@ -131,6 +133,13 @@ def release(database, bead_id, reason):
 
 def add_labels(database, bead_id, labels):
     run(database, ["label", "add", bead_id, ",".join(labels)], actor=ACTOR)
+
+
+def remove_labels(database, bead_id, labels):
+    args = ["update", bead_id]
+    for label in labels:
+        args += ["--remove-label", label]
+    run(database, args, actor=ACTOR)
 
 
 def remember(database, key, text):
