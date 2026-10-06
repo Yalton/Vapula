@@ -21,13 +21,18 @@ from fleet import beads, server_beads
 
 
 class FakeBd:
-    """Records bd commands; answers by subcommand; can refuse some."""
+    """Records bd commands; answers by subcommand; can refuse some.
 
-    VERBS = ("init", "config", "ready", "show", "note", "close", "unclaim", "label",
+    The existence probe (`count`) reports the database missing unless
+    *existing*, so a stub is created with init by default.
+    """
+
+    VERBS = ("init", "config", "count", "ready", "show", "note", "close", "unclaim", "label",
              "remember", "memories", "update", "heartbeat")
 
-    def __init__(self, answers=None, fail=()):
+    def __init__(self, answers=None, fail=(), existing=False, bare=False):
         self.calls, self.answers, self.fail = [], answers or {}, set(fail)
+        self.existing, self.bare = existing, bare
 
     def __call__(self, command, **kwargs):
         self.calls.append((command, kwargs))
@@ -44,6 +49,16 @@ class FakeBd:
                     indent=2))
         if verb in self.fail:
             raise subprocess.CalledProcessError(1, command, stderr="refused")
+        if verb == "count" and self.bare:
+            # A database that exists but holds no beads schema yet.
+            raise subprocess.CalledProcessError(1, command, stderr="", output=json.dumps(
+                {"error": "count issues: Error 1146 (HY000): table not found: issues"}))
+        if verb == "count" and not self.existing:
+            stub = Path(command[command.index("-C") + 1])
+            database = json.loads((stub / ".beads" / "metadata.json").read_text())["dolt_database"]
+            raise subprocess.CalledProcessError(1, command, output="", stderr=(
+                f'Error: failed to open database: database "{database}" not found on Dolt '
+                "server at 192.168.1.154:3307\n"))
         return subprocess.CompletedProcess(command, 0, stdout=self.answers.get(verb, ""), stderr="")
 
     def commands(self, verb):
@@ -95,6 +110,45 @@ class StubTests(ServerBeadsTestCase):
         # A stub must never auto-start a private Dolt server when devhost's is down.
         self.assertEqual(fake.commands("config")[0][-3:], ["set", "dolt.auto-start", "false"])
 
+    def test_an_existing_database_gets_a_hand_written_stub_and_no_init(self):
+        # bd init against a database another clone made writes a commit and
+        # rewrites its metadata, and in some workspaces refuses outright.
+        fake = self.bd(existing=True, answers={"memories": "m\n"})
+        server_beads.memories("vap")
+        server_beads.memories("vap")
+
+        self.assertEqual(fake.commands("init"), [])
+        self.assertEqual(fake.commands("config"), [])
+        self.assertEqual(len(fake.commands("count")), 1)
+        beads_dir = server_beads.stub_path("vap") / ".beads"
+        self.assertEqual(json.loads((beads_dir / "metadata.json").read_text()), {
+            "database": "dolt", "backend": "dolt", "dolt_mode": "server",
+            "dolt_server_host": server_beads.HOST, "dolt_server_user": "beads",
+            "dolt_database": "vap"})
+        self.assertEqual((beads_dir / "dolt-server.port").read_text(), "3307\n")
+        config = (beads_dir / "config.yaml").read_text().splitlines()
+        self.assertIn("dolt.auto-start: false", config)
+        self.assertIn("issue-prefix: vap", config)
+        self.assertEqual(beads_dir.stat().st_mode & 0o777, 0o700)
+
+    def test_a_missing_database_is_probed_then_created_by_init(self):
+        fake = self.bd()
+        server_beads.stub("vap")
+        verbs = [next(w for w in command if w in FakeBd.VERBS) for command, _ in fake.calls]
+        self.assertEqual(verbs, ["count", "init", "config"])
+
+    def test_a_database_without_beads_tables_is_created_by_init(self):
+        fake = self.bd(bare=True)
+        server_beads.stub("vap")
+        self.assertEqual(len(fake.commands("init")), 1)
+
+    def test_a_failed_probe_inits_nothing_and_leaves_no_stub(self):
+        fake = self.bd(fail=("count",))
+        with self.assertRaises(subprocess.CalledProcessError):
+            server_beads.stub("vap")
+        self.assertEqual(fake.commands("init"), [])
+        self.assertFalse((server_beads.stub_path("vap") / ".beads").exists())
+
     def test_a_failed_init_leaves_no_half_made_stub(self):
         self.bd(fail=("init",))
         with self.assertRaises(subprocess.CalledProcessError):
@@ -136,7 +190,7 @@ class PasswordTests(ServerBeadsTestCase):
         fake = self.bd(answers={"memories": ""})
         server_beads.memories("vap")
         self.assertEqual(self.password_seen_by(fake, "init"), SECRET)
-        for verb in ("config", "memories"):
+        for verb in ("count", "config", "memories"):
             self.assertIsNone(self.password_seen_by(fake, verb))
         self.assertFalse(any(SECRET in " ".join(command) for command, _ in fake.calls))
 
@@ -397,6 +451,23 @@ class RealServerTests(_RealServerCase):
             claimed = server_beads.claim("itest")
             self.assertTrue(server_beads.release("itest", claimed["id"], "done"))
             self.assertFalse(server_beads.heartbeat("itest", claimed["id"]))
+
+    def commits(self):
+        return subprocess.run(
+            ["dolt", "--host", "127.0.0.1", "--port", str(self.port), "--no-tls", "-u", "root", "-p", "",
+             "--use-db", "itest", "sql", "-r", "csv", "-q", "select count(*) from dolt_log"],
+            env=self.env, check=True, capture_output=True, text=True).stdout
+
+    def test_a_second_stub_attaches_to_an_existing_database_without_writing(self):
+        with self.as_stub(0):
+            server_beads.run("itest", ["create", "Made by the first stub", "-p", "1"])
+        before = self.commits()
+        with self.as_stub(1):
+            listed = server_beads.run_json("itest", ["list"])
+            meta = json.loads((server_beads.stub_path("itest") / ".beads" / "metadata.json").read_text())
+        self.assertEqual([row["title"] for row in listed], ["Made by the first stub"])
+        self.assertEqual(meta["dolt_database"], "itest")
+        self.assertEqual(self.commits(), before)
 
     def test_a_memory_written_through_one_stub_is_read_through_the_other(self):
         with self.as_stub(0):

@@ -22,6 +22,15 @@ FAKE_BD = textwrap.dedent("""\
     #!/bin/sh
     echo "$*" >> "$FAKE_LOG"
     echo "${BEADS_DOLT_PASSWORD-<unset>}" >> "$FAKE_LOG.password"
+    case "$*" in *" count --json")
+      # The existence probe: FAKE_PROBE=exists, missing (default) or broken.
+      case "${FAKE_PROBE:-missing}" in
+        exists) echo '{"count": 0}'; exit 0 ;;
+        broken) echo "Error: Access denied for user 'beads'" >&2; exit 1 ;;
+        *) echo 'Error: failed to open database: database "vap" not found on Dolt server at h:1' >&2
+           exit 1 ;;
+      esac ;;
+    esac
     case "$*" in *init*)
       # bd 1.3.0 writes the port into metadata, where it is deprecated.
       port=$(echo "$*" | sed -n 's/.*--server-port \\([0-9]*\\).*/\\1/p')
@@ -93,10 +102,11 @@ class EnrollTests(unittest.TestCase):
         self.assertEqual(len(kept), 1)
         self.assertTrue((self.clone / kept[0] / "embeddeddolt").is_dir())
         calls = self.log.read_text().splitlines()
+        self.assertTrue(calls[0].endswith(" count --json"), calls)  # the existence probe
         self.assertIn(f"init --server --external --server-host 127.0.0.1 --server-port {self.port} "
-                      "--server-user beads --prefix vap --database vap", calls[0])
-        self.assertEqual(calls[1], "config set dolt.auto-start false")
-        self.assertEqual(calls[2], "dolt test")
+                      "--server-user beads --prefix vap --database vap", calls[1])
+        self.assertTrue(calls[2].endswith("config set dolt.auto-start false"), calls)
+        self.assertEqual(calls[3], "dolt test")
         self.assertIn(f"beads-migrate --compare vap --local {kept[0]} --dry-run", result.stdout)
 
     def test_init_alone_gets_the_password_from_the_credentials_file(self):
@@ -104,24 +114,67 @@ class EnrollTests(unittest.TestCase):
         result = self.enroll()
         self.assertEqual(result.returncode, 0, result.stderr)
         seen = self.passwords()
-        self.assertTrue(seen[0][0].startswith("init "))
-        self.assertEqual(seen[0][1], SECRET)
-        self.assertEqual({password for _, password in seen[1:]}, {"<unset>"})
+        init = [password for command, password in seen if command.startswith("init ")]
+        self.assertEqual(init, [SECRET])
+        self.assertEqual({password for command, password in seen if not command.startswith("init ")},
+                         {"<unset>"})
         self.assertNotIn(SECRET, self.log.read_text() + result.stdout + result.stderr)
 
     def test_a_password_already_in_the_environment_wins(self):
         self.write_credentials()
         self.assertEqual(self.enroll(BEADS_DOLT_PASSWORD="from-env").returncode, 0)
-        self.assertEqual(self.passwords()[0][1], "from-env")
+        self.assertIn(("from-env"), [password for command, password in self.passwords()
+                                     if command.startswith("init ")])
 
     def test_no_credentials_file_inits_without_a_password(self):
         result = self.enroll()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.passwords()[0][1], "<unset>")
+        self.assertEqual({password for _, password in self.passwords()}, {"<unset>"})
 
     def test_enroll_moves_the_port_into_the_port_file(self):
         self.assertEqual(self.enroll().returncode, 0)
         self.assert_port_file_shape()
+
+    def test_an_existing_database_is_attached_by_hand_without_init(self):
+        # bd init against a database another clone made writes a commit and
+        # rewrites its metadata, and in a worktree of an enrolled clone it
+        # refuses outright ("Found existing Dolt database").
+        self.write_credentials()
+        result = self.enroll(FAKE_PROBE="exists")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.log.read_text().splitlines()
+        self.assertFalse([c for c in calls if c.startswith("init") or " config " in f" {c} "], calls)
+        self.assertEqual(calls[-1], "dolt test")
+        beads_dir = self.clone / ".beads"
+        self.assertEqual(json.loads((beads_dir / "metadata.json").read_text()), {
+            "database": "dolt", "backend": "dolt", "dolt_mode": "server",
+            "dolt_server_host": "127.0.0.1", "dolt_server_user": "beads", "dolt_database": "vap"})
+        config = (beads_dir / "config.yaml").read_text().splitlines()
+        self.assertIn("dolt.auto-start: false", config)
+        self.assertIn("issue-prefix: vap", config)
+        self.assert_port_file_shape()
+        self.assertEqual(len(self.kept()), 1)
+        self.assertIn("enrolled: vap", result.stdout)
+        self.assertNotIn(SECRET, self.log.read_text() + result.stdout + result.stderr)
+        self.assertEqual({password for _, password in self.passwords()}, {"<unset>"})
+
+    def test_an_attached_clone_is_hidden_from_git_and_has_a_role(self):
+        subprocess.run(["git", "init", "-q", str(self.clone)], check=True)
+        result = self.enroll(FAKE_PROBE="exists")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ignored = subprocess.run(["git", "-C", str(self.clone), "check-ignore", "-q", ".beads/metadata.json"])
+        self.assertEqual(ignored.returncode, 0)
+        role = subprocess.run(["git", "-C", str(self.clone), "config", "--get", "beads.role"],
+                              capture_output=True, text=True).stdout.strip()
+        self.assertEqual(role, "maintainer")
+
+    def test_a_failed_probe_restores_and_inits_nothing(self):
+        result = self.enroll(FAKE_PROBE="broken")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Access denied", result.stderr)
+        self.assertFalse([c for c in self.log.read_text().splitlines() if c.startswith("init")])
+        self.assertTrue((self.clone / ".beads" / "embeddeddolt").is_dir())
+        self.assertEqual(self.kept(), [])
 
     def test_enroll_defaults_to_the_devbox_server(self):
         text = (BIN / "beads-enroll").read_text()
@@ -324,6 +377,110 @@ class ServerReadOnlyTests(unittest.TestCase):
         self.assertNotIn("vap-1", out.getvalue())
         self.assertEqual(self.sql(port, "select commit_hash from dolt_log; select * from dolt_status"), before)
 
+
+
+@unittest.skipUnless(DOLT and shutil.which("bd") and shutil.which("git"), "dolt, bd and git required")
+class RealSharedDatabaseTests(unittest.TestCase):
+    """The rollout order: the first enroll or stub creates the database, and
+    every later enroll and stub, in any directory, attaches to it without
+    writing to the server."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
+        data = self.root / "sv"
+        data.mkdir()
+        self.dolt_env = {**os.environ, "HOME": str(data)}
+        server = subprocess.Popen([DOLT, "sql-server", "-H", "127.0.0.1", "-P", str(self.port)], cwd=data,
+                                  env=self.dolt_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(server.wait)
+        self.addCleanup(server.terminate)
+        for _ in range(50):
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", self.port)) == 0:
+                    break
+            time.sleep(0.2)
+        self.env = {key: value for key, value in os.environ.items() if key != "BEADS_DOLT_PASSWORD"}
+        self.env.update({"BEADS_CREDENTIALS_FILE": str(self.root / "no-credentials"),
+                         "BEADS_SERVER_HOST": "127.0.0.1", "BEADS_SERVER_PORT": str(self.port),
+                         "BEADS_SERVER_USER": "root"})
+
+    def commits(self):
+        return int(subprocess.run(
+            [DOLT, "--host", "127.0.0.1", "--port", str(self.port), "--no-tls", "-u", "root", "-p", "",
+             "--use-db", "vap", "sql", "-r", "csv", "-q", "select count(*) from dolt_log"],
+            env=self.dolt_env, check=True, capture_output=True, text=True).stdout.splitlines()[-1])
+
+    def clone(self, name):
+        path = self.root / name
+        subprocess.run(["git", "init", "-q", str(path)], check=True)
+        return path
+
+    def enroll(self, clone):
+        result = subprocess.run([str(BIN / "beads-enroll"), "vap"], cwd=clone, env=self.env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("Found existing Dolt database", result.stderr)
+        return result
+
+    def titles(self, workspace):
+        listed = subprocess.run(["bd", "-C", str(workspace), "list", "--json"], cwd=workspace, env=self.env,
+                                capture_output=True, text=True, check=True)
+        return [row["title"] for row in json.loads(listed.stdout)]
+
+    def server_stub(self, stub_root):
+        import sys
+        sys.path.insert(0, str(Path(__file__).parent))
+        from unittest.mock import patch
+        from fleet import beads, server_beads
+        patches = [patch.object(server_beads, "HOST", "127.0.0.1"),
+                   patch.object(server_beads, "PORT", self.port),
+                   patch.object(server_beads, "USER", "root"),
+                   patch.object(server_beads, "STUB_ROOT", stub_root),
+                   patch.object(beads, "BD_BIN", shutil.which("bd")),
+                   patch.dict(os.environ, {"BEADS_CREDENTIALS_FILE": self.env["BEADS_CREDENTIALS_FILE"]})]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return server_beads
+
+    def test_enroll_first_then_every_later_enroll_and_stub_attaches_without_a_commit(self):
+        first = self.clone("first")
+        self.enroll(first)
+        subprocess.run(["bd", "-C", str(first), "create", "Shared bead", "-p", "1"], cwd=first, env=self.env,
+                       check=True, capture_output=True)
+        before = self.commits()
+
+        second = self.clone("second")
+        self.enroll(second)
+        self.assertEqual(self.titles(second), ["Shared bead"])
+
+        # A worktree of an enrolled clone: bd init checks the main clone's
+        # .beads here and aborts with "Found existing Dolt database".
+        subprocess.run(["git", "-C", str(first), "-c", "user.name=t", "-c", "user.email=t@e", "commit",
+                        "-q", "--allow-empty", "-m", "base"], check=True)
+        worktree = self.root / "first-worktree"
+        subprocess.run(["git", "-C", str(first), "worktree", "add", "-q", str(worktree)], check=True,
+                       capture_output=True)
+        self.enroll(worktree)
+        self.assertEqual(self.titles(worktree), ["Shared bead"])
+
+        server_beads = self.server_stub(self.root / "stubs")
+        self.assertIn("Shared bead", server_beads.run("vap", ["list"]))
+        self.assertEqual(self.commits(), before)
+
+    def test_stub_first_then_enroll_attaches_without_a_commit(self):
+        server_beads = self.server_stub(self.root / "stubs")
+        server_beads.run("vap", ["create", "Made by the fleet", "-p", "1"])
+        before = self.commits()
+        clone = self.clone("clone")
+        self.enroll(clone)
+        self.assertEqual(self.titles(clone), ["Made by the fleet"])
+        self.assertEqual(self.commits(), before)
 
 
 def lan_address():

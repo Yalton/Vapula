@@ -16,6 +16,8 @@ The server is only read until you select something to import.
 from __future__ import annotations
 
 import argparse
+import importlib.machinery
+import importlib.util
 import json
 import shutil
 import os
@@ -54,20 +56,24 @@ def missing(local, server):
     return (sorted(set(local[0]) - set(server[0])), sorted(set(local[1]) - set(server[1])))
 
 
+def _server_stub_module():
+    """fleet/server_stub.py, the stub writer shared with beads-enroll and the fleet."""
+    path = Path(os.environ.get("BEADS_SERVER_STUB")
+                or Path(__file__).resolve().parent / "../../OpenHands/devhost/fleet/server_stub.py")
+    loader = importlib.machinery.SourceFileLoader("beads_server_stub", str(path))
+    spec = importlib.util.spec_from_loader("beads_server_stub", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
 def server_stub(prefix, root):
     """A workspace that reads the server database without writing to it.
 
     `bd init --external` against an existing database rewrites its config and
     metadata and makes a commit, so the workspace files are written by hand.
     """
-    beads = Path(root) / ".beads"
-    beads.mkdir(mode=0o700, parents=True)
-    (beads / "metadata.json").write_text(json.dumps({
-        "database": "dolt", "backend": "dolt", "dolt_mode": "server",
-        "dolt_server_host": HOST, "dolt_server_user": USER, "dolt_database": prefix}))
-    (beads / "dolt-server.port").write_text(f"{PORT}\n")
-    (beads / "config.yaml").write_text(f"dolt.auto-start: false\nissue-prefix: {prefix}\n")
-    return Path(root)
+    return _server_stub_module().write(root, host=HOST, port=PORT, user=USER, database=prefix)
 
 
 def is_server_mode(workspace):
