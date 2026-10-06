@@ -191,6 +191,71 @@ a first trial on a repository we do not want to alter.
 Note the install is a piped shell script from a URL. Read it first, or take the
 release binary or `npm i -g @beads/bd` instead.
 
+## Shared server (2026-10)
+
+One Dolt server on devhost (192.168.1.154, SQL on 3307, remotesapi on 50051) now holds the beads for every enrolled repo, so the laptop, the workstations and the fleet all see the same queue. The runbook below is for the owner: every devhost and workstation step needs the owner's go-ahead, and each step lists the check that proves it. Stop and report on any failure. Record the pinned dolt version here once it is installed: `dolt version` = ____.
+
+Warning: never run a bare `bd reclaim`. Claims carry a 5-minute lease and the scanner runs every 15 minutes, so a bare reclaim steals live fleet claims. Use `bd reclaim --assignee <you>`.
+
+### Step 1: suite and docs
+
+`cd OpenHands/devhost && python3 -m unittest discover -q` must report OK.
+
+### Step 2 (owner): devhost prerequisites
+
+- Install a pinned dolt to `/usr/local/bin/dolt` (official release tarball; record the version above). Check: `ssh yalt@192.168.1.154 /usr/local/bin/dolt version`.
+- Upgrade `~/.local/bin/bd` on devhost to 1.3.0. Check: `ssh yalt@192.168.1.154 '~/.local/bin/bd --version'` prints `bd version 1.3.0`; then run one scan by hand (`systemctl --user start agent-fleet-scan.service`, `journalctl --user -u agent-fleet-scan -n 50`) and confirm the queue still dispatches (the fleet and messenger embedded databases migrate on first use).
+- `mkdir -p ~/beads-server && cd ~/beads-server && dolt config --global --add user.name fleet && dolt config --global --add user.email fleet@devhost`; start once by hand on 127.0.0.1 and create the user: `dolt sql -q "CREATE USER 'beads'@'%' IDENTIFIED BY '<secret>'; GRANT ALL ON *.* TO 'beads'@'%';"`.
+- Write `~/.config/beads/credentials` (mode 0600) on devhost and on each workstation with the `[192.168.1.154:3307]` / `password = <secret>` block.
+- Check two things the units rely on but cannot verify themselves. The firewall unit's `ExecStartPre` runs `sudo -n /usr/local/sbin/beads-firewall`, so the devhost user needs passwordless sudo for exactly that path. The server is a user unit, so `loginctl enable-linger yalt` must be on or it will not start at boot.
+
+### Step 3 (owner): deploy
+
+`cd OpenHands/devhost && ./deploy.sh` prints `beads-server: enabled`. Checks:
+
+- `nc -zv 192.168.1.154 3307` from a workstation succeeds.
+- `ssh yalt@192.168.1.154 "docker run --rm --network fleet-workers busybox nc -zv -w 3 192.168.1.154 3307"` fails (and the same for 50051 and `--network bridge`).
+- `ssh yalt@192.168.1.154 'sudo iptables -S INPUT'` shows both DROP rules.
+
+### Step 4 (owner): migrate `vap` (LocalAIDevStack) from the machine holding the authoritative copy
+
+- Verify remotesapi push first (unverified at plan time, because dolt was not installed locally): `bd dolt remote add devhost http://192.168.1.154:50051/vap && DOLT_REMOTE_PASSWORD=<secret> bd dolt push --remote devhost`. Success check: `beads-enroll vap` in a scratch clone, then `bd list --all | wc -l` equals the local count.
+- Fallback when the push fails (auth, missing database, or unsupported from embedded mode): `bd export --include-memories -o /tmp/vap.jsonl`, then `beads-enroll vap` in the clone, then `bd import -i /tmp/vap.jsonl`. Check the same counts plus `bd memories | wc -l`.
+- On every other machine with a copy, the order is enroll first, then migrate. `beads-enroll vap` moves the embedded `.beads` aside to `.beads.embedded-<stamp>` and points the clone at the server. Then run `beads-migrate --compare vap --local <the kept .beads.embedded-* copy, or the clone holding it> --dry-run`, then the same command without `--dry-run`, and pick what to import. `beads-enroll` is idempotent (a second run prints "already enrolled") and restores the original `.beads` if it fails partway.
+- Fleet's old per-repo memory dirs on devhost (`~/agent-fleet/beads/<owner>-<repo>`): for each repo being enrolled, `beads-migrate --compare <prefix> --local ~/agent-fleet/beads/<owner>-<repo> --dry-run`, then import. These are embedded copies, so the same rule applies: enroll the repo first, and point `--local` at the old copy.
+
+Two facts about enrollment worth knowing. `beads-migrate` only reads the server until you select something to import; a dry run changes nothing. But `bd init --server --external` against an existing database does write: it adds a dolt commit and rewrites the metadata `repo_id` and `clone_id`. Other clones keep working, and `bd doctor` shows a cosmetic "Repo Fingerprint differs" warning. `beads-enroll` therefore writes the clone's metadata by hand and does not run `bd init`, but expect that warning on a clone that was initialised the other way.
+
+### Step 5 (owner): make run-beads claim atomically
+
+This edits `~/.local/bin/run-beads`, outside the repo. Replace
+
+```bash
+while bead=$(bd ready --json | jq -c '.[0] // empty'); [ -n "$bead" ]; do
+```
+
+with
+
+```bash
+while bead=$(bd ready --claim --json | jq -c 'if type == "array" then .[0] // empty else . end'); [ -n "$bead" ]; do
+```
+
+Check: with the fleet idle, `run-beads` on a test bead shows assignee = your actor in `bd show`.
+
+### Step 6 (owner): enroll a repo for fleet intake
+
+Add `"beads": {"database": "<prefix>"}` to that repo's `.fleet.json` on its default branch. Check, end to end on a throwaway bead: `bd create "Fleet smoke: add a comment to README" -p 3` on a laptop, then the next scan journal shows `claimed from the beads server`, then `bd show <id>` on the laptop shows assignee `fleet`, a "Fleet opened pull request" note, and after merge `closed` with the PR URL as reason. Then label a second bead `tier:local-small` with an impossible task, wait for give-up, and confirm the `fleet:failed` and `human` labels and the note.
+
+Two behaviours to expect. If a bead's tier is blocked (for example frontier over its usage gate), the scanner claims it and releases it again on every scan while it stays blocked; that is normal, not a stuck claim. To retry a bead the fleet gave up on, remove its `human` and `fleet:failed` labels (and reopen it if it is closed).
+
+### Step 7 (owner): backups
+
+`ssh yalt@192.168.1.154 'systemctl --user start beads-backup.service; journalctl --user -u beads-backup -n 20'` succeeds and `~/beads-backup/vap` exists. Gitea off-box copy: add `CALL dolt_remote('add','gitea','<yalt/beads-backup Dolt remote URL>')` per database and rerun. The `dolt_push` to the Gitea remote has not been tested, so if Dolt cannot push to it, file a bead for it rather than blocking rollout (the local backup still runs).
+
+### Step 8
+
+`bd close vap-y6j.6 --reason "<merge commit or PR URL>"` once Steps 1 to 7 pass.
+
 ## Links
 
 - Repo: <https://github.com/gastownhall/beads>
