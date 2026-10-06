@@ -1386,19 +1386,18 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         if not has_tier_label(bead):
             # bd excludes by label only, and launch reads the tier from the
             # label, so pin the resolved tier on the bead before deciding.
-            repo, number = bead["metadata"]["repo"], bead["metadata"].get("issue")
             try:
                 resolved = resolved_tier_label(bead, token)
                 beads.set_labels(bead["id"], [*(bead.get("labels") or []), resolved])
                 bead["labels"] = [*(bead.get("labels") or []), resolved]
             except Exception as exc:  # noqa: BLE001 - hand the claim back, retry next scan
                 beads.reopen(bead["id"])
-                print(f"  {repo}#{number}: could not resolve its tier ({exc}); "
+                print(f"  {work_name(bead['metadata'])}: could not resolve its tier ({exc}); "
                       "bead reopened", file=sys.stderr)
                 break
             if resolved in blocked:
                 beads.reopen(bead["id"])
-                print(f"  {repo}#{number}: unlabelled, resolves to {resolved}; left unclaimed")
+                print(f"  {work_name(bead['metadata'])}: unlabelled, resolves to {resolved}; left unclaimed")
                 continue
         metadata = bead.get("metadata") or {}
         repo, number = metadata["repo"], metadata.get("issue")
@@ -1840,6 +1839,12 @@ def work_name(metadata):
     if source:
         return f"{metadata.get('repo')} {source[1]}"
     return f"{metadata.get('repo')}#{metadata.get('issue')}"
+
+
+def work_label(metadata):
+    """How a prompt names the work: "issue #4" or "bead vap-1"."""
+    source = bead_source(metadata)
+    return f"bead {source[1]}" if source else f"issue #{metadata.get('issue')}"
 
 
 def work_branch(number, bead_id):
@@ -2464,7 +2469,7 @@ def repair_retained_candidate(bead, token):
     issue = prepare_retained_repair(bead, token)
     if issue is None:
         return
-    prompt = f"""Repair the retained candidate for {work_name(metadata)}.
+    prompt = f"""Repair the retained candidate for {work_label(metadata)}.
 Original issue: {issue.get('title', metadata.get('issue_title', ''))}
 {issue.get('body', '')}
 Work only in /workspace; do not clone, commit, push, alter remotes, or open a PR.

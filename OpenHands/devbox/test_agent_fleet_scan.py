@@ -3544,9 +3544,35 @@ class BeadWorkerTests(unittest.TestCase):
                 scan.repair_retained_candidate(bead, "token")
         gitea.assert_not_called()
         prompt = start.call_args.args[1]
-        self.assertTrue(prompt.startswith("Repair the retained candidate for o/r vap-1."))
+        self.assertTrue(prompt.startswith("Repair the retained candidate for bead vap-1."))
         self.assertIn("Do X.", prompt)
         self.assertIsNone(start.call_args.kwargs["view"]["issue"])
+
+    def test_an_issue_retained_repair_keeps_its_issue_wording(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bead = {"id": "fleet-4", "status": "in_progress", "labels": ["tier:local"],
+                    "metadata": {"repo": "o/r", "issue": 4, "phase": "verification-failed",
+                                 "attempt_kind": "normal", "candidate_workspace": tmp,
+                                 "recovery_result": "1 failed", **worker_metadata()}}
+            with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                    patch.object(scan.isolation, "make_worker_writable"), \
+                    patch.object(scan, "gitea", return_value={"title": "T", "body": "B"}), \
+                    patch.object(scan, "start_isolated", return_value=worker("repair-1")) as start, \
+                    patch.object(scan.beads, "set_metadata"):
+                scan.repair_retained_candidate(bead, "token")
+        self.assertTrue(start.call_args.args[1].startswith("Repair the retained candidate for issue #4."))
+
+    def test_dispatch_names_an_unresolvable_mirror_by_its_bead(self):
+        claimed = {**mirror(), "labels": []}
+        with patch.object(scan.beads, "ready_claim", side_effect=[claimed, None]), \
+                patch.object(scan, "resolved_tier_label", side_effect=RuntimeError("no settings")), \
+                patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan, "refuse_unmergeable_work"), \
+                patch("sys.stdout", new_callable=io.StringIO), \
+                patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used={}), 0)
+        reopen.assert_called_once_with("fleet-9")
+        self.assertIn("o/r vap-1: could not resolve its tier", err.getvalue())
 
 
 if __name__ == "__main__":
