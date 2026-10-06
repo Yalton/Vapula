@@ -1,7 +1,8 @@
 # Fleet worker and verifier image: Python, Node, git, and the two agent CLIs the
 # fleet runs directly. OpenCode serves the local and codex tiers
 # (fleet/opencode_worker.py, messenger/opencode_runtime.py); the Claude Code CLI
-# serves the claude tier (fleet/claude_worker.py). Verifiers run the project's
+# serves the claude tier (fleet/claude_worker.py), with the Serena and Playwright
+# MCP servers it starts (claude_worker.MCP_SERVERS). Verifiers run the project's
 # own command (default `python -m unittest discover -s tests -v`) in it with no
 # network, so everything a check needs must already be here. Pin exact versions;
 # bases are pinned by digest.
@@ -28,18 +29,35 @@ RUN pip install --no-cache-dir uv==0.12.23 pytest==9.1.1
 RUN npm install -g --no-audit --no-fund \
         opencode-ai@1.18.29 \
         @anthropic-ai/claude-code@2.1.289 \
+        @playwright/mcp@0.0.83 \
     && npm cache clean --force
+# Playwright MCP's headless Chromium and its system libraries, installed by the
+# Playwright copy it bundles so the browser build matches. Outside $HOME, which
+# is an empty tmpfs in every worker.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN node /usr/local/lib/node_modules/@playwright/mcp/node_modules/playwright/cli.js \
+        install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
+# Serena as a uv tool on the image's Python, with `serena` on PATH, so starting
+# it fetches nothing (the image smoke starts it with no network).
+RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin UV_NO_CACHE=1 \
+        uv tool install --python /usr/local/bin/python3 serena-agent==1.7.0
 # The worker user. fleet/isolation.py runs every container as 10001:1000 with
 # a tmpfs at /home/openhands owned by 10001:10001; keep the name and IDs.
 RUN groupadd --gid 10001 openhands \
     && useradd --uid 10001 --gid 10001 --home-dir /home/openhands --create-home \
         --shell /bin/bash openhands \
-    && install -d -o openhands -g openhands /workspace
+    && install -d -o openhands -g openhands /workspace /opt/fleet-serena
+# Serena's home: its config and logs, and (by that config) every project's
+# .serena data, which would otherwise be written into the checkout. Writable
+# by the worker in the container's own disposable layer.
+COPY --chown=openhands:openhands serena_config.yml /opt/fleet-serena/serena_config.yml
 # /etc/opencode is OpenCode's managed directory and overrides inline worker
 # configuration. Keep scanner defaults in the explicit config path instead.
 # Its provider points at Headroom on docker0.
 COPY opencode.json /etc/fleet/opencode.json
 ENV OPENCODE_CONFIG=/etc/fleet/opencode.json \
+    SERENA_HOME=/opt/fleet-serena \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 USER openhands

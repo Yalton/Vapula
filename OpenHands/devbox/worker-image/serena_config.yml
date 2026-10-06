@@ -1,0 +1,10 @@
+# Serena's global config for fleet workers (SERENA_HOME, worker-image/Dockerfile).
+# Serena fills in every other setting with its default and rewrites this file
+# in the container's own layer when it registers the project.
+projects: []
+# Per-project data (memories, caches) stays out of the checkout, which the
+# controller imports whole.
+project_serena_folder_location: "/opt/fleet-serena/projects/$projectFolderName"
+# No browser, and nobody to look at a dashboard.
+web_dashboard: false
+web_dashboard_open_on_launch: false

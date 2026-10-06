@@ -53,6 +53,44 @@ RESUME_COMMAND = COMMAND.replace('--session-id "$FLEET_SESSION"', '--resume "$FL
 READ_TOOLS = ("Read", "Glob", "Grep")
 WORKSPACE = "/workspace"
 
+# MCP servers a writing worker's Claude Code starts, by name. worker-image/
+# installs both commands (and a headless Chromium); fleet/image_smoke.py starts
+# each exactly as written here. A read-only worker gets none: dontAsk would
+# deny their tools anyway.
+MCP_SERVERS = {
+    # One fixed project, the checkout, in the context written for Claude Code
+    # (it drops Serena's tools that duplicate Claude Code's own). The image's
+    # SERENA_HOME config keeps Serena's per-project data out of the checkout.
+    "serena": {"type": "stdio", "command": "serena", "args": [
+        "start-mcp-server", "--context", "claude-code", "--project", WORKSPACE,
+        "--enable-web-dashboard", "False", "--open-web-dashboard", "False"]},
+    # No display; and with every capability dropped Chromium cannot build its
+    # sandbox. The profile stays in memory and unnamed output files in /tmp, so
+    # neither lands in the checkout.
+    "playwright": {"type": "stdio", "command": "playwright-mcp", "args": [
+        "--headless", "--browser", "chromium", "--no-sandbox", "--isolated",
+        "--output-dir", "/tmp/playwright-mcp"]},
+}
+# Appended to the worker command when it has MCP servers; the JSON travels in
+# the environment like the prompt.
+MCP_FLAG = ' --mcp-config "$FLEET_MCP_CONFIG"'
+
+
+def mcp_names(value: str) -> tuple[str, ...]:
+    """FLEET_CLAUDE_MCP's comma-separated server names; empty for none."""
+    return tuple(name.strip() for name in value.split(",") if name.strip())
+
+
+MCP = mcp_names(os.environ.get("FLEET_CLAUDE_MCP", "serena,playwright"))
+
+
+def mcp_config(names: tuple[str, ...]) -> str:
+    """The --mcp-config JSON for the named MCP_SERVERS."""
+    unknown = [name for name in names if name not in MCP_SERVERS]
+    if unknown:
+        raise ValueError(f"unknown MCP servers in FLEET_CLAUDE_MCP: {', '.join(unknown)}")
+    return json.dumps({"mcpServers": {name: MCP_SERVERS[name] for name in names}})
+
 
 def read_only_flags(writable: tuple[str, ...] = ()) -> str:
     """Claude Code flags replacing --dangerously-skip-permissions for a read-only worker."""
@@ -98,6 +136,9 @@ def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str
         # Nothing but model traffic, which the broker carries, leaves the worker.
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
     }
+    if MCP and not read_only:
+        env["FLEET_MCP_CONFIG"] = mcp_config(MCP)
+        command += MCP_FLAG
     mount = []
     if state is not None:
         env["CLAUDE_CONFIG_DIR"] = STATE_MOUNT
