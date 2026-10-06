@@ -174,3 +174,39 @@ test("an archived agent's thread still opens, without New task", async ({ page }
   await expect(page.getByTestId("state")).toBeVisible();
   await expect(page.getByRole("img", { name: "Anvil Prime avatar" }).first()).toBeVisible();
 });
+
+async function anvilLink(page: Page) {
+  await page.goto("/");
+  await page.getByLabel("Password").fill("pw");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(nav(page)).toBeVisible();
+  return page.evaluate(async () => {
+    const contacts: { id: string; name: string }[] = await (await fetch("/api/contacts")).json();
+    const anvil = contacts.find((c) => c.name === "Anvil Prime")!;
+    const threads: { id: string }[] = await (await fetch(`/api/contacts/${anvil.id}/threads`)).json();
+    return `/?contact=${anvil.id}&thread=${threads[0].id}`;
+  });
+}
+
+test("a link to an archived agent's thread opens the Archived group", async ({ page }) => {
+  const link = await anvilLink(page);
+  await page.goto(link);
+  await expect(page.getByTestId("state")).toBeVisible();
+  await expect(nav(page).getByRole("button", { name: /Anvil/ })).toBeVisible();
+  await expect(nav(page).getByRole("button", { name: /Anvil/ })).toHaveAttribute("aria-current", "page");
+  await nav(page).getByText("Archived (1)").click();
+  await expect(nav(page).getByRole("button", { name: /Anvil/ })).toBeHidden();
+});
+
+test("the Archived label stays on one line at a narrow width", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await anvilLink(page);
+  const summary = nav(page).locator("summary");
+  await expect(summary).toBeVisible();
+  await expect(summary).toHaveAccessibleName(/Archived \(1\)/);
+  const box = await summary.evaluate((el) => ({
+    scroll: el.scrollWidth, client: el.clientWidth, height: el.getBoundingClientRect().height,
+    line: parseFloat(getComputedStyle(el).lineHeight) || 20 }));
+  expect(box.scroll).toBeLessThanOrEqual(box.client);
+  expect(box.height).toBeLessThan(box.line * 2);
+});

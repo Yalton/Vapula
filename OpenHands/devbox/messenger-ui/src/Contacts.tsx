@@ -1,5 +1,5 @@
-import { ReactNode } from "react";
-import { Settings as SettingsIcon } from "lucide-react";
+import { ReactNode, useEffect, useState } from "react";
+import { Archive, Settings as SettingsIcon } from "lucide-react";
 import { Contact } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 
@@ -7,6 +7,9 @@ export function Contacts({ contacts, selected, onSelect, alerts, onSettings }:
   { contacts: Contact[]; selected: Contact | null; onSelect: (c: Contact) => void; alerts?: ReactNode;
     onSettings?: () => void }) {
   const archived = contacts.filter((c) => c.archived);
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  // A selected archived agent (e.g. from a deep link) must be visible in the list.
+  useEffect(() => { if (selected?.archived) setArchiveOpen(true); }, [selected?.id, selected?.archived]);
   const row = (c: Contact) => {
       const identity = agentIdentity(c);
       const active = selected?.id === c.id;
@@ -29,8 +32,12 @@ export function Contacts({ contacts, selected, onSelect, alerts, onSettings }:
     <div className="space-y-1.5">
       {contacts.filter((c) => !c.archived).map(row)}
     </div>
-    {archived.length > 0 && <details className="mt-4">
-      <summary className="cursor-pointer px-3 text-[11px] font-semibold uppercase tracking-[.16em] text-slate-500">Archived ({archived.length})</summary>
+    {archived.length > 0 && <details className="mt-4" open={archiveOpen} onToggle={(e) => setArchiveOpen(e.currentTarget.open)}>
+      <summary aria-label={`Archived (${archived.length})`} title={`Archived (${archived.length})`}
+        className="flex cursor-pointer items-center gap-1.5 truncate px-3 text-[11px] font-semibold uppercase tracking-[.16em] text-slate-500 max-lg:justify-center max-lg:px-0">
+        <Archive size={14} aria-hidden="true" className="lg:hidden" />
+        <span className="max-lg:hidden">Archived ({archived.length})</span>
+        <span className="lg:hidden">{archived.length}</span></summary>
       <div className="mt-2 space-y-1.5">{archived.map(row)}</div>
     </details>}
     <div className="mt-auto px-3 pt-5 text-xs leading-5 text-slate-500 max-lg:hidden">Choose an agent to view their tasks and conversations.</div>
