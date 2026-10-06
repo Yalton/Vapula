@@ -666,7 +666,12 @@ class App:
         if not target.is_file():
             return 404, {"Content-Type": "text/plain"}, b"UI not built"
         kind = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-        return 200, {"Content-Type": kind}, target.read_bytes()
+        headers = {"Content-Type": kind}
+        if target == root / "index.html":
+            headers["Cache-Control"] = "no-cache"  # so a deploy reaches open tabs
+        elif target.parent == root / "assets":
+            headers["Cache-Control"] = "public, max-age=31536000, immutable"  # hashed names
+        return 200, headers, target.read_bytes()
 
     # -- streaming (used by serve)
     def stream(self, thread_id, after, write, alive):

@@ -267,6 +267,25 @@ class ServerTests(unittest.TestCase):
                 if status == 200:
                     self.assertEqual(payload, b"<html>INDEX</html>")
 
+    def test_static_caching_revalidates_index_and_keeps_hashed_assets(self):
+        ui = Path(self.dir.name) / "ui"
+        (ui / "assets").mkdir(parents=True)
+        (ui / "index.html").write_bytes(b"<html>INDEX</html>")
+        (ui / "assets" / "index-abc123.js").write_bytes(b"js")
+        (ui / "favicon.svg").write_bytes(b"<svg/>")
+        app = server.App(self.cfg, self.store, self.engine, wake=self.wake, ui_dir=ui)
+        for path in ("/", "/index.html", "/contacts/local"):
+            with self.subTest(path=path):
+                status, headers, payload = app.handle("GET", path, {}, b"")
+                self.assertEqual((status, payload), (200, b"<html>INDEX</html>"))
+                self.assertEqual(headers["Cache-Control"], "no-cache")
+        status, headers, _ = app.handle("GET", "/assets/index-abc123.js", {}, b"")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Cache-Control"], "public, max-age=31536000, immutable")
+        status, headers, _ = app.handle("GET", "/favicon.svg", {}, b"")
+        self.assertEqual(status, 200)
+        self.assertNotIn("Cache-Control", headers)
+
     def test_overlong_instruction_is_400(self):
         status, _ = self.json("POST", "/api/contacts/local/threads", {"repo": "o/r", "instruction": "x" * 8001})
         self.assertEqual(status, 400)
