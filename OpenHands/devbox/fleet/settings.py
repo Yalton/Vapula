@@ -546,9 +546,10 @@ def _read(path):
 def load(path=None, *, create=True, messenger_config=None) -> Settings:
     """Read and validate the settings file.
 
-    A missing file is migrated from today's configuration. With *create* it
-    is written (with its last-good copy, and the portraits copied); without
-    it (the scanner, which never writes) the migration stays in memory.
+    A missing file is restored from its last-good copy; with none, migrated
+    from today's configuration. With *create* the result is written (a
+    migration with its last-good copy, and the portraits copied); without it
+    (the scanner, which never writes) it stays in memory.
 
     A file from before the second local engine is upgraded (upgrade()). With
     *create* the upgrade is saved as the next version, with its last-good
@@ -556,12 +557,23 @@ def load(path=None, *, create=True, messenger_config=None) -> Settings:
     """
     path = Path(path or default_path())
     if not path.exists():
-        settings = validate(migrate(messenger_config, copy_avatars=create))
-        if create:
-            _write_json(path, settings.to_json())
-            _write_json(last_good_path(path), settings.to_json())
-            print(f"fleet settings: created {path} from today's configuration", file=sys.stderr)
-        return settings
+        # Migrating would overwrite the last-good copy and reset the version.
+        try:
+            good = _read(last_good_path(path))
+        except (OSError, SettingsError):
+            good = None
+        if good is not None:
+            if not create:
+                return good
+            _write_json(path, _raw(last_good_path(path)))  # an old copy is upgraded below
+            print(f"fleet settings: restored {path} from its last-good copy", file=sys.stderr)
+        else:
+            settings = validate(migrate(messenger_config, copy_avatars=create))
+            if create:
+                _write_json(path, settings.to_json())
+                _write_json(last_good_path(path), settings.to_json())
+                print(f"fleet settings: created {path} from today's configuration", file=sys.stderr)
+            return settings
     raw = _raw(path)
     if not needs_upgrade(raw):
         return validate(raw)
@@ -589,19 +601,33 @@ def _stamp(path):
     return stat.st_mtime_ns, stat.st_size
 
 
+def _quiet_stamp(path):
+    try:
+        return _stamp(path)
+    except OSError:
+        return None
+
+
 def current(path=None, *, create=True, messenger_config=None) -> Settings:
     """load(), re-read only when the file's mtime or size changes.
 
-    A failed re-read is logged once and the last good value keeps serving:
-    the one this process cached, else the last-good copy beside the file.
-    With neither, SettingsError.
+    A failed re-read (or stat) is logged once and the last good value keeps
+    serving: the one this process cached, else the last-good copy beside the
+    file. With neither, SettingsError. The failing stamp is cached with it,
+    so a broken file is parsed again only when it changes.
     """
     path = Path(path or default_path())
-    stamp = _stamp(path)
+    stat_error = None
+    try:
+        stamp = _stamp(path)
+    except OSError as exc:
+        stamp, stat_error = None, exc
     cached = _cache.get(path)
     if cached and stamp is not None and cached[0] == stamp:
         return cached[1]
     try:
+        if stat_error:
+            raise stat_error
         settings = load(path, create=create, messenger_config=messenger_config)
     except (OSError, SettingsError) as exc:
         message = f"{path}: {exc}"
@@ -609,15 +635,16 @@ def current(path=None, *, create=True, messenger_config=None) -> Settings:
             print(f"fleet settings: {message}; keeping the last good settings", file=sys.stderr)
         _errors[path] = message
         if cached:
-            return cached[1]
-        try:
-            good = _read(last_good_path(path))
-        except (OSError, SettingsError):
-            raise SettingsError(message) from None
-        _cache[path] = (None, good)
+            good = cached[1]
+        else:
+            try:
+                good = _read(last_good_path(path))
+            except (OSError, SettingsError):
+                raise SettingsError(message) from None
+        _cache[path] = (stamp, good)
         return good
     _errors.pop(path, None)
-    _cache[path] = (_stamp(path), settings)
+    _cache[path] = (_quiet_stamp(path), settings)
     return settings
 
 
@@ -627,19 +654,25 @@ def last_error(path=None) -> str:
 
 
 def _disk_version(path):
-    """The version the file says it is: 0 when missing, the last-good copy's when unreadable."""
+    """The version the file says it is: 0 when missing.
+
+    An unreadable file (not JSON, or invalid) has no trustworthy version, so
+    it counts as the version being served (this process's, else the last-good
+    copy's). Otherwise a hand edit that raised the version and broke the file
+    would conflict with every save of what current() serves.
+    """
     try:
-        raw = json.loads(path.read_text())
-        version = raw.get("version")
-        if isinstance(version, int) and not isinstance(version, bool):
-            return version
+        return _read(path).version
     except FileNotFoundError:
         return 0
-    except (OSError, ValueError, AttributeError):
+    except (OSError, SettingsError):
         pass
+    cached = _cache.get(path)
+    if cached:
+        return cached[1].version
     try:
-        return int(json.loads(last_good_path(path).read_text())["version"])
-    except (OSError, ValueError, KeyError, TypeError):
+        return _read(last_good_path(path)).version
+    except (OSError, SettingsError):
         return 0
 
 
@@ -659,7 +692,7 @@ def save(new, expected_version, path=None) -> Settings:
             raise SettingsConflict(found)
         _write_json(path, settings.to_json())
         _write_json(last_good_path(path), settings.to_json())
-        _cache[path] = (_stamp(path), settings)
+        _cache[path] = (_quiet_stamp(path), settings)
         _errors.pop(path, None)
     return settings
 

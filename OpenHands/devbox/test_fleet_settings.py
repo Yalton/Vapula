@@ -385,6 +385,102 @@ class FileTests(FileCase):
         self.assertEqual(fleet_settings.save(served, served.version).version, 2)
         self.assertEqual(fleet_settings.last_error(), "")
 
+    def test_a_deleted_file_is_restored_from_last_good_not_migrated(self):
+        first = fleet_settings.load()
+        saved = fleet_settings.save(replace(first, agents=(replace(first.agents[0], name="Smith"),) + first.agents[1:]),
+                                    first.version)
+        good = fleet_settings.last_good_path(self.path)
+        before = good.read_bytes()
+        self.path.unlink()
+        fleet_settings._cache.clear()
+        restored = fleet_settings.load()
+        self.assertEqual(restored, saved)
+        self.assertEqual(json.loads(self.path.read_text()), saved.to_json())
+        self.assertEqual(good.read_bytes(), before)
+
+    def test_a_deleted_file_without_create_is_served_from_last_good_and_not_rewritten(self):
+        first = fleet_settings.load()
+        saved = fleet_settings.save(replace(first, agents=(replace(first.agents[0], name="Smith"),) + first.agents[1:]),
+                                    first.version)
+        self.path.unlink()
+        self.assertEqual(fleet_settings.load(create=False), saved)
+        self.assertFalse(self.path.exists())
+
+    def test_a_deleted_file_with_a_broken_last_good_is_migrated_again(self):
+        fleet_settings.load()
+        self.path.unlink()
+        fleet_settings.last_good_path(self.path).write_text("{not json")
+        settings = fleet_settings.load()
+        self.assertEqual(settings.version, 1)
+        self.assertEqual(json.loads(fleet_settings.last_good_path(self.path).read_text()), settings.to_json())
+
+    def test_a_stat_failure_serves_the_last_good_settings(self):
+        good = fleet_settings.current()
+        with patch("fleet.settings._stamp", side_effect=PermissionError("denied")), patch("sys.stderr"):
+            self.assertEqual(fleet_settings.current(), good)
+            self.assertIn("denied", fleet_settings.last_error())
+            fleet_settings._cache.clear()  # a fresh process: the last-good copy serves
+            self.assertEqual(fleet_settings.current(), good)
+
+    def test_a_stat_failure_with_no_good_settings_raises_settings_error(self):
+        with patch("fleet.settings._stamp", side_effect=PermissionError("denied")), patch("sys.stderr"):
+            with self.assertRaises(fleet_settings.SettingsError):
+                fleet_settings.current()
+
+    def test_a_broken_file_is_not_re_parsed_until_it_changes(self):
+        good = fleet_settings.current()
+        self.path.write_text("{not json")
+        with patch("fleet.settings.load", wraps=fleet_settings.load) as load, patch("sys.stderr"):
+            self.assertEqual(fleet_settings.current(), good)
+            self.assertEqual(fleet_settings.current(), good)
+            load.assert_called_once()
+            raw = good.to_json()
+            raw["agents"][0]["name"] = "Smith"
+            self.path.write_text(json.dumps(raw))
+            self.assertEqual(fleet_settings.current().agents[0].name, "Smith")
+            self.assertEqual(load.call_count, 2)
+        self.assertEqual(fleet_settings.last_error(), "")
+
+    def test_a_broken_file_served_from_last_good_in_a_fresh_process_is_not_re_parsed(self):
+        fleet_settings.current()
+        self.path.write_text("{not json")
+        fleet_settings._cache.clear()
+        with patch("fleet.settings.load", wraps=fleet_settings.load) as load, patch("sys.stderr"):
+            fleet_settings.current()
+            fleet_settings.current()
+            load.assert_called_once()
+
+    def test_a_save_against_the_served_version_recovers_a_hand_edit_that_bumped_the_version_and_broke_the_file(self):
+        good = fleet_settings.current()
+        raw = good.to_json()
+        raw["version"] = 5
+        raw["fleet"]["usage_threshold"] = 0
+        self.path.write_text(json.dumps(raw))
+        with patch("sys.stderr"):
+            served = fleet_settings.current()
+        self.assertEqual((served, fleet_settings.last_error() != ""), (good, True))
+        with self.assertRaises(fleet_settings.SettingsConflict) as caught:
+            fleet_settings.save(served, served.version - 1)  # a stale editor still conflicts
+        self.assertEqual(caught.exception.current_version, served.version)
+        saved = fleet_settings.save(served, served.version)
+        self.assertEqual(saved.version, 2)
+        self.assertEqual(json.loads(self.path.read_text())["version"], 2)
+        self.assertEqual(fleet_settings.last_error(), "")
+        self.assertEqual(fleet_settings.current(), saved)
+
+    def test_a_save_against_the_served_version_recovers_a_file_broken_after_a_hand_edit_was_served(self):
+        good = fleet_settings.current()
+        raw = good.to_json()
+        raw["version"] = 5
+        self.path.write_text(json.dumps(raw))
+        fleet_settings._cache.clear()
+        edited = fleet_settings.current()
+        self.assertEqual(edited.version, 5)  # last-good still says 1
+        self.path.write_text("{not json")
+        with patch("sys.stderr"):
+            self.assertEqual(fleet_settings.current(), edited)
+        self.assertEqual(fleet_settings.save(edited, edited.version).version, 6)
+
 
 def old_settings():
     """A settings document as it was written before the second local engine."""
@@ -495,6 +591,21 @@ class UpgradeTests(FileCase):
         self.assertTrue(fleet_settings.needs_upgrade(raw))
         self.assertFalse(fleet_settings.needs_upgrade(sample()))
         self.assertFalse(fleet_settings.needs_upgrade([]))
+
+    def test_a_save_that_loses_the_race_during_the_upgrade_serves_the_other_writers_file(self):
+        self.write_old()
+        other = fleet_settings.upgrade(old_settings())
+        other["version"] = 2
+        other["agents"][0]["name"] = "Smith"
+
+        def lose(settings, version, path):
+            Path(path).write_text(json.dumps(other))
+            raise fleet_settings.SettingsConflict(2)
+
+        with patch("fleet.settings.save", side_effect=lose):
+            settings = fleet_settings.load()
+        self.assertEqual((settings.version, settings.agent("local").name), (2, "Smith"))
+        self.assertEqual(settings.to_json(), other)
 
 
 if __name__ == "__main__":
