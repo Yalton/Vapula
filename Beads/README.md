@@ -195,7 +195,13 @@ release binary or `npm i -g @beads/bd` instead.
 
 One Dolt server on devhost (192.168.1.154, SQL on 3307, remotesapi on 50051) now holds the beads for every enrolled repo, so the laptop, the workstations and the fleet all see the same queue. The runbook below is for the owner: every devhost and workstation step needs the owner's go-ahead, and each step lists the check that proves it. Stop and report on any failure. Record the pinned dolt version here once it is installed: `dolt version` = ____.
 
-Warning: never run a bare `bd reclaim`. Claims carry a 5-minute lease and the scanner runs every 15 minutes, so a bare reclaim steals live fleet claims. Use `bd reclaim --assignee <you>`.
+Claims and leases (verified with bd 1.3.0 against a scratch server, vap-ek2):
+
+- Every claim carries a 5-minute lease. The TTL is fixed: no `bd config` key, env var or flag changes it. Only the holder (same `--actor`) can renew it, with `bd heartbeat <id>`.
+- The lease row lives in the server's `leases` table (in `dolt_ignore`, so no commits), so it is shared by every client of the server. Any fleet stub can renew a claim another stub took.
+- An expired lease changes nothing by itself. `bd ready --claim` and `bd update --claim` from another actor still refuse the bead, and a heartbeat revives the lease. Only `bd reclaim` acts on it. A bare `bd reclaim` reverts every bead whose lease expired more than 10 minutes ago (its default `--older-than`) to open and unassigned. After that, the old holder's heartbeat and `unclaim --if-assignee` both fail.
+- The fleet watchdog (every 5 minutes) heartbeats the server bead behind every open fleet mirror. A fleet lease is therefore at most about a minute stale, and a bare `bd reclaim` with the default grace never touches it. If a heartbeat fails, the ops issue names the bead: the fleet has lost that claim.
+- Never run `bd reclaim --older-than` below `6m` (the watchdog interval plus slack). To reap only your own dead workers, use `bd reclaim --assignee <you>`.
 
 ### Step 1: suite and docs
 
@@ -245,6 +251,8 @@ Check: with the fleet idle, `run-beads` on a test bead shows assignee = your act
 ### Step 6 (owner): enroll a repo for fleet intake
 
 Add `"beads": {"database": "<prefix>"}` to that repo's `.fleet.json` on its default branch. Check, end to end on a throwaway bead: `bd create "Fleet smoke: add a comment to README" -p 3` on a laptop, then the next scan journal shows `claimed from the beads server`, then `bd show <id>` on the laptop shows assignee `fleet`, a "Fleet opened pull request" note, and after merge `closed` with the PR URL as reason. Then label a second bead `tier:local-small` with an impossible task, wait for give-up, and confirm the `fleet:failed` and `human` labels and the note.
+
+While the smoke bead runs, check the watchdog keeps its claim alive. `journalctl --user -u agent-fleet-watchdog -n 20` on devhost shows the watchdog runs succeeding, the fleet ops issue (`openhands-bot/agent-fleet-ops`) names no "fleet no longer holds" or "not heartbeated" problem, and 10 minutes after the claim `bd reclaim --older-than 6m --id <id>` on the laptop reports nothing to reclaim.
 
 Two behaviours to expect. If a bead's tier is blocked (for example frontier over its usage gate), the scanner claims it and releases it again on every scan while it stays blocked; that is normal, not a stuck claim. To retry a bead the fleet gave up on, remove its `human` and `fleet:failed` labels (and reopen it if it is closed).
 

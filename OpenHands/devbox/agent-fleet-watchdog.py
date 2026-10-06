@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Independently report fleet scanner and ticket stalls to one Gitea ops issue."""
+"""Independently report fleet scanner and ticket stalls to one Gitea ops issue.
+
+It also keeps the fleet's claims on the shared beads server alive: bd 1.3.0
+claims carry a fixed 5-minute lease that only `bd heartbeat` renews, and a
+`bd reclaim` reverts any lease stale past its grace window (vap-ek2). The
+scanner runs every 15 minutes; this runs every 5.
+"""
 
 from __future__ import annotations
 
@@ -15,7 +21,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fleet import view_registry
+from fleet import server_beads, view_registry
 
 
 MARKER = "<!-- agent-fleet-watchdog -->"
@@ -132,6 +138,37 @@ def detect(now: float | None = None) -> list[str]:
     return sorted(set(problems))
 
 
+def keep_claims() -> list[str]:
+    """Heartbeat the server bead behind every open fleet mirror; return problems.
+
+    A failed heartbeat means the fleet no longer holds that claim (reclaimed,
+    handed back or closed by someone else), which a human should see.
+    """
+    try:
+        rows = bead_rows()
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return []  # detect() reports an unreadable queue
+    held = []
+    for bead in rows:
+        meta = bead.get("metadata") or {}
+        if (bead.get("status") != "closed" and meta.get("source_bead")
+                and meta.get("source_database")):
+            held.append((meta["source_database"], meta["source_bead"], meta.get("repo", "")))
+    if not held:
+        return []
+    if not server_beads.reachable():
+        return [f"Beads server {server_beads.HOST}:{server_beads.PORT} unreachable; "
+                f"{len(held)} fleet bead claim(s) not heartbeated"]
+    problems = []
+    for database, bead_id, repo in held:
+        try:
+            if not server_beads.heartbeat(database, bead_id):
+                problems.append(f"{repo} {bead_id}: fleet no longer holds its beads server claim")
+        except Exception as exc:  # noqa: BLE001 - one bead must not stop the others
+            problems.append(f"{repo} {bead_id}: beads server heartbeat failed ({type(exc).__name__})")
+    return problems
+
+
 def gitea(method: str, path: str, token: str, payload: dict | None = None):
     base = os.environ.get("GITEA_URL", "https://gitea.example").rstrip("/")
     data = json.dumps(payload).encode() if payload is not None else None
@@ -211,7 +248,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    problems = detect()
+    # Heartbeats first: they must not wait on, or fail with, the Gitea publish.
+    kept = [] if args.dry_run else keep_claims()
+    problems = sorted(set(kept + detect()))
     if args.dry_run:
         print(json.dumps({"problems": problems}))
         return 0

@@ -415,6 +415,15 @@ class DeployTests(unittest.TestCase):
         self.assertIn("%h/agent-fleet/beads", writable)  # contains FLEET_BEADS_DIR
         self.assertEqual(values["Environment"][0], "FLEET_STATE_DIR=%h/.local/state/agent-fleet")
 
+    def test_watchdog_reaches_the_scanners_beads_server_stubs(self):
+        # vap-ek2: the watchdog heartbeats fleet claims through the same
+        # server-mode stubs the scanner made, inside its writable beads tree.
+        scan = self.unit_values("agent-fleet-scan.service")["Environment"]
+        watchdog = self.unit_values("agent-fleet-watchdog.service")["Environment"]
+        stubs = [value for value in scan if value.startswith("BEADS_ROOT=")]
+        self.assertEqual(stubs, ["BEADS_ROOT=%h/agent-fleet/beads"])
+        self.assertIn(stubs[0], watchdog)
+
     def test_units_that_need_sudo_and_docker_bind_mounts_stay_unnamespaced(self):
         # PrivateUsers (implied in user units) defeats setuid sudo, and
         # PrivateTmp hides /tmp/fleet-verify-* from the Docker daemon.

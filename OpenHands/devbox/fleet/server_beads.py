@@ -131,6 +131,21 @@ def release(database, bead_id, reason):
     return True
 
 
+def heartbeat(database, bead_id):
+    """Refresh the fleet's lease on *bead_id*. False when the fleet no longer
+    holds it (handed back, reclaimed or closed) or bd refused.
+
+    bd 1.3.0 leases last a fixed 5 minutes and nothing renews them but this.
+    An expired lease alone changes nothing; it only lets `bd reclaim` revert
+    the claim, and a heartbeat before that revives it (vap-ek2).
+    """
+    try:
+        run(database, ["heartbeat", bead_id], actor=ACTOR)
+    except subprocess.CalledProcessError:
+        return False
+    return True
+
+
 def add_labels(database, bead_id, labels):
     run(database, ["label", "add", bead_id, ",".join(labels)], actor=ACTOR)
 

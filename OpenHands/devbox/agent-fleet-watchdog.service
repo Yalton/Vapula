@@ -7,6 +7,9 @@ Wants=network-online.target
 Type=oneshot
 Environment=FLEET_STATE_DIR=%h/.local/state/agent-fleet
 Environment=FLEET_BEADS_DIR=%h/agent-fleet/beads/fleet
+# The scanner's beads-server stubs live here; the watchdog heartbeats fleet
+# claims through them (vap-ek2).
+Environment=BEADS_ROOT=%h/agent-fleet/beads
 Environment=BD_BIN=%h/.local/bin/bd
 Environment=FLEET_OPS_REPO=openhands-bot/agent-fleet-ops
 ExecStart=/usr/bin/python3 -u %h/agent-fleet/controller/agent-fleet-watchdog.py

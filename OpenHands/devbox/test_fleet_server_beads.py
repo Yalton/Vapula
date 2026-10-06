@@ -24,7 +24,7 @@ class FakeBd:
     """Records bd commands; answers by subcommand; can refuse some."""
 
     VERBS = ("init", "config", "ready", "show", "note", "close", "unclaim", "label",
-             "remember", "memories", "update")
+             "remember", "memories", "update", "heartbeat")
 
     def __init__(self, answers=None, fail=()):
         self.calls, self.answers, self.fail = [], answers or {}, set(fail)
@@ -153,6 +153,16 @@ class CommandTests(ServerBeadsTestCase):
         self.bd(fail=("unclaim",))
         self.assertFalse(server_beads.release("vap", "vap-1", "gone"))
 
+    def test_heartbeat_refreshes_the_lease_as_fleet(self):
+        fake = self.bd()
+        self.assertTrue(server_beads.heartbeat("vap", "vap-1"))
+        args = fake.calls[-1][0]
+        self.assertEqual(args[args.index("--actor"):], ["--actor", "fleet", "heartbeat", "vap-1"])
+
+    def test_heartbeat_reports_a_claim_the_fleet_no_longer_holds(self):
+        self.bd(fail=("heartbeat",))
+        self.assertFalse(server_beads.heartbeat("vap", "vap-1"))
+
     def test_close_records_the_reason(self):
         fake = self.bd()
         server_beads.close("vap", "vap-1", "https://g/o/r/pulls/3")
@@ -260,6 +270,24 @@ class RealServerTests(unittest.TestCase):
             server_beads.run("itest", ["create", "Small task", "-p", "2", "-t", "task"])
             claimed = server_beads.claim("itest")
         self.assertEqual(claimed["title"], "Small task")
+
+    def test_a_lease_is_shared_by_every_client_of_the_server(self):
+        # vap-ek2: the lease row lives in the server's dolt_ignore'd leases
+        # table, so any fleet stub can keep a claim another stub took alive.
+        with self.as_stub(0):
+            server_beads.run("itest", ["create", "Held", "-p", "1"])
+            claimed = server_beads.claim("itest")
+        with self.as_stub(1):
+            self.assertTrue(server_beads.heartbeat("itest", claimed["id"]))
+            with self.assertRaises(subprocess.CalledProcessError):
+                server_beads.run("itest", ["heartbeat", claimed["id"]], actor="someone-else")
+
+    def test_heartbeat_fails_once_the_claim_is_handed_back(self):
+        with self.as_stub(0):
+            server_beads.run("itest", ["create", "Held", "-p", "1"])
+            claimed = server_beads.claim("itest")
+            self.assertTrue(server_beads.release("itest", claimed["id"], "done"))
+            self.assertFalse(server_beads.heartbeat("itest", claimed["id"]))
 
     def test_a_memory_written_through_one_stub_is_read_through_the_other(self):
         with self.as_stub(0):
