@@ -29,12 +29,31 @@ RUN npm install -g --no-audit --no-fund \
         opencode-ai@1.18.29 \
         @anthropic-ai/claude-code@2.1.289 \
     && npm cache clean --force
+# MCP servers for OpenCode workers (fleet/opencode_config.py mcp_servers()).
+# $HOME is an empty tmpfs at run time and verifiers have no network, so their
+# state and caches live in the image: Serena's config and per-project data in
+# SERENA_HOME, the pyright that Serena starts through uvx (pinned by
+# serena-agent 1.7.0) in UV_CACHE_DIR, and Chrome for Testing in
+# PLAYWRIGHT_BROWSERS_PATH. Other language servers download on first use.
+ENV SERENA_HOME=/opt/serena \
+    UV_CACHE_DIR=/opt/uv-cache \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin \
+        uv tool install --python /usr/local/bin/python3.13 serena-agent==1.7.0 \
+    && uvx -p 3.13 --from pyright==1.1.403 pyright --version
+COPY serena_config.yml /opt/serena/serena_config.yml
+RUN npm install -g --no-audit --no-fund @playwright/mcp@0.0.83 \
+    && npm cache clean --force \
+    && /usr/local/lib/node_modules/@playwright/mcp/node_modules/.bin/playwright \
+        install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
 # The worker user. fleet/isolation.py runs every container as 10001:1000 with
 # a tmpfs at /home/openhands owned by 10001:10001; keep the name and IDs.
 RUN groupadd --gid 10001 openhands \
     && useradd --uid 10001 --gid 10001 --home-dir /home/openhands --create-home \
         --shell /bin/bash openhands \
-    && install -d -o openhands -g openhands /workspace
+    && install -d -o openhands -g openhands /workspace \
+    && chown -R openhands:openhands /opt/serena /opt/uv-cache
 # /etc/opencode is OpenCode's managed directory and overrides inline worker
 # configuration. Keep scanner defaults in the explicit config path instead.
 # Its provider points at Headroom on docker0.

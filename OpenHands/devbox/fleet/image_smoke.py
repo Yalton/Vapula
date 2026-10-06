@@ -29,6 +29,8 @@ SCRIPT = "; ".join([
     "python -m pytest --version",
     "git --version",
     "rg --version | head -n 1",
+    "serena --version",
+    "playwright-mcp --version",
     "touch /workspace/.fleet-image-smoke && rm /workspace/.fleet-image-smoke",
     'touch "$HOME/.fleet-image-smoke"',
     "echo uid $(id -u):$(id -g)",

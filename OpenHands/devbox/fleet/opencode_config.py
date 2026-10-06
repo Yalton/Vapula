@@ -60,6 +60,37 @@ def search_mcp() -> dict:
     return {SEARCH_MCP_NAME: {"type": "remote", "url": url, "oauth": False, "enabled": True}}
 
 
+def local_mcp(*command: str) -> dict:
+    """One OpenCode `mcp` entry for a server the worker starts over stdio."""
+    return {"type": "local", "command": list(command), "enabled": True}
+
+
+def mcp_servers() -> dict:
+    """The `mcp` section of a worker that may write its checkout.
+
+    Both binaries, their caches and Serena's config (SERENA_HOME) are baked
+    into worker-image/Dockerfile, so neither needs the network to start.
+
+    - serena: the `ide` context leaves file reads, shell and listing to
+      OpenCode's own tools; no-memories and no-onboarding drop the memory
+      tools. That leaves 15 tools, which matters on the local tiers' context.
+      The image's serena_config.yml keeps Serena's project data out of the
+      checkout and caps tool answers.
+    - playwright: headless Chrome for Testing with its profile in memory.
+      The worker runs without capabilities, so Chromium's sandbox cannot
+      start; the container is the sandbox.
+    """
+    return {
+        "serena": local_mcp(
+            "serena", "start-mcp-server", "--context", "ide", "--project", "/workspace",
+            "--mode", "no-memories", "--mode", "no-onboarding",
+            "--enable-web-dashboard", "false", "--open-web-dashboard", "false"),
+        "playwright": local_mcp(
+            "playwright-mcp", "--headless", "--browser", "chromium", "--isolated",
+            "--no-sandbox", "--output-dir", "/tmp/playwright-mcp"),
+    }
+
+
 def local_model_config(
     model_id: str, base_url: str, *, context_tokens: int, output_tokens: int,
     api_key: str | None = None,
@@ -85,5 +116,5 @@ def local_model_config(
             }
         },
         "permission": headless_permission(),
-        **({"mcp": mcp} if (mcp := search_mcp()) else {}),
+        "mcp": {**mcp_servers(), **search_mcp()},
     })
