@@ -105,7 +105,14 @@ def set_metadata(bead_id, **fields):
 
 
 def close(bead_id):
-    run_json(["close", bead_id])
+    """Close a mirror on its worker's behalf.
+
+    The worker claims its mirror under its own actor and the scanner closes
+    it, so the assignee is never the actor here. bd >= 1.3 refuses that
+    without --force. Fleet mirrors are never pinned or gated, the other
+    things --force overrides.
+    """
+    run_json(["close", bead_id, "--force"])
 
 
 def reopen(bead_id):
