@@ -349,9 +349,12 @@ class Engine:
         self._launch(thread, provider)
 
     def beaded(self, thread):
-        """True for a direct task that is planned into beads: local contacts (either local engine) only."""
-        contact = self.cfg.contact(thread["contact"])
-        return bool(self.beads and contact is not None and contact.tier in usage.LOCAL_TIERS)
+        """True for a direct task that is planned into beads: every direct contact, Local or frontier.
+
+        Only the model differs: a frontier thread's planner and beads run the
+        same planning, per-bead worker, verification and landing path.
+        """
+        return bool(self.beads and self.cfg.contact(thread["contact"]) is not None)
 
     def _settings(self, thread):
         """The repository's settings, with a created repository held to the defaults.
@@ -615,10 +618,12 @@ class Engine:
             recovery.prepare(workdir, str(self.thread_repo(thread)), branch, token=self.token, source=sha)
             self.store.update_attempt(attempt_id, starting_sha=sha)
             # Messages stay pending: the beads get them, the planner only reads them.
+            contact = self.cfg.contact(thread["contact"])
             prompt = planning_prompt(
                 repo=thread["repo"], instruction=thread["instruction"],
                 follow_ups=self._planning_messages(thread),
-                existing_work=self._existing_work(thread))
+                existing_work=self._existing_work(thread),
+                local=contact is not None and contact.tier in usage.LOCAL_TIERS)
             budget = min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), PLANNER_BUDGET)
             # Read-only, enforced by the agent's permissions: a planner that
             # implements the task instead of planning it does the work twice.

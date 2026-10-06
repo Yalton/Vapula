@@ -1,4 +1,4 @@
-"""Local direct tasks are planned into beads before any building starts."""
+"""Direct tasks, Local or frontier, are planned into beads before any building starts."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import recovery
+from fleet import isolation
 from fleet.isolation import Worker
 from fleet.settings import ResolvedEngine
 from messenger import engine
@@ -295,14 +296,26 @@ class PlanningTests(unittest.TestCase):
         self.assertTrue((repo / ".git").is_dir())
         self.assertFalse(tmp.exists())
 
-    def test_non_local_contact_never_plans(self):
-        tid = self.store.create_direct("claude", "o/r", "x")
+    def test_frontier_contact_plans_first_like_a_local_one(self):
+        tid = self.store.create_direct("claude", "o/r", "Make a calculator")
         self.cap.decide.return_value = ("claude", "")
         self.eng.step(self.store.thread(tid))
-        self.assertEqual(self.store.thread(tid)["state"], "running")
-        self.assertNotIn(".fleet-plan.json", self.start.call_args.args[1])
-        self.assertNotIn("read_only", self.start.call_args.kwargs)  # workers launch as before
-        self.assertNotIn("writable", self.start.call_args.kwargs)
+        self.assertEqual(self.store.thread(tid)["state"], "planning")
+        attempt = self.store.current_attempt(tid)
+        self.assertEqual((attempt["bead_seq"], attempt["provider"]), (0, "claude"))
+        self.assertEqual(attempt["workspace"], str(self.root / f"{tid}-1-plan"))
+        args, kwargs = self.start.call_args
+        self.assertEqual(args[2], "claude")
+        self.assertIn(".fleet-plan.json", args[1])
+        self.assertEqual((kwargs["read_only"], kwargs["writable"]), (True, (".fleet-plan.json",)))
+        self.assertEqual(kwargs["settings"]["broker_budget"], 200_000)
+        # A frontier thread ignores the local-small tier, so its planner is never offered it.
+        self.assertNotIn("local-small", args[1])
+        self.assertNotIn("small coding model", args[1])
+
+    def test_local_planner_prompt_still_offers_local_small(self):
+        self.step()
+        self.assertIn('"tier": "local-small"', self.start.call_args.args[1])
 
     def test_planning_is_off_unless_enabled(self):
         eng = engine.Engine(self.store, CFG, self.git, self.cap, workspace_root=self.root, token="T")
@@ -341,6 +354,8 @@ def run_unittests(candidate, command):
 class BeadFixture:
     """Each bead runs in a fresh worker and is committed, in order, into a real thread repository."""
 
+    CONTACT = "local"
+
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
@@ -358,7 +373,7 @@ class BeadFixture:
         self.mirror = MagicMock()
         self.eng = engine.Engine(self.store, CFG, self.git, self.cap, workspace_root=self.root, token="T",
                                  mirror=self.mirror, beads=True)
-        self.tid = self.store.create_direct("local", "o/r", "Make a calculator\nwith a CLI")
+        self.tid = self.store.create_direct(self.CONTACT, "o/r", "Make a calculator\nwith a CLI")
         self.branch = f"direct/{self.tid}"
         # The thread repository as planning leaves it: a checkout of the base on the thread's branch.
         self.repo = self.eng.thread_repo(self.store.thread(self.tid))
@@ -737,15 +752,103 @@ class SmallBeadTests(BeadFixture, unittest.TestCase):
         self.step()  # bead 2 gets its own local-small attempt
         self.assertEqual((self.thread()["bead_seq"], self.launched()[0]), (2, "local-small"))
 
-    def test_a_frontier_thread_ignores_the_tier(self):
-        tid = self.store.create_direct("claude", "o/r", "Make a calculator")
-        self.store.set_plan(tid, 0, [dict(CORE, tier="local-small")], "claude")
-        self.store.set_state(tid, "queued", "", bead_seq=1)
-        with patch("fleet.recovery.prepare", side_effect=_prepared):
-            self.eng.step(self.store.thread(tid))
-        attempt = self.store.current_attempt(tid)
-        self.assertEqual((attempt["provider"], attempt["model"], attempt["bead_seq"]), ("claude", "sonnet", 0))
+
+
+CLAUDE_BEAD_WORKER = Worker("fleet-direct-00000000000000cc", "http://c", "k", "sess-c", isolation.CLAUDE_CODE)
+
+
+class FrontierBeadTests(BeadFixture, unittest.TestCase):
+    """A frontier thread's beads run like a Local thread's: a fresh worker each, on the thread's own agent."""
+
+    CONTACT = "claude"
+
+    def setUp(self):
+        super().setUp()
+        self.cap.decide.return_value = ("claude", "")
+        self.opencode = MagicMock()
+        self.eng = engine.Engine(self.store, engine_cfg(PIP), self.git, self.cap, workspace_root=self.root,
+                                 token="T", mirror=self.mirror, beads=True, opencode_runtime=self.opencode)
+        self.start.return_value = (CLAUDE_BEAD_WORKER, "grant-tok")
+        self.new_direct_name.return_value = CLAUDE_BEAD_WORKER.container
+
+    def test_a_planned_frontier_thread_runs_each_bead_on_its_own_claude_agent(self):
+        self.step()
+        attempt = self.store.current_attempt(self.tid)
+        workspace = self.root / f"{self.tid}-1-bead1-1"
+        self.assertEqual((attempt["bead_seq"], attempt["provider"], attempt["model"], attempt["runtime"]),
+                         (1, "claude", "sonnet", "claude-code"))
+        self.assertEqual(attempt["workspace"], str(workspace))
+        args, kwargs = self.start.call_args
+        self.assertEqual((args[0], args[2]), (str(workspace), "claude"))
+        self.assertIn("bead 1 of 2", args[1])
+        self.assertEqual(kwargs["engine"], CLAUDE_ENGINE)  # the thread's own agent's engine
+        self.assertEqual(kwargs["claude_state"], self.root / f"{self.tid}-1-bead1-1.claude-state")
+        self.assertTrue(kwargs["claude_state"].is_dir())
+        self.opencode.launch.assert_not_called()
+        self.opencode.start_turn.assert_not_called()
+
+    def test_two_frontier_beads_land_two_commits_in_order(self):
+        first = self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        self.assertEqual((first["bead_seq"], first["provider"], first["runtime"]), (1, "claude", "claude-code"))
+        self.assertFalse(Path(first["workspace"] + ".claude-state").exists())  # dropped with the worker
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("queued", 2))
+        second = self.run_bead({"cli.py": CLI_PY, "tests/test_cli.py": TEST_CLI})
+        self.assertEqual((second["bead_seq"], second["provider"]), (2, "claude"))
+        self.assertEqual(second["workspace"], str(self.root / f"{self.tid}-1-bead2-1"))
+        self.assertEqual(self.subjects(), [f"CLI (fleet {self.tid}, bead 2/2)",
+                                           f"Core (fleet {self.tid}, bead 1/2)", "initial"])
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("publishing", 3))
+        self.opencode.launch.assert_not_called()
+
+    def test_the_usage_gate_is_consulted_again_before_each_bead(self):
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        self.assertEqual(self.thread()["bead_seq"], 2)
+        launches = self.start.call_count
+        self.cap.decide.reset_mock()
+        self.cap.decide.return_value = (None, "claude at 5h 95% / 7d 40% (gate 90%)")
+        self.step()
+        self.cap.decide.assert_called_once()
+        self.assertEqual(self.cap.decide.call_args.args[0].id, "claude")
+        thread = self.thread()
+        self.assertEqual((thread["state"], thread["bead_seq"], thread["reason"]),
+                         ("queued", 2, "claude at 5h 95% / 7d 40% (gate 90%)"))
+        self.assertEqual(self.start.call_count, launches)  # bead 2 waits for the gate
+        self.cap.decide.return_value = ("claude", "")
+        self.step()
+        self.assertEqual(self.start.call_count, launches + 1)
+        self.assertEqual(self.store.current_attempt(self.tid)["bead_seq"], 2)
+
+    def test_each_bead_launch_gets_its_own_broker_budget(self):
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        self.step()
+        budgets = [c.kwargs["settings"]["broker_budget"] for c in self.start.call_args_list]
+        self.assertEqual(budgets, [3_000_000, 3_000_000])
+
+    def test_a_frontier_bead_marked_local_small_is_not_downgraded(self):
+        self.store.set_plan(self.tid, 0, [dict(CORE, tier="local-small"), CLI], "claude")
+        self.step()
+        attempt = self.store.current_attempt(self.tid)
+        self.assertEqual((attempt["provider"], attempt["model"], attempt["bead_seq"]), ("claude", "sonnet", 1))
         self.assertEqual(self.start.call_args.args[2], "claude")
+        self.assertNotIn("local-small", [c.args[0].tier for c in self.cap.decide.call_args_list])
+        self.assertEqual(self.store.plan(self.tid, 0)[0]["note"], "")
+
+    def test_a_message_to_a_running_claude_bead_resumes_its_session(self):
+        self.step()
+        attempt = self.store.current_attempt(self.tid)
+        self.store.add_message(self.tid, "also handle floats")
+        with patch.object(engine.Engine, "_worker_outcome", return_value=None):
+            self.step()  # Claude takes no input mid-turn: the message waits for the turn to end
+        self.assertEqual((self.thread()["state"], self.thread()["reason"]), ("running", engine.CLAUDE_QUEUED))
+        with patch("fleet.claude_worker.start") as resume, patch("fleet.isolation.stop_worker"):
+            self.step()  # the turn ended: the same bead's session resumes with the message
+        resume.assert_called_once()
+        self.assertEqual(resume.call_args.args[0], attempt["workspace"])
+        self.assertIn("also handle floats", resume.call_args.args[1])
+        self.assertEqual(resume.call_args.kwargs["resume"], "sess-c")
+        self.assertEqual(self.store.pending_messages(self.tid), [])
+        self.assertEqual(self.thread()["state"], "running")
+        self.opencode.steer.assert_not_called()
 
 
 class SettingsPlanningTests(unittest.TestCase):
