@@ -40,7 +40,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import beads, broker_client, isolation, launch, merge, project, recovery, subscription, sync, usage, view_registry
+from fleet import bead_work, beads, broker_client, isolation, launch, merge, project, recovery, server_beads, subscription, sync, usage, view_registry
 from fleet import settings as fleet_settings
 
 # Configuration comes from the environment when present, so tests and the host
@@ -1469,6 +1469,105 @@ def dispatch_safely(token, bot, max_spawn, dry_run, used=None):
         return 0, True
 
 
+def queue_repo_bead(repo, database, claimed, tier, index):
+    """Put a claimed repo bead in the fleet queue as a mirror bead; return its id.
+
+    The mirror rides the queue's existing dispatch, escalation and merge
+    machinery. A mirror still open or running is kept: its attempts must not
+    reset just because the server claim was taken again.
+    """
+    ref = bead_work.external_ref(repo, claimed["id"])
+    title = claimed.get("title") or claimed["id"]
+    body = bead_work.render_task(claimed)
+    now = datetime.now(timezone.utc).isoformat()
+    existing = index.get(ref)
+    if existing is None:
+        mirror = beads.create(title, body=body, external_ref=ref, labels=[f"tier:{tier}"], metadata={
+            "repo": repo, "source_bead": claimed["id"], "source_database": database,
+            "issue_title": title, "bead_intake_at": now})
+        print(f"  {repo} {claimed['id']}: claimed from the beads server as {mirror} (tier {tier})")
+        return mirror
+    if existing.get("status") != "closed":
+        print(f"  {repo} {claimed['id']}: already queued as {existing['id']}; claim kept")
+        return existing["id"]
+    # Worked before (merged or given up) and made ready again by a human.
+    beads.reopen_closed(existing["id"])
+    beads.set_labels(existing["id"], [f"tier:{tier}"])
+    beads.set_description(existing["id"], body)
+    beads.set_metadata(existing["id"], phase="queued", issue_title=title, bead_intake_at=now,
+                       bead_give_up="", bead_released="", bead_closed="", bead_noted_pr="",
+                       bead_noted_attempts=0, learned="", completion_pr="",
+                       **{attempts_key(t): 0 for t in project.TIERS})
+    print(f"  {repo} {claimed['id']}: requeued as {existing['id']} (tier {tier})")
+    return existing["id"]
+
+
+def intake_repo_beads(repos, token, budget, used):
+    """Claim ready repo beads from the shared server into the fleet queue.
+
+    Runs after Gitea dispatch, so issues keep priority, and claims one bead at
+    a time within what is left of the spawn budget. A bead whose tier has no
+    capacity is handed straight back rather than held with nothing working it.
+    """
+    if budget <= 0:
+        return 0
+    enrolled = []
+    for repo in sorted(repos):
+        try:
+            settings = project_settings(repo, token)
+        except Exception as exc:  # noqa: BLE001 - one repo must not stop intake
+            print(f"  {repo}: bead intake skipped ({one_line(exc, token)})", file=sys.stderr)
+            continue
+        database = project.beads_database(settings)
+        if database:
+            enrolled.append((repo, database, settings))
+    if not enrolled:
+        return 0
+    if not server_beads.reachable():
+        print(f"beads server {server_beads.HOST}:{server_beads.PORT} unreachable; "
+              "bead intake skipped this scan")
+        return 0
+    missing = set(tiers_without_agent())
+    blocked = set(usage.unavailable_tiers(used)) | missing
+    index = beads.index_by_external_ref()
+    taken = 0
+    for repo, database, settings in enrolled:
+        ladder = [tier for tier in settings["ladder"] if f"tier:{tier}" not in missing]
+        if not ladder:
+            print(f"  {repo}: no settings agent takes any of its tiers; bead intake skipped")
+            continue
+        while taken < budget:
+            try:
+                claimed = server_beads.claim(database)
+            except Exception as exc:  # noqa: BLE001 - next repo, next scan
+                print(f"  {repo}: bead claim failed ({one_line(exc, token)})", file=sys.stderr)
+                break
+            if not claimed:
+                break
+            tier = bead_work.choose_tier(claimed.get("labels"), ladder)
+            if f"tier:{tier}" in blocked:
+                if server_beads.release(database, claimed["id"], f"no fleet capacity for tier {tier}"):
+                    print(f"  {repo} {claimed['id']}: no capacity for {tier}; claim handed back")
+                else:
+                    print(f"  {repo} {claimed['id']}: no capacity for {tier}; handing the claim "
+                          "back failed, it stays claimed by fleet", file=sys.stderr)
+                break
+            queue_repo_bead(repo, database, claimed, tier, index)
+            taken += 1
+    return taken
+
+
+def intake_and_dispatch_beads(repos, token, bot, budget, used):
+    """Bead intake, then dispatch of what it queued; never fails the scan."""
+    try:
+        taken = intake_repo_beads(repos, token, budget, used)
+    except Exception as exc:  # noqa: BLE001 - reported; Gitea work already ran
+        print(f"bead intake failed ({one_line(exc, token)})", file=sys.stderr)
+        return 0, False
+    if not taken:
+        return 0, False
+    return dispatch_safely(token, bot, budget, False, used)
+
 def sync_all_safely(repos, token):
     """Run the projection without letting it take the scan down with it.
 
@@ -2760,6 +2859,13 @@ def _main():
     phase("dispatch")
     claimed, queue_failed = dispatch_safely(token, bot, args.max_spawn - spawned, args.dry_run, used)
     spawned += claimed
+    # Repo beads from the shared server (vap-y6j.6) fill what Gitea work left
+    # of the budget. A dry run never claims, so it skips intake entirely.
+    if not args.dry_run and not queue_failed and spawned < args.max_spawn:
+        phase("bead-intake")
+        claimed, queue_failed = intake_and_dispatch_beads(repos, token, bot,
+                                                          args.max_spawn - spawned, used)
+        spawned += claimed
 
     # A project with nothing left in the queue has finished its chain. One
     # review pull request for the whole thing, opened and left for a human.

@@ -3207,5 +3207,142 @@ class FleetSettingsTests(unittest.TestCase):
         self.assertFalse(self.avatars.exists())
 
 
+class BeadIntakeTests(unittest.TestCase):
+    SETTINGS = {"ladder": ["local-small", "local", "frontier"], "integration_branch": "integration",
+                "beads": {"database": "vap"}}
+    CLAIMED = {"id": "vap-1", "title": "Add X", "description": "Do X.", "labels": ["size:l"],
+               "assignee": "fleet"}
+
+    def intake(self, claims, *, settings=None, reachable=True, index=None, blocked=(),
+               budget=2, missing=()):
+        with patch.object(scan, "project_settings", return_value=settings or self.SETTINGS), \
+                patch.object(scan.server_beads, "reachable", return_value=reachable), \
+                patch.object(scan.server_beads, "claim", side_effect=claims) as claim, \
+                patch.object(scan.server_beads, "release", return_value=True) as release, \
+                patch.object(scan.beads, "index_by_external_ref", return_value=index or {}), \
+                patch.object(scan.beads, "create", return_value="fleet-9") as create, \
+                patch.object(scan.usage, "unavailable_tiers", return_value=list(blocked)), \
+                patch.object(scan, "tiers_without_agent", return_value=list(missing)), \
+                patch("builtins.print") as printed:
+            count = scan.intake_repo_beads(["o/r"], "token", budget, {})
+        return count, claim, release, create, printed
+
+    def test_a_ready_bead_becomes_a_mirror_in_the_fleet_queue(self):
+        count, _, release, create, _ = self.intake([self.CLAIMED, None])
+        self.assertEqual(count, 1)
+        release.assert_not_called()
+        args, kwargs = create.call_args
+        self.assertEqual(args, ("Add X",))
+        self.assertEqual(kwargs["external_ref"], "bead-o/r#vap-1")
+        self.assertEqual(kwargs["labels"], ["tier:frontier"])  # size:l starts at the top
+        self.assertEqual(kwargs["body"], "Do X.")
+        metadata = kwargs["metadata"]
+        self.assertEqual((metadata["repo"], metadata["source_bead"], metadata["source_database"]),
+                         ("o/r", "vap-1", "vap"))
+        self.assertEqual(metadata["issue_title"], "Add X")
+        self.assertIn("bead_intake_at", metadata)
+        self.assertNotIn("issue", metadata)
+
+    def test_claims_stop_at_the_budget(self):
+        count, claim, _, _, _ = self.intake([self.CLAIMED, {**self.CLAIMED, "id": "vap-2"}, None], budget=1)
+        self.assertEqual(count, 1)
+        self.assertEqual(claim.call_count, 1)
+
+    def test_no_budget_claims_nothing(self):
+        count, claim, _, _, _ = self.intake([self.CLAIMED], budget=0)
+        self.assertEqual(count, 0)
+        claim.assert_not_called()
+
+    def test_a_repo_without_beads_database_is_not_asked(self):
+        count, claim, _, _, _ = self.intake([self.CLAIMED], settings={**self.SETTINGS, "beads": None})
+        self.assertEqual(count, 0)
+        claim.assert_not_called()
+
+    def test_unreachable_server_skips_intake_and_claims_nothing(self):
+        count, claim, _, create, printed = self.intake([self.CLAIMED], reachable=False)
+        self.assertEqual(count, 0)
+        claim.assert_not_called()
+        create.assert_not_called()
+        self.assertEqual(sum("unreachable" in str(c) for c in printed.call_args_list), 1)
+
+    def test_a_bead_whose_tier_has_no_capacity_is_released(self):
+        count, claim, release, create, _ = self.intake([self.CLAIMED, None], blocked=["tier:frontier"])
+        self.assertEqual(count, 0)
+        release.assert_called_once()
+        self.assertEqual(release.call_args.args[:2], ("vap", "vap-1"))
+        create.assert_not_called()
+        self.assertEqual(claim.call_count, 1)  # stop: the next bead would hit the same gate
+
+    def test_tiers_no_agent_takes_are_skipped_when_choosing(self):
+        plain = {**self.CLAIMED, "labels": []}
+        _, _, _, create, _ = self.intake([plain, None], missing=["tier:local-small"])
+        self.assertEqual(create.call_args.kwargs["labels"], ["tier:local"])
+
+    def test_a_claim_error_ends_that_repos_intake_without_raising(self):
+        count, _, _, _, _ = self.intake(RuntimeError("bd: connection reset"))
+        self.assertEqual(count, 0)
+
+    def test_an_open_or_running_mirror_is_kept_as_is(self):
+        for status in ("open", "in_progress"):
+            index = {"bead-o/r#vap-1": {"id": "fleet-3", "status": status, "metadata": {}}}
+            with self.subTest(status=status), \
+                    patch.object(scan.beads, "reopen_closed") as reopen, \
+                    patch.object(scan.beads, "set_metadata") as set_metadata:
+                count, _, _, create, _ = self.intake([self.CLAIMED, None], index=index)
+            self.assertEqual(count, 1)
+            create.assert_not_called()
+            reopen.assert_not_called()
+            set_metadata.assert_not_called()
+
+    def test_a_closed_mirror_is_requeued_from_scratch(self):
+        index = {"bead-o/r#vap-1": {"id": "fleet-3", "status": "closed",
+                                    "metadata": {"attempts_frontier": 2, "bead_closed": 1}}}
+        with patch.object(scan.beads, "reopen_closed") as reopen, \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_description") as set_description, \
+                patch.object(scan.beads, "set_metadata") as set_metadata:
+            count, _, _, create, _ = self.intake([self.CLAIMED, None], index=index)
+        self.assertEqual(count, 1)
+        create.assert_not_called()
+        reopen.assert_called_once_with("fleet-3")
+        set_labels.assert_called_once_with("fleet-3", ["tier:frontier"])
+        set_description.assert_called_once_with("fleet-3", "Do X.")
+        fields = set_metadata.call_args.kwargs
+        for tier in scan.project.TIERS:
+            self.assertEqual(fields[scan.attempts_key(tier)], 0)
+        for key in ("bead_give_up", "bead_released", "bead_closed", "bead_noted_pr", "learned",
+                    "completion_pr"):
+            self.assertEqual(fields[key], "")
+        self.assertEqual(fields["bead_noted_attempts"], 0)
+        self.assertEqual(fields["phase"], "queued")
+        self.assertIn("bead_intake_at", fields)
+
+
+class BeadIntakeDispatchTests(unittest.TestCase):
+    def test_new_mirrors_are_dispatched_in_the_same_scan(self):
+        with patch.object(scan, "intake_repo_beads", return_value=1) as intake, \
+                patch.object(scan, "dispatch_safely", return_value=(1, False)) as dispatch:
+            self.assertEqual(scan.intake_and_dispatch_beads(["o/r"], "token", "bot", 2, {}), (1, False))
+        self.assertEqual(intake.call_args.args[2], 2)
+        dispatch.assert_called_once_with("token", "bot", 2, False, {})
+
+    def test_nothing_claimed_dispatches_nothing(self):
+        with patch.object(scan, "intake_repo_beads", return_value=0), \
+                patch.object(scan, "dispatch_safely") as dispatch:
+            self.assertEqual(scan.intake_and_dispatch_beads(["o/r"], "token", "bot", 2, {}), (0, False))
+        dispatch.assert_not_called()
+
+    def test_an_intake_crash_is_reported_not_raised(self):
+        with patch.object(scan, "intake_repo_beads", side_effect=RuntimeError("boom")), \
+                patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(scan.intake_and_dispatch_beads(["o/r"], "token", "bot", 2, {}), (0, False))
+        self.assertIn("bead intake failed", err.getvalue())
+
+    def test_scan_timeout_escapes_intake(self):
+        with patch.object(scan, "intake_repo_beads", side_effect=scan.ScanTimeout("deadline")):
+            with self.assertRaises(scan.ScanTimeout):
+                scan.intake_and_dispatch_beads(["o/r"], "token", "bot", 2, {})
+
+
 if __name__ == "__main__":
     unittest.main()

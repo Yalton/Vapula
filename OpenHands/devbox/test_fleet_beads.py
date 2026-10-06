@@ -123,6 +123,14 @@ class WriteTests(unittest.TestCase):
 
         self.assertEqual(claimed["id"], "fleet-xyz")
 
+    def test_reopen_closed_uses_bd_reopen(self):
+        beads.reopen_closed("fleet-abc")
+        self.assertEqual(self.calls[0], ["reopen", "fleet-abc"])
+
+    def test_set_description_replaces_the_body(self):
+        beads.set_description("fleet-abc", "new body")
+        self.assertEqual(self.calls[0], ["update", "fleet-abc", "-d", "new body"])
+
 
 class LabelTests(unittest.TestCase):
     def test_set_labels_replaces_rather_than_adds(self):

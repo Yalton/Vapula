@@ -174,3 +174,12 @@ def set_labels(bead_id, labels):
     """Replace a bead's labels. Used by escalation, which moves a tier rather
     than accumulating one."""
     run_json(["update", bead_id, "--set-labels", ",".join(labels)])
+
+
+def reopen_closed(bead_id):
+    """Return a closed bead to open (a repo bead the fleet works again)."""
+    run_json(["reopen", bead_id])
+
+
+def set_description(bead_id, body):
+    run_json(["update", bead_id, "-d", body])
