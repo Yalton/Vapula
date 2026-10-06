@@ -3368,5 +3368,186 @@ class BeadIntakeDispatchTests(unittest.TestCase):
                 scan.intake_and_dispatch_beads(["o/r"], "token", "bot", 2, {})
 
 
+
+def mirror(status="in_progress", **metadata):
+    return {"id": "fleet-9", "title": "Add X", "description": "Do X.", "status": status,
+            "labels": ["tier:local"],
+            "metadata": {"repo": "o/r", "source_bead": "vap-1", "source_database": "vap",
+                         "issue_title": "Add X", **metadata}}
+
+
+class BeadWorkerTests(unittest.TestCase):
+    SETTINGS = {"verify_command": "python -m pytest -q", "broker_budget": 1000,
+                "broker_deadline_seconds": 60, "integration_branch": "integration",
+                "beads": {"database": "vap"}}
+
+    def test_identity_helpers(self):
+        meta = mirror()["metadata"]
+        self.assertEqual(scan.bead_source(meta), ("vap", "vap-1"))
+        self.assertIsNone(scan.bead_source({"repo": "o/r", "issue": 4}))
+        self.assertEqual(scan.work_name(meta), "o/r vap-1")
+        self.assertEqual(scan.work_name({"repo": "o/r", "issue": 4}), "o/r#4")
+        self.assertEqual(scan.work_branch(None, "vap-1"), "bead/vap-1")
+        self.assertEqual(scan.work_branch(4, None), "fix/issue-4")
+        self.assertTrue(scan.work_workspace("o/r", None, "vap-1").endswith("/o-r-bead-vap-1"))
+        self.assertTrue(scan.work_workspace("o/r", 4, None).endswith("/o-r-issue-4"))
+
+    def test_a_mirror_task_comes_from_the_queue_not_gitea(self):
+        with patch.object(scan, "gitea") as gitea:
+            task = scan.work_task(mirror(), "token")
+        gitea.assert_not_called()
+        self.assertEqual(task, {"number": None, "bead": "vap-1", "title": "Add X", "body": "Do X."})
+
+    def test_dispatch_runs_a_mirror_on_its_bead_branch(self):
+        claimed = mirror(status="in_progress")
+        with patch.object(scan.beads, "ready_claim", side_effect=[claimed, None]), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan, "gitea") as gitea, \
+                patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan, "refuse_unmergeable_work"), \
+                patch.object(scan, "spawn", return_value=(worker("conv-1"), "/w", "base")) as spawn, \
+                patch("builtins.print"):
+            self.assertEqual(scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used={}), 1)
+        gitea.assert_not_called()
+        issue = spawn.call_args.args[1]
+        self.assertEqual(issue["bead"], "vap-1")
+        self.assertEqual(spawn.call_args.kwargs["view"]["issue"], None)
+        branches = {c.kwargs.get("candidate_branch") for c in set_metadata.call_args_list} - {None}
+        self.assertEqual(branches, {"bead/vap-1"})
+
+    def test_spawn_gives_a_bead_its_branch_prompt_and_server_memories(self):
+        with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan.server_beads, "memories", return_value="tests use unittest") as memories, \
+                patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")) as prepare, \
+                patch.object(scan, "start_isolated", return_value=worker()) as start:
+            scan.spawn("o/r", {"number": None, "bead": "vap-1", "title": "Add X", "body": "Do X."},
+                       "bot", "token", False, base="integration", tier="local", used={})
+        memories.assert_called_once_with("vap")
+        self.assertEqual(prepare.call_args.args[2], "bead/vap-1")
+        self.assertTrue(prepare.call_args.args[0].endswith("o-r-bead-vap-1"))
+        prompt = start.call_args.args[1]
+        self.assertTrue(prompt.startswith("Work bead vap-1 in the controller-prepared repository o/r."))
+        self.assertIn("tests use unittest", prompt)
+        self.assertIn(scan.bead_work.LEARNED_FILE, prompt)
+
+    def test_issue_prompts_do_not_ask_for_learned_facts(self):
+        with patch.object(scan, "project_settings", return_value={**self.SETTINGS, "beads": None}), \
+                patch.object(scan, "repository_memories", return_value=""), \
+                patch.object(scan, "prepare_worker_workspace", return_value=(None, "base")), \
+                patch.object(scan, "start_isolated", return_value=worker()) as start:
+            scan.spawn("o/r", {"number": 4, "title": "t", "body": "b"}, "bot", "token", False,
+                       base="integration", tier="local", used={})
+        self.assertNotIn(scan.bead_work.LEARNED_FILE, start.call_args.args[1])
+
+    def test_server_memories_failing_costs_only_the_memories(self):
+        with patch.object(scan.server_beads, "memories", side_effect=scan.server_beads.Unreachable("down")), \
+                patch("builtins.print"):
+            self.assertEqual(scan.repository_memories("o/r", "vap"), "")
+
+    def test_server_memories_are_bounded(self):
+        with patch.object(scan.server_beads, "memories", return_value="x" * 50_000):
+            self.assertEqual(len(scan.repository_memories("o/r", "vap")), scan.MEMORY_PROMPT_LIMIT)
+
+    def test_publication_payload_and_commit_subject(self):
+        meta = mirror()["metadata"]
+        self.assertEqual(scan.pull_request_payload(meta, "bead/vap-1", "integration"),
+                         {"title": "Add X", "body": "Bead: vap-1", "head": "bead/vap-1", "base": "integration"})
+        self.assertEqual(scan.pull_request_payload({"repo": "o/r", "issue": 4, "issue_title": "T"},
+                                                   "fix/issue-4", "integration")["body"], "Closes #4")
+        self.assertEqual(scan.commit_subject(meta, False), "Fix bead vap-1")
+        self.assertEqual(scan.commit_subject(meta, True), "Repair CI for bead vap-1")
+        self.assertEqual(scan.commit_subject({"issue": 4}, False), "Fix issue 4")
+
+    def test_open_bead_pull_matches_the_branch_exactly(self):
+        pulls = [{"number": 1, "head": {"ref": "bead/vap-10"}}, {"number": 2, "head": {"ref": "bead/vap-1"}}]
+        with patch.object(scan, "gitea", return_value=pulls):
+            self.assertEqual(scan.open_bead_pull("o/r", "vap-1", "token")["number"], 2)
+            self.assertTrue(scan.has_open_work_pr(mirror()["metadata"], "token"))
+        with patch.object(scan, "gitea", return_value=pulls[:1]):
+            self.assertIsNone(scan.open_bead_pull("o/r", "vap-1", "token"))
+
+    def test_a_bead_pull_is_never_attributed_to_an_issue(self):
+        pull = {"number": 7, "head": {"ref": "bead/vap-1"}, "body": "Bead: vap-1\n\nFixes #5"}
+        self.assertIsNone(scan.pull_issue_number(pull))
+        with patch.object(scan, "gitea", return_value=[pull]):
+            self.assertFalse(scan.has_open_pr("o/r", 5, "token"))
+
+    def test_finalize_keeps_learned_lines_on_the_mirror_before_import(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, scan.bead_work.LEARNED_FILE).write_text("- bd lives in ~/.local/bin\n")
+            bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace=tmp,
+                          candidate_branch="bead/vap-1", starting_sha="base", **worker_metadata())
+            seen = {}
+
+            def import_candidate(workspace, *args, **kwargs):
+                seen["file_left"] = Path(workspace, scan.bead_work.LEARNED_FILE).exists()
+                return None
+
+            with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                    patch.object(scan, "stop_and_revoke"), \
+                    patch.object(scan.isolation, "reclaim_candidate"), \
+                    patch.object(scan, "ingest_discoveries", return_value=[]), \
+                    patch.object(scan.recovery, "import_candidate", side_effect=import_candidate), \
+                    patch.object(scan, "requeue_unchanged_normal_worker", return_value=True), \
+                    patch.object(scan.beads, "set_metadata") as set_metadata:
+                scan.finalize_terminal_candidate(bead, "token")
+        self.assertFalse(seen["file_left"])
+        self.assertIn(call("fleet-9", learned=json.dumps(["bd lives in ~/.local/bin"])),
+                      set_metadata.call_args_list)
+
+    def test_finalize_publishes_a_mirror_through_to_awaiting_ci(self):
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace="/projects/c",
+                      candidate_branch="bead/vap-1", starting_sha="base", **worker_metadata())
+        with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                patch.object(scan, "stop_and_revoke"), \
+                patch.object(scan.isolation, "reclaim_candidate"), \
+                patch.object(scan, "ingest_discoveries", return_value=[]), \
+                patch.object(scan.bead_work, "read_learned", return_value=[]), \
+                patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
+                patch.object(scan.recovery, "commit", return_value="published-sha") as commit, \
+                patch.object(scan.recovery, "push"), \
+                patch.object(scan, "gitea", return_value=[]) as gitea, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch("builtins.print"):
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+        self.assertEqual(commit.call_args.args[1], "Fix bead vap-1")
+        gitea.assert_any_call("/repos/o/r/pulls", "token", "POST",
+                              {"title": "Add X", "body": "Bead: vap-1", "head": "bead/vap-1",
+                               "base": "integration"})
+        phases = [c.kwargs.get("phase") for c in set_metadata.call_args_list]
+        self.assertEqual(phases[-1], scan.PHASE_AWAITING_CI)
+        self.assertNotIn("recovery_result", set_metadata.call_args_list[-1].kwargs)
+
+    def test_an_unchanged_mirror_worker_returns_to_the_queue(self):
+        bead = mirror(phase=scan.PHASE_RUNNING, **worker_metadata())
+        with patch.object(scan, "escalate"), \
+                patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan.beads, "reopen") as reopen, \
+                patch("builtins.print") as printed:
+            self.assertTrue(scan.requeue_unchanged_normal_worker(bead, "token"))
+        reopen.assert_called_once_with("fleet-9")
+        self.assertIn("o/r vap-1", printed.call_args.args[0])
+
+    def test_a_mirror_retained_repair_launches_with_its_bead_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bead = mirror(phase="verification-failed", attempt_kind="normal", candidate_workspace=tmp,
+                          recovery_result="1 failed", **worker_metadata())
+            with patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                    patch.object(scan.isolation, "make_worker_writable"), \
+                    patch.object(scan, "gitea") as gitea, \
+                    patch.object(scan, "start_isolated", return_value=worker("repair-1")) as start, \
+                    patch.object(scan.beads, "set_metadata"):
+                scan.repair_retained_candidate(bead, "token")
+        gitea.assert_not_called()
+        prompt = start.call_args.args[1]
+        self.assertTrue(prompt.startswith("Repair the retained candidate for o/r vap-1."))
+        self.assertIn("Do X.", prompt)
+        self.assertIsNone(start.call_args.kwargs["view"]["issue"])
+
+
 if __name__ == "__main__":
     unittest.main()
