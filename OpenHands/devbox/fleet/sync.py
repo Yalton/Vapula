@@ -43,6 +43,13 @@ def _canonical_bead_tier(bead):
     return None
 
 
+def _has_attempts(bead):
+    """True once any worker has run the bead at any tier. Escalation only ever
+    follows attempts, so a bead with none cannot have been escalated."""
+    return any(str(key).startswith("attempts_") and value not in (None, "", 0, "0")
+               for key, value in (bead.get("metadata") or {}).items())
+
+
 def sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
     """Upsert *issues* as beads and mirror their dependencies.
 
@@ -63,8 +70,12 @@ def sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
             # A tier declared after the bead existed still takes effect, but a
             # tier escalation has already set is never overwritten: re-reading
             # Gitea every scan would undo every escalation on the next pass.
+            # A bead nobody has attempted cannot have been escalated, so a
+            # differing label added late is adopted until its first attempt.
             desired_tier = declared or _canonical_bead_tier(known)
-            if desired_tier and (not _has_tier(known) or _has_legacy_tier(known)):
+            relabel = declared and declared != _canonical_bead_tier(known) \
+                and not _has_attempts(known)
+            if desired_tier and (not _has_tier(known) or _has_legacy_tier(known) or relabel):
                 beads.set_labels(known["id"], [desired_tier])
             continue
         ids[ref] = beads.create(

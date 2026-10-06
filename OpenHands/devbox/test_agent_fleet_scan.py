@@ -3060,6 +3060,58 @@ class FleetSettingsTests(unittest.TestCase):
         self.assertIn("no settings agent takes frontier tickets",
                       " ".join(str(c) for c in printed.call_args_list))
 
+    def _without_local_ticket_agent(self):
+        self.write(lambda raw: raw["agents"][0].update(modes=["direct"]))
+        scan.load_fleet_settings()
+        self.assertIn("tier:local", scan.tiers_without_agent())
+
+    def _dispatch_claiming(self, claimed, settings):
+        claims = iter([claimed, None])
+        with patch.object(scan.beads, "ready_claim", side_effect=lambda **kw: next(claims)) as claim, \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "project_settings", return_value=settings), \
+                patch.object(scan, "refuse_unmergeable_work"), \
+                patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
+                patch.object(scan, "spawn", return_value=(worker("conv-1"), "/w", "base")) as spawn, \
+                patch("builtins.print"):
+            count = scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used=LOW_USAGE)
+        return count, claim, set_labels, reopen, spawn
+
+    def test_an_unlabelled_bead_obeys_the_unclaimed_rule_of_the_repo_default_tier(self):
+        self._without_local_ticket_agent()
+        bead = {"id": "fleet-1", "labels": [], "metadata": {"repo": "o/r", "issue": 1}}
+
+        count, claim, set_labels, reopen, spawn = self._dispatch_claiming(bead, {"tier": "local", "integration_branch": "integration"})
+
+        self.assertEqual(count, 0)
+        spawn.assert_not_called()
+        set_labels.assert_called_once_with("fleet-1", ["tier:local"])
+        reopen.assert_called_once_with("fleet-1")
+        self.assertEqual(claim.call_count, 2)  # the retry runs, and bd now excludes the labelled bead
+
+    def test_an_unlabelled_bead_follows_a_repo_default_tier_that_has_an_agent(self):
+        self._without_local_ticket_agent()
+        bead = {"id": "fleet-1", "labels": [], "metadata": {"repo": "o/r", "issue": 1}}
+        settings = {"tier": "frontier", "integration_branch": "integration"}
+
+        count, _, set_labels, reopen, spawn = self._dispatch_claiming(bead, settings)
+
+        self.assertEqual(count, 1)
+        spawn.assert_called_once()
+        set_labels.assert_not_called()
+        reopen.assert_not_called()
+
+    def test_a_labelled_bead_is_not_resolved_again(self):
+        self._without_local_ticket_agent()
+        bead = {"id": "fleet-1", "labels": ["tier:frontier"], "metadata": {"repo": "o/r", "issue": 1}}
+
+        _, _, set_labels, reopen, _ = self._dispatch_claiming(bead, {"tier": "local", "integration_branch": "integration"})
+
+        set_labels.assert_not_called()
+        reopen.assert_not_called()
+
     def test_unusable_settings_abort_the_run(self):
         self.path.write_text("{broken")
         before = self.path.read_text()

@@ -169,9 +169,46 @@ class TierLabelTests(unittest.TestCase):
         """Escalation owns the tier once it has set one. Re-reading Gitea every
         scan would undo every escalation on the next pass."""
         existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open",
-                                    "labels": ["tier:frontier"]}}
+                                    "labels": ["tier:frontier"],
+                                    "metadata": {"attempts_local": 2}}}
 
         sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local"])],
+                       lambda n: [], existing=existing)
+
+        self.assertEqual(self.labelled, [])
+
+    def test_a_tier_label_added_after_sync_is_adopted_while_the_bead_has_no_attempts(self):
+        existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open", "labels": ["tier:local"],
+                                    "metadata": {"repo": "o/r", "issue": 1}}}
+
+        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"])],
+                       lambda n: [], existing=existing)
+
+        self.assertEqual(self.labelled, [("bead-1", ["tier:local-small"])])
+
+    def test_a_late_tier_label_is_ignored_once_the_bead_has_any_attempt(self):
+        existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open", "labels": ["tier:local"],
+                                    "metadata": {"attempts_local": 1}}}
+
+        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"])],
+                       lambda n: [], existing=existing)
+
+        self.assertEqual(self.labelled, [])
+
+    def test_an_attempt_at_another_tier_also_protects_the_bead(self):
+        existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open", "labels": ["tier:frontier"],
+                                    "metadata": {"attempts_local_small": 2}}}
+
+        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local"])],
+                       lambda n: [], existing=existing)
+
+        self.assertEqual(self.labelled, [])
+
+    def test_an_unchanged_declared_tier_is_not_rewritten(self):
+        existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open", "labels": ["tier:local-small"],
+                                    "metadata": {}}}
+
+        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"])],
                        lambda n: [], existing=existing)
 
         self.assertEqual(self.labelled, [])

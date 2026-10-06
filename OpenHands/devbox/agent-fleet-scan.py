@@ -1285,6 +1285,23 @@ def reconcile(token):
             print(f"could not reconcile {bead['id']} ({exc}); claim retained", file=sys.stderr)
 
 
+def unlabelled_tier_label(bead, blocked, token):
+    """The tier label an unlabelled *bead* resolves to, if *blocked* holds it.
+
+    bd can only exclude by label, so a bead with none slips past every
+    exclusion and would launch on the runtime defaults. It resolves like sync
+    resolves a new ticket: the repo's `.fleet.json` tier, else local. Nothing is
+    read unless something is blocked, so the common scan costs no request.
+    """
+    if not blocked or any(str(l).startswith("tier:") for l in bead.get("labels") or []):
+        return None
+    try:
+        tier = project_settings((bead.get("metadata") or {}).get("repo"), token)["tier"]
+    except Exception:  # noqa: BLE001 - an unreadable config falls back to local
+        tier = "local"
+    return f"tier:{tier}" if f"tier:{tier}" in blocked else None
+
+
 def dispatch(token, bot, max_spawn, dry_run, used=None):
     """Claim ready beads and start a worker for each.
 
@@ -1297,7 +1314,8 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     missing = tiers_without_agent()
     for label in missing:
         print(f"  no settings agent takes {label.split(':', 1)[1]} tickets; left unclaimed")
-    exclude = (usage.unavailable_tiers(used) + missing
+    blocked = usage.unavailable_tiers(used) + missing
+    exclude = (blocked
                + ["tier:claude", "tier:codex", "tier:local-coder", STUCK_LABEL])
     if dry_run:
         # Read-only: claiming here would leave beads in_progress with no worker
@@ -1306,7 +1324,8 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         admitted = 0
         for bead in candidates:
             metadata = bead.get("metadata") or {}
-            if any(label in exclude for label in bead.get("labels") or []):
+            if (any(label in exclude for label in bead.get("labels") or [])
+                    or unlabelled_tier_label(bead, blocked, token)):
                 print(f"  {metadata.get('repo')}#{metadata.get('issue')}: held by capacity/policy gate")
             elif admitted < max_spawn:
                 print(f"  {metadata.get('repo')}#{metadata.get('issue')}: would spawn")
@@ -1347,6 +1366,16 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
             except Exception:  # noqa: BLE001 - a diagnostic must not break dispatch
                 pass
             break
+        held = unlabelled_tier_label(bead, blocked, token)
+        if held:
+            # Label it so bd excludes it from here on, then hand the claim back.
+            try:
+                beads.set_labels(bead["id"], [*(bead.get("labels") or []), held])
+            finally:
+                beads.reopen(bead["id"])
+            print(f"  {bead['metadata']['repo']}#{bead['metadata']['issue']}: unlabelled, "
+                  f"resolves to {held}; left unclaimed")
+            continue
         repo = bead["metadata"]["repo"]
         number = bead["metadata"]["issue"]
         try:
