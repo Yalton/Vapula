@@ -1,0 +1,141 @@
+"""The fleet's only route to repo beads on the shared beads server (vap-y6j.6).
+
+One Dolt SQL server on devhost holds every enrolled repository's beads, one
+database per repository prefix. Workstations and this scanner all talk to it
+in bd's external-server mode, so a claim is atomic everywhere and nothing is
+ever synced. The scanner reaches each database through a small server-mode
+.beads stub on the host; workers never see a stub or the password.
+
+Every call checks the server is accepting connections first. bd itself would
+otherwise try to auto-start a private Dolt server next to the stub -- on
+devhost, where dolt is installed, that would silently fork the database.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+from pathlib import Path
+
+from . import beads
+
+HOST = os.environ.get("BEADS_SERVER_HOST", "192.168.1.154")
+PORT = int(os.environ.get("BEADS_SERVER_PORT", "3307"))
+USER = os.environ.get("BEADS_SERVER_USER", "beads")
+STUB_ROOT = Path(os.environ.get("BEADS_ROOT", "/home/openhands/.openhands/beads"))
+
+ACTOR = "fleet"
+FAILED_LABEL = "fleet:failed"
+HUMAN_LABEL = "human"
+EXCLUDED_LABELS = (FAILED_LABEL, HUMAN_LABEL)
+
+
+class Unreachable(RuntimeError):
+    """The beads server is not accepting connections."""
+
+
+def reachable(timeout=3.0):
+    try:
+        with socket.create_connection((HOST, PORT), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def stub_path(database):
+    # Not BEADS_ROOT/<owner>-<repo>: those paths hold the pre-server embedded
+    # memory databases, which stay put until migrated by hand.
+    return STUB_ROOT / f"server-{database}"
+
+
+def stub(database):
+    """The server-mode workspace for *database*, created on first use."""
+    path = stub_path(database)
+    if (path / ".beads" / "metadata.json").is_file():
+        return path
+    path.mkdir(parents=True, exist_ok=True)
+    # A failed init leaves a half-made .beads that later calls would trust.
+    shutil.rmtree(path / ".beads", ignore_errors=True)
+    try:
+        subprocess.run(
+            [beads.BD_BIN, "init", "--server", "--external", "--server-host", HOST,
+             "--server-port", str(PORT), "--server-user", USER, "--prefix", database,
+             "--database", database, "--non-interactive", "--skip-hooks", "--skip-agents",
+             "--quiet"],
+            cwd=path, capture_output=True, text=True, check=True, timeout=beads.TIMEOUT_SECONDS)
+        subprocess.run([beads.BD_BIN, "-C", str(path), "config", "set", "dolt.auto-start", "false"],
+                       capture_output=True, text=True, check=True, timeout=beads.TIMEOUT_SECONDS)
+    except BaseException:
+        shutil.rmtree(path / ".beads", ignore_errors=True)
+        raise
+    return path
+
+
+def run(database, args, *, actor=None, stdin=None):
+    """Invoke bd against *database* on the server and return stdout."""
+    if not reachable():
+        raise Unreachable(f"beads server {HOST}:{PORT} is unreachable")
+    command = [beads.BD_BIN, "-C", str(stub(database))]
+    if actor:
+        command += ["--actor", actor]
+    command += args
+    return subprocess.run(command, capture_output=True, text=True, check=True,
+                          timeout=beads.TIMEOUT_SECONDS, input=stdin).stdout
+
+
+def run_json(database, args, *, actor=None):
+    out = run(database, args + ["--json"], actor=actor).strip()
+    return json.loads(out) if out else []
+
+
+def claim(database):
+    """Atomically claim the first ready bead for the fleet, or None.
+
+    `--claim` refuses `--assignee`; the claimant is the actor.
+    """
+    return beads._first(run_json(
+        database, ["ready", "--claim", "--exclude-label", ",".join(EXCLUDED_LABELS)],
+        actor=ACTOR))
+
+
+def status(database, bead_id):
+    return (beads._first(run_json(database, ["show", bead_id])) or {}).get("status")
+
+
+def note(database, bead_id, text):
+    # stdin, so text that starts with "-" is never parsed as a flag.
+    run(database, ["note", bead_id, "--stdin"], actor=ACTOR, stdin=text)
+
+
+def close(database, bead_id, reason):
+    """Close *bead_id*; a bead someone already closed counts as closed."""
+    try:
+        run(database, ["close", bead_id, "--reason", reason], actor=ACTOR)
+    except subprocess.CalledProcessError:
+        if status(database, bead_id) != "closed":
+            raise
+
+
+def release(database, bead_id, reason):
+    """Hand the fleet's claim back. False when the fleet no longer holds it:
+    a compare-and-swap, so another worker's live claim is never cleared."""
+    try:
+        run(database, ["unclaim", bead_id, "--if-assignee", ACTOR, "--reason", reason], actor=ACTOR)
+    except subprocess.CalledProcessError:
+        return False
+    return True
+
+
+def add_labels(database, bead_id, labels):
+    run(database, ["label", "add", bead_id, ",".join(labels)], actor=ACTOR)
+
+
+def remember(database, key, text):
+    run(database, ["remember", "--key", key, "--", text], actor=ACTOR)
+
+
+def memories(database):
+    return run(database, ["memories"]).strip()
