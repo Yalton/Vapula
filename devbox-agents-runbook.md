@@ -21,6 +21,7 @@ work goes to the Claude and ChatGPT subscriptions through a credential broker.
 | Broker | `fleet-broker` user unit, 172.17.0.1:8790; sole holder of the frontier logins |
 | Workers | `fleet-worker:latest`, built from `OpenHands/devhost/worker-image/Dockerfile`; containers `fleet-worker-*`, verifiers `fleet-verifier-*` |
 | Proxy | headroom 0.37.0, uv tool, systemd user unit `headroom-proxy` |
+| Web search | Compose project `fleet-search`: SearXNG (127.0.0.1:8888) behind mcp-searxng, MCP at 172.17.0.1:8791/mcp |
 | Models | ollama 0.32.12 on mlbox, 192.168.1.210, RTX 4090 24 GiB |
 
 ```
@@ -49,6 +50,7 @@ units to it through `~/.config/agent-fleet/worker-image.env`.
 | `~/.config/systemd/user/headroom-proxy.service` | `Headroom/devhost/headroom-proxy.service` |
 | `~/.config/systemd/user/headroom-proxy.service.d/passthrough.conf` | `Headroom/devhost/headroom-proxy-passthrough.conf` |
 | `~/.config/systemd/user/headroom-loopback.{socket,service}` | `Headroom/devhost/` |
+| `~/agent-fleet/search/` | `OpenHands/devhost/search/` (`compose.yml`, `settings.yml`) |
 | `~/agent-fleet/controller/` | `OpenHands/devhost/` (scanner, `fleet/`, `broker/`, `messenger/`) |
 | `~/.config/systemd/user/{agent-fleet-scan,agent-fleet-watchdog,fleet-broker,fleet-messenger}.*` | `OpenHands/devhost/*.service`, `*.timer` |
 
@@ -227,6 +229,35 @@ History: under Canvas the frontier fleets were ACP profiles (`claude-fleet`,
 `codex-fleet`) using `@agentclientprotocol/claude-agent-acp` and `codex-acp`
 with credentials mounted from `~/agent-fleet/{claude,codex}-home`. Those
 profiles, adapters and mounts are gone.
+
+### Web search
+
+OpenCode workers (local, local-small, and Messenger's direct workers) search
+the web through a self-hosted SearXNG, never OpenCode's built-in `websearch`,
+which calls the hosted Exa service (`OPENCODE_ENABLE_EXA`; it has returned
+HTTP 402). `deploy.sh` starts `search/compose.yml` as Compose project
+`fleet-search`: SearXNG with JSON output enabled, and
+[mcp-searxng](https://github.com/ihor-sokoliuk/mcp-searxng) serving Streamable
+HTTP at `http://172.17.0.1:8791/mcp`, the bridge address workers already use for
+the broker and Headroom. The SearXNG secret is generated once into
+`~/.config/agent-fleet/searxng.env`.
+
+Only after `docker compose up --wait` succeeds does the deploy write
+`FLEET_SEARXNG_MCP_URL` to `~/.config/agent-fleet/search.env`, which the scanner
+and Messenger units load. `fleet/opencode_config.py` then adds a remote MCP
+entry named `searxng` (tools `searxng_*`) to every local OpenCode config; with
+the variable unset there is no entry and workers simply have no search.
+`webfetch` stays enabled. Read-only workers deny `searxng_*` along with
+`webfetch` and `websearch`. Checks on the host:
+
+```bash
+curl -s 'http://127.0.0.1:8888/search?q=searxng&format=json' | jq '.results | length'
+curl -s http://172.17.0.1:8791/health
+```
+
+To turn search off without a redeploy: remove `search.env`, restart
+`fleet-messenger` (the scanner reads it on its next run), then
+`docker compose -p fleet-search down`.
 
 ## Usage gating
 
