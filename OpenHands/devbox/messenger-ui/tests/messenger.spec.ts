@@ -201,6 +201,18 @@ test("seeded bead plan shows planner, active checklist, historical series divide
   await expect(page.getByTestId("bead-status-2")).toHaveText("✗");
 });
 
+test("conversations, sections and messages show when they happened", async ({ page }) => {
+  await signIn(page);
+  const row = page.getByRole("button", { name: /Seeded direct task/ });
+  await expect(row.getByTestId("thread-updated")).toHaveText(/ago|just now|Yesterday|^[A-Z][a-z]{2}( \d+)?/);
+  await expect(row.getByTestId("thread-updated")).toHaveAttribute("title", /^Updated .*\d/);
+  await page.getByRole("button", { name: /Beaded progress task/ }).click();
+  await expect(page.getByTestId("thread-started")).toHaveText(/ · started .*\d:\d\d/);
+  // Seeded events are a second apart on 2026-10-01: a finished section has a start and a duration.
+  await expect(page.getByTestId("section-time").first()).toHaveText(/\d:\d\d.* · \d+ s$/);
+  await expect(page.getByTestId("stamp").first()).toHaveAttribute("title", /2026/);
+});
+
 test("completed task progress stops at the plan length", async ({ page }) => {
   await signIn(page);
   const threads = await page.evaluate(async () =>

@@ -6,12 +6,8 @@ import remarkGfm from "remark-gfm";
 import { api, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, stream, Thread } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 import { latestSnapshots, nestChildren, toolSummary } from "./timeline";
+import { clockTime, duration, fullTime, when } from "./time";
 
-/** Milliseconds for an ISO time; a time without a zone is UTC (the agent server's). */
-function when(iso: unknown): number {
-  if (typeof iso !== "string") return NaN;
-  return Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(iso) ? iso : `${iso}Z`);
-}
 
 type Entry =
   | { kind: "event"; at: number; event: CachedEvent["event"]; series: number; bead_seq: number; origin?: CachedEvent["origin"]; index: number; sectionStart?: boolean }
@@ -109,6 +105,27 @@ function groupEntries(entries: Entry[]): DisplayEntry[] {
   return grouped;
 }
 
+/** A small time of day with the full date and time as its tooltip; nothing for an unusable time. */
+function Stamp({ at, className = "" }: { at: number; className?: string }) {
+  if (Number.isNaN(at)) return null;
+  return <time data-testid="stamp" dateTime={new Date(at).toISOString()} title={fullTime(at)} className={`shrink-0 tabular-nums ${className}`}>{clockTime(at)}</time>;
+}
+
+type Span = { start: number; end: number };
+
+/** First and last event time of each series:bead section, in timeline order. */
+function sectionSpans(entries: Entry[]): Map<string, Span> {
+  const spans = new Map<string, Span>();
+  for (const entry of entries) {
+    if (entry.kind !== "event" || Number.isNaN(entry.at)) continue;
+    const key = `${entry.series}:${entry.bead_seq}`;
+    const span = spans.get(key);
+    if (!span) spans.set(key, { start: entry.at, end: entry.at });
+    else { span.start = Math.min(span.start, entry.at); span.end = Math.max(span.end, entry.at); }
+  }
+  return spans;
+}
+
 function sectionLabel(thread: Thread, series: number, beadSeq: number) {
   const plan = thread.bead_plans?.find((p) => p.series === series);
   const title = plan?.beads.find((b) => b.seq === beadSeq)?.title ?? "";
@@ -140,7 +157,8 @@ function ActivityBlock({ events, all, visibleLength, subagents }: { events: Even
   return <details className="activity-group group rounded-xl border border-white/8 bg-white/[.025] text-xs text-slate-400"
     onToggle={(event) => setOpen(event.currentTarget.open)}>
     <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5"><ChevronDown size={15} className="transition group-open:rotate-180" />
-      <span>Agent activity · {events.length} update{events.length === 1 ? "" : "s"}</span><span className="ml-auto truncate text-slate-500 max-sm:hidden">{toolSummary(events.map((item) => item.event)) || activityLabel(events[0].event)}</span></summary>
+      <span>Agent activity · {events.length} update{events.length === 1 ? "" : "s"}</span><span className="ml-auto truncate text-slate-500 max-sm:hidden">{toolSummary(events.map((item) => item.event)) || activityLabel(events[0].event)}</span>
+      <Stamp at={events[0].at} className="text-slate-500 max-sm:ml-auto" /></summary>
     {open && <div className="space-y-3 border-t border-white/8 px-4 py-3">{events.map((item) => {
       const nested = item.event.type === "tool_call" && item.event.callId ? subagents.get(String(item.event.callId)) : undefined;
       return <div key={String(item.event.id)} data-event-id={String(item.event.id)} className="min-w-0 overflow-hidden">
@@ -237,6 +255,16 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
   }, [shown]);
   const entries = useMemo(() => timeline(visible, thread?.messages ?? []), [visible, thread?.messages]);
   const grouped = useMemo(() => groupEntries(entries), [entries]);
+  const spans = useMemo(() => sectionSpans(entries), [entries]);
+
+  /** "2:05 PM · 3 min" beside a section's label; no duration while it may still be running. */
+  const sectionTime = (series: number, beadSeq: number) => {
+    const span = spans.get(`${series}:${beadSeq}`);
+    if (!span) return null;
+    const done = !live || [...spans.keys()].at(-1) !== `${series}:${beadSeq}`;
+    return <span data-testid="section-time" title={fullTime(span.start)} className="tabular-nums text-slate-600">
+      {clockTime(span.start)}{done ? ` · ${duration(span.end - span.start)}` : ""}</span>;
+  };
 
   const send = (e: FormEvent) => {
     e.preventDefault();
@@ -278,7 +306,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
           <div className="flex items-center gap-2"><span className="truncate text-sm font-semibold text-white">{identity.name}</span>
             <span className={`state-pill state-${thread.state}`} data-testid="state">{thread.state.replaceAll("_", " ")}</span></div>
           <div className="mt-1 truncate text-xs text-slate-400">{thread.repo || "New repository"}{thread.repo_created && thread.repo ? " · new" : ""}
-            {thread.model ? <span data-testid="thread-model"> · {thread.model}</span> : null}</div>
+            {thread.model ? <span data-testid="thread-model"> · {thread.model}</span> : null}
+            {!Number.isNaN(when(thread.created_at)) && <span data-testid="thread-started" title={fullTime(when(thread.created_at))}> · started {clockTime(when(thread.created_at))}</span>}</div>
         </div>
         {thread.pr_url && <a className="inline-flex items-center gap-1 rounded-xl border border-white/10 px-3 py-2 text-xs text-violet-200 hover:bg-white/5" href={thread.pr_url} target="_blank" rel="noreferrer">PR #{thread.pr_number}<ExternalLink size={13} /></a>}
         {thread.state === "stalled" && <button onClick={retry} disabled={retrying} aria-label="Retry" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{retrying ? "Retrying…" : "Retry"}</span></button>}
@@ -322,10 +351,10 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
               || (thread.state === "planning" && entry.series === thread.followups && entry.bead_seq === 0));
           return <div key={entry.kind === "message" ? `m-${entry.key}` : entry.kind === "event" ? String(entry.event.id) : `${entry.kind}-${position}`}>
             {hasSection && <div className="flex items-center gap-3 py-2 text-xs font-medium text-slate-500"><span className="h-px flex-1 bg-white/10" />
-              <span>{sectionLabel(thread, entry.series, entry.bead_seq)}</span><span className="h-px flex-1 bg-white/10" /></div>}
+              <span>{sectionLabel(thread, entry.series, entry.bead_seq)}</span>{sectionTime(entry.series, entry.bead_seq)}<span className="h-px flex-1 bg-white/10" /></div>}
             {entry.kind === "message" ? <div data-testid="owner-message" className="ml-auto w-fit max-w-[85%] rounded-2xl rounded-tr-sm bg-violet-400/16 px-4 py-3 text-sm leading-6 text-slate-100 ring-1 ring-violet-300/15">
               <div className="whitespace-pre-wrap">{entry.message.text}</div>
-              <div className="mt-1 text-right text-[11px] text-slate-400">{new Date(when(entry.message.created_at)).toLocaleString()}
+              <div className="mt-1 text-right text-[11px] text-slate-400"><Stamp at={entry.at} />
                 {!entry.message.delivered && <span className="ml-2 rounded bg-amber-400/15 px-1.5 py-0.5 text-amber-200">queued</span>}</div>
             </div> : entry.kind === "activity" ? <ActivityBlock events={entry.events} all={all} visibleLength={visible.length} subagents={subagents} /> : entry.kind === "event" && isUserMessage(entry.event) && entry.origin === "controller" ?
               <details data-testid="controller-prompt" className="group rounded-xl border border-white/8 bg-white/[.025] text-xs text-slate-400">
@@ -337,7 +366,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
                 <EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />
               </div> : <div className="flex items-start gap-3"><AgentAvatar contact={agent} size={32} />
               <div className={`min-w-0 max-w-[88%] rounded-2xl rounded-tl-sm border px-4 py-3 text-sm leading-6 text-slate-100 ${entry.kind === "event" && (entry.event.kind === "AgentErrorEvent" || entry.event.type === "error") ? "border-rose-300/25 bg-rose-300/10" : "border-white/8 bg-[#1b2436]"}`}>
-                <div className="mb-1 text-xs font-semibold text-violet-200">{identity.name}</div>
+                <div className="mb-1 flex items-baseline gap-2 text-xs"><span className="font-semibold text-violet-200">{identity.name}</span>
+                  <Stamp at={entry.kind === "tokens" ? entry.events[0].at : entry.at} className="text-[11px] text-slate-500" /></div>
                 {entry.kind === "tokens" ? <div data-testid="opencode-token" className="whitespace-pre-wrap">{entry.events.map((item) => contentText(item.event.content)).join("\n\n")}</div> :
                   agentText(entry.event) ? <div className="chat-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{agentText(entry.event)}</ReactMarkdown></div> :
                   <EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />}
