@@ -151,6 +151,7 @@ class ModelsOpTests(unittest.TestCase):
     def test_lists_allowed_claude_models_in_order_with_injected_credentials(self):
         reply = self.models()
         self.assertEqual(reply, {"ok": True, "models": [
+            {"id": "claude-fable-5-1", "name": "Claude Fable 5.1"},
             {"id": "claude-opus-5-5", "name": "Claude Opus 5.5"},
             {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"},
             {"id": "claude-haiku-4-5-20251001", "name": "claude-haiku-4-5-20251001"}]})

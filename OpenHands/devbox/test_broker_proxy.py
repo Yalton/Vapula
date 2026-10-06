@@ -137,6 +137,12 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(headers["anthropic-beta"], "claude-code-20250219,oauth-2025-04-20")
         self.assertEqual(self.table.revoke(WORKER)["input_tokens"], 10)
 
+    def test_every_claude_family_is_allowed(self):
+        for model in ("claude-fable-5-1", "claude-sonnet-5-5", "claude-haiku-4-5-20251001"):
+            with self.subTest(model=model):
+                status, _ = self.request(body={"model": model, "max_tokens": 64, "stream": True})
+                self.assertEqual(status, 200)
+
     def test_worker_token_never_reaches_upstream_or_logs(self):
         self.request()
         self.assertNotIn(self.token, json.dumps([dict(h) for _, h, _ in self.seen]))
@@ -148,8 +154,9 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(self.request(path="/v1/complete")[0], 403)
         self.assertEqual(self.request(method="GET")[0], 403)
         self.assertEqual(self.request(body={"model": "gpt-5.6-terra", "max_tokens": 1})[0], 403)
+        self.assertEqual(self.request(body={"model": "claude-3-opus-20240229", "max_tokens": 1})[0], 403)
         self.assertEqual(self.request(headers={"Upgrade": "websocket"})[0], 403)
-        self.assertEqual(self.table.revoke(WORKER)["denied"], 4)
+        self.assertEqual(self.table.revoke(WORKER)["denied"], 5)
         self.assertEqual(self.seen, [])
 
     def test_oversized_body_is_refused(self):
