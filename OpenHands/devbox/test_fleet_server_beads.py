@@ -37,7 +37,11 @@ class FakeBd:
             beads_dir = Path(kwargs["cwd"]) / ".beads"
             (beads_dir / "dolt").mkdir(parents=True, exist_ok=True)
             if verb not in self.fail:
-                (beads_dir / "metadata.json").write_text("{}")
+                # bd 1.3.0 writes the port into metadata, where it is deprecated.
+                port = int(command[command.index("--server-port") + 1])
+                (beads_dir / "metadata.json").write_text(json.dumps(
+                    {"dolt_mode": "server", "dolt_database": "vap", "dolt_server_port": port},
+                    indent=2))
         if verb in self.fail:
             raise subprocess.CalledProcessError(1, command, stderr="refused")
         return subprocess.CompletedProcess(command, 0, stdout=self.answers.get(verb, ""), stderr="")
@@ -55,6 +59,12 @@ class ServerBeadsTestCase(unittest.TestCase):
             patcher = patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        # Never read the real ~/.config/beads/credentials in a test.
+        self.credentials = Path(self.temp.name) / "credentials"
+        environ = patch.dict(os.environ, {"BEADS_CREDENTIALS_FILE": str(self.credentials)})
+        environ.start()
+        self.addCleanup(environ.stop)
+        os.environ.pop("BEADS_DOLT_PASSWORD", None)
         reachable = patch.object(server_beads, "reachable", return_value=True)
         self.reachable = reachable.start()
         self.addCleanup(reachable.stop)
@@ -103,6 +113,86 @@ class StubTests(ServerBeadsTestCase):
         server_beads.memories("vap")
         self.assertTrue(all(kwargs.get("timeout") == beads.TIMEOUT_SECONDS
                             for _, kwargs in fake.calls))
+
+
+SECRET = "s3cr=t #not-a-comment"
+
+
+class PasswordTests(ServerBeadsTestCase):
+    """bd init ignores the credentials file, so the stub hands it the password."""
+
+    def write_credentials(self):
+        self.credentials.write_text(
+            "[10.0.0.1:3307]\npassword = wrong-section\n\n"
+            f"[{server_beads.HOST}:{server_beads.PORT}]\npassword = {SECRET}\n")
+        self.credentials.chmod(0o600)
+
+    def password_seen_by(self, fake, verb):
+        env = next(kwargs for command, kwargs in fake.calls if verb in command).get("env")
+        return (env or os.environ).get("BEADS_DOLT_PASSWORD")
+
+    def test_init_alone_gets_the_password_from_the_credentials_file(self):
+        self.write_credentials()
+        fake = self.bd(answers={"memories": ""})
+        server_beads.memories("vap")
+        self.assertEqual(self.password_seen_by(fake, "init"), SECRET)
+        for verb in ("config", "memories"):
+            self.assertIsNone(self.password_seen_by(fake, verb))
+        self.assertFalse(any(SECRET in " ".join(command) for command, _ in fake.calls))
+
+    def test_a_password_already_in_the_environment_wins(self):
+        self.write_credentials()
+        fake = self.bd()
+        with patch.dict(os.environ, {"BEADS_DOLT_PASSWORD": "from-env"}):
+            server_beads.stub("vap")
+        self.assertEqual(self.password_seen_by(fake, "init"), "from-env")
+
+    def test_no_credentials_file_inits_without_a_password(self):
+        fake = self.bd()
+        server_beads.stub("vap")
+        self.assertIsNone(self.password_seen_by(fake, "init"))
+
+    def test_a_failed_init_never_carries_the_password(self):
+        self.write_credentials()
+        self.bd(fail=("init",))
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            server_beads.stub("vap")
+        self.assertNotIn(SECRET, " ".join(caught.exception.cmd))
+        self.assertNotIn(SECRET, str(caught.exception))
+
+    def test_an_unparseable_credentials_file_is_reported_without_its_contents(self):
+        self.credentials.write_text(f"password = {SECRET}\n")  # no section header
+        fake = self.bd()
+        with self.assertRaises(RuntimeError) as caught:
+            server_beads.stub("vap")
+        self.assertNotIn(SECRET, str(caught.exception))
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertTrue(caught.exception.__suppress_context__)
+        self.assertEqual(fake.calls, [])
+
+
+class PortFileTests(ServerBeadsTestCase):
+    """bd warns on every call while the port sits in metadata.json."""
+
+    def assert_port_file_shape(self, path):
+        meta = json.loads((path / ".beads" / "metadata.json").read_text())
+        self.assertNotIn("dolt_server_port", meta)
+        self.assertEqual(meta["dolt_mode"], "server")
+        self.assertEqual((path / ".beads" / "dolt-server.port").read_text(), "3307\n")
+
+    def test_a_new_stub_keeps_its_port_in_the_port_file(self):
+        self.bd()
+        self.assert_port_file_shape(server_beads.stub("vap"))
+
+    def test_an_old_stub_is_migrated_on_next_use_without_a_new_init(self):
+        path = server_beads.stub_path("vap")
+        (path / ".beads").mkdir(parents=True)
+        (path / ".beads" / "metadata.json").write_text(json.dumps(
+            {"dolt_mode": "server", "dolt_database": "vap", "dolt_server_port": 3307}))
+        fake = self.bd(answers={"memories": ""})
+        server_beads.memories("vap")
+        self.assertEqual(fake.commands("init"), [])
+        self.assert_port_file_shape(path)
 
 
 class CommandTests(ServerBeadsTestCase):
@@ -206,16 +296,30 @@ def _free_port():
         return sock.getsockname()[1]
 
 
-@unittest.skipUnless(shutil.which("dolt") and shutil.which("bd") and shutil.which("git"),
-                     "real dolt, bd and git required")
-class RealServerTests(unittest.TestCase):
-    """Two stubs against one real dolt sql-server: atomic claims, shared memories."""
+def _lan_address():
+    """This host's outbound IPv4 address, or None. Sends nothing."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.connect(("192.0.2.1", 9))
+        except OSError:
+            return None
+        address = sock.getsockname()[0]
+    return None if address.startswith("127.") else address
+
+
+REAL = shutil.which("dolt") and shutil.which("bd") and shutil.which("git")
+
+
+class _RealServerCase(unittest.TestCase):
+    """A real dolt sql-server; stubs reach it at HOST, root over loopback."""
+
+    LISTEN = HOST = "127.0.0.1"
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        root = Path(self.temp.name)
-        env = {**os.environ, "DOLT_ROOT_PATH": str(root / "dolt-home")}
+        root = self.root = Path(self.temp.name)
+        env = self.env = {**os.environ, "DOLT_ROOT_PATH": str(root / "dolt-home")}
         for key, value in (("user.name", "test"), ("user.email", "test@example.invalid")):
             subprocess.run(["dolt", "config", "--global", "--add", key, value], env=env,
                            check=True, capture_output=True)
@@ -224,11 +328,11 @@ class RealServerTests(unittest.TestCase):
         subprocess.run(["dolt", "init"], cwd=data / "itest", env=env, check=True, capture_output=True)
         self.port = _free_port()
         self.server = subprocess.Popen(
-            ["dolt", "sql-server", "--data-dir", str(data), "--host", "127.0.0.1",
+            ["dolt", "sql-server", "--data-dir", str(data), "--host", self.LISTEN,
              "--port", str(self.port)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(self.server.wait, 10)
         self.addCleanup(self.server.terminate)
-        for name, value in (("HOST", "127.0.0.1"), ("PORT", self.port), ("USER", "root")):
+        for name, value in (("HOST", self.HOST), ("PORT", self.port), ("USER", "root")):
             patcher = patch.object(server_beads, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -244,6 +348,11 @@ class RealServerTests(unittest.TestCase):
 
     def as_stub(self, index):
         return patch.object(server_beads, "STUB_ROOT", self.roots[index])
+
+
+@unittest.skipUnless(REAL, "real dolt, bd and git required")
+class RealServerTests(_RealServerCase):
+    """Two stubs against one real dolt sql-server: atomic claims, shared memories."""
 
     def test_two_concurrent_claims_never_take_the_same_bead(self):
         with self.as_stub(0):
@@ -294,6 +403,35 @@ class RealServerTests(unittest.TestCase):
             server_beads.remember("itest", "fleet-itest-1-1", "tests run with unittest")
         with self.as_stub(1):
             self.assertIn("tests run with unittest", server_beads.memories("itest"))
+
+
+
+@unittest.skipUnless(REAL and _lan_address(), "real dolt, bd, git and a LAN address required")
+class RealPasswordServerTests(_RealServerCase):
+    """A password user at a LAN address, as on devhost. bd only rewrites a
+    loopback stub's port file itself, so the warning needs a real address."""
+
+    LISTEN, HOST = "0.0.0.0", _lan_address()
+
+    def test_a_password_user_inits_through_the_credentials_file_with_no_warning(self):
+        subprocess.run(["dolt", "--host", "127.0.0.1", "--port", str(self.port), "--no-tls", "-u", "root",
+                        "-p", "", "sql", "-q",
+                        "CREATE USER 'beads'@'%' IDENTIFIED BY 'pw-1'; GRANT ALL ON *.* TO 'beads'@'%';"],
+                       env=self.env, check=True, capture_output=True)
+        credentials = self.root / "credentials"
+        credentials.write_text(f"[{self.HOST}:{self.port}]\npassword = pw-1\n")
+        credentials.chmod(0o600)
+        environ = {key: value for key, value in os.environ.items() if key != "BEADS_DOLT_PASSWORD"}
+        environ["BEADS_CREDENTIALS_FILE"] = str(credentials)
+        with patch.dict(os.environ, environ, clear=True), patch.object(server_beads, "USER", "beads"), \
+                self.as_stub(0):
+            server_beads.run("itest", ["create", "Through the credentials file", "-p", "1"])
+            stub = server_beads.stub_path("itest")
+            for _ in range(2):
+                listed = subprocess.run([beads.BD_BIN, "-C", str(stub), "list", "--json"],
+                                        capture_output=True, text=True, check=True)
+                self.assertNotIn("deprecated", listed.stderr)
+        self.assertIn("Through the credentials file", listed.stdout)
 
 
 if __name__ == "__main__":
