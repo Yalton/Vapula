@@ -349,3 +349,66 @@ test("a thread header names the model its attempt runs", async ({ page }) => {
   await page.getByRole("button", { name: /Beaded progress task/ }).click();
   await expect(page.getByTestId("thread-model")).toHaveText(/seeded-model:7b/);
 });
+
+/** Serve *thread* (as the server would, with whatever current() returns) for both its GET and its stream. */
+async function serveThread(page: import("@playwright/test").Page, instruction: string,
+  current: (thread: Record<string, unknown>) => Record<string, unknown>) {
+  const threads = await page.evaluate(async () => (await fetch("/api/contacts/local/threads")).json());
+  const thread = threads.find((item: { instruction: string }) => item.instruction === instruction);
+  await page.route(`**/api/threads/${thread.id}`, (route) => route.fulfill({ json: current(thread) }));
+  await page.route(`**/api/threads/${thread.id}/events?*`, (route) => route.fulfill({ json: { items: [], next: 0 } }));
+  // retry: the browser reconnects at once, so each reconnect carries the thread as it is now.
+  await page.route(`**/api/threads/${thread.id}/stream?*`, (route) => route.fulfill({
+    status: 200, contentType: "text/event-stream",
+    body: `retry: 200\ndata: ${JSON.stringify({ type: "thread", thread: current(thread) })}\n\n` }));
+}
+
+test("a publishing thread says how far publishing got after the agent's last message", async ({ page }) => {
+  await signIn(page);
+  let stage = "launched";
+  await serveThread(page, "Seeded direct task", (thread) => ({
+    ...thread, state: "publishing", reason: "", stage, messages: [],
+    verify_command: stage === "launched" ? "python3 -m pytest -q" : "" }));
+  await page.getByRole("button", { name: /Seeded direct task/ }).click();
+  const status = page.getByTestId("publishing-status");
+  await expect(status).toHaveText("Checking the work: running python3 -m pytest -q…");
+  await expect(status.locator("code")).toHaveText("python3 -m pytest -q");
+  await expect(status.locator("svg.animate-spin")).toBeVisible();
+  stage = "committed";
+  await expect(status).toHaveText("Pushing…");
+  stage = "pr";
+  await expect(status).toHaveText("Opening the pull request…");
+});
+
+test("a publishing created repository finishes up instead of opening a pull request", async ({ page }) => {
+  await signIn(page);
+  await serveThread(page, "Seeded direct task", (thread) => ({
+    ...thread, state: "publishing", reason: "", stage: "launched", verify_command: "", repo_created: true }));
+  await page.getByRole("button", { name: /Seeded direct task/ }).click();
+  await expect(page.getByTestId("publishing-status")).toHaveText("Checking the work…");
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await serveThread(page, "Seeded direct task", (thread) => ({
+    ...thread, state: "publishing", reason: "", stage: "pushed", verify_command: "", repo_created: true }));
+  await page.reload();
+  await page.getByRole("button", { name: /Seeded direct task/ }).click();
+  await expect(page.getByTestId("publishing-status")).toHaveText("Finishing up…");
+});
+
+test("a beaded thread names the bead whose work is being checked", async ({ page }) => {
+  await signIn(page);
+  await serveThread(page, "Beaded progress task", (thread) => ({
+    ...thread, state: "publishing", stage: "launched", verify_command: "" }));
+  await page.getByRole("button", { name: /Beaded progress task/ }).click();
+  await expect(page.getByTestId("publishing-status")).toHaveText("Checking bead 2's work…");
+});
+
+test("a merged repository the fleet created links its final name", async ({ page }) => {
+  await signIn(page);
+  await page.getByRole("button", { name: /Seeded created repository/ }).click();
+  await expect(page.getByTestId("state")).toHaveText("merged");
+  const line = page.getByTestId("created-repo");
+  await expect(line).toHaveText("Pushed to main in fleet/kindling-dating-app");
+  await expect(line.getByRole("link", { name: "fleet/kindling-dating-app" }))
+    .toHaveAttribute("href", "http://127.0.0.1:1/fleet/kindling-dating-app");
+  await expect(page.getByTestId("publishing-status")).toHaveCount(0);
+});

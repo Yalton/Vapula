@@ -159,6 +159,17 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
         self.assertEqual(self.store.live_containers(), set())
         self.assertEqual(self.store.finished_containers(), {"fleet-direct-a"})
 
+    def test_a_stage_change_bumps_the_thread_version_and_other_fields_do_not(self):
+        tid = self.store.create_direct("local", "yalt/lab", "x")
+        other = self.store.create_direct("local", "yalt/lab", "y")
+        aid = self.store.new_attempt(tid, "b", "/w", "local")
+        version, other_version = self.store.thread(tid)["version"], self.store.thread(other)["version"]
+        self.store.update_attempt(aid, container="c")
+        self.assertEqual(self.store.thread(tid)["version"], version)
+        self.store.update_attempt(aid, stage="committed", commit_sha="abc")
+        self.assertGreater(self.store.thread(tid)["version"], version)  # the UI sees publishing progress
+        self.assertEqual(self.store.thread(other)["version"], other_version)
+
     def test_messages_pending_until_delivered(self):
         tid = self.store.create_direct("local", "yalt/lab", "x")
         mid = self.store.add_message(tid, "use pytest")

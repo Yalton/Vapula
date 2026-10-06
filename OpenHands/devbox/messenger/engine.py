@@ -370,6 +370,10 @@ class Engine:
             settings["verify_command"] = project.DEFAULTS["verify_command"]
         return settings
 
+    def verify_command(self, thread):
+        """The command publishing runs to check the thread's work (the same one _on_publishing uses)."""
+        return self._settings(thread)["verify_command"]
+
     def _branch(self, thread):
         if thread["repo_created"]:
             return "main"

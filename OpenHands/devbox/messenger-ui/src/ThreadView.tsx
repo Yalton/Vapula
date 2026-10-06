@@ -1,6 +1,6 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, ReactNode, useEffect, useMemo, useState } from "react";
 import { EventMessage, shouldRenderEvent } from "#/components/conversation-events/chat";
-import { ArrowLeft, ArrowUp, ChevronDown, ExternalLink, Gauge, RotateCcw } from "lucide-react";
+import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, ExternalLink, Gauge, LoaderCircle, RotateCcw } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, stream, Thread } from "./api";
@@ -374,6 +374,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
               </div></div>}
           </div>;
         })}
+        {thread.state === "publishing" && <PublishingStatus thread={thread} />}
+        {thread.state === "merged" && thread.repo_created && thread.repo && <CreatedRepo thread={thread} />}
         </div>
       </div>
       {thread.readonly ? (
@@ -392,4 +394,41 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
       )}
     </main>
   );
+}
+
+/** The bead whose work publishing is checking, when the thread is planned into beads. */
+function checkedBead(thread: Thread): number | null {
+  const n = thread.bead_seq;
+  return n >= 1 && n <= (thread.beads?.length ?? 0) ? n : null;
+}
+
+/** What the controller is doing with the finished work; the agent's last message is not the end. */
+function PublishingStatus({ thread }: { thread: Thread }) {
+  const stage = thread.stage ?? "";
+  const bead = checkedBead(thread);
+  let text: ReactNode;
+  if (stage === "launched") {
+    const what = bead ? `Checking bead ${bead}'s work` : "Checking the work";
+    text = thread.verify_command
+      ? <>{what}: running <code className="rounded bg-white/8 px-1.5 py-0.5 font-mono text-xs text-violet-100">{thread.verify_command}</code>…</>
+      : <>{what}…</>;
+  } else if (stage === "committed") text = "Pushing…";
+  else if (stage === "pushed" || stage === "pr") text = thread.repo_created ? "Finishing up…" : "Opening the pull request…";
+  else text = "Publishing the work…";
+  return <div data-testid="publishing-status" role="status" aria-live="polite"
+    className="flex items-center gap-2.5 rounded-xl border border-violet-300/15 bg-violet-300/7 px-4 py-2.5 text-sm text-violet-100">
+    <LoaderCircle size={16} aria-hidden="true" className="shrink-0 animate-spin text-violet-300 motion-reduce:animate-none" />
+    <span className="min-w-0 break-words">{text}</span>
+  </div>;
+}
+
+/** Where a repository the fleet created ended up: it may have been renamed after the last message. */
+function CreatedRepo({ thread }: { thread: Thread }) {
+  const name = <span className="font-mono text-xs">{thread.repo}</span>;
+  return <div data-testid="created-repo" className="flex items-center gap-2.5 rounded-xl border border-emerald-300/15 bg-emerald-300/7 px-4 py-2.5 text-sm text-emerald-100">
+    <CheckCircle2 size={16} aria-hidden="true" className="shrink-0 text-emerald-300" />
+    <span className="min-w-0 break-words">Pushed to main in {thread.repo_url
+      ? <a className="inline-flex items-center gap-1 text-emerald-200 underline decoration-emerald-300/40 underline-offset-2 hover:text-white" href={thread.repo_url} target="_blank" rel="noreferrer">{name}<ExternalLink size={12} aria-hidden="true" /></a>
+      : name}</span>
+  </div>;
 }
