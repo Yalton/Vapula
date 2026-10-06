@@ -301,6 +301,26 @@ class ConfigTests(unittest.TestCase):
             for rule in ("read", "doom_loop", "external_directory"):
                 self.assertIn(rule, permission)  # a "*" rule replaces OpenCode's default ask
 
+    def test_writing_workers_get_serena_and_playwright_mcp_servers(self):
+        local = opencode_config.local_model_config("m", "http://h/v1", context_tokens=10, output_tokens=5)
+        for content in (local, opencode_worker.config()[0], opencode_worker.config("codex", "tok")[0]):
+            mcp = json.loads(content)["mcp"]
+            self.assertEqual(mcp["serena"], {
+                "type": "local", "enabled": True,
+                "command": ["serena", "start-mcp-server", "--context", "ide", "--project", "/workspace",
+                            "--mode", "no-memories", "--mode", "no-onboarding",
+                            "--enable-web-dashboard", "false", "--open-web-dashboard", "false"]})
+            self.assertEqual(mcp["playwright"], {
+                "type": "local", "enabled": True,
+                "command": ["playwright-mcp", "--headless", "--browser", "chromium", "--isolated",
+                            "--no-sandbox", "--output-dir", "/tmp/playwright-mcp"]})
+
+    def test_read_only_workers_get_no_mcp_servers(self):
+        # OpenCode's edit/bash denials do not cover MCP tools, which can write.
+        for content in (opencode_worker.config("local", read_only=True)[0],
+                        opencode_worker.config("codex", "tok", read_only=True)[0]):
+            self.assertNotIn("mcp", json.loads(content))
+
     def test_local_config_takes_the_model_and_endpoint(self):
         content, model = opencode_worker.config(model="qwen3-coder:30b", base_url="http://mlbox:11434/v1")
         fleet = json.loads(content)["provider"]["fleet"]

@@ -28,7 +28,7 @@ class ImageSmokeTests(unittest.TestCase):
         for check in ("opencode --version", "claude --version", "python3 --version",
                       "python -m pytest --version", "git --version", "rg --version",
                       'test "$(id -u)" = 10001', "/workspace/.fleet-image-smoke",
-                      '"$HOME/.fleet-image-smoke"'):
+                      '"$HOME/.fleet-image-smoke"', "serena --version", "playwright-mcp --version"):
             self.assertIn(check, image_smoke.SCRIPT)
         self.assertTrue(image_smoke.SCRIPT.startswith("set -eu"))
         self.assertNotIn("agent-server", image_smoke.SCRIPT)
