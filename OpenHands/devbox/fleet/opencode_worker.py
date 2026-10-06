@@ -26,7 +26,8 @@ import urllib.request
 from fleet import broker_client, isolation, launch, usage
 from fleet import settings as fleet_settings
 from fleet.harness_contract import stable_event_id
-from fleet.opencode_config import REJECT_MESSAGE, headless_permission, local_model_config
+from fleet.opencode_config import (REJECT_MESSAGE, SEARCH_MCP_NAME, headless_permission,
+                                   local_model_config)
 from fleet.opencode_docker import start_opencode_worker
 from fleet.opencode_attribution import created_epoch_ms
 from fleet.opencode_harness import child_part_activity, error_message, part_activity, task_child_session
@@ -63,7 +64,7 @@ def read_only_permission(writable: tuple[str, ...] = ()) -> dict:
     for name in launch.writable_names(writable):
         edit[name] = edit[f"workspace/{name}"] = "allow"
     return {**headless_permission(), "edit": edit, "bash": "deny", "webfetch": "deny",
-            "websearch": "deny"}
+            "websearch": "deny", f"{SEARCH_MCP_NAME}_*": "deny"}
 
 
 def config(provider: str = "local", token: str | None = None, *, read_only: bool = False,

@@ -8,6 +8,7 @@ See OPEN_INSPECT_LICENSE.txt for the upstream MIT notice.
 from __future__ import annotations
 
 import json
+import os
 
 # Why a permission request was refused; the model reads it as the tool error.
 # Replying with a message lets the turn continue instead of stopping it.
@@ -39,6 +40,26 @@ def headless_permission() -> dict:
     return {"read": "allow", "doom_loop": "deny", "external_directory": "deny"}
 
 
+# The fleet's self-hosted web search: SearXNG behind an HTTP MCP server on
+# devhost (search/compose.yml). deploy.sh writes the URL to search.env once the
+# service answers; unset, workers get no search entry at all.
+SEARCH_MCP_ENV = "FLEET_SEARXNG_MCP_URL"
+SEARCH_MCP_NAME = "searxng"  # OpenCode names its tools searxng_<tool>
+
+
+def search_mcp() -> dict:
+    """OpenCode `mcp` entries for the fleet's web search, or none when unset.
+
+    A remote server, so the worker image needs no Node runtime for it. OAuth
+    is off: OpenCode would otherwise probe the URL for an authorization
+    server on start.
+    """
+    url = os.environ.get(SEARCH_MCP_ENV, "")
+    if not url.startswith(("http://", "https://")):
+        return {}
+    return {SEARCH_MCP_NAME: {"type": "remote", "url": url, "oauth": False, "enabled": True}}
+
+
 def local_model_config(
     model_id: str, base_url: str, *, context_tokens: int, output_tokens: int,
     api_key: str | None = None,
@@ -64,4 +85,5 @@ def local_model_config(
             }
         },
         "permission": headless_permission(),
+        **({"mcp": mcp} if (mcp := search_mcp()) else {}),
     })

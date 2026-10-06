@@ -275,8 +275,8 @@ class ConfigTests(unittest.TestCase):
         parsed = json.loads(content)
         self.assertEqual(parsed["permission"], {
             "edit": {"*": "deny", ".fleet-plan.json": "allow", "workspace/.fleet-plan.json": "allow"},
-            "bash": "deny", "webfetch": "deny", "websearch": "deny", "external_directory": "deny",
-            "doom_loop": "deny", "read": "allow"})
+            "bash": "deny", "webfetch": "deny", "websearch": "deny", "searxng_*": "deny",
+            "external_directory": "deny", "doom_loop": "deny", "read": "allow"})
         self.assertEqual(list(parsed["permission"]["edit"])[0], "*")  # last match wins: deny first
         self.assertIn("fleet", parsed["provider"])
         self.assertEqual(model, opencode_worker.prompt_model("local"))
