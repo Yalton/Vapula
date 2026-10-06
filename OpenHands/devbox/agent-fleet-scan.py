@@ -607,8 +607,8 @@ def merge_ready_pulls(repo, branch, bot, token):
             print(f"  {repo}!{pull['number']}: checks {state}; not merging")
             if is_direct_pull(pull):
                 continue  # the messenger owns its own CI wait
-            found = ISSUE_REF.search(pull.get("body") or "")
-            bead = index.get(f"gitea-{repo}#{int(found.group(1))}") if found else None
+            ref = pull_work_ref(repo, pull)
+            bead = index.get(ref) if ref else None
             reason = ci_wait_stuck_reason(bead, pull, state, token) if bead else None
             if reason:
                 mark_ci_wait_stuck(bead, token, reason)
@@ -617,8 +617,8 @@ def merge_ready_pulls(repo, branch, bot, token):
             if is_direct_pull(pull):
                 print(f"  {repo}!{pull['number']}: conflicts with its base; not merging")
                 continue
-            found = ISSUE_REF.search(pull.get("body") or "")
-            bead = index.get(f"gitea-{repo}#{int(found.group(1))}") if found else None
+            ref = pull_work_ref(repo, pull)
+            bead = index.get(ref) if ref else None
             handle_unmergeable_pull(repo, pull, bead, token)
             continue
         try:
@@ -631,7 +631,7 @@ def merge_ready_pulls(repo, branch, bot, token):
         print(f"  {repo}!{pull['number']}: green, merged into {branch}")
 
         issue_number = pull_issue_number(pull)
-        if issue_number is None:
+        if issue_number is None and not bead_work.pull_bead_id(pull):
             continue
         complete_merged_pull(repo, pull, index, token)
     return merged
@@ -715,7 +715,8 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
             if (pr.get("user") or {}).get("login") != bot or pr.get("mergeable") is not False:
                 continue
             issue = pull_issue_number(pr)
-            bead = index.get(f"gitea-{repo}#{issue}") if issue is not None else None
+            ref = bead_pull_ref(repo, pr) or (sync.external_ref(repo, issue) if issue is not None else None)
+            bead = index.get(ref) if ref else None
             metadata = (bead or {}).get("metadata") or {}
             if not bead or bead.get("status") != "in_progress":
                 continue
@@ -783,6 +784,9 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
 
 def complete_merged_pull(repo, pull, index, token):
     """Settle both records for one proven merge, including a prior partial close."""
+    bead_id = bead_work.pull_bead_id(pull)
+    if bead_id:
+        return complete_merged_bead_pull(repo, pull, bead_id, index)
     issue_number = pull_issue_number(pull)
     bead = index.get(f"gitea-{repo}#{issue_number}") if issue_number is not None else None
     if bead is None:
@@ -810,6 +814,7 @@ def reconcile_merged_pulls(repo, branch, bot, token):
         if (pull.get("base") or {}).get("ref") != branch:
             continue
         if not (pull.get("merged") or pull.get("has_merged")):
+            give_up_on_closed_bead_pull(repo, pull, index)
             continue
         merge_sha = pull.get("merge_commit_sha")
         # A reset may leave historical closed PRs in Gitea while a new Bead has
@@ -1897,6 +1902,65 @@ def commit_subject(metadata, ci):
     return f"Repair CI for {subject}" if ci else f"Fix {subject}"
 
 
+def bead_pull_ref(repo, pull):
+    bead_id = bead_work.pull_bead_id(pull)
+    return bead_work.external_ref(repo, bead_id) if bead_id else None
+
+
+def pull_work_ref(repo, pull):
+    """The queue ref owning *pull*: its repo bead, else the issue its body cites."""
+    found = ISSUE_REF.search(pull.get("body") or "")
+    return bead_pull_ref(repo, pull) or (sync.external_ref(repo, int(found.group(1))) if found else None)
+
+
+def _instant(value):
+    """An aware timestamp, or None: a naive one cannot be compared safely."""
+    try:
+        instant = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return instant if instant.tzinfo else None
+
+
+def merged_after_intake(pull, metadata):
+    """False only for a merge provably older than this mirror's current run:
+    a requeued bead must not be closed by its previous run's merged pull."""
+    merged, intake = _instant(pull.get("merged_at") or ""), _instant(metadata.get("bead_intake_at") or "")
+    return merged is None or intake is None or merged >= intake
+
+
+def complete_merged_bead_pull(repo, pull, bead_id, index):
+    mirror = index.get(bead_work.external_ref(repo, bead_id))
+    if mirror is None:
+        return False
+    metadata = mirror.get("metadata") or {}
+    if not merged_after_intake(pull, metadata):
+        return False
+    if mirror.get("status") != "closed":
+        beads.set_metadata(mirror["id"], completion_pr=pull["number"],
+                           bead_pr_url=pull.get("html_url") or f"{GITEA}/{repo}/pulls/{pull['number']}")
+        beads.close(mirror["id"])
+        print(f"  {repo}!{pull['number']}: completed {bead_id} and {mirror['id']}")
+    return True
+
+
+def give_up_on_closed_bead_pull(repo, pull, index):
+    """A human closed the bead's published pull request: hand the bead back."""
+    bead_id = bead_work.pull_bead_id(pull)
+    mirror = index.get(bead_work.external_ref(repo, bead_id)) if bead_id else None
+    if not mirror or mirror.get("status") == "closed":
+        return False
+    metadata = mirror.get("metadata") or {}
+    if (metadata.get("bead_give_up") or metadata.get("phase") != PHASE_AWAITING_CI
+            or metadata.get("candidate_commit") != (pull.get("head") or {}).get("sha")):
+        return False
+    reason = f"pull request #{pull['number']} was closed without merging"
+    beads.set_labels(mirror["id"], [f"tier:{current_tier(mirror)}", STUCK_LABEL])
+    set_phase(mirror, PHASE_STUCK, stuck_reason=reason, bead_give_up=reason)
+    print(f"  {repo} {bead_id}: {reason}; giving the bead back")
+    return True
+
+
 def ci_phase_allows_retry(bead, pull):
     """Whether a red status is eligible for another model attempt.
 
@@ -2778,7 +2842,8 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
         for pr, status in failing_bot_prs(repo, bot, token):
             pr_number = pr["number"]
             issue_number = pull_issue_number(pr)
-            bead = bead_index.get(f"gitea-{repo}#{issue_number}") if issue_number else None
+            ref = bead_pull_ref(repo, pr) or (sync.external_ref(repo, issue_number) if issue_number else None)
+            bead = bead_index.get(ref) if ref else None
             if not bead or bead.get("status") == "closed":
                 print(f"  {repo}!{pr_number}: CI red, but no active bead owns it")
                 continue
