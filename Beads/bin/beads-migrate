@@ -2,15 +2,22 @@
 """beads-migrate --compare PREFIX: find beads and memories a local database has
 that the shared server lacks, and import only the ones you pick (vap-y6j.6).
 
-    beads-migrate --compare vap                 # interactive, this clone vs server
-    beads-migrate --compare vap --dry-run       # print the plan, write nothing
-    beads-migrate --compare vap --select vap-1,some-key
+Order matters: run beads-enroll first (it keeps your embedded database as
+.beads.embedded-<ts>), then point --local at that kept copy, or at the clone
+that holds one. A --local that is itself on the server is refused.
+
+    beads-migrate --compare vap --local .beads.embedded-20261006 --dry-run
+    beads-migrate --compare vap --local . --select vap-1,some-key
+    beads-migrate --compare vap --local . # interactive
+
+The server is only read until you select something to import.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import os
 import subprocess
 import sys
@@ -48,12 +55,52 @@ def missing(local, server):
 
 
 def server_stub(prefix, root):
-    subprocess.run([BD, "init", "--server", "--external", "--server-host", HOST,
-                    "--server-port", PORT, "--server-user", USER, "--prefix", prefix,
-                    "--database", prefix, "--non-interactive", "--skip-hooks", "--skip-agents",
-                    "--quiet"], cwd=root, check=True, capture_output=True, text=True, timeout=120)
-    bd(root, "config", "set", "dolt.auto-start", "false")
-    return root
+    """A workspace that reads the server database without writing to it.
+
+    `bd init --external` against an existing database rewrites its config and
+    metadata and makes a commit, so the workspace files are written by hand.
+    """
+    beads = Path(root) / ".beads"
+    beads.mkdir(mode=0o700, parents=True)
+    (beads / "metadata.json").write_text(json.dumps({
+        "database": "dolt", "backend": "dolt", "dolt_mode": "server",
+        "dolt_server_host": HOST, "dolt_server_user": USER, "dolt_database": prefix}))
+    (beads / "dolt-server.port").write_text(f"{PORT}\n")
+    (beads / "config.yaml").write_text(f"dolt.auto-start: false\nissue-prefix: {prefix}\n")
+    return Path(root)
+
+
+def is_server_mode(workspace):
+    try:
+        meta = json.loads((Path(workspace) / ".beads" / "metadata.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return meta.get("dolt_mode") == "server"
+
+
+def kept_copies(clone):
+    return sorted(p for p in Path(clone).glob(".beads.embedded-*") if p.is_dir())
+
+
+def local_workspace(path, root):
+    """A workspace directory for --local: a kept copy, or a clone holding one."""
+    path = Path(path)
+    if path.name.startswith(".beads") and (path / "embeddeddolt").is_dir():
+        kept = path
+    elif is_server_mode(path) or not (path / ".beads").is_dir():
+        copies = kept_copies(path)
+        if not copies:
+            raise SystemExit(f"{path} is on the server and holds no .beads.embedded-* copy; "
+                             "nothing local to compare")
+        kept = copies[-1]
+    else:
+        return path
+    # Work on a copy so reading never touches the kept database.
+    workspace = Path(root) / "local"
+    workspace.mkdir()
+    shutil.copytree(kept, workspace / ".beads")
+    (workspace / ".beads").chmod(0o700)
+    return workspace
 
 
 def describe(kind, name, line):
@@ -71,9 +118,20 @@ def main(argv=None):
     parser.add_argument("--select", default=None, help="comma-separated ids/keys to import")
     args = parser.parse_args(argv)
 
+    try:
+        return run(args)
+    except subprocess.CalledProcessError as error:
+        print(f"bd failed ({' '.join(map(str, error.cmd))}): {error.stderr.strip()}", file=sys.stderr)
+    except subprocess.TimeoutExpired as error:
+        print(f"bd timed out: {' '.join(map(str, error.cmd))}", file=sys.stderr)
+    return 1
+
+
+def run(args):
     with tempfile.TemporaryDirectory() as tmp:
-        server_dir = Path(args.server_dir) if args.server_dir else server_stub(args.compare, Path(tmp))
-        local, server = export(args.local), export(server_dir)
+        server_dir = Path(args.server_dir) if args.server_dir else server_stub(args.compare, Path(tmp) / "server")
+        local_dir = local_workspace(args.local, tmp)
+        local, server = export(local_dir), export(server_dir)
         ids, keys = missing(local, server)
         items = [("bead", i, local[0][i]) for i in ids] + [("memory", k, local[1][k]) for k in keys]
         if not items:
@@ -86,6 +144,11 @@ def main(argv=None):
             return 0
         if args.select is not None:
             wanted = {name.strip() for name in args.select.split(",") if name.strip()}
+            unknown = wanted - {item[1] for item in items}
+            if unknown:
+                print(f"--select matches nothing: {', '.join(sorted(unknown))}; nothing imported",
+                      file=sys.stderr)
+                return 1
             chosen = [item for item in items if item[1] in wanted]
         elif sys.stdin.isatty():
             chosen = [item for item in items
