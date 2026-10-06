@@ -6,6 +6,8 @@ import { defineConfig } from "@playwright/test";
 const port = Number(process.env.MESSENGER_UI_TEST_PORT || 8899);
 export default defineConfig({
   testDir: "./tests",
+  // One worker: every spec file shares the one backend, and some change state (agent order) the others read.
+  workers: 1,
   use: { baseURL: `http://localhost:${port}` },
   webServer: {
     command: "python3 scripts/playwright-backend.py",

@@ -18,7 +18,7 @@ async function openSettings(page: Page) {
 
 async function editAnvil(page: Page) {
   await openSettings(page);
-  await page.getByRole("main").getByRole("button", { name: /Anvil/ }).click();
+  await page.getByRole("main").getByRole("button", { name: /Anvil[^@]* avatar/ }).click();
 }
 
 const nav = (page: Page) => page.getByRole("navigation", { name: "Agents" });
@@ -103,16 +103,16 @@ test("pick a Claude model from the list, with the alias spelled out, and save it
   await editAnvil(page);
   await page.getByLabel("Engine").selectOption("claude-code/claude");
   const model = page.getByLabel("Model", { exact: true });
-  await expect(model.locator("option").first()).toHaveText("Latest Opus (now Claude Opus 5.5) (opus)");
+  await expect(model.locator("option").first()).toHaveText("Latest Opus (now Claude Opus 5.5)");
   await expect(model.locator("option:checked")).toHaveText(/Latest Opus \(now /);
   await model.selectOption("claude-sonnet-5-5");
   await expect(page.getByLabel("Custom model ID")).toHaveCount(0);
   await page.getByRole("button", { name: "Save agent" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved Anvil Prime");
-  await expect(page.getByRole("region", { name: "Agent list" }).getByRole("button", { name: /Anvil/ }))
+  await expect(page.getByRole("region", { name: "Agent list" }).getByRole("button", { name: /Anvil[^@]* avatar/ }))
     .toContainText("claude-sonnet-5-5");
   await page.reload();
-  await page.getByRole("main").getByRole("button", { name: /Anvil/ }).click();
+  await page.getByRole("main").getByRole("button", { name: /Anvil[^@]* avatar/ }).click();
   await expect(page.getByLabel("Model", { exact: true })).toHaveValue("claude-sonnet-5-5");
 });
 
@@ -126,20 +126,60 @@ test("Other… reveals a text input and a custom model saves", async ({ page }) 
   await page.getByRole("button", { name: "Save agent" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved Anvil Prime");
   await page.reload();
-  await page.getByRole("main").getByRole("button", { name: /Anvil/ }).click();
+  await page.getByRole("main").getByRole("button", { name: /Anvil[^@]* avatar/ }).click();
   await expect(page.getByLabel("Model", { exact: true })).toHaveValue("__other__");
   await expect(page.getByLabel("Custom model ID")).toHaveValue("claude-opus-9-9");
 });
 
-test("a model list that fails still leaves the current value and Other…, and saves", async ({ page }) => {
+test("a model list that fails still leaves the current value and Other…, and a custom id saves", async ({ page }) => {
   await page.route((url) => url.pathname === "/api/models", (route) =>
     route.fulfill({ json: { models: [], error: "could not list models: broker down" } }));
   await editAnvil(page);
   const model = page.getByLabel("Model", { exact: true });
   await expect(page.getByText("could not list models: broker down")).toBeVisible();
-  await expect(model.locator("option")).toHaveText(["claude-opus-9-9", "Other…"]);
+  const current = await model.inputValue();
+  await expect(model.locator("option")).toHaveText([current, "Other…"]);
+  await expect(model).toHaveAttribute("aria-describedby", "agent-model-error");
+  await model.selectOption({ label: "Other…" });
+  const custom = page.getByLabel("Custom model ID");
+  await expect(custom).toHaveValue(current);
+  await custom.fill("claude-sonnet-9-1");
   await page.getByRole("button", { name: "Save agent" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved Anvil Prime");
+  await page.reload();
+  await page.getByRole("main").getByRole("button", { name: /Anvil[^@]* avatar/ }).click();
+  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("claude-sonnet-9-1");
+});
+
+test("the alias opus saves as the alias", async ({ page }) => {
+  await editAnvil(page);
+  await page.getByLabel("Model", { exact: true }).selectOption("opus");
+  await expect(page.getByLabel("Custom model ID")).toHaveCount(0);
+  await page.getByRole("button", { name: "Save agent" }).click();
+  await expect(page.getByRole("status")).toHaveText("Saved Anvil Prime");
+  await page.reload();
+  await page.getByRole("main").getByRole("button", { name: /Anvil[^@]* avatar/ }).click();
+  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("opus");
+});
+
+test("the auto engine saves each of its two models to its own provider", async ({ page }) => {
+  await editAnvil(page);
+  await page.getByLabel("Engine").selectOption("auto/frontier");
+  await page.getByLabel("Claude model").selectOption("claude-haiku-4-5-20251001");
+  await page.getByLabel("Codex model").selectOption({ label: "Other…" });
+  await page.getByLabel("Custom model ID (codex)").fill("gpt-5.6-custom");
+  await expect(page.getByLabel("Custom model ID (claude)")).toHaveCount(0);
+  await page.getByRole("button", { name: "Save agent" }).click();
+  await expect(page.getByRole("status")).toHaveText("Saved Anvil Prime");
+  const stored = await page.evaluate(async () => {
+    const { settings } = await (await fetch("/api/settings")).json();
+    return settings.agents.find((a: { name: string }) => a.name === "Anvil Prime").engine.models;
+  });
+  expect(stored).toEqual({ claude: "claude-haiku-4-5-20251001", codex: "gpt-5.6-custom" });
+  await page.reload();
+  await page.getByRole("main").getByRole("button", { name: /Anvil[^@]* avatar/ }).click();
+  await expect(page.getByLabel("Claude model")).toHaveValue("claude-haiku-4-5-20251001");
+  await expect(page.getByLabel("Custom model ID (codex)")).toHaveValue("gpt-5.6-custom");
 });
 
 test("the fleet tab edits both local endpoints, each with its own error", async ({ page }) => {
@@ -257,65 +297,109 @@ test("the Archived label stays on one line at a narrow width", async ({ page }) 
   expect(box.height).toBeLessThan(box.line * 2);
 });
 
-const order = (page: Page) => page.getByRole("region", { name: "Agent list" }).locator("[draggable]")
-  .evaluateAll((rows) => rows.map((row) => row.getAttribute("aria-label")));
-const sidebar = (page: Page) => nav(page).getByRole("button").evaluateAll((buttons) =>
-  buttons.map((b) => b.textContent ?? ""));
+type Row = { id: string; name: string; archived: boolean };
+const rows = (page: Page): Promise<Row[]> => page.evaluate(async () =>
+  (await (await fetch("/api/settings")).json()).settings.agents);
+const listed = (page: Page) => page.getByRole("region", { name: "Agent list" }).locator("[draggable]")
+  .evaluateAll((els) => els.map((el) => el.getAttribute("aria-label") ?? ""));
+const sidebar = (page: Page) => nav(page).locator("button img").evaluateAll((imgs) =>
+  imgs.map((img) => (img.getAttribute("alt") ?? "").replace(/ avatar$/, "")));
 
-// The other spec files (running in parallel) open the first agent, so these tests leave it alone
-// and each puts the original order back.
-async function restoreOrder(page: Page, names: string[]) {
-  await page.evaluate(async (wanted) => {
-    const { settings: current } = await (await fetch("/api/settings")).json();
-    const rank = (a: { name: string; archived: boolean }) => (a.archived ? -1 : wanted.indexOf(a.name));
-    const active = current.agents.filter((a: { archived: boolean }) => !a.archived)
-      .sort((a: { name: string; archived: boolean }, b: { name: string; archived: boolean }) => rank(a) - rank(b));
-    let next = 0;
-    current.agents = current.agents.map((a: { archived: boolean }) => (a.archived ? a : active[next++]));
-    await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ settings: current, version: current.version }) });
-  }, names);
+// Puts every agent (archived ones too) in the given id order, asserting the save went through.
+async function putOrder(page: Page, ids: string[]) {
+  const status = await page.evaluate(async (wanted) => {
+    const { settings } = await (await fetch("/api/settings")).json();
+    settings.agents = wanted.map((id) => settings.agents.find((a: { id: string }) => a.id === id));
+    const res = await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ settings, version: settings.version }) });
+    return res.ok ? "ok" : `${res.status} ${await res.text()}`;
+  }, ids);
+  expect(status).toBe("ok");
 }
 
-test("Move down reorders the agents, survives a reload, and the sidebar follows", async ({ page }) => {
-  await openSettings(page);
-  const before = (await order(page)).filter((n): n is string => n !== null);
-  try {
-    expect(before.length).toBeGreaterThan(2);
+// These tests share the backend's agent order, so they run one after another (playwright.config.ts
+// also runs one worker) and each puts the original order back.
+test.describe.serial("reordering agents", () => {
+  let original: string[] = [];
+  test.beforeEach(async ({ page }) => { original = (await openSettingsIds(page)); });
+  test.afterEach(async ({ page }) => { await putOrder(page, original); });
+
+  async function openSettingsIds(page: Page) {
+    await openSettings(page);
+    return (await rows(page)).map((r) => r.id);
+  }
+
+  test("Move down reorders the agents, survives a reload, and the sidebar follows", async ({ page }) => {
+    await expect(page.getByRole("region", { name: "Agent list" }).locator("[draggable]").first()).toBeVisible();
+    const before = await listed(page);
+    expect(before.length).toBeGreaterThan(3);
+    const [a, b] = [before[1], before[2]];
+    const side = await sidebar(page);
+    expect(side.indexOf(a)).toBeLessThan(side.indexOf(b));
     const list = page.getByRole("region", { name: "Agent list" });
-    await list.getByRole("group", { name: before[1] }).getByRole("button", { name: "Move down" }).click();
+    await list.getByRole("button", { name: `Move ${a} down`, exact: true }).click();
     await expect(page.getByRole("status")).toHaveText("Saved agent order");
-    const after = [before[0], before[2], before[1], ...before.slice(3)];
-    expect(await order(page)).toEqual(after);
+    const after = [before[0], b, a, ...before.slice(3)];
+    expect(await listed(page)).toEqual(after);
     await page.reload();
     await expect(list.locator("[draggable]")).toHaveCount(before.length);
-    expect(await order(page)).toEqual(after);
-    await expect(list.getByRole("group", { name: after[0] }).getByRole("button", { name: "Move up" })).toBeDisabled();
-    await expect(list.getByRole("group", { name: after[1] }).getByRole("button", { name: "Move up" })).toBeEnabled();
+    expect(await listed(page)).toEqual(after);
+    await expect(list.getByRole("button", { name: `Move ${after[0]} up`, exact: true })).toHaveAttribute("aria-disabled", "true");
     await page.getByRole("button", { name: "Back to conversations" }).click();
-    await expect(nav(page).getByRole("button", { name: new RegExp(after[1]) }).first()).toBeVisible();
-    const names = await sidebar(page);
-    const index = (name: string) => names.findIndex((text) => text.includes(name));
-    expect(index(after[0])).toBeLessThan(index(after[1]));
-  } finally {
-    await restoreOrder(page, before);
-  }
-});
+    await expect(nav(page).getByRole("img", { name: `${a} avatar`, exact: true })).toBeVisible();
+    const swapped = await sidebar(page);
+    expect(swapped.indexOf(b)).toBeLessThan(swapped.indexOf(a));
+  });
 
-test("dragging an agent to a new place reorders and saves", async ({ page }) => {
-  await openSettings(page);
-  const list = page.getByRole("region", { name: "Agent list" });
-  const before = (await order(page)).filter((n): n is string => n !== null);
-  try {
+  test("dragging an agent to a new place reorders and saves", async ({ page }) => {
+    const list = page.getByRole("region", { name: "Agent list" });
+    await expect(list.locator("[draggable]").first()).toBeVisible();
+    const before = await listed(page);
     const last = before[before.length - 1];
     const expected = [before[0], last, ...before.slice(1, -1)];
-    await list.getByRole("group", { name: last }).getByLabel("Drag to reorder")
-      .dragTo(list.getByRole("group", { name: before[1] }));
+    await list.getByRole("group", { name: last, exact: true }).getByTitle("Drag to reorder")
+      .dragTo(list.getByRole("group", { name: before[1], exact: true }));
     await expect(page.getByRole("status")).toHaveText("Saved agent order");
-    expect(await order(page)).toEqual(expected);
+    expect(await listed(page)).toEqual(expected);
     await page.reload();
     await expect(list.locator("[draggable]")).toHaveCount(before.length);
-    expect(await order(page)).toEqual(expected);
-  } finally {
-    await restoreOrder(page, before);
-  }
+    expect(await listed(page)).toEqual(expected);
+  });
+
+  test("focus follows the moved agent's button, or the other one at the end of the list", async ({ page }) => {
+    const list = page.getByRole("region", { name: "Agent list" });
+    await expect(list.locator("[draggable]").first()).toBeVisible();
+    const before = await listed(page);
+    const mover = before[1];
+    const down = list.getByRole("button", { name: `Move ${mover} down`, exact: true });
+    await down.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("status")).toHaveText("Saved agent order");
+    await expect(list.locator("[draggable]").nth(2).getByRole("button", { name: `Move ${mover} down`, exact: true })).toBeFocused();
+    expect(await page.evaluate(() => document.activeElement?.getAttribute("aria-label"))).toBe(`Move ${mover} down`);
+    // Walk it to the end: its Move down is then unavailable, so Move up takes the focus.
+    for (let i = 3; i < before.length; i++) {
+      await page.keyboard.press("Enter");
+      await expect(list.locator("[draggable]").nth(i).getByRole("button", { name: `Move ${mover} up` })).toBeVisible();
+    }
+    await expect(list.locator("[draggable]").nth(before.length - 1).getByRole("button", { name: `Move ${mover} up`, exact: true })).toBeFocused();
+  });
+
+  test("with archived agents in between, a move keeps their slots", async ({ page }) => {
+    const all = await rows(page);
+    const archived = all.find((r) => r.archived);
+    expect(archived).toBeTruthy();
+    const active = all.filter((r) => !r.archived).map((r) => r.id);
+    // Archived agent in slot 2, between active ones.
+    await putOrder(page, [active[0], active[1], archived!.id, ...active.slice(2)]);
+    await page.reload();
+    await expect(page.getByRole("region", { name: "Agent list" }).locator("[draggable]")).toHaveCount(active.length);
+    const names = await listed(page);
+    await page.getByRole("region", { name: "Agent list" }).getByRole("button", { name: `Move ${names[1]} down`, exact: true }).click();
+    await expect(page.getByRole("status")).toHaveText("Saved agent order");
+    const now = await rows(page);
+    expect(now[2].id).toBe(archived!.id);
+    expect(now.filter((r) => !r.archived).map((r) => r.id)).toEqual([active[0], active[2], active[1], ...active.slice(3)]);
+    expect(await listed(page)).toEqual([names[0], names[2], names[1], ...names.slice(3)]);
+  });
 });

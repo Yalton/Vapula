@@ -1,4 +1,4 @@
-import { ChangeEvent, useEffect, useState } from "react";
+import { ChangeEvent, useEffect, useRef, useState } from "react";
 import { Archive, ArrowDown, ArrowLeft, ArrowUp, GripVertical, Plus, Trash2, Upload } from "lucide-react";
 import { AgentSettings, ApiError, api, EngineSettings, FleetLimits, FleetSettings, isAuthLost, LocalProvider, ModelsReply } from "./api";
 import { AgentAvatar } from "./AgentIdentity";
@@ -94,25 +94,28 @@ const OTHER = "__other__";
 function ModelField({ id, title, textLabel, value, listing, error, onChange }: {
   id: string; title: string; textLabel: string; value: string; listing: ModelsReply | undefined;
   error: React.ReactNode; onChange: (value: string) => void }) {
-  const [forced, setForced] = useState(false);
+  // Once the typed input is shown it stays until the user picks from the select.
+  const [typed, setTyped] = useState(false);
   const known = listing?.models ?? [];
   // With no list (loading, failed, empty) the select holds just the current value.
   const usable = known.length > 0;
-  const listed = known.some((m) => m.id === value);
-  const typing = usable && (forced || !listed);
+  const wants = usable ? !known.some((m) => m.id === value) : value === "";
+  useEffect(() => { if (wants) setTyped(true); }, [wants]);
+  const typing = typed || wants;
   const options = usable ? known : value ? [{ id: value, name: value }] : [];
+  const text = (m: { id: string; name: string }) =>
+    m.name === m.id || m.name.includes(m.id) || m.name.startsWith("Latest") ? m.name : `${m.name} (${m.id})`;
   return <div>
     <label htmlFor={id} className={label}>{title}</label>
-    <select id={id} className={input} value={typing || (!usable && !value) ? OTHER : value}
+    <select id={id} className={input} value={typing ? OTHER : value} aria-describedby={listing?.error ? `${id}-error` : undefined}
       onChange={(e) => {
-        if (e.target.value === OTHER) setForced(true); else { setForced(false); onChange(e.target.value); }
+        if (e.target.value === OTHER) setTyped(true); else { setTyped(false); onChange(e.target.value); }
       }}>
-      {options.map((m) => <option key={m.id} value={m.id}>{m.name === m.id ? m.id : `${m.name} (${m.id})`}</option>)}
+      {options.map((m) => <option key={m.id} value={m.id}>{text(m)}</option>)}
       <option value={OTHER}>Other…</option>
     </select>
-    {(typing || (!usable && !value)) && <input aria-label={textLabel} className={input} value={value}
-      onChange={(e) => onChange(e.target.value)} />}
-    {listing?.error && <p className="mt-1 text-xs text-amber-300">{listing.error}</p>}
+    {typing && <input aria-label={textLabel} className={input} value={value} onChange={(e) => onChange(e.target.value)} />}
+    {listing?.error && <p id={`${id}-error`} className="mt-1 text-xs text-amber-300">{listing.error}</p>}
     {error}
   </div>;
 }
@@ -137,6 +140,9 @@ export function Settings({ onBack, onSaved, onAuthLost }:
   const [warnings, setWarnings] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState<number | null>(null);
+  // Move buttons by "agent id:direction"; after a save the moved agent's button takes focus back.
+  const moveButtons = useRef<Record<string, HTMLButtonElement | null>>({});
+  const refocus = useRef<{ id: string; dir: "up" | "down" } | null>(null);
 
   const fail = (err: unknown) => {
     if (isAuthLost(err)) { onAuthLost(); return; }
@@ -187,18 +193,31 @@ export function Settings({ onBack, onSaved, onAuthLost }:
   };
 
   // Reorder the active agents (archived ones keep their slots) and save at once.
-  const move = (from: number, to: number) => {
-    if (!settings || from === to) return;
+  const move = (from: number, to: number, dir: "up" | "down" | null = null) => {
+    if (!settings || busy || from === to) return;
     const slots = settings.agents.flatMap((a, i) => (a.archived ? [] : [i]));
     const order = settings.agents.filter((a) => !a.archived);
+    if (to < 0 || to >= order.length) return;
+    const moved = order[from].id;
     order.splice(to, 0, ...order.splice(from, 1));
     const agents = [...settings.agents];
     slots.forEach((slot, i) => { agents[slot] = order[i]; });
     begin();
     api.saveSettings({ ...settings, agents }).then((reply) => {
+      if (dir) refocus.current = { id: moved, dir };
       setSettings(reply.settings); setNotice("Saved agent order"); setWarnings(reply.warnings); onSaved();
     }).catch(fail).finally(() => setBusy(false));
   };
+
+  // The moved row sits elsewhere now; give focus to its same button, or the other if that end is reached.
+  useEffect(() => {
+    const target = refocus.current;
+    if (!target || busy) return;
+    refocus.current = null;
+    const other = target.dir === "up" ? "down" : "up";
+    const same = moveButtons.current[`${target.id}:${target.dir}`];
+    (same?.getAttribute("aria-disabled") === "true" ? moveButtons.current[`${target.id}:${other}`] : same)?.focus();
+  }, [settings, busy]);
 
   const saveFleet = () => {
     if (!settings || !fleet) return;
@@ -290,12 +309,16 @@ export function Settings({ onBack, onSaved, onAuthLost }:
           onDrop={(e) => { e.preventDefault(); if (dragging !== null) move(dragging, i); setDragging(null); }}
           onDragEnd={() => setDragging(null)}
           className={`flex items-center gap-1 ${dragging === i ? "opacity-50" : ""}`}>
-          <span aria-label="Drag to reorder" title="Drag to reorder" className="cursor-grab text-slate-500"><GripVertical size={16} /></span>
+          <span aria-hidden="true" title="Drag to reorder" className="cursor-grab text-slate-500"><GripVertical size={16} /></span>
           <div className="min-w-0 flex-1">{card(agent)}</div>
-          <button aria-label="Move up" title="Move up" disabled={busy || i === 0} onClick={() => move(i, i - 1)}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 disabled:opacity-30"><ArrowUp size={15} /></button>
-          <button aria-label="Move down" title="Move down" disabled={busy || i === active.length - 1} onClick={() => move(i, i + 1)}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 disabled:opacity-30"><ArrowDown size={15} /></button>
+          {(["up", "down"] as const).map((dir) => {
+            const off = dir === "up" ? i === 0 : i === active.length - 1;
+            return <button key={dir} ref={(el) => { moveButtons.current[`${agent.id}:${dir}`] = el; }}
+              aria-label={`Move ${agent.name} ${dir}`} title={`Move ${dir}`} aria-disabled={off || busy}
+              onClick={() => move(i, dir === "up" ? i - 1 : i + 1, dir)}
+              className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 aria-disabled:opacity-30">
+              {dir === "up" ? <ArrowUp size={15} /> : <ArrowDown size={15} />}</button>;
+          })}
         </div>)}
         <button onClick={() => select(blankAgent(localModel))} className={`${button} mt-2 w-full justify-center`}><Plus size={15} />Add agent</button>
         {archived.length > 0 && <details className="mt-4">
@@ -336,12 +359,12 @@ export function Settings({ onBack, onSaved, onAuthLost }:
           <FieldMessage error={error} field={at("engine")} name="engine" />
         </div>
         {draft.engine.runtime === "auto" ? (["claude", "codex"] as const).map((provider) =>
-          <ModelField key={provider} id={`agent-model-${provider}`} title={provider === "claude" ? "Claude model" : "Codex model"}
+          <ModelField key={`${draft.id}:${provider}`} id={`agent-model-${provider}`} title={provider === "claude" ? "Claude model" : "Codex model"}
             textLabel={`Custom model ID (${provider})`} value={draft.engine.models?.[provider] ?? ""} listing={models[provider]}
             error={<FieldMessage error={error} field={at(`engine.models.${provider}`)} name={`model-${provider}`} />}
             onChange={(value) => update({ engine: { ...draft.engine, models: { claude: "", codex: "",
               ...draft.engine.models, [provider]: value } } })} />)
-        : <ModelField key={draft.engine.provider} id="agent-model" title="Model" textLabel="Custom model ID" value={draft.engine.model ?? ""}
+        : <ModelField key={`${draft.id}:${draft.engine.provider}`} id="agent-model" title="Model" textLabel="Custom model ID" value={draft.engine.model ?? ""}
             listing={models[draft.engine.provider as ModelProvider]}
             error={<FieldMessage error={error} field={at("engine.model")} name="model" />}
             onChange={(value) => update({ engine: { ...draft.engine, model: value } })} />}
