@@ -21,9 +21,16 @@ BIN = Path(__file__).resolve().parents[2] / "Beads" / "bin"
 FAKE_BD = textwrap.dedent("""\
     #!/bin/sh
     echo "$*" >> "$FAKE_LOG"
-    case "$*" in *init*) mkdir -p .beads && echo '{}' > .beads/metadata.json ;; esac
+    echo "${BEADS_DOLT_PASSWORD-<unset>}" >> "$FAKE_LOG.password"
+    case "$*" in *init*)
+      # bd 1.3.0 writes the port into metadata, where it is deprecated.
+      port=$(echo "$*" | sed -n 's/.*--server-port \\([0-9]*\\).*/\\1/p')
+      mkdir -p .beads
+      printf '{\\n  "dolt_mode": "server",\\n  "dolt_server_port": %s\\n}\\n' "$port" > .beads/metadata.json ;;
+    esac
     exit 0
 """)
+SECRET = "s3cr=t #not-a-comment"
 
 
 def load_migrate():
@@ -48,10 +55,31 @@ class EnrollTests(unittest.TestCase):
         self.listener.listen()
         self.addCleanup(self.listener.close)
         self.port = self.listener.getsockname()[1]
+        self.credentials = tmp / "credentials"
+
+    def write_credentials(self):
+        self.credentials.write_text(
+            "[10.0.0.1:3307]\npassword = wrong-section\n\n"
+            f"[127.0.0.1:{self.port}]\npassword = {SECRET}  \n")
+        self.credentials.chmod(0o600)
+
+    def passwords(self):
+        """(bd command, BEADS_DOLT_PASSWORD it saw) per call."""
+        return list(zip(self.log.read_text().splitlines(),
+                        Path(f"{self.log}.password").read_text().splitlines()))
+
+    def assert_port_file_shape(self):
+        meta = json.loads((self.clone / ".beads" / "metadata.json").read_text())
+        self.assertNotIn("dolt_server_port", meta)
+        self.assertEqual(meta["dolt_mode"], "server")
+        self.assertEqual((self.clone / ".beads" / "dolt-server.port").read_text(), f"{self.port}\n")
 
     def enroll(self, prefix="vap", **extra):
-        env = {**os.environ, "BD_BIN": str(self.fake), "FAKE_LOG": str(self.log),
-               "BEADS_SERVER_HOST": "127.0.0.1", "BEADS_SERVER_PORT": str(self.port), **extra}
+        # Never read the real ~/.config/beads/credentials in a test.
+        env = {key: value for key, value in os.environ.items() if key != "BEADS_DOLT_PASSWORD"}
+        env.update({"BD_BIN": str(self.fake), "FAKE_LOG": str(self.log),
+                    "BEADS_CREDENTIALS_FILE": str(self.credentials),
+                    "BEADS_SERVER_HOST": "127.0.0.1", "BEADS_SERVER_PORT": str(self.port), **extra})
         return subprocess.run([str(BIN / "beads-enroll"), prefix], cwd=self.clone, env=env,
                               capture_output=True, text=True)
 
@@ -70,6 +98,30 @@ class EnrollTests(unittest.TestCase):
         self.assertEqual(calls[1], "config set dolt.auto-start false")
         self.assertEqual(calls[2], "dolt test")
         self.assertIn(f"beads-migrate --compare vap --local {kept[0]} --dry-run", result.stdout)
+
+    def test_init_alone_gets_the_password_from_the_credentials_file(self):
+        self.write_credentials()
+        result = self.enroll()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = self.passwords()
+        self.assertTrue(seen[0][0].startswith("init "))
+        self.assertEqual(seen[0][1], SECRET)
+        self.assertEqual({password for _, password in seen[1:]}, {"<unset>"})
+        self.assertNotIn(SECRET, self.log.read_text() + result.stdout + result.stderr)
+
+    def test_a_password_already_in_the_environment_wins(self):
+        self.write_credentials()
+        self.assertEqual(self.enroll(BEADS_DOLT_PASSWORD="from-env").returncode, 0)
+        self.assertEqual(self.passwords()[0][1], "from-env")
+
+    def test_no_credentials_file_inits_without_a_password(self):
+        result = self.enroll()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.passwords()[0][1], "<unset>")
+
+    def test_enroll_moves_the_port_into_the_port_file(self):
+        self.assertEqual(self.enroll().returncode, 0)
+        self.assert_port_file_shape()
 
     def test_enroll_defaults_to_the_devbox_server(self):
         text = (BIN / "beads-enroll").read_text()
@@ -114,11 +166,24 @@ class EnrollTests(unittest.TestCase):
     def test_second_run_is_idempotent(self):
         (self.clone / ".beads" / "metadata.json").write_text(
             '{"dolt_mode": "server", "dolt_server_host": "127.0.0.1", "dolt_database": "vap"}')
+        (self.clone / ".beads" / "dolt-server.port").write_text(f"{self.port}\n")
         result = self.enroll()
         self.assertEqual(result.returncode, 0)
         self.assertIn("already enrolled", result.stdout)
         self.assertEqual(self.kept(), [])
         self.assertFalse(self.log.exists())
+        self.assert_port_file_shape()
+
+    def test_an_old_enrollment_is_migrated_to_the_port_file_on_rerun(self):
+        (self.clone / ".beads" / "metadata.json").write_text(json.dumps(
+            {"dolt_mode": "server", "dolt_server_host": "127.0.0.1", "dolt_server_port": self.port,
+             "dolt_database": "vap"}, indent=2))
+        result = self.enroll()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("already enrolled", result.stdout)
+        self.assertEqual(self.kept(), [])
+        self.assertFalse(self.log.exists())
+        self.assert_port_file_shape()
 
 
 @unittest.skipUnless(shutil.which("bd") and shutil.which("git"), "real bd and git required")
@@ -198,6 +263,7 @@ class MigrateTests(unittest.TestCase):
         meta = json.loads((stub / ".beads" / "metadata.json").read_text())
         self.assertEqual((meta["dolt_mode"], meta["dolt_server_host"], meta["dolt_database"]),
                          ("server", "h.example", "vap"))
+        self.assertNotIn("dolt_server_port", meta)  # deprecated: bd warns on every call
         self.assertEqual((stub / ".beads" / "dolt-server.port").read_text().strip(), "4321")
         self.assertFalse(log.exists())
 
@@ -257,6 +323,70 @@ class ServerReadOnlyTests(unittest.TestCase):
         self.assertIn("vap-2", out.getvalue())
         self.assertNotIn("vap-1", out.getvalue())
         self.assertEqual(self.sql(port, "select commit_hash from dolt_log; select * from dolt_status"), before)
+
+
+
+def lan_address():
+    """This host's outbound IPv4 address, or None. Sends nothing."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.connect(("192.0.2.1", 9))
+        except OSError:
+            return None
+        address = sock.getsockname()[0]
+    return None if address.startswith("127.") else address
+
+
+@unittest.skipUnless(DOLT and shutil.which("bd") and shutil.which("git") and lan_address(),
+                     "dolt, bd, git and a LAN address required")
+class RealEnrollTests(unittest.TestCase):
+    """Enroll as a password user at a LAN address, as on devhost. bd only
+    rewrites a loopback clone's port file itself, so the deprecation warning
+    needs a real address to show."""
+
+    def test_enroll_inits_through_the_credentials_file_with_no_warning(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root, host = Path(temp.name), lan_address()
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        data = root / "sv"
+        data.mkdir()
+        server = subprocess.Popen([DOLT, "sql-server", "-H", "0.0.0.0", "-P", str(port)], cwd=data,
+                                  env={**os.environ, "HOME": str(data)},
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(server.wait)
+        self.addCleanup(server.terminate)
+        for _ in range(50):
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", port)) == 0:
+                    break
+            time.sleep(0.2)
+        subprocess.run([DOLT, "--host", "127.0.0.1", "--port", str(port), "--no-tls", "-u", "root", "-p", "",
+                        "sql", "-q", "CREATE USER 'beads'@'%' IDENTIFIED BY 'pw-1'; "
+                                     "GRANT ALL ON *.* TO 'beads'@'%';"],
+                       env={**os.environ, "HOME": str(data)}, check=True, capture_output=True)
+        credentials = root / "credentials"
+        credentials.write_text(f"[{host}:{port}]\npassword = pw-1\n")
+        credentials.chmod(0o600)
+        clone = root / "clone"
+        subprocess.run(["git", "init", "-q", str(clone)], check=True)
+        env = {key: value for key, value in os.environ.items() if key != "BEADS_DOLT_PASSWORD"}
+        env.update({"BEADS_CREDENTIALS_FILE": str(credentials), "BEADS_SERVER_HOST": host,
+                    "BEADS_SERVER_PORT": str(port)})
+        result = subprocess.run([str(BIN / "beads-enroll"), "vap"], cwd=clone, env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("deprecated", result.stdout + result.stderr)
+        self.assertEqual((clone / ".beads" / "dolt-server.port").read_text().strip(), str(port))
+        for _ in range(2):
+            listed = subprocess.run(["bd", "-C", str(clone), "list", "--json"], env=env,
+                                    capture_output=True, text=True, check=True)
+            self.assertNotIn("deprecated", listed.stderr)
+        rerun = subprocess.run([str(BIN / "beads-enroll"), "vap"], cwd=clone, env=env,
+                               capture_output=True, text=True)
+        self.assertIn("already enrolled", rerun.stdout)
 
 
 if __name__ == "__main__":
