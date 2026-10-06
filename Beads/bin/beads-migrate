@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""beads-migrate --compare PREFIX: find beads and memories a local database has
+that the shared server lacks, and import only the ones you pick (vap-y6j.6).
+
+    beads-migrate --compare vap                 # interactive, this clone vs server
+    beads-migrate --compare vap --dry-run       # print the plan, write nothing
+    beads-migrate --compare vap --select vap-1,some-key
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+BD = os.environ.get("BD_BIN", "bd")
+HOST = os.environ.get("BEADS_SERVER_HOST", "192.168.1.154")
+PORT = os.environ.get("BEADS_SERVER_PORT", "3307")
+USER = os.environ.get("BEADS_SERVER_USER", "beads")
+
+
+def bd(directory, *args):
+    return subprocess.run([BD, "-C", str(directory), *args], check=True, capture_output=True,
+                          text=True, timeout=120).stdout
+
+
+def export(directory):
+    """(issue id -> JSONL line, memory key -> JSONL line) for *directory*."""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "export.jsonl"
+        bd(directory, "export", "--include-memories", "-o", str(out))
+        issues, memories = {}, {}
+        for line in out.read_text().splitlines():
+            row = json.loads(line)
+            if row.get("_type") == "memory":
+                memories[row["key"]] = line
+            elif row.get("id"):
+                issues[row["id"]] = line
+    return issues, memories
+
+
+def missing(local, server):
+    return (sorted(set(local[0]) - set(server[0])), sorted(set(local[1]) - set(server[1])))
+
+
+def server_stub(prefix, root):
+    subprocess.run([BD, "init", "--server", "--external", "--server-host", HOST,
+                    "--server-port", PORT, "--server-user", USER, "--prefix", prefix,
+                    "--database", prefix, "--non-interactive", "--skip-hooks", "--skip-agents",
+                    "--quiet"], cwd=root, check=True, capture_output=True, text=True, timeout=120)
+    bd(root, "config", "set", "dolt.auto-start", "false")
+    return root
+
+
+def describe(kind, name, line):
+    row = json.loads(line)
+    text = row.get("title") if kind == "bead" else row.get("value")
+    return f"{kind:6} {name}  {(text or '')[:70]}"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--compare", metavar="PREFIX", required=True)
+    parser.add_argument("--local", default=".", help="clone holding the local copy (default: .)")
+    parser.add_argument("--server-dir", help="an existing workspace for the server database")
+    parser.add_argument("--dry-run", action="store_true", help="print the plan, write nothing")
+    parser.add_argument("--select", default=None, help="comma-separated ids/keys to import")
+    args = parser.parse_args(argv)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        server_dir = Path(args.server_dir) if args.server_dir else server_stub(args.compare, Path(tmp))
+        local, server = export(args.local), export(server_dir)
+        ids, keys = missing(local, server)
+        items = [("bead", i, local[0][i]) for i in ids] + [("memory", k, local[1][k]) for k in keys]
+        if not items:
+            print("nothing to migrate: the server has every local bead and memory")
+            return 0
+        for kind, name, line in items:
+            print(describe(kind, name, line))
+        if args.dry_run:
+            print(f"dry run: {len(items)} item(s) would be offered; nothing written")
+            return 0
+        if args.select is not None:
+            wanted = {name.strip() for name in args.select.split(",") if name.strip()}
+            chosen = [item for item in items if item[1] in wanted]
+        elif sys.stdin.isatty():
+            chosen = [item for item in items
+                      if input(f"import {item[0]} {item[1]}? [y/N] ").strip().lower() == "y"]
+        else:
+            print("not a terminal and no --select: nothing imported", file=sys.stderr)
+            return 1
+        if not chosen:
+            print("nothing selected; nothing imported")
+            return 0
+        batch = Path(tmp) / "selected.jsonl"
+        batch.write_text("".join(line + "\n" for _, _, line in chosen))
+        print(bd(server_dir, "import", "-i", str(batch), "--json").strip())
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

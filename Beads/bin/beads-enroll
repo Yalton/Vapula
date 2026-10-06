@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# beads-enroll PREFIX: point this clone's bd at the shared beads server on
+# devhost (vap-y6j.6). Run in the clone root. The embedded database is moved
+# aside, never deleted: mv .beads.embedded-* .beads undoes the enrollment.
+set -euo pipefail
+prefix="${1:-}"
+if ! [[ "$prefix" =~ ^[a-z][a-z0-9_-]*$ ]]; then
+  echo "usage: beads-enroll PREFIX (prefix must match ^[a-z][a-z0-9_-]*\$)" >&2
+  exit 2
+fi
+bd="${BD_BIN:-bd}"
+host="${BEADS_SERVER_HOST:-192.168.1.154}"
+port="${BEADS_SERVER_PORT:-3307}"
+user="${BEADS_SERVER_USER:-beads}"
+if [ -d .beads ]; then
+  kept=".beads.embedded-$(date +%Y%m%d%H%M%S)"
+  mv .beads "$kept"
+  echo "kept the embedded database at $kept"
+fi
+"$bd" init --server --external --server-host "$host" --server-port "$port" \
+  --server-user "$user" --prefix "$prefix" --database "$prefix" \
+  --non-interactive --stealth --skip-hooks --skip-agents
+# Never fork the database: a down server must fail, not start a private one.
+"$bd" config set dolt.auto-start false
+"$bd" dolt test
+echo "enrolled: $prefix on $host:$port"
