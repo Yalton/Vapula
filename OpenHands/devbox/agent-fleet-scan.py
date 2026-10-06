@@ -526,14 +526,18 @@ def next_tier(current, ladder):
     return ladder[position + 1] if position + 1 < len(ladder) else None
 
 
-def report_work(bead, body, token, *, give_up=False):
+def report_work(bead, body, token, *, give_up=False, bead_reason=None):
     """Tell the work's owner. An issue gets a Gitea comment; a repo bead gets
     nothing here -- project_bead_status writes its notes -- except that a
-    give-up is recorded so the projection hands the bead back to a human."""
+    give-up is recorded so the projection hands the bead back to a human.
+
+    *bead_reason* replaces *body* for a bead when the issue text tells a human
+    to do something (remove a Gitea label) that means nothing for a bead.
+    """
     metadata = bead.get("metadata") or {}
     if bead_source(metadata):
         if give_up:
-            beads.set_metadata(bead["id"], bead_give_up=body)
+            beads.set_metadata(bead["id"], bead_give_up=bead_reason or body)
         return
     gitea(f"/repos/{metadata['repo']}/issues/{metadata['issue']}/comments", token, "POST",
           {"body": body})
@@ -684,6 +688,12 @@ def handle_unmergeable_pull(repo, pull, bead, token):
     print(f"  {work_name(metadata)}: merge conflict stuck ({reason})")
 
 
+def give_up_conflicted_mirror(bead, reason, token):
+    """Hand a repo bead whose merge conflict the fleet cannot repair back to a human."""
+    report_work(bead, f"Merging stopped: {reason}", token, give_up=True)
+    print(f"  {work_name(bead.get('metadata') or {})}: {reason}; giving the bead back")
+
+
 CONFLICT_PROMPT = """Resolve the already-prepared merge conflict for {repo} {work}.
 This checkout merges PR #{pr} head {head} with integration base {base}.
 Work only in /workspace. Do not clone, commit, push, change remotes, or open a PR.
@@ -735,11 +745,24 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
             branch = (pr.get("head") or {}).get("ref")
             if not all((head, base, branch)) or metadata.get("merge_conflict_sha") != head:
                 continue
+            if bead_source(metadata) and metadata.get("bead_give_up"):
+                continue  # already handed back; project_bead_status settles it
             status = gitea(f"/repos/{repo}/commits/{head}/status", token) or {}
-            if merge.check_state(status.get("statuses") or []) != "green":
+            state = merge.check_state(status.get("statuses") or [])
+            if state != "green":
+                # A stuck candidate gets no CI repair, so red never turns green
+                # by itself. An issue stays parked for a human on Gitea; a bead
+                # would hold its server claim forever, so it is handed back.
+                if bead_source(metadata) and (state != "pending"
+                                              or bead_age_seconds(bead) > CI_RESULT_DEADLINE_SECONDS):
+                    give_up_conflicted_mirror(bead, f"pull request #{pr['number']} conflicts with its "
+                                                    f"base and its checks are {state}", token)
                 continue
             attempts = int(metadata.get("conflict_attempts") or 0)
             if attempts >= MAX_CONFLICT_REPAIRS:
+                if bead_source(metadata):
+                    give_up_conflicted_mirror(bead, f"pull request #{pr['number']} still conflicts "
+                                                    f"after {attempts} conflict repair(s)", token)
                 continue
             tier = current_tier(bead)
             resolved = usage.choose_provider(used) if tier == "frontier" else tier
@@ -1971,6 +1994,8 @@ def give_up_on_closed_bead_pull(repo, pull, index):
 # What a given-up repo bead carries on the server: out of fleet's claim and in
 # front of a human until someone clears them.
 BEAD_GIVE_UP_LABELS = (server_beads.FAILED_LABEL, server_beads.HUMAN_LABEL)
+BEAD_REQUEUE_HINT = (f"Fix or clarify the bead, then remove the {server_beads.HUMAN_LABEL} and "
+                     f"{server_beads.FAILED_LABEL} labels to let the fleet try again.")
 
 
 def total_attempts(metadata):
@@ -2009,7 +2034,7 @@ def project_one_bead_status(mirror, token):
         return
     if metadata.get("bead_give_up") and not metadata.get("bead_released"):
         reason = metadata["bead_give_up"]
-        server_beads.note(database, bead_id, f"Fleet gave up: {reason}")
+        server_beads.note(database, bead_id, f"Fleet gave up: {reason.rstrip('.')}. {BEAD_REQUEUE_HINT}")
         # release is False on any bd failure, not only a lost claim; the
         # labels still keep the bead away from fleet and in front of a human.
         if not server_beads.release(database, bead_id, reason):
@@ -2330,7 +2355,8 @@ def mark_ci_wait_stuck(bead, token, reason):
     set_phase(bead, PHASE_STUCK, stuck_reason=reason, publication_state="ci-wait-stuck")
     report_work(bead, f"Waiting for CI stopped: {reason}. The merge gate requires green "
                       "checks. Add or fix the workflow (or the runner), then remove the "
-                      f"`{STUCK_LABEL}` label from the bead to resume.", token, give_up=True)
+                      f"`{STUCK_LABEL}` label from the bead to resume.", token, give_up=True,
+                bead_reason=f"Waiting for CI stopped: {reason}")
     print(f"  {work_name(metadata)}: CI wait stuck ({reason})")
 
 

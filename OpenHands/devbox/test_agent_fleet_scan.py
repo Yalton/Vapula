@@ -4021,5 +4021,117 @@ class MirrorPullPathTests(unittest.TestCase):
         self.assertEqual(lines, ["  o/r vap-1: would spawn", "  o/r#4: would spawn"])
 
 
+class ConflictDeadEndTests(unittest.TestCase):
+    """A conflict the fleet can no longer repair hands a bead back; an issue stays parked."""
+
+    STUCK = {"phase": scan.PHASE_STUCK, "publication_state": "merge-conflict", "merge_conflict_sha": "c1"}
+
+    def pull(self, issue=False):
+        pull = {"number": 7, "user": {"login": "bot"}, "mergeable": False,
+                "html_url": "https://g/o/r/pulls/7", "body": "Bead: vap-1",
+                "head": {"ref": "bead/vap-1", "sha": "c1"}, "base": {"ref": "integration", "sha": "b1"}}
+        if issue:
+            pull.update(body="Closes #4", head={"ref": "fix/issue-4", "sha": "c1"})
+        return pull
+
+    def issue(self, **metadata):
+        return {"id": "bead-1", "status": "in_progress", "labels": ["tier:local"],
+                "metadata": {"repo": "o/r", "issue": 4, **self.STUCK, **metadata}}
+
+    def recover(self, row, statuses, *, age=0):
+        ref = "bead-o/r#vap-1" if row["metadata"].get("source_bead") else "gitea-o/r#4"
+        pull = self.pull(issue=not row["metadata"].get("source_bead"))
+        calls = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            calls.append((path, method))
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [pull]
+            return {"statuses": statuses}
+        with patch.object(scan.beads, "index_by_external_ref", return_value={ref: row}), \
+                patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan, "bead_age_seconds", return_value=age), \
+                patch.object(scan, "start_isolated") as start, \
+                patch.object(scan.recovery, "prepare_conflict") as prepare, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch("builtins.print") as printed:
+            self.assertEqual(scan.recover_merge_conflicts(["o/r"], "bot", "token", 1, {}), 0)
+        start.assert_not_called()
+        prepare.assert_not_called()
+        set_labels.assert_not_called()
+        self.assertFalse([c for c in calls if c[1] != "GET"])
+        give_up = [c.kwargs["bead_give_up"] for c in set_metadata.call_args_list if "bead_give_up" in c.kwargs]
+        return give_up, set_metadata, [str(c.args[0]) for c in printed.call_args_list]
+
+    def project(self, give_up):
+        row = mirror(**self.STUCK, bead_give_up=give_up)
+        server = MagicMock()
+        server.reachable.return_value = True
+        server.release.return_value = True
+        with patch.object(scan, "server_beads", server), \
+                patch.object(scan.beads, "list_all", return_value=[row]), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan.beads, "close") as close, patch("builtins.print"):
+            scan.project_bead_status("token")
+        server.release.assert_called_once_with("vap", "vap-1", give_up)
+        server.add_labels.assert_called_once_with("vap", "vap-1", ["fleet:failed", "human"])
+        close.assert_called_once_with("fleet-9")
+        return server.note.call_args.args[2]
+
+    def test_exhausted_conflict_repairs_give_a_mirror_up(self):
+        give_up, _, lines = self.recover(mirror(**self.STUCK, conflict_attempts=scan.MAX_CONFLICT_REPAIRS),
+                                         [{"status": "success"}])
+        self.assertEqual(len(give_up), 1)
+        self.assertIn("conflict repair", give_up[0])
+        self.assertIn("#7", give_up[0])
+        self.assertTrue(any(line.startswith("  o/r vap-1: ") for line in lines))
+        self.project(give_up[0])
+
+    def test_a_red_conflicting_head_gives_a_mirror_up(self):
+        give_up, _, _ = self.recover(mirror(**self.STUCK), [{"status": "failure"}])
+        self.assertEqual(len(give_up), 1)
+        self.assertIn("red", give_up[0])
+        self.project(give_up[0])
+
+    def test_a_pending_conflicting_head_waits_until_the_ci_deadline(self):
+        give_up, set_metadata, _ = self.recover(mirror(**self.STUCK), [{"status": "pending"}], age=60)
+        self.assertEqual(give_up, [])
+        set_metadata.assert_not_called()
+        give_up, _, _ = self.recover(mirror(**self.STUCK), [{"status": "pending"}],
+                                     age=scan.CI_RESULT_DEADLINE_SECONDS + 1)
+        self.assertEqual(len(give_up), 1)
+
+    def test_a_mirror_already_given_up_is_not_given_up_again(self):
+        row = mirror(**self.STUCK, conflict_attempts=scan.MAX_CONFLICT_REPAIRS, bead_give_up="earlier")
+        give_up, set_metadata, lines = self.recover(row, [{"status": "failure"}])
+        set_metadata.assert_not_called()
+        self.assertEqual(lines, [])
+
+    def test_an_issue_at_the_same_dead_ends_stays_parked(self):
+        for row, statuses in ((self.issue(conflict_attempts=scan.MAX_CONFLICT_REPAIRS), [{"status": "success"}]),
+                              (self.issue(), [{"status": "failure"}]),
+                              (self.issue(), [{"status": "pending"}])):
+            with self.subTest(statuses=statuses):
+                _, set_metadata, lines = self.recover(row, statuses, age=scan.CI_RESULT_DEADLINE_SECONDS + 1)
+                set_metadata.assert_not_called()
+                self.assertEqual(lines, [])
+
+    def test_a_given_up_bead_is_told_how_to_requeue_it(self):
+        with patch.object(scan.beads, "set_labels"), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan, "gitea"), patch("builtins.print"):
+            scan.mark_ci_wait_stuck(mirror(), "token", "no workflow")
+        give_up = [c.kwargs["bead_give_up"] for c in set_metadata.call_args_list if "bead_give_up" in c.kwargs][0]
+        self.assertNotIn(scan.STUCK_LABEL, give_up)
+        self.assertIn("no workflow", give_up)
+        note = self.project(give_up)
+        self.assertEqual(note, f"Fleet gave up: {give_up}. Fix or clarify the bead, then remove "
+                               "the human and fleet:failed labels to let the fleet try again.")
+
+    def test_a_reason_ending_in_a_period_is_not_doubled(self):
+        note = self.project("Stopping and leaving this for a human.")
+        self.assertTrue(note.startswith("Fleet gave up: Stopping and leaving this for a human. Fix or clarify"))
+
 if __name__ == "__main__":
     unittest.main()
