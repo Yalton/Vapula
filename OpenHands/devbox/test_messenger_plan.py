@@ -137,6 +137,13 @@ class ReadPlanTests(unittest.TestCase):
         self.assertIsNone(beads)
         self.assertIn("not an object", note)
 
+    def test_tier_keeps_local_small_and_drops_anything_else(self):
+        self.write({"beads": [bead(1, tier="local-small"), bead(2, tier="frontier"), bead(3, tier="LOCAL-SMALL"),
+                              bead(4, tier=["local-small"]), bead(5, tier=" local-small "), bead(6)]})
+        beads, note = plan.read_plan(self.root)
+        self.assertEqual([b["tier"] for b in beads], ["local-small", "", "", "", "", ""])
+        self.assertEqual(note, "")
+
     def test_bead_note(self):
         self.write({"done_already": True, "why": "bead 1 covered it"}, plan.BEAD_FILE)
         self.assertEqual(plan.read_bead_note(self.root), (True, "bead 1 covered it"))
@@ -173,6 +180,13 @@ class PromptTests(unittest.TestCase):
                        "Never ask", "do not run commands or tests", "cannot edit project files"):
             self.assertIn(needle, text)
         self.assertNotIn("1 to 8", text)
+
+    def test_planning_prompt_offers_local_small_for_trivial_beads(self):
+        text = prompts.planning_prompt(repo="fleet/x", instruction="Make a calculator", follow_ups=[],
+                                       existing_work=False)
+        for needle in ('"tier": "local-small"', "trivial, mechanical, single-file edit",
+                       "no design judgment"):
+            self.assertIn(needle, text)
 
     def test_bead_prompt(self):
         text = prompts.bead_prompt(repo="fleet/x", task_line="Make a calculator", bead=bead(2), n=2, total=3,

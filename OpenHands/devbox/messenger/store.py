@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS beads (
   thread_id TEXT NOT NULL, series INTEGER NOT NULL, seq INTEGER NOT NULL, bd_id TEXT NOT NULL DEFAULT '',
   title TEXT NOT NULL, description TEXT NOT NULL, acceptance TEXT NOT NULL,
   state TEXT NOT NULL DEFAULT 'pending', commit_sha TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+  tier TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (thread_id, series, seq));
 CREATE INDEX IF NOT EXISTS events_thread ON events (thread_id, seq);
 CREATE TABLE IF NOT EXISTS callbacks (
@@ -87,6 +88,8 @@ MIGRATIONS = {
                  # The model the attempt launched with; steering and resumes keep it.
                  "model": "TEXT NOT NULL DEFAULT ''"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0"},
+    # The planner's tier for the bead: 'local-small', or '' for the thread's own agent.
+    "beads": {"tier": "TEXT NOT NULL DEFAULT ''"},
 }
 # After MIGRATIONS: an upgraded database has no api_client column until then.
 INDEXES = """
@@ -289,9 +292,10 @@ class Store:
                 raise KeyError(thread_id)
             db.execute("DELETE FROM beads WHERE thread_id = ? AND series = ?", (thread_id, series))
             for seq, bead in enumerate(beads, 1):
-                db.execute("INSERT INTO beads (thread_id, series, seq, title, description, acceptance)"
-                           " VALUES (?, ?, ?, ?, ?, ?)",
-                           (thread_id, series, seq, bead["title"], bead["description"], bead["acceptance"]))
+                db.execute("INSERT INTO beads (thread_id, series, seq, title, description, acceptance, tier)"
+                           " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                           (thread_id, series, seq, bead["title"], bead["description"], bead["acceptance"],
+                            bead.get("tier", "")))
             v = self._bump(db)
             db.execute("UPDATE threads SET planner = ?, updated_at = ?, version = ? WHERE id = ?",
                        (planner, now(), v, thread_id))
@@ -351,6 +355,12 @@ class Store:
         """How many attempts the thread has made at *bead_seq*, in any series."""
         return self._rows("SELECT COUNT(*) AS n FROM attempts WHERE thread_id = ? AND bead_seq = ?",
                           (thread_id, bead_seq))[0]["n"]
+
+    def bead_providers(self, thread_id, series, bead_seq):
+        """The providers the thread's attempts at bead *bead_seq* of *series* ran on."""
+        return {r["provider"] for r in self._rows(
+            "SELECT DISTINCT provider FROM attempts WHERE thread_id = ? AND series = ? AND bead_seq = ?",
+            (thread_id, series, bead_seq))}
 
     def attempt(self, attempt_id):
         rows = self._rows("SELECT * FROM attempts WHERE id = ?", (attempt_id,))

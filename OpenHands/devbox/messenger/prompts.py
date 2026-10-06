@@ -79,6 +79,9 @@ Never ask the owner a question.
 Write the plan to `{plan_file}` at the repository root as JSON, then finish:
 {{"beads": [{{"title": "short title", "description": "what to build and where",
   "acceptance": "what must be true or tested when it is done"}}]}}
+Add "tier": "local-small" to a bead only when it is a trivial, mechanical, single-file edit that
+needs no design judgment (a config value, a typo, a doc line); a smaller model builds it. Leave the
+tier out of every other bead.
 """
 
 BEAD_PROMPT = """You are working unattended on the repository {repo}, checked out at /workspace.
