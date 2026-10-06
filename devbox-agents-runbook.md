@@ -249,7 +249,9 @@ The workstation's global Claude Code configuration was copied to devhost on
 
 - `~/.claude/settings.json` and `settings.local.json` — model, hooks, enabled
   plugins, known marketplaces, permissions.
-- `~/.claude/skills/` — `project-notes`, `notes-to-repo`, `notes-from-repo`.
+- `~/.claude/skills/` — no longer copied; see Shared skills below. The copy
+  made on 2026-09-10 holds symlinks into the workstation's
+  `ObsidianKnowledgeGraph` checkout, which dangle on devhost.
 - `~/.claude/plugins/` — the full 59 MB tree. `claude plugin list` on devhost
   reports `caveman`, `superpowers` and `typescript-lsp` enabled.
 - The `mcpServers` block (`headroom`, `serena`) merged into `~/.claude.json`.
@@ -265,7 +267,6 @@ credentials, which are a separate decision handled under Agent backends.
 Re-sync after changing configuration here:
 
 ```sh
-rsync -a --delete ~/.claude/skills/  192.168.1.154:~/.claude/skills/
 rsync -a --delete ~/.claude/plugins/ 192.168.1.154:~/.claude/plugins/
 scp ~/.claude/settings.json ~/.claude/settings.local.json 192.168.1.154:~/.claude/
 ```
@@ -273,6 +274,42 @@ scp ~/.claude/settings.json ~/.claude/settings.local.json 192.168.1.154:~/.claud
 Note the `SessionStart` hook in `settings.json` calls `lore`, which is not
 installed on devhost. It ends in `|| true`, so it fails silently rather than
 breaking sessions.
+
+## Shared skills
+
+Fleet workers get skills from one versioned Gitea repository,
+`yalt/fleet-skills` (one directory per skill, each with its `SKILL.md`, at the
+repository root). `deploy.sh` clones it to `~/agent-fleet/skills` on devhost, or
+fast-forwards an existing checkout, using devhost's own SSH key. Not the bot
+token: any repository the bot can see becomes a tracked fleet repository.
+`FLEET_SKILLS_REPO` overrides the clone URL for a deploy;
+`FLEET_SKILLS_DIR` overrides the checkout path the controller mounts
+(`fleet.settings.skills_dir`).
+
+Every worker mounts the checkout read-only:
+
+- Claude Code workers at `/fleet-skills/.claude/skills`, loaded with
+  `--add-dir /fleet-skills`. Nothing is mounted under `~/.claude`: Docker would
+  create that directory root-owned inside the tmpfs home, where Claude Code
+  must write.
+- OpenCode workers at `~/.agents/skills`, one of OpenCode's global skill
+  locations.
+
+A missing checkout (before the repository exists, or after a failed clone)
+mounts nothing: each launch logs `skills: no shared skills checkout at ...`
+and the worker starts without fleet skills. A failed clone or pull only warns,
+so it never stops a deploy.
+
+To add or change a skill: commit it to `fleet-skills`, push, and redeploy. To
+update the skills without a full deploy:
+
+```sh
+ssh 192.168.1.154 git -C agent-fleet/skills pull --ff-only
+```
+
+The mount is a live bind of the checkout, so running workers see the new
+files too; Claude Code watches `--add-dir` skills and reloads them, while
+OpenCode may only list a new skill to a worker started after the pull.
 
 ## The 32K ceiling was never a VRAM limit
 
