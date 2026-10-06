@@ -565,8 +565,10 @@ def load(path=None, *, create=True, messenger_config=None) -> Settings:
         if good is not None:
             if not create:
                 return good
-            _write_json(path, _raw(last_good_path(path)))  # an old copy is upgraded below
-            print(f"fleet settings: restored {path} from its last-good copy", file=sys.stderr)
+            with _save_lock:
+                if not path.exists():  # a save may have landed since the check above
+                    _write_json(path, _raw(last_good_path(path)))  # an old copy is upgraded below
+                    print(f"fleet settings: restored {path} from its last-good copy", file=sys.stderr)
         else:
             settings = validate(migrate(messenger_config, copy_avatars=create))
             if create:
@@ -589,7 +591,7 @@ def load(path=None, *, create=True, messenger_config=None) -> Settings:
 
 
 _save_lock = threading.Lock()
-_cache = {}  # path -> ((mtime_ns, size) or None, Settings)
+_cache = {}  # path -> ((mtime_ns, size, ctime_ns) or None, Settings)
 _errors = {}  # path -> the last load error, until a load succeeds
 
 
@@ -598,7 +600,7 @@ def _stamp(path):
         stat = path.stat()
     except FileNotFoundError:
         return None
-    return stat.st_mtime_ns, stat.st_size
+    return stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns  # ctime: chmod and chown change neither of the others
 
 
 def _quiet_stamp(path):
@@ -667,13 +669,15 @@ def _disk_version(path):
         return 0
     except (OSError, SettingsError):
         pass
-    cached = _cache.get(path)
-    if cached:
-        return cached[1].version
+    # The last-good copy is checked against the cache: another process may
+    # have saved since this one cached, and only the last-good copy records
+    # that. The cache still counts when it is ahead (a hand edit it served).
     try:
-        return _read(last_good_path(path)).version
+        good = _read(last_good_path(path)).version
     except (OSError, SettingsError):
-        return 0
+        good = 0
+    cached = _cache.get(path)
+    return max(good, cached[1].version) if cached else good
 
 
 def save(new, expected_version, path=None) -> Settings:

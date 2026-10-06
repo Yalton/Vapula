@@ -481,6 +481,47 @@ class FileTests(FileCase):
             self.assertEqual(fleet_settings.current(), edited)
         self.assertEqual(fleet_settings.save(edited, edited.version).version, 6)
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads a chmod 000 file")
+    def test_a_file_that_becomes_readable_again_is_re_read(self):
+        good = fleet_settings.current()
+        self.path.chmod(0o000)
+        self.addCleanup(self.path.chmod, 0o644)
+        with patch("sys.stderr"):
+            self.assertEqual(fleet_settings.current(), good)
+        self.assertIn("denied", fleet_settings.last_error())
+        self.path.chmod(0o644)  # changes neither mtime nor size
+        self.assertEqual(fleet_settings.current(), good)
+        self.assertEqual(fleet_settings.last_error(), "")
+
+    def test_a_stale_cache_cannot_save_over_a_newer_save_recorded_in_last_good(self):
+        first = fleet_settings.current()
+        other = replace(first, agents=(replace(first.agents[0], name="Smith"),) + first.agents[1:])
+        fleet_settings.save(other, first.version)  # another process's save: last-good is version 2
+        fleet_settings._cache[self.path] = (None, first)  # this process still caches version 1
+        self.path.write_text("{not json")
+        with self.assertRaises(fleet_settings.SettingsConflict) as caught:
+            fleet_settings.save(first, first.version)
+        self.assertEqual(caught.exception.current_version, 2)
+
+    def test_the_restore_does_not_overwrite_a_save_that_landed_first(self):
+        first = fleet_settings.load()
+        self.path.unlink()
+        newer = replace(first, version=2, agents=(replace(first.agents[0], name="Smith"),) + first.agents[1:])
+
+        class Landing:  # a save wins the lock first and writes the file
+            def __enter__(self):
+                fleet_settings._write_json(fleet_settings.last_good_path(self_.path), newer.to_json())
+                fleet_settings._write_json(self_.path, newer.to_json())
+
+            def __exit__(self, *exc):
+                return False
+
+        self_ = self
+        with patch("fleet.settings._save_lock", Landing()):
+            settings = fleet_settings.load()
+        self.assertEqual((settings.version, settings.agent("local").name), (2, "Smith"))
+        self.assertEqual(json.loads(self.path.read_text()), newer.to_json())
+
 
 def old_settings():
     """A settings document as it was written before the second local engine."""
