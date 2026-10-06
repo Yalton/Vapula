@@ -230,6 +230,26 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(recovery.publication_rejected(candidate))
         self.assertEqual(candidate.detail, "candidate changes found")
 
+    def test_tool_cache_reaches_the_verifier_but_is_never_committed(self):
+        worker, start, remote = self._worker()
+        # The worker image points CARGO_HOME here; the repository's own
+        # .gitignore knows nothing about it.
+        crate = worker / recovery.TOOL_CACHE / "cargo" / "registry" / "cache" / "serde-1.0.crate"
+        crate.parent.mkdir(parents=True)
+        crate.write_bytes(b"crate")
+        (worker / "src.rs").write_text("fn main() {}\n")
+        status = subprocess.run(["git", "-C", str(worker), "status", "--porcelain"],
+                                check=True, text=True, capture_output=True).stdout
+        self.assertNotIn(recovery.TOOL_CACHE, status)
+
+        candidate = self._import(worker, start, remote)
+        sha = recovery.commit(candidate, "add main")
+
+        files = subprocess.run(["git", "-C", str(candidate.workspace), "ls-tree", "-r",
+                                "--name-only", sha], check=True, text=True, capture_output=True).stdout
+        self.assertEqual(files.split(), ["src.rs", "work.txt"])
+        self.assertTrue((candidate.workspace / crate.relative_to(worker)).is_file())
+
     def test_unreadable_worker_directory_fails_import_instead_of_dropping_files(self):
         worker, start, remote = self._worker()
         hidden = worker / "src"
