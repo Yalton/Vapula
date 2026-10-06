@@ -1547,6 +1547,7 @@ def queue_repo_bead(repo, database, claimed, tier, index):
                        bead_noted_attempts=0, learned="", completion_pr="",
                        conflict_attempts=0, merge_conflict_sha="", recovery_result="",
                        stuck_reason="", conflict_finalize_failures=0,
+                       candidate_commit="", publication_state="",
                        **{attempts_key(t): 0 for t in project.TIERS})
     print(f"  {repo} {claimed['id']}: requeued as {existing['id']} (tier {tier})")
     return existing["id"]
@@ -1989,8 +1990,11 @@ def give_up_on_closed_bead_pull(repo, pull, index):
     if not mirror or mirror.get("status") == "closed":
         return False
     metadata = mirror.get("metadata") or {}
-    # PHASE_STUCK: a pull stuck on a merge conflict keeps its candidate_commit.
-    if (metadata.get("bead_give_up") or metadata.get("phase") not in (PHASE_AWAITING_CI, PHASE_STUCK)
+    # A pull stuck on a merge conflict keeps its candidate_commit. Any other
+    # stuck hold (preflight, say) is not this pull's doing.
+    phase = metadata.get("phase")
+    conflict_stuck = phase == PHASE_STUCK and metadata.get("publication_state") == "merge-conflict"
+    if (metadata.get("bead_give_up") or not (phase == PHASE_AWAITING_CI or conflict_stuck)
             or metadata.get("candidate_commit") != (pull.get("head") or {}).get("sha")):
         return False
     reason = f"pull request #{pull['number']} was closed without merging"

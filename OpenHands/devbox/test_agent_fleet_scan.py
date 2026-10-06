@@ -3311,7 +3311,8 @@ class BeadIntakeTests(unittest.TestCase):
         for tier in scan.project.TIERS:
             self.assertEqual(fields[scan.attempts_key(tier)], 0)
         for key in ("bead_give_up", "bead_released", "bead_closed", "bead_noted_pr", "learned",
-                    "completion_pr", "merge_conflict_sha", "recovery_result", "stuck_reason"):
+                    "completion_pr", "merge_conflict_sha", "recovery_result", "stuck_reason",
+                    "candidate_commit", "publication_state"):
             self.assertEqual(fields[key], "")
         self.assertEqual(fields["bead_noted_attempts"], 0)
         self.assertEqual(fields["conflict_attempts"], 0)
@@ -4223,6 +4224,45 @@ class FinalReviewSeamTests(unittest.TestCase):
             with patch.object(scan.beads, "set_labels") as set_labels:
                 self.assertFalse(scan.give_up_on_closed_bead_pull("o/r", closed, {"bead-o/r#vap-1": row}))
             set_labels.assert_not_called()
+
+    def test_a_requeued_mirror_held_by_preflight_is_not_given_up_by_its_old_pull(self):
+        # The old run stuck on a merge conflict at c1 and was given up; a human requeued it.
+        old = mirror(status="closed", phase=scan.PHASE_STUCK, candidate_commit="c1",
+                     publication_state="merge-conflict", bead_give_up="r", bead_released=1)
+        store = {"fleet-9": old}
+
+        def set_metadata(bead_id, **fields):
+            store[bead_id]["metadata"] = {**store[bead_id]["metadata"], **fields}
+
+        def reopen(bead_id):
+            store[bead_id]["status"] = "open"
+
+        def set_labels(bead_id, labels):
+            store[bead_id]["labels"] = list(labels)
+
+        claimed = {"id": "vap-1", "title": "Add X", "description": "Do X.", "labels": []}
+        with patch.object(scan.beads, "set_metadata", side_effect=set_metadata), \
+                patch.object(scan.beads, "reopen_closed", side_effect=reopen), \
+                patch.object(scan.beads, "set_labels", side_effect=set_labels), \
+                patch.object(scan.beads, "set_description"), \
+                patch.object(scan.beads, "list_all", return_value=[old]), \
+                patch.object(scan, "preflight_problem", side_effect=RuntimeError("gitea 502")), \
+                patch("builtins.print"):
+            scan.queue_repo_bead("o/r", "vap", claimed, "local", {"bead-o/r#vap-1": old})
+            scan.preflight_enrolled_repos({"o/r"}, "token")
+            self.assertEqual(old["metadata"]["phase"], scan.PHASE_STUCK)  # the preflight hold
+            closed = {**self.MERGED, "merged": False, "merged_at": None}
+            self.assertFalse(scan.give_up_on_closed_bead_pull("o/r", closed, {"bead-o/r#vap-1": old}))
+        self.assertFalse(old["metadata"].get("bead_give_up"))
+
+    def test_only_a_merge_conflict_stuck_pull_is_given_up(self):
+        closed = {**self.MERGED, "merged": False, "merged_at": None}
+        other = mirror(phase=scan.PHASE_STUCK, candidate_commit="c1", publication_state="published")
+        with patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print"):
+            self.assertFalse(scan.give_up_on_closed_bead_pull("o/r", closed, {"bead-o/r#vap-1": other}))
+        set_labels.assert_not_called()
+        set_metadata.assert_not_called()
 
     def test_lines_learned_by_a_failed_attempt_are_never_remembered(self):
         # Attempt 1 left lines but failed; attempt 2 merged without writing the file.
