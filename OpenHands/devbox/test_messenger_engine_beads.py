@@ -634,6 +634,120 @@ class LandingTests(BeadFixture, unittest.TestCase):
         self.assertIn("add docs", prompt.call_args.kwargs["follow_ups"])
 
 
+LOCAL_ENGINE = ResolvedEngine("opencode", "local", "qwen3.6-35b-a3b", "http://172.17.0.1:8080/v1")
+SMALL_ENGINE = ResolvedEngine("opencode", "local-small", "nemotron-lightning:128k", "http://172.17.0.1:8787/v1")
+CLAUDE_ENGINE = ResolvedEngine("claude-code", "claude", "sonnet")
+PIP = Contact("pip", "Pip", "local-small", None, ("tickets",))
+
+
+class EngineCfg(Config):
+    """The fleet settings' engines, as messenger.agents.LiveConfig answers them."""
+
+    def engine_for(self, contact_id, provider):
+        return {("local", "local"): LOCAL_ENGINE, ("claude", "claude"): CLAUDE_ENGINE,
+                ("pip", "local-small"): SMALL_ENGINE}.get((contact_id, provider))
+
+
+def engine_cfg(*extra):
+    return EngineCfg(CFG.contacts + extra, CFG.repos, CFG.password_scrypt, CFG.max_direct_workers)
+
+
+class SmallBeadTests(BeadFixture, unittest.TestCase):
+    """A local thread's local-small beads run on the agent that takes local-small, then escalate."""
+
+    def setUp(self):
+        super().setUp()
+        self.cap.decide.side_effect = lambda c: (c.tier, "") if c.tier in ("local", "local-small") else ("claude", "")
+        self.use(engine_cfg(PIP))
+        self.store.set_plan(self.tid, 0, [dict(CORE, tier="local-small"), CLI], "claude")
+
+    def use(self, cfg):
+        self.eng = engine.Engine(self.store, cfg, self.git, self.cap, workspace_root=self.root, token="T",
+                                 mirror=self.mirror, beads=True)
+
+    def launched(self):
+        """(provider, model) of the latest launch, as its attempt records them."""
+        attempt = self.store.current_attempt(self.tid)
+        self.assertEqual(self.start.call_args.args[2], attempt["provider"])
+        return attempt["provider"], attempt["model"]
+
+    def test_a_local_small_bead_runs_on_the_local_small_agent(self):
+        self.step()
+        self.assertEqual(self.launched(), ("local-small", "nemotron-lightning:128k"))
+        self.assertEqual(self.start.call_args.kwargs["engine"], SMALL_ENGINE)
+        self.assertEqual(self.thread()["state"], "running")
+
+    def test_a_bead_without_a_tier_runs_on_the_threads_own_agent(self):
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        self.step()  # bead 2 has no tier
+        self.assertEqual(self.launched(), ("local", "qwen3.6-35b-a3b"))
+
+    def test_no_agent_takes_local_small_falls_back_to_the_own_agent(self):
+        for cfg in (engine_cfg(), engine_cfg(Contact("old", "Old", "local-small", None, ("tickets",),
+                                                     archived=True))):
+            with self.subTest(contacts=[c.id for c in cfg.contacts]):
+                self.use(cfg)
+                self.store.set_state(self.tid, "queued", "")
+                self.step()
+                self.assertEqual(self.launched(), ("local", "qwen3.6-35b-a3b"))
+                self.assertEqual(self.store.plan(self.tid, 0)[0]["note"], "")
+
+    def test_a_local_small_agent_without_capacity_falls_back_to_the_own_agent(self):
+        self.cap.decide.side_effect = lambda c: (None, "busy") if c.tier == "local-small" else ("local", "")
+        self.step()
+        self.assertEqual(self.launched(), ("local", "qwen3.6-35b-a3b"))
+
+    def test_a_failed_local_small_attempt_escalates_once_and_never_returns(self):
+        first = self.run_bead({})  # no change: the local-small attempt fails
+        self.assertEqual(first["provider"], "local-small")
+        self.assertEqual((self.thread()["state"], self.thread()["bead_seq"]), ("queued", 1))
+        self.step()  # the retry runs on the thread's own agent, told why the last one failed
+        self.assertEqual(self.launched(), ("local", "qwen3.6-35b-a3b"))
+        self.assertIn("previous attempt was not published because: bead 1/2: the agent finished with no change",
+                      self.start.call_args.args[1])
+        note = self.store.plan(self.tid, 0)[0]["note"]
+        self.assertTrue(note.startswith("escalated to local after the local-small attempt: "), note)
+        self.assertIn("the agent finished with no change", note)
+        # The own agent's attempt fails too: the thread stalls, and an owner retry stays on it.
+        self.step()
+        self.step()
+        self.assertEqual(self.thread()["state"], "stalled", self.thread()["reason"])
+        self.eng._requeue_stalled(self.thread(), "owner retry")
+        self.step()
+        self.assertEqual(self.launched(), ("local", "qwen3.6-35b-a3b"))
+        self.assertEqual(self.store.plan(self.tid, 0)[0]["note"], note)
+
+    def test_a_stalled_local_small_attempt_escalates_on_retry(self):
+        self.step()
+        self.assertEqual(self.launched()[0], "local-small")
+        attempt = self.store.current_attempt(self.tid)
+        self.store.update_attempt(attempt["id"], status="abandoned", detail="gave up after repeated errors: boom",
+                                  finished_at="t")
+        self.store.set_state(self.tid, "stalled", "gave up after repeated errors: boom")
+        self.eng._requeue_stalled(self.thread(), "owner retry")
+        self.step()
+        self.assertEqual(self.launched(), ("local", "qwen3.6-35b-a3b"))
+        self.assertIn("gave up after repeated errors: boom", self.store.plan(self.tid, 0)[0]["note"])
+
+    def test_escalation_is_per_bead(self):
+        self.store.set_plan(self.tid, 0, [dict(CORE, tier="local-small"), dict(CLI, tier="local-small")], "claude")
+        self.run_bead({})  # bead 1 fails on local-small...
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})  # ...and lands on local
+        self.assertEqual(self.store.plan(self.tid, 0)[0]["state"], "done")
+        self.step()  # bead 2 gets its own local-small attempt
+        self.assertEqual((self.thread()["bead_seq"], self.launched()[0]), (2, "local-small"))
+
+    def test_a_frontier_thread_ignores_the_tier(self):
+        tid = self.store.create_direct("claude", "o/r", "Make a calculator")
+        self.store.set_plan(tid, 0, [dict(CORE, tier="local-small")], "claude")
+        self.store.set_state(tid, "queued", "", bead_seq=1)
+        with patch("fleet.recovery.prepare", side_effect=_prepared):
+            self.eng.step(self.store.thread(tid))
+        attempt = self.store.current_attempt(tid)
+        self.assertEqual((attempt["provider"], attempt["model"], attempt["bead_seq"]), ("claude", "sonnet", 0))
+        self.assertEqual(self.start.call_args.args[2], "claude")
+
+
 class SettingsPlanningTests(unittest.TestCase):
     """A planner runs the settings' engine for its provider and records the model."""
 

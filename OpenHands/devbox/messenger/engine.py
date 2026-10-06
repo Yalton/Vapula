@@ -401,6 +401,7 @@ class Engine:
         previous_failure = (previous["detail"] if previous and previous["detail"] and not previous["commit_sha"]
                             and previous["status"] != "launch-failed" else "")
         bead = self._current_bead(thread)
+        agent = thread["contact"]
         if bead is None:
             n = 0
             workdir = self.workspace_root / f"{repo.replace('/', '-')}-{thread['id']}-{thread['followups'] + 1}"
@@ -414,9 +415,10 @@ class Engine:
             clone, source = str(thread_repo), self._head(thread_repo)
             if previous and previous["bead_seq"] != n:
                 previous_failure = ""  # another bead's (or the planner's) outcome
+            agent, provider = self._bead_runner(thread, beads[n - 1], provider, previous)
         use_opencode = provider in usage.LOCAL_TIERS and self.opencode_runtime is not None
         # The agent's engine from the fleet settings (None: the runtime defaults).
-        resolved = self.cfg.engine_for(thread["contact"], provider)
+        resolved = self.cfg.engine_for(agent, provider)
         if resolved is not None:
             model = resolved.model
         elif use_opencode:
@@ -551,6 +553,32 @@ class Engine:
         if thread["bead_seq"] > len(beads):
             raise RuntimeError(f"bead {thread['bead_seq']} is not in the plan of {len(beads)}")
         return thread["bead_seq"], beads
+
+    def _bead_runner(self, thread, bead, provider, previous):
+        """(agent id, provider) that one attempt at *bead* runs on.
+
+        A Local thread runs a bead its planner marked local-small on the active
+        agent that takes local-small, when there is one and it has room. Once
+        such an attempt has failed or stalled, the bead stays on the thread's
+        own agent for good, and its note says why it moved.
+        """
+        own = (thread["contact"], provider)
+        contact = self.cfg.contact(thread["contact"])
+        if bead["tier"] != plan.SMALL_TIER or contact is None or contact.tier != "local":
+            return own
+        if plan.SMALL_TIER in self.store.bead_providers(thread["id"], thread["followups"], bead["seq"]):
+            if (previous and previous["provider"] == plan.SMALL_TIER and previous["bead_seq"] == bead["seq"]
+                    and previous["series"] == thread["followups"]):
+                why = previous["detail"] or previous["status"] or "it ended"
+                self.store.update_bead(thread["id"], thread["followups"], bead["seq"],
+                                       note=f"escalated to {provider} after the local-small attempt: "
+                                            f"{self._clean(why, 300)}")
+            return own
+        small = next((c for c in self.cfg.contacts if c.tier == plan.SMALL_TIER and not c.archived), None)
+        if small is None:
+            return own
+        chosen, _ = self.capacity.decide(small)
+        return (small.id, chosen) if chosen == plan.SMALL_TIER else own
 
     def _ensure_thread_repo(self, thread, base, branch):
         """Clone the thread repository from Gitea once per series; return its HEAD.
