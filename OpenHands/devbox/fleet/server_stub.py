@@ -1,0 +1,189 @@
+"""A server-mode .beads workspace for one database on the shared beads server.
+
+Shared by fleet.server_beads (the scanner's stubs on devhost) and
+Beads/bin/beads-enroll (workstation clones, through the command line below),
+so both attach to the server the same way. Standard library only, and no
+package imports: beads-enroll runs this file directly.
+
+When the database already exists, the workspace is written by hand and the
+server is only read. `bd init --server --external` against an existing
+database writes a dolt commit and rewrites its metadata, and in a git worktree
+of an enrolled clone (or with BEADS_DIR set) it aborts with "Found existing
+Dolt database". Only a database that does not exist yet, or holds no beads
+schema, is made with `bd init`.
+
+The password never reaches argv, logs or exceptions. bd 1.3.0 reads the
+credentials file for every command except `bd init --server`, which only takes
+BEADS_DOLT_PASSWORD, so init alone gets it, through its environment.
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+# bd's errors for "no such database" and "a database with no beads schema".
+_MISSING = 'database "{database}" not found on Dolt server'
+_NO_SCHEMA = "table not found: issues"
+
+
+def credentials_path():
+    return Path(os.environ.get("BEADS_CREDENTIALS_FILE")
+                or Path.home() / ".config" / "beads" / "credentials")
+
+
+def password(host, port):
+    """The server password for init, or None to connect without one.
+
+    A password already in the environment wins. Errors never carry the
+    file's contents.
+    """
+    if "BEADS_DOLT_PASSWORD" in os.environ:
+        return os.environ["BEADS_DOLT_PASSWORD"]
+    path = credentials_path()
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        parser.read(path)
+    except configparser.Error:
+        raise RuntimeError(f"cannot parse the beads credentials file {path}") from None
+    return parser.get(f"{host}:{port}", "password", fallback=None)
+
+
+def write(root, *, host, port, user, database):
+    """Write root/.beads for *database* by hand. Touches no server.
+
+    Built beside the target and renamed into place, so a concurrent reader
+    never sees half a workspace. Raises FileExistsError if root/.beads exists.
+    """
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    staged = Path(tempfile.mkdtemp(prefix=".beads.staged-", dir=root))  # mode 0700
+    try:
+        (staged / "metadata.json").write_text(json.dumps({
+            "database": "dolt", "backend": "dolt", "dolt_mode": "server",
+            "dolt_server_host": host, "dolt_server_user": user, "dolt_database": database},
+            indent=2) + "\n")
+        # The port lives in the port file: in metadata bd warns on every call.
+        (staged / "dolt-server.port").write_text(f"{port}\n")
+        # Never fork the database: a down server must fail, not start a private one.
+        (staged / "config.yaml").write_text(f"dolt.auto-start: false\nissue-prefix: {database}\n")
+        try:
+            os.rename(staged, root / ".beads")
+        except OSError:
+            if (root / ".beads").exists():
+                raise FileExistsError(f"{root / '.beads'} already exists") from None
+            raise
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
+    return root
+
+
+def move_port_to_port_file(beads_dir):
+    """bd warns on every call while dolt_server_port sits in metadata.json;
+    .beads/dolt-server.port is where it now looks first."""
+    beads_dir = Path(beads_dir)
+    meta_path = beads_dir / "metadata.json"
+    meta = json.loads(meta_path.read_text())
+    if "dolt_server_port" not in meta:
+        return
+    port = meta.pop("dolt_server_port")
+    # Port file first: a crash in between leaves a warning, never no port.
+    (beads_dir / "dolt-server.port").write_text(f"{port}\n")
+    staged = meta_path.with_name(meta_path.name + ".tmp")
+    staged.write_text(json.dumps(meta, indent=2) + "\n")
+    shutil.copymode(meta_path, staged)
+    os.replace(staged, meta_path)
+
+
+def has_database(bd, root, database, *, timeout):
+    """Whether *database* exists on the server with a beads schema, asked
+    through the hand-written workspace at root. A read: nothing is written.
+
+    True when bd can count its issues; False when bd reports the database
+    missing or without a beads schema. Any other failure (auth, network)
+    raises CalledProcessError: neither attaching nor init would work.
+    """
+    try:
+        subprocess.run([bd, "-C", str(root), "count", "--json"], cwd=root, capture_output=True,
+                       text=True, check=True, timeout=timeout)
+    except subprocess.CalledProcessError as error:
+        said = f"{error.stdout or ''}\n{error.stderr or ''}"
+        if _MISSING.format(database=database) in said or _NO_SCHEMA in said:
+            return False
+        raise
+    return True
+
+
+def ensure(root, *, bd, host, port, user, database, timeout, init_args=()):
+    """Make root/.beads a server-mode workspace for *database*.
+
+    Returns "attached" when the database already existed (hand-written, the
+    server untouched) or "created" when `bd init` made it. root/.beads must
+    not exist yet. On any failure root/.beads is removed again.
+    """
+    root = Path(root)
+    beads_dir = root / ".beads"
+    secret = password(host, port)  # a bad credentials file fails before any bd call
+    write(root, host=host, port=port, user=user, database=database)
+    try:
+        if has_database(bd, root, database, timeout=timeout):
+            return "attached"
+        shutil.rmtree(beads_dir)
+        env = None if secret is None else {**os.environ, "BEADS_DOLT_PASSWORD": secret}
+        subprocess.run(
+            [bd, "init", "--server", "--external", "--server-host", host, "--server-port", str(port),
+             "--server-user", user, "--prefix", database, "--database", database,
+             "--non-interactive", *init_args],
+            cwd=root, env=env, capture_output=True, text=True, check=True, timeout=timeout)
+        move_port_to_port_file(beads_dir)
+        subprocess.run([bd, "-C", str(root), "config", "set", "dolt.auto-start", "false"],
+                       cwd=root, capture_output=True, text=True, check=True, timeout=timeout)
+    except BaseException:
+        # A half-made .beads is one later calls would trust.
+        shutil.rmtree(beads_dir, ignore_errors=True)
+        raise
+    return "created"
+
+
+def main(argv=None):
+    """beads-enroll's entry point: prints "attached" or "created"."""
+    parser = argparse.ArgumentParser(description="Point root/.beads at the shared beads server.")
+    parser.add_argument("command", choices=("ensure", "move-port"))
+    parser.add_argument("--root", default=".")
+    parser.add_argument("--bd", default="bd")
+    parser.add_argument("--host")
+    parser.add_argument("--port")
+    parser.add_argument("--user")
+    parser.add_argument("--database")
+    parser.add_argument("--timeout", type=int, default=60)
+    parser.add_argument("--init-arg", action="append", default=[], dest="init_args")
+    args = parser.parse_args(argv)
+    if args.command == "move-port":
+        move_port_to_port_file(Path(args.root) / ".beads")
+        return 0
+    try:
+        print(ensure(args.root, bd=args.bd, host=args.host, port=args.port, user=args.user,
+                     database=args.database, timeout=args.timeout, init_args=args.init_args))
+    except subprocess.CalledProcessError as error:
+        # The command, never the environment that carried the password.
+        print(f"bd failed ({' '.join(map(str, error.cmd))}):\n{(error.stderr or error.stdout or '').strip()}",
+              file=sys.stderr)
+        return 1
+    except subprocess.TimeoutExpired as error:
+        print(f"bd timed out: {' '.join(map(str, error.cmd))}", file=sys.stderr)
+        return 1
+    except (OSError, RuntimeError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

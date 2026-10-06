@@ -5,6 +5,9 @@
 # The password comes from ~/.config/beads/credentials, section [HOST:PORT]
 # (BEADS_CREDENTIALS_FILE overrides the path; BEADS_DOLT_PASSWORD wins).
 #
+# A database another clone or the fleet already made is attached without
+# writing to the server; only the first enroll of a prefix runs `bd init`.
+#
 # The embedded database is moved aside, never deleted, and only once the server
 # answers. To undo: rm -rf .beads && mv .beads.embedded-<ts> .beads
 # To bring beads that exist only on this machine over to the server, run
@@ -19,39 +22,22 @@ bd="${BD_BIN:-bd}"
 host="${BEADS_SERVER_HOST:-192.168.1.154}"
 port="${BEADS_SERVER_PORT:-3307}"
 user="${BEADS_SERVER_USER:-beads}"
-credentials="${BEADS_CREDENTIALS_FILE:-$HOME/.config/beads/credentials}"
 
-# The password for section [HOST:PORT] of the credentials file, if any.
-# bd 1.3.0 reads that file for every command except `bd init --server`.
-credentials_password() {
-  [ -r "$credentials" ] || return 0
-  awk -v section="[$host:$port]" '
-    /^[ \t]*\[/ { line = $0; gsub(/^[ \t]+|[ \t\r]+$/, "", line); inside = (line == section); next }
-    inside && /^[ \t]*password[ \t]*[=:]/ {
-      sub(/^[ \t]*password[ \t]*[=:][ \t]*/, ""); sub(/[ \t\r]+$/, ""); print; exit
-    }' "$credentials"
-}
+# The stub logic is shared with the fleet's scanner (fleet/server_stub.py):
+# an existing database is attached by hand and never written to; only a
+# missing one is made with `bd init`, which alone gets the password, through
+# its environment.
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+server_stub="${BEADS_SERVER_STUB:-$here/../../OpenHands/devhost/fleet/server_stub.py}"
+if [ ! -f "$server_stub" ]; then
+  echo "cannot find $server_stub (run beads-enroll from its repository checkout)" >&2
+  exit 1
+fi
 
 # bd warns on every call while dolt_server_port sits in metadata.json;
 # .beads/dolt-server.port is where it now looks first.
 move_port_to_port_file() {
-  python3 - .beads <<'PY'
-import json, os, shutil, sys
-beads = sys.argv[1]
-meta_path = os.path.join(beads, "metadata.json")
-with open(meta_path) as f:
-    meta = json.load(f)
-if "dolt_server_port" in meta:
-    port = meta.pop("dolt_server_port")
-    # Port file first: a crash in between leaves a warning, never no port.
-    with open(os.path.join(beads, "dolt-server.port"), "w") as f:
-        f.write(f"{port}\n")
-    staged = meta_path + ".tmp"
-    with open(staged, "w") as f:
-        f.write(json.dumps(meta, indent=2) + "\n")
-    shutil.copymode(meta_path, staged)
-    os.replace(staged, meta_path)
-PY
+  python3 "$server_stub" move-port --root .
 }
 
 # Either shape counts: port in metadata (older enrollments) or in the port file.
@@ -88,20 +74,21 @@ if [ -d .beads ]; then
   echo "kept the embedded database at $kept"
 fi
 trap restore EXIT
-# The password reaches init through its environment only, never argv. A
-# password already in the environment wins; with neither, init goes without.
-(
-  if [ -z "${BEADS_DOLT_PASSWORD+set}" ]; then
-    password="$(credentials_password)"
-    if [ -n "$password" ]; then export BEADS_DOLT_PASSWORD="$password"; fi
+# Prints "attached" (the database existed; nothing was written to the server)
+# or "created" (bd init made it). It removes its own .beads on failure.
+outcome="$(python3 "$server_stub" ensure --root . --bd "$bd" --host "$host" --port "$port" \
+  --user "$user" --database "$prefix" \
+  --init-arg=--stealth --init-arg=--skip-hooks --init-arg=--skip-agents)"
+if [ "$outcome" = attached ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  # What `bd init --stealth` would have done for this clone: keep .beads out
+  # of git, and set the role bd otherwise warns about on every call.
+  if ! git check-ignore -q .beads/metadata.json; then
+    exclude="$(git rev-parse --git-path info/exclude)"
+    mkdir -p "$(dirname "$exclude")"
+    printf '\n# beads server stub (beads-enroll)\n.beads/\n' >> "$exclude"
   fi
-  exec timeout 60 "$bd" init --server --external --server-host "$host" --server-port "$port" \
-    --server-user "$user" --prefix "$prefix" --database "$prefix" \
-    --non-interactive --stealth --skip-hooks --skip-agents
-)
-move_port_to_port_file
-# Never fork the database: a down server must fail, not start a private one.
-timeout 60 "$bd" config set dolt.auto-start false
+  git config --get beads.role >/dev/null || git config beads.role maintainer
+fi
 timeout 60 "$bd" dolt test
 finished=1
 echo "enrolled: $prefix on $host:$port"
