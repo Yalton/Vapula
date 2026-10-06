@@ -3333,6 +3333,13 @@ class BeadIntakeTests(unittest.TestCase):
         _, _, _, create, _ = self.intake([plain, None], missing=["tier:local-small"])
         self.assertEqual(create.call_args.kwargs["labels"], ["tier:local"])
 
+    def test_an_unlabelled_bead_starts_at_the_project_tier(self):
+        # local-small is opt-in; the default ladder lists it but issues start
+        # at the project tier, and so must beads.
+        plain = {**self.CLAIMED, "labels": []}
+        _, _, _, create, _ = self.intake([plain, None], settings={**self.SETTINGS, "tier": "local"})
+        self.assertEqual(create.call_args.kwargs["labels"], ["tier:local"])
+
     def test_a_claim_error_ends_that_repos_intake_without_raising(self):
         count, _, _, _, _ = self.intake(RuntimeError("bd: connection reset"))
         self.assertEqual(count, 0)
