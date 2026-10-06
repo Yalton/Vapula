@@ -1599,7 +1599,7 @@ def intake_repo_beads(repos, token, budget, used):
                 break
             if not claimed:
                 break
-            tier = bead_work.choose_tier(claimed.get("labels"), ladder)
+            tier = bead_work.choose_tier(claimed.get("labels"), ladder, start=settings.get("tier"))
             if f"tier:{tier}" in blocked:
                 if server_beads.release(database, claimed["id"], f"no fleet capacity for tier {tier}"):
                     print(f"  {repo} {claimed['id']}: no capacity for {tier}; claim handed back")

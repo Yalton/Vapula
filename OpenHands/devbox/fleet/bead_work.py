@@ -47,13 +47,17 @@ def pull_bead_id(pull):
     return branch.group(1)
 
 
-def choose_tier(labels, ladder):
-    """A `tier:` label the ladder has, else size:l at the top, else the bottom."""
+def choose_tier(labels, ladder, start=None):
+    """A `tier:` label the ladder has, else size:l at the top, else *start*
+    (the project's tier, where unlabelled issues begin) when the ladder has it,
+    else the bottom."""
     labels = list(labels or [])
     for label in labels:
         if label.startswith("tier:") and label.split(":", 1)[1] in ladder:
             return label.split(":", 1)[1]
-    return ladder[-1] if "size:l" in labels else ladder[0]
+    if "size:l" in labels:
+        return ladder[-1]
+    return start if start in ladder else ladder[0]
 
 
 def render_task(bead):

@@ -54,6 +54,18 @@ class TierTests(unittest.TestCase):
         self.assertEqual(bead_work.choose_tier(None, LADDER), "local-small")
         self.assertEqual(bead_work.choose_tier(["area:ui"], ["local", "frontier"]), "local")
 
+    def test_unlabelled_beads_start_at_the_project_tier_like_issues(self):
+        # local-small is opt-in: the default ladder lists it, the project tier skips it.
+        self.assertEqual(bead_work.choose_tier(None, LADDER, start="local"), "local")
+        self.assertEqual(bead_work.choose_tier(["area:ui"], LADDER, start="local"), "local")
+
+    def test_a_label_still_beats_the_project_tier(self):
+        self.assertEqual(bead_work.choose_tier(["tier:local-small"], LADDER, start="local"), "local-small")
+        self.assertEqual(bead_work.choose_tier(["size:l"], LADDER, start="local"), "frontier")
+
+    def test_a_project_tier_outside_the_ladder_falls_back_to_the_bottom(self):
+        self.assertEqual(bead_work.choose_tier(None, ["local", "frontier"], start="local-small"), "local")
+
 
 class TaskTextTests(unittest.TestCase):
     def test_description_acceptance_and_design_are_rendered_in_order(self):
