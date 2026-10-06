@@ -1,0 +1,8 @@
+[Unit]
+Description=Back up every shared beads database
+After=beads-dolt.service
+Requires=beads-dolt.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/beads-backup

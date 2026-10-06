@@ -43,6 +43,8 @@ FAKE_SSH = textwrap.dedent("""\
         relative = command.split()[2].split("/controller/", 1)[1]
         digest = hashlib.sha256((Path(os.environ["FAKE_SRC"]) / relative).read_bytes()).hexdigest()
         print(f"{digest}  {relative}")
+    elif "bd --version" in command:
+        print(os.environ.get("FAKE_BD_VERSION", "bd version 1.3.0 (f45b249ce)"))
     elif "enable fleet-messenger.service" in command:
         print("messenger: enabled")
     elif "messenger.direct_containers" in command:
@@ -80,7 +82,7 @@ FAKE_SCP = "#!/bin/sh\necho \"scp $*\" >> \"$FAKE_STATE/log\"\n"
 class DeployTests(unittest.TestCase):
     def deploy(self, *, active="yes", before="a", after="b", workers="", direct="", icc="false",
                ok=True, script=None, timer="enabled active", docker_fails=False, scanning="no",
-               restart_rc=0):
+               restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)"):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
@@ -93,7 +95,7 @@ class DeployTests(unittest.TestCase):
                    "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_DIRECT": direct,
                    "FAKE_ICC": icc, "FAKE_TIMER": timer,
                    "FAKE_DOCKER_FAIL": "1" if docker_fails else "", "FAKE_SCANNING": scanning,
-                   "FAKE_RESTART_RC": str(restart_rc)}
+                   "FAKE_RESTART_RC": str(restart_rc), "FAKE_BD_VERSION": bd_version}
             result = subprocess.run(["bash", str(script or SRC / "deploy.sh")], env=env, text=True,
                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
             log_path = Path(tmp) / "log"
@@ -105,6 +107,68 @@ class DeployTests(unittest.TestCase):
     @staticmethod
     def index(log, needle):
         return next(i for i, line in enumerate(log) if needle in line)
+
+    def test_an_old_bd_on_devbox_stops_the_deploy_before_staging(self):
+        result, log = self.deploy(bd_version="bd version 1.2.2 (6c124203e)", ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("bd must be 1.3.0 or newer", result.stderr)
+        self.assertFalse([line for line in log if "fleet-deploy.tar" in line])
+
+    def test_bd_versions_at_or_above_1_3_deploy(self):
+        for version in ("bd version 1.3.0 (x)", "bd version 1.10.2 (x)", "bd version 2.0.0 (x)"):
+            with self.subTest(version=version):
+                self.deploy(bd_version=version)
+
+    def test_beads_firewall_is_in_place_before_the_server_or_scan_timer_starts(self):
+        _, log = self.deploy()
+        beads = self.index(log, "/usr/local/sbin/beads-firewall")
+        line = log[beads]
+        self.assertIn("-o root -g root", line)
+        self.assertLess(line.index("sudo /usr/local/sbin/beads-firewall"),
+                        line.index("enable --now beads-dolt.service"))
+        self.assertLess(beads, self.index(log, "enable --now agent-fleet-scan.timer"))
+
+    def test_the_beads_server_starts_only_once_set_up(self):
+        _, log = self.deploy()
+        line = log[self.index(log, "enable --now beads-dolt.service")]
+        self.assertLess(line.index("if [ -d $HOME/beads-server ]"),
+                        line.index("enable --now beads-dolt.service beads-backup.timer"))
+
+    def test_the_beads_unit_listens_on_the_lan_only_after_the_firewall(self):
+        values = self.unit_values("beads-dolt.service")
+        self.assertEqual(values["ExecStartPre"], ["/usr/bin/sudo -n /usr/local/sbin/beads-firewall"])
+        start = values["ExecStart"][0]
+        for part in ("sql-server", "--data-dir %h/beads-server", "--host 192.168.1.154",
+                     "--port 3307", "--remotesapi-port 50051"):
+            self.assertIn(part, start)
+        self.assertNotIn("0.0.0.0", start)
+        self.assertNotIn("password", (SRC / "beads-dolt.service").read_text().lower())
+
+    def test_backups_run_nightly_and_catch_up(self):
+        timer = self.unit_values("beads-backup.timer")
+        self.assertEqual(timer["OnCalendar"], ["daily"])
+        self.assertEqual(timer["Persistent"], ["true"])
+        self.assertEqual(self.unit_values("beads-backup.service")["ExecStart"], ["%h/.local/bin/beads-backup"])
+
+    def run_firewall(self, check_rc):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "iptables.log"
+            fake = Path(tmp) / "iptables"
+            fake.write_text(f'#!/bin/sh\necho "$*" >> {log}\n'
+                            f'case "$1" in -C) exit {check_rc} ;; esac\nexit 0\n')
+            fake.chmod(0o755)
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}
+            subprocess.run(["sh", str(SRC / "beads-firewall.sh")], env=env, check=True)
+            return log.read_text().splitlines()
+
+    def test_firewall_drops_container_traffic_to_both_ports_on_input(self):
+        inserted = [line for line in self.run_firewall(1) if line.startswith("-I ")]
+        self.assertEqual(len(inserted), 2)
+        for line, iface in zip(inserted, ("docker0", "br-+")):
+            self.assertEqual(line, f"-I INPUT -i {iface} -p tcp -m multiport --dports 3307,50051 -j DROP")
+
+    def test_firewall_is_idempotent(self):
+        self.assertFalse([line for line in self.run_firewall(0) if line.startswith("-I ")])
 
     def test_an_existing_network_that_allows_worker_traffic_stops_the_deploy(self):
         result, log = self.deploy(icc="true", ok=False)
