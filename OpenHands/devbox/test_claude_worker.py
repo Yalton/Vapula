@@ -118,9 +118,56 @@ class LaunchTests(unittest.TestCase):
 
     def test_worker_launch_keeps_skipping_permissions(self):
         args, _ = claude_worker.launch_args(WORKER.container, Path("/w"), "fix it", "tok", "sess")
-        self.assertEqual(args[-1], claude_worker.COMMAND)
+        self.assertEqual(args[-1], claude_worker.COMMAND + claude_worker.MCP_FLAG)
         self.assertIn("--dangerously-skip-permissions", args[-1])
         self.assertNotIn("dontAsk", args[-1])
+
+    def test_a_worker_gets_serena_and_playwright_as_mcp_servers(self):
+        for resume in (False, True):
+            args, envs = claude_worker.launch_args(WORKER.container, Path("/w"), "fix it", "tok", "sess",
+                                                   state=Path("/s"), resume=resume)
+            self.assertIn('--mcp-config "$FLEET_MCP_CONFIG"', args[-1])
+            self.assertIn("FLEET_MCP_CONFIG", args)
+            servers = json.loads(envs["FLEET_MCP_CONFIG"])["mcpServers"]
+            self.assertEqual(set(servers), {"serena", "playwright"})
+        serena, playwright = servers["serena"], servers["playwright"]
+        self.assertEqual(serena["command"], "serena")
+        self.assertEqual(serena["args"][0], "start-mcp-server")
+        joined = " ".join(serena["args"])
+        # One fixed project, the checkout; the context made for Claude Code.
+        self.assertIn("--context claude-code", joined)
+        self.assertIn("--project /workspace", joined)
+        self.assertIn("--open-web-dashboard False", joined)
+        self.assertEqual(playwright["command"], "playwright-mcp")
+        joined = " ".join(playwright["args"])
+        for flag in ("--headless", "--browser chromium", "--no-sandbox", "--isolated"):
+            self.assertIn(flag, joined)
+        # Screenshots and traces stay out of the checkout.
+        self.assertIn("--output-dir /tmp/", joined)
+        self.assertTrue(all(server["type"] == "stdio" for server in servers.values()))
+
+    def test_the_mcp_servers_follow_the_setting(self):
+        with patch.object(claude_worker, "MCP", ("playwright",)):
+            _, envs = claude_worker.launch_args(WORKER.container, Path("/w"), "p", "tok", "sess")
+        self.assertEqual(set(json.loads(envs["FLEET_MCP_CONFIG"])["mcpServers"]), {"playwright"})
+        with patch.object(claude_worker, "MCP", ()):
+            args, envs = claude_worker.launch_args(WORKER.container, Path("/w"), "p", "tok", "sess")
+        self.assertNotIn("FLEET_MCP_CONFIG", envs)
+        self.assertEqual(args[-1], claude_worker.COMMAND)
+        with patch.object(claude_worker, "MCP", ("serena", "nope")):
+            with self.assertRaisesRegex(ValueError, "nope"):
+                claude_worker.launch_args(WORKER.container, Path("/w"), "p", "tok", "sess")
+
+    def test_the_setting_is_a_comma_separated_list(self):
+        self.assertEqual(claude_worker.mcp_names("serena, playwright"), ("serena", "playwright"))
+        self.assertEqual(claude_worker.mcp_names(""), ())
+        self.assertEqual(claude_worker.mcp_names(" , "), ())
+
+    def test_a_read_only_worker_gets_no_mcp_servers(self):
+        args, envs = claude_worker.launch_args(WORKER.container, Path("/w"), "plan", "tok", "sess",
+                                               read_only=True, writable=(".fleet-plan.json",))
+        self.assertNotIn("--mcp-config", args[-1])
+        self.assertNotIn("FLEET_MCP_CONFIG", envs)
 
     def test_read_only_start_passes_the_limits_to_docker(self):
         with patch.object(isolation, "_run") as run:

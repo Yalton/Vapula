@@ -120,6 +120,40 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('{"model": "m"}', args)
         self.assertEqual(args[args.index("OPENCODE_SERVER_PASSWORD") - 1], "--env")
 
+    async def _run_args(self, skills_dir: str) -> list[str]:
+        runs = []
+
+        def command(args, _timeout, env=None):
+            if args[0] == "run":
+                runs.append(args)
+                raise subprocess.CalledProcessError(125, args, stderr="")
+            if args[0] == "inspect":
+                raise subprocess.CalledProcessError(1, args, stderr="No such container")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as workspace, \
+                patch.dict(os.environ, {"FLEET_SKILLS_DIR": skills_dir}), \
+                patch("fleet.opencode_docker._docker_command", side_effect=command), \
+                patch("builtins.print"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                await start_opencode_worker(workspace, '{"model": "m"}', health_timeout=5)
+        return runs[0]
+
+    async def test_shared_skills_are_mounted_read_only_where_opencode_finds_them(self):
+        with tempfile.TemporaryDirectory() as skills:
+            args = await self._run_args(skills)
+            source = Path(skills).resolve()
+        self.assertEqual(isolation.OPENCODE_SKILLS_MOUNT, "/home/openhands/.agents/skills")
+        self.assertIn(f"type=bind,src={source},dst={isolation.OPENCODE_SKILLS_MOUNT},readonly", args)
+        # Mounted before the image name, so docker reads it as an option.
+        self.assertLess(args.index(f"type=bind,src={source},dst={isolation.OPENCODE_SKILLS_MOUNT},readonly"),
+                        args.index("--entrypoint"))
+
+    async def test_missing_skills_checkout_launches_without_the_mount(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = await self._run_args(str(Path(directory) / "absent"))
+        self.assertNotIn("readonly", " ".join(args))
+
     async def test_timed_out_launch_reports_unconfirmed_cleanup(self):
         def command(args, _timeout, _env=None):
             if args[0] == "run":

@@ -109,6 +109,21 @@ tar -C "$SRC" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar 
   && umask 077 && mkdir -p \$HOME/.config/agent-fleet \
   && echo FLEET_AGENT_IMAGE=\$image > \$HOME/.config/agent-fleet/worker-image.env"
 
+# Web search for OpenCode workers: SearXNG behind an HTTP MCP server
+# (search/compose.yml). The SearXNG secret is generated once on the host and
+# never shipped. search.env hands the MCP URL to the scanner and Messenger only
+# once the stack is up, so a failed start leaves workers without search rather
+# than pointed at a dead server, and does not stop the controller deploy.
+tar -C "$SRC" -cf - search | ssh "$HOST" "mkdir -p \$HOME/agent-fleet && tar -C \$HOME/agent-fleet -xf - \
+  && umask 077 && mkdir -p \$HOME/.config/agent-fleet \
+  && { [ -s \$HOME/.config/agent-fleet/searxng.env ] || echo SEARXNG_SECRET=\$(python3 -c 'import secrets; print(secrets.token_hex(32))') \
+       > \$HOME/.config/agent-fleet/searxng.env; } \
+  && if docker compose -p fleet-search -f \$HOME/agent-fleet/search/compose.yml up -d --wait; then \
+       echo FLEET_SEARXNG_MCP_URL=http://172.17.0.1:8791/mcp > \$HOME/.config/agent-fleet/search.env \
+       && echo 'search: up'; \
+     else rm -f \$HOME/.config/agent-fleet/search.env; \
+       echo 'search: FAILED to start; workers run without web search' >&2; fi"
+
 # The broker must be up before the scan timer can ask it for grants. enable
 # --now starts it on first install and is a no-op while it already runs.
 scp "$SRC/fleet-broker.service" "$HOST:/tmp/fleet-broker.service"
@@ -144,6 +159,20 @@ else
       ;;
   esac
 fi
+
+# Shared skills: a checkout of the fleet-skills repository that workers mount
+# read-only (fleet.settings.skills_dir). Fetched with devhost's own SSH key,
+# never the bot token: a repository the bot can see becomes a tracked fleet
+# repo. A repository that cannot be reached leaves the current checkout (or
+# none) in place and only warns; workers then start without fleet skills.
+SKILLS_REPO="${FLEET_SKILLS_REPO:-git@gitea.example:yalt/fleet-skills.git}"
+ssh "$HOST" "dir=\$HOME/agent-fleet/skills; \
+  if [ -d \$dir/.git ]; then \
+    if git -C \$dir pull --ff-only --quiet; then echo \"skills: \$(git -C \$dir rev-parse --short HEAD)\"; \
+    else echo 'skills: pull FAILED; keeping the current checkout' >&2; fi; \
+  elif [ -e \$dir ]; then echo \"skills: \$dir is not a git checkout; workers start without fleet skills\" >&2; \
+  elif git clone --quiet ${SKILLS_REPO} \$dir; then echo \"skills: cloned \$(git -C \$dir rev-parse --short HEAD)\"; \
+  else echo 'skills: could not clone ${SKILLS_REPO}; workers start without fleet skills' >&2; fi"
 
 # The worker registry Fleet Messenger reads holds worker keys and stays
 # controller-only.
