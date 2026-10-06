@@ -80,6 +80,14 @@ class NewRepoTests(unittest.TestCase):
         self.assertEqual(settings["verify_command"], project.DEFAULTS["verify_command"])
         self.assertIn(project.DEFAULTS["verify_command"], start.call_args.args[1])
 
+    def test_status_line_names_the_verify_command_publishing_will_run(self):
+        self.git.settings.return_value = dict(ESCALATED)
+        self.store.set_repo(self.tid, "o/r", created=False)
+        self.assertEqual(self.eng.verify_command(self.store.thread(self.tid)), "true")
+        self.store.set_repo(self.tid, "fleet/calc-ab12", created=True)
+        self.assertEqual(self.eng.verify_command(self.store.thread(self.tid)),
+                         project.DEFAULTS["verify_command"])
+
     def test_deleted_created_repo_fails_instead_of_relaunching(self):
         self.store.set_repo(self.tid, "fleet/calc-ab12", created=True)
         self.git.ensure_branch.side_effect = GiteaError(404, "not found")

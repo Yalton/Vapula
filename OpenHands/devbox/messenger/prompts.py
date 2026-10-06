@@ -69,7 +69,7 @@ Task from the owner:
 {instruction}
 {follow_ups}
 Break the task into as many small, ordered steps ("beads") as it needs. Do not split work
-arbitrarily. Each bead must be doable by a small coding model in one short session, must leave
+arbitrarily. Each bead must be doable by {builder} in one short session, must leave
 the project working, and must be checkable.
 Read the repository first with the read, glob and grep tools. You are only planning: do not
 change any project file, do not run commands or tests, and do not start on the work. This session
@@ -79,7 +79,10 @@ Never ask the owner a question.
 Write the plan to `{plan_file}` at the repository root as JSON, then finish:
 {{"beads": [{{"title": "short title", "description": "what to build and where",
   "acceptance": "what must be true or tested when it is done"}}]}}
-Add "tier": "local-small" to a bead only when it is a trivial, mechanical, single-file edit that
+{tier}"""
+
+# A frontier thread never acts on a bead's tier, so its planner is never offered one.
+SMALL_TIER_RULE = """Add "tier": "local-small" to a bead only when it is a trivial, mechanical, single-file edit that
 needs no design judgment (a config value, a typo, a doc line); a smaller model builds it. Leave the
 tier out of every other bead.
 """
@@ -104,14 +107,17 @@ Rules:
 """
 
 
-def planning_prompt(*, repo, instruction, follow_ups, existing_work):
+def planning_prompt(*, repo, instruction, follow_ups, existing_work, local=True):
+    """The planner's prompt; *local* when the thread's beads run on a Local (small) model."""
     from messenger import plan
     state = ("This repository already holds earlier work for this task; plan only what the newest "
              "messages ask for.\n" if existing_work else "")
     extra = ("\nLater messages from the owner (newest last):\n" + "\n".join(f"- {t}" for t in follow_ups) + "\n"
              if follow_ups else "")
     return PLANNING_PROMPT.format(repo=repo, state=state, instruction=instruction, follow_ups=extra,
-                                  plan_file=plan.PLAN_FILE)
+                                  plan_file=plan.PLAN_FILE,
+                                  builder="a small coding model" if local else "a fresh coding agent",
+                                  tier=SMALL_TIER_RULE if local else "")
 
 
 def bead_prompt(*, repo, task_line, bead, n, total, done_titles, verify_command, new_repo,

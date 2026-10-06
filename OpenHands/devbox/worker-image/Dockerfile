@@ -1,4 +1,4 @@
-# Fleet worker and verifier image: Python, Node, git, and the two agent CLIs the
+# Fleet worker and verifier image: Python, Node, Rust, git, and the two agent CLIs the
 # fleet runs directly. OpenCode serves the local and codex tiers
 # (fleet/opencode_worker.py, messenger/opencode_runtime.py); the Claude Code CLI
 # serves the claude tier (fleet/claude_worker.py), with the Serena and Playwright
@@ -24,6 +24,22 @@ RUN apt-get update \
         procps ripgrep unzip wget xz-utils \
     && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir uv==0.12.23 pytest==9.1.1
+# Rust, so a Rust task neither downloads a toolchain per attempt nor fails in
+# the offline verifier. The toolchain is read-only under /usr/local; CARGO_HOME
+# (crates, the registry index, `cargo install`) is set below to the checkout's
+# tool cache, which fleet/recovery.py excludes from Git, so the crates a
+# worker downloads reach the verifier and are never committed.
+ENV RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:$PATH
+RUN curl -fsSL -o /tmp/rustup-init \
+        https://static.rust-lang.org/rustup/archive/1.29.1/x86_64-unknown-linux-gnu/rustup-init \
+    && echo "dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71  /tmp/rustup-init" \
+        | sha256sum -c - \
+    && chmod +x /tmp/rustup-init \
+    && CARGO_HOME=/usr/local/cargo /tmp/rustup-init -y --no-modify-path --profile minimal \
+        --default-toolchain 1.99.0 --component clippy,rustfmt \
+    && rm /tmp/rustup-init \
+    && chmod -R a+rX /usr/local/rustup /usr/local/cargo
 # The opencode-ai package's postinstall fetches the platform binary, so
 # scripts must run.
 RUN npm install -g --no-audit --no-fund \
@@ -65,6 +81,7 @@ RUN groupadd --gid 10001 openhands \
 # Its provider points at Headroom on docker0.
 COPY opencode.json /etc/fleet/opencode.json
 ENV OPENCODE_CONFIG=/etc/fleet/opencode.json \
+    CARGO_HOME=/workspace/.fleet-cache/cargo \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 USER openhands

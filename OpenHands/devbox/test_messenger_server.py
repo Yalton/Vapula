@@ -357,6 +357,69 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.json("GET", f"/api/threads/{tid}")[1]["model"], "qwen3-coder:30b")
 
 
+    def test_thread_json_names_the_publishing_stage_and_verify_command(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        data = self.json("GET", f"/api/threads/{tid}")[1]
+        self.assertEqual((data["stage"], data["verify_command"]), ("", ""))
+        aid = self.store.new_attempt(tid, "b", "/w", "local")
+        self.store.update_attempt(aid, stage="launched")
+        self.engine.verify_command.return_value = "python3 -m pytest -q"
+        self.store.set_state(tid, "running")
+        data = self.json("GET", f"/api/threads/{tid}")[1]
+        self.assertEqual((data["stage"], data["verify_command"]), ("launched", ""))  # not publishing yet
+        self.engine.verify_command.assert_not_called()
+        self.store.set_state(tid, "publishing")
+        for _ in range(2):
+            data = self.json("GET", f"/api/threads/{tid}")[1]
+            self.assertEqual((data["stage"], data["verify_command"]), ("launched", "python3 -m pytest -q"))
+        self.engine.verify_command.assert_called_once()  # asked once per attempt, not per request
+        self.store.update_attempt(aid, stage="committed")
+        data = self.json("GET", f"/api/threads/{tid}")[1]
+        self.assertEqual((data["stage"], data["verify_command"]), ("committed", ""))
+
+    def test_an_unavailable_verify_command_never_fails_the_thread(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.store.update_attempt(self.store.new_attempt(tid, "b", "/w", "local"), stage="launched")
+        self.store.set_state(tid, "publishing")
+        self.engine.verify_command.side_effect = OSError("gitea unreachable")
+        with patch("sys.stderr"):
+            status, data = self.json("GET", f"/api/threads/{tid}")
+        self.assertEqual((status, data["stage"], data["verify_command"]), (200, "launched", ""))
+
+    def test_thread_json_links_the_repository_on_gitea(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.assertIsNone(self.json("GET", f"/api/threads/{tid}")[1]["repo_url"])  # no Gitea URL configured
+        app = server.App(self.cfg, self.store, self.engine, wake=self.wake, ui_dir=None,
+                         gitea_url="http://gitea.lan:3000/")
+        app.sessions = self.app.sessions
+        new = self.store.create_direct("local", "", "make a dating app")
+        self.store.set_repo(new, "fleet/kindling-dating-app", created=True)
+        self.store.set_state(new, "merged")
+        for thread, url in ((tid, "http://gitea.lan:3000/o/r"), (new, "http://gitea.lan:3000/fleet/kindling-dating-app")):
+            _, _, body = app.handle("GET", f"/api/threads/{thread}", {"Cookie": self.cookie}, b"")
+            self.assertEqual(json.loads(body)["repo_url"], url)
+        _, _, body = app.handle("GET", f"/api/threads/{new}", {"Cookie": self.cookie}, b"")
+        self.assertTrue(json.loads(body)["repo_created"])
+
+    def test_stream_sends_a_thread_frame_when_the_publishing_stage_moves(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        aid = self.store.new_attempt(tid, "b", "/w", "local")
+        self.store.update_attempt(aid, stage="launched")
+        self.store.set_state(tid, "publishing")
+        frames, ticks = [], iter(range(3))
+
+        def alive():
+            n = next(ticks)
+            if n == 1:
+                self.store.update_attempt(aid, stage="committed")
+            return n < 2
+
+        with patch.object(server.time, "sleep", lambda s: None):
+            self.app.stream(tid, 0, frames.append, alive)
+        stages = [f["thread"]["stage"] for f in frames if f and f["type"] == "thread"]
+        self.assertEqual(stages, ["launched", "committed"])
+
+
 class AlertTests(unittest.TestCase):
     """Controller alerts (fleet/view_registry) are shown and dismissed through the API."""
 

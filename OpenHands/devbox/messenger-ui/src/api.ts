@@ -16,6 +16,12 @@ export type Thread = {
   messages?: OwnerMessage[]; live_usage?: LiveUsage | null;
   /** The model the current attempt launched with; "" before the first launch. */
   model?: string;
+  /** How far the current attempt's publishing got: "launched" (checking), "committed", "pushed", "pr"; "" before a launch. */
+  stage?: string;
+  /** The command checking the work, while publishing has yet to commit it; "" otherwise or when unknown. */
+  verify_command?: string;
+  /** The repository's Gitea page; null when the server knows no Gitea URL or there is no repository yet. */
+  repo_url?: string | null;
 };
 /** The running worker's broker grant so far (frontier workers only). */
 export type LiveUsage = { provider: string | null; input_tokens: number; output_tokens: number; requests: number; denied: number; budget: number; active: number };

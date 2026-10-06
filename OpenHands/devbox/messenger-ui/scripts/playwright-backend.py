@@ -153,6 +153,10 @@ store.set_plan(stalled_beads, 0, [
     {"title": "Recovery UI", "description": "ui", "acceptance": "renders"},
 ], "codex")
 store.set_state(stalled_beads, "stalled", bead_seq=2)
+# A repository the fleet created, renamed when it landed; merged, so the engine leaves it alone.
+created = store.create_direct("local", "", "Seeded created repository")
+store.set_repo(created, "fleet/kindling-dating-app", created=True)
+store.set_state(created, "merged")
 # A job an API client submitted; stalled so the engine leaves it alone.
 api_job, _ = store.create_job("ancilla", "seeded-ref", "local", "yalt/agent-integration-lab", "Seeded API job")
 store.set_state(api_job, "stalled", "seeded api stall")
