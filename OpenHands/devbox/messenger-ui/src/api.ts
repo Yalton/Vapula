@@ -91,7 +91,7 @@ export const api = {
       settings: reply.settings, warnings: (reply.warnings ?? []).map((w) => w.message) })),
   // The server answers 204 with no body; call() reads that as {}.
   deleteAgent: (id: string) => call<Record<string, never>>(`/api/agents/${id}`, { method: "DELETE" }),
-  models: (provider: LocalProvider = "local") => call<ModelsReply>(`/api/models?provider=${provider}`),
+  models: (provider: LocalProvider | "claude" | "codex" = "local") => call<ModelsReply>(`/api/models?provider=${provider}`),
   uploadAvatar: (id: string, image: string) =>
     call<AvatarReply>(`/api/agents/${id}/avatar`, { method: "POST", body: JSON.stringify({ image }) }),
 };

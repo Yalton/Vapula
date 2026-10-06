@@ -1,5 +1,5 @@
 import { ChangeEvent, useEffect, useState } from "react";
-import { Archive, ArrowLeft, Plus, Trash2, Upload } from "lucide-react";
+import { Archive, ArrowDown, ArrowLeft, ArrowUp, GripVertical, Plus, Trash2, Upload } from "lucide-react";
 import { AgentSettings, ApiError, api, EngineSettings, FleetLimits, FleetSettings, isAuthLost, LocalProvider, ModelsReply } from "./api";
 import { AgentAvatar } from "./AgentIdentity";
 
@@ -87,6 +87,36 @@ function cropToAvatar(file: File): Promise<string> {
   });
 }
 
+type ModelProvider = "local" | "local-small" | "claude" | "codex";
+const OTHER = "__other__";
+
+/** A model select over one provider's list, ending in "Other…" for a typed id. */
+function ModelField({ id, title, textLabel, value, listing, error, onChange }: {
+  id: string; title: string; textLabel: string; value: string; listing: ModelsReply | undefined;
+  error: React.ReactNode; onChange: (value: string) => void }) {
+  const [forced, setForced] = useState(false);
+  const known = listing?.models ?? [];
+  // With no list (loading, failed, empty) the select holds just the current value.
+  const usable = known.length > 0;
+  const listed = known.some((m) => m.id === value);
+  const typing = usable && (forced || !listed);
+  const options = usable ? known : value ? [{ id: value, name: value }] : [];
+  return <div>
+    <label htmlFor={id} className={label}>{title}</label>
+    <select id={id} className={input} value={typing || (!usable && !value) ? OTHER : value}
+      onChange={(e) => {
+        if (e.target.value === OTHER) setForced(true); else { setForced(false); onChange(e.target.value); }
+      }}>
+      {options.map((m) => <option key={m.id} value={m.id}>{m.name === m.id ? m.id : `${m.name} (${m.id})`}</option>)}
+      <option value={OTHER}>Other…</option>
+    </select>
+    {(typing || (!usable && !value)) && <input aria-label={textLabel} className={input} value={value}
+      onChange={(e) => onChange(e.target.value)} />}
+    {listing?.error && <p className="mt-1 text-xs text-amber-300">{listing.error}</p>}
+    {error}
+  </div>;
+}
+
 function FieldMessage({ error, field, name }: { error: FieldError | null; field: string; name: string }) {
   if (!error || error.field !== field) return null;
   return <p className="mt-1 text-xs text-rose-300" role="alert" data-testid={`error-${name}`}>{error.message}</p>;
@@ -99,13 +129,14 @@ export function Settings({ onBack, onSaved, onAuthLost }:
   const [draft, setDraft] = useState<AgentSettings | null>(null);
   const [tab, setTab] = useState<"agents" | "fleet">("agents");
   // Each local engine's own server lists its models, fetched once per page.
-  const [models, setModels] = useState<Partial<Record<LocalProvider, ModelsReply>>>({});
+  const [models, setModels] = useState<Partial<Record<ModelProvider, ModelsReply>>>({});
   const [picture, setPicture] = useState("");
   const [error, setError] = useState<FieldError | null>(null);
   const [conflict, setConflict] = useState(false);
   const [notice, setNotice] = useState("");
   const [warnings, setWarnings] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const [dragging, setDragging] = useState<number | null>(null);
 
   const fail = (err: unknown) => {
     if (isAuthLost(err)) { onAuthLost(); return; }
@@ -124,11 +155,15 @@ export function Settings({ onBack, onSaved, onAuthLost }:
   useEffect(() => { load(null); }, []);
 
   const draftLocal: LocalProvider | null = draft && isLocal(draft.engine.provider) ? draft.engine.provider : null;
-  const listProvider: LocalProvider = draftLocal ?? "local";
+  const wanted: ModelProvider[] = !draft ? [] : draft.engine.runtime === "auto" ? ["claude", "codex"]
+    : ["local", "local-small", "claude", "codex"].includes(draft.engine.provider) ? [draft.engine.provider as ModelProvider] : [];
+  const wantedKey = wanted.join();
   useEffect(() => {
-    if (models[listProvider]) return;
-    api.models(listProvider).then((reply) => setModels((known) => ({ ...known, [listProvider]: reply }))).catch(() => {});
-  }, [listProvider]);
+    wanted.filter((provider) => !models[provider]).forEach((provider) => {
+      const keep = (reply: ModelsReply) => setModels((known) => ({ ...known, [provider]: reply }));
+      api.models(provider).then(keep).catch(() => keep({ models: [], error: "could not list models" }));
+    });
+  }, [wantedKey]);
 
   const begin = () => { setBusy(true); setError(null); setNotice(""); setWarnings([]); };
 
@@ -148,6 +183,20 @@ export function Settings({ onBack, onSaved, onAuthLost }:
       // A new agent's id is the server's; it is the active agent with this handle.
       const id = exists ? agent.id : reply.settings.agents.find((a) => !a.archived && a.handle === agent.handle)?.id ?? null;
       accept(reply, id, `Saved ${agent.name.trim()}`);
+    }).catch(fail).finally(() => setBusy(false));
+  };
+
+  // Reorder the active agents (archived ones keep their slots) and save at once.
+  const move = (from: number, to: number) => {
+    if (!settings || from === to) return;
+    const slots = settings.agents.flatMap((a, i) => (a.archived ? [] : [i]));
+    const order = settings.agents.filter((a) => !a.archived);
+    order.splice(to, 0, ...order.splice(from, 1));
+    const agents = [...settings.agents];
+    slots.forEach((slot, i) => { agents[slot] = order[i]; });
+    begin();
+    api.saveSettings({ ...settings, agents }).then((reply) => {
+      setSettings(reply.settings); setNotice("Saved agent order"); setWarnings(reply.warnings); onSaved();
     }).catch(fail).finally(() => setBusy(false));
   };
 
@@ -213,7 +262,6 @@ export function Settings({ onBack, onSaved, onAuthLost }:
   const active = settings.agents.filter((a) => !a.archived);
   // "Add agent" starts from OpenCode + local and the model the local agent runs today.
   const localModel = active.find((a) => a.engine.provider === "local")?.engine.model ?? DEFAULT_MODELS.local;
-  const listing = draftLocal ? models[draftLocal] : undefined;
   const archived = settings.agents.filter((a) => a.archived);
 
   return <main className="flex h-full min-h-0 flex-col overflow-y-auto bg-[#0c1221]">
@@ -236,7 +284,19 @@ export function Settings({ onBack, onSaved, onAuthLost }:
     {warnings.map((w, i) => <p key={`${i}:${w}`} data-testid="warning" className="px-5 pt-1 text-sm text-amber-300">{w}</p>)}
     {tab === "agents" ? <div className="grid grid-cols-1 gap-5 p-5 lg:grid-cols-[18rem_minmax(0,1fr)]">
       <section aria-label="Agent list" className="space-y-1.5">
-        {active.map(card)}
+        {active.map((agent, i) => <div key={agent.id} role="group" aria-label={agent.name} draggable={!busy}
+          onDragStart={(e) => { setDragging(i); e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", agent.id); }}
+          onDragOver={(e) => { if (dragging !== null) e.preventDefault(); }}
+          onDrop={(e) => { e.preventDefault(); if (dragging !== null) move(dragging, i); setDragging(null); }}
+          onDragEnd={() => setDragging(null)}
+          className={`flex items-center gap-1 ${dragging === i ? "opacity-50" : ""}`}>
+          <span aria-label="Drag to reorder" title="Drag to reorder" className="cursor-grab text-slate-500"><GripVertical size={16} /></span>
+          <div className="min-w-0 flex-1">{card(agent)}</div>
+          <button aria-label="Move up" title="Move up" disabled={busy || i === 0} onClick={() => move(i, i - 1)}
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 disabled:opacity-30"><ArrowUp size={15} /></button>
+          <button aria-label="Move down" title="Move down" disabled={busy || i === active.length - 1} onClick={() => move(i, i + 1)}
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 disabled:opacity-30"><ArrowDown size={15} /></button>
+        </div>)}
         <button onClick={() => select(blankAgent(localModel))} className={`${button} mt-2 w-full justify-center`}><Plus size={15} />Add agent</button>
         {archived.length > 0 && <details className="mt-4">
           <summary className="cursor-pointer px-3 text-xs font-semibold uppercase tracking-[.14em] text-slate-500">Archived ({archived.length})</summary>
@@ -275,22 +335,16 @@ export function Settings({ onBack, onSaved, onAuthLost }:
           </select>
           <FieldMessage error={error} field={at("engine")} name="engine" />
         </div>
-        {draft.engine.runtime === "auto" ? (["claude", "codex"] as const).map((provider) => <div key={provider}>
-          <label htmlFor={`agent-model-${provider}`} className={label}>{provider === "claude" ? "Claude model" : "Codex model"}</label>
-          <input id={`agent-model-${provider}`} className={input} value={draft.engine.models?.[provider] ?? ""}
-            onChange={(e) => update({ engine: { ...draft.engine, models: { claude: "", codex: "",
-              ...draft.engine.models, [provider]: e.target.value } } })} />
-          <FieldMessage error={error} field={at(`engine.models.${provider}`)} name={`model-${provider}`} />
-        </div>) : <div>
-          <label htmlFor="agent-model" className={label}>Model</label>
-          <input id="agent-model" className={input} value={draft.engine.model ?? ""}
-            list={draftLocal ? `models-${draftLocal}` : undefined}
-            onChange={(e) => update({ engine: { ...draft.engine, model: e.target.value } })} />
-          {draftLocal && <datalist id={`models-${draftLocal}`}>
-            {(listing?.models ?? []).map((model) => <option key={model.id} value={model.id} />)}</datalist>}
-          {draftLocal && listing?.error && <p className="mt-1 text-xs text-amber-300">{listing.error}</p>}
-          <FieldMessage error={error} field={at("engine.model")} name="model" />
-        </div>}
+        {draft.engine.runtime === "auto" ? (["claude", "codex"] as const).map((provider) =>
+          <ModelField key={provider} id={`agent-model-${provider}`} title={provider === "claude" ? "Claude model" : "Codex model"}
+            textLabel={`Custom model ID (${provider})`} value={draft.engine.models?.[provider] ?? ""} listing={models[provider]}
+            error={<FieldMessage error={error} field={at(`engine.models.${provider}`)} name={`model-${provider}`} />}
+            onChange={(value) => update({ engine: { ...draft.engine, models: { claude: "", codex: "",
+              ...draft.engine.models, [provider]: value } } })} />)
+        : <ModelField key={draft.engine.provider} id="agent-model" title="Model" textLabel="Custom model ID" value={draft.engine.model ?? ""}
+            listing={models[draft.engine.provider as ModelProvider]}
+            error={<FieldMessage error={error} field={at("engine.model")} name="model" />}
+            onChange={(value) => update({ engine: { ...draft.engine, model: value } })} />}
         <fieldset>
           <legend className={label}>Works on</legend>
           <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
