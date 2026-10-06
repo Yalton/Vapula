@@ -1552,7 +1552,15 @@ def intake_repo_beads(repos, token, budget, used):
                     print(f"  {repo} {claimed['id']}: no capacity for {tier}; handing the claim "
                           "back failed, it stays claimed by fleet", file=sys.stderr)
                 break
-            queue_repo_bead(repo, database, claimed, tier, index)
+            try:
+                queue_repo_bead(repo, database, claimed, tier, index)
+            except Exception as exc:  # noqa: BLE001 - hand the claim back, then stop
+                print(f"  {repo} {claimed['id']}: fleet queue write failed "
+                      f"({one_line(exc, token)})", file=sys.stderr)
+                if not server_beads.release(database, claimed["id"], "fleet queue write failed"):
+                    print(f"  {repo} {claimed['id']}: handing the claim back failed, "
+                          "it stays claimed by fleet", file=sys.stderr)
+                break
             taken += 1
     return taken
 

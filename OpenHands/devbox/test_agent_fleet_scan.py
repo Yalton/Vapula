@@ -3214,13 +3214,13 @@ class BeadIntakeTests(unittest.TestCase):
                "assignee": "fleet"}
 
     def intake(self, claims, *, settings=None, reachable=True, index=None, blocked=(),
-               budget=2, missing=()):
+               budget=2, missing=(), released=True, created=("fleet-9",)):
         with patch.object(scan, "project_settings", return_value=settings or self.SETTINGS), \
                 patch.object(scan.server_beads, "reachable", return_value=reachable), \
                 patch.object(scan.server_beads, "claim", side_effect=claims) as claim, \
-                patch.object(scan.server_beads, "release", return_value=True) as release, \
+                patch.object(scan.server_beads, "release", return_value=released) as release, \
                 patch.object(scan.beads, "index_by_external_ref", return_value=index or {}), \
-                patch.object(scan.beads, "create", return_value="fleet-9") as create, \
+                patch.object(scan.beads, "create", side_effect=list(created) * 10) as create, \
                 patch.object(scan.usage, "unavailable_tiers", return_value=list(blocked)), \
                 patch.object(scan, "tiers_without_agent", return_value=list(missing)), \
                 patch("builtins.print") as printed:
@@ -3316,6 +3316,30 @@ class BeadIntakeTests(unittest.TestCase):
         self.assertEqual(fields["bead_noted_attempts"], 0)
         self.assertEqual(fields["phase"], "queued")
         self.assertIn("bead_intake_at", fields)
+
+
+    def test_a_failed_release_is_reported_on_stderr(self):
+        count, _, _, create, printed = self.intake([self.CLAIMED, None], blocked=["tier:frontier"],
+                                                   released=False)
+        self.assertEqual(count, 0)
+        create.assert_not_called()
+        errors = " ".join(str(c.args) for c in printed.call_args_list
+                          if c.kwargs.get("file") is scan.sys.stderr)
+        self.assertIn("vap-1", errors)
+        self.assertIn("stays claimed by fleet", errors)
+
+    def test_a_queue_write_failure_hands_the_claim_back(self):
+        second = {**self.CLAIMED, "id": "vap-2"}
+        count, claim, release, _, printed = self.intake(
+            [self.CLAIMED, second, None], budget=3,
+            created=("fleet-9", RuntimeError("bd: locked")))
+        errors = " ".join(str(c.args) for c in printed.call_args_list
+                          if c.kwargs.get("file") is scan.sys.stderr)
+        self.assertEqual(count, 1)  # the first mirror still counts
+        self.assertEqual(claim.call_count, 2)  # stop: the queue is not taking writes
+        release.assert_called_once()
+        self.assertEqual(release.call_args.args, ("vap", "vap-2", "fleet queue write failed"))
+        self.assertIn("bd: locked", errors)
 
 
 class BeadIntakeDispatchTests(unittest.TestCase):

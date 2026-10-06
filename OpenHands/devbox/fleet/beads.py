@@ -177,8 +177,13 @@ def set_labels(bead_id, labels):
 
 
 def reopen_closed(bead_id):
-    """Return a closed bead to open (a repo bead the fleet works again)."""
+    """Return a closed bead to open and unclaimed (a repo bead the fleet works again).
+
+    `bd reopen` keeps the assignee the bead was closed with, and `bd ready
+    --claim` skips any bead that has one, so the claim is cleared too.
+    """
     run_json(["reopen", bead_id])
+    reopen(bead_id)
 
 
 def set_description(bead_id, body):
