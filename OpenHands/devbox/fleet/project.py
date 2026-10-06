@@ -8,6 +8,7 @@ configured for a state of the code it no longer has.
 from __future__ import annotations
 
 import json
+import re
 import tomllib
 
 CONFIG_PATH = ".fleet.json"
@@ -31,7 +32,28 @@ DEFAULTS = {
     # Claude and Codex tiers: vendor-reported tokens and wall-clock seconds.
     "broker_budget": 3_000_000,
     "broker_deadline_seconds": 7_200,
+    # Bead intake from the shared beads server (vap-y6j.6): {"database": "<prefix>"}
+    # opts the repo in; None leaves its beads to local run-beads sessions only.
+    "beads": None,
 }
+
+BEADS_DATABASE = re.compile(r"^[a-z][a-z0-9_-]*$")
+
+
+def beads_database(settings):
+    """The shared-server database this project's beads live in, or None."""
+    return (settings.get("beads") or {}).get("database")
+
+
+def _beads_enrollment(repo, declared):
+    if declared is None:
+        return None
+    database = declared.get("database") if isinstance(declared, dict) else None
+    if isinstance(database, str) and BEADS_DATABASE.fullmatch(database):
+        return {"database": database}
+    print(f"{repo}: {CONFIG_PATH} beads.database must match "
+          f"{BEADS_DATABASE.pattern}; bead intake is off")
+    return None
 
 
 def enrollment_problem(fetch) -> str | None:
@@ -110,4 +132,5 @@ def config(repo, fetch):
         value = merged[key]
         if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
             merged[key] = DEFAULTS[key]
+    merged["beads"] = _beads_enrollment(repo, merged["beads"])
     return merged

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -113,6 +114,43 @@ class BrokerBudgetTests(unittest.TestCase):
             settings = project.config("o/r", lambda path: json.dumps({"broker_budget": bad,
                                                                        "broker_deadline_seconds": bad}))
             self.assertEqual((settings["broker_budget"], settings["broker_deadline_seconds"]), (3_000_000, 7_200))
+
+
+class BeadsEnrollmentTests(unittest.TestCase):
+    def config(self, declared):
+        with patch("builtins.print") as printed:
+            result = project.config("o/r", lambda path: json.dumps(declared))
+        return result, printed
+
+    def test_a_valid_database_enrolls_the_repo(self):
+        result, printed = self.config({"beads": {"database": "vap"}})
+        self.assertEqual(result["beads"], {"database": "vap"})
+        self.assertEqual(project.beads_database(result), "vap")
+        printed.assert_not_called()
+
+    def test_no_beads_key_means_not_enrolled_and_no_warning(self):
+        result, printed = self.config({"tier": "local"})
+        self.assertIsNone(result["beads"])
+        self.assertIsNone(project.beads_database(result))
+        printed.assert_not_called()
+
+    def test_defaults_are_not_enrolled(self):
+        self.assertIsNone(project.beads_database(project.config("o/r", lambda path: None)))
+        self.assertIsNone(project.beads_database({"tier": "local"}))
+
+    def test_hyphen_underscore_and_digits_are_allowed(self):
+        result, _ = self.config({"beads": {"database": "my_repo-2"}})
+        self.assertEqual(project.beads_database(result), "my_repo-2")
+
+    def test_invalid_databases_are_ignored_with_a_warning(self):
+        for declared in ({"beads": {"database": "VAP"}}, {"beads": {"database": "9x"}},
+                         {"beads": {"database": "a b"}}, {"beads": {"database": ""}},
+                         {"beads": {"database": 3}}, {"beads": "vap"}, {"beads": {}},
+                         {"beads": {"database": "vap;drop"}}, {"beads": {"database": "-vap"}}):
+            with self.subTest(declared=declared):
+                result, printed = self.config(declared)
+                self.assertIsNone(result["beads"])
+                self.assertIn("beads.database", printed.call_args.args[0])
 
 
 if __name__ == "__main__":

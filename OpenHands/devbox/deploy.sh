@@ -51,6 +51,15 @@ case "$scan_timer_state" in
   *) echo "could not read agent-fleet-scan.timer state: ${scan_timer_state}" >&2; exit 1 ;;
 esac
 
+# Workstations share repo beads with the scanner through one Dolt server on
+# bd 1.3 (vap-y6j.6). An older bd here would talk to it with another schema.
+bd_version="$(ssh "$HOST" "\$HOME/.local/bin/bd --version")" || bd_version=""
+case "$bd_version" in
+  "bd version 1."[3-9]*|"bd version 1."[1-9][0-9]*|"bd version "[2-9]*) ;;
+  *) echo "devhost bd must be 1.3.0 or newer (found: ${bd_version:-none}); upgrade ~/.local/bin/bd first" >&2
+     exit 1 ;;
+esac
+
 echo "staging to ${HOST}"
 tar -C "$SRC" -cf - "${files[@]}" | ssh "$HOST" "cat > /tmp/fleet-deploy.tar"
 
@@ -187,6 +196,23 @@ ssh "$HOST" "unit=\$HOME/.config/systemd/user/fleet-view.service; \
   fi; \
   sudo rm -f ${DEST}/fleet/native_canvas.py ${DEST}/fleet/canvas_mirror.py \
     ${DEST}/fleet/view.py ${DEST}/fleet/view_events.py"
+
+# The shared beads server (vap-y6j.6). The firewall is installed and applied
+# first, so no fleet worker can reach SQL (3307) or the remotes API (50051).
+# The server itself starts only once an operator has created ~/beads-server
+# and installed dolt; until then the units are installed and left stopped.
+scp "$SRC/beads-firewall.sh" "$SRC/beads-backup.sh" "$SRC/beads-dolt.service" \
+  "$SRC/beads-backup.service" "$SRC/beads-backup.timer" "$HOST:/tmp/"
+beads_state="$(ssh "$HOST" "sudo install -m 0755 -o root -g root /tmp/beads-firewall.sh /usr/local/sbin/beads-firewall \
+  && sudo /usr/local/sbin/beads-firewall \
+  && install -m 0755 /tmp/beads-backup.sh \$HOME/.local/bin/beads-backup \
+  && install -m 0644 /tmp/beads-dolt.service /tmp/beads-backup.service /tmp/beads-backup.timer \$HOME/.config/systemd/user/ \
+  && rm -f /tmp/beads-firewall.sh /tmp/beads-backup.sh /tmp/beads-dolt.service /tmp/beads-backup.service /tmp/beads-backup.timer \
+  && systemctl --user daemon-reload \
+  && if [ -d \$HOME/beads-server ] && [ -x /usr/local/bin/dolt ]; then \
+       systemctl --user enable --now beads-dolt.service beads-backup.timer && echo 'beads-server: enabled'; \
+     else echo 'beads-server: ~/beads-server or dolt missing; not started'; fi")"
+echo "$beads_state"
 
 # The scanner and Messenger share one venv: OpenCode workers need httpx.
 # It must exist before the scan timer runs the scanner from it.

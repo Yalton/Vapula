@@ -1,0 +1,121 @@
+"""Helpers for fleet work that came from a repo bead rather than a Gitea issue.
+
+Pure functions only: naming, task text, tier choice and the worker's learned
+file. Server I/O lives in fleet/server_beads.py.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+from pathlib import Path
+
+LEARNED_FILE = ".fleet-learned.txt"
+MAX_LEARNED_LINES = 3
+MAX_LEARNED_CHARS = 300
+MAX_LEARNED_BYTES = 8192
+
+_ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+_BRANCH = re.compile(rf"bead/({_ID})")
+_BODY = re.compile(rf"Bead: ({_ID})[ \t]*(?:\n|$)")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def external_ref(repo, bead_id):
+    return f"bead-{repo}#{bead_id}"
+
+
+def branch_name(bead_id):
+    return f"bead/{bead_id}"
+
+
+def pr_body(bead_id):
+    # Only the id: a title quoting "#5" here would look like a link to issue 5.
+    return f"Bead: {bead_id}"
+
+
+def pull_bead_id(pull):
+    """The bead a controller-published pull request belongs to, or None."""
+    branch = _BRANCH.fullmatch((pull.get("head") or {}).get("ref") or "")
+    if not branch or ".." in branch.group(1):
+        return None
+    body = _BODY.match(pull.get("body") or "")
+    if body and body.group(1) != branch.group(1):
+        return None
+    return branch.group(1)
+
+
+def choose_tier(labels, ladder):
+    """A `tier:` label the ladder has, else size:l at the top, else the bottom."""
+    labels = list(labels or [])
+    for label in labels:
+        if label.startswith("tier:") and label.split(":", 1)[1] in ladder:
+            return label.split(":", 1)[1]
+    return ladder[-1] if "size:l" in labels else ladder[0]
+
+
+def render_task(bead):
+    """The bead as an issue body: description, then acceptance and design."""
+    parts = [(bead.get("description") or "").strip()]
+    for heading, key in (("Acceptance criteria", "acceptance_criteria"), ("Design notes", "design")):
+        text = (bead.get(key) or "").strip()
+        if text:
+            parts.append(f"## {heading}\n\n{text}")
+    return "\n\n".join(part for part in parts if part)
+
+
+def parse_learned(text):
+    lines = []
+    for raw in text.splitlines():
+        line = _CONTROL.sub("", raw).strip()
+        if line.startswith(("- ", "* ")):
+            line = line[2:].strip()
+        if not line or line.startswith("#") or len(line) > MAX_LEARNED_CHARS:
+            continue
+        lines.append(line)
+        if len(lines) == MAX_LEARNED_LINES:
+            break
+    return lines
+
+
+def read_learned(workspace):
+    """Up to three durable facts the worker left; the file is always removed,
+    so it is never committed. A bad file is ignored: memory never blocks work."""
+    path = Path(workspace) / LEARNED_FILE
+    text = ""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return []
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return []
+            text = handle.read(MAX_LEARNED_BYTES + 1)
+    except OSError:
+        return []
+    finally:
+        try:
+            path.unlink()  # a symlink is removed, never its target
+        except OSError:
+            pass
+    if len(text) > MAX_LEARNED_BYTES:
+        return []
+    return parse_learned(text)
+
+
+def learned_from_metadata(metadata):
+    raw = metadata.get("learned")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw) if raw else []
+        except ValueError:
+            return []
+    if not isinstance(raw, list):
+        return []
+    return parse_learned("\n".join(str(item) for item in raw))
+
+
+def memory_entries(bead_id, lines):
+    return [(f"fleet-{bead_id}-{n}", line) for n, line in enumerate(lines, 1)]

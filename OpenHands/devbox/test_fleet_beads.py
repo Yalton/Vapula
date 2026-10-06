@@ -123,6 +123,15 @@ class WriteTests(unittest.TestCase):
 
         self.assertEqual(claimed["id"], "fleet-xyz")
 
+    def test_reopen_closed_uses_bd_reopen(self):
+        beads.reopen_closed("fleet-abc")
+        self.assertEqual(self.calls[0], ["reopen", "fleet-abc"])
+        self.assertEqual(self.calls[1], ["unclaim", "fleet-abc", "--force"])
+
+    def test_set_description_replaces_the_body(self):
+        beads.set_description("fleet-abc", "new body")
+        self.assertEqual(self.calls[0], ["update", "fleet-abc", "-d", "new body"])
+
 
 class LabelTests(unittest.TestCase):
     def test_set_labels_replaces_rather_than_adds(self):
@@ -215,6 +224,21 @@ class RealBdReopenTests(unittest.TestCase):
             self.assertFalse(row.get("started_at"))
         # Another worker can take it again.
         self.assertEqual(beads.ready_claim(actor="next-worker")["id"], bead_id)
+
+    def test_reopen_closed_makes_a_closed_claimed_bead_claimable_again(self):
+        """A requeued mirror was closed while still assigned to the fleet.
+        `bd reopen` alone keeps that assignee, and `bd ready --claim` skips
+        any bead with one, so the mirror would never be dispatched again."""
+        bead_id = beads.create("Work", body="b", external_ref="bead-o/r#t-1", metadata={})
+        self.assertEqual(beads.ready_claim(actor="fleet")["id"], bead_id)
+        beads.run_json(["close", bead_id, "--force"])
+
+        beads.reopen_closed(bead_id)
+
+        row = self._show(bead_id)
+        self.assertEqual(row["status"], "open")
+        self.assertFalse(row.get("assignee"))
+        self.assertEqual(beads.ready_claim(actor="fleet")["id"], bead_id)
 
 
 if __name__ == "__main__":
