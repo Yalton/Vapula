@@ -130,7 +130,7 @@ class App:
         self.model_list = model_list or models.ModelList()
         self.frontier_models = frontier_models or models.FrontierModels()
         if hasattr(cfg, "model_label"):
-            cfg.model_label = self.frontier_models.label
+            cfg.model_label = lambda provider, model: self.frontier_models.label(provider, model)  # at call time
         self.avatars_dir = Path(avatars_dir) if avatars_dir else fleet_settings.avatars_dir()
         self.avatar_lock = threading.Lock()  # store, save and prune as one step
         self.live_usage = live_usage or capacity.LiveUsage()

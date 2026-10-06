@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -340,6 +341,28 @@ class ModelsAndContactsTests(SettingsApiCase):
         self.assertEqual(labels()["claude"], "Claude Code · claude · Opus 5.5 (latest)")
         self.assertEqual(labels()["frontier"], "Auto · frontier · Opus 5.5 (latest) / GPT-5.6 Terra")
 
+    def test_a_normally_built_app_labels_contacts_from_its_own_warmed_cache(self):
+        fake = lambda request, socket_path=None, timeout=10: {"models": [{"id": "claude-opus-5-5", "name": "Claude Opus 5.5"}]}
+        with patch.object(broker_client, "call", fake):
+            app = server.App(self.app.cfg, self.store, MagicMock(), wake=self.wake, ui_dir=None,
+                             settings_path=self.path, model_list=models.ModelList(fetch=self.fetch))
+            app.frontier_models.warm = lambda: None  # warm it by hand below, no background thread
+            app.frontier_models.claude()
+        _, headers, _ = app.handle("POST", "/login", {"Content-Type": "application/json"},
+                                   json.dumps({"password": "pw"}).encode())
+        sent = {"Content-Type": "application/json", "Cookie": headers["Set-Cookie"].split(";")[0]}
+        _, _, payload = app.handle("GET", "/api/contacts", sent, b"")
+        labels = {c["id"]: c["engine"] for c in json.loads(payload)}
+        self.assertEqual(labels["claude"], "Claude Code · claude · Opus 5.5 (latest)")
+
+    def test_labels_follow_the_app_when_its_models_cache_is_replaced(self):
+        self.app.frontier_models = models.FrontierModels(
+            fetch=lambda provider: [{"id": "claude-opus-5-5", "name": "Claude Opus 5.5"}])
+        self.app.frontier_models.warm = lambda: None
+        self.app.frontier_models.claude()
+        labels = {c["id"]: c["engine"] for c in self.call("GET", "/api/contacts")[1]}
+        self.assertEqual(labels["claude"], "Claude Code · claude · Opus 5.5 (latest)")
+
     def test_contacts_warm_the_cache_in_the_background(self):
         fetched = threading.Event()
         self.app.frontier_models = models.FrontierModels(
@@ -370,6 +393,56 @@ class ModelsAndContactsTests(SettingsApiCase):
             "POST", "/api/v1/jobs", {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"},
             json.dumps({"contact": "codex", "repo": "o/r", "instruction": "x"}).encode())
         self.assertEqual((status, json.loads(body)), (403, {"error": "Vector is archived"}))
+
+
+class FrontierModelsRaceTests(unittest.TestCase):
+    def test_concurrent_callers_share_one_broker_fetch(self):
+        inside, release, calls = threading.Event(), threading.Event(), []
+
+        def slow(provider):
+            calls.append(provider)
+            inside.set()
+            release.wait(5)
+            return [{"id": "claude-opus-5-5", "name": "Claude Opus 5.5"}]
+        frontier = models.FrontierModels(fetch=slow)
+        results = []
+        first = threading.Thread(target=lambda: results.append(frontier.claude()))
+        first.start()
+        self.assertTrue(inside.wait(5))
+        second = threading.Thread(target=lambda: results.append(frontier.claude()))
+        second.start()
+        frontier.warm()  # the warm-up thread joins the same wait
+        time.sleep(0.2)  # let the second caller reach the lock
+        release.set()
+        first.join(5)
+        second.join(5)
+        deadline = time.monotonic() + 5
+        while frontier._warming and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(calls, ["claude"])
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0], results[1])
+
+    def test_warm_uses_the_socket_current_when_it_was_called(self):
+        seen, started = [], []
+
+        def fake_call(request, socket_path=None, timeout=10):
+            seen.append(socket_path)
+            return {"models": []}
+
+        class Deferred:  # holds the thread so the socket can change before it runs
+            def __init__(self, target, daemon=None):
+                started.append(target)
+
+            def start(self):
+                pass
+        frontier = models.FrontierModels()
+        with patch.object(broker_client, "SOCKET", Path("/first.sock")), \
+                patch.object(broker_client, "call", fake_call), patch.object(models.threading, "Thread", Deferred):
+            frontier.warm()
+        with patch.object(broker_client, "SOCKET", Path("/second.sock")), patch.object(broker_client, "call", fake_call):
+            started[0]()
+        self.assertEqual(seen, [Path("/first.sock")])
 
 
 class ModelListTests(unittest.TestCase):

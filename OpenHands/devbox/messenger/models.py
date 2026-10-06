@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import threading
 import time
@@ -65,22 +66,32 @@ class FrontierModels:
     """
 
     def __init__(self, fetch=None, clock=time.monotonic):
-        if fetch is None:
-            from fleet import broker_client
-            fetch = broker_client.models
-        self._fetch, self._clock = fetch, clock
+        self._default_fetch = fetch is None
+        self._fetch, self._clock = fetch or self._broker_models, clock
         self._lock = threading.Lock()
+        self._fetching = threading.Lock()  # one broker fetch in flight; waiters re-check freshness
         self._good = None  # last good claude list
         self._until = 0.0  # when the cache (good or failed) is next due
         self._error = ""
         self._warming = False
 
+    @staticmethod
+    def _broker_models(provider, socket_path=None):
+        from fleet import broker_client
+        return broker_client.call({"op": "models", "provider": provider}, socket_path, timeout=15)["models"]
+
     def _stale(self):
         return self._clock() >= self._until
 
-    def _refresh(self):
+    def _refresh(self, fetch=None):
+        """Fetch if still due once the fetch lock is ours; whoever waited reuses the result."""
+        with self._fetching:
+            if self._stale():
+                self._fetch_now(fetch or self._fetch)
+
+    def _fetch_now(self, fetch):
         try:
-            found = [{"id": m["id"], "name": m.get("name") or m["id"]} for m in self._fetch("claude")]
+            found = [{"id": m["id"], "name": m.get("name") or m["id"]} for m in fetch("claude")]
         except Exception as exc:  # noqa: BLE001 - the page shows the error and a free-text field
             with self._lock:
                 self._error, self._until = f"could not list models: {str(exc)[:200]}", self._clock() + CLAUDE_FAILURE_TTL
@@ -120,9 +131,14 @@ class FrontierModels:
                 return
             self._warming = True
 
+        fetch = self._fetch
+        if self._default_fetch:  # a thread that outlives its caller must not read the socket later
+            from fleet import broker_client
+            fetch = functools.partial(self._broker_models, socket_path=broker_client.SOCKET)
+
         def run():
             try:
-                self._refresh()
+                self._refresh(fetch)
             finally:
                 with self._lock:
                     self._warming = False
