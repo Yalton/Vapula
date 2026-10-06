@@ -246,10 +246,12 @@ class DeleteTests(SettingsApiCase):
 
 
 class ModelsAndContactsTests(SettingsApiCase):
+    def entries(self):
+        return [{"id": m, "name": m} for m in self.listing]
+
     def test_models_come_from_the_local_endpoint(self):
         status, body = self.call("GET", "/api/models")
-        self.assertEqual((status, body), (200, {"models": ["qwen3-coder:30b", "nemotron-lightning:128k"],
-                                                "error": ""}))
+        self.assertEqual((status, body), (200, {"models": self.entries(), "error": ""}))
         self.assertEqual(self.fetches, ["http://172.17.0.1:8787/v1"])
 
     def test_models_come_from_each_local_providers_own_endpoint(self):
@@ -272,15 +274,78 @@ class ModelsAndContactsTests(SettingsApiCase):
         self.assertEqual(small["models"], [])
         self.assertIn("connection refused", small["error"])
         self.assertEqual(self.call("GET", "/api/models?provider=local")[1],
-                         {"models": ["qwen3-coder:30b", "nemotron-lightning:128k"], "error": ""})
+                         {"models": self.entries(), "error": ""})
 
     def test_any_other_provider_is_refused(self):
-        for query in ("provider=claude", "provider=frontier", "provider=local-big", "provider=LOCAL",
+        for query in ("provider=frontier", "provider=local-big", "provider=LOCAL",
                       "provider=local&provider=local-small"):
             with self.subTest(query=query):
                 self.assertEqual(self.call("GET", f"/api/models?{query}"),
-                                 (400, {"error": "provider must be local or local-small", "field": "provider"}))
+                                 (400, {"error": "provider must be local, local-small, claude or codex", "field": "provider"}))
         self.assertEqual(self.fetches, [])
+
+    def test_claude_models_come_from_the_broker_with_aliases_first_and_are_cached(self):
+        calls = []
+
+        def fetch(provider):
+            calls.append(provider)
+            return [{"id": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+                    {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"},
+                    {"id": "claude-haiku-4-5-20251001", "name": "Claude Haiku 4.5"}]
+        self.app.frontier_models = models.FrontierModels(fetch=fetch)
+        status, body = self.call("GET", "/api/models?provider=claude")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["error"], "")
+        self.assertEqual(body["models"][:3], [
+            {"id": "opus", "name": "Latest Opus (now Claude Opus 5.5)"},
+            {"id": "sonnet", "name": "Latest Sonnet (now Claude Sonnet 5.5)"},
+            {"id": "haiku", "name": "Latest Haiku (now Claude Haiku 4.5)"}])
+        self.assertEqual([m["id"] for m in body["models"][3:]],
+                         ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5-20251001"])
+        self.call("GET", "/api/models?provider=claude")
+        self.assertEqual(calls, ["claude"])
+
+    def test_a_broker_failure_is_an_error_reply_cached_briefly(self):
+        now, calls = [0.0], []
+
+        def fetch(provider):
+            calls.append(provider)
+            raise RuntimeError("broker unavailable")
+        self.app.frontier_models = models.FrontierModels(fetch=fetch, clock=lambda: now[0])
+        self.assertEqual(self.call("GET", "/api/models?provider=claude"),
+                         (200, {"models": [], "error": "could not list models: broker unavailable"}))
+        self.call("GET", "/api/models?provider=claude")
+        self.assertEqual(len(calls), 1)
+        now[0] = 31.0
+        self.call("GET", "/api/models?provider=claude")
+        self.assertEqual(len(calls), 2)
+
+    def test_codex_models_are_the_fixed_list(self):
+        self.assertEqual(self.call("GET", "/api/models?provider=codex"),
+                         (200, {"models": [{"id": "gpt-5.6-terra", "name": "GPT-5.6 Terra"}], "error": ""}))
+
+    def test_contact_labels_use_cached_display_names_and_never_wait_for_the_network(self):
+        calls = []
+
+        def fetch(provider):
+            calls.append(provider)
+            return [{"id": "claude-opus-5-5", "name": "Claude Opus 5.5"}]
+        self.app.frontier_models = models.FrontierModels(fetch=fetch)
+        self.app.cfg.model_label = self.app.frontier_models.label
+        self.app.frontier_models.warm = lambda: None  # no background thread here
+        labels = lambda: {c["id"]: c["engine"] for c in self.call("GET", "/api/contacts")[1]}
+        self.assertEqual(labels()["claude"], "Claude Code · claude · opus")  # cold cache: the raw id
+        self.assertEqual(calls, [])
+        self.call("GET", "/api/models?provider=claude")
+        self.assertEqual(labels()["claude"], "Claude Code · claude · Opus 5.5 (latest)")
+        self.assertEqual(labels()["frontier"], "Auto · frontier · Opus 5.5 (latest) / GPT-5.6 Terra")
+
+    def test_contacts_warm_the_cache_in_the_background(self):
+        fetched = threading.Event()
+        self.app.frontier_models = models.FrontierModels(
+            fetch=lambda provider: fetched.set() or [{"id": "claude-opus-5-5", "name": "Claude Opus 5.5"}])
+        self.call("GET", "/api/contacts")
+        self.assertTrue(fetched.wait(5))
 
     def test_contacts_carry_handle_avatar_url_and_engine(self):
         forge = self.call("GET", "/api/contacts")[1][0]
@@ -321,7 +386,7 @@ class ModelListTests(unittest.TestCase):
         failed = listing.get("http://h/v1")
         self.assertEqual(failed["models"], [])
         self.assertIn("connection refused", failed["error"])
-        self.assertEqual(listing.get("http://h/v1"), {"models": ["a"], "error": ""})
+        self.assertEqual(listing.get("http://h/v1"), {"models": [{"id": "a", "name": "a"}], "error": ""})
         now[0] = 59.0
         listing.get("http://h/v1")
         self.assertEqual(len(calls), 2)

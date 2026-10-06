@@ -6,15 +6,66 @@ into a container, so only the host controller can mint or revoke grants.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import socketserver
 from pathlib import Path
+from urllib.parse import urlsplit
 
+from broker.proxy import MODEL_PREFIXES, upstream_headers
 from fleet.subscription import redact
 
+MODELS_PATH = "/v1/models?limit=100"
+MODELS_TIMEOUT = 10
+MAX_LISTING = 1_000_000  # bytes; a model list is a few KB
 
-def handle(request, grants, credentials) -> dict:
+
+def list_models(provider, credentials, upstream) -> dict:
+    """The vendor's model list for *provider*, trimmed to what the proxy allows.
+
+    Only ids and display names leave here: never headers, tokens or the raw reply.
+    """
+    if provider != "claude":
+        return {"ok": False, "error": "models are only listed for claude"}
+    target = urlsplit(upstream or "")
+    if not target.hostname:
+        return {"ok": False, "error": "no upstream configured"}
+    connect = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+
+    def get():
+        headers, sent = upstream_headers(credentials, provider)
+        headers["anthropic-version"] = "2023-06-01"
+        connection = connect(target.hostname, target.port, timeout=MODELS_TIMEOUT)
+        try:
+            connection.request("GET", MODELS_PATH, headers=headers)
+            response = connection.getresponse()
+            return response.status, response.read(MAX_LISTING + 1), sent
+        finally:
+            connection.close()
+
+    status, body, sent = get()
+    if status == 401:
+        credentials.refresh(provider, stale_token=sent)
+        status, body, sent = get()
+    if status != 200:
+        return {"ok": False, "error": f"upstream returned {status}"}
+    if len(body) > MAX_LISTING:
+        return {"ok": False, "error": "model list reply too large"}
+    try:
+        items = json.loads(body).get("data")
+    except (ValueError, AttributeError):
+        items = None
+    if not isinstance(items, list):
+        return {"ok": False, "error": "no model list in the reply"}
+    models = [{"id": item["id"], "name": item["display_name"] if isinstance(item.get("display_name"), str)
+               and item["display_name"] else item["id"]}
+              for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)
+              and item["id"].startswith(MODEL_PREFIXES[provider])]
+    return {"ok": True, "models": models}
+
+
+def handle(request, grants, credentials, upstream=None) -> dict:
     if not isinstance(request, dict):
         return {"ok": False, "error": "request must be an object"}
     op = request.get("op")
@@ -33,6 +84,8 @@ def handle(request, grants, credentials) -> dict:
             return {"ok": True, "grants": grants.live()}
         if op == "status":
             return {"ok": True, "providers": credentials.status()}
+        if op == "models":
+            return list_models(request.get("provider"), credentials, upstream)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     except Exception as exc:  # noqa: BLE001 - every request gets a reply
@@ -40,7 +93,7 @@ def handle(request, grants, credentials) -> dict:
     return {"ok": False, "error": "unknown op"}
 
 
-def serve(path: Path, grants, credentials) -> socketserver.ThreadingUnixStreamServer:
+def serve(path: Path, grants, credentials, upstream=None) -> socketserver.ThreadingUnixStreamServer:
     path = Path(path)
 
     class Handler(socketserver.StreamRequestHandler):
@@ -51,7 +104,7 @@ def serve(path: Path, grants, credentials) -> socketserver.ThreadingUnixStreamSe
                 except ValueError:
                     reply = {"ok": False, "error": "invalid JSON"}
                 else:
-                    reply = handle(request, grants, credentials)
+                    reply = handle(request, grants, credentials, upstream)
                 self.wfile.write(json.dumps(reply).encode() + b"\n")
                 self.wfile.flush()
 

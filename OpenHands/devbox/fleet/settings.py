@@ -90,13 +90,19 @@ class Engine:
     def model_for(self, provider=None):
         return dict(self.models).get(provider, "") if self.runtime == "auto" else self.model
 
-    def summary(self):
-        """A short label such as "OpenCode · local · qwen3-coder:30b"."""
+    def summary(self, label=None):
+        """A short label such as "OpenCode · local · qwen3-coder:30b".
+
+        *label*(provider, model) may return a display name for a model, or
+        None for the raw id. It must not touch the network.
+        """
+        def shown(provider, model):
+            return (label(provider, model) if label else None) or model
         if self.runtime == "auto":
             models = dict(self.models)
-            model = " / ".join(models[name] for name in AUTO_PROVIDERS)
+            model = " / ".join(shown(name, models[name]) for name in AUTO_PROVIDERS)
         else:
-            model = self.model
+            model = shown(self.provider, self.model)
         return f"{RUNTIME_LABELS[self.runtime]} · {self.provider} · {model}"
 
     def to_json(self):

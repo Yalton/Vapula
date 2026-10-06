@@ -14,7 +14,7 @@ from fleet import view_registry
 from messenger.config import Contact
 
 
-def contact(agent) -> Contact:
+def contact(agent, label=None) -> Contact:
     """The Contact the engine, capacity and ticket code already understand, for one agent."""
     provider = agent.engine.provider
     if provider in fleet_settings.LOCAL_PROVIDERS:
@@ -25,12 +25,13 @@ def contact(agent) -> Contact:
     else:
         tier, pinned = "frontier", provider
     return Contact(agent.id, agent.name, tier, pinned, agent.modes, agent.handle, agent.avatar,
-                   agent.engine.summary(), agent.archived)
+                   agent.engine.summary(label), agent.archived)
 
 
 class LiveConfig:
-    def __init__(self, cfg, path=None, *, alert=view_registry.record_alert):
+    def __init__(self, cfg, path=None, *, alert=view_registry.record_alert, model_label=None):
         self._cfg, self._path, self._alert = cfg, path, alert
+        self.model_label = model_label  # (provider, model) -> display name or None; cache-only
         self._alerted = ""
 
     def __getattr__(self, name):
@@ -49,12 +50,12 @@ class LiveConfig:
 
     @property
     def contacts(self):
-        return tuple(contact(agent) for agent in self.settings().active())
+        return tuple(contact(agent, self.model_label) for agent in self.settings().active())
 
     @property
     def all_contacts(self):
         """Every agent, archived ones included: what the UI lists. Dispatch uses `contacts`."""
-        return tuple(contact(agent) for agent in self.settings().agents)
+        return tuple(contact(agent, self.model_label) for agent in self.settings().agents)
 
     @property
     def max_direct_workers(self):
@@ -63,7 +64,7 @@ class LiveConfig:
     def contact(self, contact_id):
         """Any agent, archived ones included, so their threads still open."""
         agent = self.settings().agent(contact_id)
-        return contact(agent) if agent is not None else None
+        return contact(agent, self.model_label) if agent is not None else None
 
     def usage_threshold(self):
         return float(self.settings().fleet.usage_threshold)

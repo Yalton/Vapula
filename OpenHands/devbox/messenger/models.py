@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.request
+
+# Codex's list is fixed: no endpoint lists what a ChatGPT-plan login may use. Extend here.
+CODEX_MODELS = [{"id": "gpt-5.6-terra", "name": "GPT-5.6 Terra"}]
+CLAUDE_ALIASES = ("opus", "sonnet", "haiku")  # the claude CLI turns these into a full id
+CLAUDE_TTL, CLAUDE_FAILURE_TTL = 300.0, 30.0
 
 MAX_LISTING = 1_000_000  # bytes; a model list is a few KB, anything bigger is a bad endpoint
 
@@ -35,10 +41,105 @@ class ModelList:
     def get(self, endpoint):
         cached = self._cache.get(endpoint)
         if cached and self._clock() - cached[0] < self._ttl:
-            return {"models": cached[1], "error": ""}
+            return {"models": [{"id": n, "name": n} for n in cached[1]], "error": ""}
         try:
             names = list(self._fetch(endpoint))
         except Exception as exc:  # noqa: BLE001 - the page shows the error and a free-text field
             return {"models": [], "error": f"could not list models: {str(exc)[:200]}"}
         self._cache[endpoint] = (self._clock(), names)
-        return {"models": names, "error": ""}
+        return {"models": [{"id": n, "name": n} for n in names], "error": ""}
+
+
+def short_name(name):
+    """"Claude Opus 5.5" -> "Opus 5.5", for the contact labels."""
+    return name.removeprefix("Claude ") or name
+
+
+class FrontierModels:
+    """The claude and codex model lists, and the display names behind the contact labels.
+
+    Claude's list comes from the broker (fetch), cached for CLAUDE_TTL and a
+    failure for CLAUDE_FAILURE_TTL. label() only ever reads the cache (the
+    last good list, however old), so building /api/contacts never waits on
+    the network; warm() refreshes it on a background thread.
+    """
+
+    def __init__(self, fetch=None, clock=time.monotonic):
+        if fetch is None:
+            from fleet import broker_client
+            fetch = broker_client.models
+        self._fetch, self._clock = fetch, clock
+        self._lock = threading.Lock()
+        self._good = None  # last good claude list
+        self._until = 0.0  # when the cache (good or failed) is next due
+        self._error = ""
+        self._warming = False
+
+    def _stale(self):
+        return self._clock() >= self._until
+
+    def _refresh(self):
+        try:
+            found = [{"id": m["id"], "name": m.get("name") or m["id"]} for m in self._fetch("claude")]
+        except Exception as exc:  # noqa: BLE001 - the page shows the error and a free-text field
+            with self._lock:
+                self._error, self._until = f"could not list models: {str(exc)[:200]}", self._clock() + CLAUDE_FAILURE_TTL
+            return
+        with self._lock:
+            self._good, self._error, self._until = found, "", self._clock() + CLAUDE_TTL
+
+    def claude(self):
+        """{"models": [...], "error": ""}: the aliases whose family exists, then the broker's models."""
+        if self._stale():
+            self._refresh()
+        with self._lock:
+            good, error = self._good, self._error
+        if error:  # a failure is reported even when an older list is still known; that list stays usable
+            return {"models": self._with_aliases(good) if good else [], "error": error}
+        return {"models": self._with_aliases(good or []), "error": ""}
+
+    @staticmethod
+    def _family(good, alias):
+        return next((m for m in good if m["id"].startswith(f"claude-{alias}-")), None)
+
+    def _with_aliases(self, good):
+        aliases = []
+        for alias in CLAUDE_ALIASES:
+            found = self._family(good, alias)
+            if found:
+                aliases.append({"id": alias, "name": f"Latest {alias.capitalize()} (now {found['name']})"})
+        return aliases + list(good)
+
+    def codex(self):
+        return {"models": [dict(m) for m in CODEX_MODELS], "error": ""}
+
+    def warm(self):
+        """Refresh the claude list in the background if it is due; never blocks the caller."""
+        with self._lock:
+            if self._warming or not self._stale():
+                return
+            self._warming = True
+
+        def run():
+            try:
+                self._refresh()
+            finally:
+                with self._lock:
+                    self._warming = False
+        threading.Thread(target=run, daemon=True).start()
+
+    def label(self, provider, model):
+        """A short display name for *model* from the cache, or None when it is not known."""
+        if provider == "codex":
+            return next((m["name"] for m in CODEX_MODELS if m["id"] == model), None)
+        if provider != "claude":
+            return None
+        with self._lock:
+            good = self._good
+        if not good:
+            return None
+        if model in CLAUDE_ALIASES:
+            found = self._family(good, model)
+            return f"{short_name(found['name'])} (latest)" if found else None
+        found = next((m for m in good if m["id"] == model), None)
+        return short_name(found["name"]) if found else None

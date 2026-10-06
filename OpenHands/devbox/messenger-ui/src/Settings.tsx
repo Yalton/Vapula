@@ -287,7 +287,7 @@ export function Settings({ onBack, onSaved, onAuthLost }:
             list={draftLocal ? `models-${draftLocal}` : undefined}
             onChange={(e) => update({ engine: { ...draft.engine, model: e.target.value } })} />
           {draftLocal && <datalist id={`models-${draftLocal}`}>
-            {(listing?.models ?? []).map((model) => <option key={model} value={model} />)}</datalist>}
+            {(listing?.models ?? []).map((model) => <option key={model.id} value={model.id} />)}</datalist>}
           {draftLocal && listing?.error && <p className="mt-1 text-xs text-amber-300">{listing.error}</p>}
           <FieldMessage error={error} field={at("engine.model")} name="model" />
         </div>}

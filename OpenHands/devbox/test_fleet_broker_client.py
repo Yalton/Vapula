@@ -52,6 +52,12 @@ class ClientTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "invalid worker name"):
             broker_client.register("bad", "claude", 10, 60)
 
+    def test_models_round_trip_and_refusal(self):
+        with patch.object(admin, "list_models", lambda p, c, u: {"ok": True, "models": [{"id": "a", "name": "A"}]}):
+            self.assertEqual(broker_client.models(), [{"id": "a", "name": "A"}])
+        with self.assertRaisesRegex(RuntimeError, "only listed for claude"):
+            broker_client.models("codex")
+
     def test_missing_socket_is_broker_unavailable(self):
         with patch.object(broker_client, "SOCKET", Path(self.tempdir.name) / "missing.sock"):
             with self.assertRaises(broker_client.BrokerUnavailable):

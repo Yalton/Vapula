@@ -40,7 +40,8 @@ export type FleetLimits = {
 };
 /** The settings document; its version rides inside and is also sent at the top level of a save. */
 export type FleetSettings = { version: number; agents: AgentSettings[]; fleet: FleetLimits };
-export type ModelsReply = { models: string[]; error: string };
+export type ModelOption = { id: string; name: string };
+export type ModelsReply = { models: ModelOption[]; error: string };
 export type AvatarReply = { avatar: string; version: number };
 
 /** A refused request: *field* names the bad value (400), *version* is the file's current one (409). */

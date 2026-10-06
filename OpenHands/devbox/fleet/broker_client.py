@@ -65,6 +65,11 @@ def status() -> dict:
     return call({"op": "status"}, timeout=STATUS_TIMEOUT)["providers"]
 
 
+def models(provider: str = "claude", timeout: float = 15) -> list[dict]:
+    """The provider's models as [{"id", "name"}], listed by the broker with its own credentials."""
+    return call({"op": "models", "provider": provider}, timeout=timeout)["models"]
+
+
 def worker_env(provider: str, token: str) -> dict[str, str]:
     """The only credential-related environment a Claude Code worker receives.
 

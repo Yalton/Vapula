@@ -64,6 +64,18 @@ class ContactTests(unittest.TestCase):
                          ("Forge", "forge", "local-3f9a1c0b2d4e.webp", ("direct", "tickets"), False))
         self.assertEqual(local.engine, "OpenCode · local · nemotron-lightning:128k")
 
+    def test_labels_use_display_names_where_known_and_raw_ids_otherwise(self):
+        settings = fleet_settings.validate(sample())
+
+        def label(provider, model):
+            return {("claude", "opus"): "Opus 5.5 (latest)", ("codex", "gpt-5.6-terra"): "GPT-5.6 Terra"}.get((provider, model))
+        got = {a.id: agents.contact(a, label) for a in settings.agents}
+        self.assertEqual(got["claude"].engine, "Claude Code · claude · Opus 5.5 (latest)")
+        self.assertEqual(got["frontier"].engine, "Auto · frontier · Opus 5.5 (latest) / GPT-5.6 Terra")
+        self.assertEqual(got["local"].engine, "OpenCode · local · nemotron-lightning:128k")
+        self.assertEqual(agents.contact(settings.agent("claude"), lambda p, m: None).engine,
+                         "Claude Code · claude · opus")
+
     def test_a_small_engine_agent_is_its_own_local_tier(self):
         settings = fleet_settings.validate(with_pip())
         pip = agents.contact(settings.agent("pip"))

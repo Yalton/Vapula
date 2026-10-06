@@ -74,7 +74,7 @@ def request_limit(method, path):
 
 
 # The claude CLI turns these aliases into a full model id before the broker sees the request.
-CLAUDE_ALIASES = ("opus", "sonnet", "haiku")
+CLAUDE_ALIASES = models.CLAUDE_ALIASES
 
 
 def model_warnings(settings):
@@ -122,11 +122,15 @@ def _after(query):
 
 class App:
     def __init__(self, cfg, store, engine, *, wake, ui_dir, can_write=lambda repo: True, live_usage=None,
-                 gitea_url="", settings_path=None, model_list=None, avatars_dir=None):
+                 gitea_url="", settings_path=None, model_list=None, avatars_dir=None,
+                 frontier_models=None):
         self.cfg, self.store, self.engine, self.wake = cfg, store, engine, wake
         self.gitea_url = gitea_url
         self.settings_path = settings_path  # None: fleet_settings.default_path()
         self.model_list = model_list or models.ModelList()
+        self.frontier_models = frontier_models or models.FrontierModels()
+        if hasattr(cfg, "model_label"):
+            cfg.model_label = self.frontier_models.label
         self.avatars_dir = Path(avatars_dir) if avatars_dir else fleet_settings.avatars_dir()
         self.avatar_lock = threading.Lock()  # store, save and prune as one step
         self.live_usage = live_usage or capacity.LiveUsage()
@@ -234,6 +238,7 @@ class App:
             "Set-Cookie": f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/"})
 
     def _contacts(self, payload=None, query=None):
+        self.frontier_models.warm()  # labels read the cache only; this fills it for the next call
         return self._json(200, [{"id": c.id, "name": c.name, "tier": c.tier, "provider": c.provider,
                                  "modes": list(c.modes), "handle": c.handle or c.id,
                                  "avatar": f"/avatars/{c.avatar}" if c.avatar else "",
@@ -424,10 +429,18 @@ class App:
                      "X-Content-Type-Options": "nosniff"}, data
 
     def _models(self, payload=None, query=None):
-        """The models one local engine's server lists: ?provider=local (the default) or local-small."""
+        """The models for ?provider=local (the default), local-small, claude or codex.
+
+        Always {"models": [{"id", "name"}], "error": str}.
+        """
         values = (query or {}).get("provider") or ["local"]
-        if len(values) != 1 or values[0] not in fleet_settings.LOCAL_PROVIDERS:
-            return self._json(400, {"error": "provider must be local or local-small", "field": "provider"})
+        if len(values) != 1 or values[0] not in (*fleet_settings.LOCAL_PROVIDERS, "claude", "codex"):
+            return self._json(400, {"error": "provider must be local, local-small, claude or codex",
+                                    "field": "provider"})
+        if values[0] == "claude":
+            return self._json(200, self.frontier_models.claude())
+        if values[0] == "codex":
+            return self._json(200, self.frontier_models.codex())
         fleet = fleet_settings.current(self.settings_path).fleet
         return self._json(200, self.model_list.get(fleet.endpoint(values[0])))
 

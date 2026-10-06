@@ -81,8 +81,8 @@ test("the small engine fills in the small model and lists its own server's model
     const provider = new URL(route.request().url()).searchParams.get("provider") ?? "";
     asked.push(provider);
     return route.fulfill({ json: provider === "local-small"
-      ? { models: ["nemotron-lightning:128k", "tiny:1b"], error: "" }
-      : { models: ["qwen3.6-35b-a3b"], error: "" } });
+      ? { models: [{ id: "nemotron-lightning:128k", name: "nemotron-lightning:128k" }, { id: "tiny:1b", name: "tiny:1b" }], error: "" }
+      : { models: [{ id: "qwen3.6-35b-a3b", name: "qwen3.6-35b-a3b" }], error: "" } });
   });
   await editAnvil(page);
   await page.getByLabel("Engine").selectOption("opencode/local-small");

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import http.server
 import socket
 import stat
 import sys
@@ -90,6 +91,107 @@ class AdminTests(unittest.TestCase):
             client.sendall(b'{"op": "status"}\n')
             reply = json.loads(client.makefile().readline())
         self.assertTrue(reply["ok"])
+
+
+TOKEN = "sk-ant-oat01-SECRETTOKEN"
+LISTING = {"data": [
+    {"id": "claude-fable-5-1", "display_name": "Claude Fable 5.1", "type": "model"},
+    {"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "created_at": "x"},
+    {"id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5"},
+    {"id": "claude-haiku-4-5-20251001"},
+    {"id": "gpt-5.6-terra", "display_name": "GPT"},
+]}
+
+
+class ModelsCredentials(FakeCredentials):
+    def __init__(self):
+        super().__init__()
+        self.refreshed = []
+
+    def headers(self, provider):
+        return {"Authorization": f"Bearer {TOKEN if not self.refreshed else 'fresh'}"}
+
+    def refresh(self, provider, stale_token=None):
+        self.refreshed.append(stale_token)
+
+
+class ModelsOpTests(unittest.TestCase):
+    def setUp(self):
+        test = self
+        self.seen, self.statuses, self.reply = [], [200], LISTING
+
+        class Upstream(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                test.seen.append((self.path, dict(self.headers)))
+                status = test.statuses.pop(0) if len(test.statuses) > 1 else test.statuses[0]
+                payload = json.dumps(test.reply if status == 200 else
+                                     {"error": f"bad Bearer {TOKEN}"}).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        self.url = f"http://127.0.0.1:{upstream.server_address[1]}"
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.table = grants.GrantTable(Path(self.tempdir.name))
+        self.creds = ModelsCredentials()
+
+    def models(self, provider="claude", upstream=None, creds=None):
+        return admin.handle({"op": "models", "provider": provider}, self.table, creds or self.creds,
+                            upstream or self.url)
+
+    def test_lists_allowed_claude_models_in_order_with_injected_credentials(self):
+        reply = self.models()
+        self.assertEqual(reply, {"ok": True, "models": [
+            {"id": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+            {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"},
+            {"id": "claude-haiku-4-5-20251001", "name": "claude-haiku-4-5-20251001"}]})
+        path, headers = self.seen[0]
+        self.assertEqual(path, "/v1/models?limit=100")
+        self.assertEqual(headers["Authorization"], f"Bearer {TOKEN}")
+        self.assertEqual(headers["anthropic-version"], "2023-06-01")
+        self.assertEqual(headers["anthropic-beta"], "oauth-2025-04-20")
+        self.assertNotIn(TOKEN, json.dumps(reply))
+
+    def test_only_claude_is_listed(self):
+        for provider in ("codex", "frontier", None):
+            self.assertEqual(self.models(provider)["ok"], False)
+        self.assertEqual(self.seen, [])
+
+    def test_a_401_refreshes_once_and_retries(self):
+        self.statuses = [401, 200]
+        self.assertTrue(self.models()["ok"])
+        self.assertEqual(self.creds.refreshed, [TOKEN])
+        self.assertEqual(self.seen[1][1]["Authorization"], "Bearer fresh")
+
+    def test_an_upstream_error_never_carries_the_token(self):
+        self.statuses = [500]
+        reply = self.models()
+        self.assertEqual(reply, {"ok": False, "error": "upstream returned 500"})
+        self.statuses = [401]
+        self.assertEqual(self.models(creds=ModelsCredentials())["ok"], False)
+        self.assertNotIn(TOKEN, json.dumps(reply))
+
+    def test_an_unreachable_upstream_is_a_redacted_error(self):
+        reply = self.models(upstream="http://127.0.0.1:1")
+        self.assertFalse(reply["ok"])
+        self.assertNotIn(TOKEN, json.dumps(reply))
+
+    def test_a_malformed_listing_is_an_error(self):
+        self.reply = {"nope": 1}
+        self.assertEqual(self.models(), {"ok": False, "error": "no model list in the reply"})
+
+    def test_a_missing_upstream_is_an_error(self):
+        self.assertEqual(admin.handle({"op": "models", "provider": "claude"}, self.table, self.creds),
+                         {"ok": False, "error": "no upstream configured"})
 
 
 if __name__ == "__main__":

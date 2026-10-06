@@ -88,6 +88,31 @@ def _allowed_response_header(name: str) -> bool:
     return lowered in ALLOWED_RESPONSE_HEADERS or lowered.startswith(ALLOWED_RESPONSE_PREFIXES)
 
 
+def upstream_headers(credentials, provider: str, request_headers=()) -> tuple[dict[str, str], str]:
+    """(headers for the vendor, the access token they carry).
+
+    Shared by the worker proxy and the admin "models" op, so credential
+    injection has one implementation. The token is remembered by the caller so
+    a 401 refreshes only if no one else already has.
+    """
+    headers = {k: v for k, v in request_headers if _allowed_request_header(k)}
+    injected = credentials.headers(provider)
+    sent_token = injected.get("Authorization", "").removeprefix("Bearer ")
+    # Credential headers injected here always win: a worker-supplied
+    # header of the same name (in any case) can never coexist with,
+    # let alone override, the real one.
+    injected_lower = {k.lower() for k in injected}
+    headers = {k: v for k, v in headers.items() if k.lower() not in injected_lower}
+    headers.update(injected)
+    if provider == "claude":
+        beta = next((k for k in headers if k.lower() == "anthropic-beta"), None)
+        if beta is None:
+            headers["anthropic-beta"] = OAUTH_BETA
+        elif OAUTH_BETA not in headers[beta]:
+            headers[beta] = f"{headers[beta]},{OAUTH_BETA}"
+    return headers, sent_token
+
+
 def make_handler(grants, credentials, upstream: str, log=print):
     target = urlsplit(upstream)
 
@@ -110,22 +135,7 @@ def make_handler(grants, credentials, upstream: str, log=print):
                             "status": status, "reason": reason}))
 
         def _upstream_headers(self, provider: str) -> dict[str, str]:
-            headers = {k: v for k, v in self.headers.items() if _allowed_request_header(k)}
-            injected = credentials.headers(provider)
-            # Remembered so a 401 refreshes only if no one else already has.
-            self._sent_token = injected.get("Authorization", "").removeprefix("Bearer ")
-            # Credential headers injected here always win: a worker-supplied
-            # header of the same name (in any case) can never coexist with,
-            # let alone override, the real one.
-            injected_lower = {k.lower() for k in injected}
-            headers = {k: v for k, v in headers.items() if k.lower() not in injected_lower}
-            headers.update(injected)
-            if provider == "claude":
-                beta = next((k for k in headers if k.lower() == "anthropic-beta"), None)
-                if beta is None:
-                    headers["anthropic-beta"] = OAUTH_BETA
-                elif OAUTH_BETA not in headers[beta]:
-                    headers[beta] = f"{headers[beta]},{OAUTH_BETA}"
+            headers, self._sent_token = upstream_headers(credentials, provider, self.headers.items())
             return headers
 
         def _send_upstream(self, provider: str, body: bytes, target_path: str):

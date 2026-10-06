@@ -21,7 +21,7 @@ def main() -> None:
         directory.chmod(0o700)
     grants = GrantTable(home / "usage")
     credentials = CredentialStore(home / "credentials")
-    control = admin.serve(home / "admin.sock", grants, credentials)
+    control = admin.serve(home / "admin.sock", grants, credentials, upstream)
     threading.Thread(target=control.serve_forever, daemon=True).start()
     server = proxy.serve((host, int(port)), proxy.make_handler(grants, credentials, upstream,
                                                               log=lambda line: print(line, flush=True)))
