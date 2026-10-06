@@ -1,0 +1,113 @@
+"""Tests for bead-sourced work helpers."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+from fleet import bead_work
+
+LADDER = ["local-small", "local", "frontier"]
+
+
+class NamingTests(unittest.TestCase):
+    def test_refs_branches_and_bodies(self):
+        self.assertEqual(bead_work.external_ref("o/r", "vap-y6j.6"), "bead-o/r#vap-y6j.6")
+        self.assertEqual(bead_work.branch_name("vap-y6j.6"), "bead/vap-y6j.6")
+        self.assertEqual(bead_work.pr_body("vap-y6j.6"), "Bead: vap-y6j.6")
+
+    def test_a_bead_pull_is_recognised_by_branch_and_body(self):
+        pull = {"head": {"ref": "bead/vap-1a.2"}, "body": "Bead: vap-1a.2"}
+        self.assertEqual(bead_work.pull_bead_id(pull), "vap-1a.2")
+
+    def test_a_branch_alone_is_enough(self):
+        self.assertEqual(bead_work.pull_bead_id({"head": {"ref": "bead/vap-1"}, "body": ""}), "vap-1")
+
+    def test_disagreeing_branch_and_body_belong_to_no_bead(self):
+        pull = {"head": {"ref": "bead/vap-1"}, "body": "Bead: vap-2"}
+        self.assertIsNone(bead_work.pull_bead_id(pull))
+
+    def test_issue_and_direct_pulls_are_not_bead_pulls(self):
+        for ref in ("fix/issue-5", "direct/abc", "bead/", "bead/../x", ""):
+            with self.subTest(ref=ref):
+                self.assertIsNone(bead_work.pull_bead_id({"head": {"ref": ref}, "body": "Bead: x"}))
+
+
+class TierTests(unittest.TestCase):
+    def test_a_tier_label_in_the_ladder_wins(self):
+        self.assertEqual(bead_work.choose_tier(["size:l", "tier:local"], LADDER), "local")
+
+    def test_a_tier_label_outside_the_ladder_is_ignored(self):
+        self.assertEqual(bead_work.choose_tier(["tier:local-small"], ["local", "frontier"]), "local")
+        self.assertEqual(bead_work.choose_tier(["tier:claude", "size:l"], LADDER), "frontier")
+
+    def test_size_l_starts_at_the_top(self):
+        self.assertEqual(bead_work.choose_tier(["size:l"], LADDER), "frontier")
+
+    def test_otherwise_the_bottom(self):
+        self.assertEqual(bead_work.choose_tier(None, LADDER), "local-small")
+        self.assertEqual(bead_work.choose_tier(["area:ui"], ["local", "frontier"]), "local")
+
+
+class TaskTextTests(unittest.TestCase):
+    def test_description_acceptance_and_design_are_rendered_in_order(self):
+        text = bead_work.render_task({"description": "Do X.", "acceptance_criteria": "X works.",
+                                      "design": "Use Y."})
+        self.assertEqual(text, "Do X.\n\n## Acceptance criteria\n\nX works.\n\n## Design notes\n\nUse Y.")
+
+    def test_empty_fields_add_no_heading(self):
+        self.assertEqual(bead_work.render_task({"description": "Do X.", "design": "  "}), "Do X.")
+        self.assertEqual(bead_work.render_task({}), "")
+
+
+class LearnedFileTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / bead_work.LEARNED_FILE
+
+    def test_lines_are_cleaned_bounded_and_the_file_removed(self):
+        self.path.write_text("## Learned\n- Tests run from OpenHands/devhost\n\n* bd is at ~/.local/bin\x07\n"
+                             "third\nfourth is dropped\n")
+        self.assertEqual(bead_work.read_learned(self.temp.name),
+                         ["Tests run from OpenHands/devhost", "bd is at ~/.local/bin", "third"])
+        self.assertFalse(self.path.exists())
+
+    def test_overlong_lines_are_dropped_not_truncated(self):
+        self.path.write_text("x" * 301 + "\nshort\n")
+        self.assertEqual(bead_work.read_learned(self.temp.name), ["short"])
+
+    def test_a_symlink_is_never_followed_and_is_removed(self):
+        target = Path(self.temp.name) / "secret"
+        target.write_text("host secret\n")
+        os.symlink(target, self.path)
+        self.assertEqual(bead_work.read_learned(self.temp.name), [])
+        self.assertFalse(self.path.is_symlink())
+        self.assertTrue(target.exists())
+
+    def test_a_huge_file_yields_nothing_and_is_removed(self):
+        self.path.write_text("a\n" * 10_000)
+        self.assertEqual(bead_work.read_learned(self.temp.name), [])
+        self.assertFalse(self.path.exists())
+
+    def test_no_file_is_no_lines(self):
+        self.assertEqual(bead_work.read_learned(self.temp.name), [])
+
+    def test_metadata_round_trip_and_memory_keys(self):
+        stored = {"learned": json.dumps(["a", "b"])}
+        self.assertEqual(bead_work.learned_from_metadata(stored), ["a", "b"])
+        self.assertEqual(bead_work.learned_from_metadata({"learned": ""}), [])
+        self.assertEqual(bead_work.learned_from_metadata({"learned": "not json"}), [])
+        self.assertEqual(bead_work.learned_from_metadata({}), [])
+        self.assertEqual(bead_work.memory_entries("vap-1", ["a", "b"]),
+                         [("fleet-vap-1-1", "a"), ("fleet-vap-1-2", "b")])
+
+
+if __name__ == "__main__":
+    unittest.main()
