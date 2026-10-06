@@ -35,6 +35,11 @@ class Verification:
     detail: str
 
 
+# Tool caches the worker image keeps inside the checkout (CARGO_HOME lives
+# here), so downloaded dependencies reach the offline verifier. Every prepared
+# checkout excludes it from Git: it is never committed, whatever the
+# repository's own .gitignore says.
+TOOL_CACHE = ".fleet-cache"
 VERIFY_TIMEOUT_SECONDS = int(os.environ.get("FLEET_VERIFY_TIMEOUT", "300"))
 _ZERO_UNITTESTS = re.compile(r"\bRan\s+0\s+tests?\b")
 
@@ -269,6 +274,8 @@ def prepare(workdir: str | Path, clean_url: str, branch: str, *, token: str,
     if source and not source.startswith("origin/") and not all(char in "0123456789abcdef" for char in source.lower()):
         source_ref = f"origin/{source}"
     _git(workspace, "checkout", "-B", branch, source_ref)
+    with (workspace / ".git" / "info" / "exclude").open("a") as exclude:
+        exclude.write(f"\n/{TOOL_CACHE}/\n")
     # This is a fresh controller-owned checkout.  Do not repeat this after a
     # worker has created files it owns; the controller may not chmod those.
     isolation.make_worker_writable(workspace)

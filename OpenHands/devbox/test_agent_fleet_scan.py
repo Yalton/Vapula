@@ -955,6 +955,7 @@ class EscalationTests(unittest.TestCase):
                     "metadata": {"repo": "o/r", "issue": 1, key: 2}}
             with self.subTest(tier=tier):
                 with patch.object(scan.beads, "set_labels") as set_labels, \
+                        patch.object(scan.beads, "set_metadata"), \
                         patch.object(scan, "gitea") as gitea, patch("builtins.print"):
                     scan.escalate(bead, {"ladder": ladder}, "token")
                 set_labels.assert_called_once_with("fleet-1", labels)
@@ -1005,6 +1006,27 @@ class EscalationTests(unittest.TestCase):
 
         set_labels.assert_called_once_with("fleet-1", ["tier:frontier", scan.STUCK_LABEL])
         self.assertTrue(any("comments" in c.args[0] for c in gitea.call_args_list))
+
+    def test_stuck_at_the_top_records_a_terminal_phase_and_why(self):
+        bead = {"id": "fleet-1", "labels": ["tier:frontier"],
+                "metadata": {"repo": "o/r", "issue": 1, "attempts_frontier": 2,
+                             "phase": scan.PHASE_RETRY_PENDING}}
+        with patch.object(scan.beads, "set_labels"), \
+                patch.object(scan.beads, "set_metadata") as metadata, \
+                patch.object(scan, "gitea"), patch("builtins.print"):
+            scan.escalate(bead, {"ladder": self.LADDER}, "token")
+        fields = metadata.call_args.kwargs
+        self.assertEqual(fields["phase"], scan.PHASE_STUCK)
+        self.assertIn("tier `frontier`, the top of the ladder", fields["stuck_reason"])
+
+    def test_escalating_to_the_next_tier_leaves_the_phase_alone(self):
+        bead = {"id": "fleet-1", "labels": ["tier:local"],
+                "metadata": {"repo": "o/r", "issue": 1, "attempts_local": 2}}
+        with patch.object(scan.beads, "set_labels"), \
+                patch.object(scan.beads, "set_metadata") as metadata, \
+                patch.object(scan, "gitea"), patch("builtins.print"):
+            scan.escalate(bead, {"ladder": self.LADDER}, "token")
+        metadata.assert_not_called()
 
     def test_one_failure_does_not_escalate(self):
         bead = {"id": "fleet-1", "labels": ["tier:local"],
@@ -1615,6 +1637,7 @@ class StuckBeadTests(unittest.TestCase):
                 "metadata": {"repo": "o/r", "issue": 1, "attempts_frontier": 2}}
 
         with patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata"), \
                 patch.object(scan, "gitea"):
             scan.escalate(bead, {"ladder": ["local", "frontier"]}, "token")
 
@@ -1780,6 +1803,19 @@ class UnchangedWorkerRetryTests(unittest.TestCase):
             bead["metadata"].update(terminal_retry_for="worker-12", attempts_local=1)
             self.assertTrue(scan.requeue_unchanged_normal_worker(bead, "token"))
             self.assertEqual(metadata.call_count, 1)
+
+    def test_a_retry_that_exhausts_the_top_tier_ends_stuck_not_retry_pending(self):
+        bead = {**self._bead(attempts_frontier=1), "labels": ["tier:frontier"]}
+        with patch.object(scan.beads, "set_metadata") as metadata, \
+             patch.object(scan.beads, "set_labels") as labels, \
+             patch.object(scan.beads, "reopen") as reopen, \
+             patch.object(scan, "gitea"), patch("builtins.print"), \
+             patch.object(scan, "project_settings", return_value={"ladder": ["local", "local-coder"]}):
+            self.assertTrue(scan.requeue_unchanged_normal_worker(bead, "token"))
+        labels.assert_called_once_with("fleet-unchanged", ["tier:frontier", scan.STUCK_LABEL])
+        phases = [c.kwargs["phase"] for c in metadata.call_args_list if "phase" in c.kwargs]
+        self.assertEqual(phases, [scan.PHASE_RETRY_PENDING, scan.PHASE_STUCK])
+        reopen.assert_called_once_with("fleet-unchanged")
 
     def test_terminal_unchanged_checkout_uses_durable_requeue_path(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2932,6 +2968,25 @@ class EnrollmentPreflightTests(unittest.TestCase):
         self.assertEqual(metadata.call_count, 2)
         self.assertEqual(metadata.call_args.kwargs["phase"], scan.PHASE_STUCK)
         labels.assert_called_once_with("fleet-2", [scan.STUCK_LABEL])
+
+    def test_stall_notice_for_a_stuck_phase_asks_for_a_human(self):
+        bead = {"id": "fleet-1", "metadata": {
+            "phase": scan.PHASE_STUCK,
+            "stuck_reason": "failed 2 times at tier `frontier`, the top of the ladder"}}
+        with patch.object(scan, "gitea", side_effect=[[], {"id": 9}]) as api, \
+             patch.object(scan.beads, "set_metadata"):
+            scan.project_stall_notice("o/r", 5, bead, "token")
+        body = api.call_args.args[3]["body"]
+        self.assertIn("the top of the ladder", body)
+        self.assertNotIn("bounded repair", body)
+        self.assertIn("needs a human", body)
+
+    def test_stall_notice_without_a_stuck_phase_keeps_the_repair_promise(self):
+        bead = {"id": "fleet-1", "metadata": {"phase": "worker-failed"}}
+        with patch.object(scan, "gitea", side_effect=[[], {"id": 9}]) as api, \
+             patch.object(scan.beads, "set_metadata"):
+            scan.project_stall_notice("o/r", 5, bead, "token")
+        self.assertIn("bounded repair", api.call_args.args[3]["body"])
 
     def test_recovered_stall_notice_updates_in_place(self):
         bead = {"id": "fleet-1", "metadata": {"health_comment_id": 7}}

@@ -188,6 +188,18 @@ class PromptTests(unittest.TestCase):
                        "no design judgment"):
             self.assertIn(needle, text)
 
+    def test_frontier_planning_prompt_offers_no_tier(self):
+        local = prompts.planning_prompt(repo="fleet/x", instruction="Make a calculator", follow_ups=[],
+                                        existing_work=False)
+        frontier = prompts.planning_prompt(repo="fleet/x", instruction="Make a calculator", follow_ups=[],
+                                           existing_work=False, local=False)
+        self.assertNotIn("local-small", frontier)
+        self.assertNotIn("small coding model", frontier)
+        self.assertIn("small coding model", local)
+        for needle in (plan.PLAN_FILE, "as many small", "acceptance", "Never ask", "cannot edit project files"):
+            self.assertIn(needle, frontier)
+        self.assertTrue(frontier.endswith('"acceptance": "what must be true or tested when it is done"}]}\n'))
+
     def test_bead_prompt(self):
         text = prompts.bead_prompt(repo="fleet/x", task_line="Make a calculator", bead=bead(2), n=2, total=3,
                                    done_titles=["Step 1"], verify_command="python -m unittest discover -s tests -v",

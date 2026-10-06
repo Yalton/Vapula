@@ -561,6 +561,10 @@ def escalate(bead, settings, token):
         # Keep the tier it died at: "stuck" alone loses the one fact that
         # explains why, and a re-read would treat it as an untried local issue.
         beads.set_labels(bead["id"], [f"tier:{tier}", STUCK_LABEL])
+        # The caller has already written retry-pending; leaving it would read as
+        # a retry the controller will run, not the human hand-off this is.
+        reason = f"failed {attempts} times at tier `{tier}`, the top of the ladder"
+        set_phase(bead, PHASE_STUCK, stuck_reason=reason)
         report_work(bead, f"Failed {attempts} times at tier `{tier}`, the top of the "
                           f"ladder. Stopping and leaving this for a human.", token, give_up=True)
         print(f"  {work_name(metadata)}: stuck at the top of the ladder")
@@ -1721,9 +1725,14 @@ def project_stall_notice(repo, number, bead, token):
     first_seen = metadata.get("quiescence_first_seen")
     since = (f"\nFirst detected: {datetime.fromtimestamp(float(first_seen), timezone.utc).isoformat()}"
              if first_seen else "")
+    phase = metadata.get("phase")
     action = ("Do not restart this ticket until its tool processes are proven "
               "drained or fenced; inspect the retained candidate before release."
-              if metadata.get("phase") == PHASE_QUIESCENCE_BLOCKED else
+              if phase == PHASE_QUIESCENCE_BLOCKED else
+              # Every path that sets the stuck phase has stopped for good.
+              f"This needs a human: the controller will not retry it. Fix the cause, "
+              f"then remove the `{STUCK_LABEL}` label from the bead to resume."
+              if phase == PHASE_STUCK else
               "Controller will attempt bounded repair; intervene if that repair is exhausted.")
     body = (f"{marker}\nFleet status: **stalled** — {reason}.{since}\n"
             f"Required action: {action}")

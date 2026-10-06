@@ -488,10 +488,10 @@ class SettingsEngineTests(unittest.TestCase):
         self.assertEqual(start.call_args.args[2], "local-small")
         self.assertEqual(start.call_args.kwargs["engine"], SMALL_ENGINE)
 
-    def test_both_local_tiers_plan_into_beads(self):
+    def test_every_direct_contact_plans_into_beads(self):
         eng = engine.Engine(self.store, SMALL_CFG, self.git, self.cap, workspace_root=self.root, token="T",
                             beads=True)
-        for contact, beaded in (("pip", True), ("local", True), ("claude", False)):
+        for contact, beaded in (("pip", True), ("local", True), ("claude", True)):
             with self.subTest(contact=contact):
                 self.assertEqual(eng.beaded(self.store.thread(self.store.create_direct(contact, "o/r", "x"))), beaded)
 

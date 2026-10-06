@@ -137,6 +137,7 @@ class App:
         self.ui_dir = Path(ui_dir) if ui_dir else None
         self.can_write = can_write
         self.sessions = set()
+        self.verify_commands = {}  # attempt id -> its verify command, for the publishing status line
         self.login_lock = threading.Lock()  # one scrypt check at a time
 
     # -- helpers
@@ -503,8 +504,31 @@ class App:
             if self.store.plan(row["id"], series)]
         attempt = self.store.current_attempt(row["id"]) if row.get("kind") != "ticket" else None
         data["model"] = attempt["model"] if attempt else ""
+        data["stage"] = attempt["stage"] if attempt else ""
+        data["verify_command"] = self._verify_command(row, attempt)
+        repo = row.get("repo") or ""
+        data["repo_url"] = f"{self.gitea_url.rstrip('/')}/{repo}" if repo and self.gitea_url else None
         data["live_usage"] = self._live_usage(row)
         return data
+
+    def _verify_command(self, row, attempt):
+        """The command checking the work while publishing has yet to commit it, else "".
+
+        Asked once per attempt (it reads the repository's settings from Gitea);
+        the status line only words itself more vaguely when it is unavailable.
+        """
+        if row.get("state") != "publishing" or not attempt or attempt["stage"] != "launched":
+            return ""
+        if attempt["id"] not in self.verify_commands:
+            try:
+                command = self.engine.verify_command(row)
+            except Exception as exc:  # noqa: BLE001 - the status line must never fail the thread
+                print(f"messenger: verify command unavailable ({type(exc).__name__})", file=sys.stderr)
+                return ""
+            if len(self.verify_commands) >= 64:
+                self.verify_commands.clear()
+            self.verify_commands[attempt["id"]] = command if isinstance(command, str) else ""
+        return self.verify_commands[attempt["id"]]
 
     def _live_usage(self, row):
         """The running worker's broker usage so far; None when idle or the broker is unreachable."""

@@ -390,6 +390,10 @@ class Store:
         sets = ", ".join(f"{k} = ?" for k in fields)
         with closing(self._connect()) as db, db:
             db.execute(f"UPDATE attempts SET {sets} WHERE id = ?", (*fields.values(), attempt_id))
+            if "stage" in fields:  # a version bump tells streaming clients how far publishing got
+                v = self._bump(db)
+                db.execute("UPDATE threads SET version = ? WHERE id = (SELECT thread_id FROM attempts"
+                           " WHERE id = ?)", (v, attempt_id))
 
     def live_containers(self):
         return {r["container"] for r in self._rows(
