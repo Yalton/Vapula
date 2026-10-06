@@ -132,14 +132,21 @@ class AvatarRouteTests(unittest.TestCase):
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 self.port = probe.getsockname()[1]
-            threading.Thread(target=server.serve, args=(self.app, "127.0.0.1", self.port), daemon=True).start()
+            started = []
+            thread = threading.Thread(target=server.serve, args=(self.app, "127.0.0.1", self.port),
+                                      kwargs={"on_ready": started.append}, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join, 5)
+            self.addCleanup(lambda: started and (started[0].shutdown(), started[0].server_close()))
         port = self.port
+        conn = None
         for _ in range(50):
             try:
                 conn = socket.create_connection(("127.0.0.1", port), timeout=3)
                 break
             except OSError:
                 time.sleep(0.1)
+        self.assertIsNotNone(conn, f"could not connect to the test server on port {port}")
         with conn:
             lines = [f"POST {path} HTTP/1.1", f"Host: 127.0.0.1:{port}", f"Content-Length: {length}",
                      *[f"{k}: {v}" for k, v in headers.items()], "", ""]
@@ -166,7 +173,7 @@ class AvatarRouteTests(unittest.TestCase):
 
     def test_a_precheck_that_fails_is_a_500_not_a_dropped_connection(self):
         with patch.object(self.app, "precheck", side_effect=RuntimeError("boom")):
-            line = self.request("/api/agents/local/avatar", {"Content-Type": "application/json"}, length=10)
+            line = self.request("/api/agents/local/avatar", {"Content-Type": "application/json"}, length=10, send=10)
         self.assertIn(" 500 ", line)
 
     def test_a_png_fallback_above_the_64_kb_body_cap_is_accepted_up_to_512_kb(self):

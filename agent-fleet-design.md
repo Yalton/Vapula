@@ -128,7 +128,10 @@ room (`fleet/usage.py`). `local-small` is opt-in. A ticket gets it only when
 the owner labels it `tier:local-small`, when its repository's `.fleet.json`
 says `"tier": "local-small"`, or when a worker files a trivial, single-file
 discovery with `"tier": "local-small"` (discoveries default to `frontier`).
-Messenger's planner sets no tier. Unlabelled tickets start at `local`.
+Messenger's planner sets no tier. Unlabelled tickets start at the repository's
+`.fleet.json` tier, which defaults to `local`. If no active agent takes
+`local-small` tickets, a `local-small` discovery is filed as `local`, since
+nothing would claim it and escalation needs failed attempts.
 A tier label added after the scanner first synced the ticket is adopted only
 while the bead has no `attempts_*` counters; after any attempt escalation owns
 the tier and the label is ignored.

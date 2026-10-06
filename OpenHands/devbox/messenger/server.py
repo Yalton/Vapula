@@ -698,7 +698,7 @@ def _user_text(event):
                    if isinstance(part, dict) else "" for part in content).strip()
 
 
-def serve(app, host, port):
+def serve(app, host, port, on_ready=None):
     class Handler(BaseHTTPRequestHandler):
         def _respond(self, method):
             url = urlsplit(self.path)
@@ -790,4 +790,7 @@ def serve(app, host, port):
         def log_message(self, fmt, *args):
             pass  # requests carry cookies; keep them out of the journal
 
-    ThreadingHTTPServer((host, port), Handler).serve_forever()
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    if on_ready:
+        on_ready(httpd)  # lets a caller shut the server down
+    httpd.serve_forever()

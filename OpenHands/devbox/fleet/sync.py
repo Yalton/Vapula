@@ -73,8 +73,8 @@ def sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
             # A bead nobody has attempted cannot have been escalated, so a
             # differing label added late is adopted until its first attempt.
             desired_tier = declared or _canonical_bead_tier(known)
-            # Only an idle bead qualifies: a first run in flight has no attempt
-            # counter yet either.
+            # Only an idle bead qualifies. on_launch increments attempts_*
+            # before the worker starts, so the only gap is claim to launch.
             relabel = declared and declared != _canonical_bead_tier(known) \
                 and not _has_attempts(known) and known.get("status") == "open" \
                 and not known.get("assignee")

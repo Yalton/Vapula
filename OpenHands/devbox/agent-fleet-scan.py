@@ -253,6 +253,10 @@ def ingest_discoveries(workspace, repo, token):
         tier = row.get("tier", "frontier")
         if not title or len(title) > 120 or not isinstance(body, str) or len(body) > 4000 or tier not in project.TIERS:
             raise RuntimeError(f"invalid {DISCOVERIES_FILE}: invalid entry")
+        if tier == "local-small" and FLEET_SETTINGS is not None and FLEET_SETTINGS.ticket_agent("local-small") is None:
+            # No agent claims local-small tickets and escalation needs failed
+            # attempts, so the issue would be parked and block the review PR.
+            tier = "local"
         normalized.append({"title": title, "body": body.strip(), "tier": tier})
     labels = {label.get("name"): label.get("id") for label in (gitea(f"/repos/{repo}/labels?limit=100", token) or [])}
     existing = []

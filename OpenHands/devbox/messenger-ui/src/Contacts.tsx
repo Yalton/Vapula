@@ -1,5 +1,5 @@
 import { ReactNode, useEffect, useState } from "react";
-import { Archive, Settings as SettingsIcon } from "lucide-react";
+import { Archive, ChevronRight, Settings as SettingsIcon } from "lucide-react";
 import { Contact } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 
@@ -32,9 +32,10 @@ export function Contacts({ contacts, selected, onSelect, alerts, onSettings }:
     <div className="space-y-1.5">
       {contacts.filter((c) => !c.archived).map(row)}
     </div>
-    {archived.length > 0 && <details className="mt-4" open={archiveOpen} onToggle={(e) => setArchiveOpen(e.currentTarget.open)}>
+    {archived.length > 0 && <details className="group mt-4" open={archiveOpen} onToggle={(e) => setArchiveOpen(e.currentTarget.open)}>
       <summary aria-label={`Archived (${archived.length})`} title={`Archived (${archived.length})`}
         className="flex cursor-pointer items-center gap-1.5 truncate px-3 text-[11px] font-semibold uppercase tracking-[.16em] text-slate-500 max-lg:justify-center max-lg:px-0">
+        <ChevronRight size={14} aria-hidden="true" className="shrink-0 transition-transform group-open:rotate-90" />
         <Archive size={14} aria-hidden="true" className="lg:hidden" />
         <span className="max-lg:hidden">Archived ({archived.length})</span>
         <span className="lg:hidden">{archived.length}</span></summary>

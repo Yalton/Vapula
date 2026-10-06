@@ -111,6 +111,26 @@ class DiscoveryIntakeTests(unittest.TestCase):
                 self.assertEqual(scan.ingest_discoveries(tmp, "acme/game", "token"), [{"number": 42}])
             self.assertEqual(gitea.call_args_list[2].args[3]["labels"], [1, 3])
 
+    def _small_discovery(self, ticket_agent):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, scan.DISCOVERIES_FILE).write_text(json.dumps(
+                [{"title": "Fix a typo in the README", "body": "One word", "tier": "local-small"}]))
+            labels = [{"name": "agent", "id": 1}, {"name": "tier:local", "id": 4},
+                      {"name": "tier:local-small", "id": 3}]
+            settings = MagicMock()
+            settings.ticket_agent.return_value = ticket_agent
+            with patch.object(scan, "FLEET_SETTINGS", settings), \
+                    patch.object(scan, "gitea", side_effect=[labels, [], {"number": 42}]) as gitea:
+                scan.ingest_discoveries(tmp, "acme/game", "token")
+            return gitea.call_args_list[2].args[3]["labels"]
+
+    def test_local_small_discovery_is_filed_as_local_when_no_agent_takes_local_small(self):
+        # Nothing would ever claim it, and escalation needs failed attempts.
+        self.assertEqual(self._small_discovery(None), [1, 4])
+
+    def test_local_small_discovery_keeps_its_tier_when_an_agent_takes_it(self):
+        self.assertEqual(self._small_discovery(MagicMock(id="pip")), [1, 3])
+
     def test_discovery_tier_outside_the_ladder_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, scan.DISCOVERIES_FILE).write_text(json.dumps([{"title": "Fix it", "tier": "claude"}]))

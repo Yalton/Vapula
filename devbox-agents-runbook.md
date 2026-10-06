@@ -202,7 +202,8 @@ out-of-scope discovery as `local-small`. Messenger's planner sets no tier: every
 bead of a direct task runs on that thread's agent. Two failures on a tier escalate to
 the next (`local-small`, then `local`, then `frontier`), and failing at the top
 marks the ticket `agent-stuck`. While no active agent takes local-small tickets
-(Pip archived), `tier:local-small` tickets stay unclaimed.
+(for example if Pip is archived), `tier:local-small` tickets stay unclaimed, and a worker's
+`local-small` discovery is filed as `tier:local` instead.
 
 A `tier:*` label added to an issue after its bead was synced takes effect only
 while the bead has no attempts at any tier; once a worker has run it, the bead's
