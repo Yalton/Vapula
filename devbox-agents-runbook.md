@@ -196,8 +196,10 @@ login.
 
 A bead carries `tier:local-small`, `tier:local` or `tier:frontier`. Frontier
 resolves at launch to whichever subscription has more room (`fleet/usage.py`).
-`tier:local-small` is opt-in: the owner adds the label, or a repository's
-`.fleet.json` sets `"tier": "local-small"`. Two failures on a tier escalate to
+`tier:local-small` is opt-in: the owner adds the label, a repository's
+`.fleet.json` sets `"tier": "local-small"`, or a worker files a trivial
+out-of-scope discovery as `local-small`. Messenger's planner sets no tier: every
+bead of a direct task runs on that thread's agent. Two failures on a tier escalate to
 the next (`local-small`, then `local`, then `frontier`), and failing at the top
 marks the ticket `agent-stuck`. While no active agent takes local-small tickets
 (Pip archived), `tier:local-small` tickets stay unclaimed.

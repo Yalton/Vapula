@@ -251,7 +251,7 @@ def ingest_discoveries(workspace, repo, token):
             raise RuntimeError(f"invalid {DISCOVERIES_FILE}: invalid entry")
         title, body = row["title"].strip(), row.get("body", "")
         tier = row.get("tier", "frontier")
-        if not title or len(title) > 120 or not isinstance(body, str) or len(body) > 4000 or tier not in {"local", "frontier"}:
+        if not title or len(title) > 120 or not isinstance(body, str) or len(body) > 4000 or tier not in project.TIERS:
             raise RuntimeError(f"invalid {DISCOVERIES_FILE}: invalid entry")
         normalized.append({"title": title, "body": body.strip(), "tier": tier})
     labels = {label.get("name"): label.get("id") for label in (gitea(f"/repos/{repo}/labels?limit=100", token) or [])}
@@ -2420,6 +2420,7 @@ the exact blocker and finish instead of consuming the iteration budget.
    All tests must pass. Fix and re-run until they do.
 7. Do not commit, push, open a PR, or use credentials. Report the exact test command/result and your changes; the controller handles publication.
 8. For an out-of-scope finding, write `.fleet-discoveries.json` in `{workdir}` as a JSON list with `title`, `body`, and optional `tier`. The controller creates the remote issue.
+   `tier` is `local-small` for a trivial, mechanical, single-file edit that needs no design judgment (a config value, a typo, a doc line), `local` for ordinary work, or `frontier` (the default) for hard or cross-cutting work.
 9. Finish.
 
 Write only inside {workdir}. Do not modify anything else.

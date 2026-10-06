@@ -102,6 +102,28 @@ class DiscoveryIntakeTests(unittest.TestCase):
             self.assertFalse(path.exists())
             self.assertEqual(gitea.call_args_list[2].args[:3], ("/repos/acme/game/issues", "token", "POST"))
 
+    def test_local_small_discovery_is_labelled_local_small(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, scan.DISCOVERIES_FILE).write_text(json.dumps(
+                [{"title": "Fix a typo in the README", "body": "One word", "tier": "local-small"}]))
+            labels = [{"name": "agent", "id": 1}, {"name": "tier:local-small", "id": 3}]
+            with patch.object(scan, "gitea", side_effect=[labels, [], {"number": 42}]) as gitea:
+                self.assertEqual(scan.ingest_discoveries(tmp, "acme/game", "token"), [{"number": 42}])
+            self.assertEqual(gitea.call_args_list[2].args[3]["labels"], [1, 3])
+
+    def test_discovery_tier_outside_the_ladder_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, scan.DISCOVERIES_FILE).write_text(json.dumps([{"title": "Fix it", "tier": "claude"}]))
+            with patch.object(scan, "gitea") as gitea, self.assertRaisesRegex(RuntimeError, "invalid entry"):
+                scan.ingest_discoveries(tmp, "acme/game", "token")
+            gitea.assert_not_called()
+
+    def test_worker_prompt_lists_every_discovery_tier(self):
+        prompt = scan.WORKER_PROMPT
+        step = prompt[prompt.index("8. For an out-of-scope finding"):prompt.index("9. Finish")]
+        for tier in scan.project.TIERS:
+            self.assertIn(f"`{tier}`", step)
+
     def test_invalid_discovery_is_retained_for_operator_repair(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / scan.DISCOVERIES_FILE

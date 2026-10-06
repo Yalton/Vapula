@@ -125,8 +125,10 @@ worth paying for.
 A bead carries a tier label: `tier:local-small`, `tier:local` or
 `tier:frontier`. Frontier resolves at launch to whichever subscription has more
 room (`fleet/usage.py`). `local-small` is opt-in. A ticket gets it only when
-the owner labels it `tier:local-small`, or when its repository's `.fleet.json`
-says `"tier": "local-small"`. Unlabelled tickets start at `local`.
+the owner labels it `tier:local-small`, when its repository's `.fleet.json`
+says `"tier": "local-small"`, or when a worker files a trivial, single-file
+discovery with `"tier": "local-small"` (discoveries default to `frontier`).
+Messenger's planner sets no tier. Unlabelled tickets start at `local`.
 A tier label added after the scanner first synced the ticket is adopted only
 while the bead has no `attempts_*` counters; after any attempt escalation owns
 the tier and the label is ignored.
