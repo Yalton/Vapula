@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 from messenger import store as store_module
@@ -379,6 +380,21 @@ class TeamStoreTests(unittest.TestCase):
         self.assertIsNone(self.store.piece(self.tid, "p9"))
         with self.assertRaises(ValueError):
             self.store.update_piece(self.tid, "p1", title="no")
+
+    def test_a_piece_records_when_its_state_last_changed(self):
+        with mock.patch.object(store_module, "now", return_value="2026-10-07T10:00:00+00:00"):
+            self.store.add_pieces(self.tid, [
+                {"id": "p1", "repo": "o/r", "title": "Sync", "description": "d", "acceptance": "a",
+                 "builder": "local", "depends_on": []}])
+        self.assertEqual(self.store.piece(self.tid, "p1")["state_changed_at"], "2026-10-07T10:00:00+00:00")
+        with mock.patch.object(store_module, "now", return_value="2026-10-07T10:05:00+00:00"):
+            self.store.update_piece(self.tid, "p1", state="building")
+        self.assertEqual(self.store.piece(self.tid, "p1")["state_changed_at"], "2026-10-07T10:05:00+00:00")
+        # Other fields, or the same state again, leave the time alone.
+        with mock.patch.object(store_module, "now", return_value="2026-10-07T10:09:00+00:00"):
+            self.store.update_piece(self.tid, "p1", branch="team/p1")
+            self.store.update_piece(self.tid, "p1", state="building", note="again")
+        self.assertEqual(self.store.piece(self.tid, "p1")["state_changed_at"], "2026-10-07T10:05:00+00:00")
 
     def test_checkpoints_are_taken_once(self):
         self.store.add_checkpoint(self.tid, "start")

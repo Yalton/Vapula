@@ -178,6 +178,8 @@ class TeamApiTests(ServerCase):
         self.store.update_piece(job, "p1", state="review", branch="team/p1", pr_number=4, pr_url="u")
         self.store.add_review(job, "p1", "piece", 1, "claude", "opus", "changes", ["fix it"])
         detail = self.json("GET", f"/api/threads/{job}")[1]
+        self.assertEqual(detail["pieces"][0].pop("state_changed_at"), self.store.piece(job, "p1")["state_changed_at"])
+        self.assertTrue(self.store.piece(job, "p1")["state_changed_at"])
         self.assertEqual(detail["pieces"][0], {
             "id": "p1", "repo": "o/r", "title": "Piece p1", "description": "build p1", "acceptance": "p1 works",
             "builder": "local", "depends_on": [], "state": "review", "note": "", "branch": "team/p1",
