@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# beads-doctor: what beads-enroll depends on, for a bug report. Run it in the
+# clone you are enrolling and send the output. It changes nothing and never
+# prints the password: only whether one is there.
+#
+# Honours the same variables as beads-enroll: BD_BIN, BEADS_SERVER_HOST,
+# BEADS_SERVER_PORT, BEADS_CREDENTIALS_FILE, BEADS_SERVER_STUB.
+set -u
+bd="${BD_BIN:-bd}"
+host="${BEADS_SERVER_HOST:-192.168.1.154}"
+port="${BEADS_SERVER_PORT:-3307}"
+credentials="${BEADS_CREDENTIALS_FILE:-$HOME/.config/beads/credentials}"
+
+# The same two helpers as beads-enroll (kept in step by hand).
+with_timeout() {
+  local seconds="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$seconds" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout "$seconds" "$@"
+  elif command -v perl >/dev/null 2>&1; then
+    perl -e 'alarm shift; exec { $ARGV[0] } @ARGV or die "cannot run $ARGV[0]: $!\n"' "$seconds" "$@"
+  else
+    "$@"
+  fi
+}
+real_dir() {
+  local path="$1" link
+  while [ -L "$path" ]; do
+    link="$(readlink "$path")"
+    case "$link" in
+      /*) path="$link" ;;
+      *) path="$(dirname "$path")/$link" ;;
+    esac
+  done
+  (CDPATH= cd -P "$(dirname "$path")" && pwd)
+}
+
+where() { command -v "$1" 2>/dev/null || echo "missing"; }
+
+echo "os: $(uname -srm 2>&1)"
+echo "bash: $BASH_VERSION ($BASH)"
+for tool in "$bd" python3 git timeout gtimeout perl readlink; do
+  echo "$tool: $(where "$tool")"
+done
+if command -v "$bd" >/dev/null 2>&1; then
+  echo "bd --version: $(with_timeout 10 "$bd" --version 2>&1 | head -n 1)"
+fi
+if command -v python3 >/dev/null 2>&1; then
+  echo "python3 --version: $(python3 --version 2>&1)"
+fi
+if readlink -f / >/dev/null 2>&1; then
+  echo "readlink -f: supported"
+else
+  echo "readlink -f: not supported (beads-enroll follows links by hand)"
+fi
+
+here="$(real_dir "${BASH_SOURCE[0]}")"
+server_stub="${BEADS_SERVER_STUB:-$here/../../OpenHands/devhost/fleet/server_stub.py}"
+if [ ! -f "$server_stub" ]; then
+  echo "server_stub.py: missing at $server_stub (this checkout predates it; git pull)"
+elif ! command -v python3 >/dev/null 2>&1; then
+  echo "server_stub.py: present, but no python3 to run it"
+elif out="$(python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$server_stub" 2>&1)"; then
+  echo "server_stub.py: ok ($server_stub)"
+else
+  echo "server_stub.py: this python3 cannot parse it: $out"
+fi
+echo "tools checkout: $(git -C "$here" log -1 --format='%h %cd %s' --date=short 2>&1 | head -n 1)"
+echo "tools branch: $(git -C "$here" rev-parse --abbrev-ref HEAD 2>&1 | head -n 1)"
+
+echo "clone: $(pwd)"
+if [ -f .beads/metadata.json ]; then
+  echo "clone .beads/metadata.json:"
+  # Metadata holds host, user and database names, never a password.
+  sed 's/^/  /' .beads/metadata.json
+elif [ -d .beads ]; then
+  echo "clone .beads: present, no metadata.json"
+else
+  echo "clone .beads: none"
+fi
+ls -d .beads.embedded-* 2>/dev/null | sed 's/^/clone kept copy: /'
+
+if with_timeout 5 "$BASH" -c '>/dev/tcp/$0/$1' "$host" "$port" 2>/dev/null; then
+  echo "server $host:$port: reachable"
+else
+  echo "server $host:$port: unreachable"
+fi
+
+if [ -n "${BEADS_DOLT_PASSWORD+x}" ]; then
+  echo "BEADS_DOLT_PASSWORD: set (it wins over the credentials file)"
+else
+  echo "BEADS_DOLT_PASSWORD: unset"
+fi
+if [ ! -e "$credentials" ]; then
+  echo "credentials file: $credentials missing"
+else
+  echo "credentials file: $credentials exists ($(ls -l "$credentials" | cut -c1-10))"
+  if command -v python3 >/dev/null 2>&1; then
+    # Prints only whether the section has a password, never the value.
+    python3 - "$credentials" "$host:$port" <<'EOF' 2>&1 | sed 's/^/  /'
+import configparser, sys
+path, section = sys.argv[1], sys.argv[2]
+parser = configparser.ConfigParser(interpolation=None, strict=False)
+try:
+    parser.read(path)
+except Exception as error:
+    print(f"cannot parse it ({type(error).__name__})")
+    sys.exit(0)
+if not parser.has_section(section):
+    print(f"no section [{section}]; sections: {', '.join(parser.sections()) or 'none'}")
+elif parser.get(section, "password", fallback=None):
+    print(f"section [{section}] has a password")
+else:
+    print(f"section [{section}] has no password")
+EOF
+  fi
+fi

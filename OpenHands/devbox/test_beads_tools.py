@@ -238,6 +238,153 @@ class EnrollTests(unittest.TestCase):
         self.assertFalse(self.log.exists())
         self.assert_port_file_shape()
 
+    # vap-n0p: on a Mac, enroll printed only "enrollment failed; restoring the
+    # previous state". Every failure must say where it failed and why.
+
+    def test_a_failed_init_prints_bd_stdout_stderr_and_the_step(self):
+        self.write_credentials()
+        self.fake.write_text(FAKE_BD.replace(
+            "case \"$*\" in *init*)",
+            "case \"$*\" in *init*) echo 'init said this on stdout'; echo 'and this on stderr' >&2; exit 3 ;;\n"
+            "esac\ncase \"$*\" in *never-matches*)"))
+        result = self.enroll()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("init said this on stdout", result.stderr)
+        self.assertIn("and this on stderr", result.stderr)
+        self.assertIn("bd init", result.stderr)
+        self.assertIn("exit 3", result.stderr)
+        self.assertIn("enrollment failed at: server stub ensure", result.stderr)
+        self.assertNotIn(SECRET, result.stdout + result.stderr)
+        self.assertTrue((self.clone / ".beads" / "embeddeddolt").is_dir())
+
+    def test_an_unexpected_error_inside_ensure_prints_its_cause_and_step(self):
+        # bd init leaves metadata that is not JSON: not a bd failure, but it
+        # must still name the step and the error, not die in a traceback.
+        self.fake.write_text(FAKE_BD.replace(
+            "> .beads/metadata.json ;;", "> .beads/metadata.json; echo 'not json' > .beads/metadata.json ;;"))
+        result = self.enroll()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("moving the port", result.stderr)
+        self.assertIn("JSONDecodeError", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("enrollment failed at: server stub ensure", result.stderr)
+
+    def test_a_failed_dolt_test_names_its_step(self):
+        self.fake.write_text(FAKE_BD.replace("exit 0", 'case "$*" in "dolt test") exit 1 ;; esac\nexit 0'))
+        result = self.enroll()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("enrollment failed at: bd dolt test (exit 1)", result.stderr)
+
+    def tool_dir(self, exclude=(), shims=None):
+        """A PATH dir of symlinks to what enroll and the fake bd need,
+        without the tools in *exclude*, like a stock Mac."""
+        tools = Path(self.temp.name, "tools")
+        tools.mkdir()
+        for name in ("bash", "sh", "python3", "git", "dirname", "readlink", "grep", "date", "mv", "rm",
+                     "mkdir", "sed", "cat", "perl", "env", "uname", "pwd", "ls", "head"):
+            if name in exclude or name in (shims or {}):
+                continue
+            found = shutil.which(name)
+            if found:
+                (tools / name).symlink_to(found)
+        for name, body in (shims or {}).items():
+            (tools / name).write_text(body)
+            (tools / name).chmod(0o755)
+        self.assertFalse((tools / "timeout").exists())
+        return tools
+
+    def test_enroll_works_without_gnu_timeout(self):
+        tools = self.tool_dir()
+        result = self.enroll(PATH=str(tools))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("enrolled: vap", result.stdout)
+        self.assertEqual(self.log.read_text().splitlines()[-1], "dolt test")
+
+    def test_enroll_works_without_timeout_or_perl(self):
+        tools = self.tool_dir(exclude=("perl",))
+        result = self.enroll(PATH=str(tools))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("enrolled: vap", result.stdout)
+
+    def test_unreachable_server_is_still_reported_without_timeout(self):
+        tools = self.tool_dir()
+        self.listener.close()
+        result = self.enroll(PATH=str(tools))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unreachable", result.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_enroll_works_with_a_readlink_that_has_no_f(self):
+        # macOS before 12.3: readlink takes no -f. Run enroll through a
+        # symlink so the fallback has to resolve it.
+        real = shutil.which("readlink")
+        tools = self.tool_dir(shims={"readlink": (
+            "#!/bin/sh\n"
+            f'case "$1" in -*) echo "readlink: illegal option -- ${{1#-}}" >&2; exit 1 ;; esac\n'
+            f'exec {real} "$@"\n')})
+        link_dir = Path(self.temp.name, "linked")
+        link_dir.mkdir()
+        (link_dir / "beads-enroll").symlink_to(BIN / "beads-enroll")
+        env = {key: value for key, value in os.environ.items() if key != "BEADS_DOLT_PASSWORD"}
+        env.update({"BD_BIN": str(self.fake), "FAKE_LOG": str(self.log),
+                    "BEADS_CREDENTIALS_FILE": str(self.credentials), "PATH": str(tools),
+                    "BEADS_SERVER_HOST": "127.0.0.1", "BEADS_SERVER_PORT": str(self.port)})
+        result = subprocess.run([str(link_dir / "beads-enroll"), "vap"], cwd=self.clone, env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("enrolled: vap", result.stdout)
+
+
+class DoctorTests(unittest.TestCase):
+    """beads-doctor: what to send back from a machine where enroll fails."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen()
+        self.addCleanup(self.listener.close)
+        self.port = self.listener.getsockname()[1]
+        self.credentials = self.root / "credentials"
+        self.credentials.write_text(f"[127.0.0.1:{self.port}]\npassword = {SECRET}\n")
+        self.credentials.chmod(0o600)
+        self.fake = self.root / "bd"
+        self.fake.write_text("#!/bin/sh\necho 'bd version 9.9.9 (fake)'\n")
+        self.fake.chmod(0o755)
+
+    def doctor(self, **extra):
+        env = {key: value for key, value in os.environ.items() if key != "BEADS_DOLT_PASSWORD"}
+        env.update({"BD_BIN": str(self.fake), "BEADS_CREDENTIALS_FILE": str(self.credentials),
+                    "BEADS_SERVER_HOST": "127.0.0.1", "BEADS_SERVER_PORT": str(self.port), **extra})
+        return subprocess.run([str(BIN / "beads-doctor")], cwd=self.root, env=env,
+                              capture_output=True, text=True)
+
+    def test_doctor_reports_versions_tools_server_and_credentials_but_never_the_password(self):
+        result = self.doctor(BEADS_DOLT_PASSWORD=SECRET)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("bd version 9.9.9", out)
+        self.assertIn("python3:", out)
+        self.assertIn("Python 3.", out)
+        self.assertIn("timeout:", out)
+        self.assertIn("readlink -f:", out)
+        self.assertIn(f"server 127.0.0.1:{self.port}: reachable", out)
+        self.assertIn(f"credentials file: {self.credentials} exists", out)
+        self.assertIn(f"section [127.0.0.1:{self.port}] has a password", out)
+        self.assertIn("BEADS_DOLT_PASSWORD: set", out)
+        self.assertIn("server_stub.py: ok", out)
+        self.assertNotIn(SECRET, out)
+        self.assertNotIn("s3cr", out)
+
+    def test_doctor_reports_an_unreachable_server_and_a_missing_credentials_file(self):
+        self.listener.close()
+        self.credentials.unlink()
+        out = self.doctor().stdout
+        self.assertIn("unreachable", out)
+        self.assertIn("missing", out)
+
 
 @unittest.skipUnless(shutil.which("bd") and shutil.which("git"), "real bd and git required")
 class MigrateTests(unittest.TestCase):
