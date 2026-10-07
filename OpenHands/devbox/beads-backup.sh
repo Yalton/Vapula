@@ -1,8 +1,12 @@
 #!/bin/sh
 # Nightly copy of every beads database: a Dolt backup under ~/beads-backup,
-# plus a push to the database's "gitea" remote when one is configured. SQL
-# goes through the live server, which owns ~/beads-server while it runs.
+# plus a push to the database's "gitea" remote. A database without that remote
+# gets it added (own ref, refs/dolt/<db>, in one shared repo) unless
+# BEADS_BACKUP_GIT_URL is set to empty. SQL goes through the live server,
+# which owns ~/beads-server while it runs.
 set -u
+dolt_bin="${BEADS_DOLT_BIN:-/usr/local/bin/dolt}"
+git_url="${BEADS_BACKUP_GIT_URL-git@gitea.example:yalt/beads-backup.git}"
 host="${BEADS_SERVER_HOST:-192.168.1.154}"
 DOLT_CLI_PASSWORD="$(sed -n 's/^password *= *//p' "$HOME/.config/beads/credentials" | head -n 1)"
 export DOLT_CLI_PASSWORD
@@ -11,9 +15,19 @@ status=0
 for dir in "$HOME"/beads-server/*/; do
   [ -d "$dir/.dolt" ] || continue
   db="$(basename "$dir")"
-  q() { /usr/local/bin/dolt --host "$host" --port 3307 --user beads --no-tls --use-db "$db" sql -q "$1"; }
+  q() { "$dolt_bin" --host "$host" --port 3307 --user beads --no-tls --use-db "$db" sql -q "$1"; }
   q "CALL dolt_backup('sync-url', 'file://$HOME/beads-backup/$db')" || status=1
+  have=0
   if q "SELECT name FROM dolt_remotes WHERE name = 'gitea'" | grep -q gitea; then
+    have=1
+  elif [ -n "$git_url" ]; then
+    if q "CALL dolt_remote('add','gitea','$git_url','--ref','refs/dolt/$db')"; then
+      have=1
+    else
+      status=1
+    fi
+  fi
+  if [ "$have" = 1 ]; then
     q "CALL dolt_push('gitea', 'main')" || status=1
   fi
 done
