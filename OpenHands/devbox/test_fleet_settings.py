@@ -73,6 +73,13 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(scrubbed["piece_reviewer"], fleet_settings.default_team(left, 2)["piece_reviewer"])
         self.assertEqual(scrubbed["lead"], "frontier")
 
+    def test_no_agents_have_no_default_team(self):
+        with self.assertRaises(fleet_settings.SettingsError) as caught:
+            fleet_settings.default_team([], 2)
+        self.assertEqual(caught.exception.field, "agents")
+        team = {"lead": "a", "builders": ["a"], "piece_reviewer": "a", "final_reviewer": "a", "max_parallel": 1}
+        self.assertEqual(fleet_settings.scrub_team(team, "a", [], 2), team)
+
     def test_every_bad_field_is_named(self):
         cases = [
             (lambda r: r.update(extra=1), ""),

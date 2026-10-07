@@ -504,6 +504,8 @@ def _provider(agent):
 
 def default_team(agents, max_direct_workers):
     """The team a fresh install or an upgraded file starts with (spec: The team)."""
+    if not agents:
+        raise SettingsError("at least one agent is required", "agents")
     usable = [a for a in agents if not a.get("archived") and "direct" in a.get("modes", ())]
     usable = usable or [a for a in agents if not a.get("archived")] or list(agents)
     first = usable[0]["id"]
@@ -520,6 +522,8 @@ def default_team(agents, max_direct_workers):
 
 def scrub_team(team, agent_id, agents, max_direct_workers):
     """*team* with *agent_id* (being deleted) replaced by the defaults for *agents*."""
+    if not agents:
+        return dict(team)  # nothing to fall back to; saving refuses a fleet with no agents
     fallback = default_team(agents, max_direct_workers)
     scrubbed = dict(team)
     scrubbed["builders"] = [b for b in team["builders"] if b != agent_id] or fallback["builders"]
