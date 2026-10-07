@@ -343,8 +343,9 @@ class App:
         """(instruction, repos, team) for a valid team job, else BadInput naming the field.
 
         Shared by the owner's routes and the job API. *scope* is the ApiClient
-        whose repository globs also apply, checked before the Gitea write check
-        as for a direct job; the team defaults to the one in fleet settings.
+        whose repository globs (checked before the Gitea write check, as for a
+        direct job) and contacts also apply, the default team's agents included;
+        the team defaults to the one in fleet settings.
         """
         instruction = payload.get("instruction")
         instruction = instruction.strip() if isinstance(instruction, str) else ""
@@ -375,6 +376,13 @@ class App:
             chosen = team.parse(raw)
         except team.TeamError as exc:
             raise BadInput(exc.field, exc.message) from None
+        if scope is not None:
+            for field, agent_id in (("team.lead", chosen["lead"]),
+                                    *(("team.builders", b) for b in chosen["builders"]),
+                                    ("team.piece_reviewer", chosen["piece_reviewer"]),
+                                    ("team.final_reviewer", chosen["final_reviewer"])):
+                if agent_id not in scope.contacts:
+                    raise BadInput(field, f"This client may not use {agent_id}.")
         problems = team.check(chosen, settings)
         if problems:
             raise BadInput(*problems[0])

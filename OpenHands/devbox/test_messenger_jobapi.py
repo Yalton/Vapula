@@ -371,6 +371,22 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(self.store.team_threads(), [])
 
+    def test_a_team_job_uses_only_the_clients_agents(self):
+        self.team_settings()
+        local = {"lead": "local", "builders": ["local"], "piece_reviewer": "local", "final_reviewer": "local",
+                 "max_parallel": 1}
+        cases = [(dict(local, lead="frontier"), "team.lead"), (dict(local, builders=["local", "codex"]), "team.builders"),
+                 (dict(local, piece_reviewer="claude"), "team.piece_reviewer"),
+                 (dict(local, final_reviewer="frontier"), "team.final_reviewer"),
+                 (None, "team.lead")]  # the default team's lead is frontier
+        for chosen, field in cases:
+            with self.subTest(field=field, team=chosen):
+                status, got, _ = self.submit_team(token=OTHER_TOKEN, team=chosen)
+                self.assertEqual((status, got.get("field")), (400, field))
+        self.assertEqual(self.store.team_threads(), [])
+        status, job, _ = self.submit_team(token=OTHER_TOKEN, team=local)
+        self.assertEqual((status, job["team"]), (201, local))
+
     def test_a_team_job_waiting_on_its_owner_is_done_for_now(self):
         self.team_settings()
         _, job, _ = self.submit_team()
@@ -381,7 +397,8 @@ class JobApiTests(unittest.TestCase):
     def test_team_jobs_count_against_max_open_jobs(self):
         self.team_settings()
         self.cfg = Config(self.cfg.contacts, (), "x:y", 2,
-                          api_clients=(client(max_open_jobs=2), client("other", OTHER_TOKEN)))
+                          api_clients=(client(max_open_jobs=2, contacts=("local", "frontier")),
+                                       client("other", OTHER_TOKEN)))
         self.app.cfg = self.cfg
         _, first, _ = self.submit_team(client_ref="a")
         self.assertEqual(self.submit(client_ref="b")[0], 201)
