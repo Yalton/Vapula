@@ -68,7 +68,7 @@ class ValidateTests(unittest.TestCase):
             "cycle": [{"add_pieces": [piece("p4", depends_on=["p5"]), piece("p5", depends_on=["p4"])]}],
             "repository": [{"add_pieces": [piece("p4", repo="x/y")]}],
             "builder": [{"add_pieces": [piece("p4", builder="nova")]}],
-            "limit": [{"add_pieces": [piece("p4"), piece("p5")]}],
+            "limit": [{"add_pieces": [piece("p4"), piece("p5"), piece("p6"), piece("p7")]}],
             "reassign started": [{"reassign": {"p3": "clio"}}],
             "reassign builder": [{"reassign": {"p9": "clio"}}],
             "cancel merged": [{"cancel_pieces": ["p1"], "why": "x"}],
@@ -95,7 +95,23 @@ class ValidateTests(unittest.TestCase):
     def test_over_limit_batches_return_the_limit_problem(self):
         chain = [piece("p0")] + [piece(f"p{i}", depends_on=[f"p{i - 1}"]) for i in range(1, 999)]
         problems = self.check([{"add_pieces": chain}])
-        self.assertIn("a job may have at most 4 pieces", problems)
+        self.assertIn("a job may have at most 4 unfinished pieces at once", problems)
+
+    def test_the_limit_counts_only_unfinished_pieces(self):
+        done = [dict(piece(f"p{i}"), state=state) for i, state in
+                enumerate(("merged", "merged", "stuck", "cancelled", "merged", "cancelled"), 1)]
+        self.assertEqual(self.check([{"add_pieces": [piece(f"p{i}") for i in range(7, 11)]}], done), [])
+        open_ = done + [dict(piece("p7"), state="pending"), dict(piece("p8"), state="awaiting-ci")]
+        self.assertEqual(self.check([{"add_pieces": [piece("p9"), piece("p10")]}], open_), [])
+        self.assertIn("a job may have at most 4 unfinished pieces at once",
+                      self.check([{"add_pieces": [piece("p9"), piece("p10"), piece("p11")]}], open_))
+
+    def test_cancelling_in_the_batch_makes_room_and_reassigning_a_stuck_piece_takes_it(self):
+        full = [dict(piece(f"p{i}"), state="pending") for i in range(1, 5)] + [dict(piece("p5"), state="stuck")]
+        self.assertEqual(self.check([{"cancel_pieces": ["p1"], "why": "x"}, {"add_pieces": [piece("p6")]}], full),
+                         [])
+        self.assertIn("a job may have at most 4 unfinished pieces at once",
+                      self.check([{"reassign": {"p5": "clio"}}], full))
 
     def test_done_is_refused_while_a_piece_is_unfinished_or_added_in_the_batch(self):
         approved = {**self.KW, "approved": True}

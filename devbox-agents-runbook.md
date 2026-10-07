@@ -711,8 +711,8 @@ A job is in one of these states:
 
 The cases that put a job in `needs-you`, each with its reason on the job: the
 lead, piece reviewer or final reviewer is archived, deleted or cannot take
-direct tasks ("change the team to continue"); the lead used all its runs; the
-lead's plan was refused too many times in a row; the final review found gaps
+direct tasks ("change the team to continue"); the lead ran `lead_runs` times
+without a piece merging; the lead's plan was refused too many times in a row; the final review found gaps
 too many times; the lead finished with nothing left to run; or a step raised
 repeated errors for 30 minutes. A message to the job, **Retry**, or **Change
 team** resumes it, and resuming resets the lead-run, refused-plan and
@@ -727,25 +727,35 @@ twice in a round, the piece is approved without review and its note says so.
 ### Limits
 
 The caps live in `messenger.json` under `"team"`, an object of positive
-integers. Any key you leave out keeps its default. A bad key or value stops the
-Messenger starting with a config error that lists the valid names. The service
-reads the file at start, so restart `fleet-messenger` after a change.
+integers. They let a job run for days while it keeps making progress: they
+bound unfinished work and stalls, not the job's lifetime. Any key you leave out
+keeps its default. A bad key or value stops the Messenger starting with a
+config error that lists the valid names. The service reads the file at start,
+so restart `fleet-messenger` after a change.
 
 | Key | Default | What it caps |
 |---|---|---|
-| `pieces` | 12 | Pieces in one job, cancelled ones included. |
-| `lead_runs` | 25 | Lead runs before the job needs you. |
+| `pieces` | 12 | Unfinished pieces (pending, building, reviewing, publishing or awaiting CI) at once. Merged, stuck and cancelled pieces do not count, so a job may keep adding pieces in batches (piece ids run to `p999`). |
+| `lead_runs` | 25 | Lead runs in a row without a piece merging before the job needs you. Every merged piece resets the count. |
 | `invalid_batches` | 2 | Refused lead plans in a row before the job needs you. |
 | `review_rounds` | 2 | Times a piece reviewer may ask for changes before the piece is stuck. |
 | `final_rounds` | 2 | Final reviews before the job needs you. |
-| `budget` | 200000 | Ceiling on the credential broker budget of a frontier (Claude or Codex) worker; local workers are unaffected. |
+| `worker_budget` | none | Ceiling on the credential broker budget of a frontier (Claude or Codex) lead or piece reviewer. Left out, they get the repository's `broker_budget` (3000000 by default). Builders always get the repository's `broker_budget`; local workers are unaffected. The old name `budget` is still read as `worker_budget`; setting both is a config error. |
+| `final_review_budget` | 800000 | Ceiling on the final reviewer's broker budget when it runs on a frontier tier. |
 
 ```json
-{ "team": { "pieces": 20, "budget": 300000 } }
+{ "team": { "pieces": 20, "worker_budget": 300000 } }
 ```
 
-Because resuming a job resets `lead_runs`, `invalid_batches` and
-`final_rounds`, these caps bound one stretch of work, not the job's lifetime.
+A worker that stops because the broker refused it with `budget exhausted`
+says so: a builder's piece note reads `the builder ended ERROR: budget
+exhausted`, and a final reviewer's `final-review-failed` checkpoint carries the
+same text, so the lead sees it.
+
+Resuming a job also resets `lead_runs`, `invalid_batches` and
+`final_rounds`. The lead sees what is left in its state file as `pieces_left` (unfinished
+pieces it may still add) and `lead_runs_left` (runs left before it must merge
+something).
 
 ### What the workers see
 

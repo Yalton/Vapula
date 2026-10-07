@@ -125,12 +125,16 @@ def _cycle(edges):
     return resolved < len(edges)
 
 
+def unfinished(states):
+    """The states still to finish: pending or in flight. Merged, stuck and cancelled pieces are done with."""
+    return [state for state in states if state == "pending" or state in ACTIVE]
+
+
 def validate(actions, *, pieces, repos, builders, readable, piece_limit, approved):
     """Reasons to reject the whole batch (spec: Lead actions); [] when it may be applied."""
     problems = []
     states = {p["id"]: p["state"] for p in pieces}
     edges = {p["id"]: list(p["depends_on"]) for p in pieces}
-    added = 0
     for action in actions:
         if "add_pieces" in action:
             for new in action["add_pieces"]:
@@ -142,7 +146,6 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
                     problems.append(f"piece {new['id']}: {new['builder']} is not a builder on this team")
                 states[new["id"]] = "pending"
                 edges[new["id"]] = new["depends_on"]
-                added += 1
             for new in action["add_pieces"]:
                 for dep in new["depends_on"]:
                     if dep not in states:
@@ -153,6 +156,8 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
             for pid, agent in action["reassign"].items():
                 if states.get(pid) not in ("pending", "stuck"):
                     problems.append(f"piece {pid} cannot be reassigned now")
+                else:
+                    states[pid] = "pending"  # a reassigned stuck piece is unfinished work again
                 if agent not in builders:
                     problems.append(f"{agent} is not a builder on this team")
         elif "cancel_pieces" in action:
@@ -166,11 +171,11 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
         elif "done" in action:
             if not approved:
                 problems.append("done needs an approving final review since the last merge")
-            unfinished = sorted(pid for pid, state in states.items() if state == "pending" or state in ACTIVE)
-            if unfinished:
-                problems.append(f"done needs every piece merged, stuck or cancelled: {', '.join(unfinished)}")
-    if len(pieces) + added > piece_limit:
-        problems.append(f"a job may have at most {piece_limit} pieces")
+            waiting = sorted(pid for pid, state in states.items() if state == "pending" or state in ACTIVE)
+            if waiting:
+                problems.append(f"done needs every piece merged, stuck or cancelled: {', '.join(waiting)}")
+    if len(unfinished(states.values())) > piece_limit:
+        problems.append(f"a job may have at most {piece_limit} unfinished pieces at once")
     elif _cycle(edges):
         problems.append("piece dependencies form a cycle")
     return problems

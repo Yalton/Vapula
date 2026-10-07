@@ -20,6 +20,7 @@ from messenger.store import FINAL, Store, now
 SAY_TYPE = "fleet.say"
 BUILDER_GONE = "its builder left the team; waiting for the lead"
 FRONTIER = {"claude", "codex"}
+EXHAUSTED = "budget exhausted"  # the credential broker's refusal once a worker's budget is spent
 
 
 def repo_dir(repo):
@@ -183,11 +184,24 @@ class TeamRunner:
     def _repo_settings(self, repo):
         return self.e._settings({"repo": repo, "repo_created": 0})
 
-    def _budget(self, settings, provider):
-        if provider not in FRONTIER:
+    def _budget(self, settings, provider, limit="worker_budget"):
+        """A frontier worker's broker budget: the fleet's own, lowered to the team *limit* when one is set."""
+        cap = self.e.cfg.limit(limit)
+        if provider not in FRONTIER or cap is None:
             return settings
-        cap = self.e.cfg.limit("budget")
         return dict(settings, broker_budget=min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), cap))
+
+    def _ended(self, job, attempt, status, who):
+        """Why a worker failed: "<who> ended <status>", naming a spent broker budget when that stopped it.
+
+        Every runtime reports the broker's refusal as an error event, but only Claude Code tags it with
+        the attempt's conversation, so the attempt's own events are found by when they were stored.
+        """
+        why = f"{who} ended {status}"
+        for event in self.store.attempt_events_saying(attempt, EXHAUSTED):
+            if event.get("type") == "error" and EXHAUSTED in str(event.get("error", "")).lower():
+                return f"{why}: {EXHAUSTED}"
+        return why
 
     def _start(self, job, *, role, agent, provider, workdir, clone, source, branch, prompt, settings,
                piece_id="", resolved=None, read_only=False, writable=(), extra_repos=(), optional=(), files=None):
@@ -262,7 +276,7 @@ class TeamRunner:
         if self._live(job, "final-review") or not self.store.checkpoints(job["id"]):
             return
         if job["lead_runs"] >= self.e.cfg.limit("lead_runs"):
-            return self._needs_you(job, f"the lead used all {self.e.cfg.limit('lead_runs')} runs")
+            return self._needs_you(job, f"the lead ran {job['lead_runs']} times without a piece merging")
         self._start_lead(job, team, settings)
 
     def _start_lead(self, job, team, settings_doc):
@@ -303,7 +317,7 @@ class TeamRunner:
                 final_reviews=[{"verdict": r["verdict"], "gaps": r["notes"]} for r in reviews
                                if r["kind"] == "final"],
                 checkpoint="; ".join(checkpoints),
-                limits={"pieces_left": self.e.cfg.limit("pieces") - len(rows),
+                limits={"pieces_left": self.e.cfg.limit("pieces") - len(lead.unfinished(p["state"] for p in rows)),
                         "lead_runs_left": self.e.cfg.limit("lead_runs") - n,
                         "final_reviews_left": self.e.cfg.limit("final_rounds") - job["final_rounds"]})
             self.store.set_state(job["id"], "leading", "", lead_runs=n)
@@ -349,7 +363,7 @@ class TeamRunner:
         if status == "FINISHED":
             actions, problems = lead.read_actions(attempt["workspace"])
         else:
-            actions, problems = None, [f"the lead ended {status}"]
+            actions, problems = None, [self._ended(job, attempt, status, "the lead")]
         if actions is not None:
             problems = lead.validate(actions, pieces=self.store.pieces(job["id"]), repos=Store.repos(job),
                                      builders=team["builders"], readable=self._readable(job),
@@ -484,7 +498,7 @@ class TeamRunner:
             return
         self.e.finish_worker(job, attempt, status)
         if status != "FINISHED":
-            return self._piece_failed(job, p, f"the builder ended {status}")
+            return self._piece_failed(job, p, self._ended(job, attempt, status, "the builder"))
         settings = self._repo_settings(p["repo"])
         trusted = Path(attempt["workspace"] + "-controller")
         clone = p["checkout"] if p["checkout"] and p["commit_sha"] else self.e.git.clone_url(p["repo"])
@@ -498,6 +512,7 @@ class TeamRunner:
                 self.store.update_piece(job["id"], p["id"], state="reviewing", failures=0)
                 return self._start_review(job, self.store.piece(job["id"], p["id"]), team, settings_doc,
                                           note=f"the builder disputes the review: {why or 'no reason given'}")
+            # Not progress: no pull request merged, so the lead's run count goes on (only _merged resets it).
             self.store.update_piece(job["id"], p["id"], state="merged", note=why or "done already")
             self._wake(job, f"piece-merged:{p['id']}")
             return
@@ -563,7 +578,7 @@ class TeamRunner:
             return
         self.e.finish_worker(job, attempt, status)
         verdict, problem = (review.read_verdict(attempt["workspace"], "piece") if status == "FINISHED"
-                            else (None, f"the reviewer ended {status}"))
+                            else (None, self._ended(job, attempt, status, "the reviewer")))
         if verdict is None:
             self.store.update_attempt(attempt["id"], detail=problem)
             return self._reviewer_failed(job, p, team, settings_doc, problem, attempt["model"])
@@ -645,6 +660,7 @@ class TeamRunner:
         self.store.update_piece(job["id"], p["id"], state="merged", note="")
         if p["pr_number"]:
             self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="merged")
+        self.store.reset_lead_runs(job["id"])
         self._wake(job, f"piece-merged:{p['id']}")
         self._close_piece_mirror(job, p, "merged")
 
@@ -702,7 +718,8 @@ class TeamRunner:
             job, role="final-review", agent=reviewer, provider=provider,
             workdir=self.e.workspace_root / f"{job['id']}-final{n}", clone=self.e.git.clone_url(repos[0]),
             source=settings["integration_branch"], branch=f"team/{job['id']}-final",
-            settings=self._budget(settings, provider), read_only=True, writable=(review.FINAL_FILE,),
+            settings=self._budget(settings, provider, "final_review_budget"), read_only=True,
+            writable=(review.FINAL_FILE,),
             extra_repos=[(r, self._repo_settings(r)["integration_branch"]) for r in repos[1:]],
             prompt=team_prompts.final_review_prompt(request=job["instruction"],
                                                     messages=[m["text"] for m in self.store.messages(job["id"])],
@@ -721,7 +738,7 @@ class TeamRunner:
             return
         self.e.finish_worker(job, attempt, status)
         verdict, problem = (review.read_verdict(attempt["workspace"], "final") if status == "FINISHED"
-                            else (None, f"the final reviewer ended {status}"))
+                            else (None, self._ended(job, attempt, status, "the final reviewer")))
         if verdict is None:
             self.store.add_checkpoint(job["id"], f"final-review-failed: {problem}")
             return
