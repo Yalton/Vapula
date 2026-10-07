@@ -129,8 +129,7 @@ export function TeamJobs({ contacts, selected, onSelect, onAuthLost }:
         <span className="mt-2 flex items-center gap-2 text-xs text-slate-400"><span className="truncate">{t.repo}</span>
           {t.api_client && <span className="shrink-0 rounded-full border border-sky-300/20 bg-sky-400/10 px-2 py-0.5 text-[11px] text-sky-200" title={`Submitted by API client ${t.api_client}`}>via {t.api_client}</span>}
           <time dateTime={t.updated_at} title={`Updated ${fullTime(when(t.updated_at))}`} className="ml-auto shrink-0 text-[11px] text-slate-500">{relativeTime(when(t.updated_at))}</time></span>
-        {(t.pieces?.length ?? 0) > 0 && <span className="mt-2 block text-[11px] text-slate-500">
-          {t.pieces!.filter((p) => p.state === "merged").length}/{t.pieces!.length} pieces merged</span>}
+        {(t.pieces_total ?? 0) > 0 && <span className="mt-2 block text-[11px] text-slate-500">{t.pieces_merged ?? 0}/{t.pieces_total} pieces merged</span>}
       </button></li>)}
       {jobs.length === 0 && <li className="px-5 py-10 text-center text-sm text-slate-500">No team jobs yet. Start one to begin.</li>}
     </ul>

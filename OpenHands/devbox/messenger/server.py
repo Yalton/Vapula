@@ -315,7 +315,11 @@ class App:
     def _list_threads(self, payload=None, query=None):
         if (query or {}).get("kind") != ["team"]:
             raise BadInput("kind", "kind must be team")
-        return self._json(200, {"threads": [public_thread(row) for row in self.store.team_threads()]})
+        listed = []
+        for row in self.store.team_threads():
+            states = [p["state"] for p in self.store.pieces(row["id"])]
+            listed.append({**public_thread(row), "pieces_total": len(states), "pieces_merged": states.count("merged")})
+        return self._json(200, {"threads": listed})
 
     def _create_thread(self, payload=None, query=None):
         payload = payload if isinstance(payload, dict) else {}

@@ -160,6 +160,16 @@ store.set_state(created, "merged")
 # A job an API client submitted; stalled so the engine leaves it alone.
 api_job, _ = store.create_job("ancilla", "seeded-ref", "local", "yalt/agent-integration-lab", "Seeded API job")
 store.set_state(api_job, "stalled", "seeded api stall")
+# A finished team job, so the Team jobs list has piece counts to show; failed, so the engine leaves it alone.
+team_job = store.create_team("yalt/agent-integration-lab", "Seeded team job",
+                             {"lead": "frontier", "builders": ["local"], "piece_reviewer": "local",
+                              "final_reviewer": "frontier", "max_parallel": 1}, ["yalt/agent-integration-lab"])
+store.add_pieces(team_job, [{"id": f"p{n}", "repo": "yalt/agent-integration-lab", "title": f"Seeded piece {n}",
+                             "description": "seeded", "acceptance": "seeded", "builder": "local", "depends_on": []}
+                            for n in (1, 2)])
+store.update_piece(team_job, "p1", state="merged")
+store.update_piece(team_job, "p2", state="cancelled")
+store.set_state(team_job, "failed", "seeded team failure")
 store.upsert_ticket("t-seeded", contact_tier="local", repo="yalt/agent-integration-lab",
                     title="Seeded ticket", issue=7, container="fleet-worker-seeded",
                     started_at="2026-10-01T09:00:00Z", stopped_at="2026-10-01T09:30:00Z")

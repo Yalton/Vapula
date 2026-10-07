@@ -105,6 +105,15 @@ class TeamApiTests(ServerCase):
         self.assertEqual([t["kind"] for t in chats], ["direct"])
         self.assertEqual(self.json("GET", "/api/threads")[0], 400)
 
+    def test_the_team_list_counts_merged_pieces(self):
+        job = self.create()[1]["thread"]["id"]
+        empty = self.create()[1]["thread"]["id"]
+        self.store.add_pieces(job, [piece("p1"), piece("p2"), piece("p3")])
+        self.store.update_piece(job, "p1", state="merged")
+        listed = {t["id"]: t for t in self.json("GET", "/api/threads?kind=team")[1]["threads"]}
+        self.assertEqual((listed[job]["pieces_merged"], listed[job]["pieces_total"]), (1, 3))
+        self.assertEqual((listed[empty]["pieces_merged"], listed[empty]["pieces_total"]), (0, 0))
+
     def test_changing_the_team_wakes_the_lead(self):
         job = self.create()[1]["thread"]
         self.wake.clear()

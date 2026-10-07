@@ -24,6 +24,8 @@ export type Thread = {
   repo_url?: string | null;
   /** Team jobs only: the job's own team, its repositories, pieces and reviews, and the lead's progress. */
   team?: Team; repos?: string[]; pieces?: Piece[]; reviews?: Review[]; lead_runs?: number; final_rounds?: number;
+  /** The team jobs list only: how many of the job's pieces there are and how many have merged. */
+  pieces_total?: number; pieces_merged?: number;
 };
 export type Team = { lead: string; builders: string[]; piece_reviewer: string; final_reviewer: string; max_parallel: number };
 export type PieceState = "pending" | "building" | "reviewing" | "publishing" | "awaiting-ci" | "merged" | "stuck" | "cancelled";
