@@ -60,7 +60,8 @@ class TeamRunner:
             self.e._failures.pop(job["id"], None)
             self._needs_you(job, f"stopped after repeated errors: {detail}")
         else:
-            self.store.set_state(job["id"], job["state"], f"waiting: {detail}")
+            # The step may have moved the job (queued -> leading) before it raised.
+            self.store.set_state(job["id"], self.store.thread(job["id"])["state"], f"waiting: {detail}")
 
     def _resume(self, job):
         """A message, a retry or a team change wakes a job that needs you; its counters start afresh."""
@@ -113,6 +114,8 @@ class TeamRunner:
             self.store.set_state(job["id"], state, job["reason"])
 
     def _needs_you(self, job, reason):
+        """Only a wake that arrives after this (message, retry, team change) resumes the job."""
+        self.store.take_checkpoints(job["id"])
         self.store.set_state(job["id"], "needs-you", reason)
 
     # -- workers
@@ -140,17 +143,18 @@ class TeamRunner:
         (repo, source) pairs, checked out under .fleet-repos/; their starting shas
         are returned through self.prepared.
         """
-        resolved = resolved or self.e.cfg.engine_for(agent, provider)
         use_opencode = (not read_only and provider in usage.LOCAL_TIERS and self.e.opencode_runtime is not None)
-        model = (resolved.model if resolved else
-                 self.e.opencode_runtime.model if use_opencode else launch.launched_model(provider))
-        attempt_id = self.store.new_attempt(job["id"], branch, str(workdir), provider,
-                                            runtime="opencode" if use_opencode else "openhands", model=model,
-                                            piece_id=piece_id, role=role)
-        name = isolation.new_direct_name()
-        self.store.update_attempt(attempt_id, container=name)  # before Docker can run it
+        attempt_id = name = None
         self.prepared = {}
         try:
+            resolved = resolved or self.e.cfg.engine_for(agent, provider)
+            model = (resolved.model if resolved else
+                     self.e.opencode_runtime.model if use_opencode else launch.launched_model(provider))
+            attempt_id = self.store.new_attempt(job["id"], branch, str(workdir), provider,
+                                                runtime="opencode" if use_opencode else "openhands", model=model,
+                                                piece_id=piece_id, role=role)
+            name = isolation.new_direct_name()
+            self.store.update_attempt(attempt_id, container=name)  # before Docker can run it
             _, sha = recovery.prepare(workdir, clone, branch, token=self.e.token, source=source)
             self.store.update_attempt(attempt_id, starting_sha=sha)
             for repo, repo_source in extra_repos:
@@ -163,6 +167,11 @@ class TeamRunner:
                                   use_opencode=use_opencode, resumable=False, read_only=read_only,
                                   writable=writable)
         except Exception as exc:  # noqa: BLE001 - the caller decides what a failed start means
+            if name is None:  # no container was named, so there is nothing to stop
+                if attempt_id is not None:
+                    self.store.update_attempt(attempt_id, status="launch-failed", detail=self.e._clean(exc),
+                                              finished_at=now())
+                return None, self.e._clean(exc, 300)
             return None, self.e.abort_spawn(attempt_id, name, exc, use_opencode=use_opencode)
         if not use_opencode:
             self.e.record_worker(attempt_id, worker)
@@ -195,44 +204,51 @@ class TeamRunner:
             if job["reason"] != f"waiting for the lead: {why}":
                 self.store.set_state(job["id"], job["state"], f"waiting for the lead: {why}")
             return
+        # Everything that can raise comes before the checkpoints are taken, so a failure keeps them.
         repos = Store.repos(job)
         main = repos[0]
-        settings = self._repo_settings(main)
-        integration = settings["integration_branch"]
+        repo_settings = {r: self._repo_settings(r) for r in repos}
+        settings = repo_settings[main]
         for repo in repos:
-            self.e.git.ensure_branch(repo, self._repo_settings(repo)["integration_branch"])
+            self.e.git.ensure_branch(repo, repo_settings[repo]["integration_branch"])
         readable = [r for r in json.loads(job["readable_repos_json"] or "[]") if r not in repos]
-        checkpoints = self.store.take_checkpoints(job["id"])
-        n = job["lead_runs"] + 1
         rows = self.store.pieces(job["id"])
         reviews = self.store.reviews(job["id"])
         notes = {}
         for r in reviews:
             if r["kind"] == "piece":
                 notes.setdefault(r["piece_id"], []).extend(r["notes"])
-        state = lead.lead_state(
-            request=job["instruction"], messages=[m["text"] for m in self.store.messages(job["id"])],
-            repos=repos, builders=team_rules.builder_order(team, settings_doc),
-            pieces=[dict(p, review_notes=notes.get(p["id"], [])) for p in rows],
-            final_reviews=[{"verdict": r["verdict"], "gaps": r["notes"]} for r in reviews if r["kind"] == "final"],
-            checkpoint="; ".join(checkpoints),
-            limits={"pieces_left": self.e.cfg.limit("pieces") - len(rows),
-                    "lead_runs_left": self.e.cfg.limit("lead_runs") - n,
-                    "final_reviews_left": self.e.cfg.limit("final_rounds") - job["final_rounds"]})
-        extra = [(r, self._repo_settings(r)["integration_branch"]) for r in repos[1:]]
+        extra = [(r, repo_settings[r]["integration_branch"]) for r in repos[1:]]
         extra += [(r, "origin/HEAD") for r in readable]
-        self.store.set_state(job["id"], "leading", "", lead_runs=n)
-        attempt_id, problem = self._start(
-            job, role="lead", agent=team["lead"], provider=provider,
-            workdir=self.e.workspace_root / f"{job['id']}-lead{n}", clone=self.e.git.clone_url(main),
-            source=integration, branch=f"team/{job['id']}-lead", settings=self._budget(settings, provider),
-            prompt=team_prompts.lead_prompt(main_repo=main, other_repos=repos[1:] + readable),
-            read_only=True, writable=(lead.LEAD_FILE,), extra_repos=extra,
-            files={lead.STATE_FILE: json.dumps(state, indent=1)})
+        clone = self.e.git.clone_url(main)
+        prompt = team_prompts.lead_prompt(main_repo=main, other_repos=repos[1:] + readable)
+        messages = [m["text"] for m in self.store.messages(job["id"])]
+        builders = team_rules.builder_order(team, settings_doc)
+        n = job["lead_runs"] + 1
+        checkpoints = self.store.take_checkpoints(job["id"])
+        try:
+            state = lead.lead_state(
+                request=job["instruction"], messages=messages, repos=repos, builders=builders,
+                pieces=[dict(p, review_notes=notes.get(p["id"], [])) for p in rows],
+                final_reviews=[{"verdict": r["verdict"], "gaps": r["notes"]} for r in reviews
+                               if r["kind"] == "final"],
+                checkpoint="; ".join(checkpoints),
+                limits={"pieces_left": self.e.cfg.limit("pieces") - len(rows),
+                        "lead_runs_left": self.e.cfg.limit("lead_runs") - n,
+                        "final_reviews_left": self.e.cfg.limit("final_rounds") - job["final_rounds"]})
+            self.store.set_state(job["id"], "leading", "", lead_runs=n)
+            attempt_id, problem = self._start(
+                job, role="lead", agent=team["lead"], provider=provider,
+                workdir=self.e.workspace_root / f"{job['id']}-lead{n}", clone=clone,
+                source=settings["integration_branch"], branch=f"team/{job['id']}-lead",
+                settings=self._budget(settings, provider), prompt=prompt,
+                read_only=True, writable=(lead.LEAD_FILE,), extra_repos=extra,
+                files={lead.STATE_FILE: json.dumps(state, indent=1)})
+        except Exception:
+            self._restore_lead(job, checkpoints, job["reason"])  # step() records why
+            raise
         if attempt_id is None:
-            for checkpoint in checkpoints:  # the next tick tries again
-                self.store.add_checkpoint(job["id"], checkpoint)
-            self.store.set_state(job["id"], "leading", f"the lead could not start: {problem}", lead_runs=n - 1)
+            self._restore_lead(job, checkpoints, f"the lead could not start: {problem}")
             return
         for message in self.store.pending_messages(job["id"]):
             self.store.mark_delivered(message["id"], attempt_id)
@@ -240,6 +256,12 @@ class TeamRunner:
             bases = {main: self.store.attempt(attempt_id)["starting_sha"]}
             bases.update({r: self.prepared[r] for r in repos[1:]})
             self.store.set_state(job["id"], "leading", "", bases_json=json.dumps(bases))
+
+    def _restore_lead(self, job, checkpoints, reason):
+        """Give back a lead start that failed: its checkpoints wake the next tick, its run is not counted."""
+        for checkpoint in checkpoints:
+            self.store.add_checkpoint(job["id"], checkpoint)
+        self.store.set_state(job["id"], "leading", reason, lead_runs=job["lead_runs"])
 
     def _approved(self, job):
         """An approving final review that saw every piece merged so far."""

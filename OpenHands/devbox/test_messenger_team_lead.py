@@ -1,9 +1,12 @@
+import contextlib
+import io
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from messenger import lead
-from team_fixture import TeamCase, piece
+from messenger import agents, lead
+from team_fixture import SETTINGS, TeamCase, piece
 
 
 class StartTests(TeamCase):
@@ -32,6 +35,58 @@ class StartTests(TeamCase):
         self.assertEqual(job["state"], "needs-you")
         self.assertIn("archived", job["reason"])
         self.assertIsNone(self.live("lead"))
+
+    def test_an_archived_lead_stays_needs_you_across_ticks(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        next(a for a in raw["agents"] if a["id"] == "frontier")["archived"] = True
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.eng.team.tick()
+        version = self.thread()["version"]
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.eng.team.tick()
+        self.eng.team.tick()
+        self.assertEqual((self.thread()["state"], self.thread()["version"]), ("needs-you", version))
+
+    def test_a_lead_that_cannot_start_keeps_its_checkpoints_and_run(self):
+        real = agents.LiveConfig.engine_for
+        calls = []
+
+        def flaky(cfg, contact_id, provider):
+            calls.append(contact_id)
+            if len(calls) == 1:
+                raise RuntimeError("settings unreadable")
+            return real(cfg, contact_id, provider)
+
+        with patch.object(agents.LiveConfig, "engine_for", flaky):
+            self.tick()
+            job = self.thread()
+            self.assertEqual((self.store.checkpoints(self.job), job["lead_runs"]), (["start"], 0))
+            self.assertIn("could not start", job["reason"])
+            self.assertEqual(self.store.attempts(self.job), [])
+            self.tick()
+        self.assertIsNotNone(self.live("lead"))
+        self.assertEqual(self.thread()["lead_runs"], 1)
+        self.assertTrue(self.woke("start"))
+
+    def test_an_unreadable_repository_keeps_the_checkpoints_and_run(self):
+        reads = []
+
+        def settings(repo):
+            reads.append(repo)
+            if repo == "o/kit" and reads.count(repo) == 1:
+                raise ConnectionError("gitea down")
+            return SETTINGS
+
+        self.git.settings.side_effect = settings
+        with contextlib.redirect_stderr(io.StringIO()):  # step() logs the failure
+            self.tick()
+        job = self.thread()
+        self.assertEqual((self.store.checkpoints(self.job), job["lead_runs"]), (["start"], 0))
+        self.assertIn("gitea down", job["reason"])
+        self.tick()
+        self.assertIsNotNone(self.live("lead"))
+        self.assertEqual(self.thread()["lead_runs"], 1)
+        self.assertEqual(reads.count("o/kit"), 2)  # once per lead start, not once per use
 
 
 class ActionTests(TeamCase):
@@ -78,6 +133,15 @@ class ActionTests(TeamCase):
         self.tick()
         self.assertEqual(self.thread()["state"], "needs-you")
         self.assertIn("25", self.thread()["reason"])
+
+    def test_the_lead_run_limit_holds_across_real_ticks(self):
+        self.store.set_state(self.job, "leading", "", lead_runs=25)
+        self.store.add_checkpoint(self.job, "start")
+        self.eng.team.tick()
+        self.eng.team.tick()
+        job = self.thread()
+        self.assertEqual((job["state"], job["lead_runs"]), ("needs-you", 25))
+        self.assertIsNone(self.live("lead"))
 
     def test_owner_messages_wake_the_lead_and_reach_its_state(self):
         self.tick()
