@@ -4,8 +4,12 @@ Workers hold no credentials, so they cannot search Gitea for reusable code
 themselves. This server holds the bot token on the host and answers a fixed
 set of GET routes, each mapped to one read-only Gitea API call. Nothing a
 worker sends is forwarded as a path, header or method: the token's write
-access never reaches a worker. A repository is in the catalog exactly when
-the bot can read it, so the owner opts one in by granting the bot access.
+access never reaches a worker.
+
+The token is the owner's, scoped to read:repository (service.py), so every
+repository the owner has, including new ones, is in the catalog with no
+per-repository setup. The owner is a site admin who can also read other
+users' repositories, so only *owners* are served.
 """
 
 from __future__ import annotations
@@ -38,6 +42,10 @@ class BadRequest(Exception):
     pass
 
 
+class NotServed(Exception):
+    """A repository outside the catalog's owners; answered exactly like a missing one."""
+
+
 class Upstream:
     """The Gitea API, read with the bot token. GET only."""
 
@@ -56,11 +64,17 @@ class Upstream:
             return json.loads(response.read(FILE_LIMIT))
 
 
-def _repo(query) -> str:
+def _repo(query, owners: frozenset[str] | None) -> str:
     repo = (query.get("repo") or [""])[0]
     if not REPO.fullmatch(repo) or ".." in repo:
         raise BadRequest("repo must be OWNER/NAME")
+    if not _served(repo, owners):
+        raise NotServed(repo)
     return repo
+
+
+def _served(repo: str, owners: frozenset[str] | None) -> bool:
+    return owners is None or repo.split("/", 1)[0].lower() in owners
 
 
 def _ref(query, upstream: Upstream, repo: str) -> str:
@@ -79,7 +93,7 @@ def _path(query) -> str:
     return path
 
 
-def search(upstream: Upstream, query) -> list[dict]:
+def search(upstream: Upstream, query, owners: frozenset[str] | None = None) -> list[dict]:
     text = (query.get("q") or [""])[0].strip()
     if not text or len(text) > 100:
         raise BadRequest("q is required (at most 100 characters)")
@@ -89,7 +103,7 @@ def search(upstream: Upstream, query) -> list[dict]:
              "language": r.get("language") or "", "topics": r.get("topics") or [],
              "updated": r.get("updated_at"), "default_branch": r.get("default_branch"),
              "archived": bool(r.get("archived"))}
-            for r in found.get("data") or []]
+            for r in found.get("data") or [] if _served(r["full_name"], owners)]
 
 
 def readme_path(upstream: Upstream, repo: str, ref: str) -> str:
@@ -115,7 +129,10 @@ def tree(upstream: Upstream, repo: str, ref: str) -> dict:
     return {"repo": repo, "ref": ref, "paths": paths[:TREE_LIMIT], "truncated": len(paths) > TREE_LIMIT}
 
 
-def make_handler(upstream: Upstream, log=print):
+def make_handler(upstream: Upstream, owners=None, log=print):
+    """*owners*, when given, limits the catalog to repositories of those users or orgs."""
+    owners = frozenset(owner.lower() for owner in owners) if owners else None
+
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         timeout = 60
@@ -153,18 +170,18 @@ def make_handler(upstream: Upstream, log=print):
                 elif url.path == "/health":
                     self._json(200, {"ok": True})
                 elif url.path == "/search":
-                    self._json(200, search(upstream, query))
+                    self._json(200, search(upstream, query, owners))
                 elif url.path == "/tree":
-                    repo = _repo(query)
+                    repo = _repo(query, owners)
                     self._json(200, tree(upstream, repo, _ref(query, upstream, repo)))
                 elif url.path in ("/readme", "/file"):
-                    repo = _repo(query)
+                    repo = _repo(query, owners)
                     ref = _ref(query, upstream, repo)
                     path = readme_path(upstream, repo, ref) if url.path == "/readme" else _path(query)
                     with upstream.open(f"/repos/{repo}/raw/{quote(path)}", {"ref": ref}) as response:
                         self._stream(response, FILE_LIMIT, "text/plain; charset=utf-8")
                 elif url.path == "/archive":
-                    repo = _repo(query)
+                    repo = _repo(query, owners)
                     ref = _ref(query, upstream, repo)
                     with upstream.open(f"/repos/{repo}/archive/{quote(ref, safe='')}.tar.gz") as response:
                         self._stream(response, ARCHIVE_LIMIT, "application/gzip")
@@ -174,6 +191,8 @@ def make_handler(upstream: Upstream, log=print):
                 self._json(400, {"error": str(exc)})
             except FileNotFoundError as exc:
                 self._json(404, {"error": str(exc)})
+            except NotServed:
+                self._json(404, {"error": "not found"})
             except urllib.error.HTTPError as exc:
                 # A repository the bot cannot read looks the same as a missing one.
                 status = 404 if exc.code in (401, 403, 404) else 502

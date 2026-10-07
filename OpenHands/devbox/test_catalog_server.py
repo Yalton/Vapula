@@ -5,19 +5,41 @@ from __future__ import annotations
 import http.client
 import http.server
 import json
+import os
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).parent))
-from catalog import server
+from catalog import server, service
 
 TOKEN = "bot-secret"
 REPOS = [{"full_name": "yalt/GodotKits", "description": "Portable Godot 4 / C# systems library",
           "language": "C#", "topics": [], "updated_at": "2026-10-01T00:00:00Z",
-          "default_branch": "main", "archived": False, "clone_url": "https://x/y.git", "private": True}]
+          "default_branch": "main", "archived": False, "clone_url": "https://x/y.git", "private": True},
+         {"full_name": "someone/their-game", "description": "Another user's Godot game", "language": "GDScript",
+          "topics": [], "updated_at": "2026-09-01T00:00:00Z", "default_branch": "main", "archived": False}]
+
+
+class ServiceTests(unittest.TestCase):
+    def test_the_owner_token_is_preferred_and_the_bot_token_is_the_fallback(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"FLEET_CATALOG_TOKEN_FILE": ""}), \
+                patch.object(service, "CONFIG", Path(home)):
+            self.assertEqual(service.token_file(), Path(home) / "gitea-token")
+            (Path(home) / "catalog-token").write_text("owner")
+            self.assertEqual(service.token_file(), Path(home) / "catalog-token")
+
+    def test_owners_default_to_yalt_and_accept_a_list(self):
+        with patch.dict(os.environ, {"FLEET_CATALOG_OWNERS": ""}):
+            self.assertEqual(service.owners(), [])
+        os.environ.pop("FLEET_CATALOG_OWNERS", None)
+        self.assertEqual(service.owners(), ["yalt"])
+        with patch.dict(os.environ, {"FLEET_CATALOG_OWNERS": "yalt, games"}):
+            self.assertEqual(service.owners(), ["yalt", "games"])
 
 
 class CatalogTests(unittest.TestCase):
@@ -80,7 +102,7 @@ class CatalogTests(unittest.TestCase):
         self.addCleanup(self.gitea.server_close)
         self.addCleanup(self.gitea.shutdown)
         upstream = server.Upstream(f"http://127.0.0.1:{self.gitea.server_port}", TOKEN)
-        self.catalog = server.serve(("127.0.0.1", 0), server.make_handler(upstream, log=lambda line: None))
+        self.catalog = server.serve(("127.0.0.1", 0), server.make_handler(upstream, ["Yalt"], log=lambda line: None))
         threading.Thread(target=self.catalog.serve_forever, daemon=True).start()
         self.addCleanup(self.catalog.server_close)
         self.addCleanup(self.catalog.shutdown)
@@ -102,6 +124,17 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual((method, path, query["q"], query["includeDesc"]),
                          ("GET", "/api/v1/repos/search", ["godot"], ["true"]))
         self.assertEqual(auth, f"token {TOKEN}")
+
+    def test_another_users_repository_is_neither_listed_nor_served(self):
+        """The owner's token is a site admin's: it can read other users' repositories."""
+        status, body = self.request("GET", "/search?q=godot")
+        self.assertEqual([r["repo"] for r in json.loads(body)], ["yalt/GodotKits"])
+        before = len(self.seen)
+        for route in ("/readme", "/tree", "/archive"):
+            with self.subTest(route):
+                status, body = self.request("GET", f"{route}?repo=someone/their-game")
+                self.assertEqual((status, json.loads(body)), (404, {"error": "not found"}))
+        self.assertEqual(len(self.seen), before)
 
     def test_readme_tree_file_and_archive_default_to_the_default_branch(self):
         self.assertEqual(self.request("GET", "/readme?repo=yalt/GodotKits"), (200, b"# GodotKits\n"))
