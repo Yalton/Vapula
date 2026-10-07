@@ -266,7 +266,17 @@ Two behaviours to expect. If a bead's tier is blocked (for example frontier over
 
 ### Step 7 (owner): backups
 
-`ssh yalt@192.168.1.154 'systemctl --user start beads-backup.service; journalctl --user -u beads-backup -n 20'` succeeds and `~/beads-backup/vap` exists. Gitea off-box copy: add `CALL dolt_remote('add','gitea','<yalt/beads-backup Dolt remote URL>')` per database and rerun. The `dolt_push` to the Gitea remote has not been tested, so if Dolt cannot push to it, file a bead for it rather than blocking rollout (the local backup still runs).
+`ssh yalt@192.168.1.154 'systemctl --user start beads-backup.service; journalctl --user -u beads-backup -n 20'` succeeds and `~/beads-backup/vap` exists.
+
+Off-box copy: every database pushes to one Gitea repo, `yalt/beads-backup`, each under its own ref, `refs/dolt/<db>` (so `refs/dolt/ail`, `refs/dolt/vap`). The nightly script adds the `gitea` remote itself when a database has none: `CALL dolt_remote('add','gitea','git@gitea.example:yalt/beads-backup.git','--ref','refs/dolt/<db>')`, then pushes `main`. Override the URL with `BEADS_BACKUP_GIT_URL`; set it to empty to skip the off-box push. The Gitea repo needs an initial commit before Dolt can push refs to it; it has one now.
+
+Restore from the off-box copy:
+
+```bash
+dolt clone --ref refs/dolt/<db> git@gitea.example:yalt/beads-backup.git <db>
+```
+
+A failed add or push makes the unit exit nonzero but the remaining databases still run.
 
 ### Step 8
 
