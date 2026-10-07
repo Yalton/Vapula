@@ -329,8 +329,10 @@ def prepare_worker_workspace(workdir, repo, branch, bot, token, base=None):
 
 
 def tracked_repos(token):
-    """Every repository the bot collaborates on. Access *is* the fleet's repo set:
-    add the bot to a repo and it is tracked; remove it and it is not. The
+    """Every repository the bot can push to. Write access *is* the fleet's repo
+    set: give the bot write on a repo and it is tracked; remove it and it is
+    not. Read-only access only puts a repo in the Gitea catalog workers search
+    for reusable code (catalog/server.py); the scanner never works it. The
     messenger's org is the exception: it is skipped by name."""
     repos, page = [], 1
     while True:
@@ -338,7 +340,8 @@ def tracked_repos(token):
         if not batch:
             break
         repos.extend(r["full_name"] for r in batch
-                     if r["full_name"].split("/", 1)[0].lower() != MESSENGER_ORG.lower())
+                     if (r.get("permissions") or {}).get("push")
+                     and r["full_name"].split("/", 1)[0].lower() != MESSENGER_ORG.lower())
         if len(batch) < 50:
             break
         page += 1
