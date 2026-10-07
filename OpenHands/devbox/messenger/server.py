@@ -338,6 +338,10 @@ class App:
             return self._json(409, {"error": "this job has finished"})
         payload = payload if isinstance(payload, dict) else {}
         _, repos, chosen = self._team_input({**payload, "instruction": row["instruction"]})
+        held = sorted({p["repo"] for p in self.store.pieces(thread_id)
+                       if p["state"] not in ("merged", "cancelled") and p["repo"] not in repos})
+        if held:
+            raise BadInput("repos", f"Keep {', '.join(held)}: pieces there are not finished.")
         self.store.set_team(thread_id, chosen, repos)
         self.store.add_checkpoint(thread_id, "team-changed")
         self.wake.set()

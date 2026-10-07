@@ -133,6 +133,18 @@ class TeamApiTests(ServerCase):
         self.assertEqual((status, body["field"]), (400, "team.builders.0"))
         self.assertEqual(self.store.checkpoints(job), [])
 
+    def test_a_repository_with_unfinished_pieces_stays_on_the_job(self):
+        job = self.create(repos=["o/r", "o/kit"])[1]["thread"]["id"]
+        self.store.add_pieces(job, [piece("p1", "o/kit"), piece("p2", "o/kit")])
+        self.store.update_piece(job, "p1", state="merged")
+        put = {"team": dict(SAMPLE["team"]), "repos": ["o/r"]}
+        status, body = self.json("PUT", f"/api/threads/{job}/team", put)
+        self.assertEqual((status, body["field"]), (400, "repos"))
+        self.assertIn("o/kit", body["error"])
+        self.assertEqual(self.store.repos(self.store.thread(job)), ["o/r", "o/kit"])
+        self.store.update_piece(job, "p2", state="cancelled")  # finished pieces do not hold a repository
+        self.assertEqual(self.json("PUT", f"/api/threads/{job}/team", put)[0], 200)
+
     def test_only_an_unfinished_team_job_changes_its_team(self):
         chat = self.store.create_direct("local", "o/r", "chat")
         put = {"team": dict(SAMPLE["team"]), "repos": ["o/r"]}
