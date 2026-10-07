@@ -33,6 +33,7 @@ def _prepared(workdir, *args, **kwargs):
 
 class TeamCase(unittest.TestCase):
     workers = 4
+    real_git = False  # True: real clones, commits and pushes; only the verifier container is faked
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -62,10 +63,16 @@ class TeamCase(unittest.TestCase):
         self.gated = {}   # attempt id -> engine.Gate
         launch_patch = patch("fleet.launch.start", side_effect=lambda workdir, prompt, provider, **kw:
                              (Worker(kw["name"], "http://e", "k", "conv"), ""))
-        patches = [
+        faked_git = [
             patch("fleet.recovery.prepare", side_effect=_prepared),
             patch("fleet.recovery.commit", side_effect=lambda candidate, message: f"commit-{candidate.workspace.name}"),
             patch("fleet.recovery.push"),
+            patch.object(engine.Engine, "gate", lambda eng, attempt, trusted, clone, settings, consume=None:
+                         self.gated.get(attempt["id"]) or self.good_gate(trusted, consume)),
+        ]
+        real_git = [patch("fleet.isolation.verify", return_value=(True, "Ran 1 test\n\nOK"))]
+        patches = [
+            *(real_git if self.real_git else faked_git),
             patch("fleet.isolation.new_direct_name", side_effect=lambda: next(names)),
             patch("fleet.isolation.running_containers", return_value=set()),
             patch("fleet.isolation.reclaim_candidate"),
@@ -73,8 +80,6 @@ class TeamCase(unittest.TestCase):
             patch("fleet.launch.stop_and_revoke"),
             patch("messenger.worker_events.fetch_events", return_value=[]),
             patch.object(engine.Engine, "worker_status", lambda eng, attempt: self.status.get(attempt["id"])),
-            patch.object(engine.Engine, "gate", lambda eng, attempt, trusted, clone, settings, consume=None:
-                         self.gated.get(attempt["id"]) or self.good_gate(trusted, consume)),
         ]
         for p in patches:
             started = p.start()

@@ -525,7 +525,8 @@ class TeamRunner:
         """Push the reviewed commit and open its pull request; both steps are idempotent."""
         settings = self._repo_settings(p["repo"])
         trusted = Path(p["checkout"])
-        recovery.push(trusted, p["branch"], token=self.e.token)
+        # A rebuilt piece's checkout was cloned from the previous round's, so its origin is not Gitea.
+        recovery.push(trusted, p["branch"], token=self.e.token, remote_url=self.e.git.clone_url(p["repo"]))
         body = (base.read_bookkeeping(trusted, base.pr_body_path(trusted), base.PR_BODY)
                 or piece_pr_body(job, p, ""))
         pull = self.e.git.open_pull(p["repo"], head=p["branch"], base=settings["integration_branch"],

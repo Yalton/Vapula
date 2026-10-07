@@ -330,9 +330,13 @@ def commit(candidate: Candidate, message: str) -> str:
     return _git(candidate.workspace, "rev-parse", "HEAD").stdout.strip()
 
 
-def push(workspace: Path, branch: str, *, token: str) -> None:
-    """Push a previously persisted candidate SHA with ephemeral credentials."""
-    _git(workspace, "push", "origin", f"HEAD:{branch}", token=token)
+def push(workspace: Path, branch: str, *, token: str, remote_url: str | None = None) -> None:
+    """Push a previously persisted candidate SHA with ephemeral credentials.
+
+    *remote_url* pushes there instead of origin: a checkout cloned from a local
+    controller checkout has that directory, not Gitea, as its origin.
+    """
+    _git(workspace, "push", remote_url or "origin", f"HEAD:{branch}", token=token, remote_url=remote_url)
 
 
 def prepare_conflict(workdir: str | Path, clean_url: str, branch: str,
