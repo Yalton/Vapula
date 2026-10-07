@@ -77,6 +77,24 @@ class ValidateTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertTrue(self.check(actions, existing))
 
+    def test_cancel_in_a_batch_blocks_later_dependency_and_reassign(self):
+        existing = [dict(piece("p1"), state="pending")]
+        for later in ({"add_pieces": [piece("p2", depends_on=["p1"])]}, {"reassign": {"p1": "clio"}}):
+            with self.subTest(later=later):
+                self.assertTrue(self.check([{"cancel_pieces": ["p1"], "why": "x"}, later], existing))
+
+    def test_long_chains_do_not_recurse(self):
+        edges = {f"p{i}": [f"p{i - 1}"] for i in range(1, 5000)}
+        edges["p0"] = []
+        self.assertFalse(lead._cycle(edges))
+        edges["p0"] = ["p4999"]
+        self.assertTrue(lead._cycle(edges))
+
+    def test_over_limit_batches_return_the_limit_problem(self):
+        chain = [piece("p0")] + [piece(f"p{i}", depends_on=[f"p{i - 1}"]) for i in range(1, 999)]
+        problems = self.check([{"add_pieces": chain}])
+        self.assertIn("a job may have at most 4 pieces", problems)
+
     def test_done_is_allowed_after_an_approving_final_review(self):
         self.assertEqual(lead.validate([{"done": "ok"}], pieces=[], **{**self.KW, "approved": True}), [])
 

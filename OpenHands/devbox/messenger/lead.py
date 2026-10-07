@@ -101,17 +101,23 @@ def read_actions(workspace):
 
 
 def _cycle(edges):
-    seen, done = set(), set()
-    def visit(node):
-        if node in done:
-            return False
-        if node in seen:
-            return True
-        seen.add(node)
-        found = any(visit(dep) for dep in edges.get(node, ()))
-        done.add(node)
-        return found
-    return any(visit(node) for node in edges)
+    """Kahn's algorithm, so a long dependency chain cannot exhaust the recursion limit."""
+    waiting = {node: sum(1 for d in deps if d in edges) for node, deps in edges.items()}
+    dependents = {}
+    for node, deps in edges.items():
+        for dep in deps:
+            if dep in edges:
+                dependents.setdefault(dep, []).append(node)
+    queue = [node for node, count in waiting.items() if count == 0]
+    resolved = 0
+    while queue:
+        node = queue.pop()
+        resolved += 1
+        for child in dependents.get(node, ()):
+            waiting[child] -= 1
+            if waiting[child] == 0:
+                queue.append(child)
+    return resolved < len(edges)
 
 
 def validate(actions, *, pieces, repos, builders, readable, piece_limit, approved):
@@ -148,13 +154,15 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
             for pid in action["cancel_pieces"]:
                 if pid not in states or states[pid] in ("merged", "cancelled"):
                     problems.append(f"piece {pid} cannot be cancelled")
+                else:
+                    states[pid] = "cancelled"
         elif "read_repos" in action:
             problems += [f"{r} cannot be read" for r in action["read_repos"] if not readable(r)]
         elif "done" in action and not approved:
             problems.append("done needs an approving final review since the last merge")
     if len(pieces) + added > piece_limit:
         problems.append(f"a job may have at most {piece_limit} pieces")
-    if _cycle(edges):
+    elif _cycle(edges):
         problems.append("piece dependencies form a cycle")
     return problems
 
