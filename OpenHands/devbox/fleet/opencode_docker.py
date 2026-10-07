@@ -23,6 +23,11 @@ from fleet import isolation
 from fleet.opencode_client import OpenCodeClient
 
 NAME_PATTERN = r"fleet-(?:opencode|direct|worker)-[a-zA-Z0-9_-]+"
+# umask 0007, as for Claude Code workers (claude_worker.COMMAND): what the
+# agent and its tools create stays writable by the controller's group, which
+# the checkout is mounted with. Without it a Godot import left 0755 directories
+# owned by UID 10001 that the controller could not remove.
+SERVE_COMMAND = "umask 0007; exec opencode serve --hostname 0.0.0.0 --port 4096"
 # A timed-out `docker run` may still be committed by the daemon afterwards, so
 # one proof of absence is not enough until this long after the name was noted.
 SETTLE_SECONDS = 600
@@ -217,9 +222,9 @@ async def start_opencode_worker(
         "--publish", "127.0.0.1::4096",
         *isolation.skills_mount(isolation.OPENCODE_SKILLS_MOUNT),
         *isolation.env_args(values),
-        "--entrypoint", "opencode",
+        "--entrypoint", "/bin/sh",
         image or os.environ.get("FLEET_OPENCODE_IMAGE", isolation.IMAGE),
-        "serve", "--hostname", "0.0.0.0", "--port", "4096",
+        "-c", SERVE_COMMAND,
     ]
     deadline = asyncio.get_running_loop().time() + health_timeout
     launch_uncertain = False
