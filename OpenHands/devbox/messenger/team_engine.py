@@ -60,7 +60,11 @@ class TeamRunner:
                 if launched and attempt["runtime"] != "opencode":
                     continue
                 if attempt["runtime"] == "opencode" and attempt["container"]:
-                    self.e._stop_attempt(attempt)
+                    try:
+                        self.e._stop_attempt(attempt)
+                    except Exception as exc:  # noqa: BLE001 - one stuck stop must not keep the messenger down
+                        print(f"messenger: {job['id']} could not stop {attempt['container']}: "
+                              f"{self.e._clean(exc)}", file=sys.stderr)
                 # Keep any container name: the reaper stops a half-started worker.
                 self.store.update_attempt(attempt["id"], status="interrupted", finished_at=now())
                 if attempt["role"] == "lead":

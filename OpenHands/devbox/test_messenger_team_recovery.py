@@ -1,3 +1,5 @@
+import contextlib
+import io
 import unittest
 from unittest.mock import patch
 
@@ -45,6 +47,19 @@ class RecoveryTests(TeamCase):
         self.assertEqual(self.store.attempt(attempt["id"])["status"], "interrupted")
         self.tick()
         self.assertNotEqual(self.live("builder", "p1")["id"], attempt["id"])
+
+    def test_a_stop_that_fails_during_recovery_does_not_stop_the_messenger(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2")]})
+        first, second = self.live("builder", "p1"), self.live("builder", "p2")
+        for attempt in (first, second):
+            self.store.update_attempt(attempt["id"], runtime="opencode")
+        with patch.object(engine.Engine, "_stop_attempt", side_effect=[RuntimeError("docker down"), None]), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.restart()
+        self.assertIn("docker down", err.getvalue())
+        self.assertEqual([self.store.attempt(a["id"])["status"] for a in (first, second)],
+                         ["interrupted", "interrupted"])
 
     def test_a_worker_that_never_named_a_container_is_not_stopped(self):
         self.tick()
