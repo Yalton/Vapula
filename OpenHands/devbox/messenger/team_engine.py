@@ -303,7 +303,7 @@ class TeamRunner:
                 final_reviews=[{"verdict": r["verdict"], "gaps": r["notes"]} for r in reviews
                                if r["kind"] == "final"],
                 checkpoint="; ".join(checkpoints),
-                limits={"pieces_left": self.e.cfg.limit("pieces") - len(rows),
+                limits={"pieces_left": self.e.cfg.limit("pieces") - len(lead.unfinished(p["state"] for p in rows)),
                         "lead_runs_left": self.e.cfg.limit("lead_runs") - n,
                         "final_reviews_left": self.e.cfg.limit("final_rounds") - job["final_rounds"]})
             self.store.set_state(job["id"], "leading", "", lead_runs=n)

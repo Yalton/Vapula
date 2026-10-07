@@ -32,6 +32,8 @@ Rules:
 - Give each piece to the cheapest builder that can do it well; move a stuck piece to a stronger builder or
   split it.
 - Piece ids are p1, p2, ... and are never reused. Titles at most 80 characters.
+- limits.pieces_left is how many more unfinished pieces the job may hold at once; merged, stuck and cancelled
+  pieces do not count. A large request is built in stages: add the next pieces as earlier ones merge.
 - Never ask the owner questions you could answer by reading the code; decide and say what you assumed.
 """
 
