@@ -102,6 +102,14 @@ class ReviewTests(Planned):
         self.assertNotEqual(second["id"], first["id"])
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "reviewing")
 
+    def test_an_approval_after_a_failed_reviewer_clears_the_failure_count(self):
+        self.built()
+        self.finish("piece-review", "p1", status="ERROR")
+        self.tick()
+        self.review("p1", "approve")
+        p = self.store.piece(self.job, "p1")
+        self.assertEqual((p["state"], p["failures"]), ("publishing", 0))
+
     def test_a_reviewer_on_the_builders_model_is_swapped_for_the_paired_model(self):
         raw = json.loads((self.root / "fleet.json").read_text())
         raw["team"]["piece_reviewer"] = "local"

@@ -478,7 +478,7 @@ class TeamRunner:
         self.store.add_review(job["id"], p["id"], "piece", round_, team["piece_reviewer"], attempt["model"],
                               verdict["verdict"], verdict["notes"])
         if verdict["verdict"] == "approve":
-            self.store.update_piece(job["id"], p["id"], state="publishing", note="")
+            self.store.update_piece(job["id"], p["id"], state="publishing", failures=0, note="")
             return self._publishing(job, self.store.piece(job["id"], p["id"]), team, settings_doc)
         if round_ >= self.e.cfg.limit("review_rounds"):
             return self._stuck(job, p, f"the reviewer still asked for changes after {round_} rounds")
@@ -492,7 +492,7 @@ class TeamRunner:
             return self._start_review(job, self.store.piece(job["id"], p["id"]), team, settings_doc)
         self.store.add_review(job["id"], p["id"], "piece", p["review_rounds"] + 1, team["piece_reviewer"], model,
                               "approve", [f"reviewer failed twice ({problem[:500]}); approved without review"])
-        self.store.update_piece(job["id"], p["id"], state="publishing",
+        self.store.update_piece(job["id"], p["id"], state="publishing", failures=0,
                                 note="reviewer failed twice; approved without review")
         return self._publishing(job, self.store.piece(job["id"], p["id"]), team, settings_doc)
 
