@@ -387,6 +387,12 @@ class TeamStoreTests(unittest.TestCase):
         self.assertEqual(self.store.take_checkpoints(self.tid), ["start", "piece-merged:p1"])
         self.assertEqual(self.store.take_checkpoints(self.tid), [])
 
+    def test_taking_checkpoints_changes_the_thread_version(self):
+        self.store.add_checkpoint(self.tid, "start")
+        version = self.store.thread(self.tid)["version"]
+        self.store.take_checkpoints(self.tid)
+        self.assertGreater(self.store.thread(self.tid)["version"], version)
+
     def test_attempts_and_events_carry_piece_and_role(self):
         aid = self.store.new_attempt(self.tid, "team/x-p1", "/w", "local", piece_id="p1", role="builder")
         self.assertEqual([a["id"] for a in self.store.live_attempts(self.tid)], [aid])

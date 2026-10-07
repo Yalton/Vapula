@@ -471,7 +471,9 @@ class Store:
             row = db.execute("SELECT checkpoints_json FROM threads WHERE id = ?", (thread_id,)).fetchone()
             if row is None:
                 raise KeyError(thread_id)
-            db.execute("UPDATE threads SET checkpoints_json = '[]' WHERE id = ?", (thread_id,))
+            if row["checkpoints_json"] != "[]":  # the UI stream sees the lead take them
+                db.execute("UPDATE threads SET checkpoints_json = '[]', version = ?, updated_at = ? WHERE id = ?",
+                           (self._bump(db), now(), thread_id))
         return json.loads(row["checkpoints_json"])
 
     def add_pieces(self, thread_id, pieces):
