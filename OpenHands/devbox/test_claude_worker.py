@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -81,6 +82,15 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("--cap-drop", args)
         self.assertIn("claude -p \"$FLEET_PROMPT\"", args[-1])
         self.assertIn("--output-format stream-json", args[-1])
+
+    def test_the_gitea_catalog_url_reaches_the_worker_only_when_deployed(self):
+        with patch.dict(os.environ, {"FLEET_CATALOG_URL": "http://172.17.0.1:8792"}):
+            args, envs = claude_worker.launch_args(WORKER.container, Path("/w"), "fix it", "tok", "sess")
+        self.assertEqual(envs["FLEET_CATALOG_URL"], "http://172.17.0.1:8792")
+        self.assertEqual(args[args.index("FLEET_CATALOG_URL") - 1], "--env")
+        with patch.dict(os.environ, {"FLEET_CATALOG_URL": ""}):
+            _, envs = claude_worker.launch_args(WORKER.container, Path("/w"), "fix it", "tok", "sess")
+        self.assertNotIn("FLEET_CATALOG_URL", envs)
 
     def test_a_state_directory_is_mounted_as_the_config_dir_and_resume_reuses_the_session(self):
         args, envs = claude_worker.launch_args(WORKER.container, Path("/w"), "more", "tok", "sess",

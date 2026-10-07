@@ -22,6 +22,7 @@ work goes to the Claude and ChatGPT subscriptions through a credential broker.
 | Workers | `fleet-worker:latest`, built from `OpenHands/devhost/worker-image/Dockerfile`; containers `fleet-worker-*`, verifiers `fleet-verifier-*` |
 | Proxy | headroom 0.37.0, uv tool, systemd user unit `headroom-proxy` |
 | Web search | Compose project `fleet-search`: SearXNG (127.0.0.1:8888) behind mcp-searxng, MCP at 172.17.0.1:8791/mcp |
+| Gitea catalog | `fleet-catalog.service`, read-only Gitea search for workers at 172.17.0.1:8792 |
 | Models | ollama 0.32.12 on mlbox, 192.168.1.210, RTX 4090 24 GiB |
 
 ```
@@ -258,6 +259,29 @@ curl -s http://172.17.0.1:8791/health
 To turn search off without a redeploy: remove `search.env`, restart
 `fleet-messenger` (the scanner reads it on its next run), then
 `docker compose -p fleet-search down`.
+
+### Gitea catalog (reusable repositories)
+
+The `search-first` skill (in `yalt/fleet-skills`) looks in the owner's own
+Gitea before package registries. Workers hold no credentials, so
+`fleet-catalog.service` (`catalog/`) reads Gitea for them with the scanner
+bot's token (`~/.config/agent-fleet/gitea-token`) and serves GET-only routes on
+`172.17.0.1:8792`: `/search?q=`, `/readme`, `/tree`, `/file` and `/archive`
+(`curl http://172.17.0.1:8792/` lists them). Nothing a worker sends is passed
+to Gitea as a path, header or method.
+
+The catalog holds exactly the repositories `openhands-bot` can read. To make
+one findable, add the bot as a **Read** collaborator on it (or put it in an
+organisation the bot reads). To withdraw one, remove that access.
+
+`deploy.sh` restarts the service and writes `FLEET_CATALOG_URL` to
+`~/.config/agent-fleet/catalog.env` only once `/health` answers. The scanner
+and Messenger load that file, and both worker types get the variable. Checks:
+
+```bash
+systemctl --user status fleet-catalog.service
+curl -s 'http://172.17.0.1:8792/search?q=godot' | jq '.[].repo'
+```
 
 ### GUI programs and games (Eyesol8)
 

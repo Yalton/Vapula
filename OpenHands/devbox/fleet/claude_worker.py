@@ -139,6 +139,7 @@ def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str
         "FLEET_PROMPT": prompt, "FLEET_CLAUDE_MODEL": model or MODEL, "FLEET_SESSION": session,
         # Nothing but model traffic, which the broker carries, leaves the worker.
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
+        **isolation.catalog_env(),
     }
     if MCP and not read_only:
         env["FLEET_MCP_CONFIG"] = mcp_config(MCP)
