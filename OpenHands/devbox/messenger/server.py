@@ -40,7 +40,7 @@ LIVE_STATES = {"starting", "planning", "running"}
 TICKET_REF = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
 CONFLICT = "settings changed elsewhere; reload and reapply"
 PIECE_KEYS = ("id", "repo", "title", "description", "acceptance", "builder", "depends_on", "state", "note",
-              "branch", "pr_number", "pr_url", "review_rounds", "rebases")
+              "branch", "pr_number", "pr_url", "review_rounds", "rebases", "state_changed_at")
 REVIEW_KEYS = ("piece_id", "kind", "round", "agent", "model", "verdict", "notes")
 TEAM_INSTRUCTION_LIMIT = 20_000
 TEAM_REPOS = 5

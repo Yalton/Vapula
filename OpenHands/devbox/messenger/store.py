@@ -129,6 +129,8 @@ MIGRATIONS = {
                "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''"},
     # The planner's tier for the bead: 'local-small', or '' for the thread's own agent.
     "beads": {"tier": "TEXT NOT NULL DEFAULT ''"},
+    # When the piece last changed state (its creation until then); '' for pieces from before the column.
+    "pieces": {"state_changed_at": "TEXT NOT NULL DEFAULT ''"},
 }
 # After MIGRATIONS: an upgraded database has no api_client column until then.
 INDEXES = """
@@ -482,10 +484,11 @@ class Store:
                                (thread_id,)).fetchone()[0]
             for offset, piece in enumerate(pieces, 1):
                 db.execute("INSERT INTO pieces (thread_id, piece_id, repo, title, description, acceptance, "
-                           "builder, depends_on_json, created_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           "builder, depends_on_json, created_seq, state_changed_at) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            (thread_id, piece["id"], piece["repo"], piece["title"], piece["description"],
                             piece["acceptance"], piece["builder"], json.dumps(piece["depends_on"]),
-                            start + offset))
+                            start + offset, now()))
             self._bump_thread(db, thread_id)
 
     def pieces(self, thread_id):
@@ -506,8 +509,13 @@ class Store:
             return
         with closing(self._connect()) as db, db:
             sets = ", ".join(f"{name} = ?" for name in fields)
+            values = list(fields.values())
+            if "state" in fields:
+                # Only a real change of state restarts the piece's clock.
+                sets += ", state_changed_at = CASE WHEN state = ? THEN state_changed_at ELSE ? END"
+                values += [fields["state"], now()]
             cursor = db.execute(f"UPDATE pieces SET {sets} WHERE thread_id = ? AND piece_id = ?",
-                                (*fields.values(), thread_id, piece_id))
+                                (*values, thread_id, piece_id))
             if cursor.rowcount != 1:
                 raise KeyError(piece_id)
             self._bump_thread(db, thread_id)

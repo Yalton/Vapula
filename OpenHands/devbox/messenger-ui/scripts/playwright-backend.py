@@ -197,6 +197,25 @@ store.set_state(retune, "needs-you", "seeded: waiting for a new team")
 refused = store.create_team("yalt/agent-integration-lab", "Keep the old team", dict(TEAM),
                             ["yalt/agent-integration-lab"])
 store.set_state(refused, "needs-you", "seeded: team changes are refused here")
+# A job mid-flow for the graph: two parallel pieces (one in review by a recorded reviewer, one merged)
+# feeding a third, and a final review that found gaps. needs-you, so the engine leaves it alone.
+arcade = store.create_team("yalt/agent-integration-lab", "Build the arcade", dict(TEAM),
+                           ["yalt/agent-integration-lab"])
+store.add_pieces(arcade, [
+    {"id": "a1", "repo": "yalt/agent-integration-lab", "title": "Scoreboard", "description": "scores",
+     "acceptance": "shows scores", "builder": "local", "depends_on": []},
+    {"id": "a2", "repo": "yalt/agent-integration-lab", "title": "Joystick", "description": "input",
+     "acceptance": "moves", "builder": "local", "depends_on": []},
+    {"id": "a3", "repo": "yalt/agent-integration-lab", "title": "Cabinet", "description": "shell",
+     "acceptance": "boots", "builder": "codex", "depends_on": ["a1", "a2"]}])
+store.update_piece(arcade, "a1", state="reviewing")
+store.update_piece(arcade, "a2", state="merged", pr_number=12, pr_url="https://g/o/r/pulls/12")
+store.add_review(arcade, "a1", "piece", 1, "codex", "", "changes", ["fix the font"])
+store.add_review(arcade, "", "final", 1, "frontier", "", "gaps", ["no cabinet yet"])
+# Fixed times the spec's fake clock reads "reviewing · 4m" against.
+with store._connect() as db:
+    db.execute("UPDATE pieces SET state_changed_at = '2026-10-07T10:00:00+00:00' WHERE thread_id = ?", (arcade,))
+store.set_state(arcade, "needs-you", "seeded: the final review found gaps")
 store.upsert_ticket("t-seeded", contact_tier="local", repo="yalt/agent-integration-lab",
                     title="Seeded ticket", issue=7, container="fleet-worker-seeded",
                     started_at="2026-10-01T09:00:00Z", stopped_at="2026-10-01T09:30:00Z")

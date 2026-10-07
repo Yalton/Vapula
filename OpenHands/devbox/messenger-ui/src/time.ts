@@ -55,3 +55,14 @@ export function duration(ms: number): string {
   const hours = Math.floor(ms / HOUR), minutes = Math.floor((ms % HOUR) / MINUTE);
   return minutes ? `${hours} h ${minutes} min` : `${hours} h`;
 }
+
+/** "<1m", "4m", "2h 5m", "1d 2h": how long, short enough for a graph box. */
+export function shortDuration(ms: number): string {
+  if (!(ms >= 0)) return "";
+  if (ms < MINUTE) return "<1m";
+  if (ms < HOUR) return `${Math.floor(ms / MINUTE)}m`;
+  const [big, bigUnit, small, smallUnit] = ms < DAY
+    ? [Math.floor(ms / HOUR), "h", Math.floor((ms % HOUR) / MINUTE), "m"]
+    : [Math.floor(ms / DAY), "d", Math.floor((ms % DAY) / HOUR), "h"];
+  return small ? `${big}${bigUnit} ${small}${smallUnit}` : `${big}${bigUnit}`;
+}

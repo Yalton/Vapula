@@ -214,6 +214,17 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
   const [disconnected, setDisconnected] = useState(false);
   // A team job's piece the timeline is narrowed to.
   const [piece, setPiece] = useState<string | null>(null);
+  // Esc shows the whole job again, unless a dialog (Change team) has the key.
+  useEffect(() => {
+    if (piece === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (e.target instanceof Element && e.target.closest("dialog, [role=dialog]")) return;
+      setPiece(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [piece]);
 
   useEffect(() => {
     let closed = false, close = () => {};
@@ -337,7 +348,13 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
       {disconnected && <div className="px-5 py-2 text-sm text-amber-300">Disconnected · reconnecting</div>}
       {retryError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{retryError}</div>}
       {thread.reason && <div data-testid="thread-reason" className="border-b border-amber-400/15 bg-amber-400/8 px-5 py-2 text-sm text-amber-200">{thread.reason}</div>}
-      {thread.pieces && <PieceGraph pieces={thread.pieces} selected={piece} onSelect={setPiece} />}
+      {thread.kind === "team" && thread.team && <PieceGraph pieces={thread.pieces ?? []} reviews={thread.reviews ?? []}
+        team={thread.team} jobState={thread.state} agent={contactOf} selected={piece} onSelect={setPiece} />}
+      {piece !== null && <div data-testid="piece-filter" role="status"
+        className="flex items-center gap-3 border-b border-violet-300/15 bg-violet-300/8 px-5 py-1.5 text-xs text-violet-100">
+        <span className="min-w-0 truncate">Showing <strong className="font-semibold">{thread.pieces?.find((p) => p.id === piece)?.title ?? piece}</strong> only</span>
+        <button onClick={() => setPiece(null)} className="shrink-0 rounded-md border border-violet-300/25 px-2 py-0.5 text-violet-100 hover:bg-white/8">Show all</button>
+      </div>}
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-6 sm:px-7">
         <div className="mx-auto max-w-4xl space-y-5">
         {thread.instruction && <section className="rounded-2xl border border-violet-300/15 bg-violet-300/8 p-5">

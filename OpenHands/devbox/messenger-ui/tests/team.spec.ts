@@ -56,7 +56,8 @@ test("the graph shows every piece and its dependency", async ({ page }) => {
   await openJob(page);
   await expect(page.getByRole("button", { name: "Netcode, merged" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Lobby, building" })).toBeVisible();
-  await expect(page.getByTestId("piece-edge")).toHaveCount(1);
+  // Lead to Netcode, Netcode to Lobby, Lobby to the final review.
+  await expect(page.getByTestId("piece-edge")).toHaveCount(3);
   await expect(page.getByRole("link", { name: /Netcode · PR #7/ })).toHaveAttribute("href", "https://g/o/r/pulls/7");
 });
 
@@ -71,8 +72,9 @@ test("piece boxes sit dark on the app's dark surface, with light text", async ({
       const [r, g, b] = paint.getImageData(0, 0, 1, 1).data;
       return (r + g + b) / 3;
     };
-    return { box: mean(getComputedStyle(g.querySelector("rect")!).fill),
-             text: mean(getComputedStyle(g.querySelector("text")!).fill) };
+    const box = g.closest(".piece-box")!;
+    return { box: mean(getComputedStyle(box).backgroundColor),
+             text: mean(getComputedStyle(box.querySelector(".piece-title")!).color) };
   });
   expect(light.box).toBeLessThan(96);
   expect(light.text).toBeGreaterThan(160);
@@ -81,7 +83,8 @@ test("piece boxes sit dark on the app's dark surface, with light text", async ({
 test("each piece graph's arrow marker has its own id", async ({ page }) => {
   await openJob(page);
   const ids = await page.getByRole("group", { name: "Pieces" }).evaluate((graph) => ({
-    marker: graph.querySelector("marker")!.id, edge: graph.querySelector("line")!.getAttribute("marker-end") }));
+    marker: graph.querySelector("marker")!.id,
+    edge: graph.querySelector("[data-testid=piece-edge]")!.getAttribute("marker-end") }));
   expect(ids.marker).not.toBe("arrow");  // a bare id would collide with any other graph or SVG on the page
   expect(ids.edge).toBe(`url(#${ids.marker})`);
 });
@@ -96,6 +99,79 @@ test("choosing a piece filters the timeline to it", async ({ page }) => {
   await lobby.click();
   await expect(lobby).toHaveAttribute("aria-pressed", "false");
   await expect(page.getByText("Two pieces: netcode first.")).toBeVisible();
+});
+
+test("the graph flows from the lead through parallel pieces to the final review", async ({ page }) => {
+  await openJob(page, /Build the arcade/);
+  const name = await agentNames(page);
+  const graph = page.getByRole("group", { name: "Pieces" });
+  const lead = graph.getByRole("button", { name: `Lead, ${name.frontier}` });
+  await expect(lead).toBeVisible();
+  await expect(lead.getByRole("img", { name: `${name.frontier} avatar` })).toBeVisible();
+  const final = graph.getByTestId("final-review-node");
+  await expect(final).toContainText("Final review");
+  await expect(final).toContainText(name.frontier);
+  await expect(final).toContainText("gaps");
+  // Lead to both roots, both into Cabinet, Cabinet to the final review.
+  await expect(graph.getByTestId("piece-edge")).toHaveCount(5);
+  const box = async (l: ReturnType<Page["locator"]>) => (await l.boundingBox())!;
+  const [l, s, j, c, f] = await Promise.all([lead, graph.getByRole("button", { name: "Scoreboard, reviewing" }),
+    graph.getByRole("button", { name: "Joystick, merged" }), graph.getByRole("button", { name: "Cabinet, pending" }),
+    final].map(box));
+  expect(l.x).toBeLessThan(s.x);
+  expect(s.x).toBe(j.x);  // independent pieces side by side in one column, as parallel rows
+  expect(s.y).not.toBe(j.y);
+  expect(s.x).toBeLessThan(c.x);
+  expect(c.x).toBeLessThan(f.x);
+});
+
+test("a team job with no pieces yet shows the lead and the final review", async ({ page }) => {
+  await openJob(page, /Keep the old team/);
+  const graph = page.getByRole("group", { name: "Pieces" });
+  await expect(graph.getByRole("button", { name: /^Lead, / })).toBeVisible();
+  await expect(graph.getByTestId("final-review-node")).toContainText("waiting");
+  await expect(graph.getByTestId("piece-edge")).toHaveCount(1);
+});
+
+test("each piece shows who is on it, how long it has been in its state, and its PR", async ({ page }) => {
+  await page.clock.install({ time: new Date("2026-10-07T10:04:10Z") });
+  await openJob(page, /Build the arcade/);
+  const name = await agentNames(page);
+  const scoreboard = page.getByRole("button", { name: "Scoreboard, reviewing" });
+  // The reviewer the piece's last review recorded, not the team's piece reviewer.
+  await expect(scoreboard).toContainText(name.codex);
+  await expect(scoreboard).toContainText("reviewing · 4m");
+  await expect(page.getByRole("link", { name: "PR #12", exact: true })).toHaveAttribute("href", "https://g/o/r/pulls/12");
+  await page.clock.fastForward("02:00");
+  await expect(scoreboard).toContainText("reviewing · 6m");
+});
+
+test("a building piece names its builder", async ({ page }) => {
+  await openJob(page);
+  const name = await agentNames(page);
+  await expect(page.getByRole("button", { name: "Lobby, building" })).toContainText(name.codex);
+});
+
+test("Show all, the Lead node and Esc each bring back the whole job", async ({ page }) => {
+  await openJob(page);
+  const lobby = page.getByRole("button", { name: "Lobby, building" });
+  const lead = page.getByRole("button", { name: /^Lead, / });
+  const bar = page.getByTestId("piece-filter");
+  const whole = page.getByText("Two pieces: netcode first.");
+  await expect(lead).toHaveAttribute("aria-pressed", "true");
+  await expect(bar).toBeHidden();
+  for (const clear of ["Show all", "Lead", "Escape"]) {
+    await lobby.click();
+    await expect(bar).toHaveText(/Showing Lobby only/);
+    await expect(lead).toHaveAttribute("aria-pressed", "false");
+    await expect(whole).toBeHidden();
+    if (clear === "Show all") await bar.getByRole("button", { name: "Show all" }).click();
+    else if (clear === "Lead") await lead.click();
+    else await page.keyboard.press("Escape");
+    await expect(bar, clear).toBeHidden();
+    await expect(lead).toHaveAttribute("aria-pressed", "true");
+    await expect(whole).toBeVisible();
+  }
 });
 
 test("events name the role that wrote them", async ({ page }) => {

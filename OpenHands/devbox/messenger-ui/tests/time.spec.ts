@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { clockTime, duration, fullTime, relativeTime, when } from "../src/time";
+import { clockTime, duration, fullTime, relativeTime, shortDuration, when } from "../src/time";
 
 // Local-time dates, so the expectations hold in any time zone.
 const now = new Date(2026, 9, 5, 15, 30).getTime();
@@ -45,4 +45,11 @@ test("duration rounds to the largest useful units", () => {
   expect(duration(2 * 3_600_000)).toBe("2 h");
   expect(duration(-1)).toBe("");
   expect(duration(NaN)).toBe("");
+});
+
+test("shortDuration is compact enough for a graph box", () => {
+  const m = 60_000;
+  expect([0, 59_000, 4 * m, 59 * m, 60 * m, 125 * m, 26 * 60 * m, 48 * 60 * m].map(shortDuration))
+    .toEqual(["<1m", "<1m", "4m", "59m", "1h", "2h 5m", "1d 2h", "2d"]);
+  expect([NaN, -1].map(shortDuration)).toEqual(["", ""]);
 });
