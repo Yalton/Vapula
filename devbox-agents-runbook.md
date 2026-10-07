@@ -690,7 +690,7 @@ already running.
 To change one job's team, open the job and press **Change team**. That edits
 only this job, can add or remove repositories, and wakes a job that needs you.
 Every agent in a team must be unarchived and take direct tasks, or the job (or
-the change) is refused. Builders are tried cheapest tier first. If the piece
+the change) is refused. The lead is shown the team's builders cheapest tier first and picks a builder for each piece. If the piece
 reviewer would run the same model that built the piece, the Messenger reviews
 with a different local model instead (`review_models` in `messenger.json`) and
 says so in the piece's note.
@@ -751,22 +751,25 @@ Because resuming a job resets `lead_runs`, `invalid_batches` and
 
 Each worker gets its own workspace directory under `FLEET_WORKSPACE_ROOT`,
 named `<job>-lead<n>`, `<job>-<piece>-build<n>`, `<job>-<piece>-review<n>` and
-`<job>-final<n>`. Inside:
+`<job>-final<n>`. What is inside depends on the role:
 
-- `.fleet-lead-state.json` is what the lead reads: the request, your messages,
-  the repositories, the builders, every piece with its state, note, PR and
-  review notes, earlier final reviews, the checkpoints that woke it and the
-  limits left.
-- `.fleet-lead.json` is what the lead writes: a list of actions (`say`,
-  `read_repos`, `ask_repo`, `add_pieces`, `reassign`, `cancel_pieces`,
-  `final_review`, `done`). The Messenger validates the whole batch and removes
-  the file; an invalid batch is refused whole and the lead is told why. `done`
-  is refused unless a final review approved after the last merge.
-- `.fleet-review.json` is the piece reviewer's verdict (`approve` or `changes`,
-  with notes); `.fleet-final-review.json` the final reviewer's (`approve` or
-  `gaps`).
-- `.fleet-repos/<owner>__<name>/` holds the job's other repositories, checked
-  out read-only; the first repository is the workspace itself.
+- The lead's workspace holds `.fleet-lead-state.json`, which the lead reads:
+  the request, your messages, the repositories, the builders (cheapest first),
+  every piece with its state, note, PR and review notes, earlier final reviews,
+  the checkpoints that woke it and the limits left. The lead writes
+  `.fleet-lead.json`, a list of actions (`say`, `read_repos`, `ask_repo`,
+  `add_pieces`, `reassign`, `cancel_pieces`, `final_review`, `done`). The
+  Messenger validates the whole batch and removes the file; an invalid batch is
+  refused whole and the lead is told why. `done` is refused unless a final
+  review approved after the last merge. The first repository is the workspace
+  itself; the job's other repositories, and any the lead asked to read with
+  `read_repos`, are checked out read-only under
+  `.fleet-repos/<owner>__<name>/`.
+- A piece reviewer's workspace holds `.fleet-review.json`, its verdict
+  (`approve` or `changes`, with notes).
+- A final reviewer's workspace holds `.fleet-final-review.json`, its verdict
+  (`approve` or `gaps`), and the job's other repositories under `.fleet-repos/`.
+- A builder gets only the piece's repository.
 
 ### Pieces and pull requests
 
@@ -783,7 +786,8 @@ team job; merging integration into it is yours.
 ### Reading a stuck piece
 
 A `stuck` piece is shown in the job's graph with its note. The lead wakes on
-it and decides: reassign it to another builder, cancel it, or say it needs you.
+it and decides: reassign it to another builder, cancel it, or add pieces around it.
+If the lead leaves it, the job parks in `needs-you` once nothing else is left to run.
 To see why it stuck, read in this order:
 
 1. The piece's note: the reason (the builder ended with a bad status, the
