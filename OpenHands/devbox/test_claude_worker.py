@@ -122,14 +122,14 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("--dangerously-skip-permissions", args[-1])
         self.assertNotIn("dontAsk", args[-1])
 
-    def test_a_worker_gets_serena_and_playwright_as_mcp_servers(self):
+    def test_a_worker_gets_serena_playwright_and_eyesol8_as_mcp_servers(self):
         for resume in (False, True):
             args, envs = claude_worker.launch_args(WORKER.container, Path("/w"), "fix it", "tok", "sess",
                                                    state=Path("/s"), resume=resume)
             self.assertIn('--mcp-config "$FLEET_MCP_CONFIG"', args[-1])
             self.assertIn("FLEET_MCP_CONFIG", args)
             servers = json.loads(envs["FLEET_MCP_CONFIG"])["mcpServers"]
-            self.assertEqual(set(servers), {"serena", "playwright"})
+            self.assertEqual(set(servers), {"serena", "playwright", "eyesol8"})
         serena, playwright = servers["serena"], servers["playwright"]
         self.assertEqual(serena["command"], "serena")
         self.assertEqual(serena["args"][0], "start-mcp-server")
@@ -144,6 +144,7 @@ class LaunchTests(unittest.TestCase):
             self.assertIn(flag, joined)
         # Screenshots and traces stay out of the checkout.
         self.assertIn("--output-dir /tmp/", joined)
+        self.assertEqual(servers["eyesol8"]["command"], "eyesol8")
         self.assertTrue(all(server["type"] == "stdio" for server in servers.values()))
 
     def test_the_mcp_servers_follow_the_setting(self):

@@ -68,8 +68,8 @@ def local_mcp(*command: str) -> dict:
 def mcp_servers() -> dict:
     """The `mcp` section of a worker that may write its checkout.
 
-    Both binaries, their caches and Serena's config (SERENA_HOME) are baked
-    into worker-image/Dockerfile, so neither needs the network to start.
+    The binaries, their caches and Serena's config (SERENA_HOME) are baked
+    into worker-image/Dockerfile, so none needs the network to start.
 
     - serena: the `ide` context leaves file reads, shell and listing to
       OpenCode's own tools; no-memories and no-onboarding drop the memory
@@ -79,6 +79,9 @@ def mcp_servers() -> dict:
     - playwright: headless Chrome for Testing with its profile in memory.
       The worker runs without capabilities, so Chromium's sandbox cannot
       start; the container is the sandbox.
+    - eyesol8: GUI programs and games in a private headless display. Only
+      its xvfb backend runs here (no GPU), so display_start needs
+      backend="xvfb", and a Godot game --rendering-driver opengl3.
     """
     return {
         "serena": local_mcp(
@@ -88,6 +91,7 @@ def mcp_servers() -> dict:
         "playwright": local_mcp(
             "playwright-mcp", "--headless", "--browser", "chromium", "--isolated",
             "--no-sandbox", "--output-dir", "/tmp/playwright-mcp"),
+        "eyesol8": local_mcp("eyesol8"),
     }
 
 

@@ -1,8 +1,8 @@
 # Fleet worker and verifier image: Python, Node, Rust, git, and the two agent CLIs the
 # fleet runs directly. OpenCode serves the local and codex tiers
 # (fleet/opencode_worker.py, messenger/opencode_runtime.py); the Claude Code CLI
-# serves the claude tier (fleet/claude_worker.py), with the Serena and Playwright
-# MCP servers it starts (claude_worker.MCP_SERVERS). Verifiers run the project's
+# serves the claude tier (fleet/claude_worker.py), with the Serena, Playwright
+# and Eyesol8 MCP servers it starts (claude_worker.MCP_SERVERS). Verifiers run the project's
 # own command (default `python -m unittest discover -s tests -v`) in it with no
 # network, so everything a check needs must already be here. Pin exact versions;
 # bases are pinned by digest.
@@ -63,6 +63,22 @@ RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin \
         uv tool install --python /usr/local/bin/python3.13 serena-agent==1.7.0 \
     && uvx -p 3.13 --from pyright==1.1.403 pyright --version
 COPY serena_config.yml /opt/serena/serena_config.yml
+# Eyesol8 runs GUI programs in a private headless display for screenshots and
+# input. Only its Xvfb backend works here (no GPU, no capabilities): programs
+# render in software through Mesa's llvmpipe. deploy.sh puts its source, at a
+# pinned commit, in the build context; its uv.lock pins the dependencies.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        xvfb libgl1-mesa-dri libglx-mesa0 libegl-mesa0 \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 1777 /tmp/.X11-unix
+COPY eyesol8 /tmp/eyesol8
+RUN uv export --project /tmp/eyesol8 --frozen --no-dev --no-hashes --no-emit-project \
+        -o /tmp/eyesol8-constraints.txt \
+    && UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin \
+        uv tool install --python /usr/local/bin/python3.13 \
+        --constraints /tmp/eyesol8-constraints.txt /tmp/eyesol8 \
+    && rm -rf /tmp/eyesol8 /tmp/eyesol8-constraints.txt
 # Playwright MCP (installed with the agent CLIs above): its headless Chromium
 # and system libraries, installed by the Playwright copy it bundles so the
 # browser build matches.

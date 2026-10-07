@@ -54,7 +54,7 @@ READ_TOOLS = ("Read", "Glob", "Grep")
 WORKSPACE = "/workspace"
 
 # MCP servers a writing worker's Claude Code starts, by name. worker-image/
-# installs both commands (and a headless Chromium); fleet/image_smoke.py starts
+# installs their commands (and a headless Chromium and Xvfb); fleet/image_smoke.py starts
 # each exactly as written here. A read-only worker gets none: dontAsk would
 # deny their tools anyway.
 MCP_SERVERS = {
@@ -70,6 +70,10 @@ MCP_SERVERS = {
     "playwright": {"type": "stdio", "command": "playwright-mcp", "args": [
         "--headless", "--browser", "chromium", "--no-sandbox", "--isolated",
         "--output-dir", "/tmp/playwright-mcp"]},
+    # GUI programs and games in a private headless display. Only its xvfb
+    # backend runs here (no GPU), so display_start needs backend="xvfb", and a
+    # Godot game --rendering-driver opengl3.
+    "eyesol8": {"type": "stdio", "command": "eyesol8", "args": []},
 }
 # Appended to the worker command when it has MCP servers; the JSON travels in
 # the environment like the prompt.
@@ -81,7 +85,7 @@ def mcp_names(value: str) -> tuple[str, ...]:
     return tuple(name.strip() for name in value.split(",") if name.strip())
 
 
-MCP = mcp_names(os.environ.get("FLEET_CLAUDE_MCP", "serena,playwright"))
+MCP = mcp_names(os.environ.get("FLEET_CLAUDE_MCP", "serena,playwright,eyesol8"))
 
 
 def mcp_config(names: tuple[str, ...]) -> str:

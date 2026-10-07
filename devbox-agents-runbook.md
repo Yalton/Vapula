@@ -259,6 +259,24 @@ To turn search off without a redeploy: remove `search.env`, restart
 `fleet-messenger` (the scanner reads it on its next run), then
 `docker compose -p fleet-search down`.
 
+### GUI programs and games (Eyesol8)
+
+Writing workers on every tier get the Eyesol8 MCP server
+(`git@gitea.example:yalt/Eyesol8.git`), which runs a program in a private
+headless display and lets the agent screenshot it and send keyboard and mouse
+input (`display_start`, `display_screenshot`, `display_input`, `display_stop`,
+and so on). devhost's key cannot read that repository, so `deploy.sh` clones it
+on the deploying machine at the commit pinned in `FLEET_EYESOL8_REV` and ships
+it in the worker image's build context; a failed fetch stops the deploy.
+
+Workers have no GPU and no capabilities, so only Eyesol8's `xvfb` backend works
+(Mesa llvmpipe, software rendering). `display_start` defaults to `gamescope`,
+which fails in a worker: agents must pass `backend="xvfb"`. A Godot game also
+needs `--rendering-driver opengl3`. The image smoke opens an Xvfb session,
+screenshots it and sends input. To bump Eyesol8, change the pinned commit in
+`deploy.sh` and redeploy. Claude Code workers can drop it with
+`FLEET_CLAUDE_MCP=serena,playwright`.
+
 ## Usage gating
 
 The scanner asks the broker for each provider's measured windows before it

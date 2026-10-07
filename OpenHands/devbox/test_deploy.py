@@ -23,7 +23,9 @@ FAKE_SSH = textwrap.dedent("""\
     with open(state / "log", "a") as log:
         log.write(command.replace("\\n", " ") + "\\n")
     if not sys.stdin.isatty():
-        sys.stdin.buffer.read()
+        data = sys.stdin.buffer.read()
+        if "docker build" in command:
+            (state / "build-context.tar").write_bytes(data)
     if "restart fleet-broker.service" in command and "docker ps" in command:
         # The broker check-and-restart runs as real shell against fake
         # docker/systemctl, so its fail-closed branches are exercised.
@@ -79,11 +81,25 @@ FAKE_NPM = "#!/bin/sh\nmkdir -p dist\n"
 FAKE_SCP = "#!/bin/sh\necho \"scp $*\" >> \"$FAKE_STATE/log\"\n"
 
 
+def eyesol8_repo(root: Path) -> tuple[str, str]:
+    """A local stand-in for the Eyesol8 repository: its URL and one commit."""
+    repo = root / "eyesol8"
+    repo.mkdir()
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "pyproject.toml").write_text('[project]\nname = "eyesol8"\n')
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "init"], check=True)
+    rev = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True)
+    return str(repo), rev.stdout.strip()
+
+
 class DeployTests(unittest.TestCase):
     def deploy(self, *, active="yes", before="a", after="b", workers="", direct="", icc="false",
                ok=True, script=None, timer="enabled active", docker_fails=False, scanning="no",
-               restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)"):
+               restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)", eyesol8_rev=None):
         with tempfile.TemporaryDirectory() as tmp:
+            eyesol8_url, rev = eyesol8_repo(Path(tmp))
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
             for name, body in (("ssh", FAKE_SSH), ("scp", FAKE_SCP), ("npm", FAKE_NPM),
@@ -95,11 +111,16 @@ class DeployTests(unittest.TestCase):
                    "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_DIRECT": direct,
                    "FAKE_ICC": icc, "FAKE_TIMER": timer,
                    "FAKE_DOCKER_FAIL": "1" if docker_fails else "", "FAKE_SCANNING": scanning,
-                   "FAKE_RESTART_RC": str(restart_rc), "FAKE_BD_VERSION": bd_version}
+                   "FAKE_RESTART_RC": str(restart_rc), "FAKE_BD_VERSION": bd_version,
+                   "FLEET_EYESOL8_REPO": eyesol8_url, "FLEET_EYESOL8_REV": eyesol8_rev or rev}
             result = subprocess.run(["bash", str(script or SRC / "deploy.sh")], env=env, text=True,
                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
             log_path = Path(tmp) / "log"
             log = log_path.read_text().splitlines() if log_path.exists() else []
+            context = Path(tmp) / "build-context.tar"
+            self.build_context = (subprocess.run(["tar", "-tf", str(context)], check=True,
+                                                 capture_output=True, text=True).stdout.split()
+                                  if context.exists() else [])
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr)
         return result, log
@@ -189,6 +210,21 @@ class DeployTests(unittest.TestCase):
                         log[build].index("python3 -m fleet.image_smoke"))
         self.assertLess(log[build].index("python3 -m fleet.image_smoke"),
                         log[build].index("worker-image.env"))
+
+    def test_the_image_build_context_carries_eyesol8_at_the_pinned_commit(self):
+        self.deploy()
+        self.assertIn("worker-image/Dockerfile", self.build_context)
+        self.assertIn("worker-image/eyesol8/pyproject.toml", self.build_context)
+        deploy = (SRC / "deploy.sh").read_text()
+        self.assertIn("git@gitea.example:yalt/Eyesol8.git", deploy)
+        self.assertRegex(deploy, r"FLEET_EYESOL8_REV:-[0-9a-f]{40}\}")
+
+    def test_an_unfetchable_eyesol8_stops_the_deploy_before_the_image_build(self):
+        result, log = self.deploy(ok=False, eyesol8_rev="0" * 40)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not fetch Eyesol8", result.stderr)
+        self.assertFalse(any("docker build" in line for line in log))
+        self.assertFalse(any("enable --now agent-fleet-scan.timer" in line for line in log))
 
     def test_isolated_worker_network_is_created_before_the_image_and_scan_timer(self):
         _, log = self.deploy()

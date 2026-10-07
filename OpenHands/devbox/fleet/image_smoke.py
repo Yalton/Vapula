@@ -24,7 +24,7 @@ TIMEOUT_SECONDS = 300
 MCP_INITIALIZE = ('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18",'
                   '"capabilities":{},"clientInfo":{"name":"fleet-image-smoke","version":"1"}}}')
 # The serverInfo name each server answers with.
-MCP_NAMES = {"serena": "Serena", "playwright": "Playwright"}
+MCP_NAMES = {"serena": "Serena", "playwright": "Playwright", "eyesol8": "eyesol8"}
 
 
 def _mcp_check(name: str) -> str:
@@ -43,6 +43,17 @@ CHROMIUM = ("NODE_PATH=/usr/local/lib/node_modules/@playwright/mcp/node_modules 
             + shlex.quote("require('playwright-core').chromium.launch({args: ['--no-sandbox']})"
                           ".then(async b => { console.log('chromium ' + b.version()); await b.close(); })"
                           ".catch(e => { console.error(e.message); process.exit(1); })"))
+# Eyesol8's server starts no display until a tool call; start an Xvfb session
+# the way display_start(backend="xvfb") does, screenshot it and send input.
+EYESOL8_XVFB = ("/opt/uv-tools/eyesol8/bin/python -c " + shlex.quote(
+    'from eyesol8.session import Session\n'
+    's = Session.start(["sleep", "60"], backend="xvfb", width=64, height=48)\n'
+    'try:\n'
+    '    assert s.screenshot().startswith(b"\\x89PNG"), "screenshot is not a PNG"\n'
+    '    assert s.input([{"move": [10, 10]}, {"click": [10, 10]}]) == 2\n'
+    'finally:\n'
+    '    s.stop(grace_seconds=0)\n'
+    'print("eyesol8 xvfb ok")'))
 # Each line prints one fact; any failure stops the script nonzero.
 SCRIPT = "; ".join([
     "set -eu",
@@ -58,6 +69,7 @@ SCRIPT = "; ".join([
     *(_mcp_check(name) for name in claude_worker.MCP_SERVERS),
     "test ! -e /workspace/.serena",
     CHROMIUM,
+    EYESOL8_XVFB,
     "cargo --version",
     "rustc --version",
     'test "$CARGO_HOME" = /workspace/.fleet-cache/cargo',
