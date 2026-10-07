@@ -48,6 +48,9 @@ Do not commit or push. Do not ask questions; decide, and write any assumption to
 If the piece is already done in this checkout, write {{"done_already": true, "why": "..."}} to .fleet-bead.json.
 """
 
+DISPUTE = ("If a requested change is wrong, change nothing and write done_already with why: "
+           "the piece goes back to review as it is.\n")
+
 PIECE_REVIEW_PROMPT = """You review one piece of a team job before its pull request opens.
 The owner's request (for context): {request_line}
 The piece: {title}
@@ -97,7 +100,8 @@ def builder_prompt(*, request, piece, merged, verify_command, notes, previous_fa
         repo=piece["repo"], request_line=_first_line(request), title=piece["title"],
         description=piece["description"], acceptance=piece["acceptance"],
         merged=f"\nAlready merged by the team:\n{done}" if done else "",
-        notes="\nThe reviewer asked for these changes:\n" + "".join(f"- {n}\n" for n in notes) if notes else "",
+        notes=("\nThe reviewer asked for these changes:\n" + "".join(f"- {n}\n" for n in notes)
+               + DISPUTE) if notes else "",
         failure=PREVIOUS_FAILURE.format(reason=previous_failure[:500]) if previous_failure else "",
         verify_command=verify_command)
 

@@ -431,6 +431,11 @@ class TeamRunner:
             done, why = plan.read_bead_note(gated.candidate.workspace if gated.candidate else trusted)
             if not done:
                 return self._piece_failed(job, p, gated.reason)
+            if p["commit_sha"]:
+                # A rebuild that changes nothing disputes the review: the reviewed commit goes back for review.
+                self.store.update_piece(job["id"], p["id"], state="reviewing", failures=0)
+                return self._start_review(job, self.store.piece(job["id"], p["id"]), team, settings_doc,
+                                          note=f"the builder disputes the review: {why or 'no reason given'}")
             self.store.update_piece(job["id"], p["id"], state="merged", note=why or "done already")
             self.store.add_checkpoint(job["id"], f"piece-merged:{p['id']}")
             return
@@ -455,7 +460,7 @@ class TeamRunner:
         self.store.update_piece(job["id"], p["id"], state="stuck", note=reason[:1000])
         self.store.add_checkpoint(job["id"], f"piece-stuck:{p['id']}")
 
-    def _start_review(self, job, p, team, settings_doc):
+    def _start_review(self, job, p, team, settings_doc, note=""):
         reviewer = team["piece_reviewer"]
         provider, why = self.e.capacity.decide(self.e.cfg.contact(reviewer))
         if provider is None:
@@ -466,7 +471,6 @@ class TeamRunner:
         built = self._attempts(job, "builder", p["id"])[-1]
         swapped = team_rules.reviewer_engine(built["model"], chosen.model if chosen else "",
                                              self.e.cfg.review_models, settings_doc.fleet.local_endpoint)
-        note = ""
         if swapped is not None:
             # The owner sees the substitution on the piece until its next state change.
             note = f"reviewed by {swapped.model} instead of {chosen.model}: same model as the builder"

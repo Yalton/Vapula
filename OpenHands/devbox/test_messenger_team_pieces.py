@@ -1,6 +1,8 @@
 import dataclasses
 import json
 import unittest
+from pathlib import Path
+from unittest.mock import MagicMock
 
 from messenger import engine
 from team_fixture import TeamCase, piece
@@ -81,6 +83,32 @@ class ReviewTests(Planned):
         self.finish("builder", "p1")
         self.tick()
         self.review("p1", "changes", ["still no test"])
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "stuck")
+
+    def done_already(self, pid="p1"):
+        attempt = self.live("builder", pid)
+        unchanged = MagicMock(changed=False, workspace=Path(attempt["workspace"]))
+        self.gated[attempt["id"]] = engine.Gate(unchanged, None, engine.NO_CHANGE, True)
+        self.finish("builder", pid, {".fleet-bead.json": {"done_already": True, "why": "it is already there"}})
+        self.tick()
+
+    def test_done_already_on_a_first_build_merges_the_piece(self):
+        self.plan(piece("p1"))
+        self.done_already()
+        p = self.store.piece(self.job, "p1")
+        self.assertEqual((p["state"], p["note"]), ("merged", "it is already there"))
+
+    def test_done_already_after_changes_goes_back_to_review_on_the_same_commit(self):
+        self.built()
+        sha = self.store.piece(self.job, "p1")["commit_sha"]
+        self.review("p1", "changes", ["add a test"])
+        self.done_already()
+        p = self.store.piece(self.job, "p1")
+        self.assertEqual((p["state"], p["commit_sha"], p["review_rounds"]), ("reviewing", sha, 1))
+        self.assertIn("it is already there", p["note"])
+        self.assertIsNotNone(self.live("piece-review", "p1"))
+        self.git.open_pull.assert_not_called()
+        self.review("p1", "changes", ["still no test"])  # the round limit still applies
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "stuck")
 
     def test_a_reviewer_that_fails_twice_approves_with_a_note(self):
