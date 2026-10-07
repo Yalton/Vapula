@@ -24,6 +24,17 @@ summary::-webkit-details-marker { display: none; }
 .state-final-review { background: #493963; color: #e8d8ff; }
 .state-needs-you { background: #4d3f1c; color: #fde3a1; }
 
+/* Piece graph boxes: the state-pill palette, on the app's dark surface. */
+.piece-box { fill: #161d2f; stroke: #4b5568; }
+.piece-building { fill: #1f3a5f; stroke: #7aa7e8; }
+.piece-reviewing, .piece-publishing { fill: #493963; stroke: #b9a7fa; }
+.piece-awaiting-ci { fill: #4d3f1c; stroke: #e5b94e; }
+.piece-merged { fill: #17463e; stroke: #4fd1a5; }
+.piece-stuck { fill: #543739; stroke: #f08080; }
+.piece-cancelled { fill: #12182a; stroke: #31394e; }
+.piece-title { fill: #e8edf8; }
+.piece-meta { fill: #a3aec4; }
+
 .chat-markdown > :first-child { margin-top: 0; }
 .chat-markdown > :last-child { margin-bottom: 0; }
 .chat-markdown p { margin: .35rem 0; white-space: pre-wrap; }
