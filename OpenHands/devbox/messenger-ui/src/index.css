@@ -36,7 +36,14 @@ summary::-webkit-details-marker { display: none; }
 .piece-cancelled { background-color: #12182a; border-color: #31394e; }
 .piece-on { box-shadow: 0 0 0 2px #b9a7fa; }
 .piece-box [role=button]:focus-visible, .piece-lead:focus-visible { outline: 2px solid #b9a7fa; outline-offset: 2px; }
-.piece-title { color: #e8edf8; }
+.piece-title, .piece-agent { color: #e8edf8; }
+.piece-dim { opacity: .38; }
+/* Dependency arrows: lit into and out of the hovered or chosen piece, faded elsewhere. */
+.piece-edge { fill: none; stroke: #7c8aa3; stroke-width: 1.5; stroke-linejoin: round; transition: opacity .12s, stroke .12s; }
+.piece-edge-on { stroke: #c4b5fd; stroke-width: 2.25; }
+.piece-edge-dim { opacity: .22; }
+.piece-arrow { fill: #7c8aa3; }
+.piece-arrow-on { fill: #c4b5fd; }
 .piece-meta { color: #a3aec4; }
 .piece-pr { color: #c2b1ff; }
 .piece-pr:hover { color: #fff; }

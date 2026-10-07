@@ -6,12 +6,17 @@ import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 import { stateLabel } from "./TeamJobs";
 import { shortDuration, when } from "./time";
 
-/** Piece box, lead and final review widths, the box height, and the gaps between columns and rows. */
-const W = 184, END_W = 148, H = 60, GX = 36, GY = 8;
-/** The strip's visible height inside its padding (max-h-56 less py-2): the lead and final review stay in it. */
-const VIEW_H = 208;
+/** Piece box, lead and final review widths, their heights, and the gaps between columns and rows.
+ * Arrows run through the gaps: up and down in a column gap, across in a row gap. */
+const W = 168, END_W = 148, H = 100, END_H = 64, GX = 48, GY = 20;
+/** Center the lead and final review in the usual 320px strip, even when the full graph scrolls. */
+const VIEW_H = 304;
 /** How often "reviewing · 4m" moves on between thread updates. */
 const TICK_MS = 30_000;
+/** Corner radius of an arrow that turns to go around boxes. */
+const BEND = 8;
+/** The lead's and the final review's node ids in the graph: piece ids never start with "@". */
+const LEAD = "@lead", FINAL = "@final";
 
 type Agent = (id: string) => Contact | string;
 export type FinalState = "waiting" | "running" | "approved" | "gaps";
@@ -23,24 +28,50 @@ export function finalState(jobState: string, reviews: Review[]): FinalState {
   return last?.verdict === "approve" ? "approved" : last?.verdict === "gaps" ? "gaps" : "waiting";
 }
 
-/** Who is working on a piece now: its builder while building, its reviewer while reviewing, else no one. */
-function worker(p: Piece, team: Team, reviews: Review[]): string {
-  if (p.state === "building") return p.builder;
+/** Who a piece's box names: its reviewer while in review, else its builder. */
+function onPiece(p: Piece, team: Team, reviews: Review[]): { agent: string; role: "builder" | "reviewer" } {
   // The reviewer recorded on the piece's review outlives a later team change (as eventActor in timeline.ts).
-  if (p.state === "reviewing") return reviews.filter((r) => r.kind === "piece" && r.piece_id === p.id).at(-1)?.agent || team.piece_reviewer;
-  return "";
+  if (p.state === "reviewing") return { role: "reviewer",
+    agent: reviews.filter((r) => r.kind === "piece" && r.piece_id === p.id).at(-1)?.agent || team.piece_reviewer };
+  return { role: "builder", agent: p.builder };
+}
+
+type Point = [number, number];
+/** A path through the points with rounded corners; repeated and in-line points are dropped. */
+function rounded(raw: Point[]): string {
+  const pts = raw.filter((p, i) => i === 0 || p[0] !== raw[i - 1][0] || p[1] !== raw[i - 1][1])
+    .filter((p, i, all) => i === 0 || i === all.length - 1
+      || !((all[i - 1][0] === p[0] && p[0] === all[i + 1][0]) || (all[i - 1][1] === p[1] && p[1] === all[i + 1][1])));
+  let d = `M${pts[0][0]},${pts[0][1]}`;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const [a, b, c] = [pts[i - 1], pts[i], pts[i + 1]];
+    const toward = (q: Point, r: number): Point => {
+      const len = Math.hypot(q[0] - b[0], q[1] - b[1]);
+      return [b[0] + (q[0] - b[0]) * r / len, b[1] + (q[1] - b[1]) * r / len];
+    };
+    const r = Math.min(BEND, Math.hypot(a[0] - b[0], a[1] - b[1]) / 2, Math.hypot(c[0] - b[0], c[1] - b[1]) / 2);
+    const [s, e] = [toward(a, r), toward(c, r)];
+    d += ` L${s[0]},${s[1]} Q${b[0]},${b[1]} ${e[0]},${e[1]}`;
+  }
+  const last = pts[pts.length - 1];
+  return `${d} L${last[0]},${last[1]}`;
 }
 
 const FINAL_CLASS: Record<FinalState, string> = { waiting: "", running: "piece-reviewing", approved: "piece-merged", gaps: "piece-awaiting-ci" };
 
 /** The job left to right: the lead, its pieces by dependency, the final review. Choosing a piece filters
- * the timeline to it; choosing the lead shows the whole job again. */
+ * the timeline to it; choosing the lead shows the whole job again. Hovering or choosing a piece lights the
+ * arrows into and out of it and dims what it does not touch. */
 export function PieceGraph({ pieces, reviews, team, jobState, agent, selected, onSelect }:
   { pieces: Piece[]; reviews: Review[]; team: Team; jobState: string; agent: Agent;
     selected: string | null; onSelect(id: string | null): void }) {
-  // One marker per graph: two graphs on a page must not share (and lose) an id.
+  // One marker pair per graph: two graphs on a page must not share (and lose) an id.
   const arrow = `piece-arrow-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
   const [now, setNow] = useState(Date.now);
+  // The pointer's piece and the keyboard's are kept apart: the pointer leaving must not drop the focus's light.
+  const [hover, setHover] = useState<string | null>(null);
+  const [focus, setFocus] = useState<string | null>(null);
+  const uid = useId();
   useEffect(() => {
     setNow(Date.now());  // fresh on every refresh of the pieces
     const t = setInterval(() => setNow(Date.now()), TICK_MS);
@@ -50,23 +81,116 @@ export function PieceGraph({ pieces, reviews, team, jobState, agent, selected, o
   const layout = layoutPieces(pieces);
   const ends = flowEnds(pieces);
   const at = new Map(layout.nodes.map((n) => [n.id, n]));
+  const byId = new Map(pieces.map((p) => [p.id, p]));
+  const pairs: { from: string; to: string }[] = pieces.length === 0 ? [{ from: LEAD, to: FINAL }] : [
+    ...ends.roots.map((id) => ({ from: LEAD, to: id })),
+    ...layout.edges,
+    ...ends.leaves.map((id) => ({ from: id, to: FINAL })),
+  ];
+  // A valid plan can have every piece depend on all earlier pieces. Give each route room for its
+  // 1.5px stroke even if every arrow uses the same gap; ordinary sparse jobs keep their compact gaps.
+  const crowded = pairs.length > 20 ? Math.ceil(pairs.length * 2.5) : 0;
+  const gx = Math.max(GX, crowded), gy = Math.max(GY, crowded);
   const rows = Math.max(1, layout.rows);
-  const height = rows * (H + GY) - GY;
-  const pieceX = (c: number) => END_W + GX + c * (W + GX), rowY = (r: number) => r * (H + GY);
-  const finalX = pieceX(layout.columns), endY = Math.min(height, VIEW_H) / 2 - H / 2;
+  // Every row has a gap above it and the last one a gap below: the lanes arrows cross columns in.
+  const rowY = (r: number) => gy + r * (H + gy), height = rowY(rows);
+  const lanes = Array.from({ length: rows + 1 }, (_, k) => rowY(k) - gy / 2);
+  const pieceX = (c: number) => END_W + gx + c * (W + gx);
+  const finalX = pieceX(layout.columns), endY = Math.min(height, VIEW_H) / 2 - END_H / 2;
   const width = finalX + END_W;
   const name = (id: string) => agentIdentity(agent(id)).name;
 
-  // Every edge leaves a node's right middle and enters the next one's left middle.
-  type End = { x: number; y: number };
-  const lead: End = { x: END_W, y: endY + H / 2 }, final: End = { x: finalX, y: endY + H / 2 };
-  const out = (id: string): End => { const n = at.get(id)!; return { x: pieceX(n.column) + W, y: rowY(n.row) + H / 2 }; };
-  const into = (id: string): End => { const n = at.get(id)!; return { x: pieceX(n.column), y: rowY(n.row) + H / 2 }; };
-  const edges: [string, End, End][] = pieces.length === 0 ? [["lead-final", lead, final]] : [
-    ...ends.roots.map((id): [string, End, End] => [`lead-${id}`, lead, into(id)]),
-    ...layout.edges.map((e): [string, End, End] => [`${e.from}-${e.to}`, out(e.from), into(e.to)]),
-    ...ends.leaves.map((id): [string, End, End] => [`${id}-final`, out(id), final]),
-  ];
+  // Each node's column (the lead -1, the final review after the last piece column) and box.
+  type Node = { column: number; left: number; right: number; top: number; bottom: number };
+  const node = (id: string): Node => {
+    if (id === LEAD) return { column: -1, left: 0, right: END_W, top: endY, bottom: endY + END_H };
+    if (id === FINAL) return { column: layout.columns, left: finalX, right: finalX + END_W, top: endY, bottom: endY + END_H };
+    const n = at.get(id)!;
+    return { column: n.column, left: pieceX(n.column), right: pieceX(n.column) + W, top: rowY(n.row), bottom: rowY(n.row) + H };
+  };
+  const mid = (n: Node) => (n.top + n.bottom) / 2;
+
+  // No two arrows share a line. Each leaves its own port on the right of its source and enters its own on
+  // the left of its target; ports sit STEP apart around a box's middle, entries a quarter STEP off the
+  // exits' grid so an exit and an entry in one column gap never line up. Each arrow gets its own x in
+  // every column gap it climbs through, and its own y in the row gap it crosses columns in.
+  const fan = new Map<string, number>();
+  for (const e of pairs) for (const k of [`out:${e.from}`, `in:${e.to}`]) fan.set(k, (fan.get(k) ?? 0) + 1);
+  const STEP = Math.max(4, Math.min(8, 4 * Math.floor(Math.min(...[...fan].map(([k, n]) =>
+    ((k.endsWith(LEAD) || k.endsWith(FINAL) ? END_H : H) - 12) / n)) / 4)));
+  const ports = new Map<string, number>();
+  const place = (side: "out" | "in", id: string, list: { key: string; toward: number }[]) => {
+    list.sort((p, q) => p.toward - q.toward).forEach(({ key }, i) =>
+      ports.set(`${side}:${key}`, mid(node(id)) + (i - (list.length - 1) / 2) * STEP + (side === "in" ? STEP / 4 : 0)));
+  };
+  const key = (e: { from: string; to: string }) => `${e.from}→${e.to}`;
+  for (const id of new Set(pairs.flatMap((e) => [e.from, e.to]))) {
+    place("out", id, pairs.filter((e) => e.from === id).map((e) => ({ key: key(e), toward: mid(node(e.to)) })));
+    place("in", id, pairs.filter((e) => e.to === id).map((e) => ({ key: key(e), toward: mid(node(e.from)) })));
+  }
+  // A wider row gap can make ports on different boxes land at the same y. Each column gap
+  // includes exits on its left and entries on its right, so separate all of those ports together.
+  type Port = { id: string; owner: string };
+  const gapPorts = new Map<number, Port[]>();
+  const addPort = (gap: number, id: string, owner: string) =>
+    gapPorts.set(gap, [...(gapPorts.get(gap) ?? []), { id, owner }]);
+  for (const e of pairs) {
+    addPort(node(e.from).column, `out:${key(e)}`, e.from);
+    addPort(node(e.to).column - 1, `in:${key(e)}`, e.to);
+  }
+  for (const group of gapPorts.values()) {
+    const occupied: number[] = [];
+    group.sort((a, b) => ports.get(a.id)! - ports.get(b.id)! || a.id.localeCompare(b.id));
+    for (const port of group) {
+      const original = ports.get(port.id)!;
+      const box = node(port.owner);
+      for (let step = 0; step < 100; step++) {
+        const offset = step === 0 ? 0 : (step % 2 ? 1 : -1) * Math.ceil(step / 2) * 2;
+        const y = original + offset;
+        if (y < box.top + 4 || y > box.bottom - 4 || occupied.some((used) => Math.abs(used - y) < 2)) continue;
+        ports.set(port.id, y);
+        occupied.push(y);
+        break;
+      }
+    }
+  }
+  type Leg = { edge: string; lo: number; hi: number };
+  const gaps = new Map<number, Leg[]>(), crossings = new Map<number, Leg[]>();
+  const add = (into: Map<number, Leg[]>, at: number, leg: Leg) => into.set(at, [...(into.get(at) ?? []), leg]);
+  const plans = pairs.map((e) => {
+    const [a, b] = [node(e.from), node(e.to)];
+    const [y0, y1] = [ports.get(`out:${key(e)}`)!, ports.get(`in:${key(e)}`)!];
+    if (b.column === a.column + 1) {
+      add(gaps, a.column, { edge: key(e), lo: Math.min(y0, y1), hi: Math.max(y0, y1) });
+      return { e, a, b, y0, y1, lane: null as number | null };
+    }
+    // Columns between them (or a cycle's arrow back): cross in the row gap nearest the middle.
+    const half = (y0 + y1) / 2;
+    const lane = lanes.reduce((best, y, k) => Math.abs(y - half) < Math.abs(lanes[best] - half) ? k : best, 0);
+    add(gaps, a.column, { edge: key(e), lo: Math.min(y0, lanes[lane]), hi: Math.max(y0, lanes[lane]) });
+    add(gaps, b.column - 1, { edge: `${key(e)}:in`, lo: Math.min(y1, lanes[lane]), hi: Math.max(y1, lanes[lane]) });
+    add(crossings, lane, { edge: key(e), lo: 0, hi: 0 });
+    return { e, a, b, y0, y1, lane };
+  });
+  const slot = (map: Map<number, Leg[]>, at: number, edge: string, start: number, span: number) => {
+    const legs = [...map.get(at)!].sort((p, q) => (p.lo + p.hi) - (q.lo + q.hi) || p.edge.localeCompare(q.edge));
+    return start + span * (legs.findIndex((l) => l.edge === edge) + 1) / (legs.length + 1);
+  };
+  const gapX = (g: number, edge: string) => slot(gaps, g, edge, g < 0 ? END_W : pieceX(g) + W, gx);
+  const edges = plans.map(({ e, a, b, y0, y1, lane }) => {
+    const x0 = gapX(a.column, key(e));
+    if (lane === null) return { ...e, d: rounded([[a.right, y0], [x0, y0], [x0, y1], [b.left, y1]]) };
+    const x1 = gapX(b.column - 1, `${key(e)}:in`), y = slot(crossings, lane, key(e), lanes[lane] - gy / 2, gy);
+    return { ...e, d: rounded([[a.right, y0], [x0, y0], [x0, y], [x1, y], [x1, y1], [b.left, y1]]) };
+  });
+
+  // The hovered piece, else the chosen one: its arrows light up, everything it does not touch dims.
+  const active = [hover, focus, selected].find((id) => id !== null && byId.has(id)) ?? null;
+  const touches = new Set(active === null ? [] : edges.filter((e) => e.from === active || e.to === active)
+    .flatMap((e) => [e.from, e.to]));
+  const lit = (e: { from: string; to: string }) => active === null ? "none" : e.from === active || e.to === active ? "on" : "dim";
+  const dim = (id: string) => active !== null && id !== active && !touches.has(id);
+  const drawn = [...edges].sort((a, b) => Number(lit(a) === "on") - Number(lit(b) === "on"));  // lit arrows on top
 
   const press = (e: KeyboardEvent, then: () => void) => {
     if (e.key !== "Enter" && e.key !== " ") return;
@@ -76,26 +200,30 @@ export function PieceGraph({ pieces, reviews, team, jobState, agent, selected, o
   const fin = finalState(jobState, reviews);
   const finalReviewer = fin === "approved" || fin === "gaps"
     ? reviews.filter((r) => r.kind === "final").at(-1)?.agent || team.final_reviewer : team.final_reviewer;
-  const box = "piece-box absolute rounded-lg border-[1.5px]";
+  const box = "piece-box absolute rounded-lg border-[1.5px] transition-opacity";
 
   return (
-    <div className="max-h-56 shrink-0 overflow-auto border-b border-white/8 px-4 py-2" role="group" aria-label="Pieces">
+    <div className="max-h-[min(20rem,40vh)] shrink-0 overflow-auto border-b border-white/8 px-4 py-2" role="group" aria-label="Pieces">
       <div className="relative" style={{ width, height }}>
         <svg width={width} height={height} className="absolute inset-0" aria-hidden="true">
-          <defs><marker id={arrow} viewBox="0 0 8 8" refX="8" refY="4" markerWidth="7" markerHeight="7" orient="auto">
-            <path d="M0,0 L8,4 L0,8 z" className="fill-slate-500" /></marker></defs>
-          {edges.map(([key, a, b]) => {
-            const bend = Math.max(GX / 2, (b.x - a.x) / 2);
-            return <path key={key} data-testid="piece-edge" className="fill-none stroke-slate-500" strokeWidth={1.5}
-                         d={`M${a.x},${a.y} C${a.x + bend},${a.y} ${b.x - bend},${b.y} ${b.x},${b.y}`}
-                         markerEnd={`url(#${arrow})`} />;
+          <defs>
+            <marker id={arrow} viewBox="0 0 8 8" refX="8" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+              <path d="M0,0 L8,4 L0,8 z" className="piece-arrow" /></marker>
+            <marker id={`${arrow}-on`} viewBox="0 0 8 8" refX="8" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M0,0 L8,4 L0,8 z" className="piece-arrow-on" /></marker>
+          </defs>
+          {drawn.map((e) => {
+            const state = lit(e);
+            return <path key={key(e)} data-testid="piece-edge" data-from={e.from} data-to={e.to}
+                         data-highlight={state} className={`piece-edge piece-edge-${state}`} d={e.d}
+                         markerEnd={`url(#${arrow}${state === "on" ? "-on" : ""})`} />;
           })}
         </svg>
 
         <div role="button" tabIndex={0} aria-pressed={selected === null} aria-label={`Lead, ${name(team.lead)}`}
              title="The whole job" onClick={() => onSelect(null)} onKeyDown={(e) => press(e, () => onSelect(null))}
-             className={`${box} piece-lead flex cursor-pointer items-center gap-2 px-2.5 ${selected === null ? "piece-on" : ""}`}
-             style={{ left: 0, top: endY, width: END_W, height: H }}>
+             className={`${box} piece-lead flex cursor-pointer items-center gap-2 px-2.5 ${selected === null ? "piece-on" : ""} ${active !== null && !touches.has(LEAD) ? "piece-dim" : ""}`}
+             style={{ left: 0, top: endY, width: END_W, height: END_H }}>
           <AgentAvatar contact={agent(team.lead)} size={30} />
           <div className="min-w-0">
             <div className="piece-meta text-[10px] font-semibold uppercase tracking-wider">Lead</div>
@@ -106,31 +234,54 @@ export function PieceGraph({ pieces, reviews, team, jobState, agent, selected, o
         {pieces.map((p) => {
           const n = at.get(p.id)!;
           const on = selected === p.id;
-          const who = worker(p, team, reviews);
+          const who = onPiece(p, team, reviews);
           const since = shortDuration(now - when(p.state_changed_at));
+          const after = p.depends_on.filter((d) => byId.has(d)).map((d) => byId.get(d)!.title);
+          const order = after.length ? `after: ${after.join(", ")}`
+            : ends.roots.length > 1 ? "in parallel · no dependencies" : "no dependencies";
+          const choose = () => onSelect(on ? null : p.id);
           return (
-            <div key={p.id} className={`${box} piece-${p.state} ${on ? "piece-on" : ""}`}
-                 style={{ left: pieceX(n.column), top: rowY(n.row), width: W, height: H }}>
-              <div role="button" tabIndex={0} aria-pressed={on} aria-label={`${p.title}, ${p.state}`}
-                   title={p.note || p.description} className="absolute inset-0 cursor-pointer rounded-lg px-2.5 py-1.5"
-                   onClick={() => onSelect(on ? null : p.id)} onKeyDown={(e) => press(e, () => onSelect(on ? null : p.id))}>
-                <div className="piece-title truncate text-[13px] font-medium leading-5">{p.title}</div>
-                <div className="piece-meta truncate text-[11px] leading-4" data-testid="piece-status">
+            <div key={p.id} data-piece-id={p.id} data-dim={String(dim(p.id))}
+                 className={`${box} piece-${p.state} ${on ? "piece-on" : ""} ${dim(p.id) ? "piece-dim" : ""}`}
+                 style={{ left: pieceX(n.column), top: rowY(n.row), width: W, height: H }}
+                 onMouseEnter={() => setHover(p.id)} onMouseLeave={() => setHover(null)}>
+              <div role="button" tabIndex={0} aria-pressed={on}
+                   aria-label={`${p.title}, ${p.state}, ${who.agent ? `${name(who.agent)} ${who.role}` : "unassigned"}, ${order}`}
+                   title={[p.title, p.note || p.description].filter(Boolean).join("\n\n")}
+                   className="absolute inset-0 flex cursor-pointer flex-col rounded-lg px-2.5 py-1.5"
+                   onFocus={() => setFocus(p.id)} onBlur={() => setFocus(null)}
+                   onClick={choose} onKeyDown={(e) => press(e, choose)}>
+                <div className="h-9 shrink-0">
+                  <div className="piece-title line-clamp-2 text-[13px] font-medium leading-[18px]" title={p.title}>{p.title}</div>
+                </div>
+                <div className="mt-1 flex min-w-0 items-center gap-1.5 text-[11px] leading-4">
+                  {who.agent ? <>
+                    <AgentAvatar contact={agent(who.agent)} size={16} />
+                    <span id={`${uid}-${p.id}-who`} className="flex min-w-0 items-center gap-1.5">
+                      <span className="piece-agent truncate font-medium">{name(who.agent)}</span>
+                      <span className="piece-meta shrink-0">{who.role}</span></span>
+                  </> : <span id={`${uid}-${p.id}-who`} className="piece-meta italic">unassigned</span>}
+                </div>
+                <div className="piece-meta truncate pr-14 text-[11px] leading-4" data-testid="piece-status">
                   {stateLabel(p.state)}{since ? ` · ${since}` : ""}</div>
-                <div className="piece-meta truncate pr-12 text-[11px] leading-4">{who ? name(who) : " "}</div>
+                <div id={`${uid}-${p.id}-order`} className="piece-meta piece-order truncate text-[11px] leading-4" title={order}>{order}</div>
               </div>
               {p.pr_number != null && p.pr_url && <a href={p.pr_url} target="_blank" rel="noreferrer"
-                className="piece-pr absolute bottom-1 right-2 inline-flex items-center gap-0.5 text-[11px]">
+                className="piece-pr absolute right-2 inline-flex items-center gap-0.5 text-[11px] leading-4" style={{ bottom: 22 }}>
                 PR #{p.pr_number}<ExternalLink size={10} aria-hidden="true" /></a>}
             </div>
           );
         })}
 
-        <div data-testid="final-review-node" className={`${box} ${FINAL_CLASS[fin]} px-2.5 py-1.5`}
-             style={{ left: finalX, top: endY, width: END_W, height: H }}>
-          <div className="piece-meta text-[10px] font-semibold uppercase tracking-wider">Final review</div>
-          <div className="piece-title truncate text-[13px] font-medium leading-5">{name(finalReviewer)}</div>
-          <div className="piece-meta text-[11px] leading-4">{fin}</div>
+        <div data-testid="final-review-node"
+             className={`${box} ${FINAL_CLASS[fin]} flex items-center gap-2 px-2.5 ${active !== null && !touches.has(FINAL) ? "piece-dim" : ""}`}
+             style={{ left: finalX, top: endY, width: END_W, height: END_H }}>
+          <AgentAvatar contact={agent(finalReviewer)} size={30} />
+          <div className="min-w-0">
+            <div className="piece-meta whitespace-nowrap text-[10px] font-semibold uppercase tracking-wider">Final review</div>
+            <div className="piece-title truncate text-[13px] font-medium leading-5">{name(finalReviewer)}</div>
+            <div className="piece-meta text-[11px] leading-4">{fin}</div>
+          </div>
         </div>
       </div>
     </div>
