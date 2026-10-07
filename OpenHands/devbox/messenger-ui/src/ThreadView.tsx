@@ -37,7 +37,7 @@ function displayEvent(event: CachedEvent["event"]): CachedEvent["event"] {
 /** Agent events and the owner's messages in one timeline, ordered by time; a team job's events carry who wrote them. */
 function timeline(visible: CachedEvent[], messages: OwnerMessage[], thread: Thread | null): Entry[] {
   const entries: Entry[] = visible.map(({ event, series, bead_seq, origin, role, piece_id }, index) => ({ kind: "event", at: when(event.timestamp), event, series, bead_seq, origin, index,
-    actor: eventActor(role, piece_id, thread?.team, thread?.pieces) }));
+    actor: eventActor(role, piece_id, thread?.team, thread?.pieces, thread?.reviews) }));
   messages.forEach((message, key) => entries.push({ kind: "message", at: when(message.created_at), message, key }));
   // Stable: anything without a usable time keeps its place relative to its own kind.
   let previousSection: string | undefined;
