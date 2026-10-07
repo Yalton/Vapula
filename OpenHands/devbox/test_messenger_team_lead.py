@@ -1,4 +1,5 @@
 import contextlib
+import dataclasses
 import io
 import json
 import unittest
@@ -6,7 +7,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from messenger import agents, lead
-from team_fixture import SETTINGS, TeamCase, piece
+from messenger.config import ApiClient
+from team_fixture import SETTINGS, TEAM, TeamCase, piece
 
 
 class StartTests(TeamCase):
@@ -125,6 +127,20 @@ class ActionTests(TeamCase):
         self.assertTrue(self.woke("read-repos-ready"))
         workspace = Path(self.live("lead")["workspace"])
         self.assertTrue((workspace / ".fleet-repos" / "o__lib" / ".git").is_dir())
+
+    def test_read_repos_stays_inside_an_api_clients_repositories(self):
+        scoped = ApiClient("ancilla", "0" * 64, ("frontier",), ("o/*",))
+        self.cfg._cfg = dataclasses.replace(self.cfg._cfg, api_clients=(scoped,))
+        self.job = self.store.create_team("o/r", "Add co-op mode", dict(TEAM), ["o/r", "o/kit"],
+                                          api_client="ancilla")
+        self.git.repo_exists.return_value = True
+        self.tick()
+        self.lead_says({"read_repos": ["x/secret"]})
+        self.assertEqual(json.loads(self.thread()["readable_repos_json"] or "[]"), [])
+        self.tick()
+        self.assertTrue(self.woke("x/secret cannot be read"))
+        self.lead_says({"read_repos": ["o/lib"]})
+        self.assertEqual(json.loads(self.thread()["readable_repos_json"]), ["o/lib"])
 
     def test_the_lead_run_limit_needs_you(self):
         self.store.set_state(self.job, "leading", "", lead_runs=25)

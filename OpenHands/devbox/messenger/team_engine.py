@@ -325,7 +325,7 @@ class TeamRunner:
             actions, problems = None, [f"the lead ended {status}"]
         if actions is not None:
             problems = lead.validate(actions, pieces=self.store.pieces(job["id"]), repos=Store.repos(job),
-                                     builders=team["builders"], readable=self.e.git.repo_exists,
+                                     builders=team["builders"], readable=self._readable(job),
                                      piece_limit=self.e.cfg.limit("pieces"), approved=self._approved(job))
         if problems:
             text = "; ".join(problems)
@@ -339,6 +339,13 @@ class TeamRunner:
             return
         self.store.set_state(job["id"], job["state"], "", invalid_batches=0)
         self._apply(self.store.thread(job["id"]), team, settings_doc, attempt, actions)
+
+    def _readable(self, job):
+        """Repositories the lead may read: ones that exist and, for an API client's job, are in its scope."""
+        if not job["api_client"]:
+            return self.e.git.repo_exists
+        client = next((c for c in self.e.cfg.api_clients if c.name == job["api_client"]), None)
+        return lambda repo: client is not None and client.may_use_repo(repo) and self.e.git.repo_exists(repo)
 
     def _apply(self, job, team, settings_doc, attempt, actions):
         for action in actions:
