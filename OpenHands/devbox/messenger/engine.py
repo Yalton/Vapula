@@ -211,6 +211,8 @@ class Engine:
         # container -> broker token of a live Claude Code attempt, for its resumed
         # turns. Memory only: after a restart queued messages become a follow-up task.
         self._grants = {}
+        from messenger.team_engine import TeamRunner  # imports this module
+        self.team = TeamRunner(self)
 
     def _clean(self, exc, limit=500):
         """Error text safe to store or log: the Gitea token never leaves the engine."""
@@ -220,7 +222,8 @@ class Engine:
         return text[-limit:]
 
     def running_count(self):
-        return sum(1 for t in self.store.open_direct() if t["state"] in {"starting", "planning", "running"})
+        direct = sum(1 for t in self.store.open_direct() if t["state"] in {"starting", "planning", "running"})
+        return direct + self.store.live_team_attempts()
 
     def step(self, thread):
         handler = getattr(self, f"_on_{thread['state'].replace('-', '_')}", None)
@@ -1141,19 +1144,24 @@ class Engine:
         thread keeps it pending for its next attempt or follow-up.
         """
         thread = self.store.thread(thread_id)
-        if thread is None or thread["kind"] != "direct":
+        if thread is None or thread["kind"] not in ("direct", "team"):
             raise PermissionError("ticket threads are read-only; use the Gitea issue")
         text = (text or "").strip()
         if not text or len(text) > MESSAGE_LIMIT:
             raise ValueError(f"message must be 1-{MESSAGE_LIMIT} characters")
         self.store.add_message(thread_id, text)
+        if thread["kind"] == "team":
+            self.store.add_checkpoint(thread_id, "owner-message")
         self._wake()
         return "queued"
 
     def retry(self, thread_id):
-        """Record a retry request on a stalled thread; the engine applies it."""
+        """Record a retry request on a stalled thread or a team job that needs you; the engine applies it."""
         thread = self.store.thread(thread_id)
-        if thread and thread["kind"] == "direct" and self.store.request_retry(thread_id, RETRY_REQUESTED):
+        if thread and thread["kind"] == "team" and thread["state"] == "needs-you":
+            self.store.add_checkpoint(thread_id, "retry")
+            self._wake()
+        elif thread and thread["kind"] == "direct" and self.store.request_retry(thread_id, RETRY_REQUESTED):
             self._wake()
 
     def _requeue_stalled(self, thread, reason):
@@ -1204,6 +1212,7 @@ class Engine:
             self._start_follow_ups()
             for thread in self.store.open_direct():
                 self.step(thread)
+            self.team.tick()
 
     def recover(self):
         """Resume every unfinished thread after a restart; never drop a candidate."""

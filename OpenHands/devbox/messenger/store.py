@@ -377,6 +377,11 @@ class Store:
         return self._rows("SELECT * FROM attempts WHERE thread_id = ? AND finished_at IS NULL ORDER BY id",
                           (thread_id,))
 
+    def live_team_attempts(self):
+        """Unfinished attempts of team jobs: workers that count against the fleet limit."""
+        return self._rows("SELECT COUNT(*) AS n FROM attempts JOIN threads ON threads.id = attempts.thread_id"
+                          " WHERE threads.kind = 'team' AND attempts.finished_at IS NULL")[0]["n"]
+
     # -- team jobs
     def _bump_thread(self, db, thread_id):
         db.execute("UPDATE threads SET version = ?, updated_at = ? WHERE id = ?",
