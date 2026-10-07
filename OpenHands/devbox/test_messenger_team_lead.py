@@ -200,6 +200,12 @@ class ActionTests(TeamCase):
         self.assertEqual(state["messages"], ["also add a lobby"])
         self.assertTrue(self.woke("owner-message"))
 
+    def test_a_merged_job_refuses_messages(self):
+        self.store.set_state(self.job, "merged", "")
+        with self.assertRaises(PermissionError):
+            self.eng.post_message(self.job, "one more thing")
+        self.assertEqual((self.store.messages(self.job), self.store.checkpoints(self.job)), ([], []))
+
     def test_a_lead_that_leaves_nothing_to_do_needs_you(self):
         self.tick()
         self.lead_says({"say": "hmm"})

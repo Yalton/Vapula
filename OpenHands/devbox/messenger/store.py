@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 FINAL = {"merged", "stalled", "failed"}
+TEAM_FINISHED = {"merged", "failed"}  # a team job in these states never runs its lead again
 # A job in one of these waits on nobody but its owner, so it no longer counts against its client's limit.
 JOB_DONE = FINAL | {"needs-you"}
 # A job thread entering one of these queues a callback to its client.

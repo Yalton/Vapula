@@ -26,7 +26,7 @@ from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
 from fleet import view_registry
 from messenger import avatars, capacity, config, jobs, models, team, tickets
-from messenger.store import JobLimit, Store
+from messenger.store import TEAM_FINISHED, JobLimit, Store
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
                  "pr_number", "pr_url", "followups", "repo_created", "planner", "bead_seq", "api_client",
@@ -334,7 +334,7 @@ class App:
         row = self.store.thread(thread_id)
         if row is None or row["kind"] != "team":
             return self._json(404, {"error": "no such team job"})
-        if row["state"] in ("merged", "failed"):
+        if row["state"] in TEAM_FINISHED:
             return self._json(409, {"error": "this job has finished"})
         payload = payload if isinstance(payload, dict) else {}
         _, repos, chosen = self._team_input({**payload, "instruction": row["instruction"]})
@@ -682,8 +682,11 @@ class App:
         return items
 
     def _message(self, thread_id, payload=None, query=None):
-        if self.store.thread(thread_id) is None:
+        row = self.store.thread(thread_id)
+        if row is None:
             return self._json(404, {"error": "no such thread"})
+        if row["kind"] == "team" and row["state"] in TEAM_FINISHED:
+            return self._json(409, {"error": "this job has finished"})
         text = payload.get("text") if isinstance(payload, dict) else None
         try:
             result = self.engine.post_message(thread_id, text if isinstance(text, str) else "")

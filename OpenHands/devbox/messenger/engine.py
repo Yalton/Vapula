@@ -25,7 +25,7 @@ from messenger import naming, plan, tidy, worker_events
 from messenger.config import Contact
 from messenger.gitea import GiteaError
 from messenger.prompts import bead_prompt, direct_prompt, planning_prompt
-from messenger.store import now
+from messenger.store import TEAM_FINISHED, now
 
 PLANNER_BUDGET = 200_000  # broker tokens a frontier planner may spend; it only reads and writes one file
 # Either subscription may plan: capacity.decide picks whichever the usage gate allows.
@@ -1146,6 +1146,8 @@ class Engine:
         thread = self.store.thread(thread_id)
         if thread is None or thread["kind"] not in ("direct", "team"):
             raise PermissionError("ticket threads are read-only; use the Gitea issue")
+        if thread["kind"] == "team" and thread["state"] in TEAM_FINISHED:
+            raise PermissionError("this job has finished")  # nothing would ever read it
         text = (text or "").strip()
         if not text or len(text) > MESSAGE_LIMIT:
             raise ValueError(f"message must be 1-{MESSAGE_LIMIT} characters")

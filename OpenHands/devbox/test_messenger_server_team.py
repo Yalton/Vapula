@@ -163,6 +163,15 @@ class TeamApiTests(ServerCase):
         self.assertEqual(status, 202)
         self.engine.post_message.assert_called_once_with(job["id"], "hello")
 
+    def test_a_finished_team_job_takes_no_messages(self):
+        job = self.create()[1]["thread"]["id"]
+        for final in ("merged", "failed"):
+            with self.subTest(final=final):
+                self.store.set_state(job, final)
+                status, body = self.json("POST", f"/api/threads/{job}/messages", {"text": "hello"})
+                self.assertEqual((status, body["error"]), (409, "this job has finished"))
+        self.engine.post_message.assert_not_called()
+
     def test_detail_lists_pieces_and_reviews(self):
         job = self.create()[1]["thread"]["id"]
         self.store.add_pieces(job, [piece("p1"), piece("p2", deps=["p1"])])
