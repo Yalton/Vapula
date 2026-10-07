@@ -413,5 +413,35 @@ class RuntimeModelTests(unittest.TestCase):
             self.assertEqual(make.call_args.kwargs["model"], "default-model")
 
 
+    def test_a_team_attempt_tags_its_events_and_settlement(self):
+        thread_id = self.store.create_direct("local", "lab/repo", "task")
+        attempt_id = self.store.new_attempt(thread_id, "b", "/w", "local", bead_seq=2, runtime="opencode",
+                                            piece_id="p1", role="builder")
+        self.store.update_attempt(attempt_id, container="fleet-direct-teamfixture", endpoint="http://e",
+                                  key="k", conversation="ses_1")
+        harness = MagicMock()
+        harness.resume_session = AsyncMock(return_value=True)
+        harness.client.aclose = AsyncMock()
+
+        async def run_prompt(prompt, emit):
+            await emit({"id": "e1", "type": "token", "content": "work"})
+            return TurnOutcome(success=True)
+
+        harness.run_prompt = run_prompt
+        with patch("messenger.opencode_runtime.OpenCodeDockerWorker"), \
+             patch("messenger.opencode_runtime.OpenCodeHarness", return_value=harness), \
+             patch.object(self.store, "add_events", wraps=self.store.add_events) as add_events, \
+             patch.object(self.store, "settle_opencode_attempt",
+                          wraps=self.store.settle_opencode_attempt) as settle:
+            self.runtime.start_turn(self.store.attempt(attempt_id), "go")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and self.store.attempt(attempt_id)["status"] != "FINISHED":
+                time.sleep(0.01)
+        self.assertEqual(self.store.attempt(attempt_id)["status"], "FINISHED")
+        self.assertEqual((add_events.call_args.kwargs["piece_id"], add_events.call_args.kwargs["role"],
+                          add_events.call_args.kwargs["bead_seq"]), ("p1", "builder", 2))
+        self.assertEqual((settle.call_args.kwargs["piece_id"], settle.call_args.kwargs["role"]), ("p1", "builder"))
+        self.assertEqual({(r["piece_id"], r["role"]) for r in self.store.events(thread_id)}, {("p1", "builder")})
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import isolation
@@ -60,6 +60,14 @@ class WorkerEventsTests(unittest.TestCase):
             self.assertEqual(worker_events.poll_once(
                 self.store, [(self.tid, W, 2)], series_by_thread={self.tid: captured_series}), 1)
         self.assertEqual(self.store.events(self.tid)[0]["series"], 0)
+
+    def test_team_entries_tag_their_events(self):
+        store = MagicMock()
+        store.last_event_timestamp.return_value = None
+        with patch.object(worker_events, "fetch_events", return_value=[{"id": "e"}]):
+            worker_events.poll_once(store, [("j-1", W, 0, "p2", "builder")])
+        store.last_event_timestamp.assert_called_once_with("j-1", piece_id="p2", role="builder")
+        self.assertEqual(store.add_events.call_args.kwargs["role"], "builder")
 
     def test_a_legacy_worker_refuses_a_message(self):
         with self.assertRaises(RuntimeError):

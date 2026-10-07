@@ -47,10 +47,13 @@ def send_message(worker, text, *, provider="local", model=None):
 def poll_once(store, live, *, series_by_thread=None):
     added = 0
     series_by_thread = series_by_thread or {}
-    for thread_id, worker, bead_seq in live:
+    for entry in live:
+        thread_id, worker, bead_seq = entry[:3]
+        # A team worker's entry adds its piece and role, so its events stay apart from its teammates'.
+        tags = {"piece_id": entry[3], "role": entry[4]} if len(entry) == 5 else {}
         try:
-            added += store.add_events(thread_id, fetch_events(worker, store.last_event_timestamp(thread_id)),
-                                      bead_seq=bead_seq, series=series_by_thread.get(thread_id, 0))
+            added += store.add_events(thread_id, fetch_events(worker, store.last_event_timestamp(thread_id, **tags)),
+                                      bead_seq=bead_seq, series=series_by_thread.get(thread_id, 0), **tags)
         except Exception as exc:  # noqa: BLE001 - one worker must not starve the others
             print(f"messenger: events from {worker.container} failed ({exc})", file=sys.stderr)
     return added

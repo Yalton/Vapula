@@ -48,6 +48,23 @@ class TeamRunner:
         for job in self.store.open_team():
             self.step(job)
 
+    def recover(self):
+        """After a restart: unlaunched or OpenCode workers are finished (their pieces restart);
+        an unfinished lead run is run again. Fleet workers keep running and are watched again."""
+        for job in self.store.open_team():
+            for attempt in self.store.live_attempts(job["id"]):
+                launched = attempt["container"] and attempt["endpoint"] and attempt["conversation"]
+                if launched and attempt["runtime"] != "opencode":
+                    continue
+                if attempt["runtime"] == "opencode" and attempt["container"]:
+                    self.e._stop_attempt(attempt)
+                # Keep any container name: the reaper stops a half-started worker.
+                self.store.update_attempt(attempt["id"], status="interrupted", finished_at=now())
+                if attempt["role"] == "lead":
+                    self.store.add_checkpoint(job["id"], "restarted")
+                elif attempt["role"] == "final-review":
+                    self.store.add_checkpoint(job["id"], "final-review-failed: interrupted by a restart")
+
     def step(self, job):
         try:
             self._advance(job)
@@ -302,6 +319,9 @@ class TeamRunner:
 
     def _apply(self, job, team, settings_doc, attempt, actions):
         for action in actions:
+            job = self.store.thread(job["id"])
+            if job["state"] in FINAL | {"needs-you"}:
+                return  # an earlier action closed the job; the rest of the batch must not reopen it
             if "say" in action:
                 self._say(job, action["say"], attempt["id"])
             elif "ask_repo" in action:
@@ -333,7 +353,9 @@ class TeamRunner:
                 self._close_mirror(job)
                 self.store.set_state(job["id"], "merged", "")
                 return
-        self._advance_pieces(self.store.thread(job["id"]), team, settings_doc)
+        job = self.store.thread(job["id"])
+        if job["state"] not in FINAL | {"needs-you"}:
+            self._advance_pieces(job, team, settings_doc)
 
     # -- pieces: pending -> building -> reviewing -> publishing -> awaiting-ci -> merged | stuck | cancelled
     def _advance_pieces(self, job, team, settings_doc):

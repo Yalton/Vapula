@@ -1222,6 +1222,7 @@ class Engine:
                     self._resume_starting(thread, self.store.current_attempt(thread["id"]))
                 elif thread["state"] == "planning":
                     self._on_planning(thread)
+            self.team.recover()
 
     def reap_orphans(self):
         """Stop running workers whose attempt this store finished, interrupted or abandoned.

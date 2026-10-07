@@ -51,6 +51,17 @@ class FinalTests(TeamCase):
         self.assertEqual(self.thread()["state"], "needs-you")
         self.assertIn("final review", self.thread()["reason"])
 
+    def test_done_after_a_refused_final_review_leaves_the_job_needing_you(self):
+        self.merged_one()
+        self.lead_says({"final_review": True})
+        self.finish("final-review", files={".fleet-final-review.json": {"verdict": "approve"}})
+        self.tick()
+        self.tick()
+        self.store.set_state(self.job, self.thread()["state"], "", final_rounds=self.cfg.limit("final_rounds"))
+        self.lead_says({"final_review": True}, {"done": "Co-op is in."})
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("final review", self.thread()["reason"])
+
     def test_an_unavailable_final_reviewer_wakes_the_lead(self):
         self.merged_one()
         self.cap.decide.side_effect = lambda c: (None, "no capacity")

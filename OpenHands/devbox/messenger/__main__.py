@@ -76,6 +76,10 @@ def main():
                     and attempt["runtime"] != "opencode"):
                 live.append((thread["id"], eng.worker(attempt), attempt["bead_seq"]))
                 series_by_thread[thread["id"]] = attempt["series"]
+        for job in store.open_team():
+            for attempt in store.live_attempts(job["id"]):
+                if attempt["key"] and attempt["runtime"] != "opencode":
+                    live.append((job["id"], eng.worker(attempt), 0, attempt["piece_id"], attempt["role"]))
         worker_events.poll_once(store, live, series_by_thread=series_by_thread)
 
     last_reap = [time.monotonic()]
