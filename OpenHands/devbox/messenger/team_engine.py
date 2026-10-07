@@ -262,7 +262,7 @@ class TeamRunner:
         if self._live(job, "final-review") or not self.store.checkpoints(job["id"]):
             return
         if job["lead_runs"] >= self.e.cfg.limit("lead_runs"):
-            return self._needs_you(job, f"the lead used all {self.e.cfg.limit('lead_runs')} runs")
+            return self._needs_you(job, f"the lead ran {job['lead_runs']} times without a piece merging")
         self._start_lead(job, team, settings)
 
     def _start_lead(self, job, team, settings_doc):
@@ -499,6 +499,7 @@ class TeamRunner:
                 return self._start_review(job, self.store.piece(job["id"], p["id"]), team, settings_doc,
                                           note=f"the builder disputes the review: {why or 'no reason given'}")
             self.store.update_piece(job["id"], p["id"], state="merged", note=why or "done already")
+            self.store.reset_lead_runs(job["id"])
             self._wake(job, f"piece-merged:{p['id']}")
             return
         if gated.reason:
@@ -645,6 +646,7 @@ class TeamRunner:
         self.store.update_piece(job["id"], p["id"], state="merged", note="")
         if p["pr_number"]:
             self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="merged")
+        self.store.reset_lead_runs(job["id"])
         self._wake(job, f"piece-merged:{p['id']}")
         self._close_piece_mirror(job, p, "merged")
 

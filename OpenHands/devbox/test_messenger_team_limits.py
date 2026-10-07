@@ -67,5 +67,30 @@ class PieceLimitTests(LongJobCase):
         self.assertIn("unfinished pieces", self.thread()["reason"])
 
 
+class LeadRunLimitTests(LongJobCase):
+    def test_a_merge_resets_the_lead_run_count(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        self.store.set_state(self.job, self.thread()["state"], "", lead_runs=self.cfg.limit("lead_runs"))
+        self.merge_all()  # the merge wakes the lead, which starts counting again from one
+        self.wake_lead()
+        self.assertEqual((self.thread()["state"], self.thread()["lead_runs"]), ("leading", 1))
+        self.assertEqual(self.lead_state()["limits"]["lead_runs_left"], self.cfg.limit("lead_runs") - 1)
+
+    def test_a_job_whose_lead_runs_without_a_merge_parks(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})  # p1 builds and never finishes
+        for _ in range(self.cfg.limit("lead_runs") - 1):
+            self.eng.post_message(self.job, "how is it going?")
+            self.tick()
+            self.lead_says({"say": "still building"})
+            self.assertNotEqual(self.thread()["state"], "needs-you", self.thread()["reason"])
+        self.eng.post_message(self.job, "and now?")
+        self.tick()
+        job = self.thread()
+        self.assertEqual((job["state"], job["lead_runs"]), ("needs-you", self.cfg.limit("lead_runs")))
+        self.assertIn("without a piece merging", job["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

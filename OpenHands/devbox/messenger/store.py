@@ -453,6 +453,10 @@ class Store:
     def set_team(self, thread_id, team, repos):
         self._touch(thread_id, "team_json = ?, repos_json = ?", (json.dumps(team), json.dumps(repos)))
 
+    def reset_lead_runs(self, thread_id):
+        """A merged piece is progress: the lead's run count starts again (it caps runs without a merge)."""
+        self._touch(thread_id, "lead_runs = 0", ())
+
     def add_checkpoint(self, thread_id, text):
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
