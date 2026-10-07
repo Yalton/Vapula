@@ -1,0 +1,81 @@
+import type { Contact, Team } from "./api";
+import { FieldMessage, type FieldError } from "./Settings";
+
+// TIER_COST in fleet/settings.py, cheapest first (codex and claude tie there; codex is listed first); keep in step.
+const TIER_ORDER = ["local-small", "local", "codex", "claude", "frontier"];
+const LOCAL_PROVIDERS = ["local", "local-small"];
+const AUTO_PROVIDERS = ["claude", "codex"];
+const TEAM_BUILDERS = 8;
+const input = "mt-1 w-full rounded-xl border border-white/10 bg-[#0e1422] px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
+const label = "block text-xs font-medium text-slate-300";
+
+/** The agent's engine provider: /api/contacts sets provider for claude and codex agents and files them under tier "frontier". */
+export const tierOf = (agent: Contact) => agent.provider ?? agent.tier;
+
+// The engine label ends in the model ("OpenCode · local · qwen3"); local models are never renamed for display.
+const modelOf = (agent: Contact) => agent.engine?.split(" · ").pop() ?? "";
+
+const rank = (agent: Contact) => {
+  const at = TIER_ORDER.indexOf(tierOf(agent));
+  return at < 0 ? TIER_ORDER.length : at;  // an unknown tier sorts last
+};
+
+/** default_team in fleet/settings.py: the team a fleet starts with, for *agents* in settings order. */
+export function defaultTeam(agents: Contact[], maxDirectWorkers: number): Team {
+  const live = agents.filter((a) => !a.archived);
+  const usable = [live.filter((a) => a.modes.includes("direct")), live, agents].find((list) => list.length > 0) ?? [];
+  const first = usable[0]?.id ?? "";
+  const lead = usable.find((a) => tierOf(a) === "frontier")?.id
+    ?? usable.find((a) => AUTO_PROVIDERS.includes(tierOf(a)))?.id ?? first;
+  const local = usable.filter((a) => LOCAL_PROVIDERS.includes(tierOf(a)));
+  const builders = local.length > 0 ? local.map((a) => a.id) : [lead];
+  const models = local.map(modelOf);
+  const count = (model: string) => models.filter((m) => m === model).length;
+  // Python's max() keeps the first of equals.
+  const common = models.reduce((best, m) => (count(m) > count(best) ? m : best), models[0] ?? "");
+  const reviewer = local.find((a) => modelOf(a) !== common)?.id ?? builders[0];
+  return { lead, builders: builders.slice(0, TEAM_BUILDERS), piece_reviewer: reviewer, final_reviewer: lead,
+    max_parallel: Math.max(1, Math.min(3, maxDirectWorkers)) };
+}
+
+type Role = "lead" | "piece_reviewer" | "final_reviewer";
+
+/** The four team roles and the parallel-piece cap; *error* is the last refused save's field error. */
+export function TeamForm({ agents, value, onChange, error }:
+  { agents: Contact[]; value: Team; onChange: (team: Team) => void; error: FieldError | null }) {
+  const live = agents.filter((a) => !a.archived)
+    .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+  const role = (key: Role, title: string) => <div>
+    <label htmlFor={`team-${key}`} className={label}>{title}</label>
+    <select id={`team-${key}`} className={input} value={value[key]} onChange={(e) => onChange({ ...value, [key]: e.target.value })}>
+      {live.map((a) => <option key={a.id} value={a.id}>{a.name} ({tierOf(a)})</option>)}
+    </select>
+    <FieldMessage error={error} field={`team.${key}`} name={`team-${key}`} />
+  </div>;
+  const toggle = (id: string, on: boolean) =>
+    onChange({ ...value, builders: on ? [...value.builders, id] : value.builders.filter((b) => b !== id) });
+  return <div className="space-y-4">
+    {role("lead", "Lead")}
+    <fieldset>
+      <legend className={label}>Builders</legend>
+      <p className="mt-1 text-xs text-slate-400">The lead hands pieces to these, cheapest first.</p>
+      <div className="mt-2 space-y-1.5">
+        {live.map((a) => <label key={a.id} className="flex items-center gap-2 text-sm text-slate-200">
+          <input type="checkbox" data-tier={tierOf(a)} checked={value.builders.includes(a.id)}
+            onChange={(e) => toggle(a.id, e.target.checked)} />
+          {a.name}
+          <span className="rounded-md bg-white/8 px-1.5 py-0.5 text-[11px] text-slate-400">{tierOf(a)}</span>
+        </label>)}
+      </div>
+      <FieldMessage error={error} field="team.builders" name="team-builders" />
+    </fieldset>
+    {role("piece_reviewer", "Piece reviewer")}
+    {role("final_reviewer", "Final reviewer")}
+    <div>
+      <label htmlFor="team-max-parallel" className={label}>Parallel pieces</label>
+      <input id="team-max-parallel" type="number" min={1} max={8} className={input} value={value.max_parallel}
+        onChange={(e) => onChange({ ...value, max_parallel: Number(e.target.value) })} />
+      <FieldMessage error={error} field="team.max_parallel" name="team-max_parallel" />
+    </div>
+  </div>;
+}

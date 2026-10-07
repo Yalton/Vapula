@@ -70,7 +70,7 @@ export function App() {
       onSelect={(c) => { setContact(c); setThread(null); go("main"); }} onSettings={() => go("settings")}
       alerts={<Alerts onOpenThread={(contactId, threadId) => { go("main"); openThread(contactId, threadId); }} onAuthLost={() => setAuthed(false)} />} />
     {page === "settings" ? <div className="col-span-2 min-h-0 min-w-0 max-sm:col-span-1">
-      <Settings onBack={() => go("main")} onSaved={refreshContacts} onAuthLost={() => setAuthed(false)} />
+      <Settings contacts={contacts} onBack={() => go("main")} onSaved={refreshContacts} onAuthLost={() => setAuthed(false)} />
     </div> : <>
     {contact && <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
       <Threads key={contact.id} contact={contact} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />

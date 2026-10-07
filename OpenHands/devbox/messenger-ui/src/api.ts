@@ -6,7 +6,7 @@ export type Contact = {
   archived?: boolean;
 };
 export type Thread = {
-  id: string; kind: "direct" | "ticket"; contact: string | null; repo: string; title: string | null;
+  id: string; kind: "direct" | "ticket" | "team"; contact: string | null; repo: string; title: string | null;
   issue: number | null;
   instruction: string | null; state: string; reason: string; pr_number: number | null; pr_url: string | null;
   followups: number; repo_created: boolean; created_at: string; updated_at: string; readonly: boolean;
@@ -22,13 +22,27 @@ export type Thread = {
   verify_command?: string;
   /** The repository's Gitea page; null when the server knows no Gitea URL or there is no repository yet. */
   repo_url?: string | null;
+  /** Team jobs only: the job's own team, its repositories, pieces and reviews, and the lead's progress. */
+  team?: Team; repos?: string[]; pieces?: Piece[]; reviews?: Review[]; lead_runs?: number; final_rounds?: number;
 };
+export type Team = { lead: string; builders: string[]; piece_reviewer: string; final_reviewer: string; max_parallel: number };
+export type PieceState = "pending" | "building" | "reviewing" | "publishing" | "awaiting-ci" | "merged" | "stuck" | "cancelled";
+export type Piece = {
+  id: string; repo: string; title: string; description: string; acceptance: string; builder: string;
+  depends_on: string[]; state: PieceState; note: string; branch: string; pr_number: number | null; pr_url: string;
+  review_rounds: number; rebases: number;
+};
+export type Review = {
+  piece_id: string; kind: "piece" | "final"; round: number; agent: string; model: string; verdict: string; notes: string[];
+};
+export type EventRole = "" | "lead" | "builder" | "piece-review" | "final-review";
 /** The running worker's broker grant so far (frontier workers only). */
 export type LiveUsage = { provider: string | null; input_tokens: number; output_tokens: number; requests: number; denied: number; budget: number; active: number };
 export type Bead = { seq: number; title: string; state: string; note: string };
 export type BeadPlan = { series: number; beads: Bead[] };
 export type OwnerMessage = { text: string; created_at: string; delivered: boolean };
-export type CachedEvent = { seq: number; series: number; bead_seq: number; origin?: "owner" | "controller"; event: { id: string; kind?: string; [k: string]: unknown } };
+/** piece_id and role tag a team job's events; both are "" elsewhere. */
+export type CachedEvent = { seq: number; series: number; bead_seq: number; piece_id: string; role: EventRole; origin?: "owner" | "controller"; event: { id: string; kind?: string; [k: string]: unknown } };
 export type Alert = { text: string; time: string; repo: string | null; issue: number | null; thread: string | null; contact: string | null };
 export type MessageResult = { ok: true; result: "delivered" | "queued" };
 
@@ -45,7 +59,7 @@ export type FleetLimits = {
   max_direct_workers: number; usage_threshold: number; local_endpoint: string; local_small_endpoint: string;
 };
 /** The settings document; its version rides inside and is also sent at the top level of a save. */
-export type FleetSettings = { version: number; agents: AgentSettings[]; fleet: FleetLimits };
+export type FleetSettings = { version: number; agents: AgentSettings[]; fleet: FleetLimits; team: Team | null };
 export type ModelOption = { id: string; name: string };
 export type ModelsReply = { models: ModelOption[]; error: string };
 export type AvatarReply = { avatar: string; version: number };
@@ -102,6 +116,13 @@ export const api = {
     call<AvatarReply>(`/api/agents/${id}/avatar`, { method: "POST", body: JSON.stringify({ image }) }),
 };
 
+// A null team asks the server for the saved default team.
+export const createTeamJob = (instruction: string, repos: string[], team: Team | null) =>
+  call<{ thread: Thread }>("/api/threads", { method: "POST", body: JSON.stringify({ kind: "team", instruction, repos, team }) });
+export const teamJobs = () => call<{ threads: Thread[] }>("/api/threads?kind=team");
+export const changeTeam = (id: string, team: Team, repos: string[]) =>
+  call<{ thread: Thread }>(`/api/threads/${id}/team`, { method: "PUT", body: JSON.stringify({ team, repos }) });
+
 export const isAuthLost = (err: unknown) => err instanceof Error && err.message === "login";
 
 export function stream(
@@ -125,12 +146,13 @@ export function stream(
       }
     };
     source.onmessage = (msg) => {
-      let data: { type?: string; seq?: number; series?: number; bead_seq?: number; event?: CachedEvent["event"]; thread?: Thread };
+      let data: { type?: string; seq?: number; series?: number; bead_seq?: number; piece_id?: string; role?: EventRole; event?: CachedEvent["event"]; thread?: Thread };
       try { data = JSON.parse(msg.data); } catch { return; }  // ignore bad frames
       onConnection(true);
       if (data.type === "event" && data.event && typeof data.seq === "number") {
         last = Math.max(last, data.seq);
-        onEvent({ seq: data.seq, series: data.series ?? 0, bead_seq: data.bead_seq ?? 0, event: data.event });
+        onEvent({ seq: data.seq, series: data.series ?? 0, bead_seq: data.bead_seq ?? 0,
+          piece_id: data.piece_id ?? "", role: data.role ?? "", event: data.event });
       }
       if (data.type === "thread" && data.thread) onThread(data.thread);
     };
