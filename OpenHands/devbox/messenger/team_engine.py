@@ -579,13 +579,55 @@ class TeamRunner:
             self.e.git.close_pull(p["repo"], p["pr_number"], why)
             self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="closed")
 
+    # -- final review
+    def _start_final(self, job, team, settings_doc):
+        if job["final_rounds"] >= self.e.cfg.limit("final_rounds"):
+            return self._needs_you(job, f"the final review found gaps {job['final_rounds']} times; "
+                                        f"send a message or retry to continue")
+        reviewer = team["final_reviewer"]
+        provider, why = self.e.capacity.decide(self.e.cfg.contact(reviewer))
+        if provider is None:
+            self.store.add_checkpoint(job["id"], f"final-review-failed: the reviewer is unavailable ({why})")
+            return
+        repos = Store.repos(job)
+        bases = json.loads(job["bases_json"] or "{}")
+        ordered = {r: bases.get(r, "") for r in repos}  # the prompt takes the main repo from the first key
+        settings = self._repo_settings(repos[0])
+        n = job["final_rounds"] + 1
+        merged = [p for p in self.store.pieces(job["id"]) if p["state"] == "merged"]
+        attempt_id, problem = self._start(
+            job, role="final-review", agent=reviewer, provider=provider,
+            workdir=self.e.workspace_root / f"{job['id']}-final{n}", clone=self.e.git.clone_url(repos[0]),
+            source=settings["integration_branch"], branch=f"team/{job['id']}-final",
+            settings=self._budget(settings, provider), read_only=True, writable=(review.FINAL_FILE,),
+            extra_repos=[(r, self._repo_settings(r)["integration_branch"]) for r in repos[1:]],
+            prompt=team_prompts.final_review_prompt(request=job["instruction"],
+                                                    messages=[m["text"] for m in self.store.messages(job["id"])],
+                                                    pieces=merged, bases=ordered))
+        if attempt_id is None:
+            self.store.add_checkpoint(job["id"], f"final-review-failed: {problem}")
+            return
+        self.store.set_state(job["id"], "final-review", "", final_rounds=n)
+
+    def _advance_final(self, job, team, settings_doc):
+        attempt = self._live(job, "final-review")
+        if attempt is None:
+            return
+        status = self.e.worker_status(attempt)
+        if not status:
+            return
+        self.e.finish_worker(job, attempt, status)
+        verdict, problem = (review.read_verdict(attempt["workspace"], "final") if status == "FINISHED"
+                            else (None, f"the final reviewer ended {status}"))
+        if verdict is None:
+            self.store.add_checkpoint(job["id"], f"final-review-failed: {problem}")
+            return
+        merged = sum(1 for p in self.store.pieces(job["id"]) if p["state"] == "merged")
+        self.store.add_review(job["id"], "", "final", job["final_rounds"], team["final_reviewer"],
+                              attempt["model"], verdict["verdict"], verdict["gaps"], merged=merged)
+        self.store.add_checkpoint(job["id"], "final-review-done")
+
     # -- stubs, replaced by later tasks
-    def _advance_final(self, job, team, settings):
-        """Stub: Task 11 runs the final review."""
-
-    def _start_final(self, job, team, settings):
-        """Stub: Task 11 starts the final review."""
-
     def _mirror_pieces(self, job, added):
         """Stub: Task 14 mirrors new pieces into beads."""
 
