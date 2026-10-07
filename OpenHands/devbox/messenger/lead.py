@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from messenger import plan
+from messenger.pieces import ACTIVE
 
 LEAD_FILE = ".fleet-lead.json"
 STATE_FILE = ".fleet-lead-state.json"
@@ -158,8 +159,12 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
                     states[pid] = "cancelled"
         elif "read_repos" in action:
             problems += [f"{r} cannot be read" for r in action["read_repos"] if not readable(r)]
-        elif "done" in action and not approved:
-            problems.append("done needs an approving final review since the last merge")
+        elif "done" in action:
+            if not approved:
+                problems.append("done needs an approving final review since the last merge")
+            unfinished = sorted(pid for pid, state in states.items() if state == "pending" or state in ACTIVE)
+            if unfinished:
+                problems.append(f"done needs every piece merged, stuck or cancelled: {', '.join(unfinished)}")
     if len(pieces) + added > piece_limit:
         problems.append(f"a job may have at most {piece_limit} pieces")
     elif _cycle(edges):

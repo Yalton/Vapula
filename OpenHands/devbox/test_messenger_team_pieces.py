@@ -148,5 +148,40 @@ class ReviewTests(Planned):
         self.assertIn(f"reviewed by other-model instead of {model}", self.store.piece(self.job, "p1")["note"])
 
 
+
+class NeedsYouTests(Planned):
+    workers = 1
+
+    def test_a_job_that_needs_you_finishes_its_workers_and_frees_their_slots(self):
+        self.plan(piece("p1"))
+        self.store.set_state(self.job, "needs-you", "the lead used all 25 runs")
+        self.assertEqual(self.eng.running_count(), 1)
+        self.finish("builder", "p1")
+        self.eng.team.tick()
+        job = self.thread()
+        self.assertEqual((job["state"], job["reason"]), ("needs-you", "the lead used all 25 runs"))
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "reviewing")
+        self.assertEqual(self.store.live_attempts(self.job), [])  # no reviewer starts while it waits
+        self.assertEqual(self.store.checkpoints(self.job), [])  # and nothing wakes it but the owner
+        self.assertEqual(self.eng.running_count(), 0)
+        chat = self.store.create_direct("local", "o/r", "something else")
+        self.eng.step(self.store.thread(chat))
+        self.assertNotIn("limit", self.store.thread(chat)["reason"])
+        self.assertIsNotNone(self.store.current_attempt(chat))
+
+    def test_a_job_that_needs_you_starts_no_rebuild_after_changes(self):
+        self.plan(piece("p1"))
+        self.finish("builder", "p1")
+        self.tick()
+        self.store.set_state(self.job, "needs-you", "parked")
+        self.finish("piece-review", "p1", {".fleet-review.json": {"verdict": "changes", "notes": ["x"]}})
+        self.eng.team.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
+        self.assertEqual(self.store.live_attempts(self.job), [])
+        self.store.add_checkpoint(self.job, "owner-message")
+        self.eng.team.tick()  # resumed: the rebuild starts
+        self.assertIsNotNone(self.live("builder", "p1"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -62,6 +62,23 @@ class FinalTests(TeamCase):
         self.assertEqual(self.thread()["state"], "needs-you")
         self.assertIn("final review", self.thread()["reason"])
 
+    def test_a_finished_job_stops_its_workers_and_closes_open_pull_requests(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2")]})
+        self.finish("builder", "p2")
+        self.tick()
+        self.review("p2", "approve")
+        self.git.pull.return_value = {"state": "open", "merged": False}
+        live = self.live("builder", "p1")
+        attempt = self.finish("lead") if self.live("lead") else self.store.attempts(self.job)[0]
+        # validate refuses this batch; _apply is the second line of defence.
+        self.eng.team._apply(self.thread(), TEAM, self.cfg.settings(), attempt, [{"done": "all in"}])
+        self.assertEqual(self.thread()["state"], "merged")
+        self.assertIsNotNone(self.store.attempt(live["id"])["finished_at"])
+        self.assertEqual(self.store.live_attempts(self.job), [])
+        self.git.close_pull.assert_called_once()
+        self.assertEqual(self.git.close_pull.call_args.args[:2], ("o/r", 1))
+
     def test_an_unavailable_final_reviewer_wakes_the_lead(self):
         self.merged_one()
         self.cap.decide.side_effect = lambda c: (None, "no capacity")

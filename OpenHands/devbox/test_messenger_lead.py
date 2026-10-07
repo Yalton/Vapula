@@ -95,6 +95,17 @@ class ValidateTests(unittest.TestCase):
         problems = self.check([{"add_pieces": chain}])
         self.assertIn("a job may have at most 4 pieces", problems)
 
+    def test_done_is_refused_while_a_piece_is_unfinished_or_added_in_the_batch(self):
+        approved = {**self.KW, "approved": True}
+        for state in ("pending", "building", "reviewing", "publishing", "awaiting-ci"):
+            with self.subTest(state=state):
+                existing = [dict(piece("p1"), state="merged"), dict(piece("p2"), state=state)]
+                self.assertTrue(lead.validate([{"done": "ok"}], pieces=existing, **approved))
+        self.assertTrue(lead.validate([{"add_pieces": [piece("p5")]}, {"done": "ok"}], pieces=[], **approved))
+        finished = [dict(piece("p1"), state="merged"), dict(piece("p2"), state="stuck")]
+        self.assertEqual(lead.validate([{"cancel_pieces": ["p2"], "why": "x"}, {"done": "ok"}],
+                                       pieces=finished, **approved), [])
+
     def test_done_is_allowed_after_an_approving_final_review(self):
         self.assertEqual(lead.validate([{"done": "ok"}], pieces=[], **{**self.KW, "approved": True}), [])
 

@@ -39,12 +39,15 @@ class TeamRunner:
     def __init__(self, engine):
         self.e = engine
         self.store = engine.store
+        self._parked = False  # True while a job that needs you finishes its in-flight workers
 
     # -- the loop
     def tick(self):
         for job in self.store.team_threads_in({"needs-you"}):
             if self.store.checkpoints(job["id"]):
                 self._resume(job)
+            else:
+                self._drain(job)
         for job in self.store.open_team():
             self.step(job)
 
@@ -88,6 +91,24 @@ class TeamRunner:
         else:
             # The step may have moved the job (queued -> leading) before it raised.
             self.store.set_state(job["id"], self.store.thread(job["id"])["state"], f"waiting: {detail}")
+
+    def _drain(self, job):
+        """A job that needs you steps its pieces' workers to the end but starts none, so their slots free.
+
+        Its live lead or final reviewer keeps running; that result is applied after the job resumes.
+        """
+        self._parked = True
+        try:
+            self._advance_pieces(job, Store.team(job), self.e.cfg.settings())
+        except Exception as exc:  # noqa: BLE001 - the owner's next wake retries; the reason stays theirs
+            print(f"messenger: {job['id']} needs-you: {self.e._clean(exc, 300)}", file=sys.stderr)
+        finally:
+            self._parked = False
+
+    def _wake(self, job, text):
+        """Wake the lead; a job that needs you wakes only for the owner, so its pieces' news waits."""
+        if not self._parked:
+            self.store.add_checkpoint(job["id"], text)
 
     def _resume(self, job):
         """A message, a retry or a team change wakes a job that needs you; its counters start afresh."""
@@ -224,6 +245,8 @@ class TeamRunner:
         self._start_lead(job, team, settings)
 
     def _start_lead(self, job, team, settings_doc):
+        if self._parked:
+            return
         contact = self.e.cfg.contact(team["lead"])
         provider, why = self.e.capacity.decide(contact)
         if provider is None:
@@ -352,6 +375,7 @@ class TeamRunner:
                 self._say(job, action["done"], attempt["id"])
                 self._close_mirror(job)
                 self.store.set_state(job["id"], "merged", "")
+                self._wind_down(job, "the team job is done")
                 return
         job = self.store.thread(job["id"])
         if job["state"] not in FINAL | {"needs-you"}:
@@ -364,6 +388,8 @@ class TeamRunner:
         for p in self.store.pieces(job["id"]):
             if p["state"] in handlers:
                 handlers[p["state"]](job, p, team, settings_doc)
+        if self._parked:
+            return
         rows = self.store.pieces(job["id"])
         startable = self._startable(job, rows)
         limit = settings_doc.fleet.max_direct_workers
@@ -382,6 +408,8 @@ class TeamRunner:
                 and p["note"] != BUILDER_GONE]
 
     def _start_build(self, job, p, team):
+        if self._parked:
+            return
         contact = self.e.cfg.contact(p["builder"])
         provider, why = self.e.capacity.decide(contact) if contact else (None, f"no agent {p['builder']}")
         if provider is None:
@@ -437,7 +465,7 @@ class TeamRunner:
                 return self._start_review(job, self.store.piece(job["id"], p["id"]), team, settings_doc,
                                           note=f"the builder disputes the review: {why or 'no reason given'}")
             self.store.update_piece(job["id"], p["id"], state="merged", note=why or "done already")
-            self.store.add_checkpoint(job["id"], f"piece-merged:{p['id']}")
+            self._wake(job, f"piece-merged:{p['id']}")
             return
         if gated.reason:
             return self._piece_failed(job, p, gated.reason)
@@ -458,9 +486,11 @@ class TeamRunner:
     def _stuck(self, job, p, reason):
         self._close_open_pull(job, p, f"Fleet Messenger piece {p['id']} of job {job['id']} is stuck: {reason}")
         self.store.update_piece(job["id"], p["id"], state="stuck", note=reason[:1000])
-        self.store.add_checkpoint(job["id"], f"piece-stuck:{p['id']}")
+        self._wake(job, f"piece-stuck:{p['id']}")
 
     def _start_review(self, job, p, team, settings_doc, note=""):
+        if self._parked:
+            return
         reviewer = team["piece_reviewer"]
         provider, why = self.e.capacity.decide(self.e.cfg.contact(reviewer))
         if provider is None:
@@ -581,21 +611,31 @@ class TeamRunner:
         self.store.update_piece(job["id"], p["id"], state="merged", note="")
         if p["pr_number"]:
             self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="merged")
-        self.store.add_checkpoint(job["id"], f"piece-merged:{p['id']}")
+        self._wake(job, f"piece-merged:{p['id']}")
         self._close_piece_mirror(job, p, "merged")
 
     def _cancel_piece(self, job, pid, why):
         """Stop the piece's live workers and close its open pull request."""
         p = self.store.piece(job["id"], pid)
-        for attempt in self.store.live_attempts(job["id"]):
-            if attempt["piece_id"] == pid:
-                if attempt["container"]:  # an attempt that never named a container has nothing to stop
-                    self.e._stop_attempt(attempt)
-                self.store.update_attempt(attempt["id"], status="cancelled", detail=why[:1000], finished_at=now())
+        self._stop_live(job, lambda attempt: attempt["piece_id"] == pid, why)
         if p["state"] != "merged":
             self._close_open_pull(job, p, f"Cancelled by the team lead: {why}")
         self.store.update_piece(job["id"], pid, state="cancelled", note=why[:1000])
         self._close_piece_mirror(job, p, f"cancelled: {why}")
+
+    def _wind_down(self, job, why):
+        """A finished job holds no fleet slot and leaves no pull request for the scanner to merge."""
+        self._stop_live(job, lambda attempt: True, why)
+        for p in self.store.pieces(job["id"]):
+            if p["state"] != "merged":
+                self._close_open_pull(job, p, f"Fleet Messenger job {job['id']} finished without this piece.")
+
+    def _stop_live(self, job, which, why):
+        for attempt in self.store.live_attempts(job["id"]):
+            if which(attempt):
+                if attempt["container"]:  # an attempt that never named a container has nothing to stop
+                    self.e._stop_attempt(attempt)
+                self.store.update_attempt(attempt["id"], status="cancelled", detail=why[:1000], finished_at=now())
 
     def _close_open_pull(self, job, p, why):
         """Close a piece's pull request that is still open: the scanner would merge it once green."""
@@ -608,6 +648,8 @@ class TeamRunner:
 
     # -- final review
     def _start_final(self, job, team, settings_doc):
+        if self._parked:
+            return
         if job["final_rounds"] >= self.e.cfg.limit("final_rounds"):
             return self._needs_you(job, f"the final review found gaps {job['final_rounds']} times; "
                                         f"send a message or retry to continue")
