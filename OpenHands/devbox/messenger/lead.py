@@ -25,9 +25,13 @@ def _text(value, limit, what):
     return cleaned
 
 
+def _repo(value):
+    """owner/name with neither part a path step (. or ..): repo names reach URLs and checkout paths."""
+    return isinstance(value, str) and bool(REPO.fullmatch(value)) and not set(value.split("/")) & {".", ".."}
+
+
 def _repos(value, what):
-    if not isinstance(value, list) or not value or any(not isinstance(r, str) or not REPO.fullmatch(r)
-                                                       for r in value):
+    if not isinstance(value, list) or not value or any(not _repo(r) for r in value):
         raise ValueError(f"{what} must be a list of owner/name")
     return list(value)
 
@@ -38,7 +42,7 @@ def _piece(raw, index):
     pid, repo, builder, deps = raw.get("id"), raw.get("repo"), raw.get("builder"), raw.get("depends_on", [])
     if not isinstance(pid, str) or not PIECE_ID.fullmatch(pid):
         raise ValueError(f"piece {index} needs an id like p1")
-    if not isinstance(repo, str) or not REPO.fullmatch(repo):
+    if not _repo(repo):
         raise ValueError(f"piece {pid} needs a repo owner/name")
     if not isinstance(builder, str) or not AGENT_ID.fullmatch(builder):
         raise ValueError(f"piece {pid} needs a builder agent id")

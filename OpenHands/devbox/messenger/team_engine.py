@@ -183,16 +183,17 @@ class TeamRunner:
         return dict(settings, broker_budget=min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), cap))
 
     def _start(self, job, *, role, agent, provider, workdir, clone, source, branch, prompt, settings,
-               piece_id="", resolved=None, read_only=False, writable=(), extra_repos=(), files=None):
+               piece_id="", resolved=None, read_only=False, writable=(), extra_repos=(), optional=(), files=None):
         """Prepare a checkout (plus read-only *extra_repos* inside it) and start one worker.
 
         Returns (attempt id, "") or (None, why it could not start). *extra_repos* are
         (repo, source) pairs, checked out under .fleet-repos/; their starting shas
-        are returned through self.prepared.
+        are returned through self.prepared. An *optional* repo that cannot be checked
+        out is left out, with why, in self.dropped.
         """
         use_opencode = (not read_only and provider in usage.LOCAL_TIERS and self.e.opencode_runtime is not None)
         attempt_id = name = None
-        self.prepared = {}
+        self.prepared, self.dropped = {}, {}
         try:
             resolved = resolved or self.e.cfg.engine_for(agent, provider)
             model = (resolved.model if resolved else
@@ -205,8 +206,16 @@ class TeamRunner:
             _, sha = recovery.prepare(workdir, clone, branch, token=self.e.token, source=source)
             self.store.update_attempt(attempt_id, starting_sha=sha)
             for repo, repo_source in extra_repos:
-                _, self.prepared[repo] = recovery.prepare(Path(workdir) / repo_dir(repo), self.e.git.clone_url(repo),
-                                                          branch, token=self.e.token, source=repo_source)
+                try:
+                    _, self.prepared[repo] = recovery.prepare(Path(workdir) / repo_dir(repo),
+                                                              self.e.git.clone_url(repo), branch,
+                                                              token=self.e.token, source=repo_source)
+                except Exception as exc:  # noqa: BLE001 - an optional repo's failure is reported, not fatal
+                    if repo not in optional:
+                        raise
+                    # git's own message says why (not found, no access); the exception text alone does not.
+                    said = getattr(exc, "stderr", None) or ""
+                    self.dropped[repo] = self.e._clean(f"{exc} {said}".strip(), 300)
             for file_name, text in (files or {}).items():
                 (Path(workdir) / file_name).write_text(text)
             # Team workers are one turn each: never resumed, so no Claude session is kept.
@@ -291,7 +300,7 @@ class TeamRunner:
                 workdir=self.e.workspace_root / f"{job['id']}-lead{n}", clone=clone,
                 source=settings["integration_branch"], branch=f"team/{job['id']}-lead",
                 settings=self._budget(settings, provider), prompt=prompt,
-                read_only=True, writable=(lead.LEAD_FILE,), extra_repos=extra,
+                read_only=True, writable=(lead.LEAD_FILE,), extra_repos=extra, optional=readable,
                 files={lead.STATE_FILE: json.dumps(state, indent=1)})
         except Exception:
             self._restore_lead(job, checkpoints, job["reason"])  # step() records why
@@ -299,6 +308,12 @@ class TeamRunner:
         if attempt_id is None:
             self._restore_lead(job, checkpoints, f"the lead could not start: {problem}")
             return
+        if self.dropped:
+            # A repository the lead asked to read but that cannot be cloned must not block every lead run.
+            kept = [r for r in json.loads(job["readable_repos_json"] or "[]") if r not in self.dropped]
+            self.store.set_state(job["id"], "leading", "", readable_repos_json=json.dumps(kept))
+            for repo, why in self.dropped.items():
+                self.store.add_checkpoint(job["id"], f"read-repos-failed:{repo}: {why}")
         for message in self.store.pending_messages(job["id"]):
             self.store.mark_delivered(message["id"], attempt_id)
         if job["bases_json"] in ("", "{}"):

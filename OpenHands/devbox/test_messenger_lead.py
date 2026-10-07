@@ -37,7 +37,9 @@ class ReadTests(unittest.TestCase):
                     {"actions": [{"say": "a", "done": "b"}]},
                     {"actions": [{"add_pieces": [piece("p1", title="")]}]},
                     {"actions": [{"add_pieces": [piece("P 1")]}]},
-                    {"actions": [{"reassign": {"p1": 3}}]}):
+                    {"actions": [{"reassign": {"p1": 3}}]},
+                    {"actions": [{"read_repos": ["o/.."]}]}, {"actions": [{"ask_repo": "../r"}]},
+                    {"actions": [{"add_pieces": [piece("p1", repo="./r")]}]}):
             with self.subTest(bad=bad):
                 self.write(bad)
                 actions, problems = lead.read_actions(self.ws)

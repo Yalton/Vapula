@@ -2,10 +2,12 @@ import contextlib
 import dataclasses
 import io
 import json
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from fleet import recovery
 from messenger import agents, lead
 from messenger.config import ApiClient
 from team_fixture import SETTINGS, TEAM, TeamCase, piece
@@ -127,6 +129,26 @@ class ActionTests(TeamCase):
         self.assertTrue(self.woke("read-repos-ready"))
         workspace = Path(self.live("lead")["workspace"])
         self.assertTrue((workspace / ".fleet-repos" / "o__lib" / ".git").is_dir())
+
+    def test_an_unclonable_readable_repository_is_dropped_and_the_lead_still_starts(self):
+        self.git.repo_exists.return_value = True
+        self.tick()
+        self.lead_says({"read_repos": ["o/lib", "o/gone"]})
+        real = recovery.prepare
+
+        def prepare(workdir, *args, **kwargs):
+            if Path(workdir).name == "o__gone":
+                raise subprocess.CalledProcessError(128, "git clone", stderr="fatal: repository not found")
+            return real(workdir, *args, **kwargs)
+
+        with patch("fleet.recovery.prepare", side_effect=prepare):
+            self.tick()
+        attempt = self.live("lead")
+        self.assertIsNotNone(attempt)
+        self.assertEqual(json.loads(self.thread()["readable_repos_json"]), ["o/lib"])
+        self.assertTrue(any(c.startswith("read-repos-failed:o/gone: ") and "not found" in c
+                            for c in self.store.checkpoints(self.job)))
+        self.assertTrue((Path(attempt["workspace"]) / ".fleet-repos" / "o__lib" / ".git").is_dir())
 
     def test_read_repos_stays_inside_an_api_clients_repositories(self):
         scoped = ApiClient("ancilla", "0" * 64, ("frontier",), ("o/*",))
