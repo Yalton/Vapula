@@ -1,5 +1,8 @@
 import unittest
+from datetime import datetime
+from unittest.mock import call
 
+from fleet import launch
 from team_fixture import TeamCase, piece
 
 
@@ -36,6 +39,19 @@ class PublishTests(TeamCase):
         self.git.check_state.return_value = "red"
         self.tick()
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "stuck")
+        self.git.close_pull.assert_called_once()
+        self.assertEqual(self.git.close_pull.call_args.args[:2], ("o/r", 1))
+        self.assertEqual(self.store.pulls(self.job)[0]["state"], "closed")
+
+    def test_no_checks_after_the_timeout_sticks_the_piece_and_closes_its_pull_request(self):
+        self.approved(piece("p1"))
+        self.pull()
+        self.git.check_state.return_value = "none"
+        created = datetime.fromisoformat("2026-10-07T10:00:00+00:00").timestamp()
+        self.eng.clock = lambda: created + 1801
+        self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "stuck")
+        self.git.close_pull.assert_called_once()
 
     def test_conflict_rebuilds_once_then_sticks(self):
         self.approved(piece("p1"))
@@ -58,12 +74,39 @@ class PublishTests(TeamCase):
         self.eng.clock = lambda: 3000
         self.tick()
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "stuck")
+        # One close for the rebuild, one for the rebuilt piece's pull request when it sticks.
+        self.assertEqual([c.args[:2] for c in self.git.close_pull.call_args_list], [("o/r", 1), ("o/r", 2)])
 
     def test_a_closed_pull_request_sticks_the_piece(self):
         self.approved(piece("p1"))
         self.pull(state="closed")
         self.tick()
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "stuck")
+        self.git.close_pull.assert_not_called()
+
+    def stuck_with_an_open_pull(self):
+        """A stuck piece whose pull request is still open, and a live lead to act on it."""
+        self.approved(piece("p1"))
+        self.pull()
+        self.store.update_piece(self.job, "p1", state="stuck", note="stuck")
+        self.store.add_checkpoint(self.job, "piece-stuck:p1")
+        self.tick()
+
+    def test_cancelling_a_stuck_piece_closes_its_open_pull_request(self):
+        self.stuck_with_an_open_pull()
+        self.lead_says({"cancel_pieces": ["p1"], "why": "not needed"})
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "cancelled")
+        self.git.close_pull.assert_called_once()
+        self.assertEqual(self.git.close_pull.call_args.args[:2], ("o/r", 1))
+
+    def test_reassigning_a_stuck_piece_closes_its_open_pull_request(self):
+        self.stuck_with_an_open_pull()
+        self.lead_says({"reassign": {"p1": "codex"}})
+        self.git.close_pull.assert_called_once()
+        p = self.store.piece(self.job, "p1")
+        self.assertEqual((p["builder"], p["pr_number"]), ("codex", None))
+        self.assertIn(p["state"], ("pending", "building"))  # the same tick may start its new builder
+        self.assertEqual(self.store.pulls(self.job)[0]["state"], "closed")
 
     def test_cancelling_stops_the_worker_and_closes_the_pull_request(self):
         self.tick()
@@ -79,6 +122,7 @@ class PublishTests(TeamCase):
         self.lead_says({"cancel_pieces": ["p1", "p2"], "why": "not needed"})
         self.assertEqual({p["state"] for p in self.store.pieces(self.job)}, {"cancelled"})
         self.assertIsNotNone(self.store.attempt(live["id"])["finished_at"])
+        self.assertIn(call(live["container"]), launch.stop_and_revoke.call_args_list)
         self.git.close_pull.assert_called_once()
 
 

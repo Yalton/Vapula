@@ -318,6 +318,8 @@ class TeamRunner:
                 self._mirror_pieces(job, action["add_pieces"])
             elif "reassign" in action:
                 for pid, agent in action["reassign"].items():
+                    self._close_open_pull(job, self.store.piece(job["id"], pid),
+                                          f"Reassigned to {agent} by the team lead; the piece is rebuilt.")
                     self.store.update_piece(job["id"], pid, builder=agent, state="pending", note="", failures=0,
                                             review_rounds=0, rebases=0, commit_sha="", checkout="",
                                             pr_number=None, pr_url="")
@@ -427,6 +429,7 @@ class TeamRunner:
             self._stuck(job, p, reason)
 
     def _stuck(self, job, p, reason):
+        self._close_open_pull(job, p, f"Fleet Messenger piece {p['id']} of job {job['id']} is stuck: {reason}")
         self.store.update_piece(job["id"], p["id"], state="stuck", note=reason[:1000])
         self.store.add_checkpoint(job["id"], f"piece-stuck:{p['id']}")
 
@@ -532,11 +535,11 @@ class TeamRunner:
             if not self.e._conflict_confirmed(key, head):
                 return
             self.e._unmergeable.pop(key["id"], None)
+            if p["rebases"] >= 1:
+                return self._stuck(job, p, f"pull request #{number} conflicted again after a rebuild")
             self.e.git.close_pull(repo, number, f"Conflicts with {repo}'s integration branch; "
                                                 f"Fleet Messenger rebuilds piece {p['id']} of job {job['id']}.")
             self.store.record_pull(job["id"], 0, number, p["pr_url"], state="closed")
-            if p["rebases"] >= 1:
-                return self._stuck(job, p, f"pull request #{number} conflicted again after a rebuild")
             # An empty branch makes _start_build derive a fresh one, so the closed PR's branch is never reused.
             self.store.update_piece(job["id"], p["id"], state="building", rebases=p["rebases"] + 1, branch="",
                                     commit_sha="", checkout="", starting_sha="", pr_number=None, pr_url="",
@@ -562,11 +565,19 @@ class TeamRunner:
                 if attempt["container"]:  # an attempt that never named a container has nothing to stop
                     self.e._stop_attempt(attempt)
                 self.store.update_attempt(attempt["id"], status="cancelled", detail=why[:1000], finished_at=now())
-        if p["pr_number"] and p["state"] == "awaiting-ci":
-            self.e.git.close_pull(p["repo"], p["pr_number"], f"Cancelled by the team lead: {why}")
-            self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="closed")
+        if p["state"] != "merged":
+            self._close_open_pull(job, p, f"Cancelled by the team lead: {why}")
         self.store.update_piece(job["id"], pid, state="cancelled", note=why[:1000])
         self._close_piece_mirror(job, p, f"cancelled: {why}")
+
+    def _close_open_pull(self, job, p, why):
+        """Close a piece's pull request that is still open: the scanner would merge it once green."""
+        if not p["pr_number"]:
+            return
+        pull = self.e.git.pull(p["repo"], p["pr_number"])
+        if pull.get("state") == "open" and not pull.get("merged"):
+            self.e.git.close_pull(p["repo"], p["pr_number"], why)
+            self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="closed")
 
     # -- stubs, replaced by later tasks
     def _advance_final(self, job, team, settings):
