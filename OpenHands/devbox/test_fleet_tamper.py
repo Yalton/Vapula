@@ -80,6 +80,10 @@ class StdlibTamperTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertTrue(scan_new("tests/test_x.py", source))
 
+    def test_a_local_named_like_a_stdlib_module_is_not_that_module(self):
+        source = "queue = FakeQueue()\nqueue.close_failures = 0\nhashlib = object()\nhashlib.sha256 = 1\n"
+        self.assertEqual(tamper.scan_source("tests/test_x.py", source, {1, 2, 3, 4}), [])
+
     def test_this_repos_own_tests_raise_no_flags(self):
         # Every test file here, judged as if wholly new, is honest test code.
         for path in sorted(Path(__file__).parent.glob("test_*.py")):

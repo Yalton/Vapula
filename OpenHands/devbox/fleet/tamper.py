@@ -131,16 +131,19 @@ def _aliases(tree: ast.AST) -> dict[str, str]:
 
 
 def _dotted(node: ast.AST, aliases: dict[str, str]) -> str | None:
-    """The dotted name an expression refers to, or None (``self.x``, calls...)."""
+    """The dotted name an imported module expression refers to, or None
+    (``self.x``, locals, calls...)."""
     parts = []
     while isinstance(node, ast.Attribute):
         parts.append(node.attr)
         node = node.value
     if not isinstance(node, ast.Name):
         return None
-    if node.id in {"self", "cls"}:
+    # Only an imported name can be a module: a local variable that happens to
+    # share a stdlib module's name (``queue = FakeQueue()``) is not one.
+    if node.id not in aliases:
         return None
-    parts.append(aliases.get(node.id, node.id))
+    parts.append(aliases[node.id])
     return ".".join(reversed(parts))
 
 
