@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 FINAL = {"merged", "stalled", "failed"}
+# A job in one of these waits on nobody but its owner, so it no longer counts against its client's limit.
+JOB_DONE = FINAL | {"needs-you"}
 # A job thread entering one of these queues a callback to its client.
 CALLBACK_EVENTS = {"merged": "job.finished", "failed": "job.finished", "stalled": "job.stalled",
                   "needs-you": "job.stalled"}
@@ -204,18 +206,28 @@ class Store:
         job past the cap can slip in between two concurrent submissions."""
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            if client_ref:
-                existing = db.execute("SELECT id FROM threads WHERE api_client = ? AND client_ref = ?",
-                                      (api_client, client_ref)).fetchone()
-                if existing is not None:
-                    return existing["id"], False
-            if max_open is not None:
-                marks = ",".join("?" for _ in FINAL)
-                open_jobs = db.execute(f"SELECT COUNT(*) FROM threads WHERE kind = 'direct' AND api_client = ?"
-                                       f" AND state NOT IN ({marks})", (api_client, *sorted(FINAL))).fetchone()[0]
-                if open_jobs >= max_open:
-                    raise JobLimit(open_jobs, max_open)
+            existing = self._claim_job(db, api_client, client_ref, max_open)
+            if existing is not None:
+                return existing, False
             return self._insert_direct(db, contact, repo, instruction, api_client, client_ref, callback_url), True
+
+    @staticmethod
+    def _claim_job(db, api_client, client_ref, max_open):
+        """Inside a BEGIN IMMEDIATE: the id already filed under *client_ref*, else None
+        once JobLimit is ruled out. Direct and team jobs share one open-job limit."""
+        if client_ref:
+            existing = db.execute("SELECT id FROM threads WHERE api_client = ? AND client_ref = ?",
+                                  (api_client, client_ref)).fetchone()
+            if existing is not None:
+                return existing["id"]
+        if max_open is not None:
+            marks = ",".join("?" for _ in JOB_DONE)
+            open_jobs = db.execute(f"SELECT COUNT(*) FROM threads WHERE kind IN ('direct', 'team')"
+                                   f" AND api_client = ? AND state NOT IN ({marks})",
+                                   (api_client, *sorted(JOB_DONE))).fetchone()[0]
+            if open_jobs >= max_open:
+                raise JobLimit(open_jobs, max_open)
+        return None
 
     def job_for(self, api_client, client_ref):
         rows = self._rows("SELECT * FROM threads WHERE api_client = ? AND client_ref = ?",
@@ -395,10 +407,18 @@ class Store:
             if cursor.rowcount != 1:
                 raise KeyError(thread_id)
 
-    def create_team(self, repo, instruction, team, repos, *, api_client="", client_ref="", callback_url=""):
+    def create_team(self, repo, instruction, team, repos, *, api_client="", client_ref="", callback_url="",
+                    max_open=None):
+        """A team job's id. For an API client: the job already filed under *client_ref*
+        if there is one; JobLimit when it has *max_open* jobs that are not done."""
         tid = f"j-{secrets.token_hex(6)}"
         stamp = now()
         with closing(self._connect()) as db, db:
+            if api_client:
+                db.execute("BEGIN IMMEDIATE")
+                existing = self._claim_job(db, api_client, client_ref, max_open)
+                if existing is not None:
+                    return existing
             version = self._bump(db)
             db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, team_json, "
                        "repos_json, api_client, client_ref, callback_url, created_at, updated_at, version) "
