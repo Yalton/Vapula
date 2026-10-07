@@ -1,5 +1,5 @@
 """The generated OpenCode config: the fleet's self-hosted web search MCP
-alongside the image's Serena and Playwright servers."""
+alongside the image's Serena, Playwright and Eyesol8 servers."""
 
 from __future__ import annotations
 
@@ -32,13 +32,18 @@ class SearchMcpTests(unittest.TestCase):
         # OpenCode allows tools it is not told about; nothing here may ask.
         self.assertNotIn("searxng_*", config["permission"])
 
-    def test_configured_search_joins_serena_and_playwright(self):
+    def test_configured_search_joins_the_image_servers(self):
         self.assertEqual(set(local(FLEET_SEARXNG_MCP_URL=URL)["mcp"]),
-                         {"serena", "playwright", "searxng"})
+                         {"serena", "playwright", "eyesol8", "searxng"})
 
     def test_unset_or_blank_search_leaves_no_search_entry(self):
-        self.assertEqual(set(local()["mcp"]), {"serena", "playwright"})
-        self.assertEqual(set(local(FLEET_SEARXNG_MCP_URL="")["mcp"]), {"serena", "playwright"})
+        image = {"serena", "playwright", "eyesol8"}
+        self.assertEqual(set(local()["mcp"]), image)
+        self.assertEqual(set(local(FLEET_SEARXNG_MCP_URL="")["mcp"]), image)
+
+    def test_eyesol8_is_a_local_server_started_from_the_image(self):
+        self.assertEqual(local()["mcp"]["eyesol8"],
+                         {"type": "local", "command": ["eyesol8"], "enabled": True})
 
     def test_a_url_that_is_not_http_leaves_no_search_entry(self):
         self.assertNotIn("searxng", local(FLEET_SEARXNG_MCP_URL="172.17.0.1:8791/mcp")["mcp"])

@@ -109,9 +109,24 @@ ssh "$HOST" "docker network inspect fleet-workers >/dev/null 2>&1 \
 icc="$(ssh "$HOST" "docker network inspect -f '{{index .Options \"com.docker.network.bridge.enable_icc\"}}' fleet-workers")"
 [ "$icc" = false ] || { echo "fleet-workers allows inter-container traffic; remove it when no workers run" >&2; exit 1; }
 
+# Eyesol8, the MCP server that runs GUI programs in a headless display, is a
+# private repository that devhost's key cannot read, so it is fetched here at a
+# pinned commit and shipped inside the image's build context. A failed fetch
+# stops the deploy: the image smoke would fail without it anyway.
+EYESOL8_REPO="${FLEET_EYESOL8_REPO:-git@gitea.example:yalt/Eyesol8.git}"
+EYESOL8_REV="${FLEET_EYESOL8_REV:-754bcd009d31246b67d80f99b6e6d7119b4feb15}"
+stage="$(mktemp -d)"
+trap 'rm -rf "$stage"' EXIT
+cp -R "$SRC/worker-image" "$stage/"
+if ! git clone --quiet --bare "$EYESOL8_REPO" "$stage/eyesol8.git" \
+  || ! git -C "$stage/eyesol8.git" archive --prefix=worker-image/eyesol8/ "$EYESOL8_REV" | tar -C "$stage" -xf -; then
+  echo "could not fetch Eyesol8 ${EYESOL8_REV} from ${EYESOL8_REPO}; the worker image needs it" >&2
+  exit 1
+fi
+
 # Workers must run the pinned image the controller was tested against. Built
 # before the broker and the scan timer, so no scan launches a stale image.
-tar -C "$SRC" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar -C /tmp -xf - \
+tar -C "$stage" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar -C /tmp -xf - \
   && image=\$(docker build -q -t fleet-worker:latest /tmp/worker-image) \
   && rm -rf /tmp/worker-image \
   && FLEET_AGENT_IMAGE=\$image PYTHONPATH=${DEST} python3 -m fleet.image_smoke \

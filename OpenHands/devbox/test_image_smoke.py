@@ -42,11 +42,19 @@ class ImageSmokeTests(unittest.TestCase):
             self.assertIn(f"echo mcp {name} ok", image_smoke.SCRIPT)
         self.assertIn('"name":"Serena"', image_smoke.SCRIPT)
         self.assertIn('"name":"Playwright"', image_smoke.SCRIPT)
+        self.assertIn('"name":"eyesol8"', image_smoke.SCRIPT)
         self.assertIn('"method":"initialize"', image_smoke.SCRIPT)
         # Playwright's server starts no browser until a tool call, so launch Chromium itself.
         self.assertIn("chromium.launch", image_smoke.SCRIPT)
         # Serena keeps its project data out of the checkout.
         self.assertIn("test ! -e /workspace/.serena", image_smoke.SCRIPT)
+
+    def test_the_smoke_drives_an_eyesol8_xvfb_session(self):
+        # The server starts no display until a tool call, so open one directly:
+        # Xvfb starts, a screenshot is a PNG, and XTEST input is accepted.
+        self.assertIn(image_smoke.EYESOL8_XVFB, image_smoke.SCRIPT)
+        for check in ('backend="xvfb"', "s.screenshot()", "s.input(", "s.stop(", "eyesol8 xvfb ok"):
+            self.assertIn(check, image_smoke.EYESOL8_XVFB)
 
     def test_success_prints_the_versions_and_removes_the_container(self):
         result = subprocess.CompletedProcess([], 0, "opencode 1.18.29\nclaude 2.1.289\n", "")
