@@ -79,6 +79,20 @@ RUN uv export --project /tmp/eyesol8 --frozen --no-dev --no-hashes --no-emit-pro
         uv tool install --python /usr/local/bin/python3.13 \
         --constraints /tmp/eyesol8-constraints.txt /tmp/eyesol8 \
     && rm -rf /tmp/eyesol8 /tmp/eyesol8-constraints.txt
+# Godot, the official standard (non-.NET) build, so a worker can run and test
+# GDScript games under Eyesol8. On Xvfb it needs --rendering-driver opengl3
+# (llvmpipe has no Vulkan). The X libraries are the ones it loads at start.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libxcursor1 libxinerama1 libxrandr2 libxi6 libfontconfig1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL -o /tmp/godot.zip \
+        https://github.com/godotengine/godot/releases/download/4.6.3-stable/Godot_v4.6.3-stable_linux.x86_64.zip \
+    && echo "d0bc2113065e481c9c2c2b2c37daa4e8be3fe9e27f0ab9ab0b6096e9a37907f3  /tmp/godot.zip" \
+        | sha256sum -c - \
+    && unzip -q /tmp/godot.zip -d /tmp/godot \
+    && install -m 0755 /tmp/godot/Godot_v4.6.3-stable_linux.x86_64 /usr/local/bin/godot \
+    && rm -rf /tmp/godot /tmp/godot.zip
 # Playwright MCP (installed with the agent CLIs above): its headless Chromium
 # and system libraries, installed by the Playwright copy it bundles so the
 # browser build matches.

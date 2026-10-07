@@ -56,6 +56,12 @@ class ImageSmokeTests(unittest.TestCase):
         for check in ('backend="xvfb"', "s.screenshot()", "s.input(", "s.stop(", "eyesol8 xvfb ok"):
             self.assertIn(check, image_smoke.EYESOL8_XVFB)
 
+    def test_the_smoke_runs_godot_on_xvfb_with_software_opengl(self):
+        self.assertIn("godot --headless --version", image_smoke.SCRIPT)
+        self.assertIn(image_smoke.GODOT_XVFB, image_smoke.SCRIPT)
+        for check in ('"--rendering-driver", "opengl3"', 'backend="xvfb"', "llvmpipe", "godot xvfb ok"):
+            self.assertIn(check, image_smoke.GODOT_XVFB)
+
     def test_success_prints_the_versions_and_removes_the_container(self):
         result = subprocess.CompletedProcess([], 0, "opencode 1.18.29\nclaude 2.1.289\n", "")
         with patch.object(isolation, "_run", return_value=result) as run, \
