@@ -34,6 +34,9 @@ class ConfigTests(unittest.TestCase):
         self.good = json.loads(json.dumps(GOOD))
         self.good["password_scrypt"] = config.hash_password("pw")
 
+    def load_with(self, extra):
+        return config.load(write({**self.good, **extra}))
+
     def test_loads_valid_config(self):
         loaded = config.load(write(self.good))
         self.assertEqual(loaded.contact("claude").provider, "claude")
@@ -80,3 +83,20 @@ class ConfigTests(unittest.TestCase):
         data["new_repo_org"] = "a/b"
         with self.assertRaises(config.ConfigError):
             config.load(write(data))
+
+    def test_team_limits_default_and_override(self):
+        cfg = self.load_with({})
+        self.assertEqual(cfg.limit("pieces"), 12)
+        self.assertEqual(cfg.limit("budget"), 200_000)
+        cfg = self.load_with({"team": {"pieces": 6}})
+        self.assertEqual((cfg.limit("pieces"), cfg.limit("lead_runs")), (6, 25))
+
+    def test_bad_team_limits_and_review_models_are_refused(self):
+        for raw in ({"team": {"pieces": 0}}, {"team": {"surprise": 1}}, {"team": []},
+                    {"review_models": {"a": 3}}, {"review_models": ["a"]}):
+            with self.subTest(raw=raw), self.assertRaises(config.ConfigError):
+                self.load_with(raw)
+
+    def test_review_models_keep_their_order(self):
+        cfg = self.load_with({"review_models": {"qwen": "gpt-oss", "gpt-oss": "qwen"}})
+        self.assertEqual(cfg.review_models, (("qwen", "gpt-oss"), ("gpt-oss", "qwen")))
