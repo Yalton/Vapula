@@ -37,6 +37,15 @@ def can_write_override(client):
     return client.can_write
 
 
+def team_workers(store, eng):
+    """The team workers whose events the poller reads, as poll_once takes them."""
+    # A job that needs you still finishes its live workers (TeamRunner.tick), so their events still count.
+    return [(job["id"], eng.worker(attempt), 0, attempt["piece_id"], attempt["role"])
+            for job in store.open_team() + store.team_threads_in({"needs-you"})
+            for attempt in store.live_attempts(job["id"])
+            if attempt["key"] and attempt["runtime"] != "opencode"]
+
+
 def load_config(settings_path=None, messenger_config=None):
     """messenger.json wrapped in the live fleet settings (created from today's config on first run)."""
     try:
@@ -76,10 +85,7 @@ def main():
                     and attempt["runtime"] != "opencode"):
                 live.append((thread["id"], eng.worker(attempt), attempt["bead_seq"]))
                 series_by_thread[thread["id"]] = attempt["series"]
-        for job in store.open_team():
-            for attempt in store.live_attempts(job["id"]):
-                if attempt["key"] and attempt["runtime"] != "opencode":
-                    live.append((job["id"], eng.worker(attempt), 0, attempt["piece_id"], attempt["role"]))
+        live += team_workers(store, eng)
         worker_events.poll_once(store, live, series_by_thread=series_by_thread)
 
     last_reap = [time.monotonic()]

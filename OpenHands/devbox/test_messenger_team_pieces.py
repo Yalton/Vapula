@@ -169,6 +169,13 @@ class NeedsYouTests(Planned):
         self.assertNotIn("limit", self.store.thread(chat)["reason"])
         self.assertIsNotNone(self.store.current_attempt(chat))
 
+    def test_the_poller_still_reads_the_workers_of_a_job_that_needs_you(self):
+        from messenger.__main__ import team_workers
+        self.plan(piece("p1"))
+        self.store.set_state(self.job, "needs-you", "parked")
+        self.assertEqual([(job, pid, role) for job, _, _, pid, role in team_workers(self.store, self.eng)],
+                         [(self.job, "p1", "builder")])
+
     def test_a_job_that_needs_you_starts_no_rebuild_after_changes(self):
         self.plan(piece("p1"))
         self.finish("builder", "p1")
