@@ -181,7 +181,9 @@ test("events name the role that wrote them", async ({ page }) => {
   // The builder's own agent, from the piece, and the lead from the job's team.
   const name = await agentNames(page);
   const view = page.getByRole("main");
-  await expect(view.getByRole("img", { name: `${name.codex} avatar` })).toBeVisible();
+  // The last one is the timeline's: the graph above it shows the builder's picture too.
+  await expect(view.getByRole("img", { name: `${name.codex} avatar` })).toHaveCount(2);
+  await expect(view.getByRole("img", { name: `${name.codex} avatar` }).last()).toBeVisible();
   await expect(view.getByRole("img", { name: `${name.frontier} avatar` }).first()).toBeVisible();
 });
 

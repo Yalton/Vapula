@@ -1,7 +1,7 @@
 // The latest-snapshot-per-tool-call rule is adapted from timeline-items.ts in
 // https://github.com/ColeMurray/background-agents at 1fdbd907c03fa6e9531f1896b8eb242ddef5fe25
 // (MIT; see THIRD_PARTY_NOTICES.md).
-import type { CachedEvent, EventRole, Piece, Review, Team } from "./api";
+import type { CachedEvent, Contact, EventRole, Piece, Review, Team } from "./api";
 
 type Event = CachedEvent["event"];
 
@@ -89,4 +89,15 @@ export function eventActor(role: EventRole, pieceId: string, team: Team | undefi
   }
   if (role === "final-review") return { label: "Final review", agent: team.final_reviewer };
   return null;
+}
+
+/** The settings' agent for an id a team job recorded. An id the settings no longer have (a deleted agent,
+ * or a tier such as "local" from before agents had their own ids) resolves only when exactly one live agent
+ * is on that tier: with two or more it could name the wrong one, so the bare id shows instead. Never an
+ * archived agent, never by provider. */
+export function contactFor(contacts: Contact[], id: string): Contact | string {
+  const own = contacts.find((c) => c.id === id);
+  if (own || !id) return own ?? id;
+  const onTier = contacts.filter((c) => c.tier === id && !c.archived);
+  return onTier.length === 1 ? onTier[0] : id;
 }

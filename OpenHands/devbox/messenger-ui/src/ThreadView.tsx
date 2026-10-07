@@ -7,7 +7,7 @@ import { api, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, stream,
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 import { PieceGraph } from "./PieceGraph";
 import { ChangeTeam, stateLabel } from "./TeamJobs";
-import { type Actor, eventActor, latestSnapshots, nestChildren, toolSummary } from "./timeline";
+import { type Actor, contactFor, eventActor, latestSnapshots, nestChildren, toolSummary } from "./timeline";
 import { clockTime, duration, fullTime, when } from "./time";
 
 
@@ -321,7 +321,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
   // The thread's own agent from the settings, so a bare id never loses the persona name or picture.
   const agent = contacts.find((c) => c.id === thread.contact) ?? thread.contact ?? "agent";
   const identity = agentIdentity(agent);
-  const contactOf = (id: string) => contacts.find((c) => c.id === id) ?? id;
+  const contactOf = (id: string) => contactFor(contacts, id);
   return (
     <main className="flex h-full min-h-0 flex-col bg-[#0c1221]">
       <header className="flex min-h-20 items-center gap-3 border-b border-white/8 bg-[#111827] px-5">

@@ -216,6 +216,68 @@ store.add_review(arcade, "", "final", 1, "frontier", "", "gaps", ["no cabinet ye
 with store._connect() as db:
     db.execute("UPDATE pieces SET state_changed_at = '2026-10-07T10:00:00+00:00' WHERE thread_id = ?", (arcade,))
 store.set_state(arcade, "needs-you", "seeded: the final review found gaps")
+# For the graph's dependency view: five pieces in two chains (loader -> saves -> level select,
+# input -> controller), one long title, and a piece reviewed by a recorded reviewer. needs-you, left alone.
+launcher = store.create_team("yalt/agent-integration-lab", "Ship the launcher", dict(TEAM),
+                             ["yalt/agent-integration-lab"])
+LONG_TITLE = "Level select screen with keyboard and gamepad navigation for every world"
+store.add_pieces(launcher, [
+    {"id": "l1", "repo": "yalt/agent-integration-lab", "title": "Asset loader", "description": "load assets",
+     "acceptance": "loads", "builder": "local", "depends_on": []},
+    {"id": "l2", "repo": "yalt/agent-integration-lab", "title": "Save system", "description": "saves",
+     "acceptance": "saves", "builder": "codex", "depends_on": ["l1"]},
+    {"id": "l3", "repo": "yalt/agent-integration-lab", "title": LONG_TITLE, "description": "levels",
+     "acceptance": "selects", "builder": "local", "depends_on": ["l2"]},
+    {"id": "l4", "repo": "yalt/agent-integration-lab", "title": "Input mapping", "description": "input",
+     "acceptance": "maps", "builder": "codex", "depends_on": []},
+    {"id": "l5", "repo": "yalt/agent-integration-lab", "title": "Controller support", "description": "pads",
+     "acceptance": "rumbles", "builder": "local", "depends_on": ["l4"]}])
+store.update_piece(launcher, "l1", state="merged", pr_number=21, pr_url="https://g/o/r/pulls/21")
+store.update_piece(launcher, "l2", state="reviewing")
+store.update_piece(launcher, "l4", state="building")
+store.add_review(launcher, "l2", "piece", 1, "local", "", "changes", ["handle a full disk"])
+store.set_state(launcher, "needs-you", "seeded: the launcher waits for you")
+# One piece, and the most a job may have (TEAM_LIMITS pieces: 12), for the graph's edge cases.
+solo = store.create_team("yalt/agent-integration-lab", "Fix the one bug", dict(TEAM), ["yalt/agent-integration-lab"])
+# Its piece is named like the graph's final review node and has no builder: neither may confuse the graph.
+# Stuck, so the engine never looks for its (missing) builder.
+store.add_pieces(solo, [{"id": "final", "repo": "yalt/agent-integration-lab", "title": "The bug", "description": "fix",
+                         "acceptance": "fixed", "builder": "", "depends_on": []}])
+store.update_piece(solo, "final", state="stuck")
+store.set_state(solo, "needs-you", "seeded: one piece")
+# Two pieces waiting on each other (the lead's plan had a cycle): the graph parks them in one column.
+loop = store.create_team("yalt/agent-integration-lab", "Untangle the loop", dict(TEAM), ["yalt/agent-integration-lab"])
+store.add_pieces(loop, [{"id": pid, "repo": "yalt/agent-integration-lab", "title": f"Loop {pid}", "description": "x",
+                         "acceptance": "x", "builder": "local", "depends_on": deps}
+                        for pid, deps in (("c1", []), ("c2", ["c3"]), ("c3", ["c2"]))])
+store.set_state(loop, "needs-you", "seeded: a cycle")
+dozen = store.create_team("yalt/agent-integration-lab", "Build the whole game", dict(TEAM),
+                          ["yalt/agent-integration-lab"])
+store.add_pieces(dozen, [{"id": f"d{n}", "repo": "yalt/agent-integration-lab", "title": f"Game part {n}",
+                          "description": "part", "acceptance": "works", "builder": ("local", "codex")[n % 2],
+                          # Six independent parts, then six that each wait on one or two earlier parts.
+                          "depends_on": [] if n <= 6 else [f"d{n - 6}"] + ([f"d{n - 5}"] if n % 3 == 0 else [])}
+                         for n in range(1, 13)])
+store.set_state(dozen, "needs-you", "seeded: twelve pieces")
+# Every later piece waits on every earlier one: valid, but intentionally dense enough
+# to catch routes that place more arrows in a gap than the stroke spacing allows.
+dense = store.create_team("yalt/agent-integration-lab", "Wire every system", dict(TEAM),
+                          ["yalt/agent-integration-lab"])
+store.add_pieces(dense, [{"id": f"p{n}", "repo": "yalt/agent-integration-lab", "title": f"System {n}",
+                          "description": "part", "acceptance": "works", "builder": "local",
+                          "depends_on": [f"p{k}" for k in range(n)]}
+                         for n in range(12)])
+store.set_state(dense, "needs-you", "seeded: dense dependencies")
+# Multiple roots feeding a dense chain put exits and entries from different boxes in the same gap.
+mixed = store.create_team("yalt/agent-integration-lab", "Join the three roots", dict(TEAM),
+                          ["yalt/agent-integration-lab"])
+store.add_pieces(mixed, [{"id": f"p{n}", "repo": "yalt/agent-integration-lab", "title": f"Part {n}",
+                          "description": "part", "acceptance": "works", "builder": "local",
+                          "depends_on": ([] if n < 3 else [f"p{k}" for k in range(3)] +
+                                         ([] if n == 3 else [f"p{n - 1}"]) +
+                                         (["p3"] if n == 11 else []))}
+                         for n in range(12)])
+store.set_state(mixed, "needs-you", "seeded: mixed dense dependencies")
 store.upsert_ticket("t-seeded", contact_tier="local", repo="yalt/agent-integration-lab",
                     title="Seeded ticket", issue=7, container="fleet-worker-seeded",
                     started_at="2026-10-01T09:00:00Z", stopped_at="2026-10-01T09:30:00Z")
