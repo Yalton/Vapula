@@ -45,6 +45,44 @@ test("a server field error shows under its role", async ({ page }) => {
   await expect(page.getByTestId("error-team-max_parallel")).toBeVisible();
 });
 
+test("a tickets-only agent is offered for no role", async ({ page }) => {
+  await openTeam(page);
+  for (const role of ["Lead", "Piece reviewer", "Final reviewer"]) {
+    await expect(page.getByLabel(role).locator("option", { hasText: "Pip" })).toHaveCount(0);
+  }
+  await expect(page.getByRole("group", { name: "Builders" }).getByRole("checkbox", { name: /Pip/ })).toHaveCount(0);
+  await expect(page.getByRole("group", { name: "Builders" }).getByRole("checkbox", { name: /Forge/ })).toHaveCount(1);
+});
+
+test("a saved agent that is now archived shows as unavailable, not as another agent", async ({ page }) => {
+  await openTeam(page);
+  // Add Relic, archived, through the settings API and make it the piece reviewer and a builder.
+  const read = () => page.evaluate(async () => (await (await fetch("/api/settings")).json()).settings);
+  const save = async (settings: { version: number }) => expect(await page.evaluate(async (body) => (await fetch("/api/settings",
+    { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })).status,
+    { settings, version: settings.version })).toBe(200);
+  const before = await read();
+  await save({ ...before, agents: [...before.agents, { id: "", name: "Relic", handle: "relic", avatar: "",
+    engine: { runtime: "opencode", provider: "local", model: "qwen" }, modes: ["direct"], archived: true }] });
+  const after = await read();
+  const relic = after.agents.find((a: { handle: string }) => a.handle === "relic").id;
+  await save({ ...after, team: { ...after.team, piece_reviewer: relic, builders: [...after.team.builders, relic] } });
+  await page.reload();
+  await page.getByRole("tab", { name: "Default team" }).click();
+  await expect(page.getByLabel("Piece reviewer")).toHaveValue(relic);
+  await expect(page.getByLabel("Piece reviewer").locator("option:checked")).toHaveText("Relic (unavailable)");
+  await expect(page.getByRole("group", { name: "Builders" }).getByRole("checkbox", { name: "Relic (unavailable)" })).toBeChecked();
+});
+
+test("an error naming one builder shows under Builders", async ({ page }) => {
+  await openTeam(page);
+  await page.route("**/api/settings", (route) => route.request().method() === "PUT"
+    ? route.fulfill({ status: 400, json: { error: "must name an agent", field: "team.builders.1" } })
+    : route.fallback());
+  await page.getByRole("button", { name: "Save default team" }).click();
+  await expect(page.getByRole("group", { name: "Builders" }).getByTestId("error-team-builders")).toHaveText("must name an agent");
+});
+
 // Contacts as /api/contacts reports them: claude and codex agents are tier "frontier" with their provider set.
 const contact = (id: string, tier: string, provider: string | null, model: string, modes = ["direct"], archived = false): Contact =>
   ({ id, name: id, tier, provider, modes, archived,

@@ -278,7 +278,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const rendered = tab === "fleet" ? FLEET_FIELDS : tab === "team" ? TEAM_FIELDS : draft ? [...AGENT_FIELDS.map(at), "avatar"] : [];
   // A file from before the team has none until its first save; start from the server's default.
   const shownTeam = team ?? defaultTeam(contacts, fleet.max_direct_workers);
-  const placed = error !== null && rendered.includes(error.field);
+  const placed = error !== null && (rendered.includes(error.field) || (tab === "team" && error.field.startsWith("team.builders.")));
   const update = (change: Partial<AgentSettings>) => { if (draft) setDraft({ ...draft, ...change }); };
   const toggleMode = (mode: string, on: boolean) => {
     if (draft) update({ modes: MODES.map((m) => m.value).filter((m) => (m === mode ? on : draft.modes.includes(m))) });

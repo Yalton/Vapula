@@ -43,11 +43,15 @@ type Role = "lead" | "piece_reviewer" | "final_reviewer";
 /** The four team roles and the parallel-piece cap; *error* is the last refused save's field error. */
 export function TeamForm({ agents, value, onChange, error }:
   { agents: Contact[]; value: Team; onChange: (team: Team) => void; error: FieldError | null }) {
-  const live = agents.filter((a) => !a.archived)
+  // Only active agents that take direct tasks can work on a team (messenger/team.py check).
+  const live = agents.filter((a) => !a.archived && a.modes.includes("direct"))
     .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+  const unavailable = (id: string) => `${agents.find((a) => a.id === id)?.name ?? id} (unavailable)`;
+  const offered = new Set(live.map((a) => a.id));
   const role = (key: Role, title: string) => <div>
     <label htmlFor={`team-${key}`} className={label}>{title}</label>
     <select id={`team-${key}`} className={input} value={value[key]} onChange={(e) => onChange({ ...value, [key]: e.target.value })}>
+      {!offered.has(value[key]) && <option value={value[key]}>{unavailable(value[key])}</option>}
       {live.map((a) => <option key={a.id} value={a.id}>{a.name} ({tierOf(a)})</option>)}
     </select>
     <FieldMessage error={error} field={`team.${key}`} name={`team-${key}`} />
@@ -66,8 +70,13 @@ export function TeamForm({ agents, value, onChange, error }:
           {a.name}
           <span className="rounded-md bg-white/8 px-1.5 py-0.5 text-[11px] text-slate-400">{tierOf(a)}</span>
         </label>)}
+        {value.builders.filter((id) => !offered.has(id)).map((id) =>
+          <label key={id} className="flex items-center gap-2 text-sm text-slate-400">
+            <input type="checkbox" checked onChange={() => toggle(id, false)} />{unavailable(id)}
+          </label>)}
       </div>
-      <FieldMessage error={error} field="team.builders" name="team-builders" />
+      {/* "team.builders.<i>" names one builder; it shows here with the list's own errors. */}
+      <FieldMessage error={error} field={error?.field.startsWith("team.builders.") ? error.field : "team.builders"} name="team-builders" />
     </fieldset>
     {role("piece_reviewer", "Piece reviewer")}
     {role("final_reviewer", "Final reviewer")}
