@@ -51,7 +51,7 @@ def password(host, port):
     parser = configparser.ConfigParser(interpolation=None, strict=False)
     try:
         parser.read(path)
-    except configparser.Error:
+    except (configparser.Error, UnicodeDecodeError):  # both can quote the file
         raise RuntimeError(f"cannot parse the beads credentials file {path}") from None
     return parser.get(f"{host}:{port}", "password", fallback=None)
 
@@ -121,28 +121,41 @@ def has_database(bd, root, database, *, timeout):
     return True
 
 
-def ensure(root, *, bd, host, port, user, database, timeout, init_args=()):
+def ensure(root, *, bd, host, port, user, database, timeout, init_args=(), steps=None):
     """Make root/.beads a server-mode workspace for *database*.
 
     Returns "attached" when the database already existed (hand-written, the
     server untouched) or "created" when `bd init` made it. root/.beads must
     not exist yet. On any failure root/.beads is removed again.
+
+    *steps*, if a list, gets each step's name appended as it starts, so the
+    caller can say where a failure happened.
     """
+    def step(name):
+        if steps is not None:
+            steps.append(name)
+
     root = Path(root)
     beads_dir = root / ".beads"
+    step("reading the credentials file")
     secret = password(host, port)  # a bad credentials file fails before any bd call
+    step("writing the server-mode .beads")
     write(root, host=host, port=port, user=user, database=database)
     try:
+        step("asking the server whether the database exists (bd count)")
         if has_database(bd, root, database, timeout=timeout):
             return "attached"
         shutil.rmtree(beads_dir)
         env = None if secret is None else {**os.environ, "BEADS_DOLT_PASSWORD": secret}
+        step("creating the database (bd init)")
         subprocess.run(
             [bd, "init", "--server", "--external", "--server-host", host, "--server-port", str(port),
              "--server-user", user, "--prefix", database, "--database", database,
              "--non-interactive", *init_args],
             cwd=root, env=env, capture_output=True, text=True, check=True, timeout=timeout)
+        step("moving the port into .beads/dolt-server.port")
         move_port_to_port_file(beads_dir)
+        step("turning off dolt auto-start (bd config set)")
         subprocess.run([bd, "-C", str(root), "config", "set", "dolt.auto-start", "false"],
                        cwd=root, capture_output=True, text=True, check=True, timeout=timeout)
     except BaseException:
@@ -152,8 +165,27 @@ def ensure(root, *, bd, host, port, user, database, timeout, init_args=()):
     return "created"
 
 
+def describe(error):
+    """What went wrong, for a person. bd's output is shown in full: it never
+    carries the password, which only travels in init's environment. The
+    command is shown, never the environment."""
+    if isinstance(error, subprocess.CalledProcessError):
+        lines = [f"bd failed (exit {error.returncode}): {' '.join(map(str, error.cmd))}"]
+        for name, text in (("stdout", error.stdout), ("stderr", error.stderr)):
+            text = (text or "").strip() or "(empty)"
+            lines.append(f"bd {name}:\n{text}" if "\n" in text else f"bd {name}: {text}")
+        return "\n".join(lines)
+    if isinstance(error, subprocess.TimeoutExpired):
+        return f"bd timed out after {error.timeout}s: {' '.join(map(str, error.cmd))}"
+    return f"{type(error).__name__}: {error}"
+
+
 def main(argv=None):
-    """beads-enroll's entry point: prints "attached" or "created"."""
+    """beads-enroll's entry point: prints "attached" or "created".
+
+    Any failure prints the step that failed and its cause to stderr and
+    returns 1; nothing fails silently or as a bare traceback.
+    """
     parser = argparse.ArgumentParser(description="Point root/.beads at the shared beads server.")
     parser.add_argument("command", choices=("ensure", "move-port"))
     parser.add_argument("--root", default=".")
@@ -165,22 +197,18 @@ def main(argv=None):
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--init-arg", action="append", default=[], dest="init_args")
     args = parser.parse_args(argv)
-    if args.command == "move-port":
-        move_port_to_port_file(Path(args.root) / ".beads")
-        return 0
+    steps = []
     try:
+        if args.command == "move-port":
+            steps.append("moving the port into .beads/dolt-server.port")
+            move_port_to_port_file(Path(args.root) / ".beads")
+            return 0
         print(ensure(args.root, bd=args.bd, host=args.host, port=args.port, user=args.user,
-                     database=args.database, timeout=args.timeout, init_args=args.init_args))
-    except subprocess.CalledProcessError as error:
-        # The command, never the environment that carried the password.
-        print(f"bd failed ({' '.join(map(str, error.cmd))}):\n{(error.stderr or error.stdout or '').strip()}",
-              file=sys.stderr)
-        return 1
-    except subprocess.TimeoutExpired as error:
-        print(f"bd timed out: {' '.join(map(str, error.cmd))}", file=sys.stderr)
-        return 1
-    except (OSError, RuntimeError) as error:
-        print(error, file=sys.stderr)
+                     database=args.database, timeout=args.timeout, init_args=args.init_args,
+                     steps=steps))
+    except Exception as error:  # every cause is reported, never a bare traceback
+        where = steps[-1] if steps else "starting"
+        print(f"server_stub {args.command} failed while {where}:\n{describe(error)}", file=sys.stderr)
         return 1
     return 0
 
