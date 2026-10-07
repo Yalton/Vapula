@@ -496,25 +496,90 @@ class TeamRunner:
                                 note="reviewer failed twice; approved without review")
         return self._publishing(job, self.store.piece(job["id"], p["id"]), team, settings_doc)
 
-    # -- stubs, replaced by later tasks
     def _publishing(self, job, p, team, settings_doc):
-        """Stub: Task 10 pushes the piece and opens its pull request into integration."""
+        """Push the reviewed commit and open its pull request; both steps are idempotent."""
+        settings = self._repo_settings(p["repo"])
+        trusted = Path(p["checkout"])
+        recovery.push(trusted, p["branch"], token=self.e.token)
+        body = (base.read_bookkeeping(trusted, base.pr_body_path(trusted), base.PR_BODY)
+                or piece_pr_body(job, p, ""))
+        pull = self.e.git.open_pull(p["repo"], head=p["branch"], base=settings["integration_branch"],
+                                    title=f"{base.neutralize(p['title'])} (fleet {job['id']} {p['id']})", body=body)
+        url = pull.get("html_url") or ""
+        self.store.update_piece(job["id"], p["id"], state="awaiting-ci", pr_number=pull["number"], pr_url=url)
+        self.store.record_pull(job["id"], 0, pull["number"], url)
 
     def _awaiting_ci(self, job, p, team, settings_doc):
-        """Stub: Task 10 merges the piece once its checks pass."""
+        repo, number = p["repo"], p["pr_number"]
+        pull = self.e.git.pull(repo, number)
+        if pull.get("merged"):
+            return self._merged(job, p)  # the scanner may merge green bot PRs first
+        if pull.get("state") == "closed":
+            return self._stuck(job, p, f"pull request #{number} was closed unmerged")
+        head = (pull.get("head") or {}).get("sha")
+        state = self.e.git.check_state(repo, head)
+        if state == "red":
+            return self._stuck(job, p, f"CI failed on pull request #{number}")
+        if state == "none":
+            created = base.datetime.fromisoformat(pull["created_at"].replace("Z", "+00:00")).timestamp()
+            if self.e.clock() - created > base.NO_CHECKS_SECONDS:
+                self._stuck(job, p, f"no CI checks reported on pull request #{number} after 30 minutes")
+            return
+        if state != "green":
+            return
+        key = {"id": f"{job['id']}/{p['id']}"}  # Engine._unmergeable is keyed by thread id; pieces share one
+        if pull.get("mergeable") is False:
+            if not self.e._conflict_confirmed(key, head):
+                return
+            self.e._unmergeable.pop(key["id"], None)
+            self.e.git.close_pull(repo, number, f"Conflicts with {repo}'s integration branch; "
+                                                f"Fleet Messenger rebuilds piece {p['id']} of job {job['id']}.")
+            self.store.record_pull(job["id"], 0, number, p["pr_url"], state="closed")
+            if p["rebases"] >= 1:
+                return self._stuck(job, p, f"pull request #{number} conflicted again after a rebuild")
+            # An empty branch makes _start_build derive a fresh one, so the closed PR's branch is never reused.
+            self.store.update_piece(job["id"], p["id"], state="building", rebases=p["rebases"] + 1, branch="",
+                                    commit_sha="", checkout="", starting_sha="", pr_number=None, pr_url="",
+                                    review_rounds=0, failures=0,
+                                    note="rebuilding on the new integration after a merge conflict")
+            return self._start_build(job, self.store.piece(job["id"], p["id"]), team)
+        self.e._unmergeable.pop(key["id"], None)
+        self.e.git.merge(repo, number)
+        self._merged(job, p)
 
+    def _merged(self, job, p):
+        self.store.update_piece(job["id"], p["id"], state="merged", note="")
+        if p["pr_number"]:
+            self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="merged")
+        self.store.add_checkpoint(job["id"], f"piece-merged:{p['id']}")
+        self._close_piece_mirror(job, p, "merged")
+
+    def _cancel_piece(self, job, pid, why):
+        """Stop the piece's live workers and close its open pull request."""
+        p = self.store.piece(job["id"], pid)
+        for attempt in self.store.live_attempts(job["id"]):
+            if attempt["piece_id"] == pid:
+                if attempt["container"]:  # an attempt that never named a container has nothing to stop
+                    self.e._stop_attempt(attempt)
+                self.store.update_attempt(attempt["id"], status="cancelled", detail=why[:1000], finished_at=now())
+        if p["pr_number"] and p["state"] == "awaiting-ci":
+            self.e.git.close_pull(p["repo"], p["pr_number"], f"Cancelled by the team lead: {why}")
+            self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="closed")
+        self.store.update_piece(job["id"], pid, state="cancelled", note=why[:1000])
+        self._close_piece_mirror(job, p, f"cancelled: {why}")
+
+    # -- stubs, replaced by later tasks
     def _advance_final(self, job, team, settings):
         """Stub: Task 11 runs the final review."""
 
     def _start_final(self, job, team, settings):
         """Stub: Task 11 starts the final review."""
 
-    def _cancel_piece(self, job, piece_id, why):
-        """Stub: Task 10 also stops the piece's live workers and closes its pull request."""
-        self.store.update_piece(job["id"], piece_id, state="cancelled", note=why)
-
     def _mirror_pieces(self, job, added):
         """Stub: Task 14 mirrors new pieces into beads."""
+
+    def _close_piece_mirror(self, job, p, why):
+        """Stub: Task 14 closes the piece's mirrored bead."""
 
     def _close_mirror(self, job):
         """Stub: Task 14 closes the job's mirrored beads."""

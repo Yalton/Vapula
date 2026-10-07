@@ -64,7 +64,6 @@ class ReviewTests(Planned):
         self.finish("builder", pid)
         self.tick()
 
-    @unittest.expectedFailure  # Task 10 replaces the _publishing stub
     def test_approval_opens_a_pull_request_into_integration(self):
         self.built()
         self.review("p1", "approve")
@@ -84,7 +83,6 @@ class ReviewTests(Planned):
         self.review("p1", "changes", ["still no test"])
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "stuck")
 
-    @unittest.expectedFailure  # Task 10 replaces the _publishing stub
     def test_a_reviewer_that_fails_twice_approves_with_a_note(self):
         self.built()
         for _ in range(2):
@@ -108,7 +106,7 @@ class ReviewTests(Planned):
         self.tick()
         self.review("p1", "approve")
         p = self.store.piece(self.job, "p1")
-        self.assertEqual((p["state"], p["failures"]), ("publishing", 0))
+        self.assertEqual((p["state"], p["failures"]), ("awaiting-ci", 0))
 
     def test_a_reviewer_on_the_builders_model_is_swapped_for_the_paired_model(self):
         raw = json.loads((self.root / "fleet.json").read_text())
