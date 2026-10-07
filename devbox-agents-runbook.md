@@ -264,15 +264,28 @@ To turn search off without a redeploy: remove `search.env`, restart
 
 The `search-first` skill (in `yalt/fleet-skills`) looks in the owner's own
 Gitea before package registries. Workers hold no credentials, so
-`fleet-catalog.service` (`catalog/`) reads Gitea for them with the scanner
-bot's token (`~/.config/agent-fleet/gitea-token`) and serves GET-only routes on
-`172.17.0.1:8792`: `/search?q=`, `/readme`, `/tree`, `/file` and `/archive`
-(`curl http://172.17.0.1:8792/` lists them). Nothing a worker sends is passed
-to Gitea as a path, header or method.
+`fleet-catalog.service` (`catalog/`) reads Gitea for them and serves GET-only
+routes on `172.17.0.1:8792`: `/search?q=`, `/readme`, `/tree`, `/file` and
+`/archive` (`curl http://172.17.0.1:8792/` lists them). Nothing a worker sends
+is passed to Gitea as a path, header or method.
 
-The catalog holds exactly the repositories `openhands-bot` can read. To make
-one findable, add the bot as a **Read** collaborator on it (or put it in an
-organisation the bot reads). To withdraw one, remove that access.
+It reads with `~/.config/agent-fleet/catalog-token`: a token of the `yalt`
+account with only the **Repository: Read** scope, so every repository of
+yours, including ones created later, is in the catalog with no setup, and the
+token can write nothing. `yalt` is a site admin and can read other users'
+repositories, so only owners in `FLEET_CATALOG_OWNERS` (the unit sets `yalt`)
+are listed or served. To create or rotate the token: Gitea, Settings,
+Applications, Generate New Token, Repository: Read and nothing else. Then:
+
+```bash
+ssh -t devhost 'umask 077; cat > ~/.config/agent-fleet/catalog-token'   # paste, Enter, Ctrl-D
+ssh devhost systemctl --user restart fleet-catalog.service
+```
+
+Without that file the service falls back to the scanner bot's `gitea-token`,
+which reads only the repositories the bot was granted. Read access for the bot
+never makes the scanner work a repository: it tracks only repositories the bot
+can push to.
 
 `deploy.sh` restarts the service and writes `FLEET_CATALOG_URL` to
 `~/.config/agent-fleet/catalog.env` only once `/health` answers. The scanner
