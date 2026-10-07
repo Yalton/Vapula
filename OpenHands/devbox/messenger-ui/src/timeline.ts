@@ -1,7 +1,7 @@
 // The latest-snapshot-per-tool-call rule is adapted from timeline-items.ts in
 // https://github.com/ColeMurray/background-agents at 1fdbd907c03fa6e9531f1896b8eb242ddef5fe25
 // (MIT; see THIRD_PARTY_NOTICES.md).
-import type { CachedEvent } from "./api";
+import type { CachedEvent, EventRole, Piece, Team } from "./api";
 
 type Event = CachedEvent["event"];
 
@@ -69,4 +69,18 @@ export function nestChildren<T extends { event: Event }>(items: T[]): { top: T[]
     } else top.push(item);
   }
   return { top, children };
+}
+
+/** The role a team job's event was written in and the agent that played it. */
+export type Actor = { label: string; agent: string };
+
+/** Who wrote an event: null outside team jobs (role ""), where the thread's own agent wrote everything. */
+export function eventActor(role: EventRole, pieceId: string, team: Team | undefined, pieces: Piece[] = []): Actor | null {
+  if (!role || !team) return null;
+  const piece = pieces.find((p) => p.id === pieceId);
+  const title = piece?.title ?? pieceId;
+  if (role === "lead") return { label: "Lead", agent: team.lead };
+  if (role === "builder") return { label: `Builder · ${title}`, agent: piece?.builder ?? "" };
+  if (role === "piece-review") return { label: `Reviewer · ${title}`, agent: team.piece_reviewer };
+  return { label: "Final review", agent: team.final_reviewer };
 }

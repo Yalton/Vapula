@@ -40,3 +40,90 @@ test("each team job shows how many of its pieces have merged", async ({ page }) 
   await openTeamJobs(page);
   await expect(page.getByRole("button", { name: /Seeded team job/ })).toContainText("1/2 pieces merged");
 });
+
+// The persona names the settings migration gave the seeded agents, by id.
+async function agentNames(page: Page): Promise<Record<string, string>> {
+  return page.evaluate(async () => Object.fromEntries(
+    ((await (await fetch("/api/contacts")).json()) as { id: string; name: string }[]).map((c) => [c.id, c.name])));
+}
+
+async function openJob(page: Page, name: RegExp = /Add co-op mode/) {
+  await openTeamJobs(page);
+  await page.getByRole("button", { name }).click();
+}
+
+test("the graph shows every piece and its dependency", async ({ page }) => {
+  await openJob(page);
+  await expect(page.getByRole("button", { name: "Netcode, merged" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Lobby, building" })).toBeVisible();
+  await expect(page.getByTestId("piece-edge")).toHaveCount(1);
+  await expect(page.getByRole("link", { name: /Netcode · PR #7/ })).toHaveAttribute("href", "https://g/o/r/pulls/7");
+});
+
+test("choosing a piece filters the timeline to it", async ({ page }) => {
+  await openJob(page);
+  const lobby = page.getByRole("button", { name: "Lobby, building" });
+  await lobby.click();
+  await expect(lobby).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByText("Writing the lobby screen")).toBeVisible();
+  await expect(page.getByText("Two pieces: netcode first.")).toBeHidden();
+  await lobby.click();
+  await expect(lobby).toHaveAttribute("aria-pressed", "false");
+  await expect(page.getByText("Two pieces: netcode first.")).toBeVisible();
+});
+
+test("events name the role that wrote them", async ({ page }) => {
+  await openJob(page);
+  await expect(page.getByText("Builder · Lobby")).toBeVisible();
+  await expect(page.getByText("Lead", { exact: true }).first()).toBeVisible();
+  // The builder's own agent, from the piece, and the lead from the job's team.
+  const name = await agentNames(page);
+  const view = page.getByRole("main");
+  await expect(view.getByRole("img", { name: `${name.codex} avatar` })).toBeVisible();
+  await expect(view.getByRole("img", { name: `${name.frontier} avatar` }).first()).toBeVisible();
+});
+
+test("the header shows the job's team", async ({ page }) => {
+  await openJob(page);
+  const name = await agentNames(page);
+  const team = page.getByTestId("team-chips");
+  await expect(team).toContainText(`Lead ${name.frontier}`);
+  await expect(team).toContainText("Builders 2");
+  await expect(team).toContainText(`Reviewers ${name.claude}/${name.frontier}`);
+  await expect(team).toContainText("3 at a time");
+  await expect(team).toContainText("yalt/agent-integration-lab");
+});
+
+test("needs-you explains why and offers Retry", async ({ page }) => {
+  await openJob(page);
+  await expect(page.getByTestId("thread-reason")).toContainText("the lead used all 25 runs");
+  await expect(page.getByTestId("state")).toHaveText("needs you");
+  // A real retry wakes the job and moves its pieces; the other tests read them, so answer it here.
+  await page.route("**/api/threads/*/retry", (route) => route.fulfill({ status: 202, contentType: "application/json", body: '{"ok":true}' }));
+  const retried = page.waitForRequest((r) => r.method() === "POST" && r.url().endsWith("/retry"));
+  await page.getByRole("button", { name: "Retry" }).click();
+  await retried;
+});
+
+test("Change team saves a new team", async ({ page }) => {
+  await openJob(page, /Tune the matchmaking/);
+  await page.getByRole("button", { name: "Change team" }).click();
+  await page.getByLabel("Parallel pieces").fill("1");
+  await page.getByRole("button", { name: "Save team" }).click();
+  await expect(page.getByRole("dialog")).toBeHidden();
+  await expect(page.getByText("1 at a time")).toBeVisible();
+});
+
+test("Change team shows a refused field under it", async ({ page }) => {
+  await openJob(page, /Tune the matchmaking/);
+  await page.getByRole("button", { name: "Change team" }).click();
+  await page.getByLabel("Parallel pieces").fill("99");
+  await page.getByRole("button", { name: "Save team" }).click();
+  await expect(page.getByTestId("error-team-max_parallel")).toBeVisible();
+  await expect(page.getByRole("dialog")).toBeVisible();
+});
+
+test("the owner can message the team", async ({ page }) => {
+  await openJob(page);
+  await expect(page.getByRole("textbox", { name: /Message/ })).toBeVisible();
+});

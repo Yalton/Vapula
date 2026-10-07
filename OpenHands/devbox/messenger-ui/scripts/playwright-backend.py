@@ -170,6 +170,29 @@ store.add_pieces(team_job, [{"id": f"p{n}", "repo": "yalt/agent-integration-lab"
 store.update_piece(team_job, "p1", state="merged")
 store.update_piece(team_job, "p2", state="cancelled")
 store.set_state(team_job, "failed", "seeded team failure")
+# A team job that needs you, for the job view: two pieces, a lead and a builder event.
+# needs-you with no checkpoint, so the engine leaves it alone until a retry, message or team change.
+TEAM = {"lead": "frontier", "builders": ["local", "codex"], "piece_reviewer": "claude",
+        "final_reviewer": "frontier", "max_parallel": 3}  # TEAM in team_fixture.py
+coop = store.create_team("yalt/agent-integration-lab", "Add co-op mode\nwith a lobby", dict(TEAM),
+                         ["yalt/agent-integration-lab"])
+store.add_pieces(coop, [
+    {"id": "p1", "repo": "yalt/agent-integration-lab", "title": "Netcode", "description": "sync",
+     "acceptance": "syncs", "builder": "local", "depends_on": []},
+    {"id": "p2", "repo": "yalt/agent-integration-lab", "title": "Lobby", "description": "lobby",
+     "acceptance": "joins", "builder": "codex", "depends_on": ["p1"]}])
+store.update_piece(coop, "p1", state="merged", pr_number=7, pr_url="https://g/o/r/pulls/7")
+store.update_piece(coop, "p2", state="building")
+store.add_events(coop, [{"id": "s1", "timestamp": "2026-10-07T10:00:00", "type": "fleet.say",
+                         "text": "Two pieces: netcode first."}], role="lead")
+store.add_events(coop, [{"id": "b1", "timestamp": "2026-10-07T10:05:00", "source": "agent", "kind": "MessageEvent",
+                         "llm_message": {"role": "assistant", "content": text("Writing the lobby screen")},
+                         "activated_skills": [], "extended_content": []}], piece_id="p2", role="builder")
+store.set_state(coop, "needs-you", "the lead used all 25 runs")
+# A second one for Change team: a team change wakes the job, which would move the co-op job's pieces.
+retune = store.create_team("yalt/agent-integration-lab", "Tune the matchmaking", dict(TEAM),
+                           ["yalt/agent-integration-lab"])
+store.set_state(retune, "needs-you", "seeded: waiting for a new team")
 store.upsert_ticket("t-seeded", contact_tier="local", repo="yalt/agent-integration-lab",
                     title="Seeded ticket", issue=7, container="fleet-worker-seeded",
                     started_at="2026-10-01T09:00:00Z", stopped_at="2026-10-01T09:30:00Z")
