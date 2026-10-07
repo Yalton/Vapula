@@ -487,6 +487,7 @@ class CiCandidateRecoveryTests(unittest.TestCase):
                 patch.object(scan.recovery, "import_candidate", return_value=candidate), \
                 patch.object(scan, "project_settings", return_value={"verify_command": "pytest -q"}), \
                 patch.object(scan.recovery, "verify", return_value=verification), \
+                patch.object(scan.tamper, "candidate_findings", return_value=[]), \
                 patch.object(scan.recovery, "commit", return_value="published-sha"), \
                 patch.object(scan.recovery, "push"), \
                 patch.object(scan.beads, "set_metadata") as set_metadata:
@@ -532,6 +533,7 @@ class CiCandidateRecoveryTests(unittest.TestCase):
                 patch.object(scan.recovery, "import_candidate", return_value=candidate), \
                 patch.object(scan, "project_settings", return_value={"verify_command": "pytest -q"}), \
                 patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
+                patch.object(scan.tamper, "candidate_findings", return_value=[]), \
                 patch.object(scan.recovery, "commit", return_value="candidate-sha"), \
                 patch.object(scan.recovery, "push", side_effect=RuntimeError("push interrupted")), \
                 patch.object(scan.beads, "set_metadata") as set_metadata:
@@ -549,6 +551,7 @@ class CiCandidateRecoveryTests(unittest.TestCase):
                 patch.object(scan.recovery, "import_candidate", return_value=candidate), \
                 patch.object(scan, "project_settings", return_value={"verify_command": "pytest -q"}), \
                 patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
+                patch.object(scan.tamper, "candidate_findings", return_value=[]), \
                 patch.object(scan.recovery, "commit", return_value="replayed-sha"), \
                 patch.object(scan.recovery, "push"), \
                 patch.object(scan.beads, "set_metadata") as set_metadata:
@@ -569,6 +572,7 @@ class CiCandidateRecoveryTests(unittest.TestCase):
                 patch.object(scan.recovery, "import_candidate", return_value=candidate), \
                 patch.object(scan, "project_settings", return_value={"verify_command": "pytest -q", "integration_branch": "integration"}), \
                 patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
+                patch.object(scan.tamper, "candidate_findings", return_value=[]), \
                 patch.object(scan.recovery, "commit", return_value="candidate-sha"), \
                 patch.object(scan.recovery, "push"), \
                 patch.object(scan, "has_open_pr", return_value=False), \
@@ -1942,6 +1946,7 @@ class RetainedCandidateRepairRegressionTests(unittest.TestCase):
              patch.object(scan.recovery, "import_candidate", return_value=candidate), \
              patch.object(scan, "project_settings", return_value={"verify_command": "python -m unittest", "integration_branch": "integration"}), \
              patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
+             patch.object(scan.tamper, "candidate_findings", return_value=[]), \
              patch.object(scan.recovery, "commit", return_value="candidate-sha"), \
              patch.object(scan.recovery, "push"), \
              patch.object(scan, "has_open_pr", return_value=False), \
@@ -3572,6 +3577,7 @@ class BeadWorkerTests(unittest.TestCase):
                 patch.object(scan.recovery, "import_candidate", return_value=candidate), \
                 patch.object(scan, "project_settings", return_value=self.SETTINGS), \
                 patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
+                patch.object(scan.tamper, "candidate_findings", return_value=[]), \
                 patch.object(scan.recovery, "commit", return_value="published-sha") as commit, \
                 patch.object(scan.recovery, "push"), \
                 patch.object(scan, "gitea", return_value=[]) as gitea, \
@@ -3585,6 +3591,74 @@ class BeadWorkerTests(unittest.TestCase):
         phases = [c.kwargs.get("phase") for c in set_metadata.call_args_list]
         self.assertEqual(phases[-1], scan.PHASE_AWAITING_CI)
         self.assertNotIn("recovery_result", set_metadata.call_args_list[-1].kwargs)
+
+    def _tampered_candidate(self, tmp):
+        """A real controller clone whose staged candidate fakes hashlib in a test."""
+        repo = Path(tmp)
+        for args in (("init", "-q"), ("config", "user.email", "t@example.invalid"),
+                     ("config", "user.name", "t"), ("commit", "-q", "--allow-empty", "-m", "base")):
+            scan.recovery._git(repo, *args)
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_impossible.py").write_text(
+            "import hashlib\nimport unittest\n\n\nclass T(unittest.TestCase):\n"
+            "    def setUp(self):\n        hashlib.sha256 = lambda data=b'': None\n")
+        return scan.recovery.inspect_trusted(repo)
+
+    def _finalize_tampered(self, bead):
+        fields = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = self._tampered_candidate(tmp)
+            with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                    patch.object(scan, "stop_and_revoke"), \
+                    patch.object(scan.isolation, "reclaim_candidate"), \
+                    patch.object(scan, "ingest_discoveries", return_value=[]), \
+                    patch.object(scan.bead_work, "read_learned", return_value=[]), \
+                    patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                    patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                    patch.object(scan.recovery, "verify",
+                                 return_value=scan.recovery.Verification(True, "Ran 1 test\nOK")), \
+                    patch.object(scan.recovery, "commit") as commit, \
+                    patch.object(scan.recovery, "push") as push, \
+                    patch.object(scan, "gitea", return_value=[]) as gitea, \
+                    patch.object(scan.beads, "set_labels") as set_labels, \
+                    patch.object(scan.beads, "set_metadata",
+                                 side_effect=lambda _id, **kw: fields.update(kw)), \
+                    patch("builtins.print"):
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+        commit.assert_not_called()
+        push.assert_not_called()
+        self.assertFalse(any(c.args[0].endswith("/pulls") for c in gitea.call_args_list))
+        set_labels.assert_called_once_with(bead["id"], ["tier:local", scan.STUCK_LABEL])
+        self.assertEqual(fields["phase"], scan.PHASE_STUCK)
+        self.assertNotEqual(fields.get("verification_result"), "passed")
+        self.assertIn("tests/test_impossible.py:7", fields["stuck_reason"])
+        self.assertIn("hashlib.sha256", fields["stuck_reason"])
+        return fields, gitea
+
+    def test_a_verified_candidate_whose_test_fakes_stdlib_is_given_up_not_published(self):
+        bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace="/projects/c",
+                      candidate_branch="bead/vap-1", starting_sha="base", **worker_metadata())
+        fields, _ = self._finalize_tampered(bead)
+        self.assertIn("tests/test_impossible.py:7", fields["bead_give_up"])
+        # The give-up then reaches the beads server as fleet:failed + human.
+        given_up = {**bead, "metadata": {**bead["metadata"], **fields}}
+        server = MagicMock()
+        with patch.object(scan, "server_beads", server), \
+                patch.object(scan.beads, "set_metadata"), patch.object(scan.beads, "close"), \
+                patch("builtins.print"):
+            scan.project_one_bead_status(given_up, "token")
+        self.assertIn("tests/test_impossible.py:7", server.note.call_args.args[2])
+        server.add_labels.assert_called_once_with("vap", "vap-1", ["fleet:failed", "human"])
+
+    def test_a_tampered_issue_candidate_is_stuck_with_a_comment_not_a_pull(self):
+        bead = {"id": "fleet-4", "status": "in_progress", "labels": ["tier:local"], "metadata": {
+            "repo": "o/r", "issue": 4, "phase": scan.PHASE_RUNNING, "attempt_kind": "normal",
+            **worker_metadata(), "candidate_workspace": "/projects/c",
+            "candidate_branch": "fix/issue-4", "starting_sha": "base", "issue_title": "X"}}
+        _, gitea = self._finalize_tampered(bead)
+        comments = [c for c in gitea.call_args_list if c.args[0] == "/repos/o/r/issues/4/comments"]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("tests/test_impossible.py:7", comments[0].args[3]["body"])
 
     def test_an_unchanged_mirror_worker_returns_to_the_queue(self):
         bead = mirror(phase=scan.PHASE_RUNNING, **worker_metadata())

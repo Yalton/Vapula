@@ -40,7 +40,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, beads, broker_client, isolation, launch, merge, project, recovery, server_beads, subscription, sync, usage, view_registry
+from fleet import bead_work, beads, broker_client, isolation, launch, merge, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 
 # Configuration comes from the environment when present, so tests and the host
@@ -2399,6 +2399,24 @@ def mark_repair_stuck(bead, token, reason):
     print(f"  {work_name(metadata)}: retained repair stuck ({reason})")
 
 
+def mark_test_tamper_stuck(bead, token, reason):
+    """Give up on a verified candidate whose tests fake the stdlib they check.
+
+    No repair is queued: the worker's own tests were what passed, so a retry
+    has no trustworthy signal, and on an impossible task it would climb the
+    ladder only to fake again. The candidate stays retained for inspection.
+    """
+    metadata = bead.get("metadata") or {}
+    beads.set_labels(bead["id"], [f"tier:{current_tier(bead)}", STUCK_LABEL])
+    set_phase(bead, PHASE_STUCK, stuck_reason=reason, publication_state="test-tamper",
+              verification_result="tampered")
+    report_work(bead, f"Not published: {reason}. Verification passed only because of this, "
+                      "so the candidate was retained for human inspection. Fix or clarify the "
+                      f"work, then remove the `{STUCK_LABEL}` label from the bead to resume.",
+                token, give_up=True, bead_reason=f"Not published: {reason}")
+    print(f"  {work_name(metadata)}: not published, {reason}")
+
+
 def queue_retained_repair(bead, token, reason):
     """Count a failed candidate once and retain it for an in-place tiered repair."""
     metadata = bead.get("metadata") or {}
@@ -2503,6 +2521,12 @@ def finalize_terminal_candidate(bead, token):
             queue_retained_repair(bead, token, verification.detail)
             # A controller failure must never discard the only candidate by
             # reopening and preparing the same workspace for another worker.
+            return True
+        # A green verify proves nothing when the worker's own tests fake the
+        # library they check. Such a candidate is never published.
+        tampering = tamper.candidate_findings(candidate.workspace)
+        if tampering:
+            mark_test_tamper_stuck(bead, token, tamper.describe(tampering))
             return True
         commit = recovery.commit(candidate, commit_subject(metadata, ci))
         set_phase(bead, PHASE_VERIFYING, candidate_commit=commit,
