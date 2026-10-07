@@ -97,6 +97,9 @@ PHASE_CI_PREPARING = "ci-preparing"
 PHASE_VERIFYING = "verifying"
 PHASE_AWAITING_CI = "awaiting-ci"
 PHASE_STUCK = "stuck"
+# publication_state once the completion PR merged. Written before any close, so
+# a failed close can never read as a dead worker to requeue (vap-uyy).
+PUBLICATION_MERGED = "merged"
 # Phases and container prefix left by the retired shared-Canvas backend. Beads
 # carrying them are retained for an operator, never resumed or requeued.
 PHASE_QUIESCENCE_PENDING = "quiescence-pending"
@@ -552,6 +555,8 @@ def escalate(bead, settings, token):
     """
     tier = current_tier(bead)
     metadata = bead.get("metadata") or {}
+    if completed_by_merge(metadata):
+        return  # merged work has nothing left to fail at
     attempts = int(metadata.get(attempts_key(tier)) or 0)
     if attempts < MAX_ATTEMPTS_PER_TIER:
         return
@@ -577,6 +582,8 @@ def escalate(bead, settings, token):
 def requeue_unchanged_normal_worker(bead, token):
     """Finish a durable retry transition for an unchanged normal worker."""
     metadata = bead.get("metadata") or {}
+    if completed_by_merge(metadata):
+        return True  # finish_merged_mirrors owns it; never back to the queue
     conversation = metadata.get("conversation_id")
     if not conversation:
         return False
@@ -821,19 +828,116 @@ def complete_merged_pull(repo, pull, index, token):
     """Settle both records for one proven merge, including a prior partial close."""
     bead_id = bead_work.pull_bead_id(pull)
     if bead_id:
-        return complete_merged_bead_pull(repo, pull, bead_id, index)
+        return complete_merged_bead_pull(repo, pull, bead_id, index, token)
     issue_number = pull_issue_number(pull)
     bead = index.get(f"gitea-{repo}#{issue_number}") if issue_number is not None else None
     if bead is None:
         return False
-    issue = gitea(f"/repos/{repo}/issues/{issue_number}", token)
-    if issue.get("state") != "closed":
-        gitea(f"/repos/{repo}/issues/{issue_number}", token, "PATCH", {"state": "closed"})
-    if bead.get("status") != "closed":
-        beads.set_metadata(bead["id"], completion_pr=pull["number"])
-        beads.close(bead["id"])
+    if bead.get("status") != "closed" and not merge_proven(bead.get("metadata") or {}):
+        bead = record_merge(bead, pull)
+    if settle_merged_work(bead, token, repo, issue_number) and bead.get("status") != "closed":
         print(f"  {repo}!{pull['number']}: completed #{issue_number} and {bead['id']}")
     return True
+
+
+def merge_proven(metadata):
+    """Whether the mirror durably records that its completion PR merged."""
+    return metadata.get("publication_state") == PUBLICATION_MERGED
+
+
+def completed_by_merge(metadata):
+    """Whether this run's work has merged, so no failure may requeue it.
+
+    completion_pr is written only after a proven merge and cleared on a
+    requeue, so an older controller's bare completion_pr counts too:
+    finish_merged_mirrors verifies it against Gitea before closing anything.
+    """
+    return merge_proven(metadata) or bool(metadata.get("completion_pr"))
+
+
+def record_merge(bead, pull, **fields):
+    """Durably record a merged completion PR before anything that can fail.
+
+    Returns the bead as now recorded. Every requeue path checks this record,
+    so a close that fails afterwards is retried, never mistaken for a dead
+    worker (vap-uyy).
+    """
+    fields.update(completion_pr=pull["number"], publication_state=PUBLICATION_MERGED)
+    if pull.get("merge_commit_sha"):
+        fields["merge_commit_sha"] = pull["merge_commit_sha"]
+    beads.set_metadata(bead["id"], **fields)
+    return {**bead, "metadata": {**(bead.get("metadata") or {}), **fields}}
+
+
+def settle_merged_work(bead, token, repo, issue_number=None):
+    """Close the Gitea issue and the mirror a merge completed; True when done.
+
+    Safe to replay: each step checks before it writes. A failure is reported
+    and left for the next scan's finish_merged_mirrors rather than raised,
+    since the merge record already keeps the mirror out of every requeue path.
+    The beads server is told by project_bead_status once the mirror is closed.
+    """
+    try:
+        if issue_number is not None:
+            issue = gitea(f"/repos/{repo}/issues/{issue_number}", token) or {}
+            if issue.get("state") != "closed":
+                gitea(f"/repos/{repo}/issues/{issue_number}", token, "PATCH", {"state": "closed"})
+        if bead.get("status") != "closed":
+            beads.close(bead["id"])
+        return True
+    except ScanTimeout:
+        raise
+    except Exception as exc:  # noqa: BLE001 - retried every scan until it succeeds
+        detail = one_line(exc, token)
+        name = work_name(bead.get("metadata") or {"repo": repo, "issue": issue_number})
+        try:
+            view_registry.record_alert(f"Merged work {name} could not be closed: {detail}")
+        except Exception:  # alert visibility must not block the scan
+            pass
+        print(f"  {name}: merged; close deferred to the next scan ({detail})", file=sys.stderr)
+        return False
+
+
+def verified_completion_pull(metadata, token):
+    """The mirror's completion PR when Gitea proves it merged this run's candidate."""
+    candidate = metadata.get("candidate_commit")
+    if not candidate:
+        return None
+    pull = gitea(f"/repos/{metadata['repo']}/pulls/{metadata['completion_pr']}", token) or {}
+    merged = pull.get("merged") or pull.get("has_merged")
+    return pull if merged and (pull.get("head") or {}).get("sha") == candidate else None
+
+
+def finish_merged_mirrors(token):
+    """Finish closing every mirror whose completion PR merged.
+
+    A merge is final, so a mirror carrying one is only ever closed: never
+    reopened, escalated or respawned. A bare completion_pr from an older
+    controller is first verified against Gitea and recorded; one Gitea cannot
+    verify is held for an operator.
+    """
+    for bead in beads.list_all():
+        metadata = bead.get("metadata") or {}
+        if bead.get("status") == "closed" or not completed_by_merge(metadata):
+            continue
+        try:
+            if not merge_proven(metadata):
+                pull = verified_completion_pull(metadata, token)
+                if pull is None:
+                    print(f"  {work_name(metadata)}: completion PR "
+                          f"#{metadata['completion_pr']} not proven merged; claim retained",
+                          file=sys.stderr)
+                    continue
+                bead = record_merge(bead, pull)
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one mirror must not stop the others
+            print(f"  {work_name(metadata)}: could not verify its completion PR "
+                  f"({one_line(exc, token)}); claim retained", file=sys.stderr)
+            continue
+        issue_number = None if bead_source(metadata) else metadata.get("issue")
+        if settle_merged_work(bead, token, metadata["repo"], issue_number):
+            print(f"  {work_name(metadata)}: merged work closed")
 
 
 def reconcile_merged_pulls(repo, branch, bot, token):
@@ -1270,6 +1374,8 @@ def reconcile(token):
         if bead.get("status") != "in_progress":
             continue
         metadata = bead.get("metadata") or {}
+        if completed_by_merge(metadata):
+            continue  # merged: finish_merged_mirrors closes it, nothing reopens it
         if retained_repair_owns(metadata):
             continue  # recover_ci_candidates owns the same claimed checkout.
         if legacy_canvas_claim(metadata):
@@ -1551,7 +1657,7 @@ def queue_repo_bead(repo, database, claimed, tier, index):
                        bead_noted_attempts=0, learned="", completion_pr="",
                        conflict_attempts=0, merge_conflict_sha="", recovery_result="",
                        stuck_reason="", conflict_finalize_failures=0,
-                       candidate_commit="", publication_state="",
+                       candidate_commit="", publication_state="", merge_commit_sha="",
                        **{attempts_key(t): 0 for t in project.TIERS})
     print(f"  {repo} {claimed['id']}: requeued as {existing['id']} (tier {tier})")
     return existing["id"]
@@ -1974,7 +2080,7 @@ def merged_after_intake(pull, metadata):
     return merged is None or intake is None or merged >= intake
 
 
-def complete_merged_bead_pull(repo, pull, bead_id, index):
+def complete_merged_bead_pull(repo, pull, bead_id, index, token=None):
     mirror = index.get(bead_work.external_ref(repo, bead_id))
     if mirror is None:
         return False
@@ -1984,11 +2090,12 @@ def complete_merged_bead_pull(repo, pull, bead_id, index):
     # Recorded even on a closed mirror: a give-up closes it, and a merge that
     # lands afterwards must still close the bead on the server.
     if not metadata.get("completion_pr"):
-        beads.set_metadata(mirror["id"], completion_pr=pull["number"],
-                           bead_pr_url=pull.get("html_url") or f"{GITEA}/{repo}/pulls/{pull['number']}")
-        if mirror.get("status") != "closed":
-            beads.close(mirror["id"])
+        mirror = record_merge(mirror, pull, bead_pr_url=pull.get("html_url")
+                              or f"{GITEA}/{repo}/pulls/{pull['number']}")
         print(f"  {repo}!{pull['number']}: completed {bead_id} and {mirror['id']}")
+    # Replayed while the mirror stays open: an earlier close may have failed.
+    if mirror.get("status") != "closed":
+        settle_merged_work(mirror, token, repo)
     return True
 
 
@@ -2640,6 +2747,8 @@ def recover_ci_candidates(token):
         metadata = bead.get("metadata") or {}
         if bead.get("status") != "in_progress":
             continue
+        if completed_by_merge(metadata):
+            continue  # merged: no repair, retry or republication
         if legacy_canvas_claim(metadata):
             continue  # reconcile reports it.
         if metadata.get("phase") == PHASE_CONFLICT_PREPARING:
@@ -3160,6 +3269,7 @@ def _main():
         # considering any retained candidate for publication again.
         phase("merged-reconcile")
         reconcile_known_merges(repos, bot, token)
+        finish_merged_mirrors(token)
         phase("reconcile")
         reconcile(token)
         recover_ci_candidates(token)

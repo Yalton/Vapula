@@ -8,6 +8,7 @@ import base64
 import json
 import io
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -3745,7 +3746,8 @@ class BeadPullTests(unittest.TestCase):
                 patch.object(scan.beads, "close") as close, patch("builtins.print"):
             self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "bot", "token"), 1)
         close.assert_called_once_with("fleet-9")
-        set_metadata.assert_called_once_with("fleet-9", completion_pr=7, bead_pr_url="https://g/o/r/pulls/7")
+        set_metadata.assert_called_once_with("fleet-9", completion_pr=7, bead_pr_url="https://g/o/r/pulls/7",
+                                             publication_state=scan.PUBLICATION_MERGED)
         self.assertFalse([c for c in gitea.call_args_list if "/issues/" in c.args[0]])
 
     def test_a_merge_from_before_the_bead_was_requeued_does_not_close_it(self):
@@ -4301,7 +4303,8 @@ class FinalReviewSeamTests(unittest.TestCase):
                 patch.object(scan.beads, "close") as close, patch("builtins.print"):
             self.assertTrue(scan.complete_merged_bead_pull("o/r", self.MERGED, "vap-1", index))
         set_metadata.assert_called_once_with("fleet-9", completion_pr=7,
-                                             bead_pr_url="https://g/o/r/pulls/7")
+                                             bead_pr_url="https://g/o/r/pulls/7",
+                                             publication_state=scan.PUBLICATION_MERGED)
         close.assert_not_called()  # already closed by the give-up
 
         merged = mirror(status="closed", bead_give_up="r", bead_released=1, completion_pr=7,
@@ -4463,6 +4466,280 @@ class FinalReviewSeamTests(unittest.TestCase):
     def _preflight(self, problem):
         with patch.object(scan, "preflight_problem", return_value=problem):
             scan.preflight_enrolled_repos({"o/r"}, "token")
+
+
+class FakeQueue:
+    """A stateful stand-in for the fleet's bd queue, as bd stores it: metadata
+    values come back as strings, and a close can fail like bd 1.3's refusal."""
+
+    def __init__(self, *rows, close_failures=0):
+        self.rows = {row["id"]: json.loads(json.dumps(row)) for row in rows}
+        self.close_failures = close_failures
+        self.reopened = []
+
+    def list_all(self):
+        return json.loads(json.dumps(list(self.rows.values())))
+
+    def index_by_external_ref(self):
+        return {row["external_ref"]: row for row in self.list_all() if row.get("external_ref")}
+
+    def set_metadata(self, bead_id, **fields):
+        self.rows[bead_id]["metadata"].update({key: str(value) for key, value in fields.items()})
+
+    def set_labels(self, bead_id, labels):
+        self.rows[bead_id]["labels"] = list(labels)
+
+    def close(self, bead_id):
+        if self.close_failures:
+            self.close_failures -= 1
+            raise RuntimeError(f"bd close {bead_id}: cannot close, assigned to another actor")
+        self.rows[bead_id]["status"] = "closed"
+
+    def reopen(self, bead_id):
+        self.rows[bead_id]["status"] = "open"
+        self.reopened.append(bead_id)
+
+    def patches(self):
+        return [patch.object(scan.beads, name, side_effect=getattr(self, name))
+                for name in ("list_all", "index_by_external_ref", "set_metadata",
+                             "set_labels", "close", "reopen")]
+
+
+class FakeGitea:
+    """Bot pull requests and issues for one repo, merged on request."""
+
+    def __init__(self, *pulls, listed_closed=True):
+        self.pulls = {pull["number"]: dict(pull) for pull in pulls}
+        self.issues = {}
+        self.listed_closed = listed_closed
+
+    def __call__(self, path, token, method="GET", payload=None):
+        if path.endswith("/pulls?state=open&limit=50"):
+            return [p for p in self.pulls.values() if p["state"] == "open"]
+        if path.endswith("/pulls?state=closed&limit=50"):
+            return ([p for p in self.pulls.values() if p["state"] == "closed"]
+                    if self.listed_closed else [])
+        if "/commits/" in path and path.endswith("/status"):
+            return {"statuses": [{"status": "success", "context": "ci"}]}
+        found = re.fullmatch(r"/repos/o/r/pulls/(\d+)(/merge)?", path)
+        if found:
+            pull = self.pulls[int(found.group(1))]
+            if found.group(2):
+                pull.update(state="closed", merged=True, merge_commit_sha=f"m{pull['number']}",
+                            merged_at=datetime.now(timezone.utc).isoformat())
+                return {}
+            return pull
+        found = re.fullmatch(r"/repos/o/r/issues/(\d+)", path)
+        if found:
+            issue = self.issues.setdefault(int(found.group(1)), {"state": "open"})
+            if method == "PATCH":
+                issue.update(payload)
+            return issue
+        if path.endswith("/comments"):
+            return {}
+        raise AssertionError(f"unexpected Gitea request: {method} {path}")
+
+
+class MergedWorkNeverRequeuedTests(unittest.TestCase):
+    """vap-uyy: once a mirror's completion PR merged, nothing requeues it.
+
+    Seen live: PR #64 merged into integration, the mirror close failed, and
+    later scans reopened, escalated and respawned work already merged.
+    """
+
+    SETTINGS = {"integration_branch": "integration", "ladder": ["local-small", "local", "frontier"],
+                "verify_command": "true", "tier": "local-small"}
+
+    def bead_mirror(self, **metadata):
+        fields = {"phase": scan.PHASE_AWAITING_CI, "candidate_commit": "c1",
+                  "attempt_kind": "normal", "publication_state": "pr-created",
+                  "candidate_branch": "bead/vap-1", "candidate_workspace": "/nonexistent/vap-1",
+                  "bead_intake_at": "2026-10-06T10:00:00+00:00", **worker_metadata()}
+        row = mirror(**{**fields, **metadata})
+        row.update(external_ref="bead-o/r#vap-1", labels=["tier:local-small"])
+        return row
+
+    def issue_mirror(self, **metadata):
+        return {"id": "fleet-4", "title": "Fix 1", "status": "in_progress",
+                "external_ref": "gitea-o/r#1", "labels": ["tier:local-small"],
+                "metadata": {"repo": "o/r", "issue": 1, "phase": scan.PHASE_AWAITING_CI,
+                             "candidate_commit": "c1", "attempt_kind": "normal",
+                             "publication_state": "pr-created", **worker_metadata(), **metadata}}
+
+    def bead_pull(self, **fields):
+        return {"number": 64, "user": {"login": "bot"}, "state": "open", "merged": False,
+                "merged_at": None, "merge_commit_sha": None, "html_url": "https://g/o/r/pulls/64",
+                "head": {"ref": "bead/vap-1", "sha": "c1"}, "base": {"ref": "integration"},
+                "body": "Bead: vap-1", **fields}
+
+    def issue_pull(self, **fields):
+        return {**self.bead_pull(**fields), "head": {"ref": "fix/issue-1", "sha": "c1"},
+                "body": "Closes #1"}
+
+    def scan_once(self, queue, gitea_fake):
+        """Run one whole non-dry-run scan; return the open beads dispatch was offered."""
+        offered = []
+
+        def dispatch(token, bot, max_spawn, dry_run, used=None):
+            ready = [row["id"] for row in queue.list_all() if row["status"] == "open"]
+            offered.extend(ready)
+            return len(ready), False
+
+        self.server = MagicMock()
+        self.server.reachable.return_value = True
+        state = tempfile.mkdtemp(prefix="fleet-state-test-")
+        self.addCleanup(shutil.rmtree, state, True)
+        patches = queue.patches() + [
+            patch("sys.argv", ["agent-fleet-scan.py"]),
+            patch.dict(os.environ, {"GITEA_TOKEN": "token"}),
+            patch.object(scan, "STATE_DIR", Path(state)),
+            patch.object(scan, "arm_watchdog"), patch.object(scan, "phase"),
+            patch.object(scan, "load_fleet_settings"),
+            patch.object(scan, "bot_login", return_value="bot"),
+            patch.object(scan, "tracked_repos", return_value=["o/r"]),
+            patch.object(scan, "sync_all_safely"),
+            patch.object(scan, "enrolled_repos", return_value={"o/r"}),
+            patch.object(scan, "known_repos", return_value={"o/r"}),
+            patch.object(scan, "ensure_tier_labels"),
+            patch.object(scan, "preflight_enrolled_repos"),
+            patch.object(scan, "project_settings", return_value=self.SETTINGS),
+            patch.object(scan, "ensure_integration_branch"),
+            patch.object(scan, "gitea", side_effect=gitea_fake),
+            patch.object(scan.recovery, "is_ancestor", return_value=True),
+            patch.object(scan.isolation, "terminal_status", return_value="ERROR"),
+            patch.object(scan, "stop_and_revoke"),
+            patch.object(scan, "reap_orphan_workers"),
+            patch.object(scan, "server_beads", self.server),
+            patch.object(scan.view_registry, "record_alert"),
+            patch.object(scan, "provider_usage", return_value={}),
+            patch.object(scan, "recover_merge_conflicts", return_value=0),
+            patch.object(scan, "project_issue_health"),
+            patch.object(scan, "remediate_ci_failures", return_value=0),
+            patch.object(scan, "dispatch_safely", side_effect=dispatch),
+            patch.object(scan, "intake_and_dispatch_beads", return_value=(0, False)),
+            patch.object(scan, "open_review_pull"),
+            patch("builtins.print"), patch("sys.stderr", new_callable=io.StringIO),
+        ]
+        for active in patches:
+            active.start()
+        try:
+            scan._main()
+        finally:
+            for active in reversed(patches):
+                active.stop()
+        return offered
+
+    def assert_never_requeued(self, queue, mirror_id, offered):
+        self.assertEqual(queue.reopened, [], "merged work must never be reopened")
+        self.assertEqual(offered, [], "merged work must never be offered to dispatch again")
+        self.assertEqual(queue.rows[mirror_id]["labels"], ["tier:local-small"],
+                         "merged work must never escalate")
+
+    def test_a_failed_close_after_the_merge_is_retried_never_requeued(self):
+        queue = FakeQueue(self.bead_mirror(), close_failures=1)
+        gitea_fake = FakeGitea(self.bead_pull())
+
+        offered = self.scan_once(queue, gitea_fake)  # merges #64; the close fails
+        self.assertTrue(gitea_fake.pulls[64]["merged"])
+        self.assertEqual(queue.rows["fleet-9"]["status"], "in_progress")
+        self.assertEqual(queue.rows["fleet-9"]["metadata"]["publication_state"], "merged")
+        self.assertEqual(queue.rows["fleet-9"]["metadata"]["completion_pr"], "64")
+        self.assert_never_requeued(queue, "fleet-9", offered)
+
+        offered = self.scan_once(queue, gitea_fake)  # the worker is gone (ERROR)
+        self.assert_never_requeued(queue, "fleet-9", offered)
+        self.assertEqual(queue.rows["fleet-9"]["status"], "closed")
+        self.server.close.assert_called_once_with("vap", "vap-1", "https://g/o/r/pulls/64")
+
+    def test_a_close_that_keeps_failing_neither_requeues_nor_halts_the_scan(self):
+        queue = FakeQueue(self.bead_mirror(), close_failures=1000)
+        gitea_fake = FakeGitea(self.bead_pull())
+        for _ in range(3):
+            offered = self.scan_once(queue, gitea_fake)
+            self.assert_never_requeued(queue, "fleet-9", offered)
+            self.assertEqual(queue.rows["fleet-9"]["status"], "in_progress")
+        queue.close_failures = 0  # bd fixed (the live --force fix)
+        self.scan_once(queue, gitea_fake)
+        self.assertEqual(queue.rows["fleet-9"]["status"], "closed")
+        self.assertEqual(queue.reopened, [])
+
+    def test_an_unrecorded_merge_is_finished_from_gitea_not_requeued(self):
+        # The live state: completion_pr written, then the close failed, by a
+        # controller that recorded nothing else. #64 has also aged out of the
+        # closed-pull listing, so only the mirror's own record can find it.
+        queue = FakeQueue(self.bead_mirror(completion_pr="64",
+                                           bead_pr_url="https://g/o/r/pulls/64"))
+        merged = self.bead_pull(state="closed", merged=True, merge_commit_sha="m64",
+                                merged_at="2026-10-06T18:34:00Z")
+        gitea_fake = FakeGitea(merged, listed_closed=False)
+
+        offered = self.scan_once(queue, gitea_fake)
+        self.assert_never_requeued(queue, "fleet-9", offered)
+        self.assertEqual(queue.rows["fleet-9"]["status"], "closed")
+        self.assertEqual(queue.rows["fleet-9"]["metadata"]["publication_state"], "merged")
+        self.assertEqual(queue.rows["fleet-9"]["metadata"]["merge_commit_sha"], "m64")
+        self.server.close.assert_called_once_with("vap", "vap-1", "https://g/o/r/pulls/64")
+
+    def test_an_unverifiable_completion_pr_is_held_not_requeued(self):
+        # The recorded pull's head is not this run's candidate: nothing proves
+        # the merge, so the claim is held for an operator, never requeued.
+        queue = FakeQueue(self.bead_mirror(completion_pr="64"))
+        other = self.bead_pull(state="closed", merged=True, merge_commit_sha="m64",
+                               head={"ref": "bead/vap-1", "sha": "older"})
+        gitea_fake = FakeGitea(other, listed_closed=False)
+
+        offered = self.scan_once(queue, gitea_fake)
+        self.assert_never_requeued(queue, "fleet-9", offered)
+        self.assertEqual(queue.rows["fleet-9"]["status"], "in_progress")
+        self.assertNotEqual(queue.rows["fleet-9"]["metadata"].get("publication_state"), "merged")
+
+    def test_an_issue_mirror_gets_the_same_protection(self):
+        queue = FakeQueue(self.issue_mirror(), close_failures=1000)
+        gitea_fake = FakeGitea(self.issue_pull())
+        for _ in range(2):
+            offered = self.scan_once(queue, gitea_fake)
+            self.assert_never_requeued(queue, "fleet-4", offered)
+            self.assertEqual(queue.rows["fleet-4"]["status"], "in_progress")
+        self.assertEqual(queue.rows["fleet-4"]["metadata"]["publication_state"], "merged")
+        self.assertEqual(gitea_fake.issues[1]["state"], "closed")
+        queue.close_failures = 0
+        self.scan_once(queue, gitea_fake)
+        self.assertEqual(queue.rows["fleet-4"]["status"], "closed")
+        self.assertEqual(queue.reopened, [])
+
+    def test_an_unrecorded_issue_merge_is_finished_from_gitea(self):
+        queue = FakeQueue(self.issue_mirror(completion_pr="64"))
+        merged = self.issue_pull(state="closed", merged=True, merge_commit_sha="m64")
+        gitea_fake = FakeGitea(merged, listed_closed=False)
+        offered = self.scan_once(queue, gitea_fake)
+        self.assert_never_requeued(queue, "fleet-4", offered)
+        self.assertEqual(queue.rows["fleet-4"]["status"], "closed")
+        self.assertEqual(gitea_fake.issues[1]["state"], "closed")
+
+    def test_no_requeue_path_touches_a_merged_mirror(self):
+        merged = self.bead_mirror(publication_state="merged", completion_pr="64",
+                                  phase=scan.PHASE_RETRY_PENDING, attempts_local_small="2")
+        with patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch("builtins.print"):
+            scan.requeue_unchanged_normal_worker(merged, "token")
+            scan.escalate(merged, self.SETTINGS, "token")
+        for mock in (reopen, set_labels, set_metadata):
+            mock.assert_not_called()
+
+    def test_a_requeued_bead_forgets_its_previous_merge(self):
+        done = {**self.bead_mirror(publication_state="merged", completion_pr="64",
+                                   merge_commit_sha="m64"), "status": "closed"}
+        with patch.object(scan.beads, "reopen_closed"), patch.object(scan.beads, "set_labels"), \
+                patch.object(scan.beads, "set_description"), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print"):
+            scan.queue_repo_bead("o/r", "vap", {"id": "vap-1", "title": "Add X"}, "local",
+                                 {"bead-o/r#vap-1": done})
+        fields = set_metadata.call_args.kwargs
+        self.assertEqual((fields["publication_state"], fields["completion_pr"],
+                          fields["merge_commit_sha"]), ("", "", ""))
 
 
 if __name__ == "__main__":
