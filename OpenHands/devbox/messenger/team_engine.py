@@ -192,14 +192,14 @@ class TeamRunner:
         return dict(settings, broker_budget=min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), cap))
 
     def _ended(self, job, attempt, status, who):
-        """Why a worker failed: "<who> ended <status>", naming a spent broker budget when that stopped it."""
+        """Why a worker failed: "<who> ended <status>", naming a spent broker budget when that stopped it.
+
+        Every runtime reports the broker's refusal as an error event, but only Claude Code tags it with
+        the attempt's conversation, so the attempt's own events are found by when they were stored.
+        """
         why = f"{who} ended {status}"
-        conversation = attempt.get("conversation")
-        if not conversation:
-            return why
-        for event in self.store.worker_events_saying(job["id"], attempt["piece_id"], attempt["role"], EXHAUSTED):
-            if (event.get("type") == "error" and event.get("messageId") == conversation
-                    and EXHAUSTED in str(event.get("error", "")).lower()):
+        for event in self.store.attempt_events_saying(attempt, EXHAUSTED):
+            if event.get("type") == "error" and EXHAUSTED in str(event.get("error", "")).lower():
                 return f"{why}: {EXHAUSTED}"
         return why
 

@@ -168,6 +168,30 @@ class BudgetTests(LongJobCase):
         self.assertTrue(any(c.startswith("final-review-failed: ") and "budget exhausted" in c
                             for c in self.store.checkpoints(self.job)))
 
+    def test_an_opencode_worker_out_of_budget_says_so_too(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1", builder="codex")]})
+        for n in range(2):
+            attempt = self.live("builder", "p1")
+            # OpenCode tags an error with its prompt's message id, or with none at all.
+            event = {"id": f"harness-{n}", "type": "error", "error": "budget exhausted"}
+            if n == 0:
+                event["messageId"] = "msg_0123"
+            self.store.add_events(self.job, [event], piece_id="p1", role="builder")
+            self.finish("builder", "p1", status="ERROR")
+            self.tick()
+            if n == 0:
+                self.assertIn("budget exhausted", self.launch.call_args.args[1])
+        self.assertEqual(self.store.piece(self.job, "p1")["note"], "the builder ended ERROR: budget exhausted")
+
+    def test_an_earlier_attempts_exhausted_budget_is_not_blamed_on_the_next(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1", builder="codex")]})
+        self.exhaust("builder", "p1")
+        self.finish("builder", "p1", status="ERROR")  # the retry fails for another reason
+        self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["note"], "the builder ended ERROR")
+
     def test_an_error_without_an_exhausted_budget_is_reported_as_before(self):
         self.tick()
         self.lead_says({"add_pieces": [piece("p1", builder="codex")]})

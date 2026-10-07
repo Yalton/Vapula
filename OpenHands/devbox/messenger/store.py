@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS attempts (
   status TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
   finished_at TEXT, bead_seq INTEGER NOT NULL DEFAULT 0,
   series INTEGER NOT NULL DEFAULT 0,
-  piece_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '');
+  piece_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
+  event_seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, text TEXT NOT NULL,
   created_at TEXT NOT NULL, attempt_id INTEGER);
@@ -124,7 +125,9 @@ MIGRATIONS = {
                  # The model the attempt launched with; steering and resumes keep it.
                  "model": "TEXT NOT NULL DEFAULT ''",
                  # Team jobs: the piece and role (lead, builder, reviewer) the attempt works for.
-                 "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''"},
+                 "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''",
+                 # The newest event seq when the attempt was created: its own events come after it.
+                 "event_seq": "INTEGER NOT NULL DEFAULT 0"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''"},
     # The planner's tier for the bead: 'local-small', or '' for the thread's own agent.
@@ -558,8 +561,9 @@ class Store:
                     piece_id="", role=""):
         with closing(self._connect()) as db, db:
             cur = db.execute("INSERT INTO attempts (thread_id, branch, workspace, provider, created_at,"
-                             " bead_seq, series, runtime, model, piece_id, role)"
-                             " SELECT ?, ?, ?, ?, ?, ?, followups, ?, ?, ?, ? FROM threads WHERE id = ?",
+                             " bead_seq, series, runtime, model, piece_id, role, event_seq)"
+                             " SELECT ?, ?, ?, ?, ?, ?, followups, ?, ?, ?, ?,"
+                             " (SELECT COALESCE(MAX(seq), 0) FROM events) FROM threads WHERE id = ?",
                              (thread_id, branch, workspace, provider, now(), bead_seq, runtime, model,
                               piece_id, role, thread_id))
             if cur.rowcount != 1:
@@ -689,11 +693,16 @@ class Store:
                     "SELECT seq, body, bead_seq, series, piece_id, role FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?",
             (thread_id, after, limit))]
 
-    def worker_events_saying(self, thread_id, piece_id, role, text):
-        """A team worker's cached events whose body contains *text*, oldest first."""
+    def attempt_events_saying(self, attempt, text):
+        """A team attempt's own cached events whose body contains *text*, oldest first.
+
+        A piece's attempts in one role run one after another, and each one's events are cached
+        by the time it finishes, so the events after the attempt's event_seq are its own.
+        """
         return [json.loads(r["body"]) for r in self._rows(
-            "SELECT body FROM events WHERE thread_id = ? AND piece_id = ? AND role = ? AND instr(lower(body), ?) > 0"
-            " ORDER BY seq", (thread_id, piece_id, role, text.lower()))]
+            "SELECT body FROM events WHERE thread_id = ? AND piece_id = ? AND role = ? AND seq > ?"
+            " AND instr(lower(body), ?) > 0 ORDER BY seq",
+            (attempt["thread_id"], attempt["piece_id"], attempt["role"], attempt["event_seq"], text.lower()))]
 
     def last_event_timestamp(self, thread_id, piece_id=None, role=None):
         sql, args = "SELECT MAX(timestamp) AS t FROM events WHERE thread_id = ?", [thread_id]
