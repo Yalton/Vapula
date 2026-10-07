@@ -1,0 +1,118 @@
+import dataclasses
+import json
+import unittest
+
+from messenger import engine
+from team_fixture import TeamCase, piece
+
+
+class Planned(TeamCase):
+    def plan(self, *new):
+        self.tick()
+        self.lead_says({"add_pieces": list(new)})
+
+
+class BuildTests(Planned):
+    def test_a_builder_works_on_its_own_branch_from_integration(self):
+        self.plan(piece("p1"))
+        attempt = self.live("builder", "p1")
+        self.assertEqual(attempt["branch"], f"team/{self.job}-p1")
+        p = self.store.piece(self.job, "p1")
+        self.assertEqual((p["state"], p["branch"]), ("building", f"team/{self.job}-p1"))
+        prompt = self.launch.call_args.args[1]
+        self.assertIn("build p1", prompt)
+        self.assertIn("p1 works", prompt)
+
+    def test_a_verified_build_is_committed_and_reviewed_read_only(self):
+        self.plan(piece("p1"))
+        self.finish("builder", "p1")
+        self.tick()
+        p = self.store.piece(self.job, "p1")
+        self.assertEqual(p["state"], "reviewing")
+        self.assertTrue(p["commit_sha"].startswith("commit-"))
+        kwargs = self.launch.call_args.kwargs
+        self.assertEqual((kwargs["read_only"], kwargs["writable"]), (True, (".fleet-review.json",)))
+        self.assertEqual(self.live("piece-review", "p1")["provider"], "claude")
+
+    def test_a_failed_build_retries_once_then_sticks_and_wakes_the_lead(self):
+        self.plan(piece("p1"))
+        for _ in range(2):
+            attempt = self.live("builder", "p1")
+            self.gated[attempt["id"]] = engine.Gate(None, None, "verification failed: boom", False)
+            self.finish("builder", "p1")
+            self.tick()
+        p = self.store.piece(self.job, "p1")
+        self.assertEqual(p["state"], "stuck")
+        self.assertTrue(self.woke("piece-stuck:p1"))
+
+    def test_pieces_wait_for_fleet_slots(self):
+        self.store.create_direct("local", "o/r", "something else")  # not running: no slot used
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["fleet"]["max_direct_workers"] = 2
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.tick()  # the lead holds one of the two slots while it runs
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2"), piece("p3")]})
+        states = [p["state"] for p in self.store.pieces(self.job)]
+        self.assertEqual(states.count("building"), 2)
+        waiting = next(p for p in self.store.pieces(self.job) if p["state"] == "pending")
+        self.assertIn("fleet limit 2", waiting["note"])
+
+
+class ReviewTests(Planned):
+    def built(self, pid="p1"):
+        self.plan(piece(pid))
+        self.finish("builder", pid)
+        self.tick()
+
+    @unittest.expectedFailure  # Task 10 replaces the _publishing stub
+    def test_approval_opens_a_pull_request_into_integration(self):
+        self.built()
+        self.review("p1", "approve")
+        p = self.store.piece(self.job, "p1")
+        self.assertEqual((p["state"], p["pr_number"]), ("awaiting-ci", 1))
+        kwargs = self.git.open_pull.call_args.kwargs
+        self.assertEqual((kwargs["head"], kwargs["base"]), (f"team/{self.job}-p1", "integration"))
+
+    def test_changes_go_back_to_a_builder_with_the_notes_then_stick_after_two_rounds(self):
+        self.built()
+        self.review("p1", "changes", ["add a test"])
+        p = self.store.piece(self.job, "p1")
+        self.assertEqual((p["state"], p["review_rounds"]), ("building", 1))
+        self.assertIn("add a test", self.launch.call_args.args[1])
+        self.finish("builder", "p1")
+        self.tick()
+        self.review("p1", "changes", ["still no test"])
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "stuck")
+
+    @unittest.expectedFailure  # Task 10 replaces the _publishing stub
+    def test_a_reviewer_that_fails_twice_approves_with_a_note(self):
+        self.built()
+        for _ in range(2):
+            self.finish("piece-review", "p1", status="ERROR")
+            self.tick()
+        p = self.store.piece(self.job, "p1")
+        self.assertEqual(p["state"], "awaiting-ci")
+        self.assertIn("approved without review", p["note"])
+
+    def test_a_failed_reviewer_is_replaced_in_the_same_tick(self):
+        self.built()
+        first = self.finish("piece-review", "p1", status="ERROR")
+        self.tick()
+        second = self.live("piece-review", "p1")
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "reviewing")
+
+    def test_a_reviewer_on_the_builders_model_is_swapped_for_the_paired_model(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["piece_reviewer"] = "local"
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        model = self.cfg.engine_for("local", "local").model
+        self.cfg._cfg = dataclasses.replace(self.cfg._cfg, review_models=((model, "other-model"),))
+        self.built()
+        self.assertEqual(self.live("piece-review", "p1")["model"], "other-model")
+        self.assertIn(f"reviewed by other-model instead of {model}", self.store.piece(self.job, "p1")["note"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -90,7 +90,6 @@ class StartTests(TeamCase):
 
 
 class ActionTests(TeamCase):
-    @unittest.expectedFailure  # pieces start once Task 9 replaces the _startable stub
     def test_add_pieces_starts_the_ready_ones_and_say_reaches_the_timeline(self):
         self.tick()
         self.lead_says({"say": "Two pieces."},

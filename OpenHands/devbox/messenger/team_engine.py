@@ -14,7 +14,7 @@ from pathlib import Path
 
 from fleet import isolation, launch, project, recovery, usage
 from messenger import engine as base
-from messenger import lead, pieces, review, team as team_rules, team_prompts  # noqa: F401 - review: Task 10
+from messenger import lead, pieces, plan, review, team as team_rules, team_prompts
 from messenger.store import FINAL, Store, now
 
 SAY_TYPE = "fleet.say"
@@ -24,6 +24,15 @@ FRONTIER = {"claude", "codex"}
 
 def repo_dir(repo):
     return f".fleet-repos/{repo.replace('/', '__')}"
+
+
+def piece_pr_body(job, p, assumptions):
+    body = (f"{base.neutralize(p['title'])}\n\n{base.neutralize(p['description'])}\n\n"
+            f"**Done when:** {base.neutralize(p['acceptance'])}\n\n"
+            f"Part of Fleet Messenger team job {job['id']}, piece {p['id']}.")
+    if assumptions:
+        body += f"\n\n**Assumptions**\n\n{base.neutralize(assumptions)}"
+    return body
 
 
 class TeamRunner:
@@ -324,13 +333,175 @@ class TeamRunner:
                 return
         self._advance_pieces(self.store.thread(job["id"]), team, settings_doc)
 
-    # -- stubs, replaced by later tasks
-    def _advance_pieces(self, job, team, settings):
-        """Stub: Task 9 builds, reviews and merges pieces."""
+    # -- pieces: pending -> building -> reviewing -> publishing -> awaiting-ci -> merged | stuck | cancelled
+    def _advance_pieces(self, job, team, settings_doc):
+        handlers = {"building": self._building, "reviewing": self._reviewing,
+                    "publishing": self._publishing, "awaiting-ci": self._awaiting_ci}
+        for p in self.store.pieces(job["id"]):
+            if p["state"] in handlers:
+                handlers[p["state"]](job, p, team, settings_doc)
+        rows = self.store.pieces(job["id"])
+        startable = self._startable(job, rows)
+        limit = settings_doc.fleet.max_direct_workers
+        free = min(team_rules.effective_parallel(team, limit) - len(pieces.active(rows)),
+                   limit - self.e.running_count())
+        for p in startable[:max(0, free)]:
+            self._start_build(job, p, team)
+        for p in startable[max(0, free):]:
+            note = f"waiting for a free worker (fleet limit {limit})"
+            if p["note"] != note:
+                self.store.update_piece(job["id"], p["id"], note=note)
 
     def _startable(self, job, rows):
-        """Stub: Task 9 returns the pieces that may start now."""
-        return []
+        team = Store.team(job)
+        return [p for p in pieces.ready(rows, len(rows)) if p["builder"] in team["builders"]
+                and p["note"] != BUILDER_GONE]
+
+    def _start_build(self, job, p, team):
+        contact = self.e.cfg.contact(p["builder"])
+        provider, why = self.e.capacity.decide(contact) if contact else (None, f"no agent {p['builder']}")
+        if provider is None:
+            if p["note"] != f"waiting: {why}":
+                self.store.update_piece(job["id"], p["id"], note=f"waiting: {why}")
+            return
+        settings = self._repo_settings(p["repo"])
+        branch = p["branch"] or f"team/{job['id']}-{p['id']}" + (f"-{p['rebases'] + 1}" if p["rebases"] else "")
+        if p["checkout"] and p["commit_sha"]:
+            # Changes requested: the builder continues from the reviewed commit.
+            clone, source = p["checkout"], p["commit_sha"]
+        else:
+            self.e.git.ensure_branch(p["repo"], settings["integration_branch"])
+            clone, source = self.e.git.clone_url(p["repo"]), settings["integration_branch"]
+        latest = [r for r in self.store.reviews(job["id"]) if r["kind"] == "piece" and r["piece_id"] == p["id"]]
+        notes = latest[-1]["notes"] if latest and latest[-1]["verdict"] == "changes" and p["review_rounds"] else []
+        failure = p["note"][len("retrying: "):] if p["note"].startswith("retrying: ") else ""
+        merged = [m for m in self.store.pieces(job["id"]) if m["state"] == "merged"]
+        n = len(self._attempts(job, "builder", p["id"])) + 1
+        attempt_id, problem = self._start(
+            job, role="builder", piece_id=p["id"], agent=p["builder"], provider=provider,
+            workdir=self.e.workspace_root / f"{job['id']}-{p['id']}-build{n}", clone=clone, source=source,
+            branch=branch, settings=settings,
+            prompt=team_prompts.builder_prompt(request=job["instruction"], piece=p, merged=merged,
+                                               verify_command=settings["verify_command"], notes=notes,
+                                               previous_failure=failure))
+        if attempt_id is None:
+            return self._piece_failed(job, p, f"launch failed: {problem}")
+        starting = p["starting_sha"] or self.store.attempt(attempt_id)["starting_sha"]
+        self.store.update_piece(job["id"], p["id"], state="building", branch=branch, note="", starting_sha=starting)
+
+    def _building(self, job, p, team, settings_doc):
+        attempt = self._live(job, "builder", p["id"])
+        if attempt is None:
+            return self._start_build(job, p, team)  # a restart before launch, or no capacity yet
+        status = self.e.worker_status(attempt)
+        if not status:
+            return
+        self.e.finish_worker(job, attempt, status)
+        if status != "FINISHED":
+            return self._piece_failed(job, p, f"the builder ended {status}")
+        settings = self._repo_settings(p["repo"])
+        trusted = Path(attempt["workspace"] + "-controller")
+        clone = p["checkout"] if p["checkout"] and p["commit_sha"] else self.e.git.clone_url(p["repo"])
+        gated = self.e.gate(attempt, trusted, clone, settings, base.extract_assumptions)
+        if gated.no_change:
+            done, why = plan.read_bead_note(gated.candidate.workspace if gated.candidate else trusted)
+            if not done:
+                return self._piece_failed(job, p, gated.reason)
+            self.store.update_piece(job["id"], p["id"], state="merged", note=why or "done already")
+            self.store.add_checkpoint(job["id"], f"piece-merged:{p['id']}")
+            return
+        if gated.reason:
+            return self._piece_failed(job, p, gated.reason)
+        sha = recovery.commit(gated.candidate, f"{base.neutralize(p['title'])} (fleet {job['id']} {p['id']})")
+        base._write_private(base.pr_body_path(trusted), piece_pr_body(job, p, gated.consumed or ""))
+        # failures now counts this round's failed reviewers.
+        self.store.update_piece(job["id"], p["id"], state="reviewing", commit_sha=sha, checkout=str(trusted),
+                                failures=0, note="")
+        self._start_review(job, self.store.piece(job["id"], p["id"]), team, settings_doc)
+
+    def _piece_failed(self, job, p, reason):
+        if p["failures"] < 1:
+            self.store.update_piece(job["id"], p["id"], state="pending", failures=p["failures"] + 1,
+                                    note=f"retrying: {reason[:500]}")
+        else:
+            self._stuck(job, p, reason)
+
+    def _stuck(self, job, p, reason):
+        self.store.update_piece(job["id"], p["id"], state="stuck", note=reason[:1000])
+        self.store.add_checkpoint(job["id"], f"piece-stuck:{p['id']}")
+
+    def _start_review(self, job, p, team, settings_doc):
+        reviewer = team["piece_reviewer"]
+        provider, why = self.e.capacity.decide(self.e.cfg.contact(reviewer))
+        if provider is None:
+            if p["note"] != f"waiting for the reviewer: {why}":
+                self.store.update_piece(job["id"], p["id"], note=f"waiting for the reviewer: {why}")
+            return
+        chosen = self.e.cfg.engine_for(reviewer, provider)
+        built = self._attempts(job, "builder", p["id"])[-1]
+        swapped = team_rules.reviewer_engine(built["model"], chosen.model if chosen else "",
+                                             self.e.cfg.review_models, settings_doc.fleet.local_endpoint)
+        note = ""
+        if swapped is not None:
+            # The owner sees the substitution on the piece until its next state change.
+            note = f"reviewed by {swapped.model} instead of {chosen.model}: same model as the builder"
+            provider, chosen = "local", swapped
+        settings = self._repo_settings(p["repo"])
+        n = len(self._attempts(job, "piece-review", p["id"])) + 1
+        attempt_id, problem = self._start(
+            job, role="piece-review", piece_id=p["id"], agent=reviewer, provider=provider,
+            resolved=chosen, workdir=self.e.workspace_root / f"{job['id']}-{p['id']}-review{n}",
+            clone=p["checkout"], source=p["commit_sha"], branch=p["branch"],
+            settings=self._budget(settings, provider), read_only=True, writable=(review.PIECE_FILE,),
+            prompt=team_prompts.piece_review_prompt(request=job["instruction"], piece=p,
+                                                    starting_sha=p["starting_sha"], lead_note=""))
+        if attempt_id is None:
+            return self._reviewer_failed(job, p, team, settings_doc, f"the reviewer could not start: {problem}",
+                                         chosen.model if chosen else "")
+        if p["note"] != note:
+            self.store.update_piece(job["id"], p["id"], note=note)
+
+    def _reviewing(self, job, p, team, settings_doc):
+        attempt = self._live(job, "piece-review", p["id"])
+        if attempt is None:
+            return self._start_review(job, p, team, settings_doc)
+        status = self.e.worker_status(attempt)
+        if not status:
+            return
+        self.e.finish_worker(job, attempt, status)
+        verdict, problem = (review.read_verdict(attempt["workspace"], "piece") if status == "FINISHED"
+                            else (None, f"the reviewer ended {status}"))
+        if verdict is None:
+            self.store.update_attempt(attempt["id"], detail=problem)
+            return self._reviewer_failed(job, p, team, settings_doc, problem, attempt["model"])
+        round_ = p["review_rounds"] + 1
+        self.store.add_review(job["id"], p["id"], "piece", round_, team["piece_reviewer"], attempt["model"],
+                              verdict["verdict"], verdict["notes"])
+        if verdict["verdict"] == "approve":
+            self.store.update_piece(job["id"], p["id"], state="publishing", note="")
+            return self._publishing(job, self.store.piece(job["id"], p["id"]), team, settings_doc)
+        if round_ >= self.e.cfg.limit("review_rounds"):
+            return self._stuck(job, p, f"the reviewer still asked for changes after {round_} rounds")
+        self.store.update_piece(job["id"], p["id"], state="building", review_rounds=round_, failures=0, note="")
+        self._start_build(job, self.store.piece(job["id"], p["id"]), team)
+
+    def _reviewer_failed(self, job, p, team, settings_doc, problem, model):
+        """The next reviewer starts at once; a second failure in a round approves without review."""
+        if p["failures"] < 1:
+            self.store.update_piece(job["id"], p["id"], failures=p["failures"] + 1)
+            return self._start_review(job, self.store.piece(job["id"], p["id"]), team, settings_doc)
+        self.store.add_review(job["id"], p["id"], "piece", p["review_rounds"] + 1, team["piece_reviewer"], model,
+                              "approve", [f"reviewer failed twice ({problem[:500]}); approved without review"])
+        self.store.update_piece(job["id"], p["id"], state="publishing",
+                                note="reviewer failed twice; approved without review")
+        return self._publishing(job, self.store.piece(job["id"], p["id"]), team, settings_doc)
+
+    # -- stubs, replaced by later tasks
+    def _publishing(self, job, p, team, settings_doc):
+        """Stub: Task 10 pushes the piece and opens its pull request into integration."""
+
+    def _awaiting_ci(self, job, p, team, settings_doc):
+        """Stub: Task 10 merges the piece once its checks pass."""
 
     def _advance_final(self, job, team, settings):
         """Stub: Task 11 runs the final review."""
