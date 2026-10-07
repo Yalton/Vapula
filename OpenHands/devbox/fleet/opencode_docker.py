@@ -215,7 +215,8 @@ async def start_opencode_worker(
     if not re.fullmatch(NAME_PATTERN, name):
         raise ValueError("invalid OpenCode worker name")
     password = secrets.token_urlsafe(32)
-    values = {"OPENCODE_SERVER_PASSWORD": password, "OPENCODE_CONFIG_CONTENT": config_content}
+    values = {"OPENCODE_SERVER_PASSWORD": password, "OPENCODE_CONFIG_CONTENT": config_content,
+              **isolation.catalog_env()}
     args = isolation._hardening_args(
         name, checkout, network=network or isolation.WORKER_NETWORK, detached=True
     ) + [

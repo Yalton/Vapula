@@ -18,7 +18,7 @@ fi
 files=("agent-fleet-scan.py" "agent-fleet-watchdog.py")
 while IFS= read -r module; do
   files+=("$module")
-done < <(git -C "$SRC" ls-files -- 'fleet/*.py' 'broker/*.py' 'messenger/*.py' | sort)
+done < <(git -C "$SRC" ls-files -- 'fleet/*.py' 'broker/*.py' 'catalog/*.py' 'messenger/*.py' | sort)
 
 # Everything the running broker executes. A deploy restarts the broker only if
 # one of these changed, because a restart drops every in-flight grant.
@@ -63,10 +63,10 @@ esac
 echo "staging to ${HOST}"
 tar -C "$SRC" -cf - "${files[@]}" | ssh "$HOST" "cat > /tmp/fleet-deploy.tar"
 
-ssh "$HOST" "sudo mkdir -p ${DEST}/fleet ${DEST}/broker ${DEST}/messenger \
+ssh "$HOST" "sudo mkdir -p ${DEST}/fleet ${DEST}/broker ${DEST}/catalog ${DEST}/messenger \
 && sudo tar -C ${DEST} -xf /tmp/fleet-deploy.tar \
 && rm -f /tmp/fleet-deploy.tar \
-&& sudo chown -R yalt:yalt ${DEST}/agent-fleet-scan.py ${DEST}/fleet ${DEST}/broker ${DEST}/messenger \
+&& sudo chown -R yalt:yalt ${DEST}/agent-fleet-scan.py ${DEST}/fleet ${DEST}/broker ${DEST}/catalog ${DEST}/messenger \
 && sudo chmod 755 ${DEST}/agent-fleet-scan.py"
 
 # Seed host-owned Beads state once.  The legacy ~/.openhands copy is retained
@@ -147,6 +147,22 @@ tar -C "$SRC" -cf - search | ssh "$HOST" "mkdir -p \$HOME/agent-fleet && tar -C 
        && echo 'search: up'; \
      else rm -f \$HOME/.config/agent-fleet/search.env; \
        echo 'search: FAILED to start; workers run without web search' >&2; fi"
+
+# The read-only Gitea catalog for the search-first skill (catalog/server.py).
+# It holds no state, so it is restarted on every deploy. catalog.env hands its
+# URL to the scanner and Messenger only once it answers, so a failed start
+# leaves workers without the catalog rather than with a dead URL.
+scp "$SRC/fleet-catalog.service" "$HOST:/tmp/fleet-catalog.service"
+ssh "$HOST" "install -m 0644 /tmp/fleet-catalog.service \$HOME/.config/systemd/user/fleet-catalog.service \
+  && rm -f /tmp/fleet-catalog.service \
+  && systemctl --user daemon-reload \
+  && systemctl --user enable fleet-catalog.service \
+  && systemctl --user restart fleet-catalog.service \
+  && for i in \$(seq 15); do curl -sf -m 2 http://172.17.0.1:8792/health >/dev/null && break; sleep 1; done; \
+  if curl -sf -m 2 http://172.17.0.1:8792/health >/dev/null; then \
+    echo FLEET_CATALOG_URL=http://172.17.0.1:8792 > \$HOME/.config/agent-fleet/catalog.env && echo 'catalog: up'; \
+  else rm -f \$HOME/.config/agent-fleet/catalog.env; \
+    echo 'catalog: FAILED to start; workers run without the Gitea catalog' >&2; fi"
 
 # The broker must be up before the scan timer can ask it for grants. enable
 # --now starts it on first install and is a no-op while it already runs.

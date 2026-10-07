@@ -18,6 +18,8 @@ Environment=FLEET_GITEA_TOKEN_FILE=%h/.config/agent-fleet/messenger-gitea-token
 EnvironmentFile=-%h/.config/agent-fleet/worker-image.env
 # Written by deploy.sh once the web search stack answers (search/compose.yml).
 EnvironmentFile=-%h/.config/agent-fleet/search.env
+# Written by deploy.sh once the read-only Gitea catalog answers (fleet-catalog.service).
+EnvironmentFile=-%h/.config/agent-fleet/catalog.env
 ExecStart=%h/agent-fleet/messenger-venv/bin/python -u -m messenger
 # No ProtectSystem=/PrivateTmp= here (vap-djn): in a user unit they imply a
 # user namespace (PrivateUsers), where setuid sudo cannot gain root, and

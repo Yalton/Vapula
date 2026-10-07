@@ -524,6 +524,19 @@ class DeployTests(unittest.TestCase):
                 self.assertIn("EnvironmentFile=-%h/.config/agent-fleet/search.env",
                               (SRC / unit).read_text())
 
+    def test_the_catalog_answers_before_its_url_is_handed_to_workers(self):
+        _, log = self.deploy()
+        start = self.index(log, "restart fleet-catalog.service")
+        self.assertLess(log[start].index("restart fleet-catalog.service"), log[start].index("/health"))
+        self.assertLess(log[start].index("/health"), log[start].index("catalog.env"))
+        self.assertLess(start, self.index(log, "enable --now agent-fleet-scan.timer"))
+        self.assertLess(start, self.index(log, "enable fleet-messenger.service"))
+        self.assertIn("'catalog/*.py'", (SRC / "deploy.sh").read_text())
+        for unit in ("fleet-messenger.service", "agent-fleet-scan.service"):
+            with self.subTest(unit):
+                self.assertIn("EnvironmentFile=-%h/.config/agent-fleet/catalog.env",
+                              (SRC / unit).read_text())
+
     def test_searxng_answers_json_and_mcp_listens_only_where_workers_reach_it(self):
         settings = (SRC / "search/settings.yml").read_text()
         self.assertIn("- json", settings)

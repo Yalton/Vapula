@@ -162,6 +162,18 @@ def _hardening_args(name: str, workspace: Path, *, network: str, detached: bool,
     ]
 
 
+# The read-only Gitea catalog (catalog/server.py) that the search-first skill
+# queries for reusable repositories. deploy.sh sets it on the controller only
+# once the service answers, so a worker never gets a URL that is down.
+CATALOG_ENV = "FLEET_CATALOG_URL"
+
+
+def catalog_env() -> dict[str, str]:
+    """The catalog URL for a worker's environment, or nothing when it is not deployed."""
+    url = os.environ.get(CATALOG_ENV, "")
+    return {CATALOG_ENV: url} if url.startswith("http://") else {}
+
+
 def skills_mount(destination: str) -> list[str]:
     """`--mount` flags exposing the shared skills checkout at *destination*.
 

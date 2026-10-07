@@ -120,6 +120,26 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('{"model": "m"}', args)
         self.assertEqual(args[args.index("OPENCODE_SERVER_PASSWORD") - 1], "--env")
 
+    async def test_the_gitea_catalog_url_reaches_the_worker(self):
+        runs = []
+
+        def command(args, _timeout, env=None):
+            if args[0] == "run":
+                runs.append((args, env))
+                raise subprocess.CalledProcessError(125, args, stderr="")
+            if args[0] == "inspect":
+                raise subprocess.CalledProcessError(1, args, stderr="No such container")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as workspace, \
+                patch.dict(os.environ, {"FLEET_CATALOG_URL": "http://172.17.0.1:8792"}), \
+                patch("fleet.opencode_docker._docker_command", side_effect=command):
+            with self.assertRaises(subprocess.CalledProcessError):
+                await start_opencode_worker(workspace, '{"model": "m"}', health_timeout=5)
+        args, env = runs[0]
+        self.assertEqual(env["FLEET_CATALOG_URL"], "http://172.17.0.1:8792")
+        self.assertEqual(args[args.index("FLEET_CATALOG_URL") - 1], "--env")
+
     async def _run_args(self, skills_dir: str) -> list[str]:
         runs = []
 
