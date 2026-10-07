@@ -1205,10 +1205,19 @@ class TrackedReposTests(unittest.TestCase):
     def test_the_messenger_org_is_never_tracked(self):
         """Repositories the messenger creates land on their own main; the
         scanner must never treat them as fleet work, whatever the token sees."""
-        listing = [{"full_name": "owner/game"}, {"full_name": "fleet/x"},
-                   {"full_name": "Fleet/y"}, {"full_name": "fleetwood/z"}]
+        listing = [{"full_name": name, "permissions": {"push": True}}
+                   for name in ("owner/game", "fleet/x", "Fleet/y", "fleetwood/z")]
         with patch.object(scan, "gitea", return_value=listing):
             self.assertEqual(scan.tracked_repos("t"), ["owner/game", "fleetwood/z"])
+
+    def test_a_repo_the_bot_can_only_read_is_never_tracked(self):
+        """Read access only lists a repo in the Gitea catalog; the scanner
+        must not file, claim or work issues there."""
+        listing = [{"full_name": "owner/game", "permissions": {"pull": True, "push": True}},
+                   {"full_name": "owner/library", "permissions": {"pull": True, "push": False}},
+                   {"full_name": "owner/unknown"}]
+        with patch.object(scan, "gitea", return_value=listing):
+            self.assertEqual(scan.tracked_repos("t"), ["owner/game"])
 
     def test_the_org_name_follows_the_environment_default(self):
         self.assertEqual(scan.MESSENGER_ORG, os.environ.get("FLEET_MESSENGER_ORG", "fleet"))
