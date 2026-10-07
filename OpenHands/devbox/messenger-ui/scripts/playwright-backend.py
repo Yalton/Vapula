@@ -193,6 +193,10 @@ store.set_state(coop, "needs-you", "the lead used all 25 runs")
 retune = store.create_team("yalt/agent-integration-lab", "Tune the matchmaking", dict(TEAM),
                            ["yalt/agent-integration-lab"])
 store.set_state(retune, "needs-you", "seeded: waiting for a new team")
+# One only refused team changes reach: no checkpoint ever wakes it, so its state never depends on engine timing.
+refused = store.create_team("yalt/agent-integration-lab", "Keep the old team", dict(TEAM),
+                            ["yalt/agent-integration-lab"])
+store.set_state(refused, "needs-you", "seeded: team changes are refused here")
 store.upsert_ticket("t-seeded", contact_tier="local", repo="yalt/agent-integration-lab",
                     title="Seeded ticket", issue=7, container="fleet-worker-seeded",
                     started_at="2026-10-01T09:00:00Z", stopped_at="2026-10-01T09:30:00Z")

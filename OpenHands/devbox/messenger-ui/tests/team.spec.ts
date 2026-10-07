@@ -60,6 +60,32 @@ test("the graph shows every piece and its dependency", async ({ page }) => {
   await expect(page.getByRole("link", { name: /Netcode · PR #7/ })).toHaveAttribute("href", "https://g/o/r/pulls/7");
 });
 
+test("piece boxes sit dark on the app's dark surface, with light text", async ({ page }) => {
+  await openJob(page);
+  // Mean RGB of each fill, painted to a canvas so any CSS color syntax (oklch, hex) compares.
+  const light = await page.getByRole("button", { name: "Netcode, merged" }).evaluate((g) => {
+    const mean = (color: string) => {
+      const paint = document.createElement("canvas").getContext("2d")!;
+      paint.fillStyle = color;
+      paint.fillRect(0, 0, 1, 1);
+      const [r, g, b] = paint.getImageData(0, 0, 1, 1).data;
+      return (r + g + b) / 3;
+    };
+    return { box: mean(getComputedStyle(g.querySelector("rect")!).fill),
+             text: mean(getComputedStyle(g.querySelector("text")!).fill) };
+  });
+  expect(light.box).toBeLessThan(96);
+  expect(light.text).toBeGreaterThan(160);
+});
+
+test("each piece graph's arrow marker has its own id", async ({ page }) => {
+  await openJob(page);
+  const ids = await page.getByRole("group", { name: "Pieces" }).evaluate((graph) => ({
+    marker: graph.querySelector("marker")!.id, edge: graph.querySelector("line")!.getAttribute("marker-end") }));
+  expect(ids.marker).not.toBe("arrow");  // a bare id would collide with any other graph or SVG on the page
+  expect(ids.edge).toBe(`url(#${ids.marker})`);
+});
+
 test("choosing a piece filters the timeline to it", async ({ page }) => {
   await openJob(page);
   const lobby = page.getByRole("button", { name: "Lobby, building" });
@@ -115,7 +141,7 @@ test("Change team saves a new team", async ({ page }) => {
 });
 
 test("Change team shows a refused field under it", async ({ page }) => {
-  await openJob(page, /Tune the matchmaking/);
+  await openJob(page, /Keep the old team/);
   await page.getByRole("button", { name: "Change team" }).click();
   await page.getByLabel("Parallel pieces").fill("99");
   await page.getByRole("button", { name: "Save team" }).click();
