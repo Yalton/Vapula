@@ -74,7 +74,7 @@ def builder_order(team, settings):
     found = []
     for position, agent_id in enumerate(team["builders"]):
         agent = settings.agent(agent_id)
-        if agent is None or agent.archived:
+        if agent is None or agent.archived or "direct" not in agent.modes:
             continue
         tier = agent.engine.provider
         found.append((fleet_settings.TIER_COST.get(tier, 9), position,

@@ -97,6 +97,16 @@ class FinalTests(TeamCase):
         self.assertIn("left the team", p2["note"])
         self.assertTrue(self.woke("builder-removed:codex:p2"))
 
+    def test_a_builder_that_stops_taking_direct_tasks_returns_its_pieces_to_the_lead(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2", builder="codex", deps=["p1"])]})
+        raw = json.loads((self.root / "fleet.json").read_text())
+        next(a for a in raw["agents"] if a["id"] == "codex")["modes"] = ["tickets"]
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.tick()
+        self.assertIn("left the team", self.store.piece(self.job, "p2")["note"])
+        self.assertTrue(self.woke("builder-removed:codex:p2"))
+
     def test_a_removed_reviewer_needs_you_and_change_team_resumes(self):
         self.tick()
         raw = json.loads((self.root / "fleet.json").read_text())

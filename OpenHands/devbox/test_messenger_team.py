@@ -58,6 +58,11 @@ class OrderTests(unittest.TestCase):
         self.assertEqual(order[0]["tier"], "local")
         self.assertEqual(order[0]["name"], "Forge")
 
+    def test_builders_that_take_no_direct_tasks_are_left_out(self):
+        settings = settings_with(codex={"modes": ["tickets"]}, claude={"archived": True})
+        order = team.builder_order({**GOOD, "builders": ["local", "codex", "claude"]}, settings)
+        self.assertEqual([b["agent"] for b in order], ["local"])
+
 
 class ReviewerTests(unittest.TestCase):
     PAIRS = (("qwen", "gpt-oss"), ("gpt-oss", "qwen"))
