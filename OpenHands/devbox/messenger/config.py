@@ -24,6 +24,9 @@ SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 SECRET = re.compile(r"^[!-~]{32,256}$")
 HOST = re.compile(r"^[a-z0-9.-]+(:[0-9]{1,5})?$")
 TOKEN_PREFIX = "vap_"
+# Defaults for the team-job caps; messenger.json's "team" object overrides them one by one.
+TEAM_LIMITS = {"pieces": 12, "lead_runs": 25, "invalid_batches": 2, "review_rounds": 2,
+               "final_rounds": 2, "budget": 200_000}
 MAX_OPEN_JOBS = 10  # a client's default cap on jobs that are not done
 
 
@@ -90,6 +93,11 @@ class Config:
     new_repo_org: str = "fleet"
     api_clients: tuple[ApiClient, ...] = ()
     public_url: str = ""  # the Messenger's own address, for links handed to API clients
+    review_models: tuple = ()
+    team_limits: tuple = ()
+
+    def limit(self, name):
+        return dict(self.team_limits).get(name, TEAM_LIMITS[name])
 
     @property
     def all_contacts(self):
@@ -217,7 +225,16 @@ def load(path: Path | None = None, *, agent_ids=None) -> Config:
     public_url = raw.get("public_url", "")
     if not isinstance(public_url, str) or public_url and urlsplit(public_url).scheme not in ("http", "https"):
         raise ConfigError("public_url must be an http(s) URL")
-    return Config(contacts, tuple(repos), stored, workers, org, clients, public_url.rstrip("/"))
+    team = raw.get("team", {})
+    if not isinstance(team, dict) or set(team) - set(TEAM_LIMITS) or any(
+            not isinstance(v, int) or isinstance(v, bool) or v < 1 for v in team.values()):
+        raise ConfigError(f"team must be an object of positive integers: {', '.join(TEAM_LIMITS)}")
+    pairs = raw.get("review_models", {})
+    if not isinstance(pairs, dict) or any(not isinstance(k, str) or not isinstance(v, str) or not k or not v
+                                          for k, v in pairs.items()):
+        raise ConfigError("review_models must map model ids to model ids")
+    return Config(contacts, tuple(repos), stored, workers, org, clients, public_url.rstrip("/"),
+                  tuple(pairs.items()), tuple(team.items()))
 
 
 def new_token() -> tuple[str, str]:

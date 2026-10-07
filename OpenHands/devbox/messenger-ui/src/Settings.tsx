@@ -1,7 +1,8 @@
 import { ChangeEvent, useEffect, useRef, useState } from "react";
 import { Archive, ArrowDown, ArrowLeft, ArrowUp, GripVertical, Plus, Trash2, Upload } from "lucide-react";
-import { AgentSettings, ApiError, api, EngineSettings, FleetLimits, FleetSettings, isAuthLost, LocalProvider, ModelsReply } from "./api";
+import { AgentSettings, ApiError, api, Contact, EngineSettings, FleetLimits, FleetSettings, isAuthLost, LocalProvider, ModelsReply, Team } from "./api";
 import { AgentAvatar } from "./AgentIdentity";
+import { defaultTeam, TeamForm } from "./TeamForm";
 
 // Copied from ENGINES in fleet/settings.py, the source of truth; keep the two in step.
 const ENGINES = [
@@ -18,13 +19,15 @@ const MODES = [{ value: "direct", label: "Direct tasks" }, { value: "tickets", l
 const AGENT_FIELDS = ["name", "handle", "engine", "engine.model", "engine.models.claude", "engine.models.codex",
   "modes", "archived"];
 const FLEET_FIELDS = ["fleet.max_direct_workers", "fleet.usage_threshold", "fleet.local_endpoint", "fleet.local_small_endpoint"];
+const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.final_reviewer", "team.max_parallel"];
+const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team" } as const;
 const CONFLICT = "settings changed elsewhere; reload and reapply";
 const AVATAR_SIZE = 256;
 const input = "mt-1 w-full rounded-xl border border-white/10 bg-[#0e1422] px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
 const label = "block text-xs font-medium text-slate-300";
 const button = "inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50";
 
-type FieldError = { field: string; message: string };
+export type FieldError = { field: string; message: string };
 
 const engineKey = (engine: EngineSettings) => `${engine.runtime}/${engine.provider}`;
 
@@ -120,17 +123,18 @@ function ModelField({ id, title, textLabel, value, listing, error, onChange }: {
   </div>;
 }
 
-function FieldMessage({ error, field, name }: { error: FieldError | null; field: string; name: string }) {
+export function FieldMessage({ error, field, name }: { error: FieldError | null; field: string; name: string }) {
   if (!error || error.field !== field) return null;
   return <p className="mt-1 text-xs text-rose-300" role="alert" data-testid={`error-${name}`}>{error.message}</p>;
 }
 
-export function Settings({ onBack, onSaved, onAuthLost }:
-  { onBack: () => void; onSaved: () => void; onAuthLost: () => void }) {
+export function Settings({ contacts, onBack, onSaved, onAuthLost }:
+  { contacts: Contact[]; onBack: () => void; onSaved: () => void; onAuthLost: () => void }) {
   const [settings, setSettings] = useState<FleetSettings | null>(null);
   const [fleet, setFleet] = useState<FleetLimits | null>(null);
   const [draft, setDraft] = useState<AgentSettings | null>(null);
-  const [tab, setTab] = useState<"agents" | "fleet">("agents");
+  const [team, setTeam] = useState<Team | null>(null);
+  const [tab, setTab] = useState<keyof typeof TABS>("agents");
   // Each local engine's own server lists its models, fetched once per page.
   const [models, setModels] = useState<Partial<Record<ModelProvider, ModelsReply>>>({});
   const [picture, setPicture] = useState("");
@@ -153,7 +157,7 @@ export function Settings({ onBack, onSaved, onAuthLost }:
 
   const load = (keep: string | null) => {
     api.settings().then((loaded) => {
-      setSettings(loaded); setFleet(loaded.fleet); setConflict(false); setError(null); setPicture("");
+      setSettings(loaded); setFleet(loaded.fleet); setTeam(loaded.team ?? null); setConflict(false); setError(null); setPicture("");
       setDraft(keep ? loaded.agents.find((a) => a.id === keep) ?? null : null);
     }).catch(fail);
   };
@@ -175,7 +179,7 @@ export function Settings({ onBack, onSaved, onAuthLost }:
 
   const accept = ({ settings: saved, warnings: warned }: { settings: FleetSettings; warnings: string[] },
                   id: string | null, message: string) => {
-    setSettings(saved); setFleet(saved.fleet); setNotice(message); setWarnings(warned);
+    setSettings(saved); setFleet(saved.fleet); setTeam(saved.team ?? null); setNotice(message); setWarnings(warned);
     setDraft(id ? saved.agents.find((a) => a.id === id) ?? null : null);
     onSaved();
   };
@@ -227,6 +231,14 @@ export function Settings({ onBack, onSaved, onAuthLost }:
       .catch(fail).finally(() => setBusy(false));
   };
 
+  const saveTeam = (chosen: Team) => {
+    if (!settings) return;
+    begin();
+    api.saveSettings({ ...settings, team: chosen })
+      .then((reply) => accept(reply, draft?.id || null, "Saved default team"))
+      .catch(fail).finally(() => setBusy(false));
+  };
+
   const deleteAgent = () => {
     if (!draft || !window.confirm(`Delete ${draft.name}? This cannot be undone.`)) return;
     const name = draft.name;
@@ -263,8 +275,10 @@ export function Settings({ onBack, onSaved, onAuthLost }:
 
   const index = !draft ? -1 : draft.id === "" ? settings.agents.length : settings.agents.findIndex((a) => a.id === draft.id);
   const at = (name: string) => `agents.${index}.${name}`;
-  const rendered = tab === "fleet" ? FLEET_FIELDS : draft ? [...AGENT_FIELDS.map(at), "avatar"] : [];
-  const placed = error !== null && rendered.includes(error.field);
+  const rendered = tab === "fleet" ? FLEET_FIELDS : tab === "team" ? TEAM_FIELDS : draft ? [...AGENT_FIELDS.map(at), "avatar"] : [];
+  // A file from before the team has none until its first save; start from the server's default.
+  const shownTeam = team ?? defaultTeam(contacts, fleet.max_direct_workers);
+  const placed = error !== null && (rendered.includes(error.field) || (tab === "team" && error.field.startsWith("team.builders.")));
   const update = (change: Partial<AgentSettings>) => { if (draft) setDraft({ ...draft, ...change }); };
   const toggleMode = (mode: string, on: boolean) => {
     if (draft) update({ modes: MODES.map((m) => m.value).filter((m) => (m === mode ? on : draft.modes.includes(m))) });
@@ -288,10 +302,10 @@ export function Settings({ onBack, onSaved, onAuthLost }:
       <button onClick={onBack} aria-label="Back to conversations" className="rounded-lg p-2 text-slate-400 hover:bg-white/5"><ArrowLeft size={19} /></button>
       <h1 className="text-lg font-semibold tracking-tight text-white">Fleet settings</h1>
       <div role="tablist" aria-label="Settings sections" className="ml-auto flex gap-1 rounded-xl bg-white/5 p-1">
-        {(["agents", "fleet"] as const).map((name) =>
+        {(Object.keys(TABS) as (keyof typeof TABS)[]).map((name) =>
           <button key={name} role="tab" aria-selected={tab === name} onClick={() => { setTab(name); setError(null); setNotice(""); setWarnings([]); }}
             className={`rounded-lg px-3 py-1.5 text-xs font-medium ${tab === name ? "bg-violet-400 text-slate-950" : "text-slate-300 hover:bg-white/5"}`}>
-            {name === "agents" ? "Agents" : "Fleet"}</button>)}
+            {TABS[name]}</button>)}
       </div>
     </header>
     {conflict && <div role="alert" className="flex items-center gap-3 border-b border-amber-300/20 bg-amber-300/10 px-5 py-3 text-sm text-amber-200">
@@ -388,7 +402,12 @@ export function Settings({ onBack, onSaved, onAuthLost }:
           {draft.id && <button onClick={deleteAgent} disabled={busy} className={`${button} text-rose-200`}><Trash2 size={14} />Delete</button>}
         </div>
       </section> : <p className="text-sm text-slate-400">Choose an agent to edit it, or add one.</p>}
-    </div> : <section aria-label="Fleet limits" className="max-w-xl space-y-4 p-5">
+    </div> : tab === "team" ? <section aria-label="Default team" className="max-w-xl space-y-4 p-5">
+      <p className="text-sm text-slate-400">New team jobs start with this team; each job can change its own.</p>
+      <TeamForm agents={contacts} value={shownTeam} onChange={setTeam} error={error} />
+      <button onClick={() => saveTeam(shownTeam)} disabled={busy}
+        className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save default team</button>
+    </section> : <section aria-label="Fleet limits" className="max-w-xl space-y-4 p-5">
       <div>
         <label htmlFor="fleet-workers" className={label}>Direct worker limit</label>
         <input id="fleet-workers" type="number" min={1} max={16} className={input} value={fleet.max_direct_workers}

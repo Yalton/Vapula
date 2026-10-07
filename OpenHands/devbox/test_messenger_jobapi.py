@@ -19,6 +19,7 @@ from fleet import broker_client
 from messenger import apitoken, config, jobs, server
 from messenger.config import ApiClient, Config, Contact
 from messenger.store import JobLimit, Store
+from settings_fixture import SAMPLE, write_settings
 
 TOKEN, OTHER_TOKEN = "vap_test-token-one", "vap_test-token-two"
 
@@ -329,6 +330,87 @@ class JobApiTests(unittest.TestCase):
                 self.store.set_state(third["id"], "merged")
         self.store.set_state(first["id"], "queued", "follow-up requested")  # a follow-up reopens it
         self.assertEqual(self.submit()[0], 429)
+
+    def team_settings(self):
+        """Team jobs read the default team and its agents from fleet settings."""
+        self.app.settings_path = Path(self.dir.name) / "fleet.json"
+        write_settings(self.app.settings_path)
+
+    def submit_team(self, token=TOKEN, **body):
+        body = {"kind": "team", "instruction": "add co-op", "repos": ["yalt/lab", "yalt/kit"], **body}
+        return self.call("POST", "/api/v1/jobs", body, token=token)
+
+    def test_a_client_submits_a_team_job(self):
+        self.team_settings()
+        status, job, _ = self.submit_team(client_ref="t-1", callback_url="https://ancilla.lan/hook")
+        self.assertEqual(status, 201)
+        self.assertTrue(self.wake.is_set())
+        row = self.store.thread(job["id"])
+        self.assertEqual((row["kind"], row["repo"], row["api_client"], row["client_ref"], row["callback_url"]),
+                         ("team", "yalt/lab", "ancilla", "t-1", "https://ancilla.lan/hook"))
+        self.assertEqual((job["repos"], job["team"]), (["yalt/lab", "yalt/kit"], SAMPLE["team"]))
+        self.assertEqual((job["state"], job["done"]), ("queued", False))
+        self.assertEqual(self.call("GET", f"/api/v1/jobs/{job['id']}")[:2], (200, job))
+        self.assertEqual(self.submit_team(client_ref="t-1")[:2], (200, job))  # a resend is not a new job
+        status, _, _ = self.call("POST", f"/api/v1/jobs/{job['id']}/messages", {"text": "also docs"})
+        self.assertEqual(status, 202)
+        self.engine.post_message.assert_called_once_with(job["id"], "also docs")
+        self.assertEqual(self.call("GET", f"/api/v1/jobs/{job['id']}", token=OTHER_TOKEN)[0], 404)
+        self.assertNotIn("repos", self.submit()[1])  # a direct job's body is unchanged
+
+    def test_a_team_job_is_checked_and_scoped(self):
+        self.team_settings()
+        cases = [({"repos": ["elsewhere/x"]}, "repos"), ({"repos": []}, "repos"), ({"instruction": ""}, "instruction"),
+                 ({"team": dict(SAMPLE["team"], lead="ghost")}, "team.lead")]
+        for body, field in cases:
+            with self.subTest(field=field, body=body):
+                status, got, _ = self.submit_team(**body)
+                self.assertEqual((status, got.get("field")), (400, field))
+        self.assertNotIn("elsewhere/x", self.writable)  # the client's scope is checked before Gitea
+        status, _, _ = self.submit_team(client_ref=7)
+        self.assertEqual(status, 400)
+        self.assertEqual(self.store.team_threads(), [])
+
+    def test_a_team_job_uses_only_the_clients_agents(self):
+        self.team_settings()
+        local = {"lead": "local", "builders": ["local"], "piece_reviewer": "local", "final_reviewer": "local",
+                 "max_parallel": 1}
+        cases = [(dict(local, lead="frontier"), "team.lead"), (dict(local, builders=["local", "codex"]), "team.builders"),
+                 (dict(local, piece_reviewer="claude"), "team.piece_reviewer"),
+                 (dict(local, final_reviewer="frontier"), "team.final_reviewer"),
+                 (None, "team.lead")]  # the default team's lead is frontier
+        for chosen, field in cases:
+            with self.subTest(field=field, team=chosen):
+                status, got, _ = self.submit_team(token=OTHER_TOKEN, team=chosen)
+                self.assertEqual((status, got.get("field")), (400, field))
+        self.assertEqual(self.store.team_threads(), [])
+        status, job, _ = self.submit_team(token=OTHER_TOKEN, team=local)
+        self.assertEqual((status, job["team"]), (201, local))
+
+    def test_a_team_job_waiting_on_its_owner_is_done_for_now(self):
+        self.team_settings()
+        _, job, _ = self.submit_team()
+        self.store.set_state(job["id"], "needs-you", "the lead is archived")
+        _, got, _ = self.call("GET", f"/api/v1/jobs/{job['id']}")
+        self.assertEqual((got["done"], got["outcome"]), (True, "needs-you"))
+
+    def test_team_jobs_count_against_max_open_jobs(self):
+        self.team_settings()
+        self.cfg = Config(self.cfg.contacts, (), "x:y", 2,
+                          api_clients=(client(max_open_jobs=2, contacts=("local", "frontier")),
+                                       client("other", OTHER_TOKEN)))
+        self.app.cfg = self.cfg
+        _, first, _ = self.submit_team(client_ref="a")
+        self.assertEqual(self.submit(client_ref="b")[0], 201)
+        self.wake.clear()
+        for submit in (self.submit_team, self.submit):
+            status, body, headers = submit(client_ref="c")
+            self.assertEqual(status, 429)
+            self.assertIn("max_open_jobs 2", body["error"])
+            self.assertEqual(headers["Retry-After"], "60")
+        self.assertFalse(self.wake.is_set())
+        self.store.set_state(first["id"], "needs-you", "waiting")
+        self.assertEqual(self.submit_team(client_ref="c")[0], 201)
 
     def test_scopes_are_enforced_before_the_gitea_write_check(self):
         cases = [({"contact": "codex"}, 404), ({"contact": "claude", "repo": "elsewhere/x"}, 403),

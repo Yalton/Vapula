@@ -32,11 +32,68 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(settings.agent("local").engine.model, "nemotron-lightning:128k")
         self.assertIsNone(settings.agent("nobody"))
 
+    def test_team_round_trips_and_is_required(self):
+        raw = sample()
+        self.assertEqual(fleet_settings.validate(raw).to_json()["team"], raw["team"])
+        del raw["team"]
+        self.assertEqual(field_of(raw), "")
+
+    def test_default_team_puts_frontier_in_charge_and_local_agents_to_work(self):
+        agents = [
+            {"id": "forge", "engine": {"runtime": "opencode", "provider": "local", "model": "qwen"},
+             "modes": ["direct"], "archived": False},
+            {"id": "pip", "engine": {"runtime": "opencode", "provider": "local-small", "model": "nemo"},
+             "modes": ["direct", "tickets"], "archived": False},
+            {"id": "vector", "engine": {"runtime": "opencode", "provider": "local", "model": "gpt-oss"},
+             "modes": ["direct"], "archived": False},
+            {"id": "nova", "engine": {"runtime": "auto", "provider": "frontier",
+                                      "models": {"claude": "c", "codex": "x"}},
+             "modes": ["direct"], "archived": False},
+            {"id": "old", "engine": {"runtime": "opencode", "provider": "local", "model": "qwen"},
+             "modes": ["direct"], "archived": True},
+        ]
+        self.assertEqual(fleet_settings.default_team(agents, 2),
+                         {"lead": "nova", "builders": ["forge", "pip", "vector"],
+                          "piece_reviewer": "pip", "final_reviewer": "nova", "max_parallel": 2})
+
+    def test_default_team_without_frontier_or_local_agents_uses_the_first_direct_agent(self):
+        agents = [{"id": "clio", "engine": {"runtime": "claude-code", "provider": "claude", "model": "m"},
+                   "modes": ["direct"], "archived": False}]
+        self.assertEqual(fleet_settings.default_team(agents, 4),
+                         {"lead": "clio", "builders": ["clio"], "piece_reviewer": "clio",
+                          "final_reviewer": "clio", "max_parallel": 3})
+
+    def test_scrub_team_replaces_a_deleted_agent(self):
+        raw = sample()
+        team = {"lead": "frontier", "builders": ["local", "codex"], "piece_reviewer": "codex",
+                "final_reviewer": "frontier", "max_parallel": 3}
+        left = [a for a in raw["agents"] if a["id"] != "codex"]
+        scrubbed = fleet_settings.scrub_team(team, "codex", left, 2)
+        self.assertEqual(scrubbed["builders"], ["local"])
+        self.assertEqual(scrubbed["piece_reviewer"], fleet_settings.default_team(left, 2)["piece_reviewer"])
+        self.assertEqual(scrubbed["lead"], "frontier")
+
+    def test_no_agents_have_no_default_team(self):
+        with self.assertRaises(fleet_settings.SettingsError) as caught:
+            fleet_settings.default_team([], 2)
+        self.assertEqual(caught.exception.field, "agents")
+        team = {"lead": "a", "builders": ["a"], "piece_reviewer": "a", "final_reviewer": "a", "max_parallel": 1}
+        self.assertEqual(fleet_settings.scrub_team(team, "a", [], 2), team)
+
     def test_every_bad_field_is_named(self):
         cases = [
             (lambda r: r.update(extra=1), ""),
             (lambda r: r.pop("fleet"), ""),
             (lambda r: r.update(version=-1), "version"),
+            (lambda r: r["team"].update(lead="nobody"), "team.lead"),
+            (lambda r: r["team"].update(builders=[]), "team.builders"),
+            (lambda r: r["team"].update(builders=["local", "local"]), "team.builders"),
+            (lambda r: r["team"].update(builders=["local"] * 9), "team.builders"),
+            (lambda r: r["team"].update(builders=["local", "ghost"]), "team.builders.1"),
+            (lambda r: r["team"].update(piece_reviewer=7), "team.piece_reviewer"),
+            (lambda r: r["team"].update(max_parallel=0), "team.max_parallel"),
+            (lambda r: r["team"].update(max_parallel=9), "team.max_parallel"),
+            (lambda r: r["team"].update(extra=1), "team"),
             (lambda r: r.update(agents=[]), "agents"),
             (lambda r: r["agents"][0].update(id="Local"), "agents.0.id"),
             (lambda r: r["agents"][1].update(id="local"), "agents.1.id"),
@@ -536,6 +593,14 @@ class UpgradeTests(FileCase):
         self.path.write_text(json.dumps(raw))
         fleet_settings.last_good_path(self.path).write_text(json.dumps(raw))
         return raw
+
+    def test_a_file_without_a_team_gains_the_default_team(self):
+        raw = sample()
+        del raw["team"]
+        self.path.write_text(json.dumps(raw))
+        settings = fleet_settings.load(self.path)
+        self.assertEqual(settings.team.to_json(),
+                         fleet_settings.default_team(raw["agents"], raw["fleet"]["max_direct_workers"]))
 
     def test_the_old_endpoint_becomes_the_small_one_and_the_new_server_the_local_one(self):
         self.write_old()

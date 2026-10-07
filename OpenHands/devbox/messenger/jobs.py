@@ -1,6 +1,6 @@
-"""The job API's view of a direct thread, shared by the HTTP routes and callbacks.
+"""The job API's view of a job thread, shared by the HTTP routes and callbacks.
 
-A job is an ordinary direct thread that an API client created; this is the
+A job is an ordinary direct or team thread that an API client created; this is the
 only projection of it a client ever sees. Attempt details, messages and the
 callback URL stay private.
 """
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from urllib.parse import quote
 
-from messenger.store import FINAL
+from messenger.store import JOB_DONE, Store
 
 CLIENT_REF_LIMIT = 200
 CALLBACK_URL_LIMIT = 2048
@@ -37,13 +37,14 @@ def view(row, *, gitea_url="", public_url=""):
     """The job body: GET /api/v1/jobs/{id} and the callback's "job".
 
     done: no further progress without help. A merged or failed job is over; a
-    stalled one waits for a message or a retry and becomes not-done again if
-    it gets one. held: queued and waiting for room (usage gate, worker limit).
+    stalled one (needs-you for a team job) waits for a message or a retry and
+    becomes not-done again if it gets one. held: queued and waiting for room
+    (usage gate, worker limit). repos and team: a team job's only.
     pr_number/pr_url: the current series' PR, null again once a follow-up
     starts; prs: every PR the job has opened, from row["prs"] (Store.pulls).
     """
     state, repo = row["state"], row.get("repo") or ""
-    return {
+    body = {
         "id": row["id"],
         "state": state,
         "reason": row.get("reason") or "",
@@ -57,7 +58,10 @@ def view(row, *, gitea_url="", public_url=""):
         "client_ref": row.get("client_ref") or None,
         "created_at": row.get("created_at"),
         "updated_at": row.get("updated_at"),
-        "done": state in FINAL,
-        "outcome": state if state in FINAL else None,
+        "done": state in JOB_DONE,
+        "outcome": state if state in JOB_DONE else None,
         "url": thread_link(public_url, row),
     }
+    if row.get("kind") == "team":
+        body.update(repos=Store.repos(row), team=Store.team(row))
+    return body

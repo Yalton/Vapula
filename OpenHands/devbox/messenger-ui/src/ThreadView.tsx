@@ -5,20 +5,24 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, stream, Thread } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
-import { latestSnapshots, nestChildren, toolSummary } from "./timeline";
+import { PieceGraph } from "./PieceGraph";
+import { ChangeTeam, stateLabel } from "./TeamJobs";
+import { type Actor, eventActor, latestSnapshots, nestChildren, toolSummary } from "./timeline";
 import { clockTime, duration, fullTime, when } from "./time";
 
 
 type Entry =
-  | { kind: "event"; at: number; event: CachedEvent["event"]; series: number; bead_seq: number; origin?: CachedEvent["origin"]; index: number; sectionStart?: boolean }
+  | { kind: "event"; at: number; event: CachedEvent["event"]; series: number; bead_seq: number; origin?: CachedEvent["origin"]; index: number; actor: Actor | null; sectionStart?: boolean }
   | { kind: "message"; at: number; message: OwnerMessage; key: number };
 type EventEntry = Extract<Entry, { kind: "event" }>;
 type DisplayEntry = Entry
-  | { kind: "activity"; events: EventEntry[]; series: number; bead_seq: number; sectionStart?: boolean }
-  | { kind: "tokens"; events: EventEntry[]; series: number; bead_seq: number; sectionStart?: boolean };
+  | { kind: "activity"; events: EventEntry[]; series: number; bead_seq: number; actor: Actor | null; sectionStart?: boolean }
+  | { kind: "tokens"; events: EventEntry[]; series: number; bead_seq: number; actor: Actor | null; sectionStart?: boolean };
 
 const benignFallback = /^Warning: Falling back from WebSockets to HTTPS transport\. unexpected status 403 Forbidden: protocol upgrade not allowed, url: wss?:\/\/[^\s]+\/v1\/responses\s*/;
 const openCodeTypes = new Set(["token", "tool_call", "step_start", "step_finish", "error", "compaction", "execution_complete"]);
+/** A team lead's message to the owner (SAY_TYPE in messenger/team_engine.py). */
+const SAY = "fleet.say";
 
 /** Keep the stored event intact; omit a known broker transport notice from the UI. */
 function displayEvent(event: CachedEvent["event"]): CachedEvent["event"] {
@@ -30,9 +34,10 @@ function displayEvent(event: CachedEvent["event"]): CachedEvent["event"] {
   return message === details.message ? event : { ...event, action: { ...details, message } };
 }
 
-/** Agent events and the owner's messages in one timeline, ordered by time. */
-function timeline(visible: CachedEvent[], messages: OwnerMessage[]): Entry[] {
-  const entries: Entry[] = visible.map(({ event, series, bead_seq, origin }, index) => ({ kind: "event", at: when(event.timestamp), event, series, bead_seq, origin, index }));
+/** Agent events and the owner's messages in one timeline, ordered by time; a team job's events carry who wrote them. */
+function timeline(visible: CachedEvent[], messages: OwnerMessage[], thread: Thread | null): Entry[] {
+  const entries: Entry[] = visible.map(({ event, series, bead_seq, origin, role, piece_id }, index) => ({ kind: "event", at: when(event.timestamp), event, series, bead_seq, origin, index,
+    actor: eventActor(role, piece_id, thread?.team, thread?.pieces, thread?.reviews) }));
   messages.forEach((message, key) => entries.push({ kind: "message", at: when(message.created_at), message, key }));
   // Stable: anything without a usable time keeps its place relative to its own kind.
   let previousSection: string | undefined;
@@ -56,6 +61,7 @@ function contentText(value: unknown): string {
 }
 
 function agentText(event: CachedEvent["event"]): string {
+  if (event.type === SAY) return contentText(event.text);
   if (event.type === "error") return `Error: ${contentText(event.error) || "Unknown agent error"}`;
   if (event.kind === "AgentErrorEvent") return `Error: ${contentText(event.error) || "Unknown agent error"}`;
   if (event.kind === "MessageEvent") {
@@ -90,6 +96,8 @@ function activityLabel(event: CachedEvent["event"]): string {
   return String(event.type ?? event.kind ?? "Update").replaceAll("_", " ");
 }
 
+const sameActor = (a: Actor | null, b: Actor | null) => a?.label === b?.label && a?.agent === b?.agent;
+
 function groupEntries(entries: Entry[]): DisplayEntry[] {
   const grouped: DisplayEntry[] = [];
   for (const entry of entries) {
@@ -97,10 +105,10 @@ function groupEntries(entries: Entry[]): DisplayEntry[] {
     const kind = entry.event.type === "token" ? "tokens" : "activity";
     const previous = grouped[grouped.length - 1];
     if (previous && (previous.kind === "activity" || previous.kind === "tokens") && previous.kind === kind
-      && previous.series === entry.series && previous.bead_seq === entry.bead_seq && !entry.sectionStart) {
+      && previous.series === entry.series && previous.bead_seq === entry.bead_seq && !entry.sectionStart && sameActor(previous.actor, entry.actor)) {
       previous.events.push(entry);
-    } else if (kind === "tokens") grouped.push({ kind: "tokens", events: [entry], series: entry.series, bead_seq: entry.bead_seq, sectionStart: entry.sectionStart });
-    else grouped.push({ kind: "activity", events: [entry], series: entry.series, bead_seq: entry.bead_seq, sectionStart: entry.sectionStart });
+    } else if (kind === "tokens") grouped.push({ kind: "tokens", events: [entry], series: entry.series, bead_seq: entry.bead_seq, actor: entry.actor, sectionStart: entry.sectionStart });
+    else grouped.push({ kind: "activity", events: [entry], series: entry.series, bead_seq: entry.bead_seq, actor: entry.actor, sectionStart: entry.sectionStart });
   }
   return grouped;
 }
@@ -152,12 +160,12 @@ function ChildActivity({ events }: { events: { event: CachedEvent["event"] }[] }
   </details>;
 }
 
-function ActivityBlock({ events, all, visibleLength, subagents }: { events: EventEntry[]; all: CachedEvent["event"][]; visibleLength: number; subagents: Map<string, { event: CachedEvent["event"] }[]> }) {
+function ActivityBlock({ events, all, visibleLength, subagents, actor }: { events: EventEntry[]; all: CachedEvent["event"][]; visibleLength: number; subagents: Map<string, { event: CachedEvent["event"] }[]>; actor: Actor | null }) {
   const [open, setOpen] = useState(false);
   return <details className="activity-group group rounded-xl border border-white/8 bg-white/[.025] text-xs text-slate-400"
     onToggle={(event) => setOpen(event.currentTarget.open)}>
     <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5"><ChevronDown size={15} className="transition group-open:rotate-180" />
-      <span>Agent activity · {events.length} update{events.length === 1 ? "" : "s"}</span><span className="ml-auto truncate text-slate-500 max-sm:hidden">{toolSummary(events.map((item) => item.event)) || activityLabel(events[0].event)}</span>
+      <span>{actor?.label ?? "Agent"} activity · {events.length} update{events.length === 1 ? "" : "s"}</span><span className="ml-auto truncate text-slate-500 max-sm:hidden">{toolSummary(events.map((item) => item.event)) || activityLabel(events[0].event)}</span>
       <Stamp at={events[0].at} className="text-slate-500 max-sm:ml-auto" /></summary>
     {open && <div className="space-y-3 border-t border-white/8 px-4 py-3">{events.map((item) => {
       const nested = item.event.type === "tool_call" && item.event.callId ? subagents.get(String(item.event.callId)) : undefined;
@@ -204,6 +212,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState("");
   const [disconnected, setDisconnected] = useState(false);
+  // A team job's piece the timeline is narrowed to.
+  const [piece, setPiece] = useState<string | null>(null);
 
   useEffect(() => {
     let closed = false, close = () => {};
@@ -247,13 +257,16 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
   const all = useMemo(() => displayEvents.map((e) => e.event), [displayEvents]);
   const { top: shown, children: subagents } = useMemo(() => nestChildren(latestSnapshots(displayEvents)), [displayEvents]);
   const visible = useMemo(() => {
-    return shown.filter(({ event, origin }) => {
+    return shown.filter(({ event, origin, piece_id }) => {
+      if (piece !== null && piece_id !== piece) return false;
       // The owner's message already has its own bubble; its echo would show it twice.
       if (origin === "owner" && isUserMessage(event)) return false;
-      return event.kind === "AgentErrorEvent" || openCodeTypes.has(String(event.type ?? "")) || shouldRenderEvent(event as never);
+      return event.kind === "AgentErrorEvent" || event.type === SAY || openCodeTypes.has(String(event.type ?? "")) || shouldRenderEvent(event as never);
     });
-  }, [shown]);
-  const entries = useMemo(() => timeline(visible, thread?.messages ?? []), [visible, thread?.messages]);
+  }, [shown, piece]);
+  // The owner's messages belong to no piece.
+  const entries = useMemo(() => timeline(visible, piece === null ? thread?.messages ?? [] : [], thread),
+    [visible, piece, thread?.messages, thread?.team, thread?.pieces]);
   const grouped = useMemo(() => groupEntries(entries), [entries]);
   const spans = useMemo(() => sectionSpans(entries), [entries]);
 
@@ -297,26 +310,34 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
   // The thread's own agent from the settings, so a bare id never loses the persona name or picture.
   const agent = contacts.find((c) => c.id === thread.contact) ?? thread.contact ?? "agent";
   const identity = agentIdentity(agent);
+  const contactOf = (id: string) => contacts.find((c) => c.id === id) ?? id;
   return (
     <main className="flex h-full min-h-0 flex-col bg-[#0c1221]">
       <header className="flex min-h-20 items-center gap-3 border-b border-white/8 bg-[#111827] px-5">
         <button onClick={onBack} aria-label="Back to conversations" className="mr-1 hidden rounded-lg p-2 text-slate-400 hover:bg-white/5 max-sm:block"><ArrowLeft size={19} /></button>
         <AgentAvatar contact={agent} size={42} />
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2"><span className="truncate text-sm font-semibold text-white">{identity.name}</span>
-            <span className={`state-pill state-${thread.state}`} data-testid="state">{thread.state.replaceAll("_", " ")}</span></div>
+          <div className="flex items-center gap-2">{thread.kind === "team"
+            // A team job has no one agent; its request names it.
+            ? <h1 className="truncate text-sm font-semibold text-white">{(thread.instruction ?? "").split("\n")[0]}</h1>
+            : <span className="truncate text-sm font-semibold text-white">{identity.name}</span>}
+            <span className={`state-pill state-${thread.state}`} data-testid="state">{stateLabel(thread.state)}</span></div>
           <div className="mt-1 truncate text-xs text-slate-400">{thread.repo || "New repository"}{thread.repo_created && thread.repo ? " · new" : ""}
             {thread.model ? <span data-testid="thread-model"> · {thread.model}</span> : null}
             {!Number.isNaN(when(thread.created_at)) && <span data-testid="thread-started" title={fullTime(when(thread.created_at))}> · started {clockTime(when(thread.created_at))}</span>}</div>
+          {thread.kind === "team" && thread.team && <TeamChips thread={thread} team={thread.team} name={(id) => agentIdentity(contactOf(id)).name} />}
         </div>
+        {thread.kind === "team" && <ChangeTeam thread={thread} contacts={contacts} onAuthLost={onAuthLost}
+          onSaved={(saved) => setThread((prev) => ({ ...prev, ...saved }))} />}
         {thread.pr_url && <a className="inline-flex items-center gap-1 rounded-xl border border-white/10 px-3 py-2 text-xs text-violet-200 hover:bg-white/5" href={thread.pr_url} target="_blank" rel="noreferrer">PR #{thread.pr_number}<ExternalLink size={13} /></a>}
-        {thread.state === "stalled" && <button onClick={retry} disabled={retrying} aria-label="Retry" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{retrying ? "Retrying…" : "Retry"}</span></button>}
+        {(thread.state === "stalled" || thread.state === "needs-you") && <button onClick={retry} disabled={retrying} aria-label="Retry" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{retrying ? "Retrying…" : "Retry"}</span></button>}
       </header>
       {thread.live_usage && LIVE_STATES.includes(thread.state) && <LiveUsageBar usage={thread.live_usage} />}
       {loadError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{loadError}</div>}
       {disconnected && <div className="px-5 py-2 text-sm text-amber-300">Disconnected · reconnecting</div>}
       {retryError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{retryError}</div>}
       {thread.reason && <div data-testid="thread-reason" className="border-b border-amber-400/15 bg-amber-400/8 px-5 py-2 text-sm text-amber-200">{thread.reason}</div>}
+      {thread.pieces && <PieceGraph pieces={thread.pieces} selected={piece} onSelect={setPiece} />}
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-6 sm:px-7">
         <div className="mx-auto max-w-4xl space-y-5">
         {thread.instruction && <section className="rounded-2xl border border-violet-300/15 bg-violet-300/8 p-5">
@@ -356,7 +377,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
               <div className="whitespace-pre-wrap">{entry.message.text}</div>
               <div className="mt-1 text-right text-[11px] text-slate-400"><Stamp at={entry.at} />
                 {!entry.message.delivered && <span className="ml-2 rounded bg-amber-400/15 px-1.5 py-0.5 text-amber-200">queued</span>}</div>
-            </div> : entry.kind === "activity" ? <ActivityBlock events={entry.events} all={all} visibleLength={visible.length} subagents={subagents} /> : entry.kind === "event" && isUserMessage(entry.event) && entry.origin === "controller" ?
+            </div> : entry.kind === "activity" ? <ActivityBlock events={entry.events} all={all} visibleLength={visible.length} subagents={subagents} actor={entry.actor} /> : entry.kind === "event" && isUserMessage(entry.event) && entry.origin === "controller" ?
               <details data-testid="controller-prompt" className="group rounded-xl border border-white/8 bg-white/[.025] text-xs text-slate-400">
                 <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5"><ChevronDown size={15} className="transition group-open:rotate-180" />Instructions sent to agent</summary>
                 <div className="border-t border-white/8 px-4 py-3 text-sm text-slate-300"><EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} /></div>
@@ -364,9 +385,10 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
               <div data-testid="owner-event" className="ml-auto w-fit max-w-[85%] rounded-2xl rounded-tr-sm bg-violet-400/16 px-4 py-3 text-sm leading-6 text-slate-100 ring-1 ring-violet-300/15">
                 <div className="mb-1 text-xs font-semibold text-violet-200">You</div>
                 <EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />
-              </div> : <div className="flex items-start gap-3"><AgentAvatar contact={agent} size={32} />
+              </div> : <div className="flex items-start gap-3"><AgentAvatar contact={entry.actor ? contactOf(entry.actor.agent) : agent} size={32} />
               <div className={`min-w-0 max-w-[88%] rounded-2xl rounded-tl-sm border px-4 py-3 text-sm leading-6 text-slate-100 ${entry.kind === "event" && (entry.event.kind === "AgentErrorEvent" || entry.event.type === "error") ? "border-rose-300/25 bg-rose-300/10" : "border-white/8 bg-[#1b2436]"}`}>
-                <div className="mb-1 flex items-baseline gap-2 text-xs"><span className="font-semibold text-violet-200">{identity.name}</span>
+                <div className="mb-1 flex items-baseline gap-2 text-xs"><span className="font-semibold text-violet-200">{entry.actor ? agentIdentity(contactOf(entry.actor.agent)).name : identity.name}</span>
+                  {entry.actor && <span data-testid="event-role" className="rounded-md bg-white/8 px-1.5 py-0.5 text-[11px] text-slate-300">{entry.actor.label}</span>}
                   <Stamp at={entry.kind === "tokens" ? entry.events[0].at : entry.at} className="text-[11px] text-slate-500" /></div>
                 {entry.kind === "tokens" ? <div data-testid="opencode-token" className="whitespace-pre-wrap">{entry.events.map((item) => contentText(item.event.content)).join("\n\n")}</div> :
                   agentText(entry.event) ? <div className="chat-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{agentText(entry.event)}</ReactMarkdown></div> :
@@ -394,6 +416,21 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
       )}
     </main>
   );
+}
+
+/** Who is on a team job, how many pieces run at once, its repositories and the pieces' pull requests. */
+function TeamChips({ thread, team, name }: { thread: Thread; team: NonNullable<Thread["team"]>; name: (id: string) => string }) {
+  const chip = "rounded-md bg-white/8 px-1.5 py-0.5";
+  const prs = (thread.pieces ?? []).filter((p) => p.pr_url);
+  return <div data-testid="team-chips" className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-300">
+    <span className={chip}>Lead {name(team.lead)}</span>
+    <span className={chip} title={team.builders.map(name).join(", ")}>Builders {team.builders.length}</span>
+    <span className={chip} title="Piece reviewer / final reviewer">Reviewers {name(team.piece_reviewer)}/{name(team.final_reviewer)}</span>
+    <span className={chip}>{team.max_parallel} at a time</span>
+    {(thread.repos ?? []).map((repo) => <span key={repo} className={`${chip} font-mono text-slate-400`}>{repo}</span>)}
+    {prs.map((p) => <a key={p.id} href={p.pr_url} target="_blank" rel="noreferrer"
+      className="inline-flex items-center gap-1 text-violet-200 hover:text-white">{p.title} · PR #{p.pr_number}<ExternalLink size={11} aria-hidden="true" /></a>)}
+  </div>;
 }
 
 /** The bead whose work publishing is checking, when the thread is planned into beads. */

@@ -1,0 +1,253 @@
+import contextlib
+import dataclasses
+import io
+import json
+import subprocess
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from fleet import recovery
+from messenger import agents, engine, lead
+from messenger.config import ApiClient
+from team_fixture import SETTINGS, TEAM, TeamCase, piece
+
+
+class StartTests(TeamCase):
+    def test_a_new_job_starts_its_lead_read_only_with_every_repository(self):
+        self.tick()
+        job = self.thread()
+        self.assertEqual((job["state"], job["lead_runs"]), ("leading", 1))
+        attempt = self.live("lead")
+        args, kwargs = self.launch.call_args
+        self.assertEqual(args[2], "claude")
+        self.assertEqual((kwargs["read_only"], kwargs["writable"]), (True, (".fleet-lead.json",)))
+        self.assertLessEqual(kwargs["settings"]["broker_budget"], 200_000)
+        state = json.loads((Path(attempt["workspace"]) / lead.STATE_FILE).read_text())
+        self.assertEqual(state["request"], "Add co-op mode")
+        self.assertTrue(self.woke("start"))
+        self.assertEqual([b["agent"] for b in state["builders"]], ["local", "codex"])
+        self.assertTrue((Path(attempt["workspace"]) / ".fleet-repos" / "o__kit" / ".git").is_dir())
+        self.assertEqual(set(json.loads(job["bases_json"])), {"o/r", "o/kit"})
+
+    def test_a_team_with_an_archived_lead_needs_you_before_anything_starts(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        next(a for a in raw["agents"] if a["id"] == "frontier")["archived"] = True
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.tick()
+        job = self.thread()
+        self.assertEqual(job["state"], "needs-you")
+        self.assertIn("archived", job["reason"])
+        self.assertIsNone(self.live("lead"))
+
+    def test_an_archived_lead_stays_needs_you_across_ticks(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        next(a for a in raw["agents"] if a["id"] == "frontier")["archived"] = True
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.eng.team.tick()
+        version = self.thread()["version"]
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.eng.team.tick()
+        self.eng.team.tick()
+        self.assertEqual((self.thread()["state"], self.thread()["version"]), ("needs-you", version))
+
+    def test_a_lead_that_cannot_start_keeps_its_checkpoints_and_run(self):
+        real = agents.LiveConfig.engine_for
+        calls = []
+
+        def flaky(cfg, contact_id, provider):
+            calls.append(contact_id)
+            if len(calls) == 1:
+                raise RuntimeError("settings unreadable")
+            return real(cfg, contact_id, provider)
+
+        with patch.object(agents.LiveConfig, "engine_for", flaky):
+            self.tick()
+            job = self.thread()
+            self.assertEqual((self.store.checkpoints(self.job), job["lead_runs"]), (["start"], 0))
+            self.assertIn("could not start", job["reason"])
+            self.assertEqual(self.store.attempts(self.job), [])
+            self.tick()
+        self.assertIsNotNone(self.live("lead"))
+        self.assertEqual(self.thread()["lead_runs"], 1)
+        self.assertTrue(self.woke("start"))
+
+    def test_an_unreadable_repository_keeps_the_checkpoints_and_run(self):
+        reads = []
+
+        def settings(repo):
+            reads.append(repo)
+            if repo == "o/kit" and reads.count(repo) == 1:
+                raise ConnectionError("gitea down")
+            return SETTINGS
+
+        self.git.settings.side_effect = settings
+        with contextlib.redirect_stderr(io.StringIO()):  # step() logs the failure
+            self.tick()
+        job = self.thread()
+        self.assertEqual((self.store.checkpoints(self.job), job["lead_runs"]), (["start"], 0))
+        self.assertIn("gitea down", job["reason"])
+        self.tick()
+        self.assertIsNotNone(self.live("lead"))
+        self.assertEqual(self.thread()["lead_runs"], 1)
+        self.assertEqual(reads.count("o/kit"), 2)  # once per lead start, not once per use
+
+
+class ActionTests(TeamCase):
+    def test_add_pieces_starts_the_ready_ones_and_say_reaches_the_timeline(self):
+        self.tick()
+        self.lead_says({"say": "Two pieces."},
+                       {"add_pieces": [piece("p1"), piece("p2", deps=["p1"]), piece("p3", "o/kit", "codex")]})
+        states = {p["id"]: p["state"] for p in self.store.pieces(self.job)}
+        self.assertEqual(states, {"p1": "building", "p2": "pending", "p3": "building"})
+        self.assertEqual(self.thread()["state"], "running")
+        says = [e for e in self.store.events(self.job) if e["event"].get("type") == "fleet.say"]
+        self.assertEqual((says[0]["event"]["text"], says[0]["role"]), ("Two pieces.", "lead"))
+
+    def test_an_invalid_batch_is_refused_whole_and_the_lead_reruns_with_the_reasons(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2", "x/y")]})
+        self.assertEqual(self.store.pieces(self.job), [])
+        self.assertEqual(self.thread()["invalid_batches"], 1)
+        self.tick()  # the rejection checkpoint wakes the lead again
+        self.assertIsNotNone(self.live("lead"))
+        self.assertTrue(self.woke("not one of this job's repositories"))
+
+    def test_two_invalid_batches_in_a_row_need_you(self):
+        self.tick()
+        self.lead_says({"done": "nothing"})
+        self.tick()
+        self.lead_says({"done": "nothing"})
+        self.assertEqual(self.thread()["state"], "needs-you")
+
+    def test_read_repos_stops_the_batch_and_reruns_the_lead_with_them_checked_out(self):
+        self.git.repo_exists.return_value = True
+        self.tick()
+        self.lead_says({"read_repos": ["o/lib"]}, {"add_pieces": [piece("p1")]})
+        self.assertEqual(self.store.pieces(self.job), [])  # stopped at read_repos
+        self.tick()
+        self.assertTrue(self.woke("read-repos-ready"))
+        workspace = Path(self.live("lead")["workspace"])
+        self.assertTrue((workspace / ".fleet-repos" / "o__lib" / ".git").is_dir())
+
+    def test_an_unclonable_readable_repository_is_dropped_and_the_lead_still_starts(self):
+        self.git.repo_exists.return_value = True
+        self.tick()
+        self.lead_says({"read_repos": ["o/lib", "o/gone"]})
+        real = recovery.prepare
+
+        def prepare(workdir, *args, **kwargs):
+            if Path(workdir).name == "o__gone":
+                raise subprocess.CalledProcessError(128, "git clone", stderr="fatal: repository not found")
+            return real(workdir, *args, **kwargs)
+
+        with patch("fleet.recovery.prepare", side_effect=prepare):
+            self.tick()
+        attempt = self.live("lead")
+        self.assertIsNotNone(attempt)
+        self.assertEqual(json.loads(self.thread()["readable_repos_json"]), ["o/lib"])
+        self.assertTrue(any(c.startswith("read-repos-failed:o/gone: ") and "not found" in c
+                            for c in self.store.checkpoints(self.job)))
+        self.assertTrue((Path(attempt["workspace"]) / ".fleet-repos" / "o__lib" / ".git").is_dir())
+
+    def test_read_repos_stays_inside_an_api_clients_repositories(self):
+        scoped = ApiClient("ancilla", "0" * 64, ("frontier",), ("o/*",))
+        self.cfg._cfg = dataclasses.replace(self.cfg._cfg, api_clients=(scoped,))
+        self.job = self.store.create_team("o/r", "Add co-op mode", dict(TEAM), ["o/r", "o/kit"],
+                                          api_client="ancilla")
+        self.git.repo_exists.return_value = True
+        self.tick()
+        self.lead_says({"read_repos": ["x/secret"]})
+        self.assertEqual(json.loads(self.thread()["readable_repos_json"] or "[]"), [])
+        self.tick()
+        self.assertTrue(self.woke("x/secret cannot be read"))
+        self.lead_says({"read_repos": ["o/lib"]})
+        self.assertEqual(json.loads(self.thread()["readable_repos_json"]), ["o/lib"])
+
+    def test_an_error_after_the_lead_finished_reruns_the_lead(self):
+        self.tick()
+        with patch.object(lead, "validate", side_effect=ConnectionError("gitea down")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.lead_says({"add_pieces": [piece("p1")]})
+        self.assertIn("lead-batch-lost: gitea down", self.store.checkpoints(self.job))
+        self.assertNotEqual(self.thread()["state"], "needs-you")
+        self.tick()
+        self.assertIsNotNone(self.live("lead"))
+        self.assertTrue(self.woke("lead-batch-lost: gitea down"))
+
+    def test_the_lead_run_limit_needs_you(self):
+        self.store.set_state(self.job, "leading", "", lead_runs=25)
+        self.store.add_checkpoint(self.job, "start")
+        self.tick()
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("25", self.thread()["reason"])
+
+    def test_the_lead_run_limit_holds_across_real_ticks(self):
+        self.store.set_state(self.job, "leading", "", lead_runs=25)
+        self.store.add_checkpoint(self.job, "start")
+        self.eng.team.tick()
+        self.eng.team.tick()
+        job = self.thread()
+        self.assertEqual((job["state"], job["lead_runs"]), ("needs-you", 25))
+        self.assertIsNone(self.live("lead"))
+
+    def test_owner_messages_wake_the_lead_and_reach_its_state(self):
+        self.tick()
+        self.lead_says({"say": "waiting"})
+        self.eng.post_message(self.job, "also add a lobby")
+        self.tick()
+        state = json.loads((Path(self.live("lead")["workspace"]) / lead.STATE_FILE).read_text())
+        self.assertEqual(state["messages"], ["also add a lobby"])
+        self.assertTrue(self.woke("owner-message"))
+
+    def test_an_error_never_overwrites_a_job_that_ended_or_needs_you(self):
+        for state, reason in (("needs-you", "the lead used all 25 runs"), ("merged", "")):
+            for repeated in (False, True):
+                with self.subTest(state=state, repeated=repeated):
+                    def boom(job):
+                        self.store.set_state(self.job, state, reason)
+                        raise RuntimeError("boom")
+
+                    if repeated:  # the give-up path too
+                        self.eng._failures[self.job] = (engine.MAX_STEP_FAILURES, self.eng.clock() - 10 ** 6)
+                    with patch.object(self.eng.team, "_advance", boom), contextlib.redirect_stderr(io.StringIO()):
+                        self.eng.team.step(self.thread())
+                    self.assertEqual((self.thread()["state"], self.thread()["reason"]), (state, reason))
+
+    def test_a_merged_job_refuses_messages(self):
+        self.store.set_state(self.job, "merged", "")
+        with self.assertRaises(PermissionError):
+            self.eng.post_message(self.job, "one more thing")
+        self.assertEqual((self.store.messages(self.job), self.store.checkpoints(self.job)), ([], []))
+
+    def test_a_lead_that_leaves_nothing_to_do_needs_you(self):
+        self.tick()
+        self.lead_says({"say": "hmm"})
+        self.assertEqual(self.thread()["state"], "needs-you")
+
+
+class MirrorTests(TeamCase):
+    def setUp(self):
+        super().setUp()
+        self.eng.mirror = MagicMock()
+        self.eng.mirror.create_parent.return_value = "vap-10"
+        self.eng.mirror.create_piece.side_effect = lambda title, *a: f"vap-{title[-2:]}"
+
+    def test_pieces_become_child_beads_with_their_dependencies(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2", deps=["p1"])]})
+        calls = self.eng.mirror.create_piece.call_args_list
+        self.assertEqual(calls[1].args[2:], ("vap-10", ["vap-p1"]))
+        self.assertEqual(self.store.piece(self.job, "p2")["bd_id"], "vap-p2")
+        self.assertEqual(self.thread()["bd_parent"], "vap-10")
+
+    def test_a_mirror_failure_never_stops_the_job(self):
+        self.eng.mirror.create_parent.side_effect = RuntimeError("bd down")
+        self.tick()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.lead_says({"add_pieces": [piece("p1")]})
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
+
+
+if __name__ == "__main__":
+    unittest.main()

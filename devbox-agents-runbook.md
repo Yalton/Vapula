@@ -667,6 +667,167 @@ is a hardware limit rather than caution: mlbox has one RTX 4090, `qwen3-coder:30
 serialises everything else. More agents produce a queue, not throughput. An
 API-backed fleet has no such ceiling.
 
+## Team jobs
+
+A team job lets several agents work one request across up to five
+repositories. In the Messenger, open Team jobs, then New team job, describe the
+request and pick the repositories. A lead agent splits the request into
+pieces; builders build them; a piece reviewer checks each one; a final reviewer
+checks the whole. Everything runs through the same Messenger as chats and
+direct tasks, so the usual usage gating and the fleet worker limit apply.
+
+### The team
+
+A team is a lead, one to eight builders, a piece reviewer, a final reviewer and
+`max_parallel` (1 to 8), the number of pieces built at once. It is also capped
+by the fleet's `max_direct_workers`, since every worker of every team job counts
+against that limit. The default team is the **Default team** tab in Settings
+(the `team` section of the fleet settings; `GET /api/settings` returns it, and
+an old settings file gets one filled in on upgrade). A new job copies the
+default team and keeps its own copy, so changing the default never touches jobs
+already running.
+
+To change one job's team, open the job and press **Change team**. That edits
+only this job, can add or remove repositories, and wakes a job that needs you.
+Every agent in a team must be unarchived and take direct tasks, or the job (or
+the change) is refused. The lead is shown the team's builders cheapest tier first and picks a builder for each piece. If the piece
+reviewer would run the same model that built the piece, the Messenger reviews
+with a different local model instead (`review_models` in `messenger.json`) and
+says so in the piece's note.
+
+### States
+
+A job is in one of these states:
+
+| State | Meaning |
+|---|---|
+| `queued` | Created, not started yet; the next tick starts it. |
+| `leading` | The lead is running, or has been woken and will run next. |
+| `running` | Pieces are building, in review, publishing or waiting for CI, or are ready to start. |
+| `final-review` | The final reviewer is running over the integration branches. |
+| `needs-you` | Nothing can move without you; the job's reason says why. |
+| `merged` | The lead said done after an approving final review. |
+| `failed` | Accepted by the store but not set by the team engine today. |
+
+The cases that put a job in `needs-you`, each with its reason on the job: the
+lead, piece reviewer or final reviewer is archived, deleted or cannot take
+direct tasks ("change the team to continue"); the lead used all its runs; the
+lead's plan was refused too many times in a row; the final review found gaps
+too many times; the lead finished with nothing left to run; or a step raised
+repeated errors for 30 minutes. A message to the job, **Retry**, or **Change
+team** resumes it, and resuming resets the lead-run, refused-plan and
+final-round counters to zero. A removed builder is milder: its pending pieces
+get a note and wait for the lead to reassign them.
+
+A piece goes `pending`, `building`, `reviewing`, `publishing`, `awaiting-ci`,
+`merged`; or ends `stuck` or `cancelled`. A builder or reviewer that fails once
+is retried once; a second failure sticks the piece. If the piece reviewer fails
+twice in a round, the piece is approved without review and its note says so.
+
+### Limits
+
+The caps live in `messenger.json` under `"team"`, an object of positive
+integers. Any key you leave out keeps its default. A bad key or value stops the
+Messenger starting with a config error that lists the valid names. The service
+reads the file at start, so restart `fleet-messenger` after a change.
+
+| Key | Default | What it caps |
+|---|---|---|
+| `pieces` | 12 | Pieces in one job, cancelled ones included. |
+| `lead_runs` | 25 | Lead runs before the job needs you. |
+| `invalid_batches` | 2 | Refused lead plans in a row before the job needs you. |
+| `review_rounds` | 2 | Times a piece reviewer may ask for changes before the piece is stuck. |
+| `final_rounds` | 2 | Final reviews before the job needs you. |
+| `budget` | 200000 | Ceiling on the credential broker budget of a frontier (Claude or Codex) worker; local workers are unaffected. |
+
+```json
+{ "team": { "pieces": 20, "budget": 300000 } }
+```
+
+Because resuming a job resets `lead_runs`, `invalid_batches` and
+`final_rounds`, these caps bound one stretch of work, not the job's lifetime.
+
+### What the workers see
+
+Each worker gets its own workspace directory under `FLEET_WORKSPACE_ROOT`,
+named `<job>-lead<n>`, `<job>-<piece>-build<n>`, `<job>-<piece>-review<n>` and
+`<job>-final<n>`. What is inside depends on the role:
+
+- The lead's workspace holds `.fleet-lead-state.json`, which the lead reads:
+  the request, your messages, the repositories, the builders (cheapest first),
+  every piece with its state, note, PR and review notes, earlier final reviews,
+  the checkpoints that woke it and the limits left. The lead writes
+  `.fleet-lead.json`, a list of actions (`say`, `read_repos`, `ask_repo`,
+  `add_pieces`, `reassign`, `cancel_pieces`, `final_review`, `done`). The
+  Messenger validates the whole batch and removes the file; an invalid batch is
+  refused whole and the lead is told why. `done` is refused unless a final
+  review approved after the last merge. The first repository is the workspace
+  itself; the job's other repositories, and any the lead asked to read with
+  `read_repos`, are checked out read-only under
+  `.fleet-repos/<owner>__<name>/`.
+- A piece reviewer's workspace holds `.fleet-review.json`, its verdict
+  (`approve` or `changes`, with notes).
+- A final reviewer's workspace holds `.fleet-final-review.json`, its verdict
+  (`approve` or `gaps`), and the job's other repositories under `.fleet-repos/`.
+- A builder gets only the piece's repository.
+
+### Pieces and pull requests
+
+Each repository has an integration branch (`integration` unless its settings
+say otherwise), created from the default branch when the job first needs it.
+A piece's builder works on its own branch cut from that branch. After the
+piece reviewer approves, the Messenger pushes the branch and opens a pull
+request into the integration branch, then waits for CI. A green PR is merged
+by the Messenger (or by the scanner, which may get there first). A PR whose
+merge conflicts is closed and the piece rebuilt on the new integration branch,
+once; a second conflict sticks it. Nothing reaches the default branch from a
+team job; merging integration into it is yours.
+
+### Reading a stuck piece
+
+A `stuck` piece is shown in the job's graph with its note. The lead wakes on
+it and decides: reassign it to another builder, cancel it, or add pieces around it.
+If the lead leaves it, the job parks in `needs-you` once nothing else is left to run.
+To see why it stuck, read in this order:
+
+1. The piece's note: the reason (the builder ended with a bad status, the
+   reviewer still asked for changes after the allowed rounds, CI failed, no CI
+   checks after 30 minutes, the PR was closed unmerged, or a second conflict).
+2. Its last review: the piece reviewer's verdict and notes are listed under the
+   piece in the job.
+3. Its PR, linked from the piece. A stuck piece has its open PR closed with the
+   reason, so look at the closed PR and its CI run, and the builder's events
+   under `Builder · <piece>`.
+
+### Using it from the job API
+
+A client with a bearer token creates a team job with `POST /api/v1/jobs` and
+`"kind": "team"`, an `instruction`, `repos` (one to five `owner/name`) and
+optionally a `team` (all five fields, or omitted for the default team). The
+rest, `GET /api/v1/jobs/<id>`, messages and callbacks, work as for a direct
+job. The client's `repos` globs must allow every repository and its `contacts`
+must include every agent in the team, the default team's agents too, or the
+request is refused naming the field. A team job counts toward the client's
+`max_open_jobs` with its direct jobs.
+
+### Beads mirror
+
+Each team job gets an epic, and each piece a child bead with its dependencies,
+in the Messenger's own bd workspace (`~/agent-fleet/beads/messenger`, or
+`FLEET_MESSENGER_BEADS_DIR`), closed as pieces merge or are cancelled and when
+the job is done. It is a view only. If `bd` fails, the Messenger logs
+`beads mirror failed` and the job carries on, so a missing mirror never means a
+lost piece.
+
+### Known gaps
+
+- There is no Stop or Delete for chats or jobs yet (bead vap-9ci). A job you no
+  longer want can only be left in `needs-you` or `merged`; archiving its lead
+  parks it in `needs-you`, and open PRs and branches must be closed by hand.
+- A restart keeps merged pieces. Fleet workers keep running and are watched
+  again, but OpenCode workers are interrupted: their pieces restart, and an
+  interrupted lead run is run again.
+
 ## Open items
 
 - A/B `--lossless` and `--protect-tool-results` against passthrough on the same

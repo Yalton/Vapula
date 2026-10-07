@@ -62,5 +62,12 @@ class BeadsMirror:
             self._run("dep", "add", new, after_id)
         return new
 
+    def create_piece(self, title, description, parent_id, depends_on_ids):
+        """A child bead for one team piece, blocked by the beads of the pieces it waits for."""
+        bead = self.create_child(title, description, parent_id, None)
+        for other in depends_on_ids:
+            self._run("dep", "add", bead, other)
+        return bead
+
     def close(self, bead_id, reason):
         self._run("close", bead_id, "--reason", reason[:300])

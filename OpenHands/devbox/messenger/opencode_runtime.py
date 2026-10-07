@@ -32,6 +32,8 @@ class _Session:
     attempt_id: int
     bead_seq: int
     series: int
+    piece_id: str = ""
+    role: str = ""
     messages: asyncio.Queue[tuple[str, str]] = field(default_factory=asyncio.Queue)
     accepted_message_ids: set[int] = field(default_factory=set)
     delivery_uncertain: bool = False
@@ -113,14 +115,15 @@ class OpenCodeRuntime:
             await client.aclose()
             raise RuntimeError("OpenCode session vanished before prompt submission")
         session = _Session(worker, harness, attempt["thread_id"], attempt["id"],
-                           attempt["bead_seq"], attempt["series"])
+                           attempt["bead_seq"], attempt["series"], attempt["piece_id"], attempt["role"])
         session.accepting = True
         self._sessions[name] = session
         session.task = asyncio.create_task(self._work(session, (f"attempt-{attempt['id']}-initial", prompt)))
 
     def _event(self, session: _Session, event: dict) -> None:
         self.store.add_events(session.thread_id, [{**event, "timestamp": now()}],
-                              bead_seq=session.bead_seq, series=session.series)
+                              bead_seq=session.bead_seq, series=session.series,
+                              piece_id=session.piece_id, role=session.role)
 
     async def _work(self, session: _Session, first: tuple[str, str]) -> None:
         item = first
@@ -150,6 +153,7 @@ class OpenCodeRuntime:
                     session.attempt_id, session.thread_id, terminal,
                     "FINISHED" if outcome.success else "ERROR",
                     bead_seq=session.bead_seq, series=session.series,
+                    piece_id=session.piece_id, role=session.role,
                 )
                 break
         finally:

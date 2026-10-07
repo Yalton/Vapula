@@ -273,6 +273,29 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("and Y", text)
         self.assertIn("make test", text)
 
+    def test_gate_reports_no_change_without_verifying(self):
+        root = Path(self.dir.name)
+        attempt = {"workspace": str(root / "w"), "branch": "b", "starting_sha": "s0"}
+        candidate = MagicMock(changed=False, detail="", workspace=root / "w-controller")
+        with patch("fleet.recovery.import_candidate", return_value=candidate), \
+             patch("fleet.recovery.verify") as verify:
+            gated = self.eng.gate(attempt, root / "w-controller", "https://g/o/r.git", SETTINGS)
+        self.assertEqual((gated.reason, gated.no_change), (engine.NO_CHANGE, True))
+        verify.assert_not_called()
+
+    def test_gate_consumes_before_verifying(self):
+        root = Path(self.dir.name)
+        attempt = {"workspace": str(root / "w"), "branch": "b", "starting_sha": "s0"}
+        candidate = MagicMock(changed=True, detail="", workspace=root / "w-controller")
+        order = []
+        with patch("fleet.recovery.import_candidate", return_value=candidate), \
+             patch("fleet.recovery.publication_rejected", return_value=False), \
+             patch.object(engine, "_no_change", return_value=False), \
+             patch("fleet.recovery.verify", side_effect=lambda *a: order.append("verify") or MagicMock(passed=True)):
+            gated = self.eng.gate(attempt, candidate.workspace, "u", SETTINGS,
+                                  lambda ws: order.append("consume") or "notes")
+        self.assertEqual((gated.reason, gated.consumed, order), ("", "notes", ["consume", "verify"]))
+
 
 class DirectRuntimeTests(unittest.TestCase):
     """Claude and codex direct tasks run on Claude Code and OpenCode."""

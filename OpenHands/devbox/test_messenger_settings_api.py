@@ -217,6 +217,16 @@ class DeleteTests(SettingsApiCase):
         self.assertIsNone(fleet_settings.current(self.path).agent("claude"))
         self.assertEqual(self.call("DELETE", "/api/agents/claude")[0], 404)
 
+    def test_deleting_an_agent_rewrites_the_default_team(self):
+        raw = self.settings()
+        raw["team"]["builders"] = ["local", "claude"]
+        raw["team"]["piece_reviewer"] = "claude"
+        self.assertEqual(self.put(raw)[0], 200)
+        self.assertEqual(self.call("DELETE", "/api/agents/claude")[0], 204)
+        team = self.settings()["team"]
+        self.assertNotIn("claude", team["builders"])
+        self.assertNotEqual(team["piece_reviewer"], "claude")
+
     def test_an_agent_with_threads_must_be_archived_instead(self):
         self.store.create_direct("claude", "o/r", "x")
         status, body = self.call("DELETE", "/api/agents/claude")
@@ -244,6 +254,16 @@ class DeleteTests(SettingsApiCase):
         self.put(raw)
         status, body = self.call("DELETE", "/api/agents/local")
         self.assertEqual(status, 400)
+
+    def test_deleting_the_only_agent_is_refused_not_a_crash(self):
+        raw = sample()
+        raw["agents"] = [a for a in raw["agents"] if a["id"] == "local"]
+        raw["team"] = {"lead": "local", "builders": ["local"], "piece_reviewer": "local",
+                       "final_reviewer": "local", "max_parallel": 1}
+        write_settings(self.path, raw)
+        status, body = self.call("DELETE", "/api/agents/local")
+        self.assertEqual((status, body["field"]), (400, "agents"))
+        self.assertIsNotNone(fleet_settings.current(self.path).agent("local"))
 
 
 class ModelsAndContactsTests(SettingsApiCase):

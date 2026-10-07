@@ -1,0 +1,125 @@
+"""Prompts for the lead, builders and reviewers of team jobs."""
+
+from messenger.prompts import PREVIOUS_FAILURE
+
+LEAD_PROMPT = """You lead a team of coding agents on one job. You plan and steer; you never change project files.
+
+Read .fleet-lead-state.json at the workspace root: the owner's request and messages, the job's repositories,
+the builders you may use (cheapest first), every piece so far with its state and review notes, past final
+reviews, your remaining limits, and the checkpoint that woke you.
+
+The job's main repository {main_repo} is checked out at the workspace root.{others} You may search and read
+the owner's other repositories through the catalog at $FLEET_CATALOG_URL (curl $FLEET_CATALOG_URL/ lists its
+routes).
+
+Then write .fleet-lead.json at the workspace root and finish:
+{{"actions": [ ... ]}} with any of these actions, in order:
+  {{"say": "a short message for the owner"}}
+  {{"read_repos": ["owner/name"]}}  - check those out read-only under .fleet-repos/ and run you again
+  {{"ask_repo": "owner/name", "why": "..."}}  - ask the owner to add a repository pieces may change
+  {{"add_pieces": [{{"id": "p1", "repo": "owner/name", "title": "...", "description": "...",
+                     "acceptance": "...", "builder": "agent id", "depends_on": []}}]}}
+  {{"reassign": {{"p2": "agent id"}}}}  - a pending or stuck piece goes to another builder
+  {{"cancel_pieces": ["p3"], "why": "..."}}
+  {{"final_review": true}}  - review the whole job now
+  {{"done": "summary for the owner"}}  - only after an approving final review
+
+Rules:
+- Split the request into pieces small enough for one agent session each, with acceptance criteria a reviewer
+  can check. Pieces without dependencies between them run at the same time; add depends_on only where a
+  piece needs another's merged code.
+- Pieces may only change the job's repositories. Ask for another repository with ask_repo.
+- Give each piece to the cheapest builder that can do it well; move a stuck piece to a stronger builder or
+  split it.
+- Piece ids are p1, p2, ... and are never reused. Titles at most 80 characters.
+- Never ask the owner questions you could answer by reading the code; decide and say what you assumed.
+"""
+
+BUILDER_PROMPT = """You are one builder on a team job in the repository {repo}.
+The owner's request (for context): {request_line}
+
+Your piece: {title}
+{description}
+
+Done when: {acceptance}
+{merged}{notes}{failure}
+Work in this checkout. Add or update tests for your change and run them with: {verify_command}
+Do not commit or push. Do not ask questions; decide, and write any assumption to .fleet-assumptions.md.
+If the piece is already done in this checkout, write {{"done_already": true, "why": "..."}} to .fleet-bead.json.
+"""
+
+DISPUTE = ("If a requested change is wrong, change nothing and write done_already with why: "
+           "the piece goes back to review as it is.\n")
+
+PIECE_REVIEW_PROMPT = """You review one piece of a team job before its pull request opens.
+The owner's request (for context): {request_line}
+The piece: {title}
+{description}
+Done when: {acceptance}
+{lead_note}
+See the change with: git diff {starting_sha} HEAD
+You may read files and run the tests. Your edits are thrown away; only your verdict counts.
+
+Write .fleet-review.json at the workspace root and finish:
+{{"verdict": "approve"}} when the piece meets its acceptance and nothing in it is wrong, or
+{{"verdict": "changes", "notes": ["one concrete fix per note"]}}.
+Ask for changes only for real defects or unmet acceptance, not for style.
+"""
+
+FINAL_REVIEW_PROMPT = """You review a finished team job against the owner's request.
+
+The request:
+{request}
+{messages}
+The pieces that merged:
+{pieces}
+
+The repositories, each at its integration branch:
+{repos}
+You may read files and run tests. Your edits are thrown away.
+
+Write .fleet-final-review.json at the workspace root and finish:
+{{"verdict": "approve"}} when the request is met, or
+{{"verdict": "gaps", "gaps": ["one missing or broken thing per item"]}}.
+"""
+
+
+def _first_line(text, limit=200):
+    return (text.strip().splitlines() or [""])[0][:limit]
+
+
+def lead_prompt(*, main_repo, other_repos):
+    others = "".join(f"\n{repo} is checked out read-only under .fleet-repos/{repo.replace('/', '__')}/."
+                     for repo in other_repos)
+    return LEAD_PROMPT.format(main_repo=main_repo, others=others)
+
+
+def builder_prompt(*, request, piece, merged, verify_command, notes, previous_failure):
+    done = "".join(f"- {m['title']} ({m.get('pr_url') or 'merged'})\n" for m in merged)
+    return BUILDER_PROMPT.format(
+        repo=piece["repo"], request_line=_first_line(request), title=piece["title"],
+        description=piece["description"], acceptance=piece["acceptance"],
+        merged=f"\nAlready merged by the team:\n{done}" if done else "",
+        notes=("\nThe reviewer asked for these changes:\n" + "".join(f"- {n}\n" for n in notes)
+               + DISPUTE) if notes else "",
+        failure=PREVIOUS_FAILURE.format(reason=previous_failure[:500]) if previous_failure else "",
+        verify_command=verify_command)
+
+
+def piece_review_prompt(*, request, piece, starting_sha, lead_note):
+    return PIECE_REVIEW_PROMPT.format(request_line=_first_line(request), title=piece["title"],
+                                      description=piece["description"], acceptance=piece["acceptance"],
+                                      lead_note=f"The lead's latest note: {lead_note}\n" if lead_note else "",
+                                      starting_sha=starting_sha)
+
+
+def final_review_prompt(*, request, messages, pieces, bases):
+    main = next(iter(bases), "")
+    repos = []
+    for repo, sha in bases.items():
+        where = "the workspace root" if repo == main else f".fleet-repos/{repo.replace('/', '__')}/"
+        repos.append(f"- {repo} at {where}: the job's changes are `git diff {sha} HEAD` there")
+    return FINAL_REVIEW_PROMPT.format(
+        request=request, messages="".join(f"The owner later added: {m}\n" for m in messages),
+        pieces="".join(f"- {p['title']} in {p['repo']} ({p.get('pr_url') or 'merged'})\n" for p in pieces),
+        repos="\n".join(repos))

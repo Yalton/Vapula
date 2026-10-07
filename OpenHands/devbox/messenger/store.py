@@ -17,8 +17,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 FINAL = {"merged", "stalled", "failed"}
+TEAM_FINISHED = {"merged", "failed"}  # a team job in these states never runs its lead again
+# A job in one of these waits on nobody but its owner, so it no longer counts against its client's limit.
+JOB_DONE = FINAL | {"needs-you"}
 # A job thread entering one of these queues a callback to its client.
-CALLBACK_EVENTS = {"merged": "job.finished", "failed": "job.finished", "stalled": "job.stalled"}
+CALLBACK_EVENTS = {"merged": "job.finished", "failed": "job.finished", "stalled": "job.stalled",
+                  "needs-you": "job.stalled"}
+TEAM_STATES = {"queued", "leading", "running", "final-review", "needs-you", "merged", "failed"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
 INSERT OR IGNORE INTO meta VALUES ('version', 0);
@@ -31,6 +36,11 @@ CREATE TABLE IF NOT EXISTS threads (
   planner TEXT NOT NULL DEFAULT '', bead_seq INTEGER NOT NULL DEFAULT 0,
   api_client TEXT NOT NULL DEFAULT '', client_ref TEXT NOT NULL DEFAULT '',
   callback_url TEXT NOT NULL DEFAULT '', held INTEGER NOT NULL DEFAULT 0,
+  team_json TEXT NOT NULL DEFAULT '', repos_json TEXT NOT NULL DEFAULT '[]',
+  checkpoints_json TEXT NOT NULL DEFAULT '[]', readable_repos_json TEXT NOT NULL DEFAULT '[]',
+  lead_runs INTEGER NOT NULL DEFAULT 0, invalid_batches INTEGER NOT NULL DEFAULT 0,
+  final_rounds INTEGER NOT NULL DEFAULT 0, bases_json TEXT NOT NULL DEFAULT '{}',
+  bd_parent TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS attempts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, branch TEXT NOT NULL,
@@ -40,7 +50,8 @@ CREATE TABLE IF NOT EXISTS attempts (
   starting_sha TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT '', commit_sha TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
   finished_at TEXT, bead_seq INTEGER NOT NULL DEFAULT 0,
-  series INTEGER NOT NULL DEFAULT 0);
+  series INTEGER NOT NULL DEFAULT 0,
+  piece_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, text TEXT NOT NULL,
   created_at TEXT NOT NULL, attempt_id INTEGER);
@@ -48,6 +59,7 @@ CREATE TABLE IF NOT EXISTS events (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, event_id TEXT NOT NULL,
   timestamp TEXT, body TEXT NOT NULL, bead_seq INTEGER NOT NULL DEFAULT 0,
   series INTEGER NOT NULL DEFAULT 0,
+  piece_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
   UNIQUE (thread_id, event_id));
 CREATE TABLE IF NOT EXISTS beads (
   thread_id TEXT NOT NULL, series INTEGER NOT NULL, seq INTEGER NOT NULL, bd_id TEXT NOT NULL DEFAULT '',
@@ -70,11 +82,28 @@ CREATE TABLE IF NOT EXISTS pulls (
   thread_id TEXT NOT NULL, series INTEGER NOT NULL, pr_number INTEGER NOT NULL,
   pr_url TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'open',
   PRIMARY KEY (thread_id, pr_number));
+CREATE TABLE IF NOT EXISTS pieces (
+  thread_id TEXT NOT NULL, piece_id TEXT NOT NULL, repo TEXT NOT NULL, title TEXT NOT NULL,
+  description TEXT NOT NULL, acceptance TEXT NOT NULL, builder TEXT NOT NULL,
+  depends_on_json TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'pending',
+  branch TEXT NOT NULL DEFAULT '', starting_sha TEXT NOT NULL DEFAULT '', commit_sha TEXT NOT NULL DEFAULT '',
+  checkout TEXT NOT NULL DEFAULT '', pr_number INTEGER, pr_url TEXT NOT NULL DEFAULT '',
+  review_rounds INTEGER NOT NULL DEFAULT 0, rebases INTEGER NOT NULL DEFAULT 0,
+  failures INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', bd_id TEXT NOT NULL DEFAULT '',
+  created_seq INTEGER NOT NULL, PRIMARY KEY (thread_id, piece_id));
+CREATE TABLE IF NOT EXISTS reviews (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, piece_id TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL, round INTEGER NOT NULL, agent TEXT NOT NULL, model TEXT NOT NULL DEFAULT '',
+  verdict TEXT NOT NULL, notes_json TEXT NOT NULL DEFAULT '[]', merged INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL);
 """
 ATTEMPT_FIELDS = {"container", "endpoint", "key", "conversation", "starting_sha", "stage",
                   "commit_sha", "status", "detail", "finished_at", "runtime", "model"}
-THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq"}
+THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq",
+                 "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent"}
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
+PIECE_FIELDS = {"builder", "state", "branch", "starting_sha", "commit_sha", "pr_number", "pr_url",
+                "review_rounds", "rebases", "failures", "note", "checkout", "bd_id"}
 MIGRATIONS = {
     "threads": {"repo_created": "INTEGER NOT NULL DEFAULT 0", "planner": "TEXT NOT NULL DEFAULT ''",
                 "bead_seq": "INTEGER NOT NULL DEFAULT 0",
@@ -82,12 +111,22 @@ MIGRATIONS = {
                 "api_client": "TEXT NOT NULL DEFAULT ''", "client_ref": "TEXT NOT NULL DEFAULT ''",
                 "callback_url": "TEXT NOT NULL DEFAULT ''",
                 # 1 while a queued thread waits for room (usage gate, worker limit, cleanup).
-                "held": "INTEGER NOT NULL DEFAULT 0"},
+                "held": "INTEGER NOT NULL DEFAULT 0",
+                # Team jobs: the team, its repos, queued lead checkpoints, and run counters.
+                "team_json": "TEXT NOT NULL DEFAULT ''", "repos_json": "TEXT NOT NULL DEFAULT '[]'",
+                "checkpoints_json": "TEXT NOT NULL DEFAULT '[]'",
+                "readable_repos_json": "TEXT NOT NULL DEFAULT '[]'",
+                "lead_runs": "INTEGER NOT NULL DEFAULT 0", "invalid_batches": "INTEGER NOT NULL DEFAULT 0",
+                "final_rounds": "INTEGER NOT NULL DEFAULT 0", "bases_json": "TEXT NOT NULL DEFAULT '{}'",
+                "bd_parent": "TEXT NOT NULL DEFAULT ''"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'",
                  # The model the attempt launched with; steering and resumes keep it.
-                 "model": "TEXT NOT NULL DEFAULT ''"},
-    "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0"},
+                 "model": "TEXT NOT NULL DEFAULT ''",
+                 # Team jobs: the piece and role (lead, builder, reviewer) the attempt works for.
+                 "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''"},
+    "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
+               "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''"},
     # The planner's tier for the bead: 'local-small', or '' for the thread's own agent.
     "beads": {"tier": "TEXT NOT NULL DEFAULT ''"},
 }
@@ -168,18 +207,28 @@ class Store:
         job past the cap can slip in between two concurrent submissions."""
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            if client_ref:
-                existing = db.execute("SELECT id FROM threads WHERE api_client = ? AND client_ref = ?",
-                                      (api_client, client_ref)).fetchone()
-                if existing is not None:
-                    return existing["id"], False
-            if max_open is not None:
-                marks = ",".join("?" for _ in FINAL)
-                open_jobs = db.execute(f"SELECT COUNT(*) FROM threads WHERE kind = 'direct' AND api_client = ?"
-                                       f" AND state NOT IN ({marks})", (api_client, *sorted(FINAL))).fetchone()[0]
-                if open_jobs >= max_open:
-                    raise JobLimit(open_jobs, max_open)
+            existing = self._claim_job(db, api_client, client_ref, max_open)
+            if existing is not None:
+                return existing, False
             return self._insert_direct(db, contact, repo, instruction, api_client, client_ref, callback_url), True
+
+    @staticmethod
+    def _claim_job(db, api_client, client_ref, max_open):
+        """Inside a BEGIN IMMEDIATE: the id already filed under *client_ref*, else None
+        once JobLimit is ruled out. Direct and team jobs share one open-job limit."""
+        if client_ref:
+            existing = db.execute("SELECT id FROM threads WHERE api_client = ? AND client_ref = ?",
+                                  (api_client, client_ref)).fetchone()
+            if existing is not None:
+                return existing["id"]
+        if max_open is not None:
+            marks = ",".join("?" for _ in JOB_DONE)
+            open_jobs = db.execute(f"SELECT COUNT(*) FROM threads WHERE kind IN ('direct', 'team')"
+                                   f" AND api_client = ? AND state NOT IN ({marks})",
+                                   (api_client, *sorted(JOB_DONE))).fetchone()[0]
+            if open_jobs >= max_open:
+                raise JobLimit(open_jobs, max_open)
+        return None
 
     def job_for(self, api_client, client_ref):
         rows = self._rows("SELECT * FROM threads WHERE api_client = ? AND client_ref = ?",
@@ -332,6 +381,158 @@ class Store:
                        " AND state = 'stalled'", (reason, now(), v, thread_id))
             return True
 
+    def attempts(self, thread_id):
+        """Every attempt of the thread, oldest first."""
+        return self._rows("SELECT * FROM attempts WHERE thread_id = ? ORDER BY id", (thread_id,))
+
+    def live_attempts(self, thread_id):
+        return self._rows("SELECT * FROM attempts WHERE thread_id = ? AND finished_at IS NULL ORDER BY id",
+                          (thread_id,))
+
+    def live_team_attempts(self):
+        """Unfinished attempts of team jobs: workers that count against the fleet limit."""
+        return self._rows("SELECT COUNT(*) AS n FROM attempts JOIN threads ON threads.id = attempts.thread_id"
+                          " WHERE threads.kind = 'team' AND attempts.finished_at IS NULL")[0]["n"]
+
+    # -- team jobs
+    def _bump_thread(self, db, thread_id):
+        db.execute("UPDATE threads SET version = ?, updated_at = ? WHERE id = ?",
+                   (self._bump(db), now(), thread_id))
+
+    def _touch(self, thread_id, assignments, params):
+        with closing(self._connect()) as db, db:
+            v = self._bump(db)
+            cursor = db.execute(f"UPDATE threads SET {assignments}, version = ?, updated_at = ? WHERE id = ?",
+                                (*params, v, now(), thread_id))
+            if cursor.rowcount != 1:
+                raise KeyError(thread_id)
+
+    def create_team(self, repo, instruction, team, repos, *, api_client="", client_ref="", callback_url="",
+                    max_open=None):
+        """A team job's id. For an API client: the job already filed under *client_ref*
+        if there is one; JobLimit when it has *max_open* jobs that are not done."""
+        tid = f"j-{secrets.token_hex(6)}"
+        stamp = now()
+        with closing(self._connect()) as db, db:
+            if api_client:
+                db.execute("BEGIN IMMEDIATE")
+                existing = self._claim_job(db, api_client, client_ref, max_open)
+                if existing is not None:
+                    return existing
+            version = self._bump(db)
+            db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, team_json, "
+                       "repos_json, api_client, client_ref, callback_url, created_at, updated_at, version) "
+                       "VALUES (?, 'team', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (tid, team["lead"], repo, instruction, json.dumps(team), json.dumps(repos),
+                        api_client, client_ref, callback_url, stamp, stamp, version))
+        return tid
+
+    @staticmethod
+    def team(row):
+        return json.loads(row["team_json"]) if row.get("team_json") else {}
+
+    @staticmethod
+    def repos(row):
+        return json.loads(row.get("repos_json") or "[]")
+
+    def open_team(self):
+        closed = FINAL | {"needs-you"}
+        return self._rows(f"SELECT * FROM threads WHERE kind = 'team' AND state NOT IN "
+                          f"({','.join('?' * len(closed))}) ORDER BY created_at, rowid", tuple(closed))
+
+    def team_threads(self):
+        return self._rows("SELECT * FROM threads WHERE kind = 'team' ORDER BY updated_at DESC, rowid DESC", ())
+
+    def team_threads_in(self, states):
+        states = tuple(states)
+        return self._rows(f"SELECT * FROM threads WHERE kind = 'team' AND state IN "
+                          f"({','.join('?' * len(states))}) ORDER BY created_at, rowid", states)
+
+    def set_team(self, thread_id, team, repos):
+        self._touch(thread_id, "team_json = ?, repos_json = ?", (json.dumps(team), json.dumps(repos)))
+
+    def add_checkpoint(self, thread_id, text):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT checkpoints_json FROM threads WHERE id = ?", (thread_id,)).fetchone()
+            if row is None:
+                raise KeyError(thread_id)
+            pending = json.loads(row["checkpoints_json"]) + [text]
+            version = self._bump(db)
+            db.execute("UPDATE threads SET checkpoints_json = ?, version = ?, updated_at = ? WHERE id = ?",
+                       (json.dumps(pending), version, now(), thread_id))
+
+    def checkpoints(self, thread_id):
+        return json.loads(self.thread(thread_id)["checkpoints_json"])
+
+    def take_checkpoints(self, thread_id):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT checkpoints_json FROM threads WHERE id = ?", (thread_id,)).fetchone()
+            if row is None:
+                raise KeyError(thread_id)
+            if row["checkpoints_json"] != "[]":  # the UI stream sees the lead take them
+                db.execute("UPDATE threads SET checkpoints_json = '[]', version = ?, updated_at = ? WHERE id = ?",
+                           (self._bump(db), now(), thread_id))
+        return json.loads(row["checkpoints_json"])
+
+    def add_pieces(self, thread_id, pieces):
+        with closing(self._connect()) as db, db:
+            start = db.execute("SELECT COALESCE(MAX(created_seq), 0) FROM pieces WHERE thread_id = ?",
+                               (thread_id,)).fetchone()[0]
+            for offset, piece in enumerate(pieces, 1):
+                db.execute("INSERT INTO pieces (thread_id, piece_id, repo, title, description, acceptance, "
+                           "builder, depends_on_json, created_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (thread_id, piece["id"], piece["repo"], piece["title"], piece["description"],
+                            piece["acceptance"], piece["builder"], json.dumps(piece["depends_on"]),
+                            start + offset))
+            self._bump_thread(db, thread_id)
+
+    def pieces(self, thread_id):
+        rows = self._rows("SELECT * FROM pieces WHERE thread_id = ? ORDER BY created_seq", (thread_id,))
+        for row in rows:
+            row["id"] = row.pop("piece_id")
+            row["depends_on"] = json.loads(row.pop("depends_on_json"))
+        return rows
+
+    def piece(self, thread_id, piece_id):
+        return next((p for p in self.pieces(thread_id) if p["id"] == piece_id), None)
+
+    def update_piece(self, thread_id, piece_id, **fields):
+        unknown = set(fields) - PIECE_FIELDS
+        if unknown:
+            raise ValueError(f"not piece fields: {sorted(unknown)}")
+        if not fields:
+            return
+        with closing(self._connect()) as db, db:
+            sets = ", ".join(f"{name} = ?" for name in fields)
+            cursor = db.execute(f"UPDATE pieces SET {sets} WHERE thread_id = ? AND piece_id = ?",
+                                (*fields.values(), thread_id, piece_id))
+            if cursor.rowcount != 1:
+                raise KeyError(piece_id)
+            self._bump_thread(db, thread_id)
+
+    def add_review(self, thread_id, piece_id, kind, round_, agent, model, verdict, notes, *, merged=0):
+        """*merged*: for a final review, how many pieces were merged when it ran."""
+        with closing(self._connect()) as db, db:
+            db.execute("INSERT INTO reviews (thread_id, piece_id, kind, round, agent, model, verdict, notes_json, "
+                       "merged, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (thread_id, piece_id, kind, round_, agent, model, verdict, json.dumps(notes), merged, now()))
+            self._bump_thread(db, thread_id)
+
+    def reviews(self, thread_id):
+        rows = self._rows("SELECT * FROM reviews WHERE thread_id = ? ORDER BY id", (thread_id,))
+        for row in rows:
+            row["notes"] = json.loads(row.pop("notes_json"))
+        return rows
+
+    def record_pull(self, thread_id, series, pr_number, pr_url, state="open"):
+        with closing(self._connect()) as db, db:
+            db.execute("INSERT INTO pulls (thread_id, series, pr_number, pr_url, state) VALUES (?, ?, ?, ?, ?) "
+                       "ON CONFLICT (thread_id, pr_number) DO UPDATE SET state = excluded.state",
+                       (thread_id, series, pr_number, pr_url, state))
+            self._bump_thread(db, thread_id)
+
     def set_repo(self, thread_id, repo, *, created):
         with closing(self._connect()) as db, db:
             if db.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone() is None:
@@ -341,12 +542,14 @@ class Store:
                        " updated_at = ?, version = ? WHERE id = ?",
                        (repo, 1 if created else 0, now(), v, thread_id))
 
-    def new_attempt(self, thread_id, branch, workspace, provider, bead_seq=0, runtime="openhands", model=""):
+    def new_attempt(self, thread_id, branch, workspace, provider, bead_seq=0, runtime="openhands", model="",
+                    piece_id="", role=""):
         with closing(self._connect()) as db, db:
             cur = db.execute("INSERT INTO attempts (thread_id, branch, workspace, provider, created_at,"
-                             " bead_seq, series, runtime, model)"
-                             " SELECT ?, ?, ?, ?, ?, ?, followups, ?, ? FROM threads WHERE id = ?",
-                             (thread_id, branch, workspace, provider, now(), bead_seq, runtime, model, thread_id))
+                             " bead_seq, series, runtime, model, piece_id, role)"
+                             " SELECT ?, ?, ?, ?, ?, ?, followups, ?, ?, ?, ? FROM threads WHERE id = ?",
+                             (thread_id, branch, workspace, provider, now(), bead_seq, runtime, model,
+                              piece_id, role, thread_id))
             if cur.rowcount != 1:
                 raise KeyError(thread_id)
             return cur.lastrowid
@@ -429,23 +632,24 @@ class Store:
     def messages(self, thread_id):
         return self._rows("SELECT * FROM messages WHERE thread_id = ? ORDER BY id", (thread_id,))
 
-    def add_events(self, thread_id, events, bead_seq=0, series=0):
+    def add_events(self, thread_id, events, bead_seq=0, series=0, piece_id="", role=""):
         added = 0
         with closing(self._connect()) as db, db:
             for event in events:
                 if not isinstance(event, dict) or not isinstance(event.get("id"), str):
                     continue
                 cur = db.execute("INSERT OR IGNORE INTO events (thread_id, event_id, timestamp, body,"
-                                 " bead_seq, series) VALUES (?, ?, ?, ?, ?, ?)",
+                                 " bead_seq, series, piece_id, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                                  (thread_id, event["id"], event.get("timestamp"), json.dumps(event),
-                                  bead_seq, series))
+                                  bead_seq, series, piece_id, role))
                 added += cur.rowcount
             if added:
                 v = self._bump(db)
                 db.execute("UPDATE threads SET version = ? WHERE id = ?", (v, thread_id))
         return added
 
-    def settle_opencode_attempt(self, attempt_id, thread_id, event, status, *, bead_seq=0, series=0):
+    def settle_opencode_attempt(self, attempt_id, thread_id, event, status, *, bead_seq=0, series=0,
+                                piece_id="", role=""):
         """Commit the last turn event and worker outcome before publishing can observe it."""
         if status not in {"FINISHED", "ERROR"}:
             raise ValueError("invalid OpenCode attempt outcome")
@@ -456,9 +660,10 @@ class Store:
                 raise ValueError("not an OpenCode attempt")
             if row["status"] in {"FINISHED", "ERROR"}:
                 return False
-            db.execute("INSERT OR IGNORE INTO events (thread_id, event_id, timestamp, body, bead_seq, series)"
-                       " VALUES (?, ?, ?, ?, ?, ?)",
-                       (thread_id, event["id"], event.get("timestamp"), json.dumps(event), bead_seq, series))
+            db.execute("INSERT OR IGNORE INTO events (thread_id, event_id, timestamp, body, bead_seq, series,"
+                       " piece_id, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       (thread_id, event["id"], event.get("timestamp"), json.dumps(event), bead_seq, series,
+                        piece_id, role))
             db.execute("UPDATE attempts SET status = ? WHERE id = ?", (status, attempt_id))
             v = self._bump(db)
             db.execute("UPDATE threads SET version = ? WHERE id = ?", (v, thread_id))
@@ -466,13 +671,18 @@ class Store:
 
     def events(self, thread_id, after=0, limit=500):
         return [{"seq": r["seq"], "event": json.loads(r["body"]),
-                 "bead_seq": r["bead_seq"], "series": r["series"]}
+                 "bead_seq": r["bead_seq"], "series": r["series"],
+                 "piece_id": r["piece_id"], "role": r["role"]}
                 for r in self._rows(
-                    "SELECT seq, body, bead_seq, series FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+                    "SELECT seq, body, bead_seq, series, piece_id, role FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?",
             (thread_id, after, limit))]
 
-    def last_event_timestamp(self, thread_id):
-        rows = self._rows("SELECT MAX(timestamp) AS t FROM events WHERE thread_id = ?", (thread_id,))
+    def last_event_timestamp(self, thread_id, piece_id=None, role=None):
+        sql, args = "SELECT MAX(timestamp) AS t FROM events WHERE thread_id = ?", [thread_id]
+        if piece_id is not None or role is not None:
+            sql += " AND piece_id = ? AND role = ?"
+            args += [piece_id or "", role or ""]
+        rows = self._rows(sql, tuple(args))
         return rows[0]["t"] if rows else None
 
     def changes_since(self, seq):

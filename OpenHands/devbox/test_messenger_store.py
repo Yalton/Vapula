@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -338,3 +339,94 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
         db.commit(); db.close()
         store = Store(path)
         self.assertEqual(store.current_attempt("d-old")["model"], "")
+
+
+TEAM = {"lead": "frontier", "builders": ["local"], "piece_reviewer": "local",
+        "final_reviewer": "frontier", "max_parallel": 3}
+
+
+class TeamStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.store = Store(Path(self.dir.name) / "m.db")
+        self.tid = self.store.create_team("o/r", "Add co-op", TEAM, ["o/r", "o/kit"])
+
+    def test_a_team_job_is_its_own_kind_and_keeps_its_team(self):
+        row = self.store.thread(self.tid)
+        self.assertRegex(self.tid, r"^j-[0-9a-f]{12}$")
+        self.assertEqual((row["kind"], row["state"], row["contact"]), ("team", "queued", "frontier"))
+        self.assertEqual((Store.team(row), Store.repos(row)), (TEAM, ["o/r", "o/kit"]))
+        self.assertEqual([t["id"] for t in self.store.open_team()], [self.tid])
+        self.assertEqual(self.store.open_direct(), [])
+
+    def test_needs_you_and_final_states_are_not_ticked(self):
+        self.store.set_state(self.tid, "needs-you", "lead ran out of runs")
+        self.assertEqual(self.store.open_team(), [])
+        self.assertEqual([t["id"] for t in self.store.team_threads_in({"needs-you"})], [self.tid])
+
+    def test_pieces_round_trip_and_update(self):
+        self.store.add_pieces(self.tid, [
+            {"id": "p1", "repo": "o/r", "title": "Sync", "description": "d", "acceptance": "a",
+             "builder": "local", "depends_on": []},
+            {"id": "p2", "repo": "o/kit", "title": "Lobby", "description": "d", "acceptance": "a",
+             "builder": "local", "depends_on": ["p1"]}])
+        self.store.update_piece(self.tid, "p2", state="building", branch="team/x-p2")
+        pieces = self.store.pieces(self.tid)
+        self.assertEqual([(p["id"], p["state"], p["depends_on"]) for p in pieces],
+                         [("p1", "pending", []), ("p2", "building", ["p1"])])
+        self.assertEqual(self.store.piece(self.tid, "p2")["branch"], "team/x-p2")
+        self.assertIsNone(self.store.piece(self.tid, "p9"))
+        with self.assertRaises(ValueError):
+            self.store.update_piece(self.tid, "p1", title="no")
+
+    def test_checkpoints_are_taken_once(self):
+        self.store.add_checkpoint(self.tid, "start")
+        self.store.add_checkpoint(self.tid, "piece-merged:p1")
+        self.assertEqual(self.store.checkpoints(self.tid), ["start", "piece-merged:p1"])
+        self.assertEqual(self.store.take_checkpoints(self.tid), ["start", "piece-merged:p1"])
+        self.assertEqual(self.store.take_checkpoints(self.tid), [])
+
+    def test_taking_checkpoints_changes_the_thread_version(self):
+        self.store.add_checkpoint(self.tid, "start")
+        version = self.store.thread(self.tid)["version"]
+        self.store.take_checkpoints(self.tid)
+        self.assertGreater(self.store.thread(self.tid)["version"], version)
+
+    def test_attempts_and_events_carry_piece_and_role(self):
+        aid = self.store.new_attempt(self.tid, "team/x-p1", "/w", "local", piece_id="p1", role="builder")
+        self.assertEqual([a["id"] for a in self.store.live_attempts(self.tid)], [aid])
+        self.assertEqual([(a["piece_id"], a["role"]) for a in self.store.attempts(self.tid)], [("p1", "builder")])
+        self.store.add_events(self.tid, [{"id": "e1", "timestamp": "2026-10-07T10:00:00Z"}],
+                              piece_id="p1", role="builder")
+        self.store.add_events(self.tid, [{"id": "e2", "timestamp": "2026-10-07T11:00:00Z"}], role="lead")
+        events = self.store.events(self.tid)
+        self.assertEqual([(e["piece_id"], e["role"]) for e in events], [("p1", "builder"), ("", "lead")])
+        self.assertEqual(self.store.last_event_timestamp(self.tid, piece_id="p1", role="builder"),
+                         "2026-10-07T10:00:00Z")
+        self.assertEqual(self.store.last_event_timestamp(self.tid), "2026-10-07T11:00:00Z")
+
+    def test_reviews_and_pulls(self):
+        self.store.add_review(self.tid, "p1", "piece", 1, "local", "qwen", "changes", ["add a test"])
+        self.assertEqual(self.store.reviews(self.tid)[0]["notes"], ["add a test"])
+        self.store.record_pull(self.tid, 1, 7, "https://g/o/r/pulls/7")
+        self.assertEqual(self.store.pulls(self.tid)[0]["pr_number"], 7)
+
+    def test_a_team_job_is_retried_by_checkpoint_not_request_retry(self):
+        self.store.set_state(self.tid, "needs-you", "limit")
+        self.assertFalse(self.store.request_retry(self.tid, "retry requested"))
+        self.assertEqual(self.store.thread(self.tid)["reason"], "limit")
+
+    def test_an_old_database_gains_the_new_columns(self):
+        path = Path(self.dir.name) / "old.db"
+        with sqlite3.connect(path) as db:
+            db.executescript("CREATE TABLE threads (id TEXT PRIMARY KEY, kind TEXT NOT NULL, contact TEXT, "
+                             "tier TEXT, repo TEXT NOT NULL, instruction TEXT, title TEXT, issue INTEGER, "
+                             "container TEXT, state TEXT NOT NULL, created_at TEXT NOT NULL, "
+                             "updated_at TEXT NOT NULL, version INTEGER NOT NULL, followups INTEGER "
+                             "NOT NULL DEFAULT 0, pr_number INTEGER, pr_url TEXT, reason TEXT NOT NULL "
+                             "DEFAULT '', retries_used INTEGER NOT NULL DEFAULT 0);")
+        Store(path)
+        with sqlite3.connect(path) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
+        self.assertTrue({"team_json", "repos_json", "checkpoints_json", "lead_runs"} <= columns)

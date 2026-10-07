@@ -6,6 +6,7 @@ effect before the next one, so a restart resumes rather than repeats.
 
 from __future__ import annotations
 
+import collections
 import json
 import os
 import secrets
@@ -24,7 +25,7 @@ from messenger import naming, plan, tidy, worker_events
 from messenger.config import Contact
 from messenger.gitea import GiteaError
 from messenger.prompts import bead_prompt, direct_prompt, planning_prompt
-from messenger.store import now
+from messenger.store import TEAM_FINISHED, now
 
 PLANNER_BUDGET = 200_000  # broker tokens a frontier planner may spend; it only reads and writes one file
 # Either subscription may plan: capacity.decide picks whichever the usage gate allows.
@@ -52,6 +53,9 @@ GIT_NETWORK_SIGNS = ("Could not resolve host", "Failed to connect", "Connection 
 ATTEMPT_RUNTIMES = {isolation.LEGACY: "openhands", isolation.OPENCODE: "opencode-worker",
                     isolation.CLAUDE_CODE: "claude-code"}
 WORKER_RUNTIMES = {name: runtime for runtime, name in ATTEMPT_RUNTIMES.items()}
+NO_CHANGE = "the agent finished with no change"
+# What a finished worker's checkout gave: the verified candidate, what consume() read, and why it was refused.
+Gate = collections.namedtuple("Gate", "candidate consumed reason no_change")
 CLAUDE_QUEUED = "message queued: Claude takes it when its current turn ends"
 CLAUDE_FOLLOW_UP = ("The owner sent these messages while you worked (newest last). "
                     "Apply them to the same task, then finish as before:\n")
@@ -207,6 +211,8 @@ class Engine:
         # container -> broker token of a live Claude Code attempt, for its resumed
         # turns. Memory only: after a restart queued messages become a follow-up task.
         self._grants = {}
+        from messenger.team_engine import TeamRunner  # imports this module
+        self.team = TeamRunner(self)
 
     def _clean(self, exc, limit=500):
         """Error text safe to store or log: the Gitea token never leaves the engine."""
@@ -216,7 +222,8 @@ class Engine:
         return text[-limit:]
 
     def running_count(self):
-        return sum(1 for t in self.store.open_direct() if t["state"] in {"starting", "planning", "running"})
+        direct = sum(1 for t in self.store.open_direct() if t["state"] in {"starting", "planning", "running"})
+        return direct + self.store.live_team_attempts()
 
     def step(self, thread):
         handler = getattr(self, f"_on_{thread['state'].replace('-', '_')}", None)
@@ -455,36 +462,10 @@ class Engine:
                                      done_titles=[b["title"] for b in beads if b["state"] == "done"],
                                      verify_command=settings["verify_command"], new_repo=created,
                                      follow_ups=follow_ups, previous_failure=previous_failure)
-            if use_opencode:
-                models = {"model": resolved.model, "base_url": resolved.endpoint} if resolved else {}
-                worker = self.opencode_runtime.launch(str(workdir), name, **models)
-                self.store.update_attempt(attempt_id, endpoint=worker.endpoint,
-                                          key=worker.key, conversation=worker.conversation, stage="launched")
-                self.opencode_runtime.start_turn(self.store.attempt(attempt_id), prompt)
-            else:
-                claude_state = None
-                if provider == "claude":
-                    from fleet import claude_worker
-                    claude_state = claude_worker.ensure_state_dir(claude_worker.state_dir(workdir))
-                extra = {"engine": resolved} if resolved is not None else {}
-                worker, token = launch.start(str(workdir), prompt, provider, settings=settings, name=name,
-                                             on_worker=lambda n: self.store.update_attempt(attempt_id, container=n),
-                                             claude_state=claude_state, **extra)
-                if worker.runtime == isolation.CLAUDE_CODE and token:
-                    self._grants[worker.container] = token
+            worker = self.spawn(attempt_id, workdir, name, prompt, provider, resolved, settings,
+                                use_opencode=use_opencode, resumable=True)
         except Exception as exc:  # noqa: BLE001 - hand the thread back to the queue
-            cleanup = ""
-            try:
-                if use_opencode:
-                    self._stop_attempt(self.store.attempt(attempt_id))
-                else:
-                    launch.stop_and_revoke(name)
-            except Exception as stop_exc:  # noqa: BLE001 - the container may still be running
-                cleanup = f"; cleanup failed: {self._clean(stop_exc, 200)}"
-            # Finished, with the name kept: the next tick waits for it and the reaper stops it.
-            self.store.update_attempt(attempt_id, status="launch-failed", container=name,
-                                      detail=self._clean(exc) + cleanup, finished_at=now())
-            reason = f"launch failed: {self._clean(exc, 300)}{cleanup}"
+            reason = f"launch failed: {self.abort_spawn(attempt_id, name, exc, use_opencode=use_opencode)}"
             # step() never sees this failure, so count it here: a launch that
             # always fails (bad clone, broken image) must not relaunch forever.
             count, first_at = self._launch_failures.get(thread["id"], (0, self.clock()))
@@ -500,9 +481,7 @@ class Engine:
         for message in pending:
             self.store.mark_delivered(message["id"], attempt_id)
         if not use_opencode:
-            self.store.update_attempt(attempt_id, container=worker.container, endpoint=worker.endpoint,
-                                      key=worker.key, conversation=worker.conversation, stage="launched",
-                                      runtime=ATTEMPT_RUNTIMES.get(worker.runtime, "openhands"))
+            self.record_worker(attempt_id, worker)
         self.store.set_state(thread["id"], "running")
 
     def _existing_work(self, thread):
@@ -631,26 +610,14 @@ class Engine:
             budget = min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), PLANNER_BUDGET)
             # Read-only, enforced by the agent's permissions: a planner that
             # implements the task instead of planning it does the work twice.
-            extra = {"engine": resolved} if resolved is not None else {}
-            worker, _ = launch.start(str(workdir), prompt, planner,
-                                     settings=dict(settings, broker_budget=budget), name=name,
-                                     on_worker=lambda n: self.store.update_attempt(attempt_id, container=n),
-                                     read_only=True, writable=(plan.PLAN_FILE,), **extra)
+            worker = self.spawn(attempt_id, workdir, name, prompt, planner, resolved,
+                                dict(settings, broker_budget=budget), use_opencode=False,
+                                read_only=True, writable=(plan.PLAN_FILE,))
         except Exception as exc:  # noqa: BLE001 - a planner that cannot start means one bead
-            cleanup = ""
-            try:
-                launch.stop_and_revoke(name)
-            except Exception as stop_exc:  # noqa: BLE001 - the container may still be running
-                cleanup = f"; cleanup failed: {self._clean(stop_exc, 200)}"
-            # Finished, with the name kept: the next tick waits for it and the reaper stops it.
-            self.store.update_attempt(attempt_id, status="launch-failed", container=name,
-                                      detail=self._clean(exc) + cleanup, finished_at=now())
-            self._store_plan(thread, self._fallback_plan(thread), "fallback",
-                             f"planner could not start: {self._clean(exc, 300)}{cleanup}")
+            reason = self.abort_spawn(attempt_id, name, exc)
+            self._store_plan(thread, self._fallback_plan(thread), "fallback", f"planner could not start: {reason}")
             return
-        self.store.update_attempt(attempt_id, container=worker.container, endpoint=worker.endpoint,
-                                  key=worker.key, conversation=worker.conversation, stage="launched",
-                                  starting_sha=sha, runtime=ATTEMPT_RUNTIMES.get(worker.runtime, "openhands"))
+        self.record_worker(attempt_id, worker, starting_sha=sha)
 
     def _planning_messages(self, thread):
         """The owner's messages a planner reads: delivered ones, then pending ones."""
@@ -740,6 +707,96 @@ class Engine:
         """
         return isolation.terminal_status(worker)
 
+    def worker_status(self, attempt):
+        """The attempt's terminal status, or None while its worker runs."""
+        if attempt["runtime"] == "opencode":
+            return self.opencode_runtime.status(attempt)
+        return self._worker_outcome(self.worker(attempt))
+
+    def spawn(self, attempt_id, workdir, name, prompt, provider, resolved, settings, *, use_opencode,
+              resumable=False, read_only=False, writable=()):
+        """Start one worker in a prepared checkout. An OpenCode worker is recorded here;
+        a fleet worker is returned for record_worker once the caller is ready."""
+        if use_opencode:
+            models = {"model": resolved.model, "base_url": resolved.endpoint} if resolved else {}
+            worker = self.opencode_runtime.launch(str(workdir), name, **models)
+            self.store.update_attempt(attempt_id, endpoint=worker.endpoint,
+                                      key=worker.key, conversation=worker.conversation, stage="launched")
+            self.opencode_runtime.start_turn(self.store.attempt(attempt_id), prompt)
+            return worker
+        options = {"read_only": True, "writable": tuple(writable)} if read_only else {}
+        if resumable:
+            # Only a resumable Claude Code worker keeps a session directory for its next turn.
+            claude_state = None
+            if provider == "claude":
+                from fleet import claude_worker
+                claude_state = claude_worker.ensure_state_dir(claude_worker.state_dir(workdir))
+            options["claude_state"] = claude_state
+        if resolved is not None:
+            options["engine"] = resolved
+        worker, token = launch.start(str(workdir), prompt, provider, settings=settings, name=name,
+                                     on_worker=lambda n: self.store.update_attempt(attempt_id, container=n),
+                                     **options)
+        # The grant is kept only to resume a session; a one-turn worker's is revoked on its stop.
+        if resumable and worker.runtime == isolation.CLAUDE_CODE and token:
+            self._grants[worker.container] = token
+        return worker
+
+    def record_worker(self, attempt_id, worker, **fields):
+        self.store.update_attempt(attempt_id, container=worker.container, endpoint=worker.endpoint,
+                                  key=worker.key, conversation=worker.conversation, stage="launched",
+                                  runtime=ATTEMPT_RUNTIMES.get(worker.runtime, "openhands"), **fields)
+
+    def abort_spawn(self, attempt_id, name, exc, *, use_opencode=False):
+        """Stop a worker whose launch raised and finish its attempt; returns why, for the thread."""
+        cleanup = ""
+        try:
+            if use_opencode:
+                self._stop_attempt(self.store.attempt(attempt_id))
+            else:
+                launch.stop_and_revoke(name)
+        except Exception as stop_exc:  # noqa: BLE001 - the container may still be running
+            cleanup = f"; cleanup failed: {self._clean(stop_exc, 200)}"
+        # Finished, with the name kept: the next tick waits for it and the reaper stops it.
+        self.store.update_attempt(attempt_id, status="launch-failed", container=name,
+                                  detail=self._clean(exc) + cleanup, finished_at=now())
+        return f"{self._clean(exc, 300)}{cleanup}"
+
+    def finish_worker(self, thread, attempt, status):
+        """Stop a worker that reached *status* and record it; StopFailed propagates."""
+        if attempt["runtime"] != "opencode":
+            self._cache_final_events(thread, attempt)
+        self._stop_attempt(attempt)
+        isolation.reclaim_candidate(attempt["workspace"])
+        self.store.update_attempt(attempt["id"], status=status, finished_at=now())
+
+    def gate(self, attempt, trusted, clone, settings, consume=lambda workspace: None):
+        """Import a finished worker's checkout into *trusted* and run every publication check."""
+        start = attempt["starting_sha"]
+        try:
+            candidate = recovery.import_candidate(attempt["workspace"], trusted, clone, attempt["branch"],
+                                                  token=self.token, starting_sha=start)
+            if candidate and candidate.changed and candidate.detail.startswith(tidy.CHECK_PREFIX):
+                # Whitespace the agent left behind is fixed here, not held against it.
+                tidy.strip_whitespace(candidate.workspace, start)
+                candidate = recovery.inspect_trusted(candidate.workspace)
+            rejected = bool(candidate and candidate.changed and recovery.publication_rejected(candidate))
+        except Exception as exc:  # noqa: BLE001 - an unimportable candidate is a failed attempt
+            if self._network(exc):
+                raise  # the clone from Gitea failed: step() keeps the thread waiting
+            return Gate(None, None, f"the candidate could not be imported: {self._clean(exc, 300)}", False)
+        if not candidate or not candidate.changed:
+            return Gate(candidate, None, NO_CHANGE, True)
+        if rejected:
+            return Gate(candidate, None, tidy.summarize(self._clean(candidate.detail, 4000)), False)
+        consumed = consume(candidate.workspace)
+        if _no_change(candidate.workspace, start):
+            return Gate(candidate, consumed, NO_CHANGE, True)
+        verification = recovery.verify(candidate, settings["verify_command"])
+        if not verification.passed:
+            return Gate(candidate, consumed, self._verification_reason(verification.detail, settings), False)
+        return Gate(candidate, consumed, "", False)
+
     def _deliver_pending(self, thread, attempt):
         """Send the owner's queued messages to the live worker, oldest first."""
         if attempt["runtime"] == "claude-code":
@@ -767,10 +824,12 @@ class Engine:
 
     def _cache_final_events(self, thread, attempt):
         """The poller may not have read the last events; read them before the stop."""
+        # A team worker's events are tagged with its piece and role; a direct thread's are not.
+        tags = {"piece_id": attempt["piece_id"], "role": attempt["role"]} if attempt.get("role") else {}
         try:
             self.store.add_events(thread["id"], worker_events.fetch_events(
-                self.worker(attempt), self.store.last_event_timestamp(thread["id"])),
-                bead_seq=attempt["bead_seq"], series=attempt["series"])
+                self.worker(attempt), self.store.last_event_timestamp(thread["id"], **tags)),
+                bead_seq=attempt["bead_seq"], series=attempt["series"], **tags)
         except Exception as exc:  # noqa: BLE001 - never blocks the stop
             print(f"messenger: {thread['id']} final events unavailable: {self._clean(exc)}",
                   file=sys.stderr)
@@ -783,8 +842,7 @@ class Engine:
             # launch again, as a restart before launch does.
             self.store.set_state(thread["id"], "queued", "running with no worker attempt; relaunching")
             return
-        status = (self.opencode_runtime.status(attempt) if attempt["runtime"] == "opencode"
-                  else self._worker_outcome(self.worker(attempt)))
+        status = self.worker_status(attempt)
         if not status:
             # Still working: steer it now. A terminal worker never gets a message
             # (it would be lost); it stays pending and becomes a follow-up.
@@ -794,12 +852,8 @@ class Engine:
             return  # An accepted turn still needs its durable delivery mark.
         if status == "FINISHED" and attempt["runtime"] == "claude-code" and self._resume_claude(thread, attempt):
             return
-        if attempt["runtime"] != "opencode":
-            self._cache_final_events(thread, attempt)
         # StopFailed propagates to step(): an unquiesced checkout is never imported.
-        self._stop_attempt(attempt)
-        isolation.reclaim_candidate(attempt["workspace"])
-        self.store.update_attempt(attempt["id"], status=status, finished_at=now())
+        self.finish_worker(thread, attempt, status)
         if status != "FINISHED":
             return self._fail_attempt(thread, self.store.attempt(attempt["id"]), f"the agent ended {status}")
         self.store.set_state(thread["id"], "publishing")
@@ -845,33 +899,13 @@ class Engine:
         if attempt["stage"] == "launched" and beaded:
             return self._publish_bead(thread, attempt, settings)
         if attempt["stage"] == "launched":
-            try:
-                candidate = recovery.import_candidate(attempt["workspace"], trusted, self.git.clone_url(repo),
-                                                      branch, token=self.token,
-                                                      starting_sha=attempt["starting_sha"])
-                if (candidate and candidate.changed
-                        and candidate.detail.startswith(tidy.CHECK_PREFIX)):
-                    # Whitespace the agent left behind is fixed here, not held against it.
-                    tidy.strip_whitespace(candidate.workspace, attempt["starting_sha"])
-                    candidate = recovery.inspect_trusted(candidate.workspace)
-                rejected = bool(candidate and candidate.changed and recovery.publication_rejected(candidate))
-            except Exception as exc:  # noqa: BLE001 - an unimportable candidate is a failed attempt
-                if self._network(exc):
-                    raise  # the clone from Gitea failed: step() keeps the thread waiting
-                return self._fail_attempt(thread, attempt,
-                                          f"the candidate could not be imported: {self._clean(exc, 300)}")
-            if not candidate or not candidate.changed:
-                return self._fail_attempt(thread, attempt, "the agent finished with no change")
-            if rejected:
-                return self._fail_attempt(thread, attempt, tidy.summarize(self._clean(candidate.detail, 4000)))
-            assumptions = extract_assumptions(candidate.workspace)
-            request = naming.read_request(candidate.workspace) if thread["repo_created"] else None
-            if _no_change(candidate.workspace, attempt["starting_sha"]):
-                return self._fail_attempt(thread, attempt, "the agent finished with no change")
-            verification = recovery.verify(candidate, settings["verify_command"])
-            if not verification.passed:
-                return self._fail_attempt(thread, attempt,
-                                          self._verification_reason(verification.detail, settings))
+            def consume(workspace):
+                return (extract_assumptions(workspace),
+                        naming.read_request(workspace) if thread["repo_created"] else None)
+            gated = self.gate(attempt, trusted, self.git.clone_url(repo), settings, consume)
+            if gated.reason:
+                return self._fail_attempt(thread, attempt, gated.reason)
+            candidate, (assumptions, request) = gated.candidate, gated.consumed
             subject = neutralize(thread["instruction"].splitlines()[0][:60])
             sha = recovery.commit(candidate, f"{subject} (fleet {thread['id']})")
             _write_private(pr_body_path(trusted), pr_body(thread, assumptions))
@@ -1110,19 +1144,26 @@ class Engine:
         thread keeps it pending for its next attempt or follow-up.
         """
         thread = self.store.thread(thread_id)
-        if thread is None or thread["kind"] != "direct":
+        if thread is None or thread["kind"] not in ("direct", "team"):
             raise PermissionError("ticket threads are read-only; use the Gitea issue")
+        if thread["kind"] == "team" and thread["state"] in TEAM_FINISHED:
+            raise PermissionError("this job has finished")  # nothing would ever read it
         text = (text or "").strip()
         if not text or len(text) > MESSAGE_LIMIT:
             raise ValueError(f"message must be 1-{MESSAGE_LIMIT} characters")
         self.store.add_message(thread_id, text)
+        if thread["kind"] == "team":
+            self.store.add_checkpoint(thread_id, "owner-message")
         self._wake()
         return "queued"
 
     def retry(self, thread_id):
-        """Record a retry request on a stalled thread; the engine applies it."""
+        """Record a retry request on a stalled thread or a team job that needs you; the engine applies it."""
         thread = self.store.thread(thread_id)
-        if thread and thread["kind"] == "direct" and self.store.request_retry(thread_id, RETRY_REQUESTED):
+        if thread and thread["kind"] == "team" and thread["state"] == "needs-you":
+            self.store.add_checkpoint(thread_id, "retry")
+            self._wake()
+        elif thread and thread["kind"] == "direct" and self.store.request_retry(thread_id, RETRY_REQUESTED):
             self._wake()
 
     def _requeue_stalled(self, thread, reason):
@@ -1173,6 +1214,7 @@ class Engine:
             self._start_follow_ups()
             for thread in self.store.open_direct():
                 self.step(thread)
+            self.team.tick()
 
     def recover(self):
         """Resume every unfinished thread after a restart; never drop a candidate."""
@@ -1182,6 +1224,7 @@ class Engine:
                     self._resume_starting(thread, self.store.current_attempt(thread["id"]))
                 elif thread["state"] == "planning":
                     self._on_planning(thread)
+            self.team.recover()
 
     def reap_orphans(self):
         """Stop running workers whose attempt this store finished, interrupted or abandoned.

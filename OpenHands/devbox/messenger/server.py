@@ -25,8 +25,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
 from fleet import view_registry
-from messenger import avatars, capacity, config, jobs, models, tickets
-from messenger.store import JobLimit
+from messenger import avatars, capacity, config, jobs, models, team, tickets
+from messenger.store import TEAM_FINISHED, JobLimit, Store
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
                  "pr_number", "pr_url", "followups", "repo_created", "planner", "bead_seq", "api_client",
@@ -39,12 +39,25 @@ JOB_LIMIT_RETRY_SECONDS = 60  # a job takes minutes; sooner would only be refuse
 LIVE_STATES = {"starting", "planning", "running"}
 TICKET_REF = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
 CONFLICT = "settings changed elsewhere; reload and reapply"
+PIECE_KEYS = ("id", "repo", "title", "description", "acceptance", "builder", "depends_on", "state", "note",
+              "branch", "pr_number", "pr_url", "review_rounds", "rebases")
+REVIEW_KEYS = ("piece_id", "kind", "round", "agent", "model", "verdict", "notes")
+TEAM_INSTRUCTION_LIMIT = 20_000
+TEAM_REPOS = 5
 
 
 class RequestError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
         self.status, self.message = status, message
+
+
+class BadInput(Exception):
+    """A refused request body; the router answers 400 {"error": message, "field": field}."""
+
+    def __init__(self, field, message):
+        super().__init__(message)
+        self.field, self.message = field, message
 
 
 def body_length(headers, limit=MAX_BODY):
@@ -104,7 +117,7 @@ def model_warnings(settings):
 
 def public_thread(row):
     data = {k: row.get(k) for k in PUBLIC_THREAD}
-    data["readonly"] = row.get("kind") != "direct"
+    data["readonly"] = row.get("kind") not in ("direct", "team")
     data["repo_created"] = bool(row.get("repo_created"))
     data["planner"] = row.get("planner", "")
     data["bead_seq"] = row.get("bead_seq", 0)
@@ -181,7 +194,10 @@ class App:
             ("POST", r"/api/alerts/dismiss", self._dismiss_alert),
             ("GET", r"/api/contacts/([a-z0-9-]+)/threads", self._threads),
             ("POST", r"/api/contacts/([a-z0-9-]+)/threads", self._create),
+            ("GET", r"/api/threads", self._list_threads),
+            ("POST", r"/api/threads", self._create_thread),
             ("GET", r"/api/threads/([A-Za-z0-9_.-]+)", self._thread),
+            ("PUT", r"/api/threads/([A-Za-z0-9_.-]+)/team", self._change_team),
             ("GET", r"/api/threads/([A-Za-z0-9_.-]+)/events", self._events),
             ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/messages", self._message),
             ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/retry", self._retry),
@@ -189,7 +205,10 @@ class App:
         for verb, pattern, handler in routes:
             match = re.fullmatch(pattern, url.path)
             if match and verb == method:
-                return handler(*match.groups(), payload=payload, query=query)
+                try:
+                    return handler(*match.groups(), payload=payload, query=query)
+                except BadInput as exc:
+                    return self._json(400, {"error": exc.message, "field": exc.field})
         return self._json(404, {"error": "not found"})
 
     def precheck(self, method, path, headers):
@@ -292,6 +311,91 @@ class App:
         self.wake.set()
         return self._json(201, public_thread(self.store.thread(tid)))
 
+    # -- team jobs (chats start from a contact; team jobs from these routes)
+    def _list_threads(self, payload=None, query=None):
+        if (query or {}).get("kind") != ["team"]:
+            raise BadInput("kind", "kind must be team")
+        listed = []
+        for row in self.store.team_threads():
+            states = [p["state"] for p in self.store.pieces(row["id"])]
+            listed.append({**public_thread(row), "pieces_total": len(states), "pieces_merged": states.count("merged")})
+        return self._json(200, {"threads": listed})
+
+    def _create_thread(self, payload=None, query=None):
+        payload = payload if isinstance(payload, dict) else {}
+        if payload.get("kind") != "team":
+            raise BadInput("kind", "Only team jobs are created here; chats start from an agent.")
+        instruction, repos, chosen = self._team_input(payload)
+        job = self.store.create_team(repos[0], instruction, chosen, repos)
+        self.wake.set()
+        return self._json(201, {"thread": public_thread(self.store.thread(job))})
+
+    def _change_team(self, thread_id, payload=None, query=None):
+        row = self.store.thread(thread_id)
+        if row is None or row["kind"] != "team":
+            return self._json(404, {"error": "no such team job"})
+        if row["state"] in TEAM_FINISHED:
+            return self._json(409, {"error": "this job has finished"})
+        payload = payload if isinstance(payload, dict) else {}
+        _, repos, chosen = self._team_input({**payload, "instruction": row["instruction"]})
+        held = sorted({p["repo"] for p in self.store.pieces(thread_id)
+                       if p["state"] not in ("merged", "cancelled") and p["repo"] not in repos})
+        if held:
+            raise BadInput("repos", f"Keep {', '.join(held)}: pieces there are not finished.")
+        self.store.set_team(thread_id, chosen, repos)
+        self.store.add_checkpoint(thread_id, "team-changed")
+        self.wake.set()
+        return self._json(200, {"thread": public_thread(self.store.thread(thread_id))})
+
+    def _team_input(self, payload, *, scope=None):
+        """(instruction, repos, team) for a valid team job, else BadInput naming the field.
+
+        Shared by the owner's routes and the job API. *scope* is the ApiClient
+        whose repository globs (checked before the Gitea write check, as for a
+        direct job) and contacts also apply, the default team's agents included;
+        the team defaults to the one in fleet settings.
+        """
+        instruction = payload.get("instruction")
+        instruction = instruction.strip() if isinstance(instruction, str) else ""
+        if not instruction:
+            raise BadInput("instruction", "Describe what the team should build.")
+        if len(instruction) > TEAM_INSTRUCTION_LIMIT:
+            raise BadInput("instruction", f"Keep the request under {TEAM_INSTRUCTION_LIMIT:,} characters.")
+        repos = payload.get("repos")
+        if not isinstance(repos, list) or not 1 <= len(repos) <= TEAM_REPOS:
+            raise BadInput("repos", f"Choose between one and {TEAM_REPOS} repositories.")
+        if not all(isinstance(repo, str) and config.REPO.fullmatch(repo) for repo in repos):
+            raise BadInput("repos", "Each repository must look like owner/name.")
+        if len(set(repos)) != len(repos):
+            raise BadInput("repos", "Name each repository once.")
+        for repo in repos:
+            if scope is not None and not scope.may_use_repo(repo):
+                raise BadInput("repos", f"This client may not work in {repo}.")
+        for repo in repos:
+            if not self.can_write(repo):
+                raise BadInput("repos", f"{repo} is not a repository the fleet can write to.")
+        settings = fleet_settings.current(self.settings_path)
+        raw = payload.get("team")
+        if not raw:
+            document = settings.to_json()
+            raw = document.get("team") or fleet_settings.default_team(document["agents"],
+                                                                      document["fleet"]["max_direct_workers"])
+        try:
+            chosen = team.parse(raw)
+        except team.TeamError as exc:
+            raise BadInput(exc.field, exc.message) from None
+        if scope is not None:
+            for field, agent_id in (("team.lead", chosen["lead"]),
+                                    *(("team.builders", b) for b in chosen["builders"]),
+                                    ("team.piece_reviewer", chosen["piece_reviewer"]),
+                                    ("team.final_reviewer", chosen["final_reviewer"])):
+                if agent_id not in scope.contacts:
+                    raise BadInput(field, f"This client may not use {agent_id}.")
+        problems = team.check(chosen, settings)
+        if problems:
+            raise BadInput(*problems[0])
+        return instruction, repos, chosen
+
 
     # -- fleet settings (owner only: cookie session; job-API bearer tokens never reach these)
     def _settings(self, payload=None, query=None):
@@ -386,6 +490,8 @@ class App:
                                              "change its contacts first"})
         raw = current.to_json()
         raw["agents"] = [item for item in raw["agents"] if item["id"] != agent_id]
+        raw["team"] = fleet_settings.scrub_team(raw["team"], agent_id, raw["agents"],
+                                                raw["fleet"]["max_direct_workers"])
         with self.avatar_lock:
             saved = self._saved(raw, current.version)
             if not isinstance(saved, fleet_settings.Settings):
@@ -502,13 +608,19 @@ class App:
                       for bead in self.store.plan(row["id"], series)],
         } for series in range(row.get("followups", 0) + 1)
             if self.store.plan(row["id"], series)]
-        attempt = self.store.current_attempt(row["id"]) if row.get("kind") != "ticket" else None
+        # A team job runs many attempts at once; its pieces and reviews say what each is doing.
+        attempt = self.store.current_attempt(row["id"]) if row.get("kind") == "direct" else None
         data["model"] = attempt["model"] if attempt else ""
         data["stage"] = attempt["stage"] if attempt else ""
         data["verify_command"] = self._verify_command(row, attempt)
         repo = row.get("repo") or ""
         data["repo_url"] = f"{self.gitea_url.rstrip('/')}/{repo}" if repo and self.gitea_url else None
         data["live_usage"] = self._live_usage(row)
+        if row.get("kind") == "team":
+            data.update(team=Store.team(row), repos=Store.repos(row), lead_runs=row["lead_runs"],
+                        final_rounds=row["final_rounds"],
+                        pieces=[{key: p[key] for key in PIECE_KEYS} for p in self.store.pieces(row["id"])],
+                        reviews=[{key: r[key] for key in REVIEW_KEYS} for r in self.store.reviews(row["id"])])
         return data
 
     def _verify_command(self, row, attempt):
@@ -532,7 +644,7 @@ class App:
 
     def _live_usage(self, row):
         """The running worker's broker usage so far; None when idle or the broker is unreachable."""
-        if row.get("state") not in LIVE_STATES:
+        if row.get("state") not in LIVE_STATES or row.get("kind") == "team":
             return None
         if row.get("kind") == "ticket":
             container = row.get("container")
@@ -570,8 +682,11 @@ class App:
         return items
 
     def _message(self, thread_id, payload=None, query=None):
-        if self.store.thread(thread_id) is None:
+        row = self.store.thread(thread_id)
+        if row is None:
             return self._json(404, {"error": "no such thread"})
+        if row["kind"] == "team" and row["state"] in TEAM_FINISHED:
+            return self._json(409, {"error": "this job has finished"})
         text = payload.get("text") if isinstance(payload, dict) else None
         try:
             result = self.engine.post_message(thread_id, text if isinstance(text, str) else "")
@@ -611,7 +726,10 @@ class App:
         for verb, pattern, handler in routes:
             match = re.fullmatch(pattern, path)
             if match and verb == method:
-                return handler(client, *match.groups(), payload=payload)
+                try:
+                    return handler(client, *match.groups(), payload=payload)
+                except BadInput as exc:
+                    return self._json(400, {"error": exc.message, "field": exc.field})
         return self._json(404, {"error": "not found"})
 
     def _job(self, row):
@@ -621,7 +739,7 @@ class App:
     def _owned(self, client, job_id):
         """The client's own job thread, or None: another client's job reads as missing."""
         row = self.store.thread(job_id)
-        if row is None or row.get("kind") != "direct" or row.get("api_client") != client.name:
+        if row is None or row.get("kind") not in ("direct", "team") or row.get("api_client") != client.name:
             return None
         return row
 
@@ -630,7 +748,8 @@ class App:
             return self._json(400, {"error": "body must be a JSON object"})
         contact_id, ref = payload.get("contact"), payload.get("client_ref", "")
         callback = payload.get("callback_url", "")
-        if not isinstance(contact_id, str):
+        team_job = payload.get("kind") == "team"  # a team job names repos and a team, not a contact
+        if not team_job and not isinstance(contact_id, str):
             return self._json(400, {"error": "contact must be a string"})
         if not isinstance(ref, str) or len(ref) > jobs.CLIENT_REF_LIMIT or not ref.isprintable():
             return self._json(400, {"error": f"client_ref must be a printable string of at most "
@@ -645,6 +764,8 @@ class App:
             return self._json(400, {"error": "callback_url must be an http(s) URL on an allowed host"})
         if callback and not client.callback_secret:
             return self._json(400, {"error": "this client has no callback secret; mint one with messenger.apitoken"})
+        if team_job:
+            return self._job_create_team(client, payload, ref, callback)
         new_repo, repo = payload.get("new_repo", False), payload.get("repo")
         if not isinstance(new_repo, bool):
             return self._json(400, {"error": "new_repo must be true or false"})
@@ -661,12 +782,25 @@ class App:
             tid, created = self.store.create_job(client.name, ref, contact_id, repo, instruction, callback,
                                                  max_open=client.max_open_jobs)
         except JobLimit as exc:
-            return self._json(429, {"error": f"this client already has {exc.open_jobs} jobs that are not done"
-                                             f" (max_open_jobs {exc.limit}); retry once one finishes"},
-                              {"Retry-After": str(JOB_LIMIT_RETRY_SECONDS)})
+            return self._job_limit(exc)
         if created:
             self.wake.set()
         return self._json(201 if created else 200, self._job(self.store.thread(tid)))
+
+    def _job_create_team(self, client, payload, ref, callback):
+        instruction, repos, chosen = self._team_input(payload, scope=client)
+        try:
+            tid = self.store.create_team(repos[0], instruction, chosen, repos, api_client=client.name,
+                                         client_ref=ref, callback_url=callback, max_open=client.max_open_jobs)
+        except JobLimit as exc:
+            return self._job_limit(exc)
+        self.wake.set()
+        return self._json(201, self._job(self.store.thread(tid)))
+
+    def _job_limit(self, exc):
+        return self._json(429, {"error": f"this client already has {exc.open_jobs} jobs that are not done"
+                                         f" (max_open_jobs {exc.limit}); retry once one finishes"},
+                          {"Retry-After": str(JOB_LIMIT_RETRY_SECONDS)})
 
     def _job_get(self, client, job_id, payload=None):
         row = self._owned(client, job_id)
