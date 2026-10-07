@@ -371,15 +371,14 @@ class Store:
             db.execute("UPDATE threads SET updated_at = ?, version = ? WHERE id = ?", (now(), v, thread_id))
 
     def request_retry(self, thread_id, reason):
-        """Mark a stalled direct or stalled/needs-you team thread for retry, atomically; False otherwise."""
+        """Mark a stalled direct thread for retry, atomically; False if not stalled."""
         with closing(self._connect()) as db, db:
-            if not db.execute("SELECT 1 FROM threads WHERE id = ? AND kind IN ('direct', 'team')"
-                              " AND state IN ('stalled', 'needs-you')",
+            if not db.execute("SELECT 1 FROM threads WHERE id = ? AND kind = 'direct' AND state = 'stalled'",
                               (thread_id,)).fetchone():
                 return False
             v = self._bump(db)
             db.execute("UPDATE threads SET reason = ?, updated_at = ?, version = ? WHERE id = ?"
-                       " AND state IN ('stalled', 'needs-you')", (reason, now(), v, thread_id))
+                       " AND state = 'stalled'", (reason, now(), v, thread_id))
             return True
 
     def attempts(self, thread_id):

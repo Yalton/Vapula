@@ -406,13 +406,16 @@ class TeamStoreTests(unittest.TestCase):
                          "2026-10-07T10:00:00Z")
         self.assertEqual(self.store.last_event_timestamp(self.tid), "2026-10-07T11:00:00Z")
 
-    def test_reviews_pulls_and_retry(self):
+    def test_reviews_and_pulls(self):
         self.store.add_review(self.tid, "p1", "piece", 1, "local", "qwen", "changes", ["add a test"])
         self.assertEqual(self.store.reviews(self.tid)[0]["notes"], ["add a test"])
         self.store.record_pull(self.tid, 1, 7, "https://g/o/r/pulls/7")
         self.assertEqual(self.store.pulls(self.tid)[0]["pr_number"], 7)
+
+    def test_a_team_job_is_retried_by_checkpoint_not_request_retry(self):
         self.store.set_state(self.tid, "needs-you", "limit")
-        self.assertTrue(self.store.request_retry(self.tid, "retry requested"))
+        self.assertFalse(self.store.request_retry(self.tid, "retry requested"))
+        self.assertEqual(self.store.thread(self.tid)["reason"], "limit")
 
     def test_an_old_database_gains_the_new_columns(self):
         path = Path(self.dir.name) / "old.db"
