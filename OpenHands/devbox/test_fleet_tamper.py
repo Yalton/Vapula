@@ -63,7 +63,7 @@ class StdlibTamperTests(unittest.TestCase):
                 "from unittest import mock\n@mock.patch('hashlib.sha256')\ndef test_x(m): pass\n",
                 "from unittest.mock import patch\ndef test_x():\n    with patch('hashlib.sha256'):\n        pass\n",
                 "import unittest.mock\nunittest.mock.patch('builtins.len').start()\n",
-                "from unittest.mock import patch\nwith patch(\n    'os.path.exists',\n    return_value=True):\n    pass\n"):
+                "from unittest.mock import patch\nwith patch(\n    'json.loads',\n    return_value={}):\n    pass\n"):
             with self.subTest(source=source):
                 self.assertTrue(scan_new("tests/test_x.py", source))
 
@@ -75,10 +75,16 @@ class StdlibTamperTests(unittest.TestCase):
                 "import hashlib\ndef test_x(monkeypatch):\n    monkeypatch.setattr(hashlib, 'sha256', None)\n",
                 "import hashlib\nsetattr(hashlib, 'sha256', None)\n",
                 "import builtins\nbuiltins.len = lambda x: 0\n",
-                "import os.path\nos.path.exists = lambda p: True\n",
+                "import math\nmath.pi = 3\n",
                 "import sys\nsys.modules['hashlib'] = object()\n"):
             with self.subTest(source=source):
                 self.assertTrue(scan_new("tests/test_x.py", source))
+
+    def test_this_repos_own_tests_raise_no_flags(self):
+        # Every test file here, judged as if wholly new, is honest test code.
+        for path in sorted(Path(__file__).parent.glob("test_*.py")):
+            with self.subTest(path=path.name):
+                self.assertEqual(scan_new(path.name, path.read_text()), [])
 
     def test_project_collaborator_patches_are_not_flagged(self):
         for source in (
@@ -89,7 +95,12 @@ class StdlibTamperTests(unittest.TestCase):
                 "def test_x(monkeypatch):\n    monkeypatch.setattr('mypkg.client.fetch', None)\n",
                 "from mypkg import client\ndef test_x(monkeypatch):\n"
                 "    monkeypatch.setattr(client, 'fetch', None)\n",
-                # Narrow process seams: these cannot change what code computes.
+                # Stdlib I/O boundaries: faking these isolates, it does not cheat.
+                "from unittest.mock import patch\n@patch('subprocess.run')\ndef test_x(m): pass\n",
+                "from unittest.mock import patch\nwith patch('urllib.request.urlopen'): pass\n",
+                "import os.path\nos.path.exists = lambda p: True\n",
+                "import datetime\nfrom unittest import mock\nmock.patch.object(datetime, 'datetime')\n",
+                "from unittest.mock import patch\nwith patch('builtins.open'): pass\n",
                 "from unittest.mock import patch\n@patch('time.sleep')\ndef test_x(m): pass\n",
                 "def test_x(monkeypatch):\n    monkeypatch.setattr('sys.argv', ['prog'])\n",
                 "from unittest.mock import patch\nwith patch('builtins.input', return_value='y'): pass\n",

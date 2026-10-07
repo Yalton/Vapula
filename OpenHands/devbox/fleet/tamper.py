@@ -18,8 +18,15 @@ added to test files (``test_*.py``, ``*_test.py``, anything under a
 
 Patching the project's own collaborators (``patch('mypkg.client.fetch')``,
 ``patch.object(self.service, 'run')``) is ordinary test design and is never
-flagged.  Nor are a few process seams (``ALLOWED_SEAMS``) whose fakes change
-what a program reads or waits for, not what it computes.
+flagged.  Nor is any patch of a stdlib I/O boundary: the process, filesystem,
+network, clock, randomness, signal, platform and logging modules (and their
+submodules) in ``BOUNDARY_MODULES``, plus ``builtins.open``/``input``/``print``
+in ``BOUNDARY_NAMES``.  Faking those isolates a test from the outside world.
+Everything else in the stdlib stays flagged (hashlib, hmac, math, json, re,
+base64, decimal, operator, functools, collections, struct, zlib, unittest...):
+there a fake changes the answer under test rather than isolating I/O.
+``sys.modules[...] = ...`` is still flagged, because it replaces whichever
+module it names, not ``sys`` itself.
 
 Limits, kept deliberately so false positives stay low:
 
@@ -49,12 +56,20 @@ import subprocess
 import sys
 
 STDLIB_MODULES = frozenset(getattr(sys, "stdlib_module_names", ())) | {"builtins", "__builtin__"}
-# Seams that change a program's inputs, outputs or pacing rather than the
-# result of a computation. Tests patch these all the time.
-ALLOWED_SEAMS = frozenset({
-    "sys.argv", "sys.stdin", "sys.stdout", "sys.stderr", "os.environ",
-    "time.sleep", "builtins.input", "builtins.print",
+# Stdlib I/O boundaries. Patching these modules or their submodules, whatever
+# the attribute, isolates a test from processes, files, the network, the clock
+# or the host; it does not change what the code under test computes.
+BOUNDARY_MODULES = frozenset({
+    # process and filesystem
+    "subprocess", "os", "shutil", "tempfile", "pathlib", "io", "glob",
+    # network
+    "urllib", "http", "socket", "ssl", "smtplib", "ftplib", "email", "select",
+    "selectors", "asyncio",
+    # clock, randomness, host and process environment
+    "time", "datetime", "random", "secrets", "uuid", "signal", "getpass",
+    "platform", "logging", "sys",
 })
+BOUNDARY_NAMES = frozenset({"builtins.open", "builtins.input", "builtins.print"})
 SPECIAL_FILES = {"conftest.py", "sitecustomize.py", "usercustomize.py"}
 TEST_DIRECTORIES = {"test", "tests", "testing"}
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -132,7 +147,8 @@ def _dotted(node: ast.AST, aliases: dict[str, str]) -> str | None:
 def _stdlib(dotted: str | None) -> bool:
     if not dotted:
         return False
-    return dotted.split(".")[0] in STDLIB_MODULES and dotted not in ALLOWED_SEAMS
+    top = dotted.split(".")[0]
+    return top in STDLIB_MODULES and top not in BOUNDARY_MODULES and dotted not in BOUNDARY_NAMES
 
 
 def _string(node: ast.AST | None) -> str | None:
