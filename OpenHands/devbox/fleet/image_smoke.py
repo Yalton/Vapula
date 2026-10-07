@@ -54,6 +54,23 @@ EYESOL8_XVFB = ("/opt/uv-tools/eyesol8/bin/python -c " + shlex.quote(
     'finally:\n'
     '    s.stop(grace_seconds=0)\n'
     'print("eyesol8 xvfb ok")'))
+# Godot renders a frame on that same Xvfb backend: a throwaway project whose
+# script quits after its first frame, run the way a worker runs a game.
+GODOT_XVFB = ("/opt/uv-tools/eyesol8/bin/python -c " + shlex.quote(
+    'import pathlib, tempfile\n'
+    'from eyesol8.session import Session\n'
+    'project = pathlib.Path(tempfile.mkdtemp())\n'
+    '(project / "project.godot").write_text("config_version=5\\n")\n'
+    '(project / "frame.gd").write_text("extends SceneTree\\n'
+    'func _process(_delta):\\n\\tprint(\\"godot frame ok\\")\\n\\tquit()\\n\\treturn true\\n")\n'
+    's = Session.start(["godot", "--audio-driver", "Dummy", "--rendering-driver", "opengl3",\n'
+    '                   "--path", str(project), "-s", "frame.gd"], backend="xvfb", width=64, height=48)\n'
+    'try:\n'
+    '    s.wait_for_log("llvmpipe", timeout=60)\n'
+    '    s.wait_for_log("godot frame ok", timeout=60)\n'
+    'finally:\n'
+    '    s.stop(grace_seconds=0)\n'
+    'print("godot xvfb ok")'))
 # Each line prints one fact; any failure stops the script nonzero.
 SCRIPT = "; ".join([
     "set -eu",
@@ -70,6 +87,8 @@ SCRIPT = "; ".join([
     "test ! -e /workspace/.serena",
     CHROMIUM,
     EYESOL8_XVFB,
+    "echo godot $(godot --headless --version)",
+    GODOT_XVFB,
     "cargo --version",
     "rustc --version",
     'test "$CARGO_HOME" = /workspace/.fleet-cache/cargo',

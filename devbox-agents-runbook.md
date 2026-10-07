@@ -277,6 +277,21 @@ screenshots it and sends input. To bump Eyesol8, change the pinned commit in
 `deploy.sh` and redeploy. Claude Code workers can drop it with
 `FLEET_CLAUDE_MCP=serena,playwright`.
 
+The image also carries the official standard Godot 4.6.3 as `godot`, so a
+worker can run a GDScript game (not a C#/.NET one) and look at it. On a fresh
+checkout, import first, then start it through Eyesol8:
+
+```sh
+godot --headless --path . --import
+# display_start command:
+#   ["godot", "--audio-driver", "Dummy", "--rendering-driver", "opengl3", "--path", "."]
+#   backend "xvfb", ready_frame true
+```
+
+Forward+ projects fall back to the Compatibility renderer this way. Verified
+with light-lag (`yalt/light-lag`), whose menu and nebula backdrop render
+correctly on llvmpipe.
+
 ## Usage gating
 
 The scanner asks the broker for each provider's measured windows before it
