@@ -386,6 +386,8 @@ class App:
                                              "change its contacts first"})
         raw = current.to_json()
         raw["agents"] = [item for item in raw["agents"] if item["id"] != agent_id]
+        raw["team"] = fleet_settings.scrub_team(raw["team"], agent_id, raw["agents"],
+                                                raw["fleet"]["max_direct_workers"])
         with self.avatar_lock:
             saved = self._saved(raw, current.version)
             if not isinstance(saved, fleet_settings.Settings):

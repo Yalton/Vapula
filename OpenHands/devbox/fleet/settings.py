@@ -59,7 +59,12 @@ DEFAULT_CONTACTS = (
     {"id": "codex", "tier": "frontier", "provider": "codex", "modes": ["direct"]},
     {"id": "frontier", "tier": "frontier", "provider": None, "modes": ["tickets", "direct"]},
 )
-TOP_KEYS = {"version", "agents", "fleet"}
+TOP_KEYS = {"version", "agents", "fleet", "team"}
+TEAM_KEYS = {"lead", "builders", "piece_reviewer", "final_reviewer", "max_parallel"}
+TEAM_ROLES = ("lead", "piece_reviewer", "final_reviewer")
+TEAM_BUILDERS = 8
+TEAM_PARALLEL = 8
+TIER_COST = {"local-small": 0, "local": 1, "codex": 2, "claude": 2, "frontier": 3}
 AGENT_KEYS = {"id", "name", "handle", "avatar", "engine", "modes", "archived"}
 FLEET_KEYS = {"max_direct_workers", "usage_threshold", "local_endpoint", "local_small_endpoint"}
 
@@ -146,6 +151,19 @@ class Fleet:
 
 
 @dataclass(frozen=True)
+class Team:
+    lead: str
+    builders: tuple[str, ...]
+    piece_reviewer: str
+    final_reviewer: str
+    max_parallel: int
+
+    def to_json(self):
+        return {"lead": self.lead, "builders": list(self.builders), "piece_reviewer": self.piece_reviewer,
+                "final_reviewer": self.final_reviewer, "max_parallel": self.max_parallel}
+
+
+@dataclass(frozen=True)
 class ResolvedEngine:
     """What one launch runs: the runtime, the provider it bills, the model and (local providers only) the endpoint."""
     runtime: str
@@ -159,6 +177,7 @@ class Settings:
     version: int
     agents: tuple[Agent, ...]
     fleet: Fleet
+    team: Team | None = None
 
     def agent(self, agent_id):
         return next((a for a in self.agents if a.id == agent_id), None)
@@ -189,8 +208,11 @@ class Settings:
         return ResolvedEngine(engine.runtime, engine.provider, engine.model, endpoint)
 
     def to_json(self):
-        return {"version": self.version, "agents": [a.to_json() for a in self.agents],
-                "fleet": self.fleet.to_json()}
+        document = {"version": self.version, "agents": [a.to_json() for a in self.agents],
+                    "fleet": self.fleet.to_json()}
+        if self.team is not None:
+            document["team"] = self.team.to_json()
+        return document
 
 
 def _object(raw, keys, field):
@@ -272,6 +294,24 @@ def _agent(item, field):
     return Agent(agent_id, name, handle, avatar, engine, tuple(modes), archived)
 
 
+def _team(raw, agent_ids, field="team"):
+    team = _object(raw, TEAM_KEYS, field)
+
+    def known(value, where):
+        if not isinstance(value, str) or not ID.fullmatch(value) or value not in agent_ids:
+            raise SettingsError("must name an agent", where)
+        return value
+    builders = team["builders"]
+    if (not isinstance(builders, list) or not 1 <= len(builders) <= TEAM_BUILDERS
+            or len(set(map(str, builders))) != len(builders)):
+        raise SettingsError(f"builders must be 1-{TEAM_BUILDERS} different agents", f"{field}.builders")
+    return Team(known(team["lead"], f"{field}.lead"),
+                tuple(known(b, f"{field}.builders.{i}") for i, b in enumerate(builders)),
+                known(team["piece_reviewer"], f"{field}.piece_reviewer"),
+                known(team["final_reviewer"], f"{field}.final_reviewer"),
+                _int(team["max_parallel"], 1, TEAM_PARALLEL, f"{field}.max_parallel"))
+
+
 def validate(raw) -> Settings:
     """The Settings in *raw*, or SettingsError naming the first bad field."""
     _object(raw, TOP_KEYS, "")
@@ -308,7 +348,9 @@ def validate(raw) -> Settings:
                   _int(fleet_raw["usage_threshold"], 1, 100, "fleet.usage_threshold"),
                   _endpoint(fleet_raw["local_endpoint"], "fleet.local_endpoint"),
                   _endpoint(fleet_raw["local_small_endpoint"], "fleet.local_small_endpoint"))
-    return Settings(version, tuple(agents), fleet)
+    # Archived agents stay valid team names so archiving never makes a save fail; use-time checks are elsewhere.
+    team = _team(raw["team"], ids)
+    return Settings(version, tuple(agents), fleet, team)
 
 
 def new_agent_id(handle, taken):
@@ -456,6 +498,37 @@ def _small_agent(agents, model):
             "modes": ["tickets"], "archived": False}
 
 
+def _provider(agent):
+    return agent.get("engine", {}).get("provider", "")
+
+
+def default_team(agents, max_direct_workers):
+    """The team a fresh install or an upgraded file starts with (spec: The team)."""
+    usable = [a for a in agents if not a.get("archived") and "direct" in a.get("modes", ())]
+    usable = usable or [a for a in agents if not a.get("archived")] or list(agents)
+    first = usable[0]["id"]
+    lead = next((a["id"] for a in usable if _provider(a) == "frontier"),
+                next((a["id"] for a in usable if _provider(a) in AUTO_PROVIDERS), first))
+    local = [a for a in usable if _provider(a) in LOCAL_PROVIDERS]
+    builders = [a["id"] for a in local] or [lead]
+    models = [a.get("engine", {}).get("model", "") for a in local]
+    common = max(models, key=models.count) if models else ""
+    reviewer = next((a["id"] for a in local if a.get("engine", {}).get("model", "") != common), builders[0])
+    return {"lead": lead, "builders": builders[:TEAM_BUILDERS], "piece_reviewer": reviewer,
+            "final_reviewer": lead, "max_parallel": max(1, min(3, max_direct_workers))}
+
+
+def scrub_team(team, agent_id, agents, max_direct_workers):
+    """*team* with *agent_id* (being deleted) replaced by the defaults for *agents*."""
+    fallback = default_team(agents, max_direct_workers)
+    scrubbed = dict(team)
+    scrubbed["builders"] = [b for b in team["builders"] if b != agent_id] or fallback["builders"]
+    for role in TEAM_ROLES:
+        if scrubbed[role] == agent_id:
+            scrubbed[role] = fallback[role]
+    return scrubbed
+
+
 def migrate(messenger_config=None, *, ui=None, avatars=None, copy_avatars=True) -> dict:
     """Today's fleet as a settings document (version 1).
 
@@ -501,17 +574,19 @@ def migrate(messenger_config=None, *, ui=None, avatars=None, copy_avatars=True) 
                        "engine": _contact_engine(contact, models), "modes": ["tickets"], "archived": False})
     if not _has_small_ticket_agent(agents):
         agents.append(_small_agent(agents, models["local-small"]))
-    return {"version": 1, "agents": agents,
-            "fleet": {"max_direct_workers": min(max(workers, 1), 16),
-                      "usage_threshold": min(max(int(round(usage.THRESHOLD)), 1), 100),
-                      "local_endpoint": default_endpoint(),
-                      "local_small_endpoint": default_small_endpoint()}}
+    document = {"version": 1, "agents": agents,
+                "fleet": {"max_direct_workers": min(max(workers, 1), 16),
+                          "usage_threshold": min(max(int(round(usage.THRESHOLD)), 1), 100),
+                          "local_endpoint": default_endpoint(),
+                          "local_small_endpoint": default_small_endpoint()}}
+    document["team"] = default_team(agents, document["fleet"]["max_direct_workers"])
+    return document
 
 
 def needs_upgrade(raw):
-    """True for a settings document from before the second local engine (no fleet.local_small_endpoint)."""
+    """True for a settings document from before the second local engine (no fleet.local_small_endpoint) or the team."""
     return (isinstance(raw, dict) and isinstance(raw.get("fleet"), dict)
-            and "local_small_endpoint" not in raw["fleet"])
+            and ("local_small_endpoint" not in raw["fleet"] or "team" not in raw))
 
 
 def upgrade(raw) -> dict:
@@ -525,19 +600,21 @@ def upgrade(raw) -> dict:
     """
     data = copy.deepcopy(raw)
     fleet = data["fleet"]
-    fleet["local_small_endpoint"] = fleet.get("local_endpoint")
-    fleet["local_endpoint"] = default_endpoint()
     agents = data.get("agents")
-    if not isinstance(agents, list):
-        return data  # validate() names the problem
-    models = default_models()
-    for agent in agents:
-        engine = agent.get("engine") if isinstance(agent, dict) else None
-        if (isinstance(engine, dict) and engine.get("provider") == "local"
-                and engine.get("model") == OLD_LOCAL_MODEL):
-            engine["model"] = models["local"]
-    if not _has_small_ticket_agent(agents):
-        agents.append(_small_agent(agents, models["local-small"]))
+    if "local_small_endpoint" not in fleet:
+        fleet["local_small_endpoint"] = fleet.get("local_endpoint")
+        fleet["local_endpoint"] = default_endpoint()
+        if isinstance(agents, list):
+            models = default_models()
+            for agent in agents:
+                engine = agent.get("engine") if isinstance(agent, dict) else None
+                if (isinstance(engine, dict) and engine.get("provider") == "local"
+                        and engine.get("model") == OLD_LOCAL_MODEL):
+                    engine["model"] = models["local"]
+            if not _has_small_ticket_agent(agents):
+                agents.append(_small_agent(agents, models["local-small"]))
+    if "team" not in data and isinstance(agents, list) and all(isinstance(a, dict) for a in agents) and agents:
+        data["team"] = default_team(agents, fleet.get("max_direct_workers", 2))
     return data
 
 

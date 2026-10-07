@@ -29,6 +29,8 @@ SAMPLE = {
               "local_small_endpoint": "http://mlbox:8787/v1"},
 }
 
+SAMPLE["team"] = fleet_settings.default_team(SAMPLE["agents"], SAMPLE["fleet"]["max_direct_workers"])
+
 
 def sample():
     """A fresh copy of SAMPLE to change freely."""
