@@ -303,7 +303,10 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
         <button onClick={onBack} aria-label="Back to conversations" className="mr-1 hidden rounded-lg p-2 text-slate-400 hover:bg-white/5 max-sm:block"><ArrowLeft size={19} /></button>
         <AgentAvatar contact={agent} size={42} />
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2"><span className="truncate text-sm font-semibold text-white">{identity.name}</span>
+          <div className="flex items-center gap-2">{thread.kind === "team"
+            // A team job has no one agent; its request names it.
+            ? <h1 className="truncate text-sm font-semibold text-white">{(thread.instruction ?? "").split("\n")[0]}</h1>
+            : <span className="truncate text-sm font-semibold text-white">{identity.name}</span>}
             <span className={`state-pill state-${thread.state}`} data-testid="state">{thread.state.replaceAll("_", " ")}</span></div>
           <div className="mt-1 truncate text-xs text-slate-400">{thread.repo || "New repository"}{thread.repo_created && thread.repo ? " · new" : ""}
             {thread.model ? <span data-testid="thread-model"> · {thread.model}</span> : null}

@@ -8,6 +8,7 @@ import { Alerts } from "./Alerts";
 import { Threads } from "./Threads";
 import { ThreadView } from "./ThreadView";
 import { Settings } from "./Settings";
+import { TeamJobs } from "./TeamJobs";
 
 const firstActive = (list: Contact[]) => list.find((c) => !c.archived) ?? list[0] ?? null;
 
@@ -16,6 +17,8 @@ export function App() {
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [contact, setContact] = useState<Contact | null>(null);
   const [thread, setThread] = useState<Thread | null>(null);
+  // The middle column: one agent's chats, or the team jobs.
+  const [pane, setPane] = useState<"agents" | "team">("agents");
   const [page, setPage] = useState<"main" | "settings">(window.location.pathname === "/settings" ? "settings" : "main");
 
   useEffect(() => {
@@ -38,7 +41,7 @@ export function App() {
     const threadId = query.get("thread");
     if (!target || !threadId) return;
     api.thread(threadId).then((t) => {
-      setContact(target); setThread(t);
+      setContact(target); setThread(t); setPane("agents");
       window.history.replaceState(null, "", window.location.pathname);
     }).catch(() => {});
   };
@@ -46,7 +49,7 @@ export function App() {
   const openThread = (contactId: string, threadId: string) => {
     const target = contacts.find((c) => c.id === contactId);
     if (!target) return;
-    api.thread(threadId).then((t) => { setContact(target); setThread(t); })
+    api.thread(threadId).then((t) => { setContact(target); setThread(t); setPane("agents"); })
       .catch((err) => { if (isAuthLost(err)) setAuthed(false); });
   };
 
@@ -66,17 +69,20 @@ export function App() {
   if (authed === false) return <Login onDone={() => setAuthed(null)} />;
   if (authed === null) return <div className="flex min-h-screen items-center justify-center bg-[#0b1020] text-slate-400" role="status">Opening Fleet Messenger…</div>;
   return <div className="messenger-shell grid h-dvh min-h-[36rem] grid-cols-[14rem_22rem_minmax(0,1fr)] text-slate-100 max-lg:grid-cols-[5.5rem_20rem_minmax(0,1fr)] max-sm:grid-cols-[4.5rem_minmax(0,1fr)]">
-    <Contacts contacts={contacts} selected={page === "settings" ? null : contact}
-      onSelect={(c) => { setContact(c); setThread(null); go("main"); }} onSettings={() => go("settings")}
+    <Contacts contacts={contacts} selected={page === "settings" || pane === "team" ? null : contact}
+      onSelect={(c) => { setContact(c); setThread(null); setPane("agents"); go("main"); }} onSettings={() => go("settings")}
+      onTeamJobs={() => { setThread(null); setPane("team"); go("main"); }} teamActive={page === "main" && pane === "team"}
       alerts={<Alerts onOpenThread={(contactId, threadId) => { go("main"); openThread(contactId, threadId); }} onAuthLost={() => setAuthed(false)} />} />
     {page === "settings" ? <div className="col-span-2 min-h-0 min-w-0 max-sm:col-span-1">
       <Settings contacts={contacts} onBack={() => go("main")} onSaved={refreshContacts} onAuthLost={() => setAuthed(false)} />
     </div> : <>
-    {contact && <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
+    {pane === "team" ? <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
+      <TeamJobs contacts={contacts} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />
+    </div> : contact && <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
       <Threads key={contact.id} contact={contact} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />
     </div>}
     {thread ? <div className="min-w-0 max-sm:col-start-2">
-      <ThreadView key={thread.id} threadId={thread.id} contact={contact} contacts={contacts} onBack={() => setThread(null)} onAuthLost={() => setAuthed(false)} />
+      <ThreadView key={thread.id} threadId={thread.id} contact={pane === "team" ? null : contact} contacts={contacts} onBack={() => setThread(null)} onAuthLost={() => setAuthed(false)} />
     </div> : <main className="flex min-w-0 items-center justify-center bg-[#0c1221] max-sm:hidden">
       <div className="max-w-md px-8 text-center">
         <div className="mx-auto mb-7 flex h-20 w-20 items-center justify-center rounded-3xl bg-violet-400/10 text-violet-200 ring-1 ring-violet-300/15"><MessageCircleMore size={35} /></div>

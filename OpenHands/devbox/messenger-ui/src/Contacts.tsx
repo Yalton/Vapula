@@ -1,11 +1,11 @@
 import { ReactNode, useEffect, useState } from "react";
-import { Archive, ChevronRight, Settings as SettingsIcon } from "lucide-react";
+import { Archive, ChevronRight, Settings as SettingsIcon, Users } from "lucide-react";
 import { Contact } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 
-export function Contacts({ contacts, selected, onSelect, alerts, onSettings }:
+export function Contacts({ contacts, selected, onSelect, alerts, onSettings, onTeamJobs, teamActive = false }:
   { contacts: Contact[]; selected: Contact | null; onSelect: (c: Contact) => void; alerts?: ReactNode;
-    onSettings?: () => void }) {
+    onSettings?: () => void; onTeamJobs?: () => void; teamActive?: boolean }) {
   const archived = contacts.filter((c) => c.archived);
   const [archiveOpen, setArchiveOpen] = useState(false);
   // A selected archived agent (e.g. from a deep link) must be visible in the list.
@@ -28,6 +28,14 @@ export function Contacts({ contacts, selected, onSelect, alerts, onSettings }:
       <div className="min-w-0 max-lg:hidden"><div className="truncate text-sm font-semibold tracking-tight text-white">Fleet Messenger</div><div className="text-[11px] text-slate-500">AGENT WORKSPACE</div></div>
     </div>
     {alerts}
+    {onTeamJobs && <button onClick={onTeamJobs} aria-current={teamActive ? "page" : undefined} aria-label="Team jobs" title="Team jobs"
+      className={`mb-4 flex w-full items-center gap-3 rounded-2xl px-2.5 py-2.5 text-left transition max-lg:justify-center max-lg:px-1.5 ${teamActive ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
+      <span className="flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-2xl bg-violet-400/15 text-violet-200 ring-1 ring-violet-300/20"><Users size={20} aria-hidden="true" /></span>
+      <span className="min-w-0 max-lg:hidden">
+        <span className="block truncate text-sm font-semibold text-slate-100">Team jobs</span>
+        <span className="block truncate text-xs text-slate-400">A lead and builders together</span>
+      </span>
+    </button>}
     <div className="px-3 pb-3 text-[11px] font-semibold uppercase tracking-[.16em] text-slate-500 max-lg:hidden">Your agents</div>
     <div className="space-y-1.5">
       {contacts.filter((c) => !c.archived).map(row)}
