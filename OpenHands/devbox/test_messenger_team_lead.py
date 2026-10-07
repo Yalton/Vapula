@@ -3,7 +3,7 @@ import io
 import json
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from messenger import agents, lead
 from team_fixture import SETTINGS, TeamCase, piece
@@ -155,6 +155,29 @@ class ActionTests(TeamCase):
         self.tick()
         self.lead_says({"say": "hmm"})
         self.assertEqual(self.thread()["state"], "needs-you")
+
+
+class MirrorTests(TeamCase):
+    def setUp(self):
+        super().setUp()
+        self.eng.mirror = MagicMock()
+        self.eng.mirror.create_parent.return_value = "vap-10"
+        self.eng.mirror.create_piece.side_effect = lambda title, *a: f"vap-{title[-2:]}"
+
+    def test_pieces_become_child_beads_with_their_dependencies(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2", deps=["p1"])]})
+        calls = self.eng.mirror.create_piece.call_args_list
+        self.assertEqual(calls[1].args[2:], ("vap-10", ["vap-p1"]))
+        self.assertEqual(self.store.piece(self.job, "p2")["bd_id"], "vap-p2")
+        self.assertEqual(self.thread()["bd_parent"], "vap-10")
+
+    def test_a_mirror_failure_never_stops_the_job(self):
+        self.eng.mirror.create_parent.side_effect = RuntimeError("bd down")
+        self.tick()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.lead_says({"add_pieces": [piece("p1")]})
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
 
 
 if __name__ == "__main__":

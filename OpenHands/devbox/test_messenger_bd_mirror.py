@@ -121,3 +121,11 @@ class MirrorTests(unittest.TestCase):
                 ["bd", "-C", str(ancestor), "list", "--all", "--json"], text=True))
             self.assertEqual({item["id"] for item in local}, {parent, first, second})
             self.assertEqual(inherited, [])
+
+
+    def test_a_piece_depends_on_every_bead_it_waits_for(self):
+        self.m.ensure()
+        parent = self.m.create_parent("Team job", "d-abc")
+        bead = self.m.create_piece("Lobby", "build the lobby", parent, ["msg-8", "msg-9"])
+        deps = [c[2:] for c in self.calls() if c[2:4] == ["dep", "add"]]
+        self.assertEqual(deps, [["dep", "add", bead, "msg-8"], ["dep", "add", bead, "msg-9"]])

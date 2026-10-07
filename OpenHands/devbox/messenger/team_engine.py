@@ -649,12 +649,34 @@ class TeamRunner:
                               attempt["model"], verdict["verdict"], verdict["gaps"], merged=merged)
         self.store.add_checkpoint(job["id"], "final-review-done")
 
-    # -- stubs, replaced by later tasks
+    # -- beads mirror: a view of the job, never a gate on it
     def _mirror_pieces(self, job, added):
-        """Stub: Task 14 mirrors new pieces into beads."""
+        mirror = self.e.mirror
+        if mirror is None:
+            return
+        try:
+            parent = job["bd_parent"] or mirror.create_parent(job["instruction"].splitlines()[0][:80], job["id"])
+            if not job["bd_parent"]:
+                self.store.set_state(job["id"], job["state"], job["reason"], bd_parent=parent)
+            ids = {p["id"]: p["bd_id"] for p in self.store.pieces(job["id"])}
+            for p in added:
+                bead = mirror.create_piece(p["title"], f"{p['description']}\n\nDone when: {p['acceptance']}",
+                                           parent, [ids[d] for d in p["depends_on"] if ids.get(d)])
+                self.store.update_piece(job["id"], p["id"], bd_id=bead or "")
+                ids[p["id"]] = bead
+        except Exception as exc:  # noqa: BLE001 - the mirror is a view; the job goes on without it
+            print(f"messenger: {job['id']} beads mirror failed: {self.e._clean(exc)}", file=sys.stderr)
 
     def _close_piece_mirror(self, job, p, why):
-        """Stub: Task 14 closes the piece's mirrored bead."""
+        if self.e.mirror is not None and p["bd_id"]:
+            try:
+                self.e.mirror.close(p["bd_id"], why)
+            except Exception as exc:  # noqa: BLE001
+                print(f"messenger: {job['id']} could not close {p['bd_id']}: {self.e._clean(exc)}", file=sys.stderr)
 
     def _close_mirror(self, job):
-        """Stub: Task 14 closes the job's mirrored beads."""
+        if self.e.mirror is not None and job["bd_parent"]:
+            try:
+                self.e.mirror.close(job["bd_parent"], "team job done")
+            except Exception as exc:  # noqa: BLE001
+                print(f"messenger: {job['id']} could not close {job['bd_parent']}: {self.e._clean(exc)}", file=sys.stderr)
