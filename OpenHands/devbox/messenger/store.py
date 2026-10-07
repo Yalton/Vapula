@@ -689,6 +689,12 @@ class Store:
                     "SELECT seq, body, bead_seq, series, piece_id, role FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?",
             (thread_id, after, limit))]
 
+    def worker_events_saying(self, thread_id, piece_id, role, text):
+        """A team worker's cached events whose body contains *text*, oldest first."""
+        return [json.loads(r["body"]) for r in self._rows(
+            "SELECT body FROM events WHERE thread_id = ? AND piece_id = ? AND role = ? AND instr(lower(body), ?) > 0"
+            " ORDER BY seq", (thread_id, piece_id, role, text.lower()))]
+
     def last_event_timestamp(self, thread_id, piece_id=None, role=None):
         sql, args = "SELECT MAX(timestamp) AS t FROM events WHERE thread_id = ?", [thread_id]
         if piece_id is not None or role is not None:

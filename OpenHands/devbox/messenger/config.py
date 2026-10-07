@@ -25,8 +25,10 @@ SECRET = re.compile(r"^[!-~]{32,256}$")
 HOST = re.compile(r"^[a-z0-9.-]+(:[0-9]{1,5})?$")
 TOKEN_PREFIX = "vap_"
 # Defaults for the team-job caps; messenger.json's "team" object overrides them one by one.
+# worker_budget None leaves a frontier worker the fleet's own broker budget (fleet.project).
 TEAM_LIMITS = {"pieces": 12, "lead_runs": 25, "invalid_batches": 2, "review_rounds": 2,
-               "final_rounds": 2, "budget": 200_000}
+               "final_rounds": 2, "worker_budget": None, "final_review_budget": 800_000}
+TEAM_ALIASES = {"budget": "worker_budget"}  # the old name of a key, still accepted
 MAX_OPEN_JOBS = 10  # a client's default cap on jobs that are not done
 
 
@@ -226,9 +228,13 @@ def load(path: Path | None = None, *, agent_ids=None) -> Config:
     if not isinstance(public_url, str) or public_url and urlsplit(public_url).scheme not in ("http", "https"):
         raise ConfigError("public_url must be an http(s) URL")
     team = raw.get("team", {})
-    if not isinstance(team, dict) or set(team) - set(TEAM_LIMITS) or any(
+    if not isinstance(team, dict) or set(team) - set(TEAM_LIMITS) - set(TEAM_ALIASES) or any(
             not isinstance(v, int) or isinstance(v, bool) or v < 1 for v in team.values()):
         raise ConfigError(f"team must be an object of positive integers: {', '.join(TEAM_LIMITS)}")
+    for old_name, name in TEAM_ALIASES.items():
+        if old_name in team and name in team:
+            raise ConfigError(f"team sets both {old_name} and {name}; keep only {name}")
+    team = {TEAM_ALIASES.get(k, k): v for k, v in team.items()}
     pairs = raw.get("review_models", {})
     if not isinstance(pairs, dict) or any(not isinstance(k, str) or not isinstance(v, str) or not k or not v
                                           for k, v in pairs.items()):

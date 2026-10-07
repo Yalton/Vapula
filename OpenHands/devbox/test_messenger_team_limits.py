@@ -1,5 +1,6 @@
 """Team jobs that run for days: limits count open work and stalls, not a job's lifetime."""
 
+import dataclasses
 import json
 import unittest
 from pathlib import Path
@@ -91,6 +92,76 @@ class LeadRunLimitTests(LongJobCase):
         self.assertEqual((job["state"], job["lead_runs"]), ("needs-you", self.cfg.limit("lead_runs")))
         self.assertIn("without a piece merging", job["reason"])
 
+
+EXHAUSTED = "API Error: 429 {\"error\": \"budget exhausted\"}"
+
+
+class BudgetTests(LongJobCase):
+    def limits(self, **values):
+        self.cfg._cfg = dataclasses.replace(self.cfg._cfg, team_limits=tuple(values.items()))
+
+    def budget(self):
+        return self.launch.call_args.kwargs["settings"]["broker_budget"]
+
+    def merged_one(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        self.merge_all()
+        self.wake_lead()
+
+    def exhaust(self, role, piece_id=""):
+        attempt = self.live(role, piece_id)
+        self.store.add_events(self.job, [{"id": f"err-{attempt['id']}", "type": "error", "error": EXHAUSTED,
+                                          "messageId": attempt["conversation"]}], piece_id=piece_id, role=role)
+        self.finish(role, piece_id, status="ERROR")
+        self.tick()
+
+    def test_frontier_workers_get_the_fleet_budget_by_default(self):
+        self.tick()
+        self.assertEqual(self.budget(), 3_000_000)  # the repository's broker_budget, uncapped
+
+    def test_worker_budget_caps_frontier_workers(self):
+        self.limits(worker_budget=300_000)
+        self.tick()
+        self.assertEqual(self.budget(), 300_000)
+
+    def test_the_final_reviewer_has_its_own_budget(self):
+        self.limits(worker_budget=300_000)
+        self.merged_one()
+        self.lead_says({"final_review": True})
+        self.assertIsNotNone(self.live("final-review"))
+        self.assertEqual(self.budget(), 800_000)
+        self.limits(final_review_budget=1_000_000)
+        self.finish("final-review", files={".fleet-final-review.json": {"verdict": "gaps", "gaps": ["x"]}})
+        self.tick()
+        self.tick()
+        self.lead_says({"final_review": True})
+        self.assertEqual(self.budget(), 1_000_000)
+
+    def test_a_builder_out_of_budget_says_so_in_the_piece_note(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1", builder="codex")]})
+        self.exhaust("builder", "p1")
+        self.assertIn("budget exhausted", self.launch.call_args.args[1])  # the retry is told why
+        self.exhaust("builder", "p1")
+        p = self.store.piece(self.job, "p1")
+        self.assertEqual(p["state"], "stuck")
+        self.assertIn("budget exhausted", p["note"])
+
+    def test_a_final_reviewer_out_of_budget_says_so_in_its_checkpoint(self):
+        self.merged_one()
+        self.lead_says({"final_review": True})
+        self.exhaust("final-review")
+        self.assertTrue(any(c.startswith("final-review-failed: ") and "budget exhausted" in c
+                            for c in self.store.checkpoints(self.job)))
+
+    def test_an_error_without_an_exhausted_budget_is_reported_as_before(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1", builder="codex")]})
+        for _ in range(2):
+            self.finish("builder", "p1", status="ERROR")
+            self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["note"], "the builder ended ERROR")
 
 if __name__ == "__main__":
     unittest.main()

@@ -87,12 +87,22 @@ class ConfigTests(unittest.TestCase):
     def test_team_limits_default_and_override(self):
         cfg = self.load_with({})
         self.assertEqual(cfg.limit("pieces"), 12)
-        self.assertEqual(cfg.limit("budget"), 200_000)
+        self.assertIsNone(cfg.limit("worker_budget"))  # the fleet's own per-worker budget
+        self.assertEqual(cfg.limit("final_review_budget"), 800_000)
         cfg = self.load_with({"team": {"pieces": 6}})
         self.assertEqual((cfg.limit("pieces"), cfg.limit("lead_runs")), (6, 25))
+        cfg = self.load_with({"team": {"worker_budget": 300_000, "final_review_budget": 900_000}})
+        self.assertEqual((cfg.limit("worker_budget"), cfg.limit("final_review_budget")), (300_000, 900_000))
+
+    def test_the_old_budget_key_still_sets_the_worker_budget(self):
+        cfg = self.load_with({"team": {"budget": 300_000}})
+        self.assertEqual(cfg.limit("worker_budget"), 300_000)
+        with self.assertRaises(config.ConfigError):
+            self.load_with({"team": {"budget": 300_000, "worker_budget": 400_000}})
 
     def test_bad_team_limits_and_review_models_are_refused(self):
         for raw in ({"team": {"pieces": 0}}, {"team": {"surprise": 1}}, {"team": []},
+                    {"team": {"worker_budget": 0}}, {"team": {"final_review_budget": True}},
                     {"review_models": {"a": 3}}, {"review_models": ["a"]}):
             with self.subTest(raw=raw), self.assertRaises(config.ConfigError):
                 self.load_with(raw)

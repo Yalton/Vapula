@@ -22,7 +22,7 @@ class StartTests(TeamCase):
         args, kwargs = self.launch.call_args
         self.assertEqual(args[2], "claude")
         self.assertEqual((kwargs["read_only"], kwargs["writable"]), (True, (".fleet-lead.json",)))
-        self.assertLessEqual(kwargs["settings"]["broker_budget"], 200_000)
+        self.assertEqual(kwargs["settings"]["broker_budget"], 3_000_000)  # no team cap by default
         state = json.loads((Path(attempt["workspace"]) / lead.STATE_FILE).read_text())
         self.assertEqual(state["request"], "Add co-op mode")
         self.assertTrue(self.woke("start"))
