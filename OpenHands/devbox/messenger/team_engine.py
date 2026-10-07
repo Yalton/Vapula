@@ -512,8 +512,8 @@ class TeamRunner:
                 self.store.update_piece(job["id"], p["id"], state="reviewing", failures=0)
                 return self._start_review(job, self.store.piece(job["id"], p["id"]), team, settings_doc,
                                           note=f"the builder disputes the review: {why or 'no reason given'}")
+            # Not progress: no pull request merged, so the lead's run count goes on (only _merged resets it).
             self.store.update_piece(job["id"], p["id"], state="merged", note=why or "done already")
-            self.store.reset_lead_runs(job["id"])
             self._wake(job, f"piece-merged:{p['id']}")
             return
         if gated.reason:

@@ -4,8 +4,9 @@ import dataclasses
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock
 
-from messenger import lead
+from messenger import engine, lead
 from team_fixture import TeamCase, piece
 
 
@@ -77,6 +78,18 @@ class LeadRunLimitTests(LongJobCase):
         self.wake_lead()
         self.assertEqual((self.thread()["state"], self.thread()["lead_runs"]), ("leading", 1))
         self.assertEqual(self.lead_state()["limits"]["lead_runs_left"], self.cfg.limit("lead_runs") - 1)
+
+    def test_a_piece_done_already_is_not_progress(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        self.store.set_state(self.job, self.thread()["state"], "", lead_runs=5)
+        attempt = self.live("builder", "p1")
+        unchanged = MagicMock(changed=False, workspace=Path(attempt["workspace"]))
+        self.gated[attempt["id"]] = engine.Gate(unchanged, None, engine.NO_CHANGE, True)
+        self.finish("builder", "p1", {".fleet-bead.json": {"done_already": True, "why": "it is already there"}})
+        self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "merged")
+        self.assertGreaterEqual(self.thread()["lead_runs"], 5)  # no pull request merged: the count goes on
 
     def test_a_job_whose_lead_runs_without_a_merge_parks(self):
         self.tick()
