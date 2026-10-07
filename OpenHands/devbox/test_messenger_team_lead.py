@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from fleet import recovery
-from messenger import agents, lead
+from messenger import agents, engine, lead
 from messenger.config import ApiClient
 from team_fixture import SETTINGS, TEAM, TeamCase, piece
 
@@ -199,6 +199,20 @@ class ActionTests(TeamCase):
         state = json.loads((Path(self.live("lead")["workspace"]) / lead.STATE_FILE).read_text())
         self.assertEqual(state["messages"], ["also add a lobby"])
         self.assertTrue(self.woke("owner-message"))
+
+    def test_an_error_never_overwrites_a_job_that_ended_or_needs_you(self):
+        for state, reason in (("needs-you", "the lead used all 25 runs"), ("merged", "")):
+            for repeated in (False, True):
+                with self.subTest(state=state, repeated=repeated):
+                    def boom(job):
+                        self.store.set_state(self.job, state, reason)
+                        raise RuntimeError("boom")
+
+                    if repeated:  # the give-up path too
+                        self.eng._failures[self.job] = (engine.MAX_STEP_FAILURES, self.eng.clock() - 10 ** 6)
+                    with patch.object(self.eng.team, "_advance", boom), contextlib.redirect_stderr(io.StringIO()):
+                        self.eng.team.step(self.thread())
+                    self.assertEqual((self.thread()["state"], self.thread()["reason"]), (state, reason))
 
     def test_a_merged_job_refuses_messages(self):
         self.store.set_state(self.job, "merged", "")

@@ -82,6 +82,9 @@ class TeamRunner:
     def _failed(self, job, exc):
         detail = self.e._clean(exc, 300)
         print(f"messenger: {job['id']} {job['state']}: {detail}", file=sys.stderr)
+        if self.store.thread(job["id"])["state"] in FINAL | {"needs-you"}:
+            self.e._failures.pop(job["id"], None)  # it ended or waits for the owner; its reason says why
+            return
         count, first_at = self.e._failures.get(job["id"], (0, self.e.clock()))
         count += 1
         self.e._failures[job["id"]] = (count, first_at)
