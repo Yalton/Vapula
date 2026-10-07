@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from fleet import isolation, opencode_docker
 from fleet.opencode_config import local_model_config
-from fleet.opencode_docker import OpenCodeDockerWorker, OpenCodeCleanupUnconfirmed, _docker_command, _remove_container, start_opencode_worker
+from fleet.opencode_docker import OpenCodeDockerWorker, OpenCodeCleanupUnconfirmed, _docker_command, _remove_container, start_opencode_worker, SERVE_COMMAND
 
 # Unconfirmed names must never reach the developer's real controller state.
 _STATE_TMP = tempfile.mkdtemp(prefix="fleet-opencode-test-")
@@ -148,6 +148,14 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
         # Mounted before the image name, so docker reads it as an option.
         self.assertLess(args.index(f"type=bind,src={source},dst={isolation.OPENCODE_SKILLS_MOUNT},readonly"),
                         args.index("--entrypoint"))
+
+    async def test_opencode_serves_under_a_group_writable_umask(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = await self._run_args(str(Path(directory) / "absent"))
+        self.assertEqual(args[args.index("--entrypoint") + 1], "/bin/sh")
+        self.assertEqual(args[-2:], ["-c", SERVE_COMMAND])
+        self.assertTrue(SERVE_COMMAND.startswith("umask 0007; exec opencode serve "))
+        self.assertIn("--hostname 0.0.0.0 --port 4096", SERVE_COMMAND)
 
     async def test_missing_skills_checkout_launches_without_the_mount(self):
         with tempfile.TemporaryDirectory() as directory:
