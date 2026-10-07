@@ -145,6 +145,13 @@ class DiscoveryIntakeTests(unittest.TestCase):
         for tier in scan.project.TIERS:
             self.assertIn(f"`{tier}`", step)
 
+    def test_worker_prompt_has_new_functionality_run_search_first(self):
+        for prompt in (scan.WORKER_PROMPT, scan.BEAD_WORKER_PROMPT):
+            step = prompt[prompt.index("\n4. "):prompt.index("\n5. ")]
+            self.assertIn("new functionality", step)
+            self.assertIn("`search-first` skill", step)
+            self.assertIn("verdict", step)
+
     def test_invalid_discovery_is_retained_for_operator_repair(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / scan.DISCOVERIES_FILE

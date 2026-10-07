@@ -2950,6 +2950,8 @@ first 20 tool actions, add an issue-specific failing test and begin the smallest
 production edit. Do not repeatedly rediscover the same files or treat reading
 the spec as the deliverable. If an essential contract is unavailable, report
 the exact blocker and finish instead of consuming the iteration budget.
+4. If this task adds new functionality, follow the `search-first` skill before
+   writing its first test, and put its verdict line in your report.
 5. Make the change the issue asks for, and add the tests it asks for.
 6. Run the project's own verification command: {verify_command}
    All tests must pass. Fix and re-run until they do.
