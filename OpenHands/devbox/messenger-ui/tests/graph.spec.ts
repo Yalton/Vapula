@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { layoutPieces } from "../src/graph";
+import { flowEnds, layoutPieces } from "../src/graph";
 
 const p = (id: string, ...depends_on: string[]) => ({ id, depends_on });
 
@@ -19,4 +19,9 @@ test("unknown dependencies draw nothing and cycles end", () => {
 
 test("no pieces is an empty graph", () => {
   expect(layoutPieces([])).toEqual({ nodes: [], edges: [], columns: 0, rows: 0 });
+});
+
+test("the lead feeds pieces with no dependencies; pieces nothing depends on feed the final review", () => {
+  expect(flowEnds([p("a"), p("b"), p("c", "a", "b"), p("d", "ghost")])).toEqual({ roots: ["a", "b", "d"], leaves: ["c", "d"] });
+  expect(flowEnds([])).toEqual({ roots: [], leaves: [] });
 });

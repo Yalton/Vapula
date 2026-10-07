@@ -33,6 +33,8 @@ export type Piece = {
   id: string; repo: string; title: string; description: string; acceptance: string; builder: string;
   depends_on: string[]; state: PieceState; note: string; branch: string; pr_number: number | null; pr_url: string;
   review_rounds: number; rebases: number;
+  /** When the piece entered its current state; "" for pieces from before the server recorded it. */
+  state_changed_at?: string;
 };
 export type Review = {
   piece_id: string; kind: "piece" | "final"; round: number; agent: string; model: string; verdict: string; notes: string[];

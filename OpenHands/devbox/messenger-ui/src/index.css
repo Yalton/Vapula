@@ -25,15 +25,21 @@ summary::-webkit-details-marker { display: none; }
 .state-needs-you { background: #4d3f1c; color: #fde3a1; }
 
 /* Piece graph boxes: the state-pill palette, on the app's dark surface. */
-.piece-box { fill: #161d2f; stroke: #4b5568; }
-.piece-building { fill: #1f3a5f; stroke: #7aa7e8; }
-.piece-reviewing, .piece-publishing { fill: #493963; stroke: #b9a7fa; }
-.piece-awaiting-ci { fill: #4d3f1c; stroke: #e5b94e; }
-.piece-merged { fill: #17463e; stroke: #4fd1a5; }
-.piece-stuck { fill: #543739; stroke: #f08080; }
-.piece-cancelled { fill: #12182a; stroke: #31394e; }
-.piece-title { fill: #e8edf8; }
-.piece-meta { fill: #a3aec4; }
+.piece-box { background-color: #161d2f; border-color: #4b5568; }
+.piece-box:has(> [role=button]:hover), .piece-lead:hover { border-color: #8b97ad; }
+.piece-lead { background-color: #1a2236; border-color: #5b5f8a; }
+.piece-building { background-color: #1f3a5f; border-color: #7aa7e8; }
+.piece-reviewing, .piece-publishing { background-color: #493963; border-color: #b9a7fa; }
+.piece-awaiting-ci { background-color: #4d3f1c; border-color: #e5b94e; }
+.piece-merged { background-color: #17463e; border-color: #4fd1a5; }
+.piece-stuck { background-color: #543739; border-color: #f08080; }
+.piece-cancelled { background-color: #12182a; border-color: #31394e; }
+.piece-on { box-shadow: 0 0 0 2px #b9a7fa; }
+.piece-box [role=button]:focus-visible, .piece-lead:focus-visible { outline: 2px solid #b9a7fa; outline-offset: 2px; }
+.piece-title { color: #e8edf8; }
+.piece-meta { color: #a3aec4; }
+.piece-pr { color: #c2b1ff; }
+.piece-pr:hover { color: #fff; }
 
 .chat-markdown > :first-child { margin-top: 0; }
 .chat-markdown > :last-child { margin-bottom: 0; }
