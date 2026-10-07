@@ -164,6 +164,17 @@ class ActionTests(TeamCase):
         self.lead_says({"read_repos": ["o/lib"]})
         self.assertEqual(json.loads(self.thread()["readable_repos_json"]), ["o/lib"])
 
+    def test_an_error_after_the_lead_finished_reruns_the_lead(self):
+        self.tick()
+        with patch.object(lead, "validate", side_effect=ConnectionError("gitea down")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.lead_says({"add_pieces": [piece("p1")]})
+        self.assertIn("lead-batch-lost: gitea down", self.store.checkpoints(self.job))
+        self.assertNotEqual(self.thread()["state"], "needs-you")
+        self.tick()
+        self.assertIsNotNone(self.live("lead"))
+        self.assertTrue(self.woke("lead-batch-lost: gitea down"))
+
     def test_the_lead_run_limit_needs_you(self):
         self.store.set_state(self.job, "leading", "", lead_runs=25)
         self.store.add_checkpoint(self.job, "start")

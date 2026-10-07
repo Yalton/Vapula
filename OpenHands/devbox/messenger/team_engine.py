@@ -246,7 +246,12 @@ class TeamRunner:
             if not status:
                 return
             self.e.finish_worker(job, attempt, status)
-            return self._lead_finished(self.store.thread(job["id"]), team, settings, attempt, status)
+            try:
+                return self._lead_finished(self.store.thread(job["id"]), team, settings, attempt, status)
+            except Exception as exc:
+                # The lead's file is already read and its run finished: only a rerun recovers the batch.
+                self.store.add_checkpoint(job["id"], f"lead-batch-lost: {self.e._clean(exc, 300)}")
+                raise
         if self._live(job, "final-review") or not self.store.checkpoints(job["id"]):
             return
         if job["lead_runs"] >= self.e.cfg.limit("lead_runs"):
