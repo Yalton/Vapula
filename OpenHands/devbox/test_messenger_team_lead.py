@@ -8,12 +8,31 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from fleet import recovery
-from messenger import agents, engine, lead
+from messenger import agents, engine, lead, server
 from messenger.config import ApiClient
 from team_fixture import SETTINGS, TEAM, TeamCase, piece
 
 
 class StartTests(TeamCase):
+    def test_resolved_repo_from_http_api_reaches_the_lead_worker(self):
+        self.git.find_writable_repos.return_value = ["o/new-docs"]
+        app = server.App(self.cfg, self.store, self.eng, wake=MagicMock(), ui_dir=None,
+                         can_write=lambda repo: repo.startswith("o/"), settings_path=self.root / "fleet.json")
+        app.sessions.add("test-session")
+        headers = {"Cookie": "fm_session=test-session", "Content-Type": "application/json"}
+        status, _, raw = app.handle("GET", "/api/repositories/resolve?q=new-docs", headers, b"")
+        self.assertEqual((status, json.loads(raw)["matches"]), (200, ["o/new-docs"]))
+        payload = {"kind": "team", "instruction": "Write the guide", "repos": ["o/new-docs"]}
+        status, _, raw = app.handle("POST", "/api/threads", headers, json.dumps(payload).encode())
+        self.assertEqual(status, 201)
+        job = json.loads(raw)["thread"]["id"]
+        self.eng.team.step(self.store.thread(job))
+        thread = self.store.thread(job)
+        self.assertEqual(thread["state"], "leading")
+        self.assertIn("o/new-docs", json.loads(thread["bases_json"]))
+        self.assertIsNotNone(self.eng.team._live(thread, "lead"))
+        self.git.clone_url.assert_any_call("o/new-docs")
+
     def test_a_new_job_starts_its_lead_read_only_with_every_repository(self):
         self.tick()
         job = self.thread()

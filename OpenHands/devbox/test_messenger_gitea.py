@@ -108,6 +108,31 @@ class GiteaTests(unittest.TestCase):
         with patch.object(self.client, "request", side_effect=gitea.GiteaError(404, "nope")):
             self.assertFalse(self.client.can_write("o/r"))
 
+    def test_find_writable_repos_uses_exact_names_and_push_permission(self):
+        found = {"ok": True, "data": [
+            {"name": "team-lab-docs", "full_name": "yalt/team-lab-docs", "permissions": {"push": True}},
+            {"name": "team-lab-docs", "full_name": "fleet/team-lab-docs", "permissions": {"push": True}},
+            {"name": "team-lab-docs-old", "full_name": "fleet/team-lab-docs-old", "permissions": {"push": True}},
+            {"name": "team-lab-docs", "full_name": "other/team-lab-docs", "permissions": {"push": False}},
+        ]}
+        with patch.object(self.client, "request", return_value=found) as req:
+            self.assertEqual(self.client.find_writable_repos("team-lab-docs"),
+                             ["fleet/team-lab-docs", "yalt/team-lab-docs"])
+        self.assertIn("q=team-lab-docs", req.call_args.args[0])
+        with patch.object(self.client, "request", return_value={"ok": True, "data": []}):
+            self.assertEqual(self.client.find_writable_repos("missing"), [])
+
+    def test_full_repo_name_resolves_directly_and_missing_is_empty(self):
+        repo = {"full_name": "yalt/team-lab-docs", "permissions": {"push": True}}
+        with patch.object(self.client, "request", return_value=repo) as req:
+            self.assertEqual(self.client.find_writable_repos("yalt/team-lab-docs"), [repo["full_name"]])
+        self.assertEqual(req.call_args.args[0], "/repos/yalt/team-lab-docs")
+        with patch.object(self.client, "request", side_effect=gitea.GiteaError(404, "missing")):
+            self.assertEqual(self.client.find_writable_repos("yalt/missing"), [])
+        with patch.object(self.client, "request", side_effect=gitea.GiteaError(502, "down")):
+            with self.assertRaises(gitea.GiteaError):
+                self.client.find_writable_repos("yalt/missing")
+
     def test_create_org_repo_is_private_and_initialised(self):
         with patch.object(self.client, "request", return_value={"full_name": "fleet/calc-ab12"}) as req:
             got = self.client.create_org_repo("fleet", "calc-ab12", "A calculator")

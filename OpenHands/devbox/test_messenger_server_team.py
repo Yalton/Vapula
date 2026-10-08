@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import broker_client
-from messenger import agents, config, server
+from messenger import agents, config, gitea, server
+from messenger.gitea import GiteaError
 from messenger.config import Config
 from messenger.store import JobLimit, Store
 from settings_fixture import SAMPLE, write_settings
@@ -51,6 +54,94 @@ class ServerCase(unittest.TestCase):
 
 
 class TeamApiTests(ServerCase):
+    def test_real_gitea_client_search_create_then_start_team(self):
+        class Reply(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        created = False
+        calls = []
+
+        def fake_gitea(req, timeout):
+            nonlocal created
+            path = req.full_url.removeprefix("https://git.example/api/v1")
+            calls.append((req.get_method(), path))
+            if path.startswith("/repos/search?"):
+                data = {"ok": True, "data": []}
+            elif path == "/repos/fleet/new-docs":
+                if not created:
+                    raise urllib.error.HTTPError(req.full_url, 404, "missing", {}, io.BytesIO(b""))
+                data = {"full_name": "fleet/new-docs", "permissions": {"push": True}}
+            elif path == "/orgs/fleet/repos" and req.get_method() == "POST":
+                payload = json.loads(req.data)
+                self.assertEqual((payload["name"], payload["private"]), ("new-docs", True))
+                created = True
+                data = {"full_name": "fleet/new-docs"}
+            else:
+                self.fail(f"unexpected Gitea request: {req.get_method()} {path}")
+            return Reply(json.dumps(data).encode())
+
+        self.engine.git = gitea.Client("https://git.example", "TOKEN")
+        self.app.can_write = self.engine.git.can_write
+        with patch("urllib.request.urlopen", side_effect=fake_gitea):
+            status, body = self.json("GET", "/api/repositories/resolve?q=new-docs")
+            self.assertEqual((status, body["create_target"]), (200, "fleet/new-docs"))
+            self.assertFalse(created)
+            self.assertEqual(self.json("POST", "/api/repositories", {"name": "new-docs"}),
+                             (201, {"repo": "fleet/new-docs"}))
+            status, body = self.create(repos=["fleet/new-docs"])
+            self.assertEqual(status, 201)
+            self.assertEqual(self.json("GET", f"/api/threads/{body['thread']['id']}")[1]["repos"],
+                             ["fleet/new-docs"])
+        self.assertTrue(created)
+        self.assertTrue(self.wake.is_set())
+        self.assertIn(("POST", "/orgs/fleet/repos"), calls)
+
+    def test_repository_lookup_does_not_create_and_can_feed_team_job(self):
+        self.engine.git.find_writable_repos.return_value = ["o/team-lab-docs"]
+        status, body = self.json("GET", "/api/repositories/resolve?q=team-lab-docs")
+        self.assertEqual((status, body), (200, {"matches": ["o/team-lab-docs"], "create_target": None}))
+        self.engine.git.create_org_repo.assert_not_called()
+        status, body = self.create(repos=[body["matches"][0]])
+        self.assertEqual(status, 201)
+        self.assertEqual(self.json("GET", f"/api/threads/{body['thread']['id']}")[1]["repos"],
+                         ["o/team-lab-docs"])
+
+    def test_missing_repository_requires_separate_creation_request(self):
+        self.engine.git.find_writable_repos.return_value = []
+        self.engine.git.repo_exists.return_value = False
+        self.engine.git.create_org_repo.return_value = {"full_name": "fleet/new-docs"}
+        self.app.can_write = lambda repo: repo == "fleet/new-docs"
+        status, body = self.json("GET", "/api/repositories/resolve?q=new-docs")
+        self.assertEqual((status, body), (200, {"matches": [], "create_target": "fleet/new-docs"}))
+        self.engine.git.create_org_repo.assert_not_called()
+        status, body = self.json("POST", "/api/repositories", {"name": "new-docs"})
+        self.assertEqual((status, body), (201, {"repo": "fleet/new-docs"}))
+        self.engine.git.create_org_repo.assert_called_once()
+        status, body = self.create(repos=["fleet/new-docs"])
+        self.assertEqual(status, 201)
+        self.assertEqual(self.json("GET", f"/api/threads/{body['thread']['id']}")[1]["repos"],
+                         ["fleet/new-docs"])
+
+    def test_lookup_failure_never_offers_creation(self):
+        self.engine.git.find_writable_repos.side_effect = GiteaError(502, "down")
+        status, body = self.json("GET", "/api/repositories/resolve?q=new-docs")
+        self.assertEqual(status, 502)
+        self.assertNotIn("create_target", body)
+        self.assertEqual(self.json("POST", "/api/repositories", {"name": "new-docs"})[0], 502)
+        self.engine.git.create_org_repo.assert_not_called()
+
+    def test_creation_refuses_a_new_match_or_existing_target(self):
+        self.engine.git.find_writable_repos.return_value = ["o/new-docs"]
+        self.assertEqual(self.json("POST", "/api/repositories", {"name": "new-docs"})[0], 409)
+        self.engine.git.find_writable_repos.return_value = []
+        self.engine.git.repo_exists.return_value = True
+        self.assertEqual(self.json("POST", "/api/repositories", {"name": "new-docs"})[0], 409)
+        self.engine.git.create_org_repo.assert_not_called()
+
     def test_creating_a_team_job_uses_the_default_team(self):
         status, body = self.create(instruction="Add co-op", repos=["o/r", "o/kit"])
         self.assertEqual(status, 201)

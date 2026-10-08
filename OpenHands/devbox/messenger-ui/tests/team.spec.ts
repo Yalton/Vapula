@@ -18,11 +18,15 @@ async function openTeamJobs(page: Page) {
 }
 
 test("a team job starts from the Team jobs list", async ({ page }) => {
+  await page.route("**/api/repositories/resolve?*", async (route) => route.fulfill({
+    status: 200, contentType: "application/json",
+    body: JSON.stringify({ matches: ["yalt/agent-integration-lab"], create_target: null }),
+  }));
   await openTeamJobs(page);
   await page.getByRole("button", { name: "New team job" }).click();
   await page.getByLabel("What should the team build?").fill("Add a lobby");
-  await page.getByLabel("Main repository").fill("yalt/agent-integration-lab");
-  await page.getByRole("button", { name: "Add repository" }).click();
+  await page.getByLabel("Find main repository").fill("agent-integration-lab");
+  await page.getByRole("button", { name: "Find", exact: true }).click();
   await expect(page.getByRole("dialog", { name: "New team job" }).getByText("yalt/agent-integration-lab", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Start" }).click();
   await expect(page.getByRole("heading", { name: /Add a lobby/ })).toBeVisible();
@@ -33,16 +37,187 @@ test("a team job starts from the Team jobs list", async ({ page }) => {
   await expect(page.getByRole("heading", { name: /Add a lobby/ })).toBeVisible();
 });
 
-test("new team job hides past task repositories until requested", async ({ page }) => {
+test("repository lookup adds each named repo without a history list", async ({ page }) => {
+  await page.route("**/api/repositories/resolve?*", async (route) => {
+    const name = new URL(route.request().url()).searchParams.get("q");
+    await route.fulfill({ status: 200, contentType: "application/json",
+      body: JSON.stringify({ matches: [`yalt/${name}`], create_target: null }) });
+  });
   await openTeamJobs(page);
   await page.getByRole("button", { name: "New team job" }).click();
   const dialog = page.getByRole("dialog", { name: "New team job" });
   await expect(dialog.getByText("fleet/calc", { exact: true })).toBeHidden();
-  await expect(dialog.getByText(/The team can read and change the repositories you name/)).toBeVisible();
-  await dialog.getByText("Choose a previously used repository").click();
-  await dialog.getByRole("button", { name: "yalt/agent-integration-lab" }).click();
-  await expect(dialog.getByRole("button", { name: "Remove yalt/agent-integration-lab" })).toBeVisible();
+  await dialog.getByLabel("Find main repository").fill("team-lab-docs");
+  await dialog.getByRole("button", { name: "Find", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Remove yalt/team-lab-docs" })).toBeVisible();
   await expect(dialog.getByText("Main", { exact: true })).toBeVisible();
+  await dialog.getByLabel("Find another repository").fill("team-lab-cli");
+  await dialog.getByRole("button", { name: "Find", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Remove yalt/team-lab-cli" })).toBeVisible();
+  await expect(dialog.getByText("Additional", { exact: true })).toBeVisible();
+});
+
+test("no match asks before creating a private repository", async ({ page }) => {
+  await page.route("**/api/repositories/resolve?*", async (route) => route.fulfill({
+    status: 200, contentType: "application/json",
+    body: JSON.stringify({ matches: [], create_target: "fleet/new-docs" }),
+  }));
+  let creations = 0;
+  await page.route("**/api/repositories", async (route) => {
+    creations++;
+    expect(route.request().postDataJSON()).toEqual({ name: "new-docs" });
+    await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ repo: "fleet/new-docs" }) });
+  });
+  await openTeamJobs(page);
+  await page.getByRole("button", { name: "New team job" }).click();
+  const dialog = page.getByRole("dialog", { name: "New team job" });
+  await dialog.getByLabel("Find main repository").fill("new-docs");
+  await dialog.getByRole("button", { name: "Find", exact: true }).click();
+  await expect(dialog.getByText(/Create private fleet\/new-docs/)).toBeVisible();
+  expect(creations).toBe(0);
+  await dialog.getByRole("button", { name: "Create repository" }).click();
+  await expect(dialog.getByRole("button", { name: "Remove fleet/new-docs" })).toBeVisible();
+  expect(creations).toBe(1);
+});
+
+test("matching names in two owners require a choice", async ({ page }) => {
+  await page.route("**/api/repositories/resolve?*", async (route) => route.fulfill({
+    status: 200, contentType: "application/json",
+    body: JSON.stringify({ matches: ["fleet/team-lab-docs", "yalt/team-lab-docs"], create_target: null }),
+  }));
+  await openTeamJobs(page);
+  await page.getByRole("button", { name: "New team job" }).click();
+  const dialog = page.getByRole("dialog", { name: "New team job" });
+  await dialog.getByLabel("Find main repository").fill("team-lab-docs");
+  await dialog.getByRole("button", { name: "Find", exact: true }).click();
+  await expect(dialog.getByRole("group", { name: "Matching repositories" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Create repository" })).toHaveCount(0);
+  await dialog.getByRole("group", { name: "Matching repositories" }).getByRole("button", { name: "yalt/team-lab-docs" }).click();
+  await expect(dialog.getByRole("button", { name: "Remove yalt/team-lab-docs" })).toBeVisible();
+  await expect(dialog.getByText("fleet/team-lab-docs", { exact: true })).toHaveCount(0);
+});
+
+test("removing a repo during lookup keeps it removed and blocks Start", async ({ page }) => {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/repositories/resolve?*", async (route) => {
+    const name = new URL(route.request().url()).searchParams.get("q");
+    if (name === "second") await pending;
+    await route.fulfill({ status: 200, contentType: "application/json",
+      body: JSON.stringify({ matches: [`yalt/${name}`], create_target: null }) });
+  });
+  await openTeamJobs(page);
+  await page.getByRole("button", { name: "New team job" }).click();
+  const dialog = page.getByRole("dialog", { name: "New team job" });
+  await dialog.getByLabel("Find main repository").fill("first");
+  await dialog.getByRole("button", { name: "Find", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Remove yalt/first" })).toBeVisible();
+  await dialog.getByLabel("Find another repository").fill("second");
+  await dialog.getByRole("button", { name: "Find", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Start" })).toBeDisabled();
+  await dialog.getByRole("button", { name: "Remove yalt/first" }).click();
+  release();
+  await expect(dialog.getByRole("button", { name: "Remove yalt/second" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Remove yalt/first" })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Start" })).toBeEnabled();
+});
+
+test("creation completes before the team job can start", async ({ page }) => {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/repositories/resolve?*", async (route) => route.fulfill({
+    status: 200, contentType: "application/json",
+    body: JSON.stringify({ matches: [], create_target: "fleet/new-docs" }),
+  }));
+  await page.route("**/api/repositories", async (route) => {
+    await pending;
+    await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ repo: "fleet/new-docs" }) });
+  });
+  await openTeamJobs(page);
+  await page.getByRole("button", { name: "New team job" }).click();
+  const dialog = page.getByRole("dialog", { name: "New team job" });
+  await dialog.getByLabel("Find main repository").fill("new-docs");
+  await dialog.getByRole("button", { name: "Find", exact: true }).click();
+  await dialog.getByRole("button", { name: "Create repository" }).click();
+  await expect(dialog.getByRole("button", { name: "Start" })).toBeDisabled();
+  release();
+  await expect(dialog.getByRole("button", { name: "Remove fleet/new-docs" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Start" })).toBeEnabled();
+});
+
+test("Change team waits for a repository lookup before Save", async ({ page }) => {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/repositories/resolve?*", async (route) => {
+    await pending;
+    await route.fulfill({ status: 200, contentType: "application/json",
+      body: JSON.stringify({ matches: ["o/extra"], create_target: null }) });
+  });
+  await openTeamJobs(page);
+  expect(await page.evaluate(async () => (await fetch("/api/threads", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ kind: "team", instruction: "Repository lookup change test", repos: ["o/r"] }),
+  })).status)).toBe(201);
+  await page.reload();
+  await page.getByRole("button", { name: "Team jobs" }).click();
+  await page.getByRole("button", { name: /Repository lookup change test/ }).click();
+  await page.getByRole("button", { name: "Change team" }).click();
+  const dialog = page.getByRole("dialog", { name: "Change team" });
+  await dialog.getByLabel("Find another repository").fill("extra");
+  await dialog.getByRole("button", { name: "Find", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Save team" })).toBeDisabled();
+  release();
+  await expect(dialog.getByRole("button", { name: "Remove o/extra" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Save team" })).toBeEnabled();
+  await dialog.getByRole("button", { name: "Save team" }).click();
+  await expect(dialog).toBeHidden();
+});
+
+test("a dismissed Change team lookup cannot alter a reopened dialog", async ({ page }) => {
+  let releaseA!: () => void;
+  let releaseB!: () => void;
+  const pendingA = new Promise<void>((resolve) => { releaseA = resolve; });
+  const pendingB = new Promise<void>((resolve) => { releaseB = resolve; });
+  await page.route("**/api/repositories/resolve?*", async (route) => {
+    const name = new URL(route.request().url()).searchParams.get("q");
+    await (name === "old" ? pendingA : pendingB);
+    await route.fulfill({ status: 200, contentType: "application/json",
+      body: JSON.stringify({ matches: [`o/${name}`], create_target: null }) });
+  });
+  await openJob(page, /Keep the old team/);
+  await page.getByRole("button", { name: "Change team" }).click();
+  const dialog = page.getByRole("dialog", { name: "Change team" });
+  await dialog.getByLabel("Find another repository").fill("old");
+  await dialog.getByRole("button", { name: "Find", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Save team" })).toBeDisabled();
+  await dialog.getByRole("button", { name: "Close change team" }).click();
+  await expect(dialog).toBeHidden();
+  await page.getByRole("button", { name: "Change team" }).click();
+  await dialog.getByLabel("Find another repository").fill("new");
+  await dialog.getByRole("button", { name: "Find", exact: true }).click();
+  const answeredA = page.waitForResponse((r) => r.url().includes("/api/repositories/resolve?q=old"));
+  releaseA();
+  await answeredA;
+  await expect(dialog.getByRole("button", { name: "Remove o/old" })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Save team" })).toBeDisabled();
+  const answeredB = page.waitForResponse((r) => r.url().includes("/api/repositories/resolve?q=new"));
+  releaseB();
+  await answeredB;
+  await expect(dialog.getByRole("button", { name: "Remove o/new" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Save team" })).toBeEnabled();
+});
+
+test("repository search failure does not offer creation", async ({ page }) => {
+  await page.route("**/api/repositories/resolve?*", async (route) => route.fulfill({
+    status: 502, contentType: "application/json", body: JSON.stringify({ error: "Could not search Gitea repositories. Try again." }),
+  }));
+  await openTeamJobs(page);
+  await page.getByRole("button", { name: "New team job" }).click();
+  const dialog = page.getByRole("dialog", { name: "New team job" });
+  await dialog.getByLabel("Find main repository").fill("new-docs");
+  await dialog.getByRole("button", { name: "Find", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText("Could not search Gitea repositories");
+  await expect(dialog.getByRole("button", { name: "Create repository" })).toHaveCount(0);
 });
 
 test("a field error from the server shows under its field", async ({ page }) => {

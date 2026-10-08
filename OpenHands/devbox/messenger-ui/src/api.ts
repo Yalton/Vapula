@@ -126,6 +126,10 @@ export const api = {
 // A null team asks the server for the saved default team.
 export const createTeamJob = (instruction: string, repos: string[], team: Team | null) =>
   call<{ thread: Thread }>("/api/threads", { method: "POST", body: JSON.stringify({ kind: "team", instruction, repos, team }) });
+export const resolveRepository = (name: string) =>
+  call<{ matches: string[]; create_target: string | null }>(`/api/repositories/resolve?q=${encodeURIComponent(name)}`);
+export const createRepository = (name: string) =>
+  call<{ repo: string }>("/api/repositories", { method: "POST", body: JSON.stringify({ name }) });
 export const teamJobs = () => call<{ threads: Thread[] }>("/api/threads?kind=team");
 export const changeTeam = (id: string, team: Team, repos: string[]) =>
   call<{ thread: Thread }>(`/api/threads/${id}/team`, { method: "PUT", body: JSON.stringify({ team, repos }) });

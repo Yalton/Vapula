@@ -7,6 +7,7 @@ import base64
 import json
 import urllib.error
 import urllib.request
+from urllib.parse import quote, urlencode
 
 from fleet import merge, project
 
@@ -59,6 +60,38 @@ class Client:
                 return False
             raise
         return True
+
+    def find_writable_repos(self, name):
+        """Exact writable matches among repositories visible to this token."""
+        wanted = name.casefold()
+        if "/" in name:
+            owner, repo_name = name.split("/", 1)
+            try:
+                found = self.request(f"/repos/{quote(owner, safe='')}/{quote(repo_name, safe='')}")
+            except GiteaError as exc:
+                if exc.status == 404:
+                    return []
+                raise
+            return [found["full_name"]] if (found.get("full_name", "").casefold() == wanted
+                                            and (found.get("permissions") or {}).get("push")
+                                            and not found.get("archived")) else []
+        matches = set()
+        page_size = 50
+        for page in range(1, 11):
+            path = "/repos/search?" + urlencode({"q": name, "limit": page_size, "page": page,
+                                                   "private": "true", "includeDesc": "false"})
+            result = self.request(path)
+            if not isinstance(result, dict) or result.get("ok") is not True or not isinstance(result.get("data"), list):
+                raise GiteaError(0, "repository search returned an invalid response")
+            for found in result["data"]:
+                if (isinstance(found, dict) and found.get("name", "").casefold() == wanted
+                        and (found.get("permissions") or {}).get("push") and not found.get("archived")):
+                    full_name = found.get("full_name")
+                    if isinstance(full_name, str):
+                        matches.add(full_name)
+            if len(result["data"]) < page_size:
+                return sorted(matches, key=str.casefold)
+        raise GiteaError(0, "repository search has too many results; enter owner/name")
 
     def fetch_file(self, repo, path):
         try:

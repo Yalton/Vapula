@@ -1,6 +1,6 @@
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { Dispatch, FormEvent, SetStateAction, useEffect, useRef, useState } from "react";
 import { ArrowRight, Plus, X } from "lucide-react";
-import { ApiError, api, changeTeam, Contact, createTeamJob, isAuthLost, Team, teamJobs, Thread } from "./api";
+import { ApiError, api, changeTeam, Contact, createRepository, createTeamJob, isAuthLost, resolveRepository, Team, teamJobs, Thread } from "./api";
 import { FieldMessage, type FieldError } from "./Settings";
 import { defaultTeam, TeamForm } from "./TeamForm";
 import { fullTime, relativeTime, when } from "./time";
@@ -12,75 +12,119 @@ const titleOf = (t: Thread) => (t.instruction ?? "").split("\n")[0];
 /** "needs-you" reads "needs you"; direct thread states use underscores, team job states hyphens. */
 export function stateLabel(state: string) { return state.replace(/[-_]/g, " "); }
 
-/** Repositories used in earlier threads, offered only when the owner opens the picker. */
-async function knownRepos(contacts: Contact[], jobs: Thread[]) {
-  const lists = await Promise.all(contacts.map((c) => api.threads(c.id).catch(() => [] as Thread[])));
-  return [...new Set([...jobs, ...lists.flat()].map((t) => t.repo).filter(Boolean))].sort();
-}
-
 /** The first selected repository is the job's main checkout; the rest extend its scope. */
-function RepoChoice({ repos, chosen, onRepos, onChosen, error }: { repos: string[]; chosen: string[];
-  onRepos: (repos: string[]) => void; onChosen: (chosen: string[]) => void; error: FieldError | null }) {
-  const [extra, setExtra] = useState("");
-  const available = repos.filter((repo) => !chosen.includes(repo));
-  const addChosen = (repo: string) => {
-    if (chosen.length < TEAM_REPOS && !chosen.includes(repo)) onChosen([...chosen, repo]);
+function RepoChoice({ chosen, onChosen, onBusyChange, error, onAuthLost }: { chosen: string[];
+  onChosen: Dispatch<SetStateAction<string[]>>; onBusyChange: (busy: boolean) => void;
+  error: FieldError | null; onAuthLost: () => void }) {
+  const [query, setQuery] = useState("");
+  const [searched, setSearched] = useState("");
+  const [matches, setMatches] = useState<string[]>([]);
+  const [createTarget, setCreateTarget] = useState<string | null>(null);
+  const [lookupError, setLookupError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const mounted = useRef(false);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const markBusy = (value: boolean) => { setBusy(value); onBusyChange(value); };
+  const add = (repo: string) => {
+    if (!mounted.current) return;
+    onChosen((current) => current.length < TEAM_REPOS && !current.includes(repo) ? [...current, repo] : current);
+    setQuery("");
+    setSearched("");
+    setMatches([]);
+    setCreateTarget(null);
+    setLookupError("");
   };
-  const add = () => {
-    const repo = extra.trim();
-    if (!repo || chosen.length >= TEAM_REPOS) return;
-    if (!repos.includes(repo)) onRepos([...repos, repo]);
-    addChosen(repo);
-    setExtra("");
+  const find = async () => {
+    const name = query.trim();
+    if (!name || busy || chosen.length >= TEAM_REPOS) return;
+    markBusy(true);
+    setSearched(name);
+    setMatches([]);
+    setCreateTarget(null);
+    setLookupError("");
+    try {
+      const result = await resolveRepository(name);
+      if (!mounted.current) return;
+      if (result.matches.length === 1) add(result.matches[0]);
+      else if (result.matches.length > 1) setMatches(result.matches);
+      else setCreateTarget(result.create_target);
+    } catch (err) {
+      if (!mounted.current) return;
+      if (isAuthLost(err)) onAuthLost();
+      else setLookupError(err instanceof Error ? err.message : "Could not search Gitea.");
+    } finally {
+      if (mounted.current) markBusy(false);
+    }
+  };
+  const create = async () => {
+    if (!createTarget || busy) return;
+    markBusy(true);
+    setLookupError("");
+    try {
+      const result = await createRepository(searched);
+      if (!mounted.current) return;
+      add(result.repo);
+    } catch (err) {
+      if (!mounted.current) return;
+      if (isAuthLost(err)) onAuthLost();
+      else setLookupError(err instanceof Error ? err.message : "Could not create the repository.");
+    } finally {
+      if (mounted.current) markBusy(false);
+    }
   };
   return <fieldset>
     <legend className="mb-1 block text-sm font-medium text-slate-200">Where should the team work?</legend>
-    <p className="mb-3 text-xs text-slate-400">Enter the main repository. Add others only if the task spans repositories (up to {TEAM_REPOS} total). The team can read and change the repositories you name.</p>
+    <p className="mb-3 text-xs text-slate-400">Find a writable Gitea repository by name. The first is the main repository; add up to {TEAM_REPOS} if the task spans repos.</p>
     <div className="mb-2 space-y-1.5">
       {chosen.map((repo, index) => <div key={repo} className="flex items-center gap-2 rounded-lg border border-white/10 px-3 py-2 text-sm text-slate-200">
         <span className="min-w-0 flex-1 truncate">{repo}</span>
         <span className="text-xs text-slate-400">{index === 0 ? "Main" : "Additional"}</span>
-        <button type="button" aria-label={`Remove ${repo}`} onClick={() => onChosen(chosen.filter((r) => r !== repo))}
+        <button type="button" aria-label={`Remove ${repo}`} onClick={() => onChosen((current) => current.filter((r) => r !== repo))}
           className="rounded p-0.5 text-slate-400 hover:text-white"><X size={15} aria-hidden="true" /></button>
       </div>)}
     </div>
     <label htmlFor="team-repo-entry" className="mb-1 block text-xs font-medium text-slate-300">
-      {chosen.length ? "Add another repository" : "Main repository"}</label>
+      {chosen.length ? "Find another repository" : "Find main repository"}</label>
     <div className="mt-2 flex gap-2">
-      <input id="team-repo-entry" placeholder="owner/repo" value={extra} onChange={(e) => setExtra(e.target.value)}
-        disabled={chosen.length >= TEAM_REPOS}
-        onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); add(); } }} className={`${input} h-10`} />
-      <button type="button" onClick={add} disabled={!extra.trim() || chosen.length >= TEAM_REPOS}
-        className="shrink-0 rounded-xl border border-white/10 px-3 text-sm text-slate-200 hover:bg-white/5 disabled:opacity-50">Add repository</button>
+      <input id="team-repo-entry" placeholder="team-lab-docs or owner/repo" value={query}
+        onChange={(e) => { setQuery(e.target.value); setSearched(""); setMatches([]); setCreateTarget(null); setLookupError(""); }}
+        disabled={busy || chosen.length >= TEAM_REPOS}
+        onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void find(); } }} className={`${input} h-10`} />
+      <button type="button" onClick={() => void find()} disabled={!query.trim() || busy || chosen.length >= TEAM_REPOS}
+        className="shrink-0 rounded-xl border border-white/10 px-3 text-sm text-slate-200 hover:bg-white/5 disabled:opacity-50">{busy ? "Working…" : "Find"}</button>
     </div>
-    {available.length > 0 && <details className="mt-3 text-sm">
-      <summary className="cursor-pointer text-slate-300">Choose a previously used repository</summary>
-      <p className="mt-2 text-xs text-slate-400">From earlier agent threads and team jobs, including repositories created for past tasks.</p>
-      <div className="mt-2 max-h-40 space-y-1 overflow-y-auto">
-        {available.map((repo) => <button key={repo} type="button" onClick={() => addChosen(repo)}
-          disabled={chosen.length >= TEAM_REPOS}
-          className="block w-full rounded-lg px-2 py-1 text-left text-slate-200 hover:bg-white/5 disabled:opacity-50">{repo}</button>)}
-      </div>
-    </details>}
+    {matches.length > 1 && <div className="mt-3 space-y-1 text-sm" role="group" aria-label="Matching repositories">
+      <p className="text-slate-300">More than one writable repo has that name. Choose one:</p>
+      {matches.map((repo) => <button key={repo} type="button" onClick={() => add(repo)}
+        className="block w-full rounded-lg border border-white/10 px-3 py-2 text-left text-slate-200 hover:bg-white/5">{repo}</button>)}
+    </div>}
+    {searched && !matches.length && createTarget && <div className="mt-3 rounded-xl border border-white/10 p-3 text-sm text-slate-200">
+      <p>No writable repository named <strong>{searched}</strong> was found. Create private <strong>{createTarget}</strong>?</p>
+      <button type="button" onClick={() => void create()} disabled={busy}
+        className="mt-2 rounded-lg bg-violet-400 px-3 py-2 font-medium text-slate-950 disabled:opacity-50">Create repository</button>
+    </div>}
+    {searched && !matches.length && !createTarget && !lookupError && !busy &&
+      <p className="mt-2 text-sm text-slate-300">No writable repository matched. Enter a short name to create a new repository.</p>}
+    {lookupError && <p className="mt-2 text-sm text-rose-300" role="alert">{lookupError}</p>}
     <FieldMessage error={error} field="repos" name="repos" />
   </fieldset>;
 }
 
-function NewTeamJob({ contacts, jobs, onCreated, onAuthLost }:
-  { contacts: Contact[]; jobs: Thread[]; onCreated: (t: Thread) => void; onAuthLost: () => void }) {
+function NewTeamJob({ contacts, onCreated, onAuthLost }:
+  { contacts: Contact[]; onCreated: (t: Thread) => void; onAuthLost: () => void }) {
   const [instruction, setInstruction] = useState("");
-  const [repos, setRepos] = useState<string[]>([]);
   const [chosen, setChosen] = useState<string[]>([]);
   const [team, setTeam] = useState<Team | null>(null);
   const [error, setError] = useState<FieldError | null>(null);
   const [sending, setSending] = useState(false);
+  const [repoBusy, setRepoBusy] = useState(false);
   useEffect(() => {
-    knownRepos(contacts, jobs).then(setRepos);
     api.settings().then((s) => setTeam(s.team ?? defaultTeam(contacts, s.fleet.max_direct_workers)))
       .catch((err) => { if (isAuthLost(err)) onAuthLost(); });
   }, []);
   const submit = (e: FormEvent) => {
     e.preventDefault();
+    if (repoBusy) return;
     setSending(true);
     // A null team (settings still loading) asks the server for the saved default team.
     createTeamJob(instruction, chosen, team).then(({ thread }) => onCreated(thread))
@@ -97,7 +141,7 @@ function NewTeamJob({ contacts, jobs, onCreated, onAuthLost }:
       <textarea id="team-instruction" placeholder="Describe the outcome you want…" value={instruction}
         onChange={(e) => setInstruction(e.target.value)} rows={5} maxLength={20000} className={`${input} resize-y py-3 leading-6`} />
       <FieldMessage error={error} field="instruction" name="instruction" /></div>
-    <RepoChoice repos={repos} chosen={chosen} onRepos={setRepos} onChosen={setChosen} error={error} />
+    <RepoChoice chosen={chosen} onChosen={setChosen} onBusyChange={setRepoBusy} error={error} onAuthLost={onAuthLost} />
     {/* A refused role opens the section so its message shows in place. */}
     <details open={teamError || undefined} className="rounded-xl border border-white/10 px-3 py-2">
       <summary className="cursor-pointer text-sm font-medium text-slate-200">Team</summary>
@@ -105,7 +149,7 @@ function NewTeamJob({ contacts, jobs, onCreated, onAuthLost }:
         : <p className="text-xs text-slate-500" role="status">Loading the default team…</p>}</div>
     </details>
     {error && !placed && <p className="text-sm text-rose-300" role="alert">{error.message}</p>}
-    <button disabled={sending} className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-violet-400 font-semibold text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-50">
+    <button disabled={sending || repoBusy} className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-violet-400 font-semibold text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-50">
       {sending ? "Starting…" : "Start"}<ArrowRight size={17} aria-hidden="true" />
     </button>
   </form>;
@@ -162,7 +206,7 @@ export function TeamJobs({ contacts, selected, onSelect, onAuthLost }:
       className="m-auto max-h-[calc(100dvh-2rem)] w-[min(32rem,calc(100vw-2rem))] overflow-y-auto rounded-3xl border border-white/10 bg-[#171e30] p-6 text-slate-100 shadow-2xl shadow-black/50 backdrop:bg-[#050916]/80 backdrop:backdrop-blur-sm">
         <div className="mb-5 flex items-center justify-between"><div><div className="text-xs uppercase tracking-[.15em] text-violet-300">Start a team job</div><h2 className="mt-1 text-xl font-semibold">New team job</h2></div>
           <button onClick={() => dialogRef.current?.close()} aria-label="Close new team job" className="rounded-lg p-2 text-slate-400 hover:bg-white/5 hover:text-white"><X size={18} /></button></div>
-        <NewTeamJob contacts={contacts} jobs={jobs} onAuthLost={onAuthLost} onCreated={(t) => { setComposing(false); load(); onSelect(t); }} />
+        <NewTeamJob contacts={contacts} onAuthLost={onAuthLost} onCreated={(t) => { setComposing(false); load(); onSelect(t); }} />
     </dialog>}
   </section>;
 }
@@ -172,10 +216,10 @@ export function ChangeTeam({ thread, contacts, onSaved, onAuthLost }:
   { thread: Thread; contacts: Contact[]; onSaved: (t: Thread) => void; onAuthLost: () => void }) {
   const [open, setOpen] = useState(false);
   const [team, setTeam] = useState<Team | null>(null);
-  const [repos, setRepos] = useState<string[]>([]);
   const [chosen, setChosen] = useState<string[]>([]);
   const [error, setError] = useState<FieldError | null>(null);
   const [saving, setSaving] = useState(false);
+  const [repoBusy, setRepoBusy] = useState(false);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -184,17 +228,14 @@ export function ChangeTeam({ thread, contacts, onSaved, onAuthLost }:
   const start = () => {
     const current = thread.repos ?? [thread.repo];
     setTeam(thread.team ?? null);
-    setRepos(current);
     setChosen(current);
+    setRepoBusy(false);
     setError(null);
     setOpen(true);
-    teamJobs().then(({ threads }) => knownRepos(contacts, threads))
-      .then((known) => setRepos((shown) => [...new Set([...shown, ...known])]))
-      .catch((err) => { if (isAuthLost(err)) onAuthLost(); });
   };
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!team) return;
+    if (!team || repoBusy) return;
     setSaving(true);
     changeTeam(thread.id, team, chosen).then(({ thread: saved }) => { onSaved(saved); dialogRef.current?.close(); })
       .catch((err) => {
@@ -214,9 +255,9 @@ export function ChangeTeam({ thread, contacts, onSaved, onAuthLost }:
       <form onSubmit={submit} noValidate className="space-y-5">
         {team ? <TeamForm agents={contacts} value={team} onChange={setTeam} error={error} />
           : <p className="text-xs text-slate-500" role="status">This job has no team to change.</p>}
-        <RepoChoice repos={repos} chosen={chosen} onRepos={setRepos} onChosen={setChosen} error={error} />
+        <RepoChoice chosen={chosen} onChosen={setChosen} onBusyChange={setRepoBusy} error={error} onAuthLost={onAuthLost} />
         {error && !placed && <p className="text-sm text-rose-300" role="alert">{error.message}</p>}
-        <button disabled={saving || !team} className="flex h-11 w-full items-center justify-center rounded-xl bg-violet-400 font-semibold text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-50">
+        <button disabled={saving || !team || repoBusy} className="flex h-11 w-full items-center justify-center rounded-xl bg-violet-400 font-semibold text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-50">
           {saving ? "Saving…" : "Save team"}</button>
       </form>
     </dialog>}

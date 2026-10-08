@@ -26,6 +26,7 @@ from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
 from fleet import view_registry
 from messenger import avatars, capacity, config, jobs, models, team, tickets
+from messenger.gitea import GiteaError
 from messenger.store import TEAM_FINISHED, JobLimit, Store
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
@@ -192,6 +193,8 @@ class App:
             ("GET", r"/api/models", self._models),
             ("GET", r"/api/alerts", self._alerts),
             ("POST", r"/api/alerts/dismiss", self._dismiss_alert),
+            ("GET", r"/api/repositories/resolve", self._resolve_repository),
+            ("POST", r"/api/repositories", self._create_repository),
             ("GET", r"/api/contacts/([a-z0-9-]+)/threads", self._threads),
             ("POST", r"/api/contacts/([a-z0-9-]+)/threads", self._create),
             ("GET", r"/api/threads", self._list_threads),
@@ -314,6 +317,43 @@ class App:
         return self._json(201, public_thread(self.store.thread(tid)))
 
     # -- team jobs (chats start from a contact; team jobs from these routes)
+    def _resolve_repository(self, payload=None, query=None):
+        values = (query or {}).get("q") or []
+        name = values[0].strip() if len(values) == 1 else ""
+        if not name or len(name) > 100 or not (config.ORG.fullmatch(name) or config.REPO.fullmatch(name)):
+            raise BadInput("q", "Enter a repository name or owner/name (up to 100 characters).")
+        try:
+            matches = self.engine.git.find_writable_repos(name)
+        except GiteaError:
+            return self._json(502, {"error": "Could not search Gitea repositories. Try again."})
+        target = f"{self.cfg.new_repo_org}/{name}" if config.ORG.fullmatch(name) else None
+        return self._json(200, {"matches": matches, "create_target": target if not matches else None})
+
+    def _create_repository(self, payload=None, query=None):
+        name = (payload or {}).get("name") if isinstance(payload, dict) else None
+        if not isinstance(name, str) or not name or len(name) > 100 or not config.ORG.fullmatch(name):
+            raise BadInput("name", "Enter a short repository name (up to 100 characters).")
+        target = f"{self.cfg.new_repo_org}/{name}"
+        try:
+            matches = self.engine.git.find_writable_repos(name)
+            if matches:
+                return self._json(409, {"error": "A matching repository now exists. Search again.",
+                                        "matches": matches})
+            if self.engine.git.repo_exists(target):
+                return self._json(409, {"error": f"{target} already exists. Search again."})
+            created = self.engine.git.create_org_repo(self.cfg.new_repo_org, name,
+                                                      "Created for a Fleet Messenger team job")
+        except GiteaError as exc:
+            if exc.status in {409, 422}:
+                return self._json(409, {"error": "Repository name is already in use. Search again."})
+            if exc.status == 403:
+                return self._json(403, {"error": f"The bot cannot create a repository in {self.cfg.new_repo_org}."})
+            return self._json(502, {"error": "Could not create the repository in Gitea. Try searching again."})
+        repo = created.get("full_name") if isinstance(created, dict) else None
+        if repo != target or not self.can_write(target):
+            return self._json(502, {"error": f"Repository creation needs attention: check {target} in Gitea."})
+        return self._json(201, {"repo": target})
+
     def _list_threads(self, payload=None, query=None):
         if (query or {}).get("kind") != ["team"]:
             raise BadInput("kind", "kind must be team")
