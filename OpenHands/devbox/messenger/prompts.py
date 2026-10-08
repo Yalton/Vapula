@@ -43,6 +43,15 @@ Avoid repeating that. Do not leave trailing whitespace or whitespace-only lines 
 """
 
 
+def screenshot_instruction(attempt_id):
+    """One capture location per execution attempt; planning never receives it."""
+    return ("\nIf this task creates or changes a visual app, website, or interface, run it and open the "
+            "rendered result in the installed browser. Capture a 1280x800 screenshot as PNG at "
+            f"`/workspace/.fleet-cache/screenshots/{attempt_id}.png`. Create the directory first. "
+            "Capture the actual running app, not a mockup. Report the screenshot result or any "
+            "capture failure in your final message. This cache file is not part of the commit.\n")
+
+
 def direct_prompt(*, repo, instruction, follow_ups, verify_command, new_repo=False,
                   existing_work=False, previous_failure=""):
     """*existing_work*: a created repository that an earlier attempt already pushed to.

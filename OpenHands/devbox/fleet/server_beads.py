@@ -105,6 +105,12 @@ def status(database, bead_id):
     return (beads._first(run_json(database, ["show", bead_id])) or {}).get("status")
 
 
+def held(database, bead_id):
+    """Whether the live server record is still an open fleet claim."""
+    row = beads._first(run_json(database, ["show", bead_id])) or {}
+    return row.get("status") == "in_progress" and row.get("assignee") == ACTOR
+
+
 def note(database, bead_id, text):
     # stdin, so text that starts with "-" is never parsed as a flag.
     run(database, ["note", bead_id, "--stdin"], actor=ACTOR, stdin=text)

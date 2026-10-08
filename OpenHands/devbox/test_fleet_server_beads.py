@@ -293,6 +293,15 @@ class CommandTests(ServerBeadsTestCase):
         self.assertEqual(args[args.index("unclaim"):],
                          ["unclaim", "vap-1", "--if-assignee", "fleet", "--reason", "ladder exhausted"])
 
+    def test_held_requires_an_open_claim_assigned_to_fleet(self):
+        for status, assignee, expected in (("in_progress", "fleet", True),
+                                           ("open", None, False),
+                                           ("in_progress", "human", False),
+                                           ("closed", "fleet", False)):
+            with self.subTest(status=status, assignee=assignee):
+                self.bd(answers={"show": json.dumps([{"status": status, "assignee": assignee}])})
+                self.assertEqual(server_beads.held("vap", "vap-1"), expected)
+
     def test_release_reports_a_claim_the_fleet_no_longer_holds(self):
         self.bd(fail=("unclaim",))
         self.assertFalse(server_beads.release("vap", "vap-1", "gone"))

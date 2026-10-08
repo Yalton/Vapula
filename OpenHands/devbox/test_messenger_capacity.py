@@ -38,6 +38,17 @@ class CapacityTests(unittest.TestCase):
         self.assertIn("claude", reason)
         self.assertIn("92", reason)
 
+    def test_weekly_only_codex_response_is_admitted_or_readably_gated(self):
+        # Codex Pro reports a 604800-second primary window and no secondary.
+        weekly = {"state": "ok", "window": {"seven_day": 92.0}}
+        cap = capacity.Capacity(status=lambda: {"claude": HIGH, "codex": weekly})
+        self.assertEqual(cap.decide(contact("frontier", "codex")),
+                         (None, "codex at 7d 92% (gate 70%)"))
+        self.assertEqual(cap.decide(auto_fallback())[0], "local")
+        weekly["window"]["seven_day"] = 10.0
+        cap.refresh()
+        self.assertEqual(cap.decide(contact("frontier", "codex")), ("codex", ""))
+
     def test_umbrella_picks_available_provider(self):
         cap = capacity.Capacity(status=lambda: {"claude": HIGH, "codex": LOW})
         self.assertEqual(cap.decide(contact("frontier")), ("codex", ""))
@@ -47,7 +58,7 @@ class CapacityTests(unittest.TestCase):
         both = {"claude": full, "codex": full}
         self.assertEqual(capacity.Capacity(status=lambda: both).decide(auto_fallback())[0], "local")
         self.assertIsNone(capacity.Capacity(status=lambda: both).decide(contact("frontier"))[0])
-        for invalid in (None, {"state": "error"}, {"state": "ok", "window": {"seven_day": 92}}):
+        for invalid in (None, {"state": "error"}, {"state": "ok", "window": {"five_hour": 92}}):
             self.assertIsNone(capacity.Capacity(status=lambda: {"claude": full, "codex": invalid})
                               .decide(auto_fallback())[0])
 

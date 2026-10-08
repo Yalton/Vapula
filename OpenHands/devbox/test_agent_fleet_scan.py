@@ -1088,6 +1088,28 @@ class TierRuntimeTests(unittest.TestCase):
 
 
 class ReviewPullTests(unittest.TestCase):
+    def test_worker_memories_are_proposed_in_review_pull_only(self):
+        row = mirror(status="closed", completion_pr=7, learned=json.dumps(["Check API version"]))
+        proposals = scan.bead_work.review_proposals([row], "o/r")
+        self.assertIn("fleet-vap-1-1", proposals)
+        self.assertIn("untrusted", proposals)
+        created = {}
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path == "/repos/o/r":
+                return {"default_branch": "master"}
+            if path.endswith("/pulls?state=open&limit=50"):
+                return []
+            if path.endswith("/compare/master...integration"):
+                return {"total_commits": 1}
+            if method == "POST":
+                created.update(payload)
+                return {"number": 9}
+            self.fail(path)
+        with patch.object(scan, "gitea", side_effect=fake_gitea):
+            scan.open_review_pull("o/r", "integration", "token", proposals)
+        self.assertIn("Check API version", created["body"])
+        self.assertIn("bd remember", created["body"])
+
     def test_a_review_pull_is_opened_when_no_work_remains(self):
         created = {}
 
@@ -3571,6 +3593,7 @@ class BeadWorkerTests(unittest.TestCase):
                 return None
 
             with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                    patch.object(scan.server_beads, "held", return_value=True), \
                     patch.object(scan, "stop_and_revoke"), \
                     patch.object(scan.isolation, "reclaim_candidate"), \
                     patch.object(scan, "ingest_discoveries", return_value=[]), \
@@ -3582,11 +3605,24 @@ class BeadWorkerTests(unittest.TestCase):
         self.assertIn(call("fleet-9", learned=json.dumps(["bd lives in ~/.local/bin"])),
                       set_metadata.call_args_list)
 
+    def test_lost_claim_fences_candidate_before_worker_import(self):
+        bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace="/projects/c",
+                      candidate_branch="bead/vap-1", starting_sha="base", **worker_metadata())
+        with patch.object(scan.server_beads, "held", return_value=False), \
+             patch.object(scan, "project_one_bead_status") as quarantine, \
+             patch.object(scan, "worker_terminal_status") as worker_status, \
+             patch.object(scan.recovery, "import_candidate") as import_candidate:
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+        quarantine.assert_called_once_with(bead, "token")
+        worker_status.assert_not_called()
+        import_candidate.assert_not_called()
+
     def test_finalize_publishes_a_mirror_through_to_awaiting_ci(self):
         candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
         bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace="/projects/c",
                       candidate_branch="bead/vap-1", starting_sha="base", **worker_metadata())
         with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                patch.object(scan.server_beads, "held", return_value=True), \
                 patch.object(scan, "stop_and_revoke"), \
                 patch.object(scan.isolation, "reclaim_candidate"), \
                 patch.object(scan, "ingest_discoveries", return_value=[]), \
@@ -3626,6 +3662,7 @@ class BeadWorkerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             candidate = self._tampered_candidate(tmp)
             with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                    patch.object(scan.server_beads, "held", return_value=True), \
                     patch.object(scan, "stop_and_revoke"), \
                     patch.object(scan.isolation, "reclaim_candidate"), \
                     patch.object(scan, "ingest_discoveries", return_value=[]), \
@@ -3758,6 +3795,7 @@ class BeadPullTests(unittest.TestCase):
 
         with patch.object(scan.beads, "index_by_external_ref", return_value=index), \
                 patch.object(scan, "gitea", side_effect=fake_gitea) as gitea, \
+                patch.object(scan.server_beads, "held", return_value=True), \
                 patch.object(scan.beads, "set_metadata") as set_metadata, \
                 patch.object(scan.beads, "close") as close, patch("builtins.print"):
             self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "bot", "token"), 1)
@@ -3765,6 +3803,17 @@ class BeadPullTests(unittest.TestCase):
         set_metadata.assert_called_once_with("fleet-9", completion_pr=7, bead_pr_url="https://g/o/r/pulls/7",
                                              publication_state=scan.PUBLICATION_MERGED)
         self.assertFalse([c for c in gitea.call_args_list if "/issues/" in c.args[0]])
+
+    def test_a_green_bead_pull_is_not_merged_after_claim_loss(self):
+        index = {"bead-o/r#vap-1": mirror(phase=scan.PHASE_AWAITING_CI)}
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=open&limit=50"):
+                return [self.bead_pull()]
+            self.fail(f"unexpected Gitea call: {method} {path}")
+        with patch.object(scan.beads, "index_by_external_ref", return_value=index), \
+             patch.object(scan, "gitea", side_effect=fake_gitea), \
+             patch.object(scan.server_beads, "held", return_value=False):
+            self.assertEqual(scan.merge_ready_pulls("o/r", "integration", "bot", "token"), 0)
 
     def test_a_merge_from_before_the_bead_was_requeued_does_not_close_it(self):
         index = {"bead-o/r#vap-1": mirror(status="open", bead_intake_at="2026-10-06T12:00:00+00:00")}
@@ -3840,14 +3889,12 @@ class BeadStatusTests(unittest.TestCase):
             scan.project_bead_status("token")
         return server, set_metadata, close, printed
 
-    def test_merged_writes_memories_then_closes_with_the_pr_url(self):
+    def test_merged_closes_with_the_pr_url_without_auto_remembering(self):
         row = mirror(status="closed", completion_pr=7, bead_pr_url="https://g/o/r/pulls/7",
                      learned=json.dumps(["a fact", "another"]))
         server, set_metadata, _, _ = self.project([row])
         names = [c[0] for c in server.method_calls if c[0] in ("remember", "close")]
-        self.assertEqual(names, ["remember", "remember", "close"])
-        server.remember.assert_any_call("vap", "fleet-vap-1-1", "a fact")
-        server.remember.assert_any_call("vap", "fleet-vap-1-2", "another")
+        self.assertEqual(names, ["close"])
         server.close.assert_called_once_with("vap", "vap-1", "https://g/o/r/pulls/7")
         set_metadata.assert_called_once_with("fleet-9", bead_closed=1)
 
@@ -3855,6 +3902,28 @@ class BeadStatusTests(unittest.TestCase):
         server, _, _, _ = self.project([mirror(status="closed", completion_pr=7, bead_closed=1)])
         server.close.assert_not_called()
         server.reachable.assert_not_called()  # nothing pending, no server traffic
+
+    def test_reclaimed_claim_stops_mirror_without_touching_source(self):
+        row = mirror(status="in_progress", phase=scan.PHASE_AWAITING_CI,
+                     worker_container="fleet-worker-lost")
+        server = MagicMock()
+        server.reachable.return_value = True
+        server.held.return_value = False
+        with patch.object(scan, "server_beads", server), \
+             patch.object(scan.beads, "list_all", return_value=[row]), \
+             patch.object(scan.beads, "set_metadata") as metadata, \
+             patch.object(scan.beads, "close") as close, \
+             patch.object(scan, "stop_and_revoke") as stop, \
+             patch.object(scan, "open_bead_pull", return_value={"number": 7}), \
+             patch.object(scan, "gitea") as gitea, patch("builtins.print"):
+            scan.project_bead_status("token")
+        stop.assert_called_once()
+        gitea.assert_called_once_with("/repos/o/r/pulls/7", "token", "PATCH", {"state": "closed"})
+        close.assert_called_once_with("fleet-9")
+        self.assertIn("bead_claim_lost", [key for call in metadata.call_args_list
+                                         for key in call.kwargs])
+        for name in ("note", "remember", "close", "release", "add_labels"):
+            getattr(server, name).assert_not_called()
 
     def test_unmerged_runs_never_write_memories(self):
         rows = [mirror(status="in_progress", learned=json.dumps(["x"])),
@@ -4077,6 +4146,7 @@ class MirrorPullPathTests(unittest.TestCase):
             return {}
         with patch.object(scan.beads, "index_by_external_ref", return_value={"bead-o/r#vap-1": row}), \
                 patch.object(scan, "gitea", side_effect=fake_gitea) as gitea, \
+                patch.object(scan.server_beads, "held", return_value=True), \
                 patch.object(scan, "repo_has_ci_workflows", return_value=False), \
                 patch.object(scan.beads, "set_labels") as set_labels, \
                 patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print") as printed:
@@ -4161,11 +4231,35 @@ class MirrorPullPathTests(unittest.TestCase):
 
     def test_conflict_finalization_on_a_mirror_does_not_raise(self):
         row = mirror(phase=scan.PHASE_CONFLICT_RUNNING)
-        with patch.object(scan.beads, "set_labels"), patch.object(scan, "gitea") as gitea, \
+        with patch.object(scan.server_beads, "held", return_value=True), \
+                patch.object(scan.beads, "set_labels"), patch.object(scan, "gitea") as gitea, \
                 patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print"):
             self.assertTrue(scan.finalize_conflict_candidate(row, "token"))
         gitea.assert_not_called()
         self.assertTrue(any(c.kwargs.get("bead_give_up") for c in set_metadata.call_args_list))
+
+    def test_conflict_finalization_refuses_new_test_tampering_before_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            row = mirror(phase=scan.PHASE_CONFLICT_RUNNING, candidate_branch="bead/vap-1",
+                         conflict_head_sha="head", conflict_base_sha="base", conflict_pr=7,
+                         candidate_workspace=str(Path(tmp) / "worker"),
+                         **worker_metadata("conflict_conversation_id"))
+            candidate = scan.recovery.Candidate(Path(tmp) / "trusted", "head", True, "candidate changes found")
+            finding = scan.tamper.Finding("tests/test_x.py", 4, "assigns stdlib hashlib.sha256")
+            with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                 patch.object(scan.server_beads, "held", return_value=True), \
+                 patch.object(scan, "stop_and_revoke"), \
+                 patch.object(scan.isolation, "reclaim_candidate"), \
+                 patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                 patch.object(scan, "project_settings", return_value={"verify_command": "true"}), \
+                 patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
+                 patch.object(scan.tamper, "conflict_findings", return_value=[finding]) as guard, \
+                 patch.object(scan.recovery, "commit_conflict") as commit, \
+                 patch.object(scan, "mark_repair_stuck") as stuck:
+                self.assertTrue(scan.finalize_conflict_candidate(row, "token"))
+            guard.assert_called_once_with(candidate.workspace, "head", "base")
+            commit.assert_not_called()
+            self.assertIn("tests/test_x.py:4", stuck.call_args.args[2])
 
     def test_dry_run_dispatch_names_the_work(self):
         issue = {"id": "bead-1", "labels": ["tier:local"], "metadata": {"repo": "o/r", "issue": 4}}
@@ -4328,7 +4422,7 @@ class FinalReviewSeamTests(unittest.TestCase):
         server, set_metadata, _ = self.project([merged])
         server.close.assert_called_once_with("vap", "vap-1", "https://g/o/r/pulls/7")
         server.remove_labels.assert_called_once_with("vap", "vap-1", ["fleet:failed", "human"])
-        server.remember.assert_called_once_with("vap", "fleet-vap-1-1", "a fact")
+        server.remember.assert_not_called()
         for name in ("note", "release", "add_labels"):
             getattr(server, name).assert_not_called()
         set_metadata.assert_called_once_with("fleet-9", bead_closed=1)

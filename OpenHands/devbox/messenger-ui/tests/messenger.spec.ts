@@ -115,6 +115,28 @@ test("known HTTPS fallback notice does not obscure a finished message", async ({
   await expect(page.getByText(/Falling back from WebSockets/)).toHaveCount(0);
 });
 
+test("a captured screenshot is visible and can be enlarged", async ({ page }) => {
+  await signIn(page);
+  const threads = await page.evaluate(async () =>
+    (await fetch("/api/contacts/local/threads")).json());
+  const thread = threads.find((item: { instruction: string }) => item.instruction === "Seeded direct task");
+  const picture = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nwAAAABJRU5ErkJggg==", "base64");
+  await page.route(`**/api/threads/${thread.id}/events?*`, (route) => {
+    const after = Number(new URL(route.request().url()).searchParams.get("after") ?? 0);
+    return route.fulfill({ json: { items: after ? [] : [{ seq: 1, series: 0, bead_seq: 0, event: {
+      id: "screenshot-27", type: "fleet.screenshot", attempt_id: 27, width: 1, height: 1,
+      timestamp: "2026-10-08T12:00:00Z",
+    } }], next: after || 1 } });
+  });
+  await page.route(`**/api/threads/${thread.id}/screenshots/27`, (route) =>
+    route.fulfill({ body: picture, contentType: "image/png" }));
+  await page.getByRole("button", { name: /Seeded direct task/ }).click();
+  await expect(page.getByTestId("thread-screenshot")).toBeVisible();
+  await expect(page.getByTestId("thread-screenshot").locator("img")).toHaveJSProperty("naturalWidth", 1);
+  await page.getByTestId("thread-screenshot").getByTestId("expand-image-button").click();
+  await expect(page.getByTestId("image-lightbox")).toBeVisible();
+});
+
 test("OpenCode text snapshots stay one bubble during streaming and reload", async ({ page }) => {
   await signIn(page);
   const threads = await page.evaluate(async () =>

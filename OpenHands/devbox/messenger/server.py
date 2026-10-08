@@ -201,6 +201,7 @@ class App:
             ("GET", r"/api/standing-teams", self._standing_teams),
             ("POST", r"/api/threads", self._create_thread),
             ("GET", r"/api/threads/([A-Za-z0-9_.-]+)", self._thread),
+            ("GET", r"/api/threads/([A-Za-z0-9_.-]+)/screenshots/([0-9]+)", self._screenshot),
             ("PUT", r"/api/threads/([A-Za-z0-9_.-]+)/team", self._change_team),
             ("GET", r"/api/threads/([A-Za-z0-9_.-]+)/events", self._events),
             ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/messages", self._message),
@@ -605,6 +606,13 @@ class App:
         data, kind = found
         return 200, {"Content-Type": kind, "Cache-Control": "public, max-age=31536000, immutable",
                      "X-Content-Type-Options": "nosniff"}, data
+
+    def _screenshot(self, thread_id, attempt_id, payload=None, query=None):
+        png = self.store.screenshot(thread_id, int(attempt_id))
+        if png is None:
+            return self._json(404, {"error": "screenshot not found"})
+        return 200, {"Content-Type": "image/png", "Cache-Control": "private, no-store",
+                     "X-Content-Type-Options": "nosniff"}, png
 
     def _models(self, payload=None, query=None):
         """The models for ?provider=local (the default), local-small, claude or codex.
