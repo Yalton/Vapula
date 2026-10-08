@@ -201,6 +201,8 @@ class App:
             ("GET", r"/api/threads/([A-Za-z0-9_.-]+)/events", self._events),
             ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/messages", self._message),
             ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/retry", self._retry),
+            ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/stop", self._stop),
+            ("DELETE", r"/api/threads/([A-Za-z0-9_.-]+)", self._delete_thread),
         ]
         for verb, pattern, handler in routes:
             match = re.fullmatch(pattern, url.path)
@@ -690,6 +692,8 @@ class App:
         text = payload.get("text") if isinstance(payload, dict) else None
         try:
             result = self.engine.post_message(thread_id, text if isinstance(text, str) else "")
+        except KeyError:
+            return self._json(404, {"error": "no such thread"})
         except PermissionError as exc:
             return self._json(403, {"error": str(exc)})
         except ValueError as exc:
@@ -703,6 +707,30 @@ class App:
         self.engine.retry(thread_id)
         self.wake.set()
         return self._json(202, {"ok": True})
+
+    def _stop(self, thread_id, payload=None, query=None):
+        if self.store.thread(thread_id) is None:
+            return self._json(404, {"error": "no such thread"})
+        try:
+            self.engine.stop(thread_id)
+        except ValueError as exc:
+            return self._json(409, {"error": str(exc)})
+        except Exception as exc:  # noqa: BLE001 - a failed stop must leave the chat available to retry
+            print(f"messenger: could not stop {thread_id}: {type(exc).__name__}", file=sys.stderr)
+            return self._json(503, {"error": "Could not stop the worker; the chat is still active. Retry Stop."})
+        return self._json(200, self._thread_data(self.store.thread(thread_id)))
+
+    def _delete_thread(self, thread_id, payload=None, query=None):
+        if self.store.thread(thread_id) is None:
+            return self._json(404, {"error": "no such thread"})
+        try:
+            self.engine.delete(thread_id)
+        except ValueError as exc:
+            return self._json(409, {"error": str(exc)})
+        except (OSError, RuntimeError) as exc:
+            print(f"messenger: could not delete {thread_id}: {type(exc).__name__}", file=sys.stderr)
+            return self._json(503, {"error": "Could not remove the chat workspace; the chat was kept."})
+        return self._json(200, {"ok": True})
 
     # -- job API (bearer token)
     def _job_api(self, method, path, headers, body):
@@ -840,6 +868,8 @@ class App:
         a byte, which an idle thread would otherwise reach.
         """
         row = self.store.thread(thread_id)
+        if row is None:
+            return
         version = row["version"]
         write(None)
         write({"type": "thread", "thread": self._thread_data(row)})
@@ -849,6 +879,8 @@ class App:
                 after = item["seq"]
                 write({"type": "event", **item})
             row = self.store.thread(thread_id)
+            if row is None:
+                return
             if row["version"] != version:
                 version = row["version"]
                 write({"type": "thread", "thread": self._thread_data(row)})

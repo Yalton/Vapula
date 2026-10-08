@@ -7,8 +7,8 @@ import { fullTime, relativeTime, when } from "./time";
 
 function stateLabel(state: string) { return state.replaceAll("_", " "); }
 
-export function Threads({ contact, selected, onSelect, onAuthLost }:
-  { contact: Contact; selected: Thread | null; onSelect: (t: Thread) => void; onAuthLost: () => void }) {
+export function Threads({ contact, selected, onSelect, onAuthLost, refreshKey }:
+  { contact: Contact; selected: Thread | null; onSelect: (t: Thread) => void; onAuthLost: () => void; refreshKey: number }) {
   const [threads, setThreads] = useState<Thread[]>([]);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
@@ -35,7 +35,7 @@ export function Threads({ contact, selected, onSelect, onAuthLost }:
     load();
     const t = setInterval(load, 5000);
     return () => { clearInterval(t); current.current = ""; };
-  }, [contact.id]);
+  }, [contact.id, refreshKey]);
   useEffect(() => {
     if (composing && dialogRef.current && !dialogRef.current.open) {
       dialogRef.current.showModal();

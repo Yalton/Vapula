@@ -98,6 +98,13 @@ class LaunchTests(unittest.TestCase):
         custom.assert_called_once_with("c")
         default.assert_not_called()
 
+    def test_strict_stop_reports_failed_revocation_after_worker_stops(self):
+        with patch("fleet.broker_client.revoke", side_effect=RuntimeError("broker down")), \
+             patch("fleet.isolation.stop_worker") as stopped:
+            with self.assertRaisesRegex(RuntimeError, "could not revoke"):
+                launch.stop_and_revoke("c", require_revoke=True)
+        stopped.assert_called_once_with("c")
+
     def test_direct_names_are_invisible_to_the_scanner_listing(self):
         name = isolation.new_direct_name()
         self.assertRegex(name, r"^fleet-direct-[0-9a-f]{16}$")

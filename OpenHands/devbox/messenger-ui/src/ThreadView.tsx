@@ -1,6 +1,6 @@
 import { FormEvent, ReactNode, useEffect, useMemo, useState } from "react";
 import { EventMessage, shouldRenderEvent } from "#/components/conversation-events/chat";
-import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, ExternalLink, Gauge, LoaderCircle, RotateCcw } from "lucide-react";
+import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, ExternalLink, Gauge, LoaderCircle, RotateCcw, Square, Trash2 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, stream, Thread } from "./api";
@@ -201,8 +201,9 @@ function LiveUsageBar({ usage }: { usage: LiveUsage }) {
   </div>;
 }
 
-export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
-  { threadId: string; contact: Contact | null; contacts: Contact[]; onBack: () => void; onAuthLost: () => void }) {
+export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onAuthLost }:
+  { threadId: string; contact: Contact | null; contacts: Contact[]; onBack: () => void;
+    onDeleted: () => void; onAuthLost: () => void }) {
   const [thread, setThread] = useState<Thread | null>(null);
   const [events, setEvents] = useState<CachedEvent[]>([]);
   const [text, setText] = useState("");
@@ -211,6 +212,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
   const [sending, setSending] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState("");
+  const [chatAction, setChatAction] = useState<"stop" | "delete" | null>(null);
+  const [chatActionError, setChatActionError] = useState("");
   const [disconnected, setDisconnected] = useState(false);
   // A team job's piece the timeline is narrowed to.
   const [piece, setPiece] = useState<string | null>(null);
@@ -318,6 +321,23 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
       .finally(() => setRetrying(false));
   };
 
+  const stop = () => {
+    setChatAction("stop");
+    setChatActionError("");
+    api.stop(threadId).then(setThread)
+      .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setChatActionError(err.message); })
+      .finally(() => setChatAction(null));
+  };
+
+  const deleteChat = () => {
+    if (!window.confirm("Delete this chat and its local workspace? Git branches and pull requests will remain.")) return;
+    setChatAction("delete");
+    setChatActionError("");
+    api.deleteThread(threadId).then(onDeleted)
+      .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setChatActionError(err.message); })
+      .finally(() => setChatAction(null));
+  };
+
   if (!thread) return loadError ? <div className="p-6 text-red-400" role="alert">{loadError}</div>
     : <div className="p-6 text-sm text-neutral-400" role="status">Loading task…</div>;
   // The thread's own agent from the settings, so a bare id never loses the persona name or picture.
@@ -345,12 +365,15 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
         {thread.kind === "team" && <ChangeTeam thread={thread} contacts={contacts} onAuthLost={onAuthLost}
           onSaved={(saved) => setThread((prev) => ({ ...prev, ...saved }))} />}
         {thread.pr_url && <a className="inline-flex items-center gap-1 rounded-xl border border-white/10 px-3 py-2 text-xs text-violet-200 hover:bg-white/5" href={thread.pr_url} target="_blank" rel="noreferrer">PR #{thread.pr_number}<ExternalLink size={13} /></a>}
-        {(thread.state === "stalled" || thread.state === "needs-you") && <button onClick={retry} disabled={retrying} aria-label="Retry" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{retrying ? "Retrying…" : "Retry"}</span></button>}
+        {(thread.state === "stalled" || thread.state === "stopped" || thread.state === "needs-you") && <button onClick={retry} disabled={retrying} aria-label="Retry" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{retrying ? "Retrying…" : "Retry"}</span></button>}
+        {thread.kind === "direct" && !["merged", "stalled", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null} aria-label="Stop chat" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50"><Square size={13} />Stop</button>}
+        {thread.kind === "direct" && ["merged", "stalled", "failed", "stopped"].includes(thread.state) && <button onClick={deleteChat} disabled={chatAction !== null} aria-label="Delete chat" className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300/20 px-3 py-2 text-xs text-rose-200 hover:bg-rose-300/10 disabled:opacity-50"><Trash2 size={14} />Delete</button>}
       </header>
       {thread.live_usage && LIVE_STATES.includes(thread.state) && <LiveUsageBar usage={thread.live_usage} />}
       {loadError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{loadError}</div>}
       {disconnected && <div className="px-5 py-2 text-sm text-amber-300">Disconnected · reconnecting</div>}
       {retryError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{retryError}</div>}
+      {chatActionError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{chatActionError}</div>}
       {thread.reason && <div data-testid="thread-reason" className="border-b border-amber-400/15 bg-amber-400/8 px-5 py-2 text-sm text-amber-200">{thread.reason}</div>}
       {thread.kind === "team" && <div className="flex items-center gap-2 border-b border-white/8 bg-[#111827] px-5 py-2" role="group" aria-label="Team job view">
         <button type="button" aria-pressed={teamView === "map"} onClick={() => setTeamView("map")}
@@ -388,7 +411,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
           <ol className="mt-4 space-y-2 border-t border-white/8 pt-4">{thread.beads.map((bead) => {
             const current = bead.seq === thread.bead_seq;
             const live = ["starting", "running", "publishing"].includes(thread.state);
-            const stopped = ["stalled", "failed"].includes(thread.state);
+            const stopped = ["stalled", "failed", "stopped"].includes(thread.state);
             const icon = current && live ? "▶" : current && stopped ? "✗"
               : bead.state === "done" ? "✓" : bead.state === "running" ? "▶" : bead.state === "failed" ? "✗" : "•";
             return <li key={bead.seq} className="flex items-start gap-3 text-sm leading-5">

@@ -15,6 +15,22 @@ test("login, open a contact, start a task, see it queued", async ({ page }) => {
   await expect(page.getByTestId("state")).toHaveText(/queued|starting|running/);
 });
 
+test("stop and delete a chat from its page", async ({ page }) => {
+  await signIn(page);
+  await page.getByRole("button", { name: "New task" }).click();
+  await page.getByLabel("Repository").fill("yalt/agent-integration-lab");
+  await page.getByLabel("Instruction").fill("Stop and delete UI check");
+  await page.getByRole("button", { name: "Start task" }).click();
+  await expect(page.getByRole("button", { name: "Stop chat" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Delete chat" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Stop chat" }).click();
+  await expect(page.getByTestId("state")).toHaveText("stopped");
+  await expect(page.getByRole("button", { name: "Retry" })).toBeVisible();
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Delete chat" }).click();
+  await expect(page.getByRole("button", { name: /Stop and delete UI check/ })).toHaveCount(0);
+});
+
 async function signIn(page: import("@playwright/test").Page) {
   await page.goto("/");
   await page.getByLabel("Password").fill("pw");
