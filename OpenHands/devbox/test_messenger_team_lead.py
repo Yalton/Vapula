@@ -125,6 +125,23 @@ class StartTests(TeamCase):
 
 
 class ActionTests(TeamCase):
+    def test_repeated_tool_loop_reason_reaches_the_lead_checkpoint(self):
+        self.tick()
+        attempt = self.live("lead")
+        self.store.update_attempt(attempt["id"], runtime="opencode-worker")
+        for n in range(16):
+            path = "/workspace" if n % 2 else "/workspace/.fleet-repos/cli"
+            event = {"id": f"grep-{n}", "type": "tool_call", "tool": "grep",
+                     "args": {"pattern": "missing", "path": path},
+                     "callId": f"call-{n}", "status": "completed", "output": "No files found"}
+            self.store.add_events(self.job, [event], role="lead")
+        self.tick()
+        self.assertEqual(self.store.attempt(attempt["id"])["status"], "ERROR")
+        self.assertEqual(self.thread()["invalid_batches"], 1)
+        self.assertIn("repeated identical tool results", self.thread()["reason"])
+        self.assertTrue(any(e["event"].get("error", "").startswith("lead repeated the same tool call")
+                            for e in self.store.events(self.job)))
+
     def test_add_pieces_starts_the_ready_ones_and_say_reaches_the_timeline(self):
         self.tick()
         self.lead_says({"say": "Two pieces."},
