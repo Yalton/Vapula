@@ -33,7 +33,10 @@ export function defaultTeam(agents: Contact[], maxDirectWorkers: number): Team {
   const count = (model: string) => models.filter((m) => m === model).length;
   // Python's max() keeps the first of equals.
   const common = models.reduce((best, m) => (count(m) > count(best) ? m : best), models[0] ?? "");
-  const reviewer = local.find((a) => modelOf(a) !== common)?.id ?? builders[0];
+  const alternatives = local.filter((a) => modelOf(a) !== common);
+  const reviewer = alternatives.length > 0
+    ? [...alternatives].sort((a, b) => count(modelOf(a)) - count(modelOf(b)))[0].id
+    : local.length > 0 && modelOf(usable.find((a) => a.id === lead)!) !== common ? lead : builders[0];
   return { lead, builders: builders.slice(0, TEAM_BUILDERS), piece_reviewer: reviewer, final_reviewer: lead,
     max_parallel: Math.max(1, Math.min(3, maxDirectWorkers)) };
 }

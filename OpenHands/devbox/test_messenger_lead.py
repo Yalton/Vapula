@@ -127,6 +127,22 @@ class ValidateTests(unittest.TestCase):
     def test_done_is_allowed_after_an_approving_final_review(self):
         self.assertEqual(lead.validate([{"done": "ok"}], pieces=[], **{**self.KW, "approved": True}), [])
 
+    def test_final_review_waits_for_unfinished_pieces_including_new_batch_pieces(self):
+        for state in ("pending", "building", "reviewing", "publishing", "awaiting-ci"):
+            with self.subTest(state=state):
+                pieces = [dict(piece("p1"), state="merged"), dict(piece("p2"), state=state)]
+                self.assertIn("final review needs every piece merged, stuck or cancelled: p2",
+                              self.check([{"final_review": True}], pieces))
+        self.assertIn("final review needs every piece merged, stuck or cancelled: p3",
+                      self.check([{"add_pieces": [piece("p3")]}, {"final_review": True}]))
+        self.assertIn("pieces cannot change after final review in the same batch",
+                      self.check([{"final_review": True}, {"add_pieces": [piece("p3")]}]))
+        finished = [dict(piece("p1"), state="merged"), dict(piece("p2"), state="stuck")]
+        self.assertIn("pieces cannot change after final review in the same batch",
+                      self.check([{"final_review": True}, {"reassign": {"p2": "clio"}}], finished))
+        self.assertEqual(self.check([{"cancel_pieces": ["p2"], "why": "x"}, {"final_review": True}],
+                                    finished), [])
+
 
 class StateTests(unittest.TestCase):
     def test_state_lists_everything_the_lead_needs(self):

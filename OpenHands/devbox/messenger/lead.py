@@ -153,7 +153,10 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
     planned = [dict(e, id=e.get("id", e.get("epic_id"))) for e in epics]
     active_epic = next((e for e in planned if e["state"] != "merged"), None)
     approval_valid = approved
+    review_seen = False
     for action in actions:
+        if review_seen and any(kind in action for kind in ("plan_epics", "add_pieces", "reassign", "cancel_pieces")):
+            problems.append("pieces cannot change after final review in the same batch")
         if "plan_epics" in action:
             if not epic_mode or active_epic is not None:
                 problems.append("epics can only be planned before the first or after the last epic")
@@ -210,6 +213,11 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
                     states[pid] = "cancelled"
         elif "read_repos" in action:
             problems += [f"{r} cannot be read" for r in action["read_repos"] if not readable(r)]
+        elif "final_review" in action:
+            review_seen = True
+            waiting = sorted(pid for pid, state in states.items() if state == "pending" or state in ACTIVE)
+            if waiting:
+                problems.append(f"final review needs every piece merged, stuck or cancelled: {', '.join(waiting)}")
         elif "done" in action:
             if not approval_valid:
                 problems.append("done needs an approving review of the current scope")
