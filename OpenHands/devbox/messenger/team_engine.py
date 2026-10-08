@@ -245,12 +245,18 @@ class TeamRunner:
         return models
 
     def _independent_review_engine(self, reviewer_model, builder_models, settings_doc):
-        """Pick a configured local review model outside every author model."""
-        choices = [dict(self.e.cfg.review_models).get(reviewer_model)]
-        choices.extend(model for pair in self.e.cfg.review_models for model in pair)
-        model = next((model for model in choices if model and model not in builder_models), "")
-        return (fleet_settings.ResolvedEngine("opencode", "local", model, settings_doc.fleet.local_endpoint)
-                if model else None)
+        """Pick an eligible local model outside every author model."""
+        models = [dict(self.e.cfg.review_models).get(reviewer_model)]
+        models.extend(model for pair in self.e.cfg.review_models for model in pair)
+        choices = [fleet_settings.ResolvedEngine("opencode", "local", model, settings_doc.fleet.local_endpoint)
+                   for model in models if model]
+        # Fleet local and local-small agents carry their own endpoints.
+        for agent in settings_doc.agents:
+            if agent.archived or "direct" not in agent.modes \
+                    or agent.engine.provider not in fleet_settings.LOCAL_PROVIDERS:
+                continue
+            choices.append(settings_doc.engine_for(agent))
+        return next((engine for engine in choices if engine.model not in builder_models), None)
 
     def _worker_status(self, attempt):
         """A running team turn expires at its role's wall-clock limit."""
@@ -306,7 +312,7 @@ class TeamRunner:
         use_opencode = (not read_only and provider in usage.LOCAL_TIERS and self.e.opencode_runtime is not None)
         quota_prior = self._quota_prior(job, role, piece_id)
         if quota_prior is not None:
-            provider = "local"
+            provider = resolved.provider if resolved is not None and resolved.provider in usage.LOCAL_TIERS else "local"
             resolved = resolved or self.e.cfg.engine_for(agent, provider)
             if (quota_prior["provider"] == "local" and resolved is not None
                     and not (role == "piece-review" and resolved.model != quota_prior["model"])):
@@ -734,6 +740,7 @@ class TeamRunner:
                 chosen = self._independent_review_engine(chosen.model, builder_models, settings_doc)
                 if chosen is None:
                     return self._stuck(job, p, "no independent reviewer model is available")
+                provider = chosen.provider
             note = f"continuing review on local model {chosen.model if chosen else 'local'}"
         elif p["failures"]:
             previous = self._attempts(job, "piece-review", p["id"])[-1]
@@ -774,7 +781,7 @@ class TeamRunner:
                     return self._stuck(job, p, "no independent reviewer model is available")
                 # The owner sees the substitution on the piece until its next state change.
                 note = f"reviewed by {swapped.model} instead of {chosen_model}: same model as the builder"
-                provider, chosen = "local", swapped
+                provider, chosen = swapped.provider, swapped
         settings = self._repo_settings(p["repo"])
         n = len(self._attempts(job, "piece-review", p["id"])) + 1
         attempt_id, problem = self._start(

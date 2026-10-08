@@ -296,6 +296,35 @@ class ReviewTests(Planned):
         self.assertEqual(self.live("piece-review", "p1")["model"], "other-model")
         self.assertIn(f"reviewed by other-model instead of {model}", self.store.piece(self.job, "p1")["note"])
 
+    def test_a_reviewer_uses_an_alternate_local_fleet_model_without_a_pairing(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["piece_reviewer"] = "local"
+        alternate = dict(raw["agents"][0])
+        alternate.update(id="alternate", name="Alternate", handle="alternate")
+        alternate["engine"] = dict(alternate["engine"], model="alternate-model")
+        alternate["modes"] = ["direct"]
+        raw["agents"].append(alternate)
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        self.built()
+        self.assertEqual(self.live("piece-review", "p1")["model"], "alternate-model")
+
+    def test_a_reviewer_can_use_an_alternate_local_small_model_and_endpoint(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["piece_reviewer"] = "local"
+        alternate = dict(raw["agents"][0])
+        alternate.update(id="small-reviewer", name="Small reviewer", handle="small_reviewer")
+        alternate["engine"] = dict(alternate["engine"], provider="local-small", model="small-model")
+        alternate["modes"] = ["direct"]
+        raw["agents"].append(alternate)
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        self.built()
+        attempt = self.live("piece-review", "p1")
+        launched_engine = self.launch.call_args.kwargs["engine"]
+        self.assertEqual((attempt["provider"], attempt["model"], launched_engine.endpoint),
+                         ("local-small", "small-model", raw["fleet"]["local_small_endpoint"]))
+
 
 
 class NeedsYouTests(Planned):

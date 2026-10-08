@@ -78,6 +78,24 @@ class ValidationTests(unittest.TestCase):
                          {"lead": "clio", "builders": ["clio"], "piece_reviewer": "clio",
                           "final_reviewer": "clio", "max_parallel": 3})
 
+    def test_default_team_chooses_the_least_common_local_model_for_review(self):
+        agents = [
+            {"id": agent_id, "engine": {"runtime": "opencode", "provider": "local", "model": model},
+             "modes": ["direct"], "archived": False}
+            for agent_id, model in (("a1", "a"), ("a2", "a"), ("b1", "b"), ("b2", "b"), ("rare", "c"))
+        ]
+        self.assertEqual(fleet_settings.default_team(agents, 2)["piece_reviewer"], "rare")
+
+    def test_default_team_uses_frontier_when_all_local_builders_share_a_model(self):
+        agents = [
+            {"id": agent_id, "engine": {"runtime": "opencode" if provider == "local" else "claude-code",
+                                      "provider": provider, "model": model},
+             "modes": ["direct"], "archived": False}
+            for agent_id, provider, model in (("forge", "local", "qwen"), ("atlas", "local", "qwen"),
+                                               ("nova", "claude", "opus"))
+        ]
+        self.assertEqual(fleet_settings.default_team(agents, 2)["piece_reviewer"], "nova")
+
     def test_scrub_team_replaces_a_deleted_agent(self):
         raw = sample()
         team = {"lead": "frontier", "builders": ["local", "codex"], "piece_reviewer": "codex",

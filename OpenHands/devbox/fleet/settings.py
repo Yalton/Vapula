@@ -527,7 +527,12 @@ def default_team(agents, max_direct_workers):
     builders = [a["id"] for a in local] or [lead]
     models = [a.get("engine", {}).get("model", "") for a in local]
     common = max(models, key=models.count) if models else ""
-    reviewer = next((a["id"] for a in local if a.get("engine", {}).get("model", "") != common), builders[0])
+    alternatives = [a for a in local if a.get("engine", {}).get("model", "") != common]
+    if alternatives:
+        reviewer = min(alternatives, key=lambda a: models.count(a.get("engine", {}).get("model", "")))["id"]
+    else:
+        leader = next(a for a in usable if a["id"] == lead)
+        reviewer = lead if local and leader.get("engine", {}).get("model", "") != common else builders[0]
     return {"lead": lead, "builders": builders[:TEAM_BUILDERS], "piece_reviewer": reviewer,
             "final_reviewer": lead, "max_parallel": max(1, min(3, max_direct_workers))}
 

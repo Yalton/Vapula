@@ -31,6 +31,28 @@ class FinalTests(TeamCase):
         self.assertIn(f"git diff {bases['o/r']}", prompt)
         self.assertTrue((Path(attempt["workspace"]) / ".fleet-repos" / "o__kit" / ".git").is_dir())
 
+    def test_lead_cannot_start_final_review_while_a_builder_is_working(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        builder = self.live("builder", "p1")
+        self.store.add_checkpoint(self.job, "owner-message")
+        self.tick()
+        self.lead_says({"final_review": True})
+        self.assertIsNone(self.live("final-review"))
+        self.assertNotEqual(self.thread()["state"], "final-review")
+        self.assertIsNone(self.store.attempt(builder["id"])["finished_at"])
+        self.assertTrue(self.woke("rejected: final review needs every piece merged, stuck or cancelled: p1"))
+
+    def test_final_review_budget_and_exhaustion_reason_are_visible(self):
+        self.merged_one()
+        self.lead_says({"final_review": True})
+        self.assertEqual(self.launch.call_args.kwargs["settings"]["broker_budget"], 800_000)
+        self.store.add_events(self.job, [{"id": "final-budget", "type": "error", "error": "budget exhausted"}],
+                              role="final-review")
+        self.finish("final-review", status="ERROR")
+        self.tick()
+        self.assertTrue(self.woke("final-review-failed: the final reviewer ended ERROR: budget exhausted"))
+
     def test_approval_lets_the_lead_finish_the_job(self):
         self.merged_one()
         self.lead_says({"final_review": True})

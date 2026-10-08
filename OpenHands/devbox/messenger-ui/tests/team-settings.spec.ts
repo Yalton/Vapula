@@ -105,7 +105,22 @@ test("defaultTeam without frontier or local agents uses the first direct agent",
     { lead: "clio", builders: ["clio"], piece_reviewer: "clio", final_reviewer: "clio", max_parallel: 3 });
 });
 
+test("defaultTeam chooses the least common local model for review", () => {
+  const agents = [
+    contact("a1", "local", null, "a"), contact("a2", "local", null, "a"),
+    contact("b1", "local", null, "b"), contact("b2", "local", null, "b"),
+    contact("rare", "local", null, "c"),
+  ];
+  expect(defaultTeam(agents, 2).piece_reviewer).toBe("rare");
+});
+
+test("defaultTeam uses a frontier reviewer when local builders share one model", () => {
+  const agents = [contact("forge", "local", null, "qwen"), contact("atlas", "local", null, "qwen"),
+    contact("nova", "frontier", "claude", "opus")];
+  expect(defaultTeam(agents, 2).piece_reviewer).toBe("nova");
+});
+
 test("defaultTeam prefers a claude or codex agent as lead over the first", () => {
   const agents = [contact("forge", "local", null, "qwen"), contact("vector", "frontier", "codex", "gpt")];
-  expect(defaultTeam(agents, 1)).toMatchObject({ lead: "vector", builders: ["forge"], piece_reviewer: "forge", max_parallel: 1 });
+  expect(defaultTeam(agents, 1)).toMatchObject({ lead: "vector", builders: ["forge"], piece_reviewer: "vector", max_parallel: 1 });
 });
