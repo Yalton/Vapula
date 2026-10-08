@@ -267,6 +267,23 @@ async function openJob(page: Page, name: RegExp = /Add co-op mode/) {
   await page.getByRole("button", { name }).click();
 }
 
+test("a team job API link opens the selected job after login", async ({ page }) => {
+  await openTeamJobs(page);
+  const id = await page.evaluate(async () => {
+    const { threads } = await (await fetch("/api/threads?kind=team")).json();
+    return threads.find((thread: { instruction: string }) => thread.instruction.startsWith("Add co-op mode"))?.id;
+  });
+  expect(id).toBeTruthy();
+  await page.context().clearCookies();
+  await page.goto(`/?pane=team&thread=${encodeURIComponent(id)}`);
+  await page.getByLabel("Password").fill("pw");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("heading", { name: /Add co-op mode/ })).toBeVisible();
+  await expect(page.getByTestId("task-map")).toBeVisible();
+  await page.getByRole("button", { name: "Back to team jobs" }).click();
+  await expect(page.getByRole("button", { name: /Add co-op mode/ })).toBeVisible();
+});
+
 test("the graph shows every piece and its dependency", async ({ page }) => {
   await openJob(page);
   await expect(page.getByRole("button", { name: "Netcode, merged" })).toBeVisible();
@@ -425,6 +442,22 @@ test("Show all, the Lead node and Esc each bring back the whole job", async ({ p
     await expect(whole).toBeVisible();
     await page.getByRole("button", { name: "Task map" }).click();
   }
+});
+
+test("Escape in the composer or Change team dialog does not clear a piece filter", async ({ page }) => {
+  await openJob(page);
+  await page.getByRole("button", { name: "Lobby, building" }).click();
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
+  const bar = page.getByTestId("piece-filter");
+  await expect(bar).toHaveText(/Showing Lobby only/);
+  await page.getByRole("textbox", { name: "Message" }).focus();
+  await page.keyboard.press("Escape");
+  await expect(bar).toHaveText(/Showing Lobby only/);
+  await page.getByRole("button", { name: "Change team" }).click();
+  await expect(page.getByRole("dialog", { name: "Change team" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog", { name: "Change team" })).toHaveCount(0);
+  await expect(bar).toHaveText(/Showing Lobby only/);
 });
 
 test("events name the role that wrote them", async ({ page }) => {

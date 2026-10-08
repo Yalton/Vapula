@@ -350,6 +350,7 @@ class JobApiTests(unittest.TestCase):
                          ("team", "yalt/lab", "ancilla", "t-1", "https://ancilla.lan/hook"))
         self.assertEqual((job["repos"], job["team"]), (["yalt/lab", "yalt/kit"], SAMPLE["team"]))
         self.assertEqual((job["state"], job["done"]), ("queued", False))
+        self.assertEqual(job["url"], f"http://devhost:8800/?pane=team&thread={job['id']}")
         self.assertEqual(self.call("GET", f"/api/v1/jobs/{job['id']}")[:2], (200, job))
         self.assertEqual(self.submit_team(client_ref="t-1")[:2], (200, job))  # a resend is not a new job
         status, _, _ = self.call("POST", f"/api/v1/jobs/{job['id']}/messages", {"text": "also docs"})
@@ -571,6 +572,8 @@ class JobApiTests(unittest.TestCase):
     def test_link_is_relative_without_public_url(self):
         row = {"id": "d-1", "contact": "local", "state": "queued"}
         self.assertEqual(jobs.view(row)["url"], "/?contact=local&thread=d-1")
+        team = {"id": "t-1", "kind": "team", "state": "queued"}
+        self.assertEqual(jobs.view(team)["url"], "/?pane=team&thread=t-1")
 
 
 class StoreMigrationTests(unittest.TestCase):

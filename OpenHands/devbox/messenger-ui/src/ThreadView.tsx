@@ -231,7 +231,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
     if (piece === null) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
-      if (e.target instanceof Element && e.target.closest("dialog, [role=dialog]")) return;
+      if (e.target instanceof Element && e.target.closest("input, textarea, [contenteditable], dialog, [role=dialog]")) return;
+      if (document.querySelector("[role=dialog]")) return;
       setPiece(null);
     };
     window.addEventListener("keydown", onKey);

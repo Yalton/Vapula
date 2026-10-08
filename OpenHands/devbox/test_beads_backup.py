@@ -14,6 +14,9 @@ FAKE_DOLT = """#!/bin/sh
 echo "PW=${DOLT_CLI_PASSWORD:-} $*" >> "$FAKE_LOG"
 case "$*" in
   *"FROM dolt_remotes"*)
+    for d in $FAKE_QUERY_FAILS; do
+      case "$*" in *"--use-db $d "*) exit 1 ;; esac
+    done
     for d in $FAKE_HAS_REMOTE; do
       case "$*" in *"--use-db $d "*) echo gitea ;; esac
     done ;;
@@ -24,19 +27,25 @@ exit 0
 
 
 class BeadsBackupTest(unittest.TestCase):
-    def run_script(self, dbs=("ail", "vap"), has_remote="", url=None, add_fails=False):
+    def run_script(self, dbs=("ail", "vap"), has_remote="", url=None, add_fails=False,
+                   query_fails="", credentials=None, credentials_override=False):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             for db in dbs:
                 (home / "beads-server" / db / ".dolt").mkdir(parents=True)
             (home / ".config/beads").mkdir(parents=True)
-            (home / ".config/beads/credentials").write_text("password = s3cret\n")
+            default_credentials = home / ".config/beads/credentials"
+            default_credentials.write_text(credentials or "[192.168.1.154:3307]\npassword = s3cret\n")
             dolt, log = Path(tmp) / "dolt", Path(tmp) / "log"
             dolt.write_text(FAKE_DOLT)
             dolt.chmod(0o755)
             env = {k: v for k, v in os.environ.items() if not k.startswith("BEADS_")}
             env.update(HOME=str(home), BEADS_DOLT_BIN=str(dolt), FAKE_LOG=str(log),
-                       FAKE_HAS_REMOTE=has_remote)
+                       FAKE_HAS_REMOTE=has_remote, FAKE_QUERY_FAILS=query_fails)
+            if credentials_override:
+                other = Path(tmp) / "other-credentials"
+                other.write_text("[192.168.1.154:3307]\npassword = override\n")
+                env["BEADS_CREDENTIALS_FILE"] = str(other)
             if url is not None:
                 env["BEADS_BACKUP_GIT_URL"] = url
             if add_fails:
@@ -77,6 +86,25 @@ class BeadsBackupTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertFalse([l for l in log if "dolt_push" in l])
         self.assertEqual(len([l for l in log if "dolt_backup" in l]), 2)
+
+    def test_failed_remote_query_sets_status_skips_that_push_and_continues(self):
+        rc, log = self.run_script(query_fails="ail")
+        self.assertEqual(rc, 1)
+        self.assertFalse([l for l in log if "--use-db ail " in l and
+                          ("dolt_remote('add'" in l or "dolt_push" in l)])
+        self.assertEqual(len([l for l in log if "dolt_backup" in l]), 2)
+        self.assertEqual(len([l for l in log if "--use-db vap " in l and "dolt_push" in l]), 1)
+
+    def test_password_comes_from_the_configured_server_section(self):
+        credentials = "[other.example:3307]\npassword = wrong\n[192.168.1.154:3307]\npassword = s3cret\n"
+        rc, log = self.run_script(credentials=credentials)
+        self.assertEqual(rc, 0)
+        self.assertTrue(all(line.startswith("PW=s3cret ") for line in log))
+
+    def test_credentials_file_override_is_honored(self):
+        rc, log = self.run_script(credentials_override=True)
+        self.assertEqual(rc, 0)
+        self.assertTrue(all(line.startswith("PW=override ") for line in log))
 
     def test_password_only_in_environment_never_argv(self):
         _, log = self.run_script()
