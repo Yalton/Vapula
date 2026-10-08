@@ -12,38 +12,56 @@ const titleOf = (t: Thread) => (t.instruction ?? "").split("\n")[0];
 /** "needs-you" reads "needs you"; direct thread states use underscores, team job states hyphens. */
 export function stateLabel(state: string) { return state.replace(/[-_]/g, " "); }
 
-/** Repositories the fleet has already worked in: every agent's threads and the team jobs. */
+/** Repositories used in earlier threads, offered only when the owner opens the picker. */
 async function knownRepos(contacts: Contact[], jobs: Thread[]) {
   const lists = await Promise.all(contacts.map((c) => api.threads(c.id).catch(() => [] as Thread[])));
   return [...new Set([...jobs, ...lists.flat()].map((t) => t.repo).filter(Boolean))].sort();
 }
 
-/** One to TEAM_REPOS repositories as checkboxes, plus a box to add one not offered yet. */
+/** The first selected repository is the job's main checkout; the rest extend its scope. */
 function RepoChoice({ repos, chosen, onRepos, onChosen, error }: { repos: string[]; chosen: string[];
   onRepos: (repos: string[]) => void; onChosen: (chosen: string[]) => void; error: FieldError | null }) {
   const [extra, setExtra] = useState("");
-  const toggle = (repo: string, on: boolean) => onChosen(on ? [...chosen, repo] : chosen.filter((r) => r !== repo));
+  const available = repos.filter((repo) => !chosen.includes(repo));
+  const addChosen = (repo: string) => {
+    if (chosen.length < TEAM_REPOS && !chosen.includes(repo)) onChosen([...chosen, repo]);
+  };
   const add = () => {
     const repo = extra.trim();
-    if (!repo) return;
+    if (!repo || chosen.length >= TEAM_REPOS) return;
     if (!repos.includes(repo)) onRepos([...repos, repo]);
-    if (!chosen.includes(repo)) onChosen([...chosen, repo]);
+    addChosen(repo);
     setExtra("");
   };
   return <fieldset>
-    <legend className="mb-2 block text-sm font-medium text-slate-200">Repositories</legend>
-    <p className="-mt-1 mb-2 text-xs text-slate-500">Choose one to {TEAM_REPOS}.</p>
-    <div className="space-y-1.5">
-      {repos.map((repo) => <label key={repo} className="flex items-center gap-2 text-sm text-slate-200">
-        <input type="checkbox" checked={chosen.includes(repo)} disabled={!chosen.includes(repo) && chosen.length >= TEAM_REPOS}
-          onChange={(e) => toggle(repo, e.target.checked)} />{repo}</label>)}
+    <legend className="mb-1 block text-sm font-medium text-slate-200">Where should the team work?</legend>
+    <p className="mb-3 text-xs text-slate-400">Enter the main repository. Add others only if the task spans repositories (up to {TEAM_REPOS} total). The team can read and change the repositories you name.</p>
+    <div className="mb-2 space-y-1.5">
+      {chosen.map((repo, index) => <div key={repo} className="flex items-center gap-2 rounded-lg border border-white/10 px-3 py-2 text-sm text-slate-200">
+        <span className="min-w-0 flex-1 truncate">{repo}</span>
+        <span className="text-xs text-slate-400">{index === 0 ? "Main" : "Additional"}</span>
+        <button type="button" aria-label={`Remove ${repo}`} onClick={() => onChosen(chosen.filter((r) => r !== repo))}
+          className="rounded p-0.5 text-slate-400 hover:text-white"><X size={15} aria-hidden="true" /></button>
+      </div>)}
     </div>
+    <label htmlFor="team-repo-entry" className="mb-1 block text-xs font-medium text-slate-300">
+      {chosen.length ? "Add another repository" : "Main repository"}</label>
     <div className="mt-2 flex gap-2">
-      <input aria-label="Another repository" placeholder="owner/repo" value={extra} onChange={(e) => setExtra(e.target.value)}
+      <input id="team-repo-entry" placeholder="owner/repo" value={extra} onChange={(e) => setExtra(e.target.value)}
+        disabled={chosen.length >= TEAM_REPOS}
         onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); add(); } }} className={`${input} h-10`} />
-      <button type="button" onClick={add} disabled={!extra.trim()}
-        className="shrink-0 rounded-xl border border-white/10 px-3 text-sm text-slate-200 hover:bg-white/5 disabled:opacity-50">Add</button>
+      <button type="button" onClick={add} disabled={!extra.trim() || chosen.length >= TEAM_REPOS}
+        className="shrink-0 rounded-xl border border-white/10 px-3 text-sm text-slate-200 hover:bg-white/5 disabled:opacity-50">Add repository</button>
     </div>
+    {available.length > 0 && <details className="mt-3 text-sm">
+      <summary className="cursor-pointer text-slate-300">Choose a previously used repository</summary>
+      <p className="mt-2 text-xs text-slate-400">From earlier agent threads and team jobs, including repositories created for past tasks.</p>
+      <div className="mt-2 max-h-40 space-y-1 overflow-y-auto">
+        {available.map((repo) => <button key={repo} type="button" onClick={() => addChosen(repo)}
+          disabled={chosen.length >= TEAM_REPOS}
+          className="block w-full rounded-lg px-2 py-1 text-left text-slate-200 hover:bg-white/5 disabled:opacity-50">{repo}</button>)}
+      </div>
+    </details>}
     <FieldMessage error={error} field="repos" name="repos" />
   </fieldset>;
 }

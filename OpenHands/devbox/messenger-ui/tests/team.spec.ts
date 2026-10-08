@@ -21,7 +21,9 @@ test("a team job starts from the Team jobs list", async ({ page }) => {
   await openTeamJobs(page);
   await page.getByRole("button", { name: "New team job" }).click();
   await page.getByLabel("What should the team build?").fill("Add a lobby");
-  await page.getByRole("checkbox", { name: "yalt/agent-integration-lab" }).check();
+  await page.getByLabel("Main repository").fill("yalt/agent-integration-lab");
+  await page.getByRole("button", { name: "Add repository" }).click();
+  await expect(page.getByRole("dialog", { name: "New team job" }).getByText("yalt/agent-integration-lab", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Start" }).click();
   await expect(page.getByRole("heading", { name: /Add a lobby/ })).toBeVisible();
   await expect(page.getByRole("dialog")).toBeHidden();
@@ -29,6 +31,18 @@ test("a team job starts from the Team jobs list", async ({ page }) => {
   await page.getByRole("button", { name: "Back to team jobs" }).click();
   await page.getByRole("button", { name: /Add a lobby/ }).click();
   await expect(page.getByRole("heading", { name: /Add a lobby/ })).toBeVisible();
+});
+
+test("new team job hides past task repositories until requested", async ({ page }) => {
+  await openTeamJobs(page);
+  await page.getByRole("button", { name: "New team job" }).click();
+  const dialog = page.getByRole("dialog", { name: "New team job" });
+  await expect(dialog.getByText("fleet/calc", { exact: true })).toBeHidden();
+  await expect(dialog.getByText(/The team can read and change the repositories you name/)).toBeVisible();
+  await dialog.getByText("Choose a previously used repository").click();
+  await dialog.getByRole("button", { name: "yalt/agent-integration-lab" }).click();
+  await expect(dialog.getByRole("button", { name: "Remove yalt/agent-integration-lab" })).toBeVisible();
+  await expect(dialog.getByText("Main", { exact: true })).toBeVisible();
 });
 
 test("a field error from the server shows under its field", async ({ page }) => {
@@ -253,7 +267,7 @@ test("needs-you explains why and offers Retry", async ({ page }) => {
 test("Change team saves a new team", async ({ page }) => {
   await openJob(page, /Tune the matchmaking/);
   await page.getByRole("button", { name: "Change team" }).click();
-  await page.getByLabel("Parallel pieces").fill("1");
+  await page.getByLabel("Max parallel pieces").fill("1");
   await page.getByRole("button", { name: "Save team" }).click();
   await expect(page.getByRole("dialog")).toBeHidden();
   await expect(page.getByText("1 at a time")).toBeVisible();
@@ -262,7 +276,7 @@ test("Change team saves a new team", async ({ page }) => {
 test("Change team shows a refused field under it", async ({ page }) => {
   await openJob(page, /Keep the old team/);
   await page.getByRole("button", { name: "Change team" }).click();
-  await page.getByLabel("Parallel pieces").fill("99");
+  await page.getByLabel("Max parallel pieces").fill("99");
   await page.getByRole("button", { name: "Save team" }).click();
   await expect(page.getByTestId("error-team-max_parallel")).toBeVisible();
   await expect(page.getByRole("dialog")).toBeVisible();

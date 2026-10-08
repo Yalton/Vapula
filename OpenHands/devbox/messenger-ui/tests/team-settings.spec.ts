@@ -17,14 +17,14 @@ test("the default team is chosen by role and saved", async ({ page }) => {
   await openTeam(page);
   await page.getByLabel("Lead").selectOption("frontier");
   await page.getByRole("checkbox", { name: /Vector codex/ }).check();
-  await page.getByLabel("Parallel pieces").fill("2");
+  await page.getByLabel("Max parallel pieces").fill("2");
   await page.getByRole("button", { name: "Save default team" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved default team");
   await page.reload();
   await page.getByRole("tab", { name: "Default team" }).click();
   await expect(page.getByLabel("Lead")).toHaveValue("frontier");
   await expect(page.getByRole("checkbox", { name: /Vector codex/ })).toBeChecked();
-  await expect(page.getByLabel("Parallel pieces")).toHaveValue("2");
+  await expect(page.getByLabel("Max parallel pieces")).toHaveValue("2");
 });
 
 test("a builder list orders cheapest first, each with its tier", async ({ page }) => {
@@ -40,7 +40,7 @@ test("a builder list orders cheapest first, each with its tier", async ({ page }
 
 test("a server field error shows under its role", async ({ page }) => {
   await openTeam(page);
-  await page.getByLabel("Parallel pieces").fill("9");
+  await page.getByLabel("Max parallel pieces").fill("9");
   await page.getByRole("button", { name: "Save default team" }).click();
   await expect(page.getByTestId("error-team-max_parallel")).toBeVisible();
 });

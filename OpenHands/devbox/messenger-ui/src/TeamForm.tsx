@@ -81,7 +81,8 @@ export function TeamForm({ agents, value, onChange, error }:
     {role("piece_reviewer", "Piece reviewer")}
     {role("final_reviewer", "Final reviewer")}
     <div>
-      <label htmlFor="team-max-parallel" className={label}>Parallel pieces</label>
+      <label htmlFor="team-max-parallel" className={label}>Max parallel pieces</label>
+      <p className="mt-1 text-xs text-slate-400">At most this many pieces can be active at once, from building through CI. Worker capacity may lower it.</p>
       <input id="team-max-parallel" type="number" min={1} max={8} className={input} value={value.max_parallel}
         onChange={(e) => onChange({ ...value, max_parallel: Number(e.target.value) })} />
       <FieldMessage error={error} field="team.max_parallel" name="team-max_parallel" />
