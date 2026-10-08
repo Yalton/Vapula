@@ -31,6 +31,9 @@ FAKE_SSH = textwrap.dedent("""\
         # docker/systemctl, so its fail-closed branches are exercised.
         import subprocess
         sys.exit(subprocess.run(["bash", "-c", command]).returncode)
+    if command == "mktemp -d /tmp/fleet-deploy.XXXXXXXXXX":
+        print("/tmp/fleet-deploy.ABCDEFGHIJ")
+        sys.exit(0)
     if "is-enabled" in command and "agent-fleet-scan.timer" in command:
         print(os.environ.get("FAKE_TIMER", "enabled active"))
         sys.exit(0)
@@ -295,7 +298,7 @@ class DeployTests(unittest.TestCase):
         self.assertNotIn("/controller/fleet/isolation.py", command)
         # A missing file must change the digest, not vanish from it.
         self.assertIn("2>&1 | sha256sum", command)
-        self.assertLess(prints[0], self.index(log, "cat > /tmp/fleet-deploy.tar"))
+        self.assertLess(prints[0], self.index(log, "/controller.tar"))
         self.assertGreater(prints[1], self.index(log, "enable --now fleet-broker.service"))
 
     def test_unchanged_broker_is_never_restarted(self):
@@ -344,7 +347,7 @@ class DeployTests(unittest.TestCase):
         script = (SRC / "deploy.sh").read_text()
         self.assertIn("'messenger/*.py'", script)
         _, log = self.deploy()
-        staged = self.index(log, "cat > /tmp/fleet-deploy.tar")
+        staged = self.index(log, "/controller.tar")
         self.assertTrue(any(line.startswith("sudo sha256sum ") and
                             line.endswith("/controller/messenger/engine.py") for line in log))
         self.assertTrue(any("py_compile" in line and "/messenger/engine.py" in line for line in log))
@@ -371,7 +374,7 @@ class DeployTests(unittest.TestCase):
                 install = self.index(log, "install -m 0644 /tmp/agent-fleet-scan.timer")
                 self.assertTrue(log[install].endswith(expected), log[install])
                 self.assertLess(self.index(log, "is-enabled --quiet $unit"),
-                                self.index(log, "cat > /tmp/fleet-deploy.tar"))
+                                self.index(log, "/controller.tar"))
 
     def test_a_paused_scan_timer_stays_paused(self):
         result, log = self.deploy(timer="disabled inactive")

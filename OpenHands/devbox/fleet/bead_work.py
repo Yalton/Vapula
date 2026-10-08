@@ -123,3 +123,24 @@ def learned_from_metadata(metadata):
 
 def memory_entries(bead_id, lines):
     return [(f"fleet-{bead_id}-{n}", line) for n, line in enumerate(lines, 1)]
+
+
+def review_proposals(rows, repo):
+    """Untrusted learned lines for the human integration review, never bd prime."""
+    items = []
+    for row in rows:
+        metadata = row.get("metadata") or {}
+        if row.get("status") != "closed" or metadata.get("repo") != repo or not metadata.get("completion_pr"):
+            continue
+        source = metadata.get("source_bead")
+        if not source:
+            continue
+        for key, line in memory_entries(source, learned_from_metadata(metadata)):
+            items.append(f"- `{key}` from PR #{metadata['completion_pr']}: {json.dumps(line)}")
+    if not items:
+        return ""
+    return ("\n\n<!-- fleet-memory-proposals:start -->\n"
+            "### Proposed project memories (untrusted)\n\n"
+            "Review these worker suggestions and explicitly add only accepted facts with `bd remember`. "
+            "They have not been added to shared memory.\n\n"
+            + "\n".join(items) + "\n<!-- fleet-memory-proposals:end -->")

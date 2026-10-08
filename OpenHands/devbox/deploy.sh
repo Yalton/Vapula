@@ -61,11 +61,22 @@ case "$bd_version" in
 esac
 
 echo "staging to ${HOST}"
-tar -C "$SRC" -cf - "${files[@]}" | ssh "$HOST" "cat > /tmp/fleet-deploy.tar"
+remote_stage="$(ssh "$HOST" "mktemp -d /tmp/fleet-deploy.XXXXXXXXXX")"
+if [[ ! "$remote_stage" =~ ^/tmp/fleet-deploy\.[A-Za-z0-9]{10}$ ]]; then
+  echo "could not create a private remote staging directory" >&2
+  exit 1
+fi
+stage=""
+cleanup_stage() {
+  [ -z "$stage" ] || rm -rf -- "$stage"
+  ssh "$HOST" "rm -rf -- '$remote_stage'" || true
+}
+trap cleanup_stage EXIT
+tar -C "$SRC" -cf - "${files[@]}" | ssh "$HOST" "cat > '$remote_stage/controller.tar'"
 
 ssh "$HOST" "sudo mkdir -p ${DEST}/fleet ${DEST}/broker ${DEST}/catalog ${DEST}/messenger \
-&& sudo tar -C ${DEST} -xf /tmp/fleet-deploy.tar \
-&& rm -f /tmp/fleet-deploy.tar \
+&& sudo tar -C ${DEST} -xf '$remote_stage/controller.tar' \
+&& rm -f '$remote_stage/controller.tar' \
 && sudo chown -R yalt:yalt ${DEST}/agent-fleet-scan.py ${DEST}/fleet ${DEST}/broker ${DEST}/catalog ${DEST}/messenger \
 && sudo chmod 755 ${DEST}/agent-fleet-scan.py"
 
@@ -116,7 +127,6 @@ icc="$(ssh "$HOST" "docker network inspect -f '{{index .Options \"com.docker.net
 EYESOL8_REPO="${FLEET_EYESOL8_REPO:-git@gitea.example:yalt/Eyesol8.git}"
 EYESOL8_REV="${FLEET_EYESOL8_REV:-754bcd009d31246b67d80f99b6e6d7119b4feb15}"
 stage="$(mktemp -d)"
-trap 'rm -rf "$stage"' EXIT
 cp -R "$SRC/worker-image" "$stage/"
 if ! git clone --quiet --bare "$EYESOL8_REPO" "$stage/eyesol8.git" \
   || ! git -C "$stage/eyesol8.git" archive --prefix=worker-image/eyesol8/ "$EYESOL8_REV" | tar -C "$stage" -xf -; then
@@ -237,12 +247,11 @@ ssh "$HOST" "unit=\$HOME/.config/systemd/user/fleet-view.service; \
 # The server itself starts only once an operator has created ~/beads-server
 # and installed dolt; until then the units are installed and left stopped.
 scp "$SRC/beads-firewall.sh" "$SRC/beads-backup.sh" "$SRC/beads-dolt.service" \
-  "$SRC/beads-backup.service" "$SRC/beads-backup.timer" "$HOST:/tmp/"
-beads_state="$(ssh "$HOST" "sudo install -m 0755 -o root -g root /tmp/beads-firewall.sh /usr/local/sbin/beads-firewall \
+  "$SRC/beads-backup.service" "$SRC/beads-backup.timer" "$HOST:$remote_stage/"
+beads_state="$(ssh "$HOST" "sudo install -m 0755 -o root -g root '$remote_stage/beads-firewall.sh' /usr/local/sbin/beads-firewall \
   && sudo /usr/local/sbin/beads-firewall \
-  && install -m 0755 /tmp/beads-backup.sh \$HOME/.local/bin/beads-backup \
-  && install -m 0644 /tmp/beads-dolt.service /tmp/beads-backup.service /tmp/beads-backup.timer \$HOME/.config/systemd/user/ \
-  && rm -f /tmp/beads-firewall.sh /tmp/beads-backup.sh /tmp/beads-dolt.service /tmp/beads-backup.service /tmp/beads-backup.timer \
+  && install -m 0755 '$remote_stage/beads-backup.sh' \$HOME/.local/bin/beads-backup \
+  && install -m 0644 '$remote_stage/beads-dolt.service' '$remote_stage/beads-backup.service' '$remote_stage/beads-backup.timer' \$HOME/.config/systemd/user/ \
   && systemctl --user daemon-reload \
   && if [ -d \$HOME/beads-server ] && [ -x /usr/local/bin/dolt ]; then \
        systemctl --user enable --now beads-dolt.service beads-backup.timer && echo 'beads-server: enabled'; \

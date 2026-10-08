@@ -32,7 +32,7 @@ class Capacity:
             for name in usage.PROVIDERS:
                 report = providers.get(name) or {}
                 window = report.get("window") if report.get("state") == "ok" else None
-                self._cached[name] = window if self._measured(window) else None
+                self._cached[name] = window if self._measured(window, name) else None
             self._error = ""
         except (broker_client.BrokerUnavailable, RuntimeError) as exc:
             self._cached, self._error = {name: None for name in usage.PROVIDERS}, f"broker unavailable ({exc})"
@@ -44,10 +44,11 @@ class Capacity:
         self._at = None
 
     @staticmethod
-    def _measured(window):
+    def _measured(window, provider="claude"):
+        required = ("seven_day",) if provider == "codex" else ("five_hour", "seven_day")
         return isinstance(window, dict) and all(
             isinstance(window.get(key), (int, float)) and not isinstance(window.get(key), bool)
-            and math.isfinite(window[key]) for key in ("five_hour", "seven_day"))
+            and math.isfinite(window[key]) for key in required)
 
     def decide(self, contact):
         if contact.tier in usage.LOCAL_TIERS:
@@ -62,12 +63,13 @@ class Capacity:
                 return contact.provider, ""
             if not window:
                 return None, f"{contact.provider} usage unknown (needs login?)"
-            return None, (f"{contact.provider} at 5h {window['five_hour']:.0f}% / "
+            short = f"5h {window['five_hour']:.0f}% / " if "five_hour" in window else ""
+            return None, (f"{contact.provider} at {short}"
                           f"7d {window['seven_day']:.0f}% (gate {gate:.0f}%)")
         chosen = usage.choose_provider(used, threshold=gate)
         if chosen:
             return chosen, ""
-        if contact.local_fallback and all(self._measured(used.get(name)) for name in usage.PROVIDERS):
+        if contact.local_fallback and all(self._measured(used.get(name), name) for name in usage.PROVIDERS):
             return "local", "both frontier providers are above the usage gate; using local fallback"
         return None, "no frontier provider under the usage gate (usage unknown for at least one provider)"
 

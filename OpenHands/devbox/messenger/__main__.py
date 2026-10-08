@@ -86,7 +86,9 @@ def main():
                 live.append((thread["id"], eng.worker(attempt), attempt["bead_seq"]))
                 series_by_thread[thread["id"]] = attempt["series"]
         live += team_workers(store, eng)
-        worker_events.poll_once(store, live, series_by_thread=series_by_thread)
+        worker_events.poll_once(store, live, series_by_thread=series_by_thread,
+                                on_error=lambda tid, worker, error:
+                                tickets.settle_if_dead(store, tid, worker, error))
 
     last_reap = [time.monotonic()]
 

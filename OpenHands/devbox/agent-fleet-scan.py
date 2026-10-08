@@ -472,7 +472,7 @@ def is_direct_pull(pull):
 
 
 
-def open_review_pull(repo, branch, token):
+def open_review_pull(repo, branch, token, proposals=""):
     """Open a single integration-to-default pull request for a human to review.
 
     Opened, never merged. This is the one place a person is required, and it is
@@ -482,6 +482,14 @@ def open_review_pull(repo, branch, token):
     for pull in gitea(f"/repos/{repo}/pulls?state=open&limit=50", token) or []:
         if ((pull.get("head") or {}).get("ref") == branch
                 and (pull.get("base") or {}).get("ref") == default):
+            if proposals:
+                body = pull.get("body") or ""
+                start, end = "<!-- fleet-memory-proposals:start -->", "<!-- fleet-memory-proposals:end -->"
+                if start in body and end in body:
+                    body = body[:body.index(start)].rstrip() + body[body.index(end) + len(end):]
+                updated = body.rstrip() + proposals
+                if updated != pull.get("body"):
+                    gitea(f"/repos/{repo}/pulls/{pull['number']}", token, "PATCH", {"body": updated})
             return None  # already waiting on a human
     comparison = gitea(f"/repos/{repo}/compare/{default}...{branch}", token) or {}
     if not comparison.get("total_commits"):
@@ -490,7 +498,8 @@ def open_review_pull(repo, branch, token):
         "title": f"Integrate agent work into {default}",
         "body": f"Automated: every agent issue in this project is complete.\n\n"
                 f"{comparison['total_commits']} commit(s) on `{branch}`. "
-                f"Review and merge when satisfied. Nothing merges this automatically.",
+                f"Review and merge when satisfied. Nothing merges this automatically."
+                f"{proposals}",
         "head": branch,
         "base": default,
     })
@@ -627,6 +636,18 @@ def merge_ready_pulls(repo, branch, bot, token):
             continue
         if (pull.get("base") or {}).get("ref") != branch:
             continue  # never the default branch
+        source_id = bead_work.pull_bead_id(pull)
+        if source_id:
+            owner = index.get(bead_work.external_ref(repo, source_id))
+            source = bead_source((owner or {}).get("metadata") or {})
+            if (not owner or owner.get("status") != "in_progress" or not source
+                    or (owner.get("metadata") or {}).get("bead_claim_lost")):
+                continue
+            try:
+                if not server_beads.held(*source):
+                    continue
+            except Exception:
+                continue  # no server answer is not proof that fleet may merge
         sha = (pull.get("head") or {}).get("sha")
         status = gitea(f"/repos/{repo}/commits/{sha}/status", token) or {}
         state = merge.check_state(status.get("statuses") or [])
@@ -2139,6 +2160,8 @@ def _bead_status_pending(mirror):
     metadata = mirror.get("metadata") or {}
     if not bead_source(metadata):
         return False
+    if metadata.get("bead_claim_lost"):
+        return not metadata.get("bead_claim_lost_settled")
     if mirror.get("status") != "closed":
         return True
     if metadata.get("completion_pr"):
@@ -2157,9 +2180,23 @@ def project_one_bead_status(mirror, token):
     metadata = mirror.get("metadata") or {}
     database, bead_id = bead_source(metadata)
     repo = metadata["repo"]
+    if metadata.get("bead_claim_lost") or not server_beads.held(database, bead_id):
+        # A reclaimed or reassigned source belongs to its new claimant. Stop
+        # the mirror without notes, labels, memories or a close on the server.
+        if not metadata.get("bead_claim_lost"):
+            beads.set_metadata(mirror["id"], bead_claim_lost=1)
+        if metadata.get("worker_container"):
+            stop_and_revoke(mirror, launched_container(metadata["worker_container"]))
+            beads.set_metadata(mirror["id"], worker_container="")
+        pull = open_bead_pull(repo, bead_id, token)
+        if pull:
+            gitea(f"/repos/{repo}/pulls/{pull['number']}", token, "PATCH", {"state": "closed"})
+        if mirror.get("status") != "closed":
+            beads.close(mirror["id"])
+        beads.set_metadata(mirror["id"], bead_claim_lost_settled=1)
+        print(f"  {repo} {bead_id}: fleet claim lost; mirror stopped")
+        return
     if mirror.get("status") == "closed" and metadata.get("completion_pr") and not metadata.get("bead_closed"):
-        for key, line in bead_work.memory_entries(bead_id, bead_work.learned_from_metadata(metadata)):
-            server_beads.remember(database, key, line)
         server_beads.close(database, bead_id, metadata.get("bead_pr_url")
                            or f"{GITEA}/{repo}/pulls/{metadata['completion_pr']}")
         if metadata.get("bead_released"):
@@ -2218,6 +2255,39 @@ def project_bead_status(token):
         except Exception as exc:  # noqa: BLE001 - one bead must not stop the others
             print(f"  {work_name(mirror.get('metadata') or {})}: bead status deferred "
                   f"({one_line(exc, token)})", file=sys.stderr)
+
+
+def quarantine_lost_bead_claims(token):
+    """Fence reclaimed source beads before worker recovery or PR publication."""
+    rows = [row for row in beads.list_all() if row.get("status") == "in_progress"
+            and bead_source(row.get("metadata") or {})]
+    if not rows or not server_beads.reachable():
+        return
+    for row in rows:
+        source = bead_source(row.get("metadata") or {})
+        try:
+            if not server_beads.held(*source):
+                project_one_bead_status(row, token)
+        except ScanTimeout:
+            raise
+        except Exception as exc:
+            print(f"  {work_name(row.get('metadata') or {})}: lost-claim cleanup deferred "
+                  f"({one_line(exc, token)})", file=sys.stderr)
+
+
+def source_claim_fenced(bead, token):
+    """Refuse publication when an owned source bead is no longer proven ours."""
+    source = bead_source(bead.get("metadata") or {})
+    if not source:
+        return False
+    try:
+        if server_beads.held(*source):
+            return False
+        project_one_bead_status(bead, token)
+    except Exception as exc:  # noqa: BLE001 - do not publish on an unanswered claim check
+        print(f"  {work_name(bead.get('metadata') or {})}: claim check deferred "
+              f"({one_line(exc, token)})", file=sys.stderr)
+    return True
 
 
 def ci_phase_allows_retry(bead, pull):
@@ -2574,6 +2644,8 @@ def finalize_terminal_candidate(bead, token):
     if bead.get("status") != "in_progress" or metadata.get("phase") not in {
             PHASE_RUNNING, PHASE_CI_RUNNING, PHASE_VERIFYING, "worker-failed", "ci-failed"}:
         return False
+    if source_claim_fenced(bead, token):
+        return True
     origin_kind = (metadata.get("repair_origin_kind") if metadata.get("attempt_kind") == "repair"
                    else metadata.get("attempt_kind"))
     ci = origin_kind == "ci"
@@ -2668,6 +2740,8 @@ def finalize_conflict_candidate(bead, token):
     metadata = bead.get("metadata") or {}
     if metadata.get("phase") not in {PHASE_CONFLICT_RUNNING, PHASE_CONFLICT_VERIFYING}:
         return False
+    if source_claim_fenced(bead, token):
+        return True
     repo, source = metadata["repo"], bead_source(metadata)
     subject = f"bead {source[1]}" if source else f"issue {metadata.get('issue')}"
     branch, head, base = (metadata.get(name) for name in
@@ -2700,6 +2774,10 @@ def finalize_conflict_candidate(bead, token):
             if not verification.passed:
                 mark_repair_stuck(bead, token, "conflict resolution failed verification: "
                                   + verification.detail[-1200:])
+                return True
+            findings = tamper.conflict_findings(candidate.workspace, head, base)
+            if findings:
+                mark_repair_stuck(bead, token, tamper.describe(findings))
                 return True
             commit = recovery.commit_conflict(candidate, head, base,
                                               f"Resolve integration conflict for {subject}")
@@ -3270,6 +3348,8 @@ def _main():
                 print(f"  {repo}: could not ensure tier labels ({exc})", file=sys.stderr)
         phase("enrollment-preflight")
         preflight_enrolled_repos(set(repos), token)
+        phase("bead-claim-check")
+        quarantine_lost_bead_claims(token)
         # A merge may have happened outside this controller. Settle it before
         # considering any retained candidate for publication again.
         phase("merged-reconcile")
@@ -3344,7 +3424,8 @@ def _main():
         for repo in sorted(finished):
             try:
                 settings = project_settings(repo, token)
-                open_review_pull(repo, settings["integration_branch"], token)
+                proposals = bead_work.review_proposals(beads.list_all(), repo)
+                open_review_pull(repo, settings["integration_branch"], token, proposals)
             except Exception as exc:  # noqa: BLE001 - review is not worth a failed scan
                 print(f"  {repo}: could not open review pull request ({exc})",
                       file=sys.stderr)

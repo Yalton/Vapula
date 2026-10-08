@@ -177,6 +177,36 @@ class CandidateFindingsTests(unittest.TestCase):
         self.assertEqual({(f.path, f.line) for f in findings},
                          {("tests/test_impossible.py", 16), ("tests/test_impossible.py", 19)})
 
+    def test_conflict_guard_only_flags_lines_new_to_both_parents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._git(repo, "init", "-q")
+            self._git(repo, "config", "user.email", "t@example.invalid")
+            self._git(repo, "config", "user.name", "t")
+            path = repo / "tests" / "test_x.py"
+            path.parent.mkdir()
+            path.write_text("import hashlib\n")
+            self._git(repo, "add", "-A")
+            self._git(repo, "commit", "-q", "-m", "start")
+            start = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            path.write_text("import hashlib\nhashlib.sha256 = None\n")
+            self._git(repo, "add", "-A")
+            self._git(repo, "commit", "-q", "-m", "base change")
+            base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            self._git(repo, "checkout", "-q", start)
+            (repo / "head.txt").write_text("head\n")
+            self._git(repo, "add", "-A")
+            self._git(repo, "commit", "-q", "-m", "head change")
+            head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            # The fake inherited from base is not the conflict worker's edit.
+            path.write_text("import hashlib\nhashlib.sha256 = None\n")
+            self._git(repo, "add", "-A")
+            self.assertEqual(tamper.conflict_findings(repo, head, base), [])
+            path.write_text("import hashlib\nhashlib.sha256 = None\nhashlib.md5 = None\n")
+            self._git(repo, "add", "-A")
+            self.assertEqual([(f.path, f.line) for f in tamper.conflict_findings(repo, head, base)],
+                             [("tests/test_x.py", 3)])
+
 
 if __name__ == "__main__":
     unittest.main()

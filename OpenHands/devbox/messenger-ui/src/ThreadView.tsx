@@ -6,6 +6,7 @@ import remarkGfm from "remark-gfm";
 import { api, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, stream, Thread } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 import { PieceGraph } from "./PieceGraph";
+import { ImagePreview } from "#/components/features/images/image-preview";
 import { ChangeTeam, stateLabel } from "./TeamJobs";
 import { type Actor, contactFor, eventActor, latestSnapshots, nestChildren, toolSummary } from "./timeline";
 import { clockTime, duration, fullTime, when } from "./time";
@@ -79,7 +80,12 @@ function agentText(event: CachedEvent["event"]): string {
 }
 
 function isConversationEvent(event: CachedEvent["event"]) {
-  return event.kind === "MessageEvent" || event.kind === "StreamingDeltaEvent" || Boolean(agentText(event));
+  return event.type === "fleet.screenshot" || event.kind === "MessageEvent" || event.kind === "StreamingDeltaEvent" || Boolean(agentText(event));
+}
+
+function screenshotId(event: CachedEvent["event"]): number | null {
+  return event.type === "fleet.screenshot" && typeof event.attempt_id === "number" &&
+    Number.isSafeInteger(event.attempt_id) && event.attempt_id > 0 ? event.attempt_id : null;
 }
 
 function isUserMessage(event: CachedEvent["event"]) {
@@ -278,7 +284,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
       if (piece !== null && piece_id !== piece) return false;
       // The owner's message already has its own bubble; its echo would show it twice.
       if (origin === "owner" && isUserMessage(event)) return false;
-      return event.kind === "AgentErrorEvent" || event.type === SAY || openCodeTypes.has(String(event.type ?? "")) || shouldRenderEvent(event as never);
+      return event.kind === "AgentErrorEvent" || event.type === SAY || event.type === "fleet.screenshot" || openCodeTypes.has(String(event.type ?? "")) || shouldRenderEvent(event as never);
     });
   }, [shown, piece]);
   // The owner's messages belong to no piece.
@@ -509,6 +515,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
                   {entry.actor && <span data-testid="event-role" className="rounded-md bg-white/8 px-1.5 py-0.5 text-[11px] text-slate-300">{entry.actor.label}</span>}
                   <Stamp at={entry.kind === "tokens" ? entry.events[0].at : entry.at} className="text-[11px] text-slate-500" /></div>
                 {entry.kind === "tokens" ? <div data-testid="opencode-token" className="chat-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{entry.events.map((item) => contentText(item.event.content)).join("\n\n")}</ReactMarkdown></div> :
+                  screenshotId(entry.event) !== null ? <div data-testid="thread-screenshot"><div className="mb-2 text-xs text-slate-400">Screenshot of the running app</div><ImagePreview src={`/api/threads/${encodeURIComponent(threadId)}/screenshots/${screenshotId(entry.event)}`} size="large" /></div> :
                   agentText(entry.event) ? <div className="chat-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{agentText(entry.event)}</ReactMarkdown></div> :
                   <EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />}
               </div></div>}

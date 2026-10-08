@@ -70,6 +70,9 @@ CREATE TABLE IF NOT EXISTS events (
   series INTEGER NOT NULL DEFAULT 0,
   piece_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
   UNIQUE (thread_id, event_id));
+CREATE TABLE IF NOT EXISTS screenshots (
+  attempt_id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, png BLOB NOT NULL,
+  width INTEGER NOT NULL, height INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS beads (
   thread_id TEXT NOT NULL, series INTEGER NOT NULL, seq INTEGER NOT NULL, bd_id TEXT NOT NULL DEFAULT '',
   title TEXT NOT NULL, description TEXT NOT NULL, acceptance TEXT NOT NULL,
@@ -980,6 +983,34 @@ class Store:
                 v = self._bump(db)
                 db.execute("UPDATE threads SET version = ? WHERE id = ?", (v, thread_id))
         return added
+
+    def add_screenshot(self, attempt_id, png, width, height):
+        """Persist a worker image and its controller event in one transaction."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            attempt = db.execute("SELECT thread_id, bead_seq, series, piece_id, role FROM attempts "
+                                 "WHERE id = ?", (attempt_id,)).fetchone()
+            if attempt is None:
+                raise KeyError(attempt_id)
+            cur = db.execute("INSERT OR IGNORE INTO screenshots VALUES (?, ?, ?, ?, ?)",
+                             (attempt_id, attempt["thread_id"], png, width, height))
+            if not cur.rowcount:
+                return False
+            event = {"id": f"screenshot-{attempt_id}", "type": "fleet.screenshot",
+                     "attempt_id": attempt_id, "width": width, "height": height,
+                     "timestamp": now()}
+            db.execute("INSERT INTO events (thread_id, event_id, timestamp, body, bead_seq, series, "
+                       "piece_id, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       (attempt["thread_id"], event["id"], event["timestamp"], json.dumps(event),
+                        attempt["bead_seq"], attempt["series"], attempt["piece_id"], attempt["role"]))
+            v = self._bump(db)
+            db.execute("UPDATE threads SET version = ? WHERE id = ?", (v, attempt["thread_id"]))
+        return True
+
+    def screenshot(self, thread_id, attempt_id):
+        rows = self._rows("SELECT png FROM screenshots WHERE thread_id = ? AND attempt_id = ?",
+                          (thread_id, attempt_id))
+        return rows[0]["png"] if rows else None
 
     def settle_opencode_attempt(self, attempt_id, thread_id, event, status, *, bead_seq=0, series=0,
                                 piece_id="", role=""):

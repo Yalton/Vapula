@@ -278,3 +278,28 @@ def candidate_findings(workspace: str | Path) -> list[Finding]:
         if is_test_path(path):
             findings.extend(scan_source(path, git("show", f":{path}"), lines))
     return findings
+
+
+def conflict_findings(workspace: str | Path, head: str, base: str) -> list[Finding]:
+    """Scan only staged test lines absent from both merge parents.
+
+    The trusted conflict checkout's index is the proposed merge tree. Lines
+    inherited from either parent are already reviewed by that side and must
+    not be attributed to the repair worker.
+    """
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(workspace), *args], text=True,
+                              capture_output=True, check=True, errors="replace").stdout
+
+    def added(parent: str) -> dict[str, set[int]]:
+        return added_lines(git("diff", "--cached", "--no-color", "--no-ext-diff",
+                               "--no-renames", "--diff-filter=AM", "-U0", parent,
+                               "--", "*.py"))
+
+    head_lines, base_lines = added(head), added(base)
+    findings: list[Finding] = []
+    for path, lines in sorted(head_lines.items()):
+        new_lines = lines & base_lines.get(path, set())
+        if new_lines and is_test_path(path):
+            findings.extend(scan_source(path, git("show", f":{path}"), new_lines))
+    return findings

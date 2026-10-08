@@ -25,7 +25,8 @@ from fleet import isolation, launch, project, recovery, usage
 from messenger import naming, plan, tidy, worker_events
 from messenger.config import Contact
 from messenger.gitea import GiteaError
-from messenger.prompts import bead_prompt, direct_prompt, planning_prompt
+from messenger.prompts import bead_prompt, direct_prompt, planning_prompt, screenshot_instruction
+from messenger import screenshots
 from messenger.store import FINAL, TEAM_FINISHED, now
 
 PLANNER_BUDGET = 200_000  # broker tokens a frontier planner may spend; it only reads and writes one file
@@ -479,6 +480,7 @@ class Engine:
                                      done_titles=[b["title"] for b in beads if b["state"] == "done"],
                                      verify_command=settings["verify_command"], new_repo=created,
                                      follow_ups=follow_ups, previous_failure=previous_failure)
+            prompt += screenshot_instruction(attempt_id)
             if quota_source is not None:
                 prompt += ("\n\nThe frontier subscription reached its usage limit. Continue this same task "
                            "from the files already present in this workspace. Check the existing edits and "
@@ -894,6 +896,17 @@ class Engine:
                                   detail=fallback_detail if switched else attempt["detail"])
         self._stop_attempt(attempt)
         isolation.reclaim_candidate(attempt["workspace"])
+        try:
+            captured = screenshots.read(attempt["workspace"], attempt["id"])
+        except screenshots.ScreenshotError as exc:
+            self.store.add_events(thread["id"], [{"id": f"screenshot-error-{attempt['id']}",
+                                                  "type": "error", "timestamp": now(),
+                                                  "error": f"Screenshot could not be displayed: {exc}"}],
+                                  bead_seq=attempt["bead_seq"], series=attempt["series"])
+        else:
+            if captured:
+                png, width, height = captured
+                self.store.add_screenshot(attempt["id"], png, width, height)
         self.store.update_attempt(attempt["id"], status="quota-switch" if switched else status,
                                   detail=fallback_detail if switched else attempt["detail"], finished_at=now())
         return switched

@@ -36,6 +36,31 @@ def sync(store):
     return live
 
 
+def settle_if_dead(store, thread_id, worker, error):
+    """Retire a scanner ticket only when Docker confirms its worker is gone.
+
+    A failed event request alone is not evidence of termination: live workers
+    can have a temporarily unavailable API. Inspect failures likewise leave
+    the registry untouched for the next poll.
+    """
+    if not thread_id.startswith("t-") or thread_id != f"t-{worker.container}":
+        return False
+    try:
+        state = isolation.container_state(worker.container)
+    except Exception as exc:  # noqa: BLE001 - no Docker answer means no terminal proof
+        print(f"messenger: could not inspect {worker.container} ({exc})", file=sys.stderr)
+        return False
+    if state in {"running", "created", "restarting", "paused"}:
+        return False
+    if state not in {"", "exited", "dead"}:
+        return False
+    view_registry.stopped(worker.container)
+    store.add_events(thread_id, [{"id": f"worker-stopped-{worker.container}",
+                                  "type": "error", "timestamp": view_registry.now(),
+                                  "error": "Worker stopped before its final events could be read."}])
+    return True
+
+
 def prune(days=7):
     view_registry.prune(datetime.now(timezone.utc) - timedelta(days=days))
 
