@@ -1,8 +1,13 @@
 import contextlib
 import io
+import json
+import shutil
 import unittest
+from pathlib import Path
+from unittest.mock import MagicMock
 from unittest.mock import patch
 
+from fleet import settings as fleet_settings
 from messenger import engine
 from team_fixture import TeamCase, piece
 
@@ -12,6 +17,135 @@ class RecoveryTests(TeamCase):
         self.eng = engine.Engine(self.store, self.cfg, self.git, self.cap, workspace_root=self.root / "ws",
                                  token="T")
         self.eng.recover()
+
+    def enable_auto_fallback(self):
+        path = self.root / "fleet.json"
+        raw = json.loads(path.read_text())
+        for agent in raw["agents"]:
+            if agent["id"] == "frontier":
+                agent["engine"]["fallback_model"] = "fallback-model"
+        path.write_text(json.dumps(raw))
+        fleet_settings._cache.pop(path, None)
+        self.cap.decide.side_effect = lambda c: (("local", "usage full") if c.id == "frontier"
+                                                 else (c.provider or "local", ""))
+
+    @staticmethod
+    def import_partial(source, dest, *args, **kwargs):
+        shutil.copytree(source, dest, dirs_exist_ok=True)
+        return MagicMock(workspace=Path(dest))
+
+    def test_lead_quota_handoff_survives_restart_without_new_run(self):
+        self.tick()
+        first = self.live("lead")
+        (Path(first["workspace"]) / "lead-progress.txt").write_text("partial plan")
+        self.enable_auto_fallback()
+        self.store.add_events(self.job, [{"id": "lead-quota", "type": "error",
+                                          "error": "You've hit your usage limit"}], role="lead")
+        self.finish("lead", status="ERROR")
+        self.tick()
+        self.assertEqual(self.store.attempt(first["id"])["status"], "quota-switch")
+        self.assertEqual(self.thread()["state"], "leading")
+        runs = self.thread()["lead_runs"]
+        self.restart()
+        with patch("fleet.recovery.import_candidate", side_effect=self.import_partial):
+            self.tick()
+        successor = self.live("lead")
+        self.assertIsNotNone(successor, (self.thread()["state"], self.thread()["reason"],
+                                         [(a["status"], a["detail"]) for a in self.store.attempts(self.job)]))
+        self.assertEqual((successor["provider"], successor["model"]), ("local", "fallback-model"))
+        self.assertEqual(self.thread()["lead_runs"], runs)
+        self.assertEqual((Path(successor["workspace"]) / "lead-progress.txt").read_text(), "partial plan")
+        self.assertEqual(self.store.attempt(first["id"])["status"], "continued")
+
+    def test_piece_review_quota_handoff_keeps_the_piece_unpublished(self):
+        self.enable_auto_fallback()
+        self.store.set_team(self.job, {"lead": "frontier", "builders": ["local", "codex"],
+                                       "piece_reviewer": "frontier", "final_reviewer": "frontier",
+                                       "max_parallel": 3}, ["o/r", "o/kit"])
+        self.cap.decide.side_effect = lambda c: (("claude", "") if c.id == "frontier"
+                                                 else (c.provider or "local", ""))
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        self.finish("builder", "p1")
+        self.tick()
+        first = self.live("piece-review", "p1")
+        self.assertEqual(first["provider"], "claude")
+        self.store.add_events(self.job, [{"id": "review-quota", "type": "error",
+                                          "error": "You've hit your usage limit"}],
+                              piece_id="p1", role="piece-review")
+        self.cap.decide.side_effect = lambda c: (("local", "usage full") if c.id == "frontier"
+                                                 else (c.provider or "local", ""))
+        self.finish("piece-review", "p1", status="ERROR")
+        self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "reviewing")
+        self.git.open_pull.assert_not_called()
+        self.cap.decide.side_effect = RuntimeError("broker unavailable after checkpoint")
+        self.restart()
+        with patch("fleet.recovery.import_candidate", side_effect=self.import_partial):
+            self.tick()
+        successor = self.live("piece-review", "p1")
+        self.assertEqual((successor["provider"], successor["model"]), ("local", "fallback-model"))
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "reviewing")
+        self.assertTrue(any("local model fallback-model" in e["event"].get("text", "")
+                            for e in self.store.events(self.job)))
+
+    def test_restart_during_local_builder_continuation_keeps_both_workspaces(self):
+        self.enable_auto_fallback()
+        self.store.set_team(self.job, {"lead": "frontier", "builders": ["frontier"],
+                                       "piece_reviewer": "claude", "final_reviewer": "frontier",
+                                       "max_parallel": 2}, ["o/r", "o/kit"])
+        self.cap.decide.side_effect = lambda c: (("claude", "") if c.id == "frontier"
+                                                 else (c.provider or "local", ""))
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1", builder="frontier")]})
+        first = self.live("builder", "p1")
+        Path(first["workspace"], "frontier.txt").write_text("frontier edit")
+        self.store.add_events(self.job, [{"id": "builder-quota", "type": "error",
+                                          "error": "You've hit your usage limit"}],
+                              piece_id="p1", role="builder")
+        self.cap.decide.side_effect = lambda c: (("local", "usage full") if c.id == "frontier"
+                                                 else (c.provider or "local", ""))
+        self.finish("builder", "p1", status="ERROR")
+        self.tick()
+        with patch("fleet.recovery.import_candidate", side_effect=self.import_partial):
+            self.tick()
+        local = self.live("builder", "p1")
+        self.assertEqual((local["provider"], local["continuation_of"]), ("local", first["id"]))
+        Path(local["workspace"], "local.txt").write_text("local edit")
+        self.store.update_attempt(local["id"], runtime="opencode")
+        with patch.object(engine.Engine, "_stop_attempt"):
+            self.restart()
+        self.assertEqual(self.store.attempt(local["id"])["status"], "quota-resume")
+        with patch("fleet.recovery.import_candidate", side_effect=self.import_partial):
+            self.tick()
+        resumed = self.live("builder", "p1")
+        self.assertEqual((resumed["provider"], resumed["model"], resumed["continuation_of"]),
+                         ("local", "fallback-model", local["id"]))
+        self.assertEqual(Path(resumed["workspace"], "frontier.txt").read_text(), "frontier edit")
+        self.assertEqual(Path(resumed["workspace"], "local.txt").read_text(), "local edit")
+
+    def test_team_restart_uses_only_a_completed_import_as_continuation_source(self):
+        for imported in (False, True):
+            with self.subTest(imported=imported):
+                role = "lead" if imported else "final-review"
+                parent = self.store.new_attempt(self.job, "team/recovery", str(self.root / f"parent-{role}"),
+                                                "claude", role=role)
+                self.store.update_attempt(parent, status="quota-switch", starting_sha="sha0",
+                                          finished_at=engine.now())
+                path = self.root / f"child-{role}"
+                child = self.store.new_attempt(self.job, "team/recovery", str(path), "local", role=role,
+                                               continuation_of=parent)
+                self.store.update_attempt(child, container=f"fleet-direct-{child:016x}",
+                                          starting_sha="sha0" if imported else "")
+                if imported:
+                    path.mkdir()
+                with patch.object(self.eng, "_stop_attempt") as stop:
+                    self.eng.team.recover()
+                stop.assert_called_once()
+                self.assertEqual(self.store.attempt(child)["status"],
+                                 "quota-resume" if imported else "launch-failed")
+                self.assertEqual(self.store.continuation_source(self.job, 0, role=role)["id"],
+                                 child if imported else parent)
 
     def test_live_workers_are_found_again_and_merged_pieces_are_never_redone(self):
         self.tick()
@@ -59,7 +193,8 @@ class RecoveryTests(TeamCase):
             self.restart()
         self.assertIn("docker down", err.getvalue())
         self.assertEqual([self.store.attempt(a["id"])["status"] for a in (first, second)],
-                         ["interrupted", "interrupted"])
+                         ["", "interrupted"])
+        self.assertIsNone(self.store.attempt(first["id"])["finished_at"])
 
     def test_a_worker_that_never_named_a_container_is_not_stopped(self):
         self.tick()

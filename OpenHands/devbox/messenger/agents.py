@@ -25,7 +25,7 @@ def contact(agent, label=None) -> Contact:
     else:
         tier, pinned = "frontier", provider
     return Contact(agent.id, agent.name, tier, pinned, agent.modes, agent.handle, agent.avatar,
-                   agent.engine.summary(label), agent.archived)
+                   agent.engine.summary(label), agent.archived, bool(agent.engine.fallback_model))
 
 
 class LiveConfig:
@@ -86,7 +86,7 @@ class LiveConfig:
 
         def runs(agent):
             if agent.engine.runtime == "auto":
-                return provider in fleet_settings.AUTO_PROVIDERS
+                return provider in fleet_settings.AUTO_PROVIDERS or (provider == "local" and bool(agent.engine.fallback_model))
             return agent.engine.provider == provider
 
         candidates = [own] if own is not None else []

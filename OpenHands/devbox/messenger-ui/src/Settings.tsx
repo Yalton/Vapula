@@ -17,7 +17,7 @@ const isLocal = (provider: string): provider is LocalProvider => LOCAL_PROVIDERS
 const RUNTIME_LABELS: Record<string, string> = { opencode: "OpenCode", "claude-code": "Claude Code", auto: "Auto" };
 const MODES = [{ value: "direct", label: "Direct tasks" }, { value: "tickets", label: "Tickets" }];
 const AGENT_FIELDS = ["name", "handle", "engine", "engine.model", "engine.models.claude", "engine.models.codex",
-  "modes", "archived"];
+  "engine.fallback_model", "modes", "archived"];
 const FLEET_FIELDS = ["fleet.max_direct_workers", "fleet.usage_threshold", "fleet.local_endpoint", "fleet.local_small_endpoint"];
 const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.final_reviewer", "team.max_parallel"];
 const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team" } as const;
@@ -32,7 +32,7 @@ export type FieldError = { field: string; message: string };
 const engineKey = (engine: EngineSettings) => `${engine.runtime}/${engine.provider}`;
 
 function engineSummary(engine: EngineSettings) {
-  const model = engine.runtime === "auto" ? `${engine.models?.claude ?? ""} / ${engine.models?.codex ?? ""}` : engine.model ?? "";
+  const model = engine.runtime === "auto" ? `${engine.models?.claude ?? ""} / ${engine.models?.codex ?? ""}${engine.fallback_model ? ` / local ${engine.fallback_model}` : ""}` : engine.model ?? "";
   return `${RUNTIME_LABELS[engine.runtime] ?? engine.runtime} · ${engine.provider} · ${model}`;
 }
 
@@ -48,7 +48,8 @@ function withEngine(current: EngineSettings, key: string, agents: AgentSettings[
   const modelFor = (target: string) => agents.find((a) => a.engine.provider === target && a.engine.model)?.engine.model
     ?? DEFAULT_MODELS[target] ?? "";
   if (provider === current.provider) {
-    if (runtime === "auto") return { runtime, provider, models: current.models ?? { claude: modelFor("claude"), codex: modelFor("codex") } };
+    if (runtime === "auto") return { runtime, provider, models: current.models ?? { claude: modelFor("claude"), codex: modelFor("codex") },
+      ...(current.fallback_model ? { fallback_model: current.fallback_model } : {}) };
     return { runtime, provider, model: current.model ?? "" };
   }
   if (runtime === "auto") return { runtime, provider, models: { claude: modelFor("claude"), codex: modelFor("codex") } };
@@ -165,7 +166,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   useEffect(() => { load(null); }, []);
 
   const draftLocal: LocalProvider | null = draft && isLocal(draft.engine.provider) ? draft.engine.provider : null;
-  const wanted: ModelProvider[] = !draft ? [] : draft.engine.runtime === "auto" ? ["claude", "codex"]
+  const wanted: ModelProvider[] = !draft ? [] : draft.engine.runtime === "auto" ? ["claude", "codex", ...(draft.engine.fallback_model ? ["local" as const] : [])]
     : ["local", "local-small", "claude", "codex"].includes(draft.engine.provider) ? [draft.engine.provider as ModelProvider] : [];
   const wantedKey = wanted.join();
   useEffect(() => {
@@ -372,12 +373,25 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           </select>
           <FieldMessage error={error} field={at("engine")} name="engine" />
         </div>
-        {draft.engine.runtime === "auto" ? (["claude", "codex"] as const).map((provider) =>
+        {draft.engine.runtime === "auto" ? <>
+          {(["claude", "codex"] as const).map((provider) =>
           <ModelField key={`${draft.id}:${provider}`} id={`agent-model-${provider}`} title={provider === "claude" ? "Claude model" : "Codex model"}
             textLabel={`Custom model ID (${provider})`} value={draft.engine.models?.[provider] ?? ""} listing={models[provider]}
             error={<FieldMessage error={error} field={at(`engine.models.${provider}`)} name={`model-${provider}`} />}
             onChange={(value) => update({ engine: { ...draft.engine, models: { claude: "", codex: "",
-              ...draft.engine.models, [provider]: value } } })} />)
+              ...draft.engine.models, [provider]: value } } })} />)}
+          <label className="flex items-center gap-2 text-sm text-slate-200">
+            <input type="checkbox" checked={Boolean(draft.engine.fallback_model)}
+              onChange={(e) => update({ engine: { ...draft.engine,
+                fallback_model: e.target.checked ? localModel : "" } })} />
+            Use local fallback when frontier usage is full
+          </label>
+          {draft.engine.fallback_model && <ModelField key={`${draft.id}:fallback`} id="agent-model-fallback"
+            title="Local fallback model" textLabel="Custom model ID (local fallback)"
+            value={draft.engine.fallback_model} listing={models.local}
+            error={<FieldMessage error={error} field={at("engine.fallback_model")} name="model-fallback" />}
+            onChange={(value) => update({ engine: { ...draft.engine, fallback_model: value } })} />}
+        </>
         : <ModelField key={`${draft.id}:${draft.engine.provider}`} id="agent-model" title="Model" textLabel="Custom model ID" value={draft.engine.model ?? ""}
             listing={models[draft.engine.provider as ModelProvider]}
             error={<FieldMessage error={error} field={at("engine.model")} name="model" />}

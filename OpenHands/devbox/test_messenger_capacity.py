@@ -18,6 +18,10 @@ def contact(tier, provider=None):
     return Contact("c", "C", tier, provider, ("direct",))
 
 
+def auto_fallback():
+    return Contact("c", "C", "frontier", None, ("direct",), local_fallback=True)
+
+
 class CapacityTests(unittest.TestCase):
     def test_local_needs_no_usage(self):
         cap = capacity.Capacity(status=lambda: (_ for _ in ()).throw(AssertionError("no call")))
@@ -37,6 +41,26 @@ class CapacityTests(unittest.TestCase):
     def test_umbrella_picks_available_provider(self):
         cap = capacity.Capacity(status=lambda: {"claude": HIGH, "codex": LOW})
         self.assertEqual(cap.decide(contact("frontier")), ("codex", ""))
+
+    def test_auto_fallback_needs_two_measured_providers_above_the_gate(self):
+        full = {"state": "ok", "window": {"five_hour": 92, "seven_day": 92}}
+        both = {"claude": full, "codex": full}
+        self.assertEqual(capacity.Capacity(status=lambda: both).decide(auto_fallback())[0], "local")
+        self.assertIsNone(capacity.Capacity(status=lambda: both).decide(contact("frontier"))[0])
+        for invalid in (None, {"state": "error"}, {"state": "ok", "window": {"seven_day": 92}}):
+            self.assertIsNone(capacity.Capacity(status=lambda: {"claude": full, "codex": invalid})
+                              .decide(auto_fallback())[0])
+
+    def test_refresh_rechecks_capacity_before_fallback(self):
+        full = {"state": "ok", "window": {"five_hour": 92, "seven_day": 92}}
+        calls = []
+        cap = capacity.Capacity(status=lambda: calls.append(1) or
+                                ({"claude": LOW, "codex": LOW} if len(calls) == 1 else {"claude": full, "codex": full}),
+                                ttl=60)
+        self.assertNotEqual(cap.decide(auto_fallback())[0], "local")
+        self.assertNotEqual(cap.decide(auto_fallback())[0], "local")
+        cap.refresh()
+        self.assertEqual(cap.decide(auto_fallback())[0], "local")
 
     def test_broker_down_means_no_frontier_capacity(self):
         def down():

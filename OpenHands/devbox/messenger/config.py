@@ -50,6 +50,7 @@ class Contact:
     avatar: str = ""
     engine: str = ""  # a short label, e.g. "OpenCode · local · qwen3-coder:30b"
     archived: bool = False
+    local_fallback: bool = False  # Auto agents only; used after both frontier usage windows exceed the gate
 
 
 @dataclass(frozen=True)

@@ -32,6 +32,21 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(settings.agent("local").engine.model, "nemotron-lightning:128k")
         self.assertIsNone(settings.agent("nobody"))
 
+    def test_auto_local_fallback_is_opt_in_and_uses_the_selected_model(self):
+        raw = sample()
+        old = fleet_settings.validate(raw)
+        self.assertEqual(old.agent("frontier").engine.fallback_model, "")
+        with self.assertRaises(ValueError):
+            old.engine_for(old.agent("frontier"), "local")
+        raw["agents"][3]["engine"]["fallback_model"] = "qwen3.6-35b-a3b"
+        configured = fleet_settings.validate(raw)
+        self.assertEqual(configured.to_json(), raw)
+        resolved = configured.engine_for(configured.agent("frontier"), "local")
+        self.assertEqual((resolved.runtime, resolved.provider, resolved.model, resolved.endpoint),
+                         ("opencode", "local", "qwen3.6-35b-a3b", raw["fleet"]["local_endpoint"]))
+        raw["agents"][3]["engine"]["fallback_model"] = " bad "
+        self.assertEqual(field_of(raw), "agents.3.engine.fallback_model")
+
     def test_team_round_trips_and_is_required(self):
         raw = sample()
         self.assertEqual(fleet_settings.validate(raw).to_json()["team"], raw["team"])

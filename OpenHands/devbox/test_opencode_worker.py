@@ -146,7 +146,7 @@ class StartTests(unittest.TestCase):
                                   writable=(".fleet-plan.json",))
             opencode_worker.start("/w", "fix it", name=WORKER.container)
         planner, worker = (json.loads(call.args[1]) for call in start.call_args_list)
-        self.assertEqual(planner["permission"], opencode_worker.read_only_permission((".fleet-plan.json",)))
+        self.assertEqual(planner["permission"], opencode_worker.read_only_permission((".fleet-plan.json",), local=True))
         self.assertEqual(worker["permission"], opencode_config.headless_permission())
 
     def test_a_failed_prompt_removes_the_worker(self):
@@ -276,13 +276,20 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(parsed["permission"], {
             "edit": {"*": "deny", ".fleet-plan.json": "allow", "workspace/.fleet-plan.json": "allow"},
             "bash": "deny", "webfetch": "deny", "websearch": "deny", "searxng_*": "deny",
-            "external_directory": "deny", "doom_loop": "deny", "read": "allow"})
+            "external_directory": "deny", "doom_loop": "deny", "read": "allow", "skill": "deny"})
         self.assertEqual(list(parsed["permission"]["edit"])[0], "*")  # last match wins: deny first
         self.assertIn("fleet", parsed["provider"])
         self.assertEqual(model, opencode_worker.prompt_model("local"))
         codex = json.loads(opencode_worker.config("codex", "tok", read_only=True)[0])
         self.assertEqual(codex["permission"]["edit"], {"*": "deny"})
+        self.assertNotIn("skill", codex["permission"])
         self.assertEqual(codex["provider"]["openai"]["options"]["apiKey"], "tok")
+
+    def test_local_read_only_review_hides_skills_while_builder_keeps_them(self):
+        reviewer = json.loads(opencode_worker.config("local", read_only=True)[0])
+        builder = json.loads(opencode_worker.config("local")[0])
+        self.assertEqual(reviewer["permission"]["skill"], "deny")
+        self.assertNotIn("skill", builder["permission"])
 
     def test_worker_config_decides_every_default_ask_rule(self):
         # OpenCode 1.18.29 asks for doom_loop, *.env reads and external_directory.

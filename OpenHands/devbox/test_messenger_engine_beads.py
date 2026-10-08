@@ -111,6 +111,38 @@ class PlanningTests(unittest.TestCase):
         self.step()
         self.assertEqual(self.start.call_args.args[2], "local")
 
+    def test_planner_quota_handoff_preserves_partial_plan(self):
+        class AutoConfig(Config):
+            def planner_engine(self, provider, contact_id=None):
+                return (ResolvedEngine("opencode", "local", "fallback-model", "http://local/v1")
+                        if provider == "local" else ResolvedEngine("claude-code", "claude", "opus"))
+
+        self.eng.cfg = AutoConfig((Contact("local", "Nova", "frontier", None, ("direct",),
+                                           local_fallback=True),), ("o/r",), "x:y", 2)
+        self.cap.decide.return_value = ("claude", "")
+        self.step()
+        first = self.store.current_attempt(self.tid)
+        Path(first["workspace"], ".fleet-plan.json").write_text('{"beads": []}')
+        self.store.add_events(self.tid, [{"id": "planner-quota", "type": "error",
+                                          "error": "You've hit your usage limit"}])
+        self.cap.decide.return_value = ("local", "usage full")
+        with patch.object(self.eng, "_worker_outcome", return_value="ERROR"), \
+             patch("fleet.launch.stop_and_revoke"), patch("fleet.isolation.reclaim_candidate"), \
+             patch("messenger.worker_events.fetch_events", return_value=[]):
+            self.step()
+        self.assertEqual(self.store.attempt(first["id"])["status"], "quota-switch")
+
+        def imported(source, dest, *args, **kwargs):
+            shutil.copytree(source, dest, dirs_exist_ok=True)
+            return MagicMock(workspace=Path(dest))
+
+        with patch("fleet.recovery.import_candidate", side_effect=imported):
+            self.step()
+        second = self.store.current_attempt(self.tid)
+        self.assertEqual((second["provider"], second["model"]), ("local", "fallback-model"))
+        self.assertEqual(Path(second["workspace"], ".fleet-plan.json").read_text(), '{"beads": []}')
+        self.assertEqual(self.store.attempt(first["id"])["status"], "continued")
+
     def test_planner_runs_in_its_own_checkout_of_the_thread_repository(self):
         self.step()
         thread_repo = self.root / f"{self.tid}-1-thread"
@@ -190,6 +222,28 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual((thread["state"], thread["planner"], thread["bead_seq"]), ("queued", "fallback", 1))
         self.assertIn("planner could not start: docker run failed", thread["reason"])
         self.assertEqual(self.store.attempt(1)["status"], "launch-failed")
+
+    def test_planner_restart_preserves_quota_lineage_at_import_checkpoint(self):
+        for imported in (False, True):
+            with self.subTest(imported=imported):
+                tid = self.store.create_direct("local", "o/r", "make another calculator")
+                parent = self.store.new_attempt(tid, f"direct/{tid}", str(self.root / f"parent-{tid}"),
+                                                "claude", bead_seq=0)
+                self.store.update_attempt(parent, status="quota-switch", starting_sha="sha0", finished_at=engine.now())
+                path = self.root / f"plan-{tid}"
+                child = self.store.new_attempt(tid, f"direct/{tid}", str(path), "local", bead_seq=0,
+                                               continuation_of=parent)
+                self.store.update_attempt(child, container=PLANNER.container,
+                                          starting_sha="sha0" if imported else "")
+                if imported:
+                    path.mkdir()
+                self.store.set_state(tid, "planning")
+                with patch.object(self.eng, "_stop_attempt") as stop:
+                    self.eng._on_planning(self.store.thread(tid))
+                stop.assert_called_once()
+                self.assertEqual(self.store.attempt(child)["status"],
+                                 "quota-resume" if imported else "launch-failed")
+                self.assertEqual(self.store.continuation_source(tid, 0)["id"], child if imported else parent)
 
     def follow_up_series(self):
         """Series 1 of the thread, after a first run, with the owner's follow-up pending."""
@@ -904,6 +958,41 @@ class SettingsPlanningTests(unittest.TestCase):
         self.assertEqual(self.calls, [("local", "local")])
         self.assertEqual(self.start.call_args.args[2], "local")
         self.assertEqual(self.store.current_attempt(self.tid)["model"], "qwen3-coder:30b")
+
+
+class QuotaHandoffTests(BeadFixture, unittest.TestCase):
+    def test_restart_continues_partial_bead_on_selected_local_model(self):
+        class AutoConfig(Config):
+            def engine_for(self, agent, provider):
+                return (ResolvedEngine("opencode", "local", "fallback-model", "http://local/v1")
+                        if provider == "local" else ResolvedEngine("claude-code", "claude", "opus"))
+
+        self.eng.cfg = AutoConfig((Contact("local", "Nova", "frontier", None, ("direct",),
+                                           local_fallback=True),), ("o/r",), "x:y", 2)
+        self.cap.decide.return_value = ("claude", "")
+        self.step()
+        first = self.store.current_attempt(self.tid)
+        self.assertEqual(first["provider"], "claude")
+        (Path(first["workspace"]) / "calc.py").write_text("partial implementation\n")
+        self.store.add_events(self.tid, [{"id": "quota-1", "type": "error",
+                                          "error": "You've hit your usage limit"}], bead_seq=1)
+        self.cap.decide.return_value = ("local", "both frontier providers above gate")
+        with patch.object(self.eng, "_worker_outcome", return_value="ERROR"):
+            self.step()
+        self.assertEqual(self.store.attempt(first["id"])["status"], "quota-switch")
+        self.assertEqual(self.thread()["state"], "queued")
+        self.cap.decide.side_effect = RuntimeError("broker unavailable after checkpoint")
+        self.eng = engine.Engine(self.store, self.eng.cfg, self.git, self.cap,
+                                 workspace_root=self.root, token="T", mirror=self.mirror, beads=True)
+        self.step()
+        second = self.store.current_attempt(self.tid)
+        self.assertEqual((second["provider"], second["model"], second["starting_sha"]),
+                         ("local", "fallback-model", first["starting_sha"]))
+        self.assertEqual((Path(second["workspace"]) / "calc.py").read_text(), "partial implementation\n")
+        self.assertEqual(self.store.attempt(first["id"])["status"], "continued")
+        self.assertTrue(any("local model fallback-model" in e["event"].get("text", "")
+                            for e in self.store.events(self.tid)))
+        self.assertEqual(self.store.plan(self.tid, 0)[0]["state"], "pending")
 
 
 if __name__ == "__main__":

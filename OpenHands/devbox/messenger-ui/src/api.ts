@@ -55,6 +55,7 @@ export type LocalProvider = "local" | "local-small";
 export type EngineSettings = {
   runtime: "opencode" | "claude-code" | "auto"; provider: LocalProvider | "claude" | "codex" | "frontier";
   model?: string; models?: { claude: string; codex: string };
+  fallback_model?: string;
 };
 export type AgentSettings = {
   id: string; name: string; handle: string; avatar: string; engine: EngineSettings; modes: string[]; archived: boolean;

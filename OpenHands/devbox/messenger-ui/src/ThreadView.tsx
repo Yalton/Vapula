@@ -214,6 +214,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
   const [disconnected, setDisconnected] = useState(false);
   // A team job's piece the timeline is narrowed to.
   const [piece, setPiece] = useState<string | null>(null);
+  const [teamView, setTeamView] = useState<"map" | "chat">("map");
+  useEffect(() => setTeamView("map"), [threadId]);
   // Esc shows the whole job again, unless a dialog (Change team) has the key.
   useEffect(() => {
     if (piece === null) return;
@@ -322,10 +324,12 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
   const agent = contacts.find((c) => c.id === thread.contact) ?? thread.contact ?? "agent";
   const identity = agentIdentity(agent);
   const contactOf = (id: string) => contactFor(contacts, id);
+  const showMap = thread.kind === "team" && Boolean(thread.team) && teamView === "map";
   return (
     <main className="flex h-full min-h-0 flex-col bg-[#0c1221]">
       <header className="flex min-h-20 items-center gap-3 border-b border-white/8 bg-[#111827] px-5">
-        <button onClick={onBack} aria-label="Back to conversations" className="mr-1 hidden rounded-lg p-2 text-slate-400 hover:bg-white/5 max-sm:block"><ArrowLeft size={19} /></button>
+        <button onClick={onBack} aria-label={thread.kind === "team" ? "Back to team jobs" : "Back to conversations"}
+          className={`mr-1 rounded-lg p-2 text-slate-400 hover:bg-white/5 ${thread.kind === "team" ? "" : "hidden max-sm:block"}`}><ArrowLeft size={19} /></button>
         <AgentAvatar contact={agent} size={42} />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">{thread.kind === "team"
@@ -348,8 +352,17 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
       {disconnected && <div className="px-5 py-2 text-sm text-amber-300">Disconnected · reconnecting</div>}
       {retryError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{retryError}</div>}
       {thread.reason && <div data-testid="thread-reason" className="border-b border-amber-400/15 bg-amber-400/8 px-5 py-2 text-sm text-amber-200">{thread.reason}</div>}
-      {thread.kind === "team" && thread.team && <PieceGraph pieces={thread.pieces ?? []} reviews={thread.reviews ?? []}
-        team={thread.team} jobState={thread.state} agent={contactOf} selected={piece} onSelect={setPiece} />}
+      {thread.kind === "team" && <div className="flex items-center gap-2 border-b border-white/8 bg-[#111827] px-5 py-2" role="group" aria-label="Team job view">
+        <button type="button" aria-pressed={teamView === "map"} onClick={() => setTeamView("map")}
+          className={`rounded-lg px-3 py-1.5 text-sm ${teamView === "map" ? "bg-violet-400/20 text-violet-100" : "text-slate-400 hover:bg-white/5 hover:text-white"}`}>Task map</button>
+        <button type="button" aria-pressed={teamView === "chat"} onClick={() => setTeamView("chat")}
+          className={`rounded-lg px-3 py-1.5 text-sm ${teamView === "chat" ? "bg-violet-400/20 text-violet-100" : "text-slate-400 hover:bg-white/5 hover:text-white"}`}>Chat</button>
+        {teamView === "map" && piece !== null && <button type="button" onClick={() => setTeamView("chat")}
+          className="ml-auto min-w-0 truncate rounded-lg border border-violet-300/25 px-3 py-1.5 text-sm text-violet-100 hover:bg-white/5">
+          View {thread.pieces?.find((p) => p.id === piece)?.title ?? "piece"} activity</button>}
+      </div>}
+      {showMap && thread.team ? <PieceGraph pieces={thread.pieces ?? []} reviews={thread.reviews ?? []}
+        team={thread.team} jobState={thread.state} agent={contactOf} selected={piece} onSelect={setPiece} /> : <>
       {piece !== null && <div data-testid="piece-filter" role="status"
         className="flex items-center gap-3 border-b border-violet-300/15 bg-violet-300/8 px-5 py-1.5 text-xs text-violet-100">
         <span className="min-w-0 truncate">Showing <strong className="font-semibold">{thread.pieces?.find((p) => p.id === piece)?.title ?? piece}</strong> only</span>
@@ -407,7 +420,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
                 <div className="mb-1 flex items-baseline gap-2 text-xs"><span className="font-semibold text-violet-200">{entry.actor ? agentIdentity(contactOf(entry.actor.agent)).name : identity.name}</span>
                   {entry.actor && <span data-testid="event-role" className="rounded-md bg-white/8 px-1.5 py-0.5 text-[11px] text-slate-300">{entry.actor.label}</span>}
                   <Stamp at={entry.kind === "tokens" ? entry.events[0].at : entry.at} className="text-[11px] text-slate-500" /></div>
-                {entry.kind === "tokens" ? <div data-testid="opencode-token" className="whitespace-pre-wrap">{entry.events.map((item) => contentText(item.event.content)).join("\n\n")}</div> :
+                {entry.kind === "tokens" ? <div data-testid="opencode-token" className="chat-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{entry.events.map((item) => contentText(item.event.content)).join("\n\n")}</ReactMarkdown></div> :
                   agentText(entry.event) ? <div className="chat-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{agentText(entry.event)}</ReactMarkdown></div> :
                   <EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />}
               </div></div>}
@@ -431,6 +444,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onAuthLost }:
           </div>
         </form>
       )}
+      </>}
     </main>
   );
 }

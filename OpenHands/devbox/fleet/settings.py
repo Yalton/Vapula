@@ -91,6 +91,7 @@ class Engine:
     provider: str
     model: str = ""
     models: tuple[tuple[str, str], ...] = ()  # auto only: (("claude", m), ("codex", m))
+    fallback_model: str = ""  # auto only: optional model on fleet.local_endpoint
 
     def model_for(self, provider=None):
         return dict(self.models).get(provider, "") if self.runtime == "auto" else self.model
@@ -106,6 +107,8 @@ class Engine:
         if self.runtime == "auto":
             models = dict(self.models)
             model = " / ".join(shown(name, models[name]) for name in AUTO_PROVIDERS)
+            if self.fallback_model:
+                model += f" / local {shown('local', self.fallback_model)}"
         else:
             model = shown(self.provider, self.model)
         return f"{RUNTIME_LABELS[self.runtime]} · {self.provider} · {model}"
@@ -114,6 +117,8 @@ class Engine:
         data = {"runtime": self.runtime, "provider": self.provider}
         if self.runtime == "auto":
             data["models"] = dict(self.models)
+            if self.fallback_model:
+                data["fallback_model"] = self.fallback_model
         else:
             data["model"] = self.model
         return data
@@ -198,6 +203,8 @@ class Settings:
         """
         engine = agent.engine
         if engine.runtime == "auto":
+            if provider == "local" and engine.fallback_model:
+                return ResolvedEngine("opencode", "local", engine.fallback_model, self.fleet.local_endpoint)
             if provider not in AUTO_PROVIDERS:
                 raise ValueError(f"{agent.id}: an auto engine needs claude or codex, not {provider!r}")
             runtime = "claude-code" if provider == "claude" else "opencode"
@@ -248,12 +255,17 @@ def _engine(raw, field):
     kind = ENGINES.get((runtime, provider)) if isinstance(runtime, str) and isinstance(provider, str) else None
     if kind is None:
         raise SettingsError(f"unsupported engine {runtime!r} + {provider!r}", field)
-    _object(raw, {"runtime", "provider", kind}, field)
+    _object(raw, {"runtime", "provider", kind} | ({"fallback_model"} if kind == "models" and "fallback_model" in raw else set()), field)
     if kind == "model":
         return Engine(runtime, provider, _text(raw["model"], f"{field}.model", MODEL_LIMIT, "model"))
     models = _object(raw["models"], set(AUTO_PROVIDERS), f"{field}.models")
+    fallback = raw.get("fallback_model", "")
+    if fallback:
+        fallback = _text(fallback, f"{field}.fallback_model", MODEL_LIMIT, "fallback model")
+    elif fallback != "":
+        raise SettingsError("fallback model must be a string", f"{field}.fallback_model")
     return Engine(runtime, provider, "", tuple(
-        (name, _text(models[name], f"{field}.models.{name}", MODEL_LIMIT, "model")) for name in AUTO_PROVIDERS))
+        (name, _text(models[name], f"{field}.models.{name}", MODEL_LIMIT, "model")) for name in AUTO_PROVIDERS), fallback)
 
 
 def _endpoint(value, field):

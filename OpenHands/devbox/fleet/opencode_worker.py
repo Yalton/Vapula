@@ -43,7 +43,7 @@ START_GRACE_SECONDS = 180
 REQUEST_TIMEOUT = 15
 
 
-def read_only_permission(writable: tuple[str, ...] = ()) -> dict:
+def read_only_permission(writable: tuple[str, ...] = (), *, local: bool = False) -> dict:
     """OpenCode permission rules for a worker that may only read the checkout.
 
     `edit` covers OpenCode's write, edit and patch tools; its patterns match
@@ -63,8 +63,13 @@ def read_only_permission(writable: tuple[str, ...] = ()) -> dict:
     edit = {"*": "deny"}
     for name in launch.writable_names(writable):
         edit[name] = edit[f"workspace/{name}"] = "allow"
-    return {**headless_permission(), "edit": edit, "bash": "deny", "webfetch": "deny",
-            "websearch": "deny", f"{SEARCH_MCP_NAME}_*": "deny"}
+    rules = {**headless_permission(), "edit": edit, "bash": "deny", "webfetch": "deny",
+             "websearch": "deny", f"{SEARCH_MCP_NAME}_*": "deny"}
+    # Local read-only reviewers have repeatedly loaded unrelated skills instead
+    # of returning a verdict. They need repository reads, not the skill tool.
+    if local:
+        rules["skill"] = "deny"
+    return rules
 
 
 def config(provider: str = "local", token: str | None = None, *, read_only: bool = False,
@@ -101,15 +106,15 @@ def config(provider: str = "local", token: str | None = None, *, read_only: bool
         model or MODEL, url, context_tokens=131072, output_tokens=16384,
         api_key="headroom-local" if "8787" in url else None,
     )
-    return _limited(content, read_only, writable), prompt_model(provider, model)
+    return _limited(content, read_only, writable, local=True), prompt_model(provider, model)
 
 
-def _limited(content: str, read_only: bool, writable: tuple[str, ...]) -> str:
+def _limited(content: str, read_only: bool, writable: tuple[str, ...], *, local: bool = False) -> str:
     if not read_only:
         return content
     # The permission rules do not cover MCP tools, and Serena's can edit.
     parsed = {key: value for key, value in json.loads(content).items() if key != "mcp"}
-    return json.dumps({**parsed, "permission": read_only_permission(writable)})
+    return json.dumps({**parsed, "permission": read_only_permission(writable, local=local)})
 
 
 def prompt_model(provider: str = "local", model: str | None = None) -> dict:

@@ -173,6 +173,12 @@ class OpenCodeRuntime:
             return "ERROR"  # Crash before durable settlement.
         return None
 
+    def interrupted_by_restart(self, attempt) -> bool:
+        """An unfinished local turn whose in-process session disappeared on restart."""
+        row = self.store.attempt(attempt["id"])
+        return (row["status"] not in {"FINISHED", "ERROR"}
+                and attempt["container"] not in self._sessions)
+
     def steer(self, attempt, message_id: int, text: str) -> bool:
         return self._call(self._steer(attempt["container"], message_id, text), timeout=15)
 

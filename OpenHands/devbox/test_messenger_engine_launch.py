@@ -15,7 +15,7 @@ from fleet.settings import ResolvedEngine
 from messenger import engine
 from messenger.config import Config, Contact
 from messenger.opencode_runtime import RuntimeWorker
-from messenger.store import Store
+from messenger.store import Store, now
 
 CFG = Config((Contact("local", "Local", "local", None, ("direct",)),
               Contact("claude", "Claude", "frontier", "claude", ("direct",))),
@@ -75,6 +75,57 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(thread["state"], "running")
         self.assertEqual((attempt["container"], attempt["conversation"], attempt["starting_sha"]),
                          ("fleet-direct-0123456789abcdef", "conv", "sha0"))
+
+    def test_non_beaded_quota_handoff_uses_a_new_workspace(self):
+        self.eng.cfg = Config((Contact("auto", "Nova", "frontier", None, ("direct",),
+                                       local_fallback=True),), ("o/r",), "x:y", 1)
+        tid = self.store.create_direct("auto", "o/r", "finish task")
+        old_workspace = self.eng.workspace_root / f"o-r-{tid}-1"
+        old = self.store.new_attempt(tid, f"direct/{tid}", str(old_workspace), "claude")
+        self.store.update_attempt(old, status="quota-switch", starting_sha="sha0", finished_at=now())
+        with patch("fleet.isolation.running_containers", return_value=set()), \
+             patch("fleet.recovery.import_candidate", return_value=MagicMock(workspace=old_workspace)) as imported, \
+             patch("fleet.isolation.new_direct_name", return_value="fleet-direct-0123456789abcdef"), \
+             patch("fleet.launch.start", return_value=(Worker("fleet-direct-0123456789abcdef",
+                                                             "http://e", "k", "conv"), "")):
+            self.eng.step(self.store.thread(tid))
+        self.assertEqual(self.store.thread(tid)["state"], "running")
+        self.assertNotEqual(imported.call_args.args[0], imported.call_args.args[1])
+        self.assertEqual(self.store.current_attempt(tid)["provider"], "local")
+
+    def test_direct_restart_uses_only_a_completed_import_as_continuation_source(self):
+        for imported in (False, True):
+            with self.subTest(imported=imported):
+                tid = self.store.create_direct("local", "o/r", "continue")
+                parent = self.store.new_attempt(tid, f"direct/{tid}", str(Path(self.dir.name) / f"parent-{tid}"),
+                                                "claude")
+                self.store.update_attempt(parent, status="quota-switch", starting_sha="sha0", finished_at=now())
+                path = Path(self.dir.name) / f"successor-{tid}"
+                child = self.store.new_attempt(tid, f"direct/{tid}", str(path), "local",
+                                               continuation_of=parent)
+                self.store.update_attempt(child, container="fleet-direct-halfstarted",
+                                          starting_sha="sha0" if imported else "")
+                if imported:
+                    path.mkdir()
+                self.store.set_state(tid, "starting")
+                with patch.object(self.eng, "_stop_attempt") as stop:
+                    self.eng._resume_starting(self.store.thread(tid), self.store.attempt(child))
+                stop.assert_called_once()
+                self.assertEqual(self.store.attempt(child)["status"],
+                                 "quota-resume" if imported else "launch-failed")
+                self.assertEqual(self.store.continuation_source(tid, 0)["id"], child if imported else parent)
+
+    def test_usage_cap_error_qualifies_but_per_grant_budget_does_not(self):
+        self.eng.cfg = Config((Contact("auto", "Nova", "frontier", None, ("direct",),
+                                       local_fallback=True),), ("o/r",), "x:y", 1)
+        tid = self.store.create_direct("auto", "o/r", "finish task")
+        attempt_id = self.store.new_attempt(tid, f"direct/{tid}", "/tmp/unused", "claude")
+        attempt = self.store.attempt(attempt_id)
+        self.store.add_events(tid, [{"id": "budget-refusal", "type": "error", "error": "budget exhausted"}])
+        self.assertFalse(self.eng.quota_fallback(self.store.thread(tid), attempt))
+        self.store.add_events(tid, [{"id": "subscription-refusal", "type": "error",
+                                     "error": "usage cap reached"}])
+        self.assertTrue(self.eng.quota_fallback(self.store.thread(tid), attempt))
 
     def test_running_thread_without_an_attempt_is_requeued_to_launch(self):
         # Like a restart before launch: no worker to watch, so launch again instead of raising every tick.

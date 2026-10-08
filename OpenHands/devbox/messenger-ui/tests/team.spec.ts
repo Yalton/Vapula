@@ -25,7 +25,10 @@ test("a team job starts from the Team jobs list", async ({ page }) => {
   await page.getByRole("button", { name: "Start" }).click();
   await expect(page.getByRole("heading", { name: /Add a lobby/ })).toBeVisible();
   await expect(page.getByRole("dialog")).toBeHidden();
-  await expect(page.getByRole("button", { name: /Add a lobby/ })).toHaveAttribute("aria-current", "page");
+  await expect(page.getByTestId("task-map")).toBeVisible();
+  await page.getByRole("button", { name: "Back to team jobs" }).click();
+  await page.getByRole("button", { name: /Add a lobby/ }).click();
+  await expect(page.getByRole("heading", { name: /Add a lobby/ })).toBeVisible();
 });
 
 test("a field error from the server shows under its field", async ({ page }) => {
@@ -61,6 +64,35 @@ test("the graph shows every piece and its dependency", async ({ page }) => {
   await expect(page.getByRole("link", { name: /Netcode · PR #7/ })).toHaveAttribute("href", "https://g/o/r/pulls/7");
 });
 
+test("task map and chat each get the main viewport and keep the selected piece", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await openJob(page);
+  const map = page.getByTestId("task-map");
+  await expect(map).toBeVisible();
+  expect((await map.boundingBox())!.height).toBeGreaterThan(400);
+  const bounds = (await map.boundingBox())!;
+  for (const node of [page.getByRole("button", { name: /^Lead, / }),
+    page.getByRole("button", { name: "Netcode, merged" }),
+    page.getByRole("button", { name: "Lobby, building" }), page.getByTestId("final-review-node")]) {
+    const box = (await node.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(bounds.x);
+    expect(box.x + box.width).toBeLessThanOrEqual(Math.min(bounds.x + bounds.width, 1280));
+  }
+  expect(await map.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await expect(page.getByRole("textbox", { name: "Message" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Lobby, building" }).click();
+  await page.getByRole("button", { name: "View Lobby activity" }).click();
+  await expect(map).toHaveCount(0);
+  await expect(page.getByTestId("piece-filter")).toHaveText(/Showing Lobby only/);
+  await expect(page.getByRole("textbox", { name: "Message" })).toBeVisible();
+  await page.getByRole("button", { name: "Task map" }).click();
+  await expect(page.getByRole("button", { name: "Lobby, building" })).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "Back to team jobs" }).click();
+  await expect(page.getByRole("button", { name: /Add co-op mode/ })).toBeVisible();
+  await page.getByRole("button", { name: /Build the arcade/ }).click();
+  await expect(page.getByTestId("task-map")).toBeVisible();
+});
+
 test("piece boxes sit dark on the app's dark surface, with light text", async ({ page }) => {
   await openJob(page);
   // Mean RGB of each fill, painted to a canvas so any CSS color syntax (oklch, hex) compares.
@@ -94,10 +126,13 @@ test("choosing a piece filters the timeline to it", async ({ page }) => {
   const lobby = page.getByRole("button", { name: "Lobby, building" });
   await lobby.click();
   await expect(lobby).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
   await expect(page.getByText("Writing the lobby screen")).toBeVisible();
   await expect(page.getByText("Two pieces: netcode first.")).toBeHidden();
+  await page.getByRole("button", { name: "Task map" }).click();
   await lobby.click();
   await expect(lobby).toHaveAttribute("aria-pressed", "false");
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
   await expect(page.getByText("Two pieces: netcode first.")).toBeVisible();
 });
 
@@ -159,31 +194,37 @@ test("Show all, the Lead node and Esc each bring back the whole job", async ({ p
   const bar = page.getByTestId("piece-filter");
   const whole = page.getByText("Two pieces: netcode first.");
   await expect(lead).toHaveAttribute("aria-pressed", "true");
-  await expect(bar).toBeHidden();
   for (const clear of ["Show all", "Lead", "Escape"]) {
     await lobby.click();
+    await page.getByRole("button", { name: "Chat", exact: true }).click();
     await expect(bar).toHaveText(/Showing Lobby only/);
-    await expect(lead).toHaveAttribute("aria-pressed", "false");
     await expect(whole).toBeHidden();
     if (clear === "Show all") await bar.getByRole("button", { name: "Show all" }).click();
-    else if (clear === "Lead") await lead.click();
+    else if (clear === "Lead") {
+      await page.getByRole("button", { name: "Task map" }).click();
+      await lead.click();
+    }
     else await page.keyboard.press("Escape");
-    await expect(bar, clear).toBeHidden();
+    await page.getByRole("button", { name: "Chat", exact: true }).click();
+    await expect(bar, clear).toHaveCount(0);
+    await page.getByRole("button", { name: "Task map" }).click();
     await expect(lead).toHaveAttribute("aria-pressed", "true");
+    await page.getByRole("button", { name: "Chat", exact: true }).click();
     await expect(whole).toBeVisible();
+    await page.getByRole("button", { name: "Task map" }).click();
   }
 });
 
 test("events name the role that wrote them", async ({ page }) => {
   await openJob(page);
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
   await expect(page.getByText("Builder · Lobby")).toBeVisible();
   await expect(page.getByText("Lead", { exact: true }).first()).toBeVisible();
   // The builder's own agent, from the piece, and the lead from the job's team.
   const name = await agentNames(page);
   const view = page.getByRole("main");
-  // The last one is the timeline's: the graph above it shows the builder's picture too.
-  await expect(view.getByRole("img", { name: `${name.codex} avatar` })).toHaveCount(2);
-  await expect(view.getByRole("img", { name: `${name.codex} avatar` }).last()).toBeVisible();
+  await expect(view.getByRole("img", { name: `${name.codex} avatar` })).toHaveCount(1);
+  await expect(view.getByRole("img", { name: `${name.codex} avatar` })).toBeVisible();
   await expect(view.getByRole("img", { name: `${name.frontier} avatar` }).first()).toBeVisible();
 });
 
@@ -229,5 +270,6 @@ test("Change team shows a refused field under it", async ({ page }) => {
 
 test("the owner can message the team", async ({ page }) => {
   await openJob(page);
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
   await expect(page.getByRole("textbox", { name: /Message/ })).toBeVisible();
 });

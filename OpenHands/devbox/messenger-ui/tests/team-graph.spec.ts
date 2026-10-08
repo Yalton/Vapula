@@ -72,12 +72,12 @@ test("an agent id resolves to that agent, and a missing one only to the one live
   expect(contactFor([forge], "")).toBe("");
 });
 
-test("a long title wraps to two lines and the tooltip has all of it", async ({ page }) => {
+test("a long title wraps to three lines and the tooltip has all of it", async ({ page }) => {
   const graph = await openJob(page, /Ship the launcher/);
   const title = piece(graph, "l3").locator(".piece-title");
   await expect(title).toHaveAttribute("title", LONG_TITLE);
   const lines = await title.evaluate((t) => t.getBoundingClientRect().height / parseFloat(getComputedStyle(t).lineHeight));
-  expect(Math.round(lines)).toBe(2);
+  expect(Math.round(lines)).toBe(3);
 });
 
 test("dependency arrows join the pieces they connect", async ({ page }) => {
@@ -236,11 +236,11 @@ test("one piece, and twelve, lay out without overlapping", async ({ page }) => {
   }
 });
 
-test("the graph strip is at most 320px and 40% of the viewport height", async ({ page }) => {
+test("the graph fills most of the available height at tall and short viewports", async ({ page }) => {
   await page.setViewportSize({ width: 1600, height: 1200 });
   let graph = await openJob(page, /Build the whole game/);
-  expect((await graph.boundingBox())!.height).toBeCloseTo(320, -1);
+  expect((await graph.boundingBox())!.height).toBeGreaterThan(1200 * 0.55);
   await page.setViewportSize({ width: 1600, height: 600 });
   graph = await openJob(page, /Build the whole game/);
-  expect((await graph.boundingBox())!.height).toBeCloseTo(240, -1);
+  expect((await graph.boundingBox())!.height).toBeGreaterThan(600 * 0.55);
 });

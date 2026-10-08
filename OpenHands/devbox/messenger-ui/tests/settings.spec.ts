@@ -168,18 +168,24 @@ test("the auto engine saves each of its two models to its own provider", async (
   await page.getByLabel("Claude model").selectOption("claude-haiku-4-5-20251001");
   await page.getByLabel("Codex model").selectOption({ label: "Other…" });
   await page.getByLabel("Custom model ID (codex)").fill("gpt-5.6-custom");
+  await page.getByLabel("Use local fallback when frontier usage is full").check();
+  await page.getByLabel("Local fallback model").selectOption({ label: "Other…" });
+  await page.getByLabel("Custom model ID (local fallback)").fill("qwen3.6-35b-a3b");
   await expect(page.getByLabel("Custom model ID (claude)")).toHaveCount(0);
   await page.getByRole("button", { name: "Save agent" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved Anvil Prime");
   const stored = await page.evaluate(async () => {
     const { settings } = await (await fetch("/api/settings")).json();
-    return settings.agents.find((a: { name: string }) => a.name === "Anvil Prime").engine.models;
+    return settings.agents.find((a: { name: string }) => a.name === "Anvil Prime").engine;
   });
-  expect(stored).toEqual({ claude: "claude-haiku-4-5-20251001", codex: "gpt-5.6-custom" });
+  expect(stored.models).toEqual({ claude: "claude-haiku-4-5-20251001", codex: "gpt-5.6-custom" });
+  expect(stored.fallback_model).toBe("qwen3.6-35b-a3b");
   await page.reload();
   await page.getByRole("main").getByRole("button", { name: /Anvil[^@]* avatar/ }).click();
   await expect(page.getByLabel("Claude model")).toHaveValue("claude-haiku-4-5-20251001");
   await expect(page.getByLabel("Custom model ID (codex)")).toHaveValue("gpt-5.6-custom");
+  await expect(page.getByLabel("Use local fallback when frontier usage is full")).toBeChecked();
+  await expect(page.getByLabel("Local fallback model")).toHaveValue("qwen3.6-35b-a3b");
 });
 
 test("the fleet tab edits both local endpoints, each with its own error", async ({ page }) => {

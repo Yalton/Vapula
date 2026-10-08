@@ -9,6 +9,7 @@ from __future__ import annotations
 import collections
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -346,7 +347,8 @@ class Engine:
         if self.running_count() >= self.cfg.max_direct_workers:
             self._wait(thread, f"waiting: direct worker limit ({self.cfg.max_direct_workers}) reached")
             return
-        provider, reason = self.capacity.decide(contact)
+        quota_prior = self.store.continuation_source(thread["id"], thread["followups"], thread["bead_seq"])
+        provider, reason = ("local", "") if quota_prior else self.capacity.decide(contact)
         if provider is None:
             self._wait(thread, reason)
             return
@@ -411,6 +413,9 @@ class Engine:
             return
         settings, base, branch = target
         previous = self.store.current_attempt(thread["id"])
+        quota_source = self.store.continuation_source(thread["id"], thread["followups"], thread["bead_seq"])
+        if quota_source is not None:
+            provider = "local"
         # Tell a retry why its predecessor was refused; launch failures say nothing useful to an agent.
         previous_failure = (previous["detail"] if previous and previous["detail"] and not previous["commit_sha"]
                             and previous["status"] != "launch-failed" else "")
@@ -419,6 +424,9 @@ class Engine:
         if bead is None:
             n = 0
             workdir = self.workspace_root / f"{repo.replace('/', '-')}-{thread['id']}-{thread['followups'] + 1}"
+            if quota_source is not None:
+                workdir = self.workspace_root / (f"{repo.replace('/', '-')}-{thread['id']}-{thread['followups'] + 1}"
+                                                 f"-local-{self.store.attempt_count(thread['id'], 0) + 1}")
             clone, source = self.git.clone_url(repo), base
         else:
             # A fresh worker per bead, on the thread repository's latest verified commit.
@@ -433,6 +441,8 @@ class Engine:
         use_opencode = provider in usage.LOCAL_TIERS and self.opencode_runtime is not None
         # The agent's engine from the fleet settings (None: the runtime defaults).
         resolved = self.cfg.engine_for(agent, provider)
+        if quota_source is not None and quota_source["provider"] == "local" and resolved is not None:
+            resolved = type(resolved)(resolved.runtime, resolved.provider, quota_source["model"], resolved.endpoint)
         if resolved is not None:
             model = resolved.model
         elif use_opencode:
@@ -441,13 +451,20 @@ class Engine:
             model = launch.launched_model(provider)
         attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), provider,
                                             bead_seq=n, runtime="opencode" if use_opencode else "openhands",
-                                            model=model)
+                                            model=model, continuation_of=quota_source["id"] if quota_source else 0)
         self.store.set_state(thread["id"], "starting")
         name = isolation.new_direct_name()
         # Recorded before Docker can run it: the reaper stops only containers this store knows.
         self.store.update_attempt(attempt_id, container=name)
         try:
-            _, starting_sha = recovery.prepare(workdir, clone, branch, token=self.token, source=source)
+            if quota_source is not None:
+                candidate = recovery.import_candidate(quota_source["workspace"], workdir, clone, branch,
+                                                      token=self.token, starting_sha=quota_source["starting_sha"])
+                if candidate is None:
+                    raise RuntimeError("quota handoff workspace is missing")
+                starting_sha = quota_source["starting_sha"]
+            else:
+                _, starting_sha = recovery.prepare(workdir, clone, branch, token=self.token, source=source)
             self.store.update_attempt(attempt_id, starting_sha=starting_sha)
             pending = self.store.pending_messages(thread["id"])
             follow_ups = [m["text"] for m in self._delivered(thread)] + [m["text"] for m in pending]
@@ -462,6 +479,10 @@ class Engine:
                                      done_titles=[b["title"] for b in beads if b["state"] == "done"],
                                      verify_command=settings["verify_command"], new_repo=created,
                                      follow_ups=follow_ups, previous_failure=previous_failure)
+            if quota_source is not None:
+                prompt += ("\n\nThe frontier subscription reached its usage limit. Continue this same task "
+                           "from the files already present in this workspace. Check the existing edits and "
+                           "finish the unfinished work; do not repeat completed beads.")
             worker = self.spawn(attempt_id, workdir, name, prompt, provider, resolved, settings,
                                 use_opencode=use_opencode, resumable=True)
         except Exception as exc:  # noqa: BLE001 - hand the thread back to the queue
@@ -482,7 +503,31 @@ class Engine:
             self.store.mark_delivered(message["id"], attempt_id)
         if not use_opencode:
             self.record_worker(attempt_id, worker)
+        if quota_source is not None:
+            self.store.update_attempt(quota_source["id"], status="continued",
+                                      detail=f"continued on local model {model}")
+            self.store.add_events(thread["id"], [{"id": f"quota-switch-{attempt_id}", "timestamp": now(),
+                                                   "type": "fleet.say",
+                                                   "text": f"Frontier usage exhausted; continuing this task on local model {model}."}],
+                                  bead_seq=n, series=thread["followups"])
         self.store.set_state(thread["id"], "running")
+
+    def quota_fallback(self, thread, attempt, agent=None):
+        """A terminal frontier attempt may continue locally only after an explicit usage-limit error."""
+        contact = self.cfg.contact(agent or thread["contact"])
+        if (attempt["provider"] not in usage.PROVIDERS or contact is None
+                or not contact.local_fallback):
+            return False
+        signs = ("usage limit", "usage cap", "subscription limit", "quota exhausted", "hit your limit")
+        events = self.store.attempt_events_saying(attempt, "limit")
+        events += self.store.attempt_events_saying(attempt, "quota")
+        events += self.store.attempt_events_saying(attempt, "cap")
+        if not any(e.get("type") == "error" and any(s in re.sub(r"\s+", " ", str(e.get("error", "")).lower())
+                                                    for s in signs) for e in events):
+            return False
+        self.capacity.refresh()
+        provider, _ = self.capacity.decide(contact)
+        return provider == "local"
 
     def _existing_work(self, thread):
         """True for a created repository whose main holds more than its initial commit:
@@ -588,17 +633,31 @@ class Engine:
             return
         settings, base, branch = target
         sha = self._ensure_thread_repo(thread, base, branch)
-        provider, _ = self.capacity.decide(PLANNER_CONTACT)
+        quota_source = self.store.continuation_source(thread["id"], thread["followups"], 0)
+        provider, _ = ("local", "") if quota_source else self.capacity.decide(PLANNER_CONTACT)
         planner = provider or "local"
         resolved = self.cfg.planner_engine(planner, thread["contact"])
+        if quota_source is not None and quota_source["provider"] == "local" and resolved is not None:
+            resolved = type(resolved)(resolved.runtime, resolved.provider, quota_source["model"], resolved.endpoint)
         workdir = self.workspace_root / f"{thread['id']}-{thread['followups'] + 1}-plan"
+        if quota_source is not None:
+            workdir = self.workspace_root / f"{thread['id']}-{thread['followups'] + 1}-plan-local-{self.store.attempt_count(thread['id'], 0) + 1}"
         attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), planner, bead_seq=0,
-                                            model=launch.launched_model(planner, resolved))
+                                            model=launch.launched_model(planner, resolved),
+                                            continuation_of=quota_source["id"] if quota_source else 0)
         self.store.set_state(thread["id"], "planning")
         name = isolation.new_direct_name()
         self.store.update_attempt(attempt_id, container=name)  # before Docker can run it, as in _launch
         try:
-            recovery.prepare(workdir, str(self.thread_repo(thread)), branch, token=self.token, source=sha)
+            if quota_source is not None:
+                candidate = recovery.import_candidate(quota_source["workspace"], workdir,
+                                                      str(self.thread_repo(thread)), branch, token=self.token,
+                                                      starting_sha=quota_source["starting_sha"])
+                if candidate is None:
+                    raise RuntimeError("quota handoff workspace is missing")
+                sha = quota_source["starting_sha"]
+            else:
+                recovery.prepare(workdir, str(self.thread_repo(thread)), branch, token=self.token, source=sha)
             self.store.update_attempt(attempt_id, starting_sha=sha)
             # Messages stay pending: the beads get them, the planner only reads them.
             contact = self.cfg.contact(thread["contact"])
@@ -607,6 +666,9 @@ class Engine:
                 follow_ups=self._planning_messages(thread),
                 existing_work=self._existing_work(thread),
                 local=contact is not None and contact.tier in usage.LOCAL_TIERS)
+            if quota_source is not None:
+                prompt += ("\n\nContinue the unfinished plan from the files in this workspace after "
+                           "frontier usage was exhausted. Preserve completed planning work.")
             budget = min(settings.get("broker_budget", project.DEFAULTS["broker_budget"]), PLANNER_BUDGET)
             # Read-only, enforced by the agent's permissions: a planner that
             # implements the task instead of planning it does the work twice.
@@ -615,9 +677,20 @@ class Engine:
                                 read_only=True, writable=(plan.PLAN_FILE,))
         except Exception as exc:  # noqa: BLE001 - a planner that cannot start means one bead
             reason = self.abort_spawn(attempt_id, name, exc)
+            if quota_source is not None:
+                self.store.set_state(thread["id"], "queued", f"local planner handoff could not start: {reason}")
+                return
             self._store_plan(thread, self._fallback_plan(thread), "fallback", f"planner could not start: {reason}")
             return
         self.record_worker(attempt_id, worker, starting_sha=sha)
+        if quota_source is not None:
+            self.store.update_attempt(quota_source["id"], status="continued",
+                                      detail=f"planner continued on local model {resolved.model if resolved else 'local'}")
+            model = resolved.model if resolved else "local"
+            self.store.add_events(thread["id"], [{"id": f"quota-switch-{attempt_id}", "timestamp": now(),
+                                                   "type": "fleet.say",
+                                                   "text": f"Frontier usage exhausted; continuing the plan on local model {model}."}],
+                                  series=thread["followups"])
 
     def _planning_messages(self, thread):
         """The owner's messages a planner reads: delivered ones, then pending ones."""
@@ -640,16 +713,24 @@ class Engine:
             # but before the plan was stored: plan again (bead_seq stays 0).
             # Keep any container name: the reaper stops a half-started worker.
             if attempt and not attempt["finished_at"]:
-                self.store.update_attempt(attempt["id"], status="interrupted", finished_at=now())
+                if attempt["container"]:
+                    self._stop_attempt(attempt)
+                self.store.update_attempt(attempt["id"], status=self._restart_status(attempt), finished_at=now())
             self.store.set_state(thread["id"], "queued", "restarted while planning")
             return
         status = self._worker_outcome(self.worker(attempt))
         if not status:
             return  # still planning; owner messages stay pending for the beads
         self._cache_final_events(thread, attempt)
+        switched = status != "FINISHED" and self.quota_fallback(thread, attempt)
         launch.stop_and_revoke(attempt["container"])
         isolation.reclaim_candidate(attempt["workspace"])
-        self.store.update_attempt(attempt["id"], status=status, finished_at=now())
+        self.store.update_attempt(attempt["id"], status="quota-switch" if switched else status,
+                                  detail="frontier usage exhausted; continuing planner locally" if switched
+                                  else attempt["detail"], finished_at=now())
+        if switched:
+            self.store.set_state(thread["id"], "queued", "frontier usage exhausted; continuing planner locally")
+            return
         if status == "FINISHED":
             beads, note = plan.read_plan(attempt["workspace"])
             note = note or (f"the planner wrote no {plan.PLAN_FILE}" if beads is None else "")
@@ -687,7 +768,7 @@ class Engine:
         if attempt and attempt["runtime"] == "opencode":
             if attempt["container"]:
                 self._stop_attempt(attempt)
-            self.store.update_attempt(attempt["id"], status="interrupted", finished_at=now())
+            self.store.update_attempt(attempt["id"], status=self._restart_status(attempt), finished_at=now())
             self.store.set_state(thread["id"], "queued", "restarted before OpenCode prompt settled")
             return
         if attempt and attempt["container"] and attempt["endpoint"] and attempt["conversation"]:
@@ -695,8 +776,18 @@ class Engine:
             return
         # Keep any container name: the reaper stops a half-started worker.
         if attempt:
-            self.store.update_attempt(attempt["id"], status="interrupted", finished_at=now())
+            if attempt["container"]:
+                self._stop_attempt(attempt)
+            self.store.update_attempt(attempt["id"], status=self._restart_status(attempt), finished_at=now())
         self.store.set_state(thread["id"], "queued", "restarted before launch")
+
+    @staticmethod
+    def _restart_status(attempt):
+        """A durable imported checkout can continue; an incomplete import falls back to its parent."""
+        if attempt["continuation_of"] and attempt["provider"] == "local":
+            return ("quota-resume" if attempt["starting_sha"] and Path(attempt["workspace"]).is_dir()
+                    else "launch-failed")
+        return "interrupted"
 
     def _worker_outcome(self, worker):
         """The worker's terminal status, or None while it still runs.
@@ -712,6 +803,11 @@ class Engine:
         if attempt["runtime"] == "opencode":
             return self.opencode_runtime.status(attempt)
         return self._worker_outcome(self.worker(attempt))
+
+    def continuation_interrupted(self, attempt):
+        return (bool(attempt["continuation_of"]) and attempt["provider"] == "local"
+                and attempt["runtime"] == "opencode" and self.opencode_runtime is not None
+                and self.opencode_runtime.interrupted_by_restart(attempt))
 
     def spawn(self, attempt_id, workdir, name, prompt, provider, resolved, settings, *, use_opencode,
               resumable=False, read_only=False, writable=()):
@@ -762,13 +858,18 @@ class Engine:
                                   detail=self._clean(exc) + cleanup, finished_at=now())
         return f"{self._clean(exc, 300)}{cleanup}"
 
-    def finish_worker(self, thread, attempt, status):
-        """Stop a worker that reached *status* and record it; StopFailed propagates."""
+    def finish_worker(self, thread, attempt, status, *, fallback_agent=None):
+        """Stop a worker and durably record an eligible quota handoff; StopFailed propagates."""
         if attempt["runtime"] != "opencode":
             self._cache_final_events(thread, attempt)
+        switched = status != "FINISHED" and fallback_agent is not None and self.quota_fallback(
+            thread, attempt, fallback_agent)
         self._stop_attempt(attempt)
         isolation.reclaim_candidate(attempt["workspace"])
-        self.store.update_attempt(attempt["id"], status=status, finished_at=now())
+        self.store.update_attempt(attempt["id"], status="quota-switch" if switched else status,
+                                  detail="frontier usage exhausted; continuing on local fallback" if switched
+                                  else attempt["detail"], finished_at=now())
+        return switched
 
     def gate(self, attempt, trusted, clone, settings, consume=lambda workspace: None):
         """Import a finished worker's checkout into *trusted* and run every publication check."""
@@ -842,6 +943,18 @@ class Engine:
             # launch again, as a restart before launch does.
             self.store.set_state(thread["id"], "queued", "running with no worker attempt; relaunching")
             return
+        if attempt["status"] == "quota-switch" and attempt["finished_at"]:
+            self.store.set_state(thread["id"], "queued",
+                                 "frontier usage exhausted; continuing on local fallback")
+            return
+        if attempt["finished_at"] and attempt["status"] == "FINISHED":
+            self.store.set_state(thread["id"], "publishing")
+            return
+        if self.continuation_interrupted(attempt):
+            self.finish_worker(thread, attempt, "quota-resume")
+            self.store.set_state(thread["id"], "queued",
+                                 "local continuation interrupted by restart; resuming saved workspace")
+            return
         status = self.worker_status(attempt)
         if not status:
             # Still working: steer it now. A terminal worker never gets a message
@@ -853,8 +966,12 @@ class Engine:
         if status == "FINISHED" and attempt["runtime"] == "claude-code" and self._resume_claude(thread, attempt):
             return
         # StopFailed propagates to step(): an unquiesced checkout is never imported.
-        self.finish_worker(thread, attempt, status)
+        switched = self.finish_worker(thread, attempt, status, fallback_agent=thread["contact"])
         if status != "FINISHED":
+            if switched:
+                self.store.set_state(thread["id"], "queued",
+                                     "frontier usage exhausted; continuing on local fallback")
+                return
             return self._fail_attempt(thread, self.store.attempt(attempt["id"]), f"the agent ended {status}")
         self.store.set_state(thread["id"], "publishing")
 

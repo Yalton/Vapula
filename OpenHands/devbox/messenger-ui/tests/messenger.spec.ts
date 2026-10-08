@@ -130,6 +130,27 @@ test("OpenCode text snapshots stay one bubble during streaming and reload", asyn
   await expect(page.getByTestId("opencode-token")).toContainText("Hello world");
 });
 
+test("Claude final token renders Markdown formatting", async ({ page }) => {
+  await signIn(page);
+  const threads = await page.evaluate(async () =>
+    (await fetch("/api/contacts/local/threads")).json());
+  const thread = threads.find((item: { instruction: string }) =>
+    item.instruction === "Seeded direct task");
+  await page.route(`**/api/threads/${thread.id}/events?*`, (route) => {
+    const after = Number(new URL(route.request().url()).searchParams.get("after") ?? 0);
+    return route.fulfill({ json: { items: after ? [] : [{ seq: 1, series: 0, bead_seq: 0, event: {
+      id: "claude-final", type: "token", content: "I built **Kindling**.\n\n- **Accounts:** ready",
+      messageId: "claude-turn", partId: "final-text",
+    } }], next: after || 1 } });
+  });
+  await page.route(`**/api/threads/${thread.id}/stream?*`, (route) =>
+    route.fulfill({ status: 200, contentType: "text/event-stream", body: ": idle\n\n" }));
+  await page.getByRole("button", { name: /Seeded direct task/ }).click();
+  const message = page.getByTestId("opencode-token");
+  await expect(message.locator("strong", { hasText: "Kindling" })).toBeVisible();
+  await expect(message.getByRole("listitem")).toContainText("Accounts: ready");
+});
+
 test("seeded direct thread renders agent events, stalled reason, retry, and queues a message", async ({ page }) => {
   await signIn(page);
   await page.getByRole("button", { name: /Seeded direct task/ }).click();

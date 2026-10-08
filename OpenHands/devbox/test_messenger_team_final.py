@@ -1,9 +1,11 @@
 import json
+import shutil
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+from fleet import settings as fleet_settings
 from team_fixture import TEAM, TeamCase, piece
 
 
@@ -98,6 +100,63 @@ class FinalTests(TeamCase):
         stop.assert_called_once_with(attempt["container"])
         self.assertEqual(self.store.attempt(attempt["id"])["status"], "TIMED_OUT")
         self.assertEqual(self.thread()["state"], "needs-you")
+    def test_final_review_quota_handoff_keeps_the_same_round_and_requires_a_verdict(self):
+        self.merged_one()
+        raw = json.loads((self.root / "fleet.json").read_text())
+        next(a for a in raw["agents"] if a["id"] == "frontier")["engine"]["fallback_model"] = "fallback-model"
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        fleet_settings._cache.pop(self.root / "fleet.json", None)
+        self.lead_says({"final_review": True})
+        first = self.live("final-review")
+        (Path(first["workspace"]) / "review-progress.txt").write_text("partial review")
+        self.store.add_events(self.job, [{"id": "final-quota", "type": "error",
+                                          "error": "You've hit your usage limit"}], role="final-review")
+        self.cap.decide.side_effect = lambda c: (("local", "usage full") if c.id == "frontier"
+                                                 else (c.provider or "local", ""))
+        self.finish("final-review", status="ERROR")
+        self.tick()
+        self.assertEqual(self.store.attempt(first["id"])["status"], "quota-switch")
+        self.assertEqual(self.thread()["final_rounds"], 1)
+
+        def imported(source, dest, *args, **kwargs):
+            shutil.copytree(source, dest, dirs_exist_ok=True)
+            return MagicMock(workspace=Path(dest))
+
+        with patch("fleet.recovery.import_candidate", side_effect=imported):
+            self.tick()
+        second = self.live("final-review")
+        self.assertEqual((second["provider"], second["model"]), ("local", "fallback-model"))
+        self.assertEqual(self.thread()["final_rounds"], 1)
+        self.assertEqual((Path(second["workspace"]) / "review-progress.txt").read_text(), "partial review")
+        self.assertEqual([r for r in self.store.reviews(self.job) if r["kind"] == "final"], [])
+        # A crash after successor launch but before predecessor consumption leaves this marker stale.
+        self.store.update_attempt(first["id"], status="quota-switch")
+        self.finish("final-review", files={".fleet-final-review.json": {"verdict": "approve"}})
+        self.tick()
+        self.assertTrue(self.woke("final-review-done"))
+        self.assertIsNone(self.eng.team._quota_prior(self.thread(), "final-review"))
+        self.assertEqual(len(self.eng.team._attempts(self.thread(), "final-review")), 2)
+
+    def test_unavailable_local_final_reviewer_needs_you_without_spending_a_new_round(self):
+        self.merged_one()
+        raw = json.loads((self.root / "fleet.json").read_text())
+        next(a for a in raw["agents"] if a["id"] == "frontier")["engine"]["fallback_model"] = "fallback-model"
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        fleet_settings._cache.pop(self.root / "fleet.json", None)
+        self.lead_says({"final_review": True})
+        first = self.live("final-review")
+        self.store.add_events(self.job, [{"id": "final-quota-failure", "type": "error",
+                                          "error": "You've hit your usage limit"}], role="final-review")
+        self.cap.decide.side_effect = lambda c: (("local", "usage full") if c.id == "frontier"
+                                                 else (c.provider or "local", ""))
+        self.finish("final-review", status="ERROR")
+        self.tick()
+        with patch("fleet.recovery.import_candidate", side_effect=RuntimeError("local model unavailable")):
+            self.tick()
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("local fallback final review could not start", self.thread()["reason"])
+        self.assertEqual(self.thread()["final_rounds"], 1)
+        self.assertEqual(self.store.attempt(first["id"])["status"], "quota-switch")
 
     def test_gaps_go_to_the_lead_and_the_round_limit_needs_you(self):
         self.merged_one()

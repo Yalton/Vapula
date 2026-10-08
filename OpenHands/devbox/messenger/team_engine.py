@@ -61,14 +61,20 @@ class TeamRunner:
                 launched = attempt["container"] and attempt["endpoint"] and attempt["conversation"]
                 if launched and attempt["runtime"] != "opencode":
                     continue
-                if attempt["runtime"] == "opencode" and attempt["container"]:
+                if attempt["runtime"] == "opencode" and attempt["status"] in {"FINISHED", "ERROR"}:
+                    continue  # a settled turn still needs its normal role handler
+                if attempt["container"]:
                     try:
                         self.e._stop_attempt(attempt)
                     except Exception as exc:  # noqa: BLE001 - one stuck stop must not keep the messenger down
                         print(f"messenger: {job['id']} could not stop {attempt['container']}: "
                               f"{self.e._clean(exc)}", file=sys.stderr)
+                        continue  # the live attempt still owns its checkout
                 # Keep any container name: the reaper stops a half-started worker.
-                self.store.update_attempt(attempt["id"], status="interrupted", finished_at=now())
+                restart_status = self.e._restart_status(attempt)
+                self.store.update_attempt(attempt["id"], status=restart_status, finished_at=now())
+                if attempt["continuation_of"]:
+                    continue
                 if attempt["role"] == "lead":
                     self.store.add_checkpoint(job["id"], "restarted")
                 elif attempt["role"] == "final-review":
@@ -139,6 +145,9 @@ class TeamRunner:
         for p in self.store.pieces(job["id"]):
             if p["state"] == "reviewing" and p["failures"] and self._live(job, "piece-review", p["id"]) is None:
                 self.store.update_piece(job["id"], p["id"], failures=0)
+        if self._quota_prior(job, "lead") or self._quota_prior(job, "final-review"):
+            self.store.set_state(job["id"], "leading", "", invalid_batches=0)
+            return
         self.store.set_state(job["id"], "leading", "", lead_runs=0, invalid_batches=0, final_rounds=0)
 
     def _advance(self, job):
@@ -174,9 +183,9 @@ class TeamRunner:
         if job["state"] in FINAL | {"needs-you"}:
             return
         rows = self.store.pieces(job["id"])
-        if self._live(job, "lead"):
+        if self._live(job, "lead") or self._quota_prior(job, "lead"):
             state = "leading"
-        elif self._live(job, "final-review"):
+        elif self._live(job, "final-review") or self._quota_prior(job, "final-review"):
             state = "final-review"
         elif pieces.active(rows) or self._startable(job, rows):
             state = "running"
@@ -208,6 +217,14 @@ class TeamRunner:
         limit = self.e.cfg.limit(f"{attempt['role'].replace('-', '_')}_timeout_seconds")
         started = datetime.fromisoformat(attempt["created_at"]).timestamp()
         return "TIMED_OUT" if self.e.clock() - started >= limit else None
+    def _quota_prior(self, job, role, piece_id=""):
+        return self.store.continuation_source(job["id"], job["followups"], role=role, piece_id=piece_id)
+
+    def _resume_interrupted(self, job, attempt):
+        if not self.e.continuation_interrupted(attempt):
+            return False
+        self.e.finish_worker(job, attempt, "quota-resume")
+        return True
 
     def _repo_settings(self, repo):
         return self.e._settings({"repo": repo, "repo_created": 0})
@@ -244,6 +261,16 @@ class TeamRunner:
         out is left out, with why, in self.dropped.
         """
         use_opencode = (not read_only and provider in usage.LOCAL_TIERS and self.e.opencode_runtime is not None)
+        quota_prior = self._quota_prior(job, role, piece_id)
+        if quota_prior is not None:
+            provider = "local"
+            resolved = resolved or self.e.cfg.engine_for(agent, provider)
+            if quota_prior["provider"] == "local" and resolved is not None:
+                resolved = type(resolved)(resolved.runtime, resolved.provider, quota_prior["model"], resolved.endpoint)
+            use_opencode = not read_only and self.e.opencode_runtime is not None
+            prompt += ("\n\nThe frontier subscription reached its usage limit. Continue this same "
+                       "assignment from the files already present. Inspect unfinished work and finish it; "
+                       "do not repeat completed pieces or reviews.")
         attempt_id = name = None
         self.prepared, self.dropped = {}, {}
         try:
@@ -252,10 +279,19 @@ class TeamRunner:
                      self.e.opencode_runtime.model if use_opencode else launch.launched_model(provider))
             attempt_id = self.store.new_attempt(job["id"], branch, str(workdir), provider,
                                                 runtime="opencode" if use_opencode else "openhands", model=model,
-                                                piece_id=piece_id, role=role, agent=agent)
+                                                piece_id=piece_id, role=role, agent=agent,
+                                                continuation_of=quota_prior["id"] if quota_prior else 0)
             name = isolation.new_direct_name()
             self.store.update_attempt(attempt_id, container=name)  # before Docker can run it
-            _, sha = recovery.prepare(workdir, clone, branch, token=self.e.token, source=source)
+            if quota_prior is not None:
+                candidate = recovery.import_candidate(quota_prior["workspace"], workdir, clone, branch,
+                                                      token=self.e.token,
+                                                      starting_sha=quota_prior["starting_sha"])
+                if candidate is None:
+                    raise RuntimeError("quota handoff workspace is missing")
+                sha = quota_prior["starting_sha"]
+            else:
+                _, sha = recovery.prepare(workdir, clone, branch, token=self.e.token, source=source)
             self.store.update_attempt(attempt_id, starting_sha=sha)
             for repo, repo_source in extra_repos:
                 try:
@@ -268,7 +304,7 @@ class TeamRunner:
                     # git's own message says why (not found, no access); the exception text alone does not.
                     said = getattr(exc, "stderr", None) or ""
                     self.dropped[repo] = self.e._clean(f"{exc} {said}".strip(), 300)
-            for file_name, text in (files or {}).items():
+            for file_name, text in (() if quota_prior else (files or {}).items()):
                 (Path(workdir) / file_name).write_text(text)
             # Team workers are one turn each: never resumed, so no Claude session is kept.
             worker = self.e.spawn(attempt_id, workdir, name, prompt, provider, resolved, settings,
@@ -283,6 +319,13 @@ class TeamRunner:
             return None, self.e.abort_spawn(attempt_id, name, exc, use_opencode=use_opencode)
         if not use_opencode:
             self.e.record_worker(attempt_id, worker)
+        if quota_prior is not None:
+            self.store.update_attempt(quota_prior["id"], status="continued",
+                                      detail=f"continued on local model {model}")
+            self.store.add_events(job["id"], [{"id": f"quota-switch-{attempt_id}", "timestamp": now(),
+                                                "type": SAY_TYPE,
+                                                "text": f"Frontier usage exhausted; {role} continues on local model {model}."}],
+                                  piece_id=piece_id, role=role)
         return attempt_id, ""
 
     def _say(self, job, text, attempt_id):
@@ -294,19 +337,25 @@ class TeamRunner:
     def _advance_lead(self, job, team, settings):
         attempt = self._live(job, "lead")
         if attempt is not None:
+            if self._resume_interrupted(job, attempt):
+                return
             status = self._worker_status(attempt)
             if not status:
                 return
-            self.e.finish_worker(job, attempt, status)
+            switched = self.e.finish_worker(job, attempt, status, fallback_agent=team["lead"])
+            if switched:
+                self.store.set_state(job["id"], "leading", "frontier usage exhausted; continuing lead locally")
+                return
             try:
                 return self._lead_finished(self.store.thread(job["id"]), team, settings, attempt, status)
             except Exception as exc:
                 # The lead's file is already read and its run finished: only a rerun recovers the batch.
                 self.store.add_checkpoint(job["id"], f"lead-batch-lost: {self.e._clean(exc, 300)}")
                 raise
-        if self._live(job, "final-review") or not self.store.checkpoints(job["id"]):
+        if (self._live(job, "final-review") or self._quota_prior(job, "final-review")
+                or (not self.store.checkpoints(job["id"]) and not self._quota_prior(job, "lead"))):
             return
-        if job["lead_runs"] >= self.e.cfg.limit("lead_runs"):
+        if job["lead_runs"] >= self.e.cfg.limit("lead_runs") and not self._quota_prior(job, "lead"):
             return self._needs_you(job, f"the lead ran {job['lead_runs']} times without a piece merging")
         self._start_lead(job, team, settings)
 
@@ -314,7 +363,8 @@ class TeamRunner:
         if self._parked:
             return
         contact = self.e.cfg.contact(team["lead"])
-        provider, why = self.e.capacity.decide(contact)
+        provider, why = (("local", "") if self._quota_prior(job, "lead")
+                         else self.e.capacity.decide(contact))
         if provider is None:
             if job["reason"] != f"waiting for the lead: {why}":
                 self.store.set_state(job["id"], job["state"], f"waiting for the lead: {why}")
@@ -339,8 +389,12 @@ class TeamRunner:
         prompt = team_prompts.lead_prompt(main_repo=main, other_repos=repos[1:] + readable)
         messages = [m["text"] for m in self.store.messages(job["id"])]
         builders = team_rules.builder_order(team, settings_doc)
-        n = job["lead_runs"] + 1
-        checkpoints = self.store.take_checkpoints(job["id"])
+        resuming = self._quota_prior(job, "lead") is not None
+        n = job["lead_runs"] if resuming else job["lead_runs"] + 1
+        workdir = self.e.workspace_root / f"{job['id']}-lead{n}"
+        if resuming:
+            workdir = self.e.workspace_root / f"{job['id']}-lead{n}-local-{len(self._attempts(job, 'lead')) + 1}"
+        checkpoints = [] if resuming else self.store.take_checkpoints(job["id"])
         try:
             state = lead.lead_state(
                 request=job["instruction"], messages=messages, repos=repos, builders=builders,
@@ -354,15 +408,21 @@ class TeamRunner:
             self.store.set_state(job["id"], "leading", "", lead_runs=n)
             attempt_id, problem = self._start(
                 job, role="lead", agent=team["lead"], provider=provider,
-                workdir=self.e.workspace_root / f"{job['id']}-lead{n}", clone=clone,
+                workdir=workdir, clone=clone,
                 source=settings["integration_branch"], branch=f"team/{job['id']}-lead",
                 settings=self._budget(settings, provider), prompt=prompt,
                 read_only=True, writable=(lead.LEAD_FILE,), extra_repos=extra, optional=readable,
                 files={lead.STATE_FILE: json.dumps(state, indent=1)})
         except Exception:
+            if resuming:
+                self._needs_you(job, "local fallback lead could not start; retry after checking the local model")
+                return
             self._restore_lead(job, checkpoints, job["reason"])  # step() records why
             raise
         if attempt_id is None:
+            if resuming:
+                self._needs_you(job, f"local fallback lead could not start: {problem}")
+                return
             self._restore_lead(job, checkpoints, f"the lead could not start: {problem}")
             return
         if self.dropped:
@@ -490,7 +550,13 @@ class TeamRunner:
         if self._parked:
             return
         contact = self.e.cfg.contact(p["builder"])
-        provider, why = self.e.capacity.decide(contact) if contact else (None, f"no agent {p['builder']}")
+        if contact is None or contact.archived or "direct" not in contact.modes or p["builder"] not in team["builders"]:
+            if p["note"] != BUILDER_GONE:
+                self.store.update_piece(job["id"], p["id"], note=BUILDER_GONE)
+                self._wake(job, f"builder-removed:{p['builder']}:{p['id']}")
+            return
+        provider, why = (("local", "") if self._quota_prior(job, "builder", p["id"])
+                         else self.e.capacity.decide(contact))
         if provider is None:
             if p["note"] != f"waiting: {why}":
                 self.store.update_piece(job["id"], p["id"], note=f"waiting: {why}")
@@ -524,10 +590,15 @@ class TeamRunner:
         attempt = self._live(job, "builder", p["id"])
         if attempt is None:
             return self._start_build(job, p, team)  # a restart before launch, or no capacity yet
+        if self._resume_interrupted(job, attempt):
+            return
         status = self._worker_status(attempt)
         if not status:
             return
-        self.e.finish_worker(job, attempt, status)
+        switched = self.e.finish_worker(job, attempt, status, fallback_agent=p["builder"])
+        if switched:
+            self.store.update_piece(job["id"], p["id"], note="frontier usage exhausted; continuing builder locally")
+            return
         if status != "FINISHED":
             return self._piece_failed(job, p, self._ended(job, attempt, status, "the builder"))
         settings = self._repo_settings(p["repo"])
@@ -573,7 +644,20 @@ class TeamRunner:
             return
         reviewer = team["piece_reviewer"]
         built_model = self._attempts(job, "builder", p["id"])[-1]["model"]
-        if p["failures"]:
+        quota_prior = self._quota_prior(job, "piece-review", p["id"])
+        if quota_prior is not None:
+            reviewer = quota_prior["agent"] or reviewer
+            provider = "local"
+            chosen = self.e.cfg.engine_for(reviewer, provider)
+            if chosen is not None and chosen.model == built_model:
+                swapped = team_rules.reviewer_engine(built_model, chosen.model,
+                                                     self.e.cfg.review_models,
+                                                     settings_doc.fleet.local_endpoint)
+                if swapped is None:
+                    return self._stuck(job, p, "no independent reviewer model is available")
+                chosen = swapped
+            note = f"continuing review on local model {chosen.model if chosen else 'local'}"
+        elif p["failures"]:
             previous = self._attempts(job, "piece-review", p["id"])[-1]
             replacement = team["final_reviewer"]
             provider = None
@@ -611,6 +695,8 @@ class TeamRunner:
                 # The owner sees the substitution on the piece until its next state change.
                 note = f"reviewed by {swapped.model} instead of {chosen.model}: same model as the builder"
                 provider, chosen = "local", swapped
+            elif chosen is not None and built_model == chosen.model:
+                return self._stuck(job, p, "no independent reviewer model is available")
         settings = self._repo_settings(p["repo"])
         n = len(self._attempts(job, "piece-review", p["id"])) + 1
         attempt_id, problem = self._start(
@@ -630,10 +716,16 @@ class TeamRunner:
         attempt = self._live(job, "piece-review", p["id"])
         if attempt is None:
             return self._start_review(job, p, team, settings_doc)
+        if self._resume_interrupted(job, attempt):
+            return
         status = self._worker_status(attempt)
         if not status:
             return
-        self.e.finish_worker(job, attempt, status)
+        switched = self.e.finish_worker(job, attempt, status,
+                                        fallback_agent=attempt["agent"] or team["piece_reviewer"])
+        if switched:
+            self.store.update_piece(job["id"], p["id"], note="frontier usage exhausted; continuing review locally")
+            return
         verdict, problem = (review.read_verdict(attempt["workspace"], "piece") if status == "FINISHED"
                             else (None, self._ended(job, attempt, status, "the reviewer")))
         if verdict is None:
@@ -756,11 +848,13 @@ class TeamRunner:
     def _start_final(self, job, team, settings_doc):
         if self._parked:
             return
-        if job["final_rounds"] >= self.e.cfg.limit("final_rounds"):
+        resuming = self._quota_prior(job, "final-review") is not None
+        if job["final_rounds"] >= self.e.cfg.limit("final_rounds") and not resuming:
             return self._needs_you(job, f"the final review found gaps {job['final_rounds']} times; "
                                         f"send a message or retry to continue")
         reviewer = team["final_reviewer"]
-        provider, why = self.e.capacity.decide(self.e.cfg.contact(reviewer))
+        provider, why = (("local", "") if self._quota_prior(job, "final-review")
+                         else self.e.capacity.decide(self.e.cfg.contact(reviewer)))
         if provider is None:
             self.store.add_checkpoint(job["id"], f"final-review-failed: the reviewer is unavailable ({why})")
             return
@@ -768,11 +862,14 @@ class TeamRunner:
         bases = json.loads(job["bases_json"] or "{}")
         ordered = {r: bases.get(r, "") for r in repos}  # the prompt takes the main repo from the first key
         settings = self._repo_settings(repos[0])
-        n = job["final_rounds"] + 1
+        n = job["final_rounds"] if resuming else job["final_rounds"] + 1
+        workdir = self.e.workspace_root / f"{job['id']}-final{n}"
+        if resuming:
+            workdir = self.e.workspace_root / f"{job['id']}-final{n}-local-{len(self._attempts(job, 'final-review')) + 1}"
         merged = [p for p in self.store.pieces(job["id"]) if p["state"] == "merged"]
         attempt_id, problem = self._start(
             job, role="final-review", agent=reviewer, provider=provider,
-            workdir=self.e.workspace_root / f"{job['id']}-final{n}", clone=self.e.git.clone_url(repos[0]),
+            workdir=workdir, clone=self.e.git.clone_url(repos[0]),
             source=settings["integration_branch"], branch=f"team/{job['id']}-final",
             settings=self._budget(settings, provider, "final_review_budget"), read_only=True,
             writable=(review.FINAL_FILE,),
@@ -781,6 +878,9 @@ class TeamRunner:
                                                     messages=[m["text"] for m in self.store.messages(job["id"])],
                                                     pieces=merged, bases=ordered))
         if attempt_id is None:
+            if resuming:
+                self._needs_you(job, f"local fallback final review could not start: {problem}")
+                return
             self.store.add_checkpoint(job["id"], f"final-review-failed: {problem}")
             return
         self.store.set_state(job["id"], "final-review", "", final_rounds=n)
@@ -788,11 +888,19 @@ class TeamRunner:
     def _advance_final(self, job, team, settings_doc):
         attempt = self._live(job, "final-review")
         if attempt is None:
+            if self._quota_prior(job, "final-review"):
+                return self._start_final(job, team, settings_doc)
+            return
+        if self._resume_interrupted(job, attempt):
             return
         status = self._worker_status(attempt)
         if not status:
             return
-        self.e.finish_worker(job, attempt, status)
+        switched = self.e.finish_worker(job, attempt, status, fallback_agent=team["final_reviewer"])
+        if switched:
+            self.store.set_state(job["id"], "final-review",
+                                 "frontier usage exhausted; continuing final review locally")
+            return
         verdict, problem = (review.read_verdict(attempt["workspace"], "final") if status == "FINISHED"
                             else (None, self._ended(job, attempt, status, "the final reviewer")))
         if verdict is None:

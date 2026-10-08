@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   finished_at TEXT, bead_seq INTEGER NOT NULL DEFAULT 0,
   series INTEGER NOT NULL DEFAULT 0,
   piece_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
-  event_seq INTEGER NOT NULL DEFAULT 0);
+  event_seq INTEGER NOT NULL DEFAULT 0, continuation_of INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, text TEXT NOT NULL,
   created_at TEXT NOT NULL, attempt_id INTEGER);
@@ -130,7 +130,8 @@ MIGRATIONS = {
                  # Team jobs: the piece and role (lead, builder, reviewer) the attempt works for.
                  "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''",
                  # The newest event seq when the attempt was created: its own events come after it.
-                 "event_seq": "INTEGER NOT NULL DEFAULT 0"},
+                 "event_seq": "INTEGER NOT NULL DEFAULT 0",
+                 "continuation_of": "INTEGER NOT NULL DEFAULT 0"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''"},
     # The planner's tier for the bead: 'local-small', or '' for the thread's own agent.
@@ -393,6 +394,19 @@ class Store:
         """Every attempt of the thread, oldest first."""
         return self._rows("SELECT * FROM attempts WHERE thread_id = ? ORDER BY id", (thread_id,))
 
+    def continuation_source(self, thread_id, series, bead_seq=0, role="", piece_id=""):
+        """Newest unfinished quota lineage; a launched successor supersedes older markers."""
+        rows = self._rows("SELECT * FROM attempts WHERE thread_id = ? AND series = ? AND bead_seq = ?"
+                          " AND role = ? AND piece_id = ? ORDER BY id DESC",
+                          (thread_id, series, bead_seq, role, piece_id))
+        for attempt in rows:
+            if attempt["status"] in {"quota-switch", "quota-resume"}:
+                return attempt
+            if attempt["status"] == "launch-failed" and attempt["continuation_of"]:
+                continue
+            return None
+        return None
+
     def live_attempts(self, thread_id):
         return self._rows("SELECT * FROM attempts WHERE thread_id = ? AND finished_at IS NULL ORDER BY id",
                           (thread_id,))
@@ -561,14 +575,14 @@ class Store:
                        (repo, 1 if created else 0, now(), v, thread_id))
 
     def new_attempt(self, thread_id, branch, workspace, provider, bead_seq=0, runtime="openhands", model="",
-                    piece_id="", role="", agent=""):
+                    piece_id="", role="", agent="", continuation_of=0):
         with closing(self._connect()) as db, db:
             cur = db.execute("INSERT INTO attempts (thread_id, branch, workspace, provider, created_at,"
-                             " bead_seq, series, runtime, model, piece_id, role, agent, event_seq)"
+                             " bead_seq, series, runtime, model, piece_id, role, agent, event_seq, continuation_of)"
                              " SELECT ?, ?, ?, ?, ?, ?, followups, ?, ?, ?, ?, ?,"
-                             " (SELECT COALESCE(MAX(seq), 0) FROM events) FROM threads WHERE id = ?",
+                             " (SELECT COALESCE(MAX(seq), 0) FROM events), ? FROM threads WHERE id = ?",
                              (thread_id, branch, workspace, provider, now(), bead_seq, runtime, model,
-                              piece_id, role, agent, thread_id))
+                              piece_id, role, agent, continuation_of, thread_id))
             if cur.rowcount != 1:
                 raise KeyError(thread_id)
             return cur.lastrowid

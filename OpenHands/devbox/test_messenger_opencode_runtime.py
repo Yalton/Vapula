@@ -171,6 +171,97 @@ class OpenCodeRecoveryTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("FLEET_TEST_OPENCODE_IMAGE") and os.environ.get("FLEET_TEST_OLLAMA_URL"),
                      "requires a built worker image and local model endpoint")
 class OpenCodeRuntimeTests(unittest.TestCase):
+    def test_api_quota_checkpoint_restarts_with_real_local_worker(self):
+        from fleet.settings import ResolvedEngine
+        from fleet.isolation import Worker
+
+        class AutoConfig(Config):
+            def engine_for(self, agent, provider):
+                return (ResolvedEngine("opencode", "local", os.environ["FLEET_TEST_OLLAMA_MODEL"],
+                                       os.environ["FLEET_TEST_OLLAMA_URL"])
+                        if provider == "local" else ResolvedEngine("claude-code", "claude", "opus"))
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo = root / "repo"
+            repo.mkdir()
+            env = dict(os.environ, GIT_AUTHOR_NAME="Fleet", GIT_AUTHOR_EMAIL="fleet@example.invalid",
+                       GIT_COMMITTER_NAME="Fleet", GIT_COMMITTER_EMAIL="fleet@example.invalid")
+            for args in (("init", "-q", "-b", "integration"), ("add", "-A"),
+                         ("commit", "-q", "--allow-empty", "-m", "initial")):
+                subprocess.run(["git", "-C", str(repo), *args], check=True, env=env,
+                               capture_output=True, text=True)
+            store = Store(root / "messenger.db")
+            cfg = AutoConfig((Contact("auto", "Nova", "frontier", None, ("direct",),
+                                      local_fallback=True),), ("lab/repo",), config.hash_password("pw"), 1)
+            git = MagicMock()
+            git.settings.return_value = {"integration_branch": "integration", "verify_command": "true",
+                                         "broker_budget": 1000, "broker_deadline_seconds": 60}
+            git.clone_url.return_value = str(repo)
+            cap = MagicMock()
+            cap.decide.return_value = ("claude", "")
+            wake = threading.Event()
+            eng = engine.Engine(store, cfg, git, cap, workspace_root=root / "work", token="test",
+                                wake=wake, beads=False)
+            app = server.App(cfg, store, eng, wake=wake, ui_dir=None)
+            status, headers, _ = app.handle("POST", "/login", {"Content-Type": "application/json"},
+                                            json.dumps({"password": "pw"}).encode())
+            self.assertEqual(status, 200)
+            cookie = headers["Set-Cookie"].split(";")[0]
+            status, _, payload = app.handle("POST", "/api/contacts/auto/threads",
+                                            {"Content-Type": "application/json", "Cookie": cookie},
+                                            json.dumps({"repo": "lab/repo",
+                                                        "instruction": "Finish calc.py so add(a, b) returns a + b."}).encode())
+            self.assertEqual(status, 201)
+            tid = json.loads(payload)["id"]
+            fake = Worker("fleet-direct-frontierfixture", "http://unused", "key", "conversation")
+            with patch("fleet.launch.start", return_value=(fake, "")), \
+                 patch("fleet.isolation.new_direct_name", return_value=fake.container):
+                eng.step(store.thread(tid))
+            first = store.current_attempt(tid)
+            Path(first["workspace"], "calc.py").write_text("def add(a, b):\n    return a\n")
+            store.add_events(tid, [{"id": "real-local-quota", "type": "error",
+                                    "error": "You've hit your usage limit"}])
+            cap.decide.return_value = ("local", "both providers full")
+            with patch.object(eng, "worker_status", return_value="ERROR"), \
+                 patch("fleet.launch.stop_and_revoke"), \
+                 patch("messenger.worker_events.fetch_events", return_value=[]):
+                eng.step(store.thread(tid))
+            self.assertEqual(store.attempt(first["id"])["status"], "quota-switch")
+
+            runtime = OpenCodeRuntime(store, wake=wake, model=os.environ["FLEET_TEST_OLLAMA_MODEL"],
+                                      base_url=os.environ["FLEET_TEST_OLLAMA_URL"],
+                                      image=os.environ["FLEET_TEST_OPENCODE_IMAGE"], network="bridge")
+            try:
+                resumed = engine.Engine(store, cfg, git, cap, workspace_root=root / "work", token="test",
+                                        wake=wake, beads=False, opencode_runtime=runtime)
+                resumed.recover()
+                resumed.step(store.thread(tid))
+                successor = store.current_attempt(tid)
+                self.assertEqual((successor["provider"], successor["continuation_of"]),
+                                 ("local", first["id"]))
+                deadline = time.monotonic() + 120
+                while time.monotonic() < deadline and not runtime.status(successor):
+                    time.sleep(0.2)
+                self.assertEqual(runtime.status(successor), "FINISHED")
+                self.assertIn("a + b", Path(successor["workspace"], "calc.py").read_text())
+                # The controller host for this isolated test has Docker but no service sudo rule.
+                # Give its temporary checkout back to the test UID before controller settlement.
+                subprocess.run(["docker", "run", "--rm", "--user", "0:0", "--mount",
+                                f"type=bind,src={successor['workspace']},dst=/w", "--entrypoint", "chown",
+                                os.environ["FLEET_TEST_OPENCODE_IMAGE"], "-R",
+                                f"{os.getuid()}:{os.getgid()}", "/w"], check=True,
+                               capture_output=True, text=True)
+                resumed.step(store.thread(tid))
+                self.assertEqual(store.thread(tid)["state"], "publishing")
+                self.assertTrue(any("local model" in r["event"].get("text", "")
+                                    for r in store.events(tid)))
+            finally:
+                latest = store.current_attempt(tid)
+                if latest and isolation.container_state(latest["container"]):
+                    runtime.stop(latest)
+                runtime.close()
+
     def test_real_worker_events_are_durable_after_stop(self):
         with tempfile.TemporaryDirectory() as temp:
             workspace = Path(temp) / "workspace"

@@ -6,11 +6,8 @@ import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 import { stateLabel } from "./TeamJobs";
 import { shortDuration, when } from "./time";
 
-/** Piece box, lead and final review widths, their heights, and the gaps between columns and rows.
- * Arrows run through the gaps: up and down in a column gap, across in a row gap. */
-const W = 168, END_W = 148, H = 100, END_H = 64, GX = 48, GY = 20;
-/** Center the lead and final review in the usual 320px strip, even when the full graph scrolls. */
-const VIEW_H = 304;
+/** Roomy cards and lanes for the graph's dedicated view. */
+const W = 260, END_W = 176, H = 128, END_H = 72, GX = 64, GY = 28;
 /** How often "reviewing · 4m" moves on between thread updates. */
 const TICK_MS = 30_000;
 /** Corner radius of an arrow that turns to go around boxes. */
@@ -93,10 +90,12 @@ export function PieceGraph({ pieces, reviews, team, jobState, agent, selected, o
   const gx = Math.max(GX, crowded), gy = Math.max(GY, crowded);
   const rows = Math.max(1, layout.rows);
   // Every row has a gap above it and the last one a gap below: the lanes arrows cross columns in.
-  const rowY = (r: number) => gy + r * (H + gy), height = rowY(rows);
+  const contentHeight = gy + rows * (H + gy);
+  const topInset = Math.max(0, (520 - contentHeight) / 2);
+  const rowY = (r: number) => topInset + gy + r * (H + gy), height = contentHeight + 2 * topInset;
   const lanes = Array.from({ length: rows + 1 }, (_, k) => rowY(k) - gy / 2);
   const pieceX = (c: number) => END_W + gx + c * (W + gx);
-  const finalX = pieceX(layout.columns), endY = Math.min(height, VIEW_H) / 2 - END_H / 2;
+  const finalX = pieceX(layout.columns), endY = height / 2 - END_H / 2;
   const width = finalX + END_W;
   const name = (id: string) => agentIdentity(agent(id)).name;
 
@@ -203,8 +202,8 @@ export function PieceGraph({ pieces, reviews, team, jobState, agent, selected, o
   const box = "piece-box absolute rounded-lg border-[1.5px] transition-opacity";
 
   return (
-    <div className="max-h-[min(20rem,40vh)] shrink-0 overflow-auto border-b border-white/8 px-4 py-2" role="group" aria-label="Pieces">
-      <div className="relative" style={{ width, height }}>
+    <div className="min-h-0 flex-1 overflow-auto border-b border-white/8 p-6" role="group" aria-label="Pieces" data-testid="task-map">
+      <div className="flex min-h-full min-w-full"><div className="relative m-auto shrink-0" style={{ width, height }}>
         <svg width={width} height={height} className="absolute inset-0" aria-hidden="true">
           <defs>
             <marker id={arrow} viewBox="0 0 8 8" refX="8" refY="4" markerWidth="7" markerHeight="7" orient="auto">
@@ -251,8 +250,8 @@ export function PieceGraph({ pieces, reviews, team, jobState, agent, selected, o
                    className="absolute inset-0 flex cursor-pointer flex-col rounded-lg px-2.5 py-1.5"
                    onFocus={() => setFocus(p.id)} onBlur={() => setFocus(null)}
                    onClick={choose} onKeyDown={(e) => press(e, choose)}>
-                <div className="h-9 shrink-0">
-                  <div className="piece-title line-clamp-2 text-[13px] font-medium leading-[18px]" title={p.title}>{p.title}</div>
+                <div className="h-[3.5rem] shrink-0">
+                  <div className="piece-title line-clamp-3 text-sm font-medium leading-[18px]" title={p.title}>{p.title}</div>
                 </div>
                 <div className="mt-1 flex min-w-0 items-center gap-1.5 text-[11px] leading-4">
                   {who.agent ? <>
@@ -283,7 +282,7 @@ export function PieceGraph({ pieces, reviews, team, jobState, agent, selected, o
             <div className="piece-meta text-[11px] leading-4">{fin}</div>
           </div>
         </div>
-      </div>
+      </div></div>
     </div>
   );
 }

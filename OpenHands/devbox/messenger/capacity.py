@@ -8,6 +8,7 @@ Frontier contact takes whichever provider has room. Usage polling is slow
 from __future__ import annotations
 
 import time
+import math
 
 from fleet import broker_client, usage
 
@@ -27,14 +28,26 @@ class Capacity:
             return self._cached, self._error
         try:
             providers = self._status()
-            self._cached = {name: (providers.get(name) or {}).get("window")
-                            if (providers.get(name) or {}).get("state") == "ok" else None
-                            for name in usage.PROVIDERS}
+            self._cached = {}
+            for name in usage.PROVIDERS:
+                report = providers.get(name) or {}
+                window = report.get("window") if report.get("state") == "ok" else None
+                self._cached[name] = window if self._measured(window) else None
             self._error = ""
         except (broker_client.BrokerUnavailable, RuntimeError) as exc:
             self._cached, self._error = {name: None for name in usage.PROVIDERS}, f"broker unavailable ({exc})"
         self._at = self._clock()
         return self._cached, self._error
+
+    def refresh(self):
+        """Force the next decision to poll after a genuine provider-capacity refusal."""
+        self._at = None
+
+    @staticmethod
+    def _measured(window):
+        return isinstance(window, dict) and all(
+            isinstance(window.get(key), (int, float)) and not isinstance(window.get(key), bool)
+            and math.isfinite(window[key]) for key in ("five_hour", "seven_day"))
 
     def decide(self, contact):
         if contact.tier in usage.LOCAL_TIERS:
@@ -52,7 +65,11 @@ class Capacity:
             return None, (f"{contact.provider} at 5h {window['five_hour']:.0f}% / "
                           f"7d {window['seven_day']:.0f}% (gate {gate:.0f}%)")
         chosen = usage.choose_provider(used, threshold=gate)
-        return (chosen, "") if chosen else (None, "no frontier provider under the usage gate")
+        if chosen:
+            return chosen, ""
+        if contact.local_fallback and all(self._measured(used.get(name)) for name in usage.PROVIDERS):
+            return "local", "both frontier providers are above the usage gate; using local fallback"
+        return None, "no frontier provider under the usage gate (usage unknown for at least one provider)"
 
 
 LIVE_FIELDS = ("provider", "input_tokens", "output_tokens", "requests", "denied", "budget", "active")
