@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 class BeadsMirror:
-    def __init__(self, db_dir, bd_bin="bd", timeout=60):
+    def __init__(self, db_dir, bd_bin="bd", timeout=5):
         self.db_dir, self.bd_bin, self.timeout = Path(db_dir), bd_bin, timeout
 
     def _run(self, *args, _cwd=None):
@@ -48,12 +48,24 @@ class BeadsMirror:
         # recording the plan. Follow-up series reuse the same parent.
         # bd 1.2 does not support list --external-ref. Fetch all, then require
         # an exact match so similarly named threads never share an epic.
-        matches = json.loads(self._run("list", "--all", "--limit", "0", "--json") or "[]")
+        matches = self._issues()
         for issue in matches:
             if issue.get("external_ref") == ref and issue.get("issue_type") == "epic":
                 return issue["id"]
         return self._created(self._run("create", title[:120], "-t", "epic", "--external-ref",
                                        ref, "--json"))
+
+    def _issues(self):
+        return json.loads(self._run("list", "--all", "--limit", "0", "--json") or "[]")
+
+    def _by_ref(self, ref):
+        return next((issue["id"] for issue in self._issues() if issue.get("external_ref") == ref), None)
+
+    def create_epic(self, title, description, parent_id, thread_id, epic_id):
+        ref = f"messenger-{thread_id}-{epic_id}"
+        found = self._by_ref(ref)
+        return found or self._created(self._run("create", title[:120], "-t", "epic", "-d", description,
+                                          "--parent", parent_id, "--external-ref", ref, "--json"))
 
     def create_child(self, title, description, parent_id, after_id):
         new = self._created(self._run("create", title[:120], "-d", description, "--parent", parent_id,
@@ -62,12 +74,28 @@ class BeadsMirror:
             self._run("dep", "add", new, after_id)
         return new
 
-    def create_piece(self, title, description, parent_id, depends_on_ids):
+    def create_piece(self, title, description, parent_id, depends_on_ids, external_ref=None):
         """A child bead for one team piece, blocked by the beads of the pieces it waits for."""
-        bead = self.create_child(title, description, parent_id, None)
+        bead = self._by_ref(external_ref) if external_ref else None
+        if bead is None:
+            if external_ref:
+                bead = self._created(self._run("create", title[:120], "-d", description, "--parent", parent_id,
+                                               "--external-ref", external_ref, "--json"))
+            else:
+                bead = self.create_child(title, description, parent_id, None)
         for other in depends_on_ids:
-            self._run("dep", "add", bead, other)
+            if bead != other:
+                try:
+                    self._run("dep", "add", bead, other)
+                except RuntimeError:
+                    existing = json.loads(self._run("dep", "list", bead, "--json") or "[]")
+                    if not any(item.get("id") == other for item in existing):
+                        raise
         return bead
 
     def close(self, bead_id, reason):
+        data = json.loads(self._run("show", bead_id, "--json") or "[]")
+        issue = data[0] if isinstance(data, list) and data else data
+        if isinstance(issue, dict) and issue.get("status") == "closed":
+            return
         self._run("close", bead_id, "--reason", reason[:300])

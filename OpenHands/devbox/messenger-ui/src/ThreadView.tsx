@@ -217,8 +217,9 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   const [disconnected, setDisconnected] = useState(false);
   // A team job's piece the timeline is narrowed to.
   const [piece, setPiece] = useState<string | null>(null);
+  const [epic, setEpic] = useState<string | null>(null);
   const [teamView, setTeamView] = useState<"map" | "chat">("map");
-  useEffect(() => setTeamView("map"), [threadId]);
+  useEffect(() => { setTeamView("map"); setEpic(null); setPiece(null); }, [threadId]);
   // Esc shows the whole job again, unless a dialog (Change team) has the key.
   useEffect(() => {
     if (piece === null) return;
@@ -345,6 +346,17 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   const identity = agentIdentity(agent);
   const contactOf = (id: string) => contactFor(contacts, id);
   const showMap = thread.kind === "team" && Boolean(thread.team) && teamView === "map";
+  const epics = [...(thread.epics ?? [])].sort((a, b) => a.ordinal - b.ordinal);
+  const selectedEpic = epics.find((item) => item.epic_id === epic)
+    ?? epics.find((item) => item.state === "active") ?? epics.find((item) => item.state === "pending")
+    ?? epics.at(-1) ?? null;
+  const epicPieces = (thread.pieces ?? []).filter((item) => item.epic_id === selectedEpic?.epic_id);
+  const selectedEpicReview = thread.reviews?.filter((r) => r.kind === "epic" && r.piece_id === selectedEpic?.epic_id).at(-1);
+  const scopedPieceIds = new Set(epicPieces.map((item) => item.id));
+  const epicGraphReviews = (thread.reviews ?? []).filter((r) => r.kind === "piece" && scopedPieceIds.has(r.piece_id));
+  if (selectedEpicReview && (selectedEpicReview.verdict !== "approve" || selectedEpic?.approved))
+    epicGraphReviews.push({ ...selectedEpicReview, kind: "final" });
+  const wholeReview = (thread.reviews ?? []).filter((r) => r.kind === "final").at(-1);
   return (
     <main className="flex h-full min-h-0 flex-col bg-[#0c1221]">
       <header className="flex min-h-20 items-center gap-3 border-b border-white/8 bg-[#111827] px-5">
@@ -362,11 +374,15 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
             {!Number.isNaN(when(thread.created_at)) && <span data-testid="thread-started" title={fullTime(when(thread.created_at))}> · started {clockTime(when(thread.created_at))}</span>}</div>
           {thread.kind === "team" && thread.team && <TeamChips thread={thread} team={thread.team} name={(id) => agentIdentity(contactOf(id)).name} />}
         </div>
-        {thread.kind === "team" && <ChangeTeam thread={thread} contacts={contacts} onAuthLost={onAuthLost}
+        {thread.kind === "team" && !["merged", "failed", "stopping", "stopped"].includes(thread.state) && <ChangeTeam thread={thread} contacts={contacts} onAuthLost={onAuthLost}
           onSaved={(saved) => setThread((prev) => ({ ...prev, ...saved }))} />}
         {thread.pr_url && <a className="inline-flex items-center gap-1 rounded-xl border border-white/10 px-3 py-2 text-xs text-violet-200 hover:bg-white/5" href={thread.pr_url} target="_blank" rel="noreferrer">PR #{thread.pr_number}<ExternalLink size={13} /></a>}
-        {(thread.state === "stalled" || thread.state === "stopped" || thread.state === "needs-you") && <button onClick={retry} disabled={retrying} aria-label="Retry" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{retrying ? "Retrying…" : "Retry"}</span></button>}
+        {(thread.state === "stalled" || (thread.kind === "direct" && thread.state === "stopped") || thread.state === "needs-you") && <button onClick={retry} disabled={retrying} aria-label="Retry" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{retrying ? "Retrying…" : "Retry"}</span></button>}
         {thread.kind === "direct" && !["merged", "stalled", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null} aria-label="Stop chat" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50"><Square size={13} />Stop</button>}
+        {thread.kind === "team" && !["merged", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null}
+          aria-label={thread.state === "stopping" ? "Retry Stop job" : "Stop job"}
+          title="Stop all team workers and close unfinished pull requests; merged work stays merged"
+          className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50"><Square size={13} />{thread.state === "stopping" ? "Retry Stop" : "Stop"}</button>}
         {thread.kind === "direct" && ["merged", "stalled", "failed", "stopped"].includes(thread.state) && <button onClick={deleteChat} disabled={chatAction !== null} aria-label="Delete chat" className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300/20 px-3 py-2 text-xs text-rose-200 hover:bg-rose-300/10 disabled:opacity-50"><Trash2 size={14} />Delete</button>}
       </header>
       {thread.live_usage && LIVE_STATES.includes(thread.state) && <LiveUsageBar usage={thread.live_usage} />}
@@ -384,7 +400,52 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
           className="ml-auto min-w-0 truncate rounded-lg border border-violet-300/25 px-3 py-1.5 text-sm text-violet-100 hover:bg-white/5">
           View {thread.pieces?.find((p) => p.id === piece)?.title ?? "piece"} activity</button>}
       </div>}
-      {showMap && thread.team ? <PieceGraph pieces={thread.pieces ?? []} reviews={thread.reviews ?? []}
+      {showMap && thread.team ? thread.epic_mode ? <div className="min-h-0 flex-1 overflow-auto border-b border-white/8 p-5" data-testid="task-map">
+        <section aria-label="Epic sequence" className="mx-auto max-w-6xl">
+          <div className="mb-4 flex items-end justify-between gap-3">
+            <div><h2 className="text-sm font-semibold text-white">Epic sequence</h2>
+              <p className="mt-1 text-xs text-slate-400">Select an epic to inspect its existing task graph and activity.</p></div>
+            <span className="text-xs text-slate-400">{epics.length} {epics.length === 1 ? "epic" : "epics"}</span>
+          </div>
+          {epics.length ? <ol className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {epics.map((item, index) => {
+              const review = thread.reviews?.filter((r) => r.kind === "epic" && r.piece_id === item.epic_id).at(-1);
+              const status = item.approved ? "accepted" : review?.verdict === "approve" ? "review stale" : item.state;
+              return <li key={item.epic_id}>
+                <button type="button" aria-pressed={selectedEpic?.epic_id === item.epic_id}
+                  onClick={() => { setEpic(item.epic_id); setPiece(null); }}
+                  className={`h-full w-full rounded-xl border p-4 text-left transition ${selectedEpic?.epic_id === item.epic_id ? "border-violet-300/50 bg-violet-300/10" : "border-white/10 bg-[#111827] hover:border-white/20"}`}>
+                  <span className="flex items-center justify-between gap-3">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-violet-200">Step {index + 1}</span>
+                    <span className="rounded-full border border-white/10 px-2 py-0.5 text-xs text-slate-300">{stateLabel(status || "pending")}</span>
+                  </span>
+                  <span className="mt-2 block text-sm font-semibold text-white">{item.title}</span>
+                  <span className="mt-1 block line-clamp-3 text-xs leading-5 text-slate-400">{item.description}</span>
+                </button>
+              </li>;
+            })}
+          </ol> : <p className="rounded-xl border border-white/10 bg-[#111827] p-5 text-sm text-slate-400" role="status">The lead is preparing the epic sequence…</p>}
+          {epics.length > 0 && epics.every((item) => item.state === "merged") && <div className="mt-5 rounded-xl border border-white/10 bg-[#111827] p-4" role="status">
+            <p className="text-sm font-semibold text-white">Whole-job final review</p>
+            <p className="mt-1 text-xs text-slate-300">{thread.state === "final-review" ? "Review running" :
+              wholeReview?.verdict === "approve" && thread.final_approved ? "Approved" :
+              wholeReview?.verdict === "gaps" ? `Gaps: ${wholeReview.notes.join("; ")}` :
+              wholeReview?.verdict === "approve" ? "Approval needs a fresh review" : "Waiting for review"}</p>
+          </div>}
+          {selectedEpic && <section className="mt-5 overflow-hidden rounded-xl border border-white/10 bg-[#111827]" aria-label={`Selected epic: ${selectedEpic.title}`}>
+            <div className="border-b border-white/8 p-4">
+              <div className="flex flex-wrap items-start justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-wider text-violet-200">Step {epics.indexOf(selectedEpic) + 1} · selected epic</p>
+                <h3 className="mt-1 text-base font-semibold text-white">{selectedEpic.title}</h3></div>
+                <span className="rounded-full border border-white/10 px-2.5 py-1 text-xs text-slate-300">{stateLabel(selectedEpic.state || "pending")}</span></div>
+              {selectedEpic.description && <p className="mt-3 whitespace-pre-wrap text-sm leading-6 text-slate-300">{selectedEpic.description}</p>}
+              {selectedEpic.acceptance && <p className="mt-3 text-xs leading-5 text-slate-400"><strong className="font-medium text-slate-300">Acceptance:</strong> {selectedEpic.acceptance}</p>}
+            </div>
+            <PieceGraph pieces={epicPieces} reviews={epicGraphReviews}
+              team={thread.team} jobState={selectedEpic.state === "active" && thread.state === "final-review"
+                ? "final-review" : selectedEpic.state} agent={contactOf} selected={piece} onSelect={setPiece} />
+          </section>}
+        </section>
+      </div> : <PieceGraph pieces={thread.pieces ?? []} reviews={thread.reviews ?? []}
         team={thread.team} jobState={thread.state} agent={contactOf} selected={piece} onSelect={setPiece} /> : <>
       {piece !== null && <div data-testid="piece-filter" role="status"
         className="flex items-center gap-3 border-b border-violet-300/15 bg-violet-300/8 px-5 py-1.5 text-xs text-violet-100">

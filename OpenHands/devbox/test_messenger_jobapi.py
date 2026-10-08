@@ -358,6 +358,33 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual(self.call("GET", f"/api/v1/jobs/{job['id']}", token=OTHER_TOKEN)[0], 404)
         self.assertNotIn("repos", self.submit()[1])  # a direct job's body is unchanged
 
+    def test_client_can_stop_only_its_own_team_job(self):
+        self.team_settings()
+        _, job, _ = self.submit_team(epic_mode=True, standing_team_id="docs")
+        self.assertEqual(self.call("POST", f"/api/v1/jobs/{job['id']}/stop", {}, token=OTHER_TOKEN)[0], 404)
+        self.engine.stop.side_effect = lambda tid: self.store.set_state(tid, "stopped", "Stopped by owner")
+        status, stopped, _ = self.call("POST", f"/api/v1/jobs/{job['id']}/stop", {})
+        self.assertEqual((status, stopped["state"], stopped["done"]), (200, "stopped", True))
+        self.engine.stop.assert_called_once_with(job["id"])
+
+    def test_standing_team_names_do_not_cross_owner_or_client_boundaries(self):
+        self.team_settings()
+        owner = self.store.create_team("yalt/lab", "private plan", SAMPLE["team"], ["yalt/lab"],
+                                       standing_team_id="main")
+        self.store.set_state(owner, "merged", "")
+        self.store.record_team_outcome(owner, "private owner summary")
+        local = {"lead": "local", "builders": ["local"], "piece_reviewer": "local",
+                 "final_reviewer": "local", "max_parallel": 1}
+        status, other, _ = self.submit_team(token=OTHER_TOKEN, team=local, standing_team_id="main")
+        self.assertEqual(status, 201)
+        self.assertEqual(json.loads(self.store.thread(other["id"])["context_json"]), [])
+        self.assertEqual(json.loads(self.store.standing_teams()[0]["team_json"]), SAMPLE["team"])
+        status, first, _ = self.submit_team(standing_team_id="main")
+        self.assertEqual(status, 201)
+        self.assertEqual(json.loads(self.store.thread(first["id"])["context_json"]), [])
+        self.assertEqual(len(self.store.standing_teams("ancilla")), 1)
+        self.assertEqual(len(self.store.standing_teams("other")), 1)
+
     def test_a_team_job_is_checked_and_scoped(self):
         self.team_settings()
         cases = [({"repos": ["elsewhere/x"]}, "repos"), ({"repos": []}, "repos"), ({"instruction": ""}, "instruction"),

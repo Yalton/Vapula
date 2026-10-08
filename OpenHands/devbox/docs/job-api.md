@@ -102,6 +102,15 @@ curl -sS -X POST http://devhost:8800/api/v1/jobs \
 
 Validation is the same as the owner's New task form. Scope checks run before the Gitea write check, so a client cannot use the API to probe repositories outside its scope.
 
+For a long-running team job, submit `kind: "team"` with `repos` (one to five writable `owner/name` repositories), `instruction`, and optionally `team`. Set `epic_mode: true` to have the lead plan ordered epics, assign pieces within the current epic, review each epic, and run a whole-job final review. `standing_team_id` is an optional lowercase workspace name (up to 32 characters); jobs with the same name reuse the saved roster and receive a bounded snapshot of successful earlier job summaries. Jobs without a name share no team context. Existing jobs keep their original workflow.
+
+```json
+{"kind":"team","instruction":"Build the reporting suite","repos":["yalt/service","yalt/docs"],
+ "epic_mode":true,"standing_team_id":"reporting","client_ref":"reporting-v1"}
+```
+
+The owner's New team job form starts with epic mode enabled and a `main` team workspace. The thread detail includes ordered epics, their state, scoped pieces, and reviews. The job API response includes the team and repositories; the browser thread route has the detailed graph.
+
 The response is `201 Created` with the job body (below). A repeated `client_ref` gets `200 OK` instead.
 
 When the client already has `max_open_jobs` jobs that are not done, the response is `429 Too Many Requests` with `Retry-After: 60` and nothing is created. Stalled jobs count as done, so they do not hold a slot. A stalled or merged job that gets a follow-up message is open again and counts toward the cap. However, the cap never refuses a follow-up message itself. Resending a `client_ref` the client already used still returns that job with 200, even at the cap. The `client_ref` lookup, the count, and the insert run in one database write transaction, so concurrent submissions cannot exceed the cap.
@@ -162,6 +171,10 @@ curl -sS -X POST http://devhost:8800/api/v1/jobs/d-3f2a9c1b7e04/messages \
 
 `text` must be 1-8000 characters.
 
+### POST /api/v1/jobs/{id}/stop
+
+Stops a job owned by this client. A team job first records a durable `stopping` state, quiesces workers, closes unmerged piece pull requests, and then becomes `stopped`. Repeating Stop is safe. If cleanup is temporarily unavailable, the route returns 503 while the controller retries it after restart. The response on success is the updated job body. The owner's thread view has the same Stop control.
+
 ## States
 
 `state` is the engine's own thread state:
@@ -178,7 +191,7 @@ curl -sS -X POST http://devhost:8800/api/v1/jobs/d-3f2a9c1b7e04/messages \
 | `stalled` | true | `stalled` | Stopped and needs help. `reason` says why. A message or a retry from the UI starts it again, so `done` goes back to false. |
 | `failed` | true | `failed` | Cannot run at all, for example because the contact no longer takes direct tasks or the repository was deleted |
 
-There is no cancelled state.
+Direct jobs and team jobs can enter `stopped` after Stop. Team jobs may temporarily show `stopping` while cleanup is retried; neither state accepts further work.
 
 ## Callbacks
 

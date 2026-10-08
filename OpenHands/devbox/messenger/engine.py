@@ -1276,10 +1276,16 @@ class Engine:
     def post_message(self, thread_id, text):
         """Store the owner's message; the engine thread delivers it.
 
-        Never takes Engine.lock, which a tick holds through clones and
-        verification. A running worker gets it on the next tick; any other
-        thread keeps it pending for its next attempt or follow-up.
+        Team changes take the lock to serialize with Stop. Direct messages keep
+        their existing nonblocking path while a worker tick holds the lock.
         """
+        row = self.store.thread(thread_id)
+        if row and row["kind"] == "team":
+            with self.lock:
+                return self._post_message_locked(thread_id, text)
+        return self._post_message_locked(thread_id, text)
+
+    def _post_message_locked(self, thread_id, text):
         thread = self.store.thread(thread_id)
         if thread is None or thread["kind"] not in ("direct", "team"):
             raise PermissionError("ticket threads are read-only; use the Gitea issue")
@@ -1296,7 +1302,16 @@ class Engine:
 
     def retry(self, thread_id):
         """Record a retry request on a stalled/stopped chat or a team job that needs you."""
+        row = self.store.thread(thread_id)
+        if row and row["kind"] == "team":
+            with self.lock:
+                return self._retry_locked(thread_id)
+        return self._retry_locked(thread_id)
+
+    def _retry_locked(self, thread_id):
         thread = self.store.thread(thread_id)
+        if thread and thread["kind"] == "team" and thread["state"] in TEAM_FINISHED:
+            raise ValueError("this team job has finished or is stopping")
         if thread and thread["kind"] == "team" and thread["state"] == "needs-you":
             self.store.add_checkpoint(thread_id, "retry")
             self._wake()
@@ -1304,11 +1319,20 @@ class Engine:
             self._wake()
 
     def stop(self, thread_id):
-        """End a direct chat's worker before making the chat terminal."""
+        """End a chat or team job without allowing another worker to start."""
         with self.lock:
             thread = self.store.thread(thread_id)
             if thread is None:
                 raise KeyError(thread_id)
+            if thread["kind"] == "team":
+                if thread["state"] == "stopped":
+                    return
+                if thread["state"] in FINAL:
+                    raise ValueError("this team job has already finished")
+                if thread["state"] != "stopping":
+                    self.store.set_state(thread_id, "stopping", "Stopping job and cleaning up workers")
+                self.team.stop_cleanup(self.store.thread(thread_id))
+                return
             if thread["kind"] != "direct":
                 raise ValueError("only direct chats can be stopped")
             if thread["state"] == "stopped":

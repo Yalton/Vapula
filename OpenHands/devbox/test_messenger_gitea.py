@@ -88,6 +88,14 @@ class GiteaTests(unittest.TestCase):
         self.assertEqual(got["number"], 7)
         self.assertEqual(req.call_count, 1)  # no POST
 
+    def test_find_pull_by_branch_includes_closed_and_later_pages(self):
+        first = [{"head": {"ref": "other"}} for _ in range(50)]
+        wanted = {"number": 9, "head": {"ref": "team/j-1-p1"}, "state": "open"}
+        with patch.object(self.client, "request", side_effect=[first, [wanted]]) as req:
+            self.assertEqual(self.client.pull_for_branch("o/r", "team/j-1-p1"), wanted)
+        self.assertIn("state=all", req.call_args_list[0].args[0])
+        self.assertIn("page=2", req.call_args_list[1].args[0])
+
     def test_check_state_uses_fail_closed_merge_gate(self):
         with patch.object(self.client, "request", return_value={"statuses": []}):
             self.assertEqual(self.client.check_state("o/r", "abc"), "none")
