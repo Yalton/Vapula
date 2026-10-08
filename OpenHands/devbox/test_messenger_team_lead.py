@@ -14,6 +14,18 @@ from team_fixture import SETTINGS, TEAM, TeamCase, piece
 
 
 class StartTests(TeamCase):
+    def test_lead_state_bounds_historical_merged_pieces(self):
+        self.store.add_pieces(self.job, [piece(f"p{i}") for i in range(200)] + [piece("pending")])
+        for i in range(200):
+            self.store.update_piece(self.job, f"p{i}", state="merged", pr_url=f"https://g/pulls/{i}")
+        self.tick()
+        state_file = Path(self.live("lead")["workspace"]) / lead.STATE_FILE
+        state = json.loads(state_file.read_text())
+        self.assertEqual(state["older_merged_by_repo"], {"o/r": 180})
+        self.assertEqual(len(state["pieces"]), 21)
+        self.assertEqual(state["pieces"][-1]["id"], "pending")
+        self.assertLess(state_file.stat().st_size, 15000)
+
     def test_resolved_repo_from_http_api_reaches_the_lead_worker(self):
         self.git.find_writable_repos.return_value = ["o/new-docs"]
         app = server.App(self.cfg, self.store, self.eng, wake=MagicMock(), ui_dir=None,

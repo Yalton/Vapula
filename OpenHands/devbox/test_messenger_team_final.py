@@ -53,6 +53,60 @@ class FinalTests(TeamCase):
         self.tick()
         self.assertTrue(self.woke("final-review-failed: the final reviewer ended ERROR: budget exhausted"))
 
+    def test_final_review_waits_for_a_fleet_slot_and_retries(self):
+        self.merged_one()
+        for i in range(self.workers):
+            other = self.store.create_direct("local", "o/r", f"other task {i}")
+            self.store.set_state(other, "running", "")
+        self.lead_says({"final_review": True})
+        self.assertEqual(self.thread()["state"], "epic-final-pending")
+        self.assertIsNone(self.live("final-review"))
+        self.store.set_state(other, "merged", "")
+        self.tick()
+        self.assertEqual(self.thread()["state"], "final-review")
+        self.assertIsNotNone(self.live("final-review"))
+
+    def test_pending_final_review_keeps_settling_its_own_workers(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        path = self.root / "fleet.json"
+        raw = json.loads(path.read_text())
+        raw["fleet"]["max_direct_workers"] = 1
+        path.write_text(json.dumps(raw))
+        self.store.set_state(self.job, "epic-final-pending", "waiting for review")
+        self.finish("builder", "p1")
+        self.tick()
+        self.assertIsNotNone(self.live("piece-review", "p1"))
+        self.assertIsNone(self.live("final-review"))
+        self.review("p1", "approve")
+        self.assertIsNotNone(self.live("final-review"))
+
+    def test_unavailable_pending_final_reviewer_wakes_the_lead(self):
+        self.store.set_state(self.job, "epic-final-pending", "waiting for review")
+        self.cap.decide.side_effect = lambda contact: (None, "usage exhausted")
+        self.tick()
+        self.assertEqual(self.thread()["state"], "leading")
+        self.assertTrue(any("final-review-failed" in c for c in self.store.checkpoints(self.job)))
+
+    def test_piece_review_failure_keeps_pending_final_parked(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["final_reviewer"] = "codex"
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        self.finish("builder", "p1")
+        self.tick()
+        self.finish("piece-review", "p1", status="ERROR")
+        self.tick()
+        self.assertIsNotNone(self.live("piece-review", "p1"))
+        self.store.set_state(self.job, "epic-final-pending", "waiting for review")
+        self.finish("piece-review", "p1", status="ERROR")
+        self.tick()
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("review failed twice", self.thread()["reason"])
+        self.assertIsNone(self.live("final-review"))
+
     def test_approval_lets_the_lead_finish_the_job(self):
         self.merged_one()
         self.lead_says({"final_review": True})

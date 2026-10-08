@@ -80,6 +80,23 @@ class PublishTests(TeamCase):
         # One close for the rebuild, one for the rebuilt piece's pull request when it sticks.
         self.assertEqual([c.args[:2] for c in self.git.close_pull.call_args_list], [("o/r", 1), ("o/r", 2)])
 
+    def test_conflict_rebuild_waits_when_fleet_fills_after_publication(self):
+        self.approved(piece("p1"))
+        self.pull(mergeable=False)
+        self.git.check_state.return_value = "green"
+        for i in range(self.workers):
+            other = self.store.create_direct("local", "o/r", f"other {i}")
+            self.store.set_state(other, "running", "")
+        self.eng.clock = lambda: 0
+        self.tick()
+        self.eng.clock = lambda: 1000
+        self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
+        self.assertIsNone(self.live("builder", "p1"))
+        self.store.set_state(other, "merged", "")
+        self.tick()
+        self.assertIsNotNone(self.live("builder", "p1"))
+
     def test_a_closed_pull_request_sticks_the_piece(self):
         self.approved(piece("p1"))
         self.pull(state="closed")

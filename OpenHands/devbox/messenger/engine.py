@@ -820,6 +820,8 @@ class Engine:
 
     def worker_status(self, attempt):
         """The attempt's terminal status, or None while its worker runs."""
+        if attempt["finished_at"] is None and attempt["status"] in {"FINISHED", "ERROR", "TIMED_OUT"}:
+            return attempt["status"]  # Cleanup failed after the terminal result was observed.
         if attempt["runtime"] == "opencode":
             return self.opencode_runtime.status(attempt)
         return self._worker_outcome(self.worker(attempt))
@@ -882,13 +884,18 @@ class Engine:
         """Stop a worker and durably record an eligible quota handoff; StopFailed propagates."""
         if attempt["runtime"] != "opencode":
             self._cache_final_events(thread, attempt)
-        switched = status != "FINISHED" and fallback_agent is not None and self.quota_fallback(
-            thread, attempt, fallback_agent)
+        fallback_detail = "frontier usage exhausted; continuing on local fallback"
+        switched = (attempt["detail"] == fallback_detail or
+                    status != "FINISHED" and fallback_agent is not None and self.quota_fallback(
+                        thread, attempt, fallback_agent))
+        # A failed Docker stop leaves this attempt live for retry. Persist the
+        # observed result first so a later poll cannot replace an approval.
+        self.store.update_attempt(attempt["id"], status=status,
+                                  detail=fallback_detail if switched else attempt["detail"])
         self._stop_attempt(attempt)
         isolation.reclaim_candidate(attempt["workspace"])
         self.store.update_attempt(attempt["id"], status="quota-switch" if switched else status,
-                                  detail="frontier usage exhausted; continuing on local fallback" if switched
-                                  else attempt["detail"], finished_at=now())
+                                  detail=fallback_detail if switched else attempt["detail"], finished_at=now())
         return switched
 
     def gate(self, attempt, trusted, clone, settings, consume=lambda workspace: None):
@@ -983,7 +990,8 @@ class Engine:
             return
         if attempt["runtime"] == "opencode" and not self._deliver_pending(thread, attempt):
             return  # An accepted turn still needs its durable delivery mark.
-        if status == "FINISHED" and attempt["runtime"] == "claude-code" and self._resume_claude(thread, attempt):
+        if (status == "FINISHED" and attempt["runtime"] == "claude-code" and attempt["status"] != "FINISHED"
+                and self._resume_claude(thread, attempt)):
             return
         # StopFailed propagates to step(): an unquiesced checkout is never imported.
         switched = self.finish_worker(thread, attempt, status, fallback_agent=thread["contact"])

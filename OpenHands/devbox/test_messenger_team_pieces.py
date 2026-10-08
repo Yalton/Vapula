@@ -3,11 +3,14 @@ import json
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from messenger import engine
+from fleet import launch
 from messenger.store import now
 from team_fixture import TeamCase, piece
+
+ORIGINAL_WORKER_STATUS = engine.Engine.worker_status
 
 
 class Planned(TeamCase):
@@ -77,6 +80,50 @@ class ReviewTests(Planned):
         self.plan(piece(pid))
         self.finish("builder", pid)
         self.tick()
+
+    def test_completed_reviewer_waits_for_cleanup_without_losing_approval(self):
+        self.built()
+        first = self.finish("piece-review", "p1", {".fleet-review.json": {"verdict": "approve", "notes": []}})
+        with patch("fleet.launch.stop_and_revoke", side_effect=[launch.StopFailed("docker timed out"), None]), \
+                patch.object(engine.Engine, "worker_status", ORIGINAL_WORKER_STATUS), \
+                patch.object(engine.Engine, "_worker_outcome", lambda eng, worker: self.status.get(first["id"])):
+            self.tick()
+            self.assertEqual(self.store.attempt(first["id"])["status"], "FINISHED")
+            self.assertIsNone(self.store.attempt(first["id"])["finished_at"])
+            self.status[first["id"]] = "ERROR"  # Docker can no longer report the finished worker.
+            self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "awaiting-ci")
+        self.assertEqual(len([r for r in self.store.reviews(self.job) if r["kind"] == "piece"]), 1)
+        self.assertEqual(len(self.eng.team._attempts(self.thread(), "piece-review", "p1")), 1)
+
+    def test_reviewer_defers_when_another_job_fills_fleet(self):
+        self.plan(piece("p1"))
+        for i in range(self.workers):
+            other = self.store.create_direct("local", "o/r", f"other task {i}")
+            self.store.set_state(other, "running", "")
+        self.finish("builder", "p1")
+        self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "reviewing")
+        self.assertIsNone(self.live("piece-review", "p1"))
+        self.store.set_state(other, "merged", "")
+        self.tick()
+        self.assertIsNotNone(self.live("piece-review", "p1"))
+
+    def test_reviewer_respects_a_reduced_job_parallel_limit(self):
+        self.plan(piece("p1"), piece("p2"))
+        team = self.store.team(self.thread())
+        self.store.set_team(self.job, {**team, "max_parallel": 1}, ["o/r", "o/kit"])
+        self.finish("builder", "p1")
+        self.tick()
+        self.assertIsNone(self.live("piece-review", "p1"))
+        self.assertIsNotNone(self.live("builder", "p2"))
+        self.finish("builder", "p2")
+        self.tick()
+        self.assertIsNone(self.live("piece-review", "p1"))
+        self.assertIsNotNone(self.live("piece-review", "p2"))
+        self.review("p2", "approve")
+        self.tick()
+        self.assertIsNotNone(self.live("piece-review", "p1"))
 
     def test_reviewer_is_independent_of_every_builder_in_quota_lineage(self):
         self.built()

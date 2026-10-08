@@ -8,6 +8,7 @@ immediately and never lets the grant token escape in an error message.
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 
 from fleet import broker_client, isolation, usage
@@ -141,7 +142,7 @@ def stop_and_revoke(container, *, stop=None, require_revoke=False):
     stop_error = None
     try:
         stop(container)
-    except RuntimeError as exc:
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
         stop_error = exc  # Revoke the grant, but never import an unquiesced checkout.
     spent = None
     try:
