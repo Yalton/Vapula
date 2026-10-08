@@ -131,7 +131,7 @@ class StopFailed(RuntimeError):
         self.spent = spent
 
 
-def stop_and_revoke(container, *, stop=None):
+def stop_and_revoke(container, *, stop=None, require_revoke=False):
     """Stop a worker and end its broker grant; return what it spent, if known.
 
     *stop* defaults to isolation.stop_worker. If it raises RuntimeError the
@@ -148,6 +148,8 @@ def stop_and_revoke(container, *, stop=None):
         spent = broker_client.revoke(container) or None
     except (broker_client.BrokerUnavailable, RuntimeError) as exc:
         print(f"  broker: could not revoke {container} ({exc})", file=sys.stderr)
+        if require_revoke and not stop_error:
+            raise RuntimeError(f"could not revoke {container}: {exc}") from exc
     if stop_error:
         raise StopFailed(str(stop_error), spent) from stop_error
     return spent

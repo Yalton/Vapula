@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -248,6 +249,41 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
         # Verify no orphan message was inserted
         # (we can't query messages directly without a thread, but verify nothing exists)
 
+    def test_late_poller_and_message_cannot_recreate_deleted_chat_records(self):
+        tid = self.store.create_direct("local", "o/r", "task")
+        self.store.set_state(tid, "stopped")
+        self.store.delete_direct(tid)
+        self.assertEqual(self.store.add_events(tid, [{"id": "late", "type": "text"}]), 0)
+        with self.assertRaises(KeyError):
+            self.store.add_message(tid, "late message")
+        with sqlite3.connect(self.store.path) as db:
+            for table in ("events", "messages"):
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table} WHERE thread_id = ?", (tid,))
+                                 .fetchone()[0], 0)
+
+    def test_poller_fetch_started_before_delete_cannot_restore_events(self):
+        from messenger import worker_events
+        tid = self.store.create_direct("local", "o/r", "task")
+        entered, release = threading.Event(), threading.Event()
+        worker = mock.Mock(container="fleet-direct-test")
+
+        def fetch(_worker, _since):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return [{"id": "late", "type": "text"}]
+
+        with mock.patch("messenger.worker_events.fetch_events", side_effect=fetch):
+            poll = threading.Thread(target=worker_events.poll_once,
+                                    args=(self.store, [(tid, worker, 0)]))
+            poll.start()
+            self.assertTrue(entered.wait(5))
+            self.store.set_state(tid, "stopped")
+            self.store.delete_direct(tid)
+            release.set()
+            poll.join(5)
+        self.assertFalse(poll.is_alive())
+        self.assertEqual(self.store.events(tid), [])
+
     def test_database_file_mode_is_0600(self):
         import stat
         mode = stat.S_IMODE(self.store.path.stat().st_mode)
@@ -447,4 +483,4 @@ class TeamStoreTests(unittest.TestCase):
         Store(path)
         with sqlite3.connect(path) as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
-        self.assertTrue({"team_json", "repos_json", "checkpoints_json", "lead_runs"} <= columns)
+        self.assertTrue({"team_json", "repos_json", "checkpoints_json", "lead_runs", "stop_message_id"} <= columns)

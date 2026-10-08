@@ -17,6 +17,7 @@ export function App() {
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [contact, setContact] = useState<Contact | null>(null);
   const [thread, setThread] = useState<Thread | null>(null);
+  const [listVersion, setListVersion] = useState(0);
   // The middle column: one agent's chats, or the team jobs.
   const [pane, setPane] = useState<"agents" | "team">("agents");
   const [page, setPage] = useState<"main" | "settings">(window.location.pathname === "/settings" ? "settings" : "main");
@@ -81,11 +82,14 @@ export function App() {
     {!focusedTeam && (pane === "team" ? <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
       <TeamJobs contacts={contacts} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />
     </div> : contact && <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
-      <Threads key={contact.id} contact={contact} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />
+      <Threads key={contact.id} contact={contact} selected={thread} onSelect={setThread}
+        refreshKey={listVersion} onAuthLost={() => setAuthed(false)} />
     </div>)}
     {thread ? <div className={focusedTeam ? "min-w-0" : "min-w-0 max-sm:col-start-2"}>
       <ThreadView key={thread.id} threadId={thread.id} contact={pane === "team" ? null : contact} contacts={contacts}
-        onBack={() => { setThread(null); if (thread.kind === "team") setPane("team"); }} onAuthLost={() => setAuthed(false)} />
+        onBack={() => { setThread(null); if (thread.kind === "team") setPane("team"); }}
+        onDeleted={() => { setThread(null); setListVersion((version) => version + 1); }}
+        onAuthLost={() => setAuthed(false)} />
     </div> : <main className="flex min-w-0 items-center justify-center bg-[#0c1221] max-sm:hidden">
       <div className="max-w-md px-8 text-center">
         <div className="mx-auto mb-7 flex h-20 w-20 items-center justify-center rounded-3xl bg-violet-400/10 text-violet-200 ring-1 ring-violet-300/15"><MessageCircleMore size={35} /></div>

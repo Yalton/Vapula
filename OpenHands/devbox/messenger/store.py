@@ -16,13 +16,13 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-FINAL = {"merged", "stalled", "failed"}
+FINAL = {"merged", "stalled", "failed", "stopped"}
 TEAM_FINISHED = {"merged", "failed"}  # a team job in these states never runs its lead again
 # A job in one of these waits on nobody but its owner, so it no longer counts against its client's limit.
 JOB_DONE = FINAL | {"needs-you"}
 # A job thread entering one of these queues a callback to its client.
 CALLBACK_EVENTS = {"merged": "job.finished", "failed": "job.finished", "stalled": "job.stalled",
-                  "needs-you": "job.stalled"}
+                  "stopped": "job.stalled", "needs-you": "job.stalled"}
 TEAM_STATES = {"queued", "leading", "running", "final-review", "needs-you", "merged", "failed"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS threads (
   planner TEXT NOT NULL DEFAULT '', bead_seq INTEGER NOT NULL DEFAULT 0,
   api_client TEXT NOT NULL DEFAULT '', client_ref TEXT NOT NULL DEFAULT '',
   callback_url TEXT NOT NULL DEFAULT '', held INTEGER NOT NULL DEFAULT 0,
+  stop_message_id INTEGER NOT NULL DEFAULT 0,
   team_json TEXT NOT NULL DEFAULT '', repos_json TEXT NOT NULL DEFAULT '[]',
   checkpoints_json TEXT NOT NULL DEFAULT '[]', readable_repos_json TEXT NOT NULL DEFAULT '[]',
   lead_runs INTEGER NOT NULL DEFAULT 0, invalid_batches INTEGER NOT NULL DEFAULT 0,
@@ -53,7 +54,8 @@ CREATE TABLE IF NOT EXISTS attempts (
   finished_at TEXT, bead_seq INTEGER NOT NULL DEFAULT 0,
   series INTEGER NOT NULL DEFAULT 0,
   piece_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
-  event_seq INTEGER NOT NULL DEFAULT 0, continuation_of INTEGER NOT NULL DEFAULT 0);
+  event_seq INTEGER NOT NULL DEFAULT 0, continuation_of INTEGER NOT NULL DEFAULT 0,
+  cleanup_done INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, text TEXT NOT NULL,
   created_at TEXT NOT NULL, attempt_id INTEGER);
@@ -99,10 +101,11 @@ CREATE TABLE IF NOT EXISTS reviews (
   verdict TEXT NOT NULL, notes_json TEXT NOT NULL DEFAULT '[]', merged INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL);
 """
-ATTEMPT_FIELDS = {"container", "endpoint", "key", "conversation", "starting_sha", "stage",
+ATTEMPT_FIELDS = {"cleanup_done", "container", "endpoint", "key", "conversation", "starting_sha", "stage",
                   "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent"}
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq",
-                 "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent"}
+                 "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent",
+                 "stop_message_id"}
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 PIECE_FIELDS = {"builder", "state", "branch", "starting_sha", "commit_sha", "pr_number", "pr_url",
                 "review_rounds", "rebases", "failures", "note", "checkout", "bd_id"}
@@ -114,6 +117,7 @@ MIGRATIONS = {
                 "callback_url": "TEXT NOT NULL DEFAULT ''",
                 # 1 while a queued thread waits for room (usage gate, worker limit, cleanup).
                 "held": "INTEGER NOT NULL DEFAULT 0",
+                "stop_message_id": "INTEGER NOT NULL DEFAULT 0",
                 # Team jobs: the team, its repos, queued lead checkpoints, and run counters.
                 "team_json": "TEXT NOT NULL DEFAULT ''", "repos_json": "TEXT NOT NULL DEFAULT '[]'",
                 "checkpoints_json": "TEXT NOT NULL DEFAULT '[]'",
@@ -131,7 +135,8 @@ MIGRATIONS = {
                  "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''",
                  # The newest event seq when the attempt was created: its own events come after it.
                  "event_seq": "INTEGER NOT NULL DEFAULT 0",
-                 "continuation_of": "INTEGER NOT NULL DEFAULT 0"},
+                 "continuation_of": "INTEGER NOT NULL DEFAULT 0",
+                 "cleanup_done": "INTEGER NOT NULL DEFAULT 0"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''"},
     # The planner's tier for the bead: 'local-small', or '' for the thread's own agent.
@@ -278,7 +283,7 @@ class Store:
 
     def open_direct(self):
         return self._rows("SELECT * FROM threads WHERE kind = 'direct' AND state NOT IN"
-                          " ('merged', 'stalled', 'failed') ORDER BY created_at, rowid")
+                          " ('merged', 'stalled', 'failed', 'stopped') ORDER BY created_at, rowid")
 
     def direct_threads_in(self, states):
         states = sorted(states)
@@ -380,15 +385,33 @@ class Store:
             db.execute("UPDATE threads SET updated_at = ?, version = ? WHERE id = ?", (now(), v, thread_id))
 
     def request_retry(self, thread_id, reason):
-        """Mark a stalled direct thread for retry, atomically; False if not stalled."""
+        """Mark a stalled or stopped direct thread for retry, atomically."""
         with closing(self._connect()) as db, db:
-            if not db.execute("SELECT 1 FROM threads WHERE id = ? AND kind = 'direct' AND state = 'stalled'",
+            if not db.execute("SELECT 1 FROM threads WHERE id = ? AND kind = 'direct'"
+                              " AND state IN ('stalled', 'stopped')",
                               (thread_id,)).fetchone():
                 return False
             v = self._bump(db)
             db.execute("UPDATE threads SET reason = ?, updated_at = ?, version = ? WHERE id = ?"
-                       " AND state = 'stalled'", (reason, now(), v, thread_id))
+                       " AND state IN ('stalled', 'stopped')", (reason, now(), v, thread_id))
             return True
+
+    def delete_direct(self, thread_id):
+        """Forget a stopped or finished direct chat and all of its local records."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT kind, state FROM threads WHERE id = ?", (thread_id,)).fetchone()
+            if row is None:
+                raise KeyError(thread_id)
+            if row["kind"] != "direct" or row["state"] not in FINAL:
+                raise ValueError("stop this chat before deleting it")
+            if db.execute("SELECT 1 FROM attempts WHERE thread_id = ? AND finished_at IS NULL",
+                          (thread_id,)).fetchone():
+                raise ValueError("a worker is still running; stop this chat first")
+            for table in ("attempts", "messages", "events", "beads", "callbacks", "pulls", "pieces", "reviews"):
+                db.execute(f"DELETE FROM {table} WHERE thread_id = ?", (thread_id,))
+            db.execute("DELETE FROM threads WHERE id = ?", (thread_id,))
+            self._bump(db)
 
     def attempts(self, thread_id):
         """Every attempt of the thread, oldest first."""
@@ -642,6 +665,7 @@ class Store:
 
     def add_message(self, thread_id, text):
         with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             if not db.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone():
                 raise KeyError(thread_id)
             cur = db.execute("INSERT INTO messages (thread_id, text, created_at) VALUES (?, ?, ?)",
@@ -665,9 +689,16 @@ class Store:
     def messages(self, thread_id):
         return self._rows("SELECT * FROM messages WHERE thread_id = ? ORDER BY id", (thread_id,))
 
+    def latest_message_id(self, thread_id):
+        return self._rows("SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE thread_id = ?",
+                          (thread_id,))[0]["id"]
+
     def add_events(self, thread_id, events, bead_seq=0, series=0, piece_id="", role=""):
         added = 0
         with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone():
+                return 0
             for event in events:
                 if not isinstance(event, dict) or not isinstance(event.get("id"), str):
                     continue

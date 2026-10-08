@@ -20,6 +20,7 @@ summary::-webkit-details-marker { display: none; }
 .state-running, .state-planning, .state-starting, .state-publishing { background: #493963; color: #e8d8ff; }
 .state-merged, .state-done { background: #17463e; color: #a8f0d6; }
 .state-stalled, .state-failed { background: #543739; color: #ffc7c7; }
+.state-stopped { background: #453b55; color: #e7d7ff; }
 .state-leading { background: #1f3a5f; color: #c7ddff; }
 .state-final-review { background: #493963; color: #e8d8ff; }
 .state-needs-you { background: #4d3f1c; color: #fde3a1; }

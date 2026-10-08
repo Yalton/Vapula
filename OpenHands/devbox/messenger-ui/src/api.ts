@@ -108,6 +108,8 @@ export const api = {
   message: (id: string, text: string) =>
     call<MessageResult>(`/api/threads/${id}/messages`, { method: "POST", body: JSON.stringify({ text }) }),
   retry: (id: string) => call(`/api/threads/${id}/retry`, { method: "POST", body: "{}" }),
+  stop: (id: string) => call<Thread>(`/api/threads/${id}/stop`, { method: "POST", body: "{}" }),
+  deleteThread: (id: string) => call<{ ok: true }>(`/api/threads/${id}`, { method: "DELETE" }),
   settings: () => call<{ settings: FleetSettings; version: number }>("/api/settings").then((reply) => reply.settings),
   // warnings: models the credential broker would refuse; the save went through regardless.
   saveSettings: (settings: FleetSettings) =>

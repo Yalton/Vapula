@@ -26,7 +26,7 @@ from messenger import naming, plan, tidy, worker_events
 from messenger.config import Contact
 from messenger.gitea import GiteaError
 from messenger.prompts import bead_prompt, direct_prompt, planning_prompt
-from messenger.store import TEAM_FINISHED, now
+from messenger.store import FINAL, TEAM_FINISHED, now
 
 PLANNER_BUDGET = 200_000  # broker tokens a frontier planner may spend; it only reads and writes one file
 # Either subscription may plan: capacity.decide picks whichever the usage gate allows.
@@ -553,6 +553,26 @@ class Engine:
         self._grants.pop(attempt["container"], None)
         if attempt["runtime"] == "claude-code":
             self._drop_claude_state(attempt)
+
+    def _quiesce_direct_attempt(self, attempt):
+        """Prove a direct worker stopped and its grant was revoked before forgetting it."""
+        if attempt["cleanup_done"]:
+            return
+        name = attempt["container"]
+        if name:
+            # A failed launch can be marked finished while its container survives.
+            # Inspect each such name directly; running_containers hides Docker errors.
+            state = isolation.container_state(name) if attempt["finished_at"] else "running"
+            if attempt["runtime"] == "opencode":
+                if state:
+                    self._stop_attempt(attempt)
+            else:
+                stop = isolation.stop_worker if state else lambda _name: None
+                launch.stop_and_revoke(name, stop=stop, require_revoke=True)
+                self._grants.pop(name, None)
+                if attempt["runtime"] == "claude-code":
+                    self._drop_claude_state(attempt)
+        self.store.update_attempt(attempt["id"], cleanup_done=1)
 
     def _drop_claude_state(self, attempt):
         """Remove a stopped Claude Code attempt's session directory; never blocks the thread."""
@@ -1275,13 +1295,80 @@ class Engine:
         return "queued"
 
     def retry(self, thread_id):
-        """Record a retry request on a stalled thread or a team job that needs you; the engine applies it."""
+        """Record a retry request on a stalled/stopped chat or a team job that needs you."""
         thread = self.store.thread(thread_id)
         if thread and thread["kind"] == "team" and thread["state"] == "needs-you":
             self.store.add_checkpoint(thread_id, "retry")
             self._wake()
         elif thread and thread["kind"] == "direct" and self.store.request_retry(thread_id, RETRY_REQUESTED):
             self._wake()
+
+    def stop(self, thread_id):
+        """End a direct chat's worker before making the chat terminal."""
+        with self.lock:
+            thread = self.store.thread(thread_id)
+            if thread is None:
+                raise KeyError(thread_id)
+            if thread["kind"] != "direct":
+                raise ValueError("only direct chats can be stopped")
+            if thread["state"] == "stopped":
+                return
+            if thread["state"] in FINAL:
+                raise ValueError("this chat has already finished")
+            for attempt in self.store.attempts(thread_id):
+                if attempt["container"]:
+                    if not attempt["finished_at"] and attempt["runtime"] != "opencode":
+                        self._cache_final_events(thread, attempt)
+                self._quiesce_direct_attempt(attempt)
+                if attempt["finished_at"]:
+                    continue
+                self.store.update_attempt(attempt["id"], status="stopped", finished_at=now())
+                try:
+                    isolation.reclaim_candidate(attempt["workspace"])
+                except Exception as exc:  # noqa: BLE001 - a stopped worker must not keep the chat running
+                    print(f"messenger: {thread_id} workspace reclaim pending: {self._clean(exc)}", file=sys.stderr)
+            self.store.set_state(thread_id, "stopped", "Stopped by owner",
+                                 stop_message_id=self.store.latest_message_id(thread_id))
+            self._failures.pop(thread_id, None)
+            self._launch_failures.pop(thread_id, None)
+
+    def delete(self, thread_id):
+        """Forget a terminal direct chat and its controller and worker checkouts."""
+        with self.lock:
+            thread = self.store.thread(thread_id)
+            if thread is None:
+                raise KeyError(thread_id)
+            if thread["kind"] != "direct" or thread["state"] not in FINAL:
+                raise ValueError("stop this chat before deleting it")
+            if self.store.live_attempts(thread_id):
+                raise ValueError("a worker is still running; stop this chat first")
+            for attempt in self.store.attempts(thread_id):
+                self._quiesce_direct_attempt(attempt)
+            root = self.workspace_root.resolve()
+            paths = set()
+            for attempt in self.store.attempts(thread_id):
+                workdir = Path(attempt["workspace"])
+                if workdir.parent.resolve() != root:
+                    raise ValueError("chat workspace is outside the fleet workspace")
+                trusted = Path(str(workdir) + "-controller")
+                paths.update((workdir, trusted, Path(str(workdir) + ".claude-state"),
+                              pr_body_path(workdir), repo_request_path(workdir),
+                              pr_body_path(trusted), repo_request_path(trusted)))
+            for series in range(thread["followups"] + 1):
+                repo = root / f"{thread_id}-{series + 1}-thread"
+                paths.update((repo, Path(str(repo) + ".tmp"), assumptions_path(repo),
+                              pr_body_path(repo), repo_request_path(repo)))
+                paths.update(root.glob(f"{repo.name}.bead*.json"))
+            for path in sorted(paths, key=str):
+                if path.is_symlink() or not path.is_dir():
+                    path.unlink(missing_ok=True)
+                else:
+                    isolation.reclaim_candidate(path)
+                    _remove_tree(path)
+            self.store.delete_direct(thread_id)
+            self._failures.pop(thread_id, None)
+            self._launch_failures.pop(thread_id, None)
+            self._unmergeable.pop(thread_id, None)
 
     def _requeue_stalled(self, thread, reason):
         """Requeue a stalled thread; one that already has a PR gets a fresh branch."""
@@ -1313,9 +1400,12 @@ class Engine:
                              bead_seq=0 if self.beaded(thread) else thread["bead_seq"])
 
     def _start_follow_ups(self):
-        for thread in self.store.direct_threads_in({"merged", "stalled"}):
-            if not self.store.pending_messages(thread["id"]):
-                if thread["state"] == "stalled" and thread["reason"] == RETRY_REQUESTED:
+        for thread in self.store.direct_threads_in({"merged", "stalled", "stopped"}):
+            pending = self.store.pending_messages(thread["id"])
+            if thread["state"] == "stopped":
+                pending = [message for message in pending if message["id"] > thread["stop_message_id"]]
+            if not pending:
+                if thread["state"] in {"stalled", "stopped"} and thread["reason"] == RETRY_REQUESTED:
                     self._requeue_stalled(thread, RETRY_REQUESTED)
                 continue
             if thread["state"] == "merged":

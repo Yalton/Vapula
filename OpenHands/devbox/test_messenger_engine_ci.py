@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import sys
 from datetime import datetime, timezone
 import tempfile
@@ -233,6 +234,129 @@ class CiTests(unittest.TestCase):
         self.eng.tick()
         self.assertEqual(self.store.thread(self.tid)["state"], "queued")
         self.assertEqual(self.store.thread(self.tid)["followups"], 0)
+
+    def test_stop_ends_worker_before_terminal_state_and_retry_resumes(self):
+        self.make_running()
+        with patch("fleet.launch.stop_and_revoke") as stopped, \
+             patch("messenger.worker_events.fetch_events", return_value=[]), \
+             patch("fleet.isolation.reclaim_candidate"):
+            self.eng.stop(self.tid)
+        self.assertEqual(stopped.call_args.args, ("fleet-direct-a",))
+        self.assertTrue(stopped.call_args.kwargs["require_revoke"])
+        self.assertEqual(self.store.attempt(self.aid)["status"], "stopped")
+        self.assertEqual(self.store.thread(self.tid)["state"], "stopped")
+        self.assertEqual(self.store.thread(self.tid)["pr_number"], 9)
+        self.assertFalse(any(t["id"] == self.tid for t in self.store.open_direct()))
+        self.eng.retry(self.tid)
+        self.eng.tick()
+        self.assertEqual(self.store.thread(self.tid)["state"], "queued")
+
+    def test_only_a_message_after_stop_resumes_the_chat(self):
+        self.store.add_message(self.tid, "sent before Stop")
+        self.eng.stop(self.tid)
+        self.eng.tick()
+        self.assertEqual(self.store.thread(self.tid)["state"], "stopped")
+        self.eng.post_message(self.tid, "sent after Stop")
+        self.eng.tick()
+        self.assertEqual(self.store.thread(self.tid)["state"], "queued")
+
+    def test_failed_worker_stop_keeps_chat_running(self):
+        self.make_running()
+        with patch("fleet.launch.stop_and_revoke", side_effect=RuntimeError("docker unavailable")), \
+             patch("messenger.worker_events.fetch_events", return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, "docker unavailable"):
+                self.eng.stop(self.tid)
+        self.assertEqual(self.store.thread(self.tid)["state"], "running")
+        self.assertIsNone(self.store.attempt(self.aid)["finished_at"])
+
+    def test_finished_launch_with_live_container_must_be_cleaned_before_stop_or_delete(self):
+        self.store.update_attempt(self.aid, container="fleet-direct-leftover", status="launch-failed")
+        workdir = self.root / "w"
+        workdir.mkdir()
+        self.store.set_state(self.tid, "queued")
+        with patch("fleet.isolation.container_state", return_value="running"), \
+             patch("fleet.launch.stop_and_revoke", side_effect=RuntimeError("docker unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "docker unavailable"):
+                self.eng.stop(self.tid)
+        self.assertEqual(self.store.thread(self.tid)["state"], "queued")
+        self.assertEqual(self.store.attempt(self.aid)["cleanup_done"], 0)
+        self.store.set_state(self.tid, "stalled")
+        with patch("fleet.isolation.container_state", return_value="running"), \
+             patch("fleet.launch.stop_and_revoke", side_effect=RuntimeError("docker unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "docker unavailable"):
+                self.eng.delete(self.tid)
+        self.assertTrue(workdir.exists())
+        self.assertIsNotNone(self.store.attempt(self.aid))
+        with patch("fleet.isolation.container_state", return_value="running"), \
+             patch("fleet.launch.stop_and_revoke") as stopped:
+            self.eng.delete(self.tid)
+        self.assertTrue(stopped.call_args.kwargs["require_revoke"])
+        self.assertIsNone(self.store.thread(self.tid))
+        self.assertFalse(workdir.exists())
+
+    def test_stop_retries_failed_grant_revocation(self):
+        self.make_running()
+        with patch("fleet.launch.stop_and_revoke", side_effect=RuntimeError("broker unavailable")), \
+             patch("messenger.worker_events.fetch_events", return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, "broker unavailable"):
+                self.eng.stop(self.tid)
+        self.assertEqual(self.store.thread(self.tid)["state"], "running")
+        self.assertEqual(self.store.attempt(self.aid)["cleanup_done"], 0)
+        with patch("fleet.launch.stop_and_revoke"), \
+             patch("messenger.worker_events.fetch_events", return_value=[]), \
+             patch("fleet.isolation.reclaim_candidate"):
+            self.eng.stop(self.tid)
+        self.assertEqual(self.store.attempt(self.aid)["cleanup_done"], 1)
+        self.assertEqual(self.store.thread(self.tid)["state"], "stopped")
+
+    def test_workspace_reclaim_failure_does_not_restart_stopped_worker(self):
+        self.make_running()
+        with patch("fleet.launch.stop_and_revoke") as stopped, \
+             patch("messenger.worker_events.fetch_events", return_value=[]), \
+             patch("fleet.isolation.reclaim_candidate", side_effect=OSError("permission")):
+            self.eng.stop(self.tid)
+        self.assertEqual(stopped.call_args.args, ("fleet-direct-a",))
+        self.assertTrue(stopped.call_args.kwargs["require_revoke"])
+        self.assertEqual(self.store.thread(self.tid)["state"], "stopped")
+        self.assertIsNotNone(self.store.attempt(self.aid)["finished_at"])
+
+    def test_delete_removes_only_the_terminal_chats_local_state(self):
+        workdir = self.root / f"o-r-{self.tid}-1"
+        workdir.mkdir()
+        (workdir / "work.txt").write_text("work")
+        (self.root / f"{workdir.name}-controller").mkdir()
+        for suffix in (".pr-body.md", ".repo-request.json"):
+            (self.root / f"{workdir.name}-controller{suffix}").write_text("private")
+        (self.root / f"{workdir.name}.claude-state").mkdir()
+        (self.root / f"{self.tid}-1-thread.tmp").mkdir()
+        outside = self.root / "another-chat"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep")
+        (workdir / "link").symlink_to(outside, target_is_directory=True)
+        with sqlite3.connect(self.root / "m.db") as db:
+            db.execute("UPDATE attempts SET workspace = ? WHERE id = ?", (str(workdir), self.aid))
+        self.store.add_message(self.tid, "remember this")
+        self.store.add_events(self.tid, [{"id": "event-1", "type": "text"}])
+        self.store.set_state(self.tid, "stopped")
+        self.eng.delete(self.tid)
+        self.assertIsNone(self.store.thread(self.tid))
+        self.assertEqual(self.store.attempts(self.tid), [])
+        self.assertEqual(self.store.messages(self.tid), [])
+        self.assertEqual(self.store.events(self.tid), [])
+        self.assertFalse(workdir.exists())
+        self.assertFalse((self.root / f"{workdir.name}-controller").exists())
+        self.assertFalse((self.root / f"{workdir.name}-controller.pr-body.md").exists())
+        self.assertFalse((self.root / f"{workdir.name}-controller.repo-request.json").exists())
+        self.assertFalse((self.root / f"{workdir.name}.claude-state").exists())
+        self.assertFalse((self.root / f"{self.tid}-1-thread.tmp").exists())
+        self.assertEqual((outside / "keep.txt").read_text(), "keep")
+        self.git.close_pull.assert_not_called()
+
+    def test_delete_requires_a_terminal_chat(self):
+        self.make_running()
+        with self.assertRaisesRegex(ValueError, "stop this chat"):
+            self.eng.delete(self.tid)
+        self.assertIsNotNone(self.store.thread(self.tid))
 
     def test_owner_retry_restores_the_automatic_retry(self):
         # An owner's Retry gets the same two attempts as a new task.

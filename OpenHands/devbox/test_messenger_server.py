@@ -235,6 +235,23 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.json("POST", f"/api/threads/{tid}/retry")[0], 202)
         self.engine.retry.assert_called_once_with(tid)
 
+    def test_stop_and_delete_routes_require_a_direct_chat(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.engine.stop.side_effect = ValueError("only direct chats can be stopped")
+        self.assertEqual(self.json("POST", f"/api/threads/{tid}/stop")[0], 409)
+        self.engine.stop.side_effect = None
+        self.store.set_state(tid, "stopped")
+        status, body = self.json("POST", f"/api/threads/{tid}/stop")
+        self.assertEqual((status, body["state"]), (200, "stopped"))
+        self.engine.stop.assert_called_with(tid)
+        self.assertEqual(self.json("DELETE", f"/api/threads/{tid}")[0], 200)
+        self.engine.delete.assert_called_once_with(tid)
+        self.assertEqual(self.call("DELETE", f"/api/threads/{tid}", auth=False)[0], 401)
+
+    def test_stop_and_delete_unknown_threads_are_not_found(self):
+        self.assertEqual(self.json("POST", "/api/threads/nope/stop")[0], 404)
+        self.assertEqual(self.json("DELETE", "/api/threads/nope")[0], 404)
+
     def test_message_returns_engine_result(self):
         tid = self.store.create_direct("local", "o/r", "x")
         self.engine.post_message.return_value = "queued"
@@ -245,6 +262,11 @@ class ServerTests(unittest.TestCase):
         tid = self.store.create_direct("local", "o/r", "x")
         self.engine.post_message.side_effect = ValueError("empty")
         self.assertEqual(self.json("POST", f"/api/threads/{tid}/messages", {"text": ""})[0], 400)
+
+    def test_message_deleted_during_submission_is_404(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.engine.post_message.side_effect = KeyError(tid)
+        self.assertEqual(self.json("POST", f"/api/threads/{tid}/messages", {"text": "hi"})[0], 404)
 
     def test_unknown_thread_is_404_for_messages_and_retry(self):
         self.assertEqual(self.json("POST", "/api/threads/nope/messages", {"text": "hi"})[0], 404)
