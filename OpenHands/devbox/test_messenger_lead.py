@@ -155,4 +155,4 @@ class StateTests(unittest.TestCase):
         self.assertEqual(state["request"], "Add co-op")
         self.assertEqual(state["pieces"][0]["review_notes"], ["fine"])
         self.assertEqual(set(state), {"request", "messages", "repos", "builders", "pieces", "final_reviews",
-                                      "checkpoint", "limits"})
+                                      "checkpoint", "limits", "older_merged_by_repo"})

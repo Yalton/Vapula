@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -88,6 +89,13 @@ class LaunchTests(unittest.TestCase):
         self.assertIsInstance(caught.exception, RuntimeError)
         self.assertEqual(caught.exception.spent, {"requests": 1})
         self.assertEqual(str(caught.exception), "stuck")
+
+    def test_docker_timeout_still_revokes_grant_and_keeps_cleanup_pending(self):
+        with patch("fleet.isolation.stop_worker", side_effect=subprocess.TimeoutExpired("docker rm", 20)), \
+             patch("fleet.broker_client.revoke", return_value={"requests": 1}) as revoke:
+            with self.assertRaises(launch.StopFailed):
+                launch.stop_and_revoke("fleet-direct-0123456789abcdef")
+        revoke.assert_called_once_with("fleet-direct-0123456789abcdef")
 
     def test_stop_and_revoke_uses_the_given_stop(self):
         stop = patch("fleet.broker_client.revoke", return_value={})

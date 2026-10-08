@@ -235,8 +235,21 @@ def lead_state(*, request, messages, repos, builders, pieces, final_reviews, che
                epics=(), context=(), epic_mode=False):
     keep = ("id", "epic_id", "repo", "title", "description", "acceptance", "builder", "depends_on", "state",
             "pr_url", "review_notes", "note")
+    # The controller still validates actions against every stored piece. The
+    # lead only needs the recent completed work in detail; older completions
+    # are counted per repository so multi-day jobs do not grow the state file
+    # by one full record for every historical merge.
+    merged = [p for p in pieces if p["state"] == "merged"]
+    recent_ids = {p["id"] for p in merged[-20:]}
+    older = {repo: 0 for repo in repos}
+    visible = []
+    for p in pieces:
+        if p["state"] == "merged" and p["id"] not in recent_ids:
+            older[p["repo"]] = older.get(p["repo"], 0) + 1
+        else:
+            visible.append({k: p.get(k, [] if k == "review_notes" else "") for k in keep})
     state = {"request": request, "messages": list(messages), "repos": list(repos), "builders": list(builders),
-            "pieces": [{k: p.get(k, "" if k != "review_notes" else []) for k in keep} for p in pieces],
+            "pieces": visible, "older_merged_by_repo": {repo: count for repo, count in older.items() if count},
             "final_reviews": list(final_reviews), "checkpoint": checkpoint, "limits": dict(limits)}
     if epic_mode:
         state["epics"] = list(epics)

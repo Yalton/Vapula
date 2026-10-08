@@ -469,6 +469,23 @@ class DirectRuntimeTests(unittest.TestCase):
         self.assertEqual(len(self.store.pending_messages(tid)), 1)
         self.assertFalse(state.exists())
 
+    def test_cleanup_retry_does_not_resume_a_new_claude_turn(self):
+        from fleet import claude_worker
+        tid, aid, workspace = self.running("claude-code", "claude")
+        claude_worker.ensure_state_dir(claude_worker.state_dir(workspace))
+        self.eng._grants[self.NAME] = "grant"
+        with patch.object(claude_worker, "terminal_status", return_value="FINISHED"), \
+             patch.object(claude_worker, "fetch_events", return_value=[]), \
+             patch("fleet.launch.stop_and_revoke", side_effect=launch_mod.StopFailed("docker timed out")):
+            self.eng.step(self.store.thread(tid))
+        self.assertEqual(self.store.attempt(aid)["status"], "FINISHED")
+        self.assertIsNone(self.store.attempt(aid)["finished_at"])
+        self.store.add_message(tid, "also add docs")
+        _, resume, _, _ = self.tick(tid, "ERROR")
+        resume.assert_not_called()
+        self.assertEqual(self.store.thread(tid)["state"], "publishing")
+        self.assertEqual(len(self.store.pending_messages(tid)), 1)
+
     def test_a_failed_resume_publishes_the_finished_turn(self):
         from fleet import claude_worker
         tid, _, workspace = self.running("claude-code", "claude")

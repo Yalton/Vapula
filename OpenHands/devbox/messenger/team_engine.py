@@ -172,6 +172,14 @@ class TeamRunner:
         settings = self.e.cfg.settings()
         team = Store.team(job)
         if job["state"] == "epic-final-pending":
+            # A pending final review can share a job with still-live piece
+            # workers. Settle those attempts so their fleet slots can free.
+            if self._roles_missing(job, team, settings):
+                return
+            self._advance_pieces(job, team, settings)
+            job = self.store.thread(job["id"])
+            if job["state"] != "epic-final-pending":
+                return  # Piece failure may have parked the job for its owner.
             self._start_final(job, team, settings)
             return
         if job["state"] == "queued":
@@ -633,8 +641,25 @@ class TeamRunner:
                 and (not job["epic_mode"] or current is not None and p["epic_id"] == current["epic_id"])
                 and p["note"] != BUILDER_GONE]
 
+    def _piece_slot_available(self, job, team):
+        limit = self.e.cfg.max_direct_workers
+        parallel = team_rules.effective_parallel(team, limit)
+        live = self.store.live_attempts(job["id"])
+        return (self.e.running_count() < limit
+                and sum(bool(a["piece_id"]) for a in live) < parallel)
+
+    def _wait_for_piece_slot(self, job, p, team):
+        if self._piece_slot_available(job, team):
+            return False
+        note = f"waiting for a free worker (fleet limit {self.e.cfg.max_direct_workers})"
+        if p["note"] != note:
+            self.store.update_piece(job["id"], p["id"], note=note)
+        return True
+
     def _start_build(self, job, p, team):
         if self._parked:
+            return
+        if self._wait_for_piece_slot(job, p, team):
             return
         contact = self.e.cfg.contact(p["builder"])
         if contact is None or contact.archived or "direct" not in contact.modes or p["builder"] not in team["builders"]:
@@ -728,6 +753,8 @@ class TeamRunner:
 
     def _start_review(self, job, p, team, settings_doc, note=""):
         if self._parked:
+            return
+        if self._wait_for_piece_slot(job, p, team):
             return
         reviewer = team["piece_reviewer"]
         builder_models = self._builder_models(job, p["id"])
@@ -965,6 +992,9 @@ class TeamRunner:
     def _start_final(self, job, team, settings_doc):
         if self._parked:
             return
+        if self.e.running_count() >= self.e.cfg.max_direct_workers:
+            self.store.set_state(job["id"], "epic-final-pending", "waiting for a free worker for final review")
+            return
         epic = self.store.active_epic(job["id"]) if job["epic_mode"] else None
         current_scope = self._review_scope(job, epic)
         prior = self._quota_prior(job, "final-review")
@@ -983,6 +1013,8 @@ class TeamRunner:
                          else self.e.capacity.decide(self.e.cfg.contact(reviewer)))
         if provider is None:
             self.store.add_checkpoint(job["id"], f"final-review-failed: the reviewer is unavailable ({why})")
+            if job["state"] == "epic-final-pending":
+                self.store.set_state(job["id"], "leading", "the final reviewer is unavailable")
             return
         repos = Store.repos(job)
         bases = json.loads(job["bases_json"] or "{}")
@@ -1012,6 +1044,8 @@ class TeamRunner:
                 self._needs_you(job, f"local fallback final review could not start: {problem}")
                 return
             self.store.add_checkpoint(job["id"], f"final-review-failed: {problem}")
+            if job["state"] == "epic-final-pending":
+                self.store.set_state(job["id"], "leading", f"final review could not start: {problem}")
             return
         self.store.update_attempt(attempt_id, review_scope_hash=scope_hash)
         self.store.set_state(job["id"], "final-review", "", final_rounds=n)

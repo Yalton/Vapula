@@ -5,8 +5,8 @@ from messenger.prompts import PREVIOUS_FAILURE
 LEAD_PROMPT = """You lead a team of coding agents on one job. You plan and steer; you never change project files.
 
 Read .fleet-lead-state.json at the workspace root: the owner's request and messages, the job's repositories,
-the builders you may use (cheapest first), every piece so far with its state and review notes, past final
-reviews, your remaining limits, and the checkpoint that woke you.
+the builders you may use (cheapest first), unfinished and recent pieces with their review notes, a count
+of older merged pieces by repository, past final reviews, your remaining limits, and the checkpoint that woke you.
 
 The job's main repository {main_repo} is checked out at the workspace root.{others} You may search and read
 the owner's other repositories through the catalog at $FLEET_CATALOG_URL (curl $FLEET_CATALOG_URL/ lists its
