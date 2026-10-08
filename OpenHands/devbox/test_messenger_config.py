@@ -89,10 +89,16 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.limit("pieces"), 12)
         self.assertIsNone(cfg.limit("worker_budget"))  # the fleet's own per-worker budget
         self.assertEqual(cfg.limit("final_review_budget"), 800_000)
+        self.assertEqual((cfg.limit("lead_timeout_seconds"), cfg.limit("builder_timeout_seconds")),
+                         (1800, 3600))
+        self.assertEqual((cfg.limit("piece_review_timeout_seconds"), cfg.limit("final_review_timeout_seconds")),
+                         (900, 900))
         cfg = self.load_with({"team": {"pieces": 6}})
         self.assertEqual((cfg.limit("pieces"), cfg.limit("lead_runs")), (6, 25))
         cfg = self.load_with({"team": {"worker_budget": 300_000, "final_review_budget": 900_000}})
         self.assertEqual((cfg.limit("worker_budget"), cfg.limit("final_review_budget")), (300_000, 900_000))
+        cfg = self.load_with({"team": {"piece_review_timeout_seconds": 60}})
+        self.assertEqual(cfg.limit("piece_review_timeout_seconds"), 60)
 
     def test_the_old_budget_key_still_sets_the_worker_budget(self):
         cfg = self.load_with({"team": {"budget": 300_000}})
@@ -103,6 +109,7 @@ class ConfigTests(unittest.TestCase):
     def test_bad_team_limits_and_review_models_are_refused(self):
         for raw in ({"team": {"pieces": 0}}, {"team": {"surprise": 1}}, {"team": []},
                     {"team": {"worker_budget": 0}}, {"team": {"final_review_budget": True}},
+                    {"team": {"piece_review_timeout_seconds": 0}},
                     {"review_models": {"a": 3}}, {"review_models": ["a"]}):
             with self.subTest(raw=raw), self.assertRaises(config.ConfigError):
                 self.load_with(raw)

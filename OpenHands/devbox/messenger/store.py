@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, branch TEXT NOT NULL,
   workspace TEXT NOT NULL, provider TEXT NOT NULL, container TEXT NOT NULL DEFAULT '',
   runtime TEXT NOT NULL DEFAULT 'openhands', model TEXT NOT NULL DEFAULT '',
+  agent TEXT NOT NULL DEFAULT '',
   endpoint TEXT NOT NULL DEFAULT '', key TEXT NOT NULL DEFAULT '', conversation TEXT NOT NULL DEFAULT '',
   starting_sha TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT '', commit_sha TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
@@ -99,7 +100,7 @@ CREATE TABLE IF NOT EXISTS reviews (
   created_at TEXT NOT NULL);
 """
 ATTEMPT_FIELDS = {"container", "endpoint", "key", "conversation", "starting_sha", "stage",
-                  "commit_sha", "status", "detail", "finished_at", "runtime", "model"}
+                  "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent"}
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq",
                  "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent"}
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
@@ -124,6 +125,8 @@ MIGRATIONS = {
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'",
                  # The model the attempt launched with; steering and resumes keep it.
                  "model": "TEXT NOT NULL DEFAULT ''",
+                 # Actual team worker contact, including a substitute reviewer.
+                 "agent": "TEXT NOT NULL DEFAULT ''",
                  # Team jobs: the piece and role (lead, builder, reviewer) the attempt works for.
                  "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''",
                  # The newest event seq when the attempt was created: its own events come after it.
@@ -558,14 +561,14 @@ class Store:
                        (repo, 1 if created else 0, now(), v, thread_id))
 
     def new_attempt(self, thread_id, branch, workspace, provider, bead_seq=0, runtime="openhands", model="",
-                    piece_id="", role=""):
+                    piece_id="", role="", agent=""):
         with closing(self._connect()) as db, db:
             cur = db.execute("INSERT INTO attempts (thread_id, branch, workspace, provider, created_at,"
-                             " bead_seq, series, runtime, model, piece_id, role, event_seq)"
-                             " SELECT ?, ?, ?, ?, ?, ?, followups, ?, ?, ?, ?,"
+                             " bead_seq, series, runtime, model, piece_id, role, agent, event_seq)"
+                             " SELECT ?, ?, ?, ?, ?, ?, followups, ?, ?, ?, ?, ?,"
                              " (SELECT COALESCE(MAX(seq), 0) FROM events) FROM threads WHERE id = ?",
                              (thread_id, branch, workspace, provider, now(), bead_seq, runtime, model,
-                              piece_id, role, thread_id))
+                              piece_id, role, agent, thread_id))
             if cur.rowcount != 1:
                 raise KeyError(thread_id)
             return cur.lastrowid

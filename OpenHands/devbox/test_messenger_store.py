@@ -319,12 +319,13 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
         thread = store_module.Store(path).thread("d-old")
         self.assertEqual((thread["repo"], thread["state"], thread["repo_created"]), ("o/r", "merged", 0))
 
-    def test_attempts_record_their_model(self):
+    def test_attempts_record_their_model_and_agent(self):
         tid = self.store.create_direct("local", "yalt/lab", "x")
-        aid = self.store.new_attempt(tid, "b", "/w", "local", model="qwen3-coder:30b")
-        self.assertEqual(self.store.attempt(aid)["model"], "qwen3-coder:30b")
+        aid = self.store.new_attempt(tid, "b", "/w", "local", model="qwen3-coder:30b", agent="forge")
+        self.assertEqual((self.store.attempt(aid)["model"], self.store.attempt(aid)["agent"]),
+                         ("qwen3-coder:30b", "forge"))
         other = self.store.new_attempt(tid, "b", "/w", "local")
-        self.assertEqual(self.store.attempt(other)["model"], "")
+        self.assertEqual((self.store.attempt(other)["model"], self.store.attempt(other)["agent"]), ("", ""))
         self.store.update_attempt(other, model="m2")
         self.assertEqual(self.store.attempt(other)["model"], "m2")
 
@@ -339,7 +340,8 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
                    " VALUES ('d-old', 'b', '/w', 'local', 't')")
         db.commit(); db.close()
         store = Store(path)
-        self.assertEqual(store.current_attempt("d-old")["model"], "")
+        self.assertEqual((store.current_attempt("d-old")["model"], store.current_attempt("d-old")["agent"]),
+                         ("", ""))
 
 
 TEAM = {"lead": "frontier", "builders": ["local"], "piece_reviewer": "local",

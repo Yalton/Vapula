@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import secrets
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from fleet import isolation, launch, project, recovery, usage
@@ -103,13 +104,26 @@ class TeamRunner:
     def _drain(self, job):
         """A job that needs you steps its pieces' workers to the end but starts none, so their slots free.
 
-        Its live lead or final reviewer keeps running; that result is applied after the job resumes.
+        Its live lead or final reviewer keeps running until it finishes or times out.
+        Their ordinary result is applied after the job resumes.
         """
         self._parked = True
         try:
-            self._advance_pieces(job, Store.team(job), self.e.cfg.settings())
-        except Exception as exc:  # noqa: BLE001 - the owner's next wake retries; the reason stays theirs
-            print(f"messenger: {job['id']} needs-you: {self.e._clean(exc, 300)}", file=sys.stderr)
+            try:
+                self._advance_pieces(job, Store.team(job), self.e.cfg.settings())
+            except Exception as exc:  # noqa: BLE001 - piece failure must not skip worker deadlines
+                print(f"messenger: {job['id']} needs-you: {self.e._clean(exc, 300)}", file=sys.stderr)
+            for role in ("lead", "final-review"):
+                try:
+                    attempt = self._live(job, role)
+                    if attempt is not None and self._worker_status(attempt) == "TIMED_OUT":
+                        self.e.finish_worker(job, attempt, "TIMED_OUT")
+                        detail = self._ended(job, attempt, "TIMED_OUT", "the " + role.replace("-", " "))
+                        self.store.update_attempt(attempt["id"], detail=detail)
+                        current = self.store.thread(job["id"])
+                        self.store.set_state(job["id"], "needs-you", f"{current['reason']}; {detail} while parked")
+                except Exception as exc:  # noqa: BLE001 - one failed stop must not strand the other worker
+                    print(f"messenger: {job['id']} needs-you {role}: {self.e._clean(exc, 300)}", file=sys.stderr)
         finally:
             self._parked = False
 
@@ -120,6 +134,11 @@ class TeamRunner:
 
     def _resume(self, job):
         """A message, a retry or a team change wakes a job that needs you; its counters start afresh."""
+        if "timed out after" in job["reason"]:
+            self.store.add_checkpoint(job["id"], f"parked-worker: {job['reason']}")
+        for p in self.store.pieces(job["id"]):
+            if p["state"] == "reviewing" and p["failures"] and self._live(job, "piece-review", p["id"]) is None:
+                self.store.update_piece(job["id"], p["id"], failures=0)
         self.store.set_state(job["id"], "leading", "", lead_runs=0, invalid_batches=0, final_rounds=0)
 
     def _advance(self, job):
@@ -181,6 +200,15 @@ class TeamRunner:
     def _attempts(self, job, role, piece_id=""):
         return [a for a in self.store.attempts(job["id"]) if a["role"] == role and a["piece_id"] == piece_id]
 
+    def _worker_status(self, attempt):
+        """A running team turn expires at its role's wall-clock limit."""
+        status = self.e.worker_status(attempt)
+        if status:
+            return status
+        limit = self.e.cfg.limit(f"{attempt['role'].replace('-', '_')}_timeout_seconds")
+        started = datetime.fromisoformat(attempt["created_at"]).timestamp()
+        return "TIMED_OUT" if self.e.clock() - started >= limit else None
+
     def _repo_settings(self, repo):
         return self.e._settings({"repo": repo, "repo_created": 0})
 
@@ -197,6 +225,9 @@ class TeamRunner:
         Every runtime reports the broker's refusal as an error event, but only Claude Code tags it with
         the attempt's conversation, so the attempt's own events are found by when they were stored.
         """
+        if status == "TIMED_OUT":
+            limit = self.e.cfg.limit(f"{attempt['role'].replace('-', '_')}_timeout_seconds")
+            return f"{who} timed out after {limit} seconds"
         why = f"{who} ended {status}"
         for event in self.store.attempt_events_saying(attempt, EXHAUSTED):
             if event.get("type") == "error" and EXHAUSTED in str(event.get("error", "")).lower():
@@ -221,7 +252,7 @@ class TeamRunner:
                      self.e.opencode_runtime.model if use_opencode else launch.launched_model(provider))
             attempt_id = self.store.new_attempt(job["id"], branch, str(workdir), provider,
                                                 runtime="opencode" if use_opencode else "openhands", model=model,
-                                                piece_id=piece_id, role=role)
+                                                piece_id=piece_id, role=role, agent=agent)
             name = isolation.new_direct_name()
             self.store.update_attempt(attempt_id, container=name)  # before Docker can run it
             _, sha = recovery.prepare(workdir, clone, branch, token=self.e.token, source=source)
@@ -263,7 +294,7 @@ class TeamRunner:
     def _advance_lead(self, job, team, settings):
         attempt = self._live(job, "lead")
         if attempt is not None:
-            status = self.e.worker_status(attempt)
+            status = self._worker_status(attempt)
             if not status:
                 return
             self.e.finish_worker(job, attempt, status)
@@ -493,7 +524,7 @@ class TeamRunner:
         attempt = self._live(job, "builder", p["id"])
         if attempt is None:
             return self._start_build(job, p, team)  # a restart before launch, or no capacity yet
-        status = self.e.worker_status(attempt)
+        status = self._worker_status(attempt)
         if not status:
             return
         self.e.finish_worker(job, attempt, status)
@@ -541,19 +572,45 @@ class TeamRunner:
         if self._parked:
             return
         reviewer = team["piece_reviewer"]
-        provider, why = self.e.capacity.decide(self.e.cfg.contact(reviewer))
-        if provider is None:
-            if p["note"] != f"waiting for the reviewer: {why}":
-                self.store.update_piece(job["id"], p["id"], note=f"waiting for the reviewer: {why}")
-            return
-        chosen = self.e.cfg.engine_for(reviewer, provider)
-        built = self._attempts(job, "builder", p["id"])[-1]
-        swapped = team_rules.reviewer_engine(built["model"], chosen.model if chosen else "",
-                                             self.e.cfg.review_models, settings_doc.fleet.local_endpoint)
-        if swapped is not None:
-            # The owner sees the substitution on the piece until its next state change.
-            note = f"reviewed by {swapped.model} instead of {chosen.model}: same model as the builder"
-            provider, chosen = "local", swapped
+        built_model = self._attempts(job, "builder", p["id"])[-1]["model"]
+        if p["failures"]:
+            previous = self._attempts(job, "piece-review", p["id"])[-1]
+            replacement = team["final_reviewer"]
+            provider = None
+            chosen = None
+            if replacement not in (reviewer, p["builder"]):
+                other_provider, _ = self.e.capacity.decide(self.e.cfg.contact(replacement))
+                if other_provider is not None:
+                    other_engine = self.e.cfg.engine_for(replacement, other_provider)
+                    other_model = other_engine.model if other_engine else launch.launched_model(other_provider)
+                    if (other_provider, other_model) != (previous["provider"], previous["model"]) \
+                            and other_model != built_model:
+                        reviewer, provider, chosen = replacement, other_provider, other_engine
+            if provider is None:
+                mapped = dict(self.e.cfg.review_models).get(previous["model"])
+                if mapped and mapped not in (previous["model"], built_model):
+                    chosen = team_rules.reviewer_engine(previous["model"], previous["model"],
+                                                        self.e.cfg.review_models,
+                                                        settings_doc.fleet.local_endpoint)
+                    provider = "local" if chosen else None
+            if provider is None:
+                reason = f"piece {p['id']} reviewer failed; no independent replacement is available"
+                self.store.update_piece(job["id"], p["id"], note=reason)
+                return self._needs_you(job, reason)
+            note = f"retrying review with {chosen.model if chosen else provider} after reviewer failure"
+        else:
+            provider, why = self.e.capacity.decide(self.e.cfg.contact(reviewer))
+            if provider is None:
+                if p["note"] != f"waiting for the reviewer: {why}":
+                    self.store.update_piece(job["id"], p["id"], note=f"waiting for the reviewer: {why}")
+                return
+            chosen = self.e.cfg.engine_for(reviewer, provider)
+            swapped = team_rules.reviewer_engine(built_model, chosen.model if chosen else "",
+                                                 self.e.cfg.review_models, settings_doc.fleet.local_endpoint)
+            if swapped is not None:
+                # The owner sees the substitution on the piece until its next state change.
+                note = f"reviewed by {swapped.model} instead of {chosen.model}: same model as the builder"
+                provider, chosen = "local", swapped
         settings = self._repo_settings(p["repo"])
         n = len(self._attempts(job, "piece-review", p["id"])) + 1
         attempt_id, problem = self._start(
@@ -573,7 +630,7 @@ class TeamRunner:
         attempt = self._live(job, "piece-review", p["id"])
         if attempt is None:
             return self._start_review(job, p, team, settings_doc)
-        status = self.e.worker_status(attempt)
+        status = self._worker_status(attempt)
         if not status:
             return
         self.e.finish_worker(job, attempt, status)
@@ -583,7 +640,8 @@ class TeamRunner:
             self.store.update_attempt(attempt["id"], detail=problem)
             return self._reviewer_failed(job, p, team, settings_doc, problem, attempt["model"])
         round_ = p["review_rounds"] + 1
-        self.store.add_review(job["id"], p["id"], "piece", round_, team["piece_reviewer"], attempt["model"],
+        self.store.add_review(job["id"], p["id"], "piece", round_, attempt["agent"] or team["piece_reviewer"],
+                              attempt["model"],
                               verdict["verdict"], verdict["notes"])
         if verdict["verdict"] == "approve":
             self.store.update_piece(job["id"], p["id"], state="publishing", failures=0, note="")
@@ -594,15 +652,13 @@ class TeamRunner:
         self._start_build(job, self.store.piece(job["id"], p["id"]), team)
 
     def _reviewer_failed(self, job, p, team, settings_doc, problem, model):
-        """The next reviewer starts at once; a second failure in a round approves without review."""
+        """Retry with an independent reviewer once; never publish an unreviewed piece."""
         if p["failures"] < 1:
             self.store.update_piece(job["id"], p["id"], failures=p["failures"] + 1)
             return self._start_review(job, self.store.piece(job["id"], p["id"]), team, settings_doc)
-        self.store.add_review(job["id"], p["id"], "piece", p["review_rounds"] + 1, team["piece_reviewer"], model,
-                              "approve", [f"reviewer failed twice ({problem[:500]}); approved without review"])
-        self.store.update_piece(job["id"], p["id"], state="publishing", failures=0,
-                                note="reviewer failed twice; approved without review")
-        return self._publishing(job, self.store.piece(job["id"], p["id"]), team, settings_doc)
+        reason = f"piece {p['id']} review failed twice: {problem[:500]}; change the team or retry"
+        self.store.update_piece(job["id"], p["id"], failures=p["failures"] + 1, note=reason)
+        self._needs_you(job, reason)
 
     def _publishing(self, job, p, team, settings_doc):
         """Push the reviewed commit and open its pull request; both steps are idempotent."""
@@ -733,7 +789,7 @@ class TeamRunner:
         attempt = self._live(job, "final-review")
         if attempt is None:
             return
-        status = self.e.worker_status(attempt)
+        status = self._worker_status(attempt)
         if not status:
             return
         self.e.finish_worker(job, attempt, status)

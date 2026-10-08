@@ -1,6 +1,8 @@
 import json
 import unittest
+from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 from team_fixture import TEAM, TeamCase, piece
 
@@ -36,6 +38,66 @@ class FinalTests(TeamCase):
         self.tick()
         self.lead_says({"done": "Co-op is in."})
         self.assertEqual(self.thread()["state"], "merged")
+
+    def test_lead_timeout_stops_worker_and_wakes_a_retry(self):
+        self.tick()
+        first = self.live("lead")
+        started = datetime.fromisoformat(first["created_at"]).timestamp()
+        self.eng.clock = lambda: started + self.cfg.limit("lead_timeout_seconds") + 1
+        self.tick()
+        self.assertEqual(self.store.attempt(first["id"])["status"], "TIMED_OUT")
+        self.assertTrue(self.woke("rejected: the lead timed out after 1800 seconds"))
+
+    def test_final_reviewer_timeout_wakes_the_lead_without_approval(self):
+        self.merged_one()
+        self.lead_says({"final_review": True})
+        first = self.live("final-review")
+        started = datetime.fromisoformat(first["created_at"]).timestamp()
+        self.eng.clock = lambda: started + self.cfg.limit("final_review_timeout_seconds") + 1
+        self.tick()
+        self.assertEqual(self.store.attempt(first["id"])["status"], "TIMED_OUT")
+        self.assertTrue(self.woke("final-review-failed: the final reviewer timed out after 900 seconds"))
+        self.assertEqual([r for r in self.store.reviews(self.job) if r["kind"] == "final"], [])
+
+    def test_parked_lead_timeout_stops_and_revokes_without_resuming_job(self):
+        self.tick()
+        attempt = self.live("lead")
+        self.store.set_state(self.job, "needs-you", "waiting for owner")
+        started = datetime.fromisoformat(attempt["created_at"]).timestamp()
+        self.eng.clock = lambda: started + self.cfg.limit("lead_timeout_seconds") + 1
+        with patch("fleet.launch.stop_and_revoke") as stop:
+            self.eng.team.tick()
+        stop.assert_called_once_with(attempt["container"])
+        self.assertEqual(self.store.attempt(attempt["id"])["status"], "TIMED_OUT")
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("timed out", self.thread()["reason"])
+        self.assertEqual(self.store.checkpoints(self.job), [])
+
+    def test_parked_final_reviewer_timeout_stops_and_revokes(self):
+        self.merged_one()
+        self.lead_says({"final_review": True})
+        attempt = self.live("final-review")
+        self.store.set_state(self.job, "needs-you", "waiting for owner")
+        started = datetime.fromisoformat(attempt["created_at"]).timestamp()
+        self.eng.clock = lambda: started + self.cfg.limit("final_review_timeout_seconds") + 1
+        with patch("fleet.launch.stop_and_revoke") as stop:
+            self.eng.team.tick()
+        stop.assert_called_once_with(attempt["container"])
+        self.assertEqual(self.store.attempt(attempt["id"])["status"], "TIMED_OUT")
+        self.assertEqual(self.thread()["state"], "needs-you")
+
+    def test_parked_lead_timeout_survives_piece_processing_error(self):
+        self.tick()
+        attempt = self.live("lead")
+        self.store.set_state(self.job, "needs-you", "waiting for owner")
+        started = datetime.fromisoformat(attempt["created_at"]).timestamp()
+        self.eng.clock = lambda: started + self.cfg.limit("lead_timeout_seconds") + 1
+        with patch.object(self.eng.team, "_advance_pieces", side_effect=RuntimeError("Gitea down")), \
+                patch("fleet.launch.stop_and_revoke") as stop:
+            self.eng.team.tick()
+        stop.assert_called_once_with(attempt["container"])
+        self.assertEqual(self.store.attempt(attempt["id"])["status"], "TIMED_OUT")
+        self.assertEqual(self.thread()["state"], "needs-you")
 
     def test_gaps_go_to_the_lead_and_the_round_limit_needs_you(self):
         self.merged_one()
