@@ -458,10 +458,10 @@ class Engine:
         self.store.update_attempt(attempt_id, container=name)
         try:
             if quota_source is not None:
-                candidate = recovery.import_candidate(quota_source["workspace"], workdir, clone, branch,
-                                                      token=self.token, starting_sha=quota_source["starting_sha"])
-                if candidate is None:
+                if not Path(quota_source["workspace"]).is_dir():
                     raise RuntimeError("quota handoff workspace is missing")
+                recovery.import_candidate(quota_source["workspace"], workdir, clone, branch,
+                                          token=self.token, starting_sha=quota_source["starting_sha"])
                 starting_sha = quota_source["starting_sha"]
             else:
                 _, starting_sha = recovery.prepare(workdir, clone, branch, token=self.token, source=source)
@@ -650,11 +650,11 @@ class Engine:
         self.store.update_attempt(attempt_id, container=name)  # before Docker can run it, as in _launch
         try:
             if quota_source is not None:
-                candidate = recovery.import_candidate(quota_source["workspace"], workdir,
-                                                      str(self.thread_repo(thread)), branch, token=self.token,
-                                                      starting_sha=quota_source["starting_sha"])
-                if candidate is None:
+                if not Path(quota_source["workspace"]).is_dir():
                     raise RuntimeError("quota handoff workspace is missing")
+                recovery.import_candidate(quota_source["workspace"], workdir,
+                                          str(self.thread_repo(thread)), branch, token=self.token,
+                                          starting_sha=quota_source["starting_sha"])
                 sha = quota_source["starting_sha"]
             else:
                 recovery.prepare(workdir, str(self.thread_repo(thread)), branch, token=self.token, source=sha)

@@ -57,6 +57,21 @@ class RecoveryTests(TeamCase):
         self.assertEqual((Path(successor["workspace"]) / "lead-progress.txt").read_text(), "partial plan")
         self.assertEqual(self.store.attempt(first["id"])["status"], "continued")
 
+    def test_unchanged_lead_workspace_can_continue_after_quota(self):
+        self.tick()
+        first = self.live("lead")
+        self.enable_auto_fallback()
+        self.store.add_events(self.job, [{"id": "unchanged-lead-quota", "type": "error",
+                                          "error": "You've hit your usage limit"}], role="lead")
+        self.finish("lead", status="ERROR")
+        self.tick()
+        with patch("fleet.recovery.import_candidate", return_value=None) as imported:
+            self.tick()
+        imported.assert_called_once()
+        successor = self.live("lead")
+        self.assertIsNotNone(successor)
+        self.assertEqual((successor["provider"], successor["continuation_of"]), ("local", first["id"]))
+
     def test_piece_review_quota_handoff_keeps_the_piece_unpublished(self):
         self.enable_auto_fallback()
         self.store.set_team(self.job, {"lead": "frontier", "builders": ["local", "codex"],

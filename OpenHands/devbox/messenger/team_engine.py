@@ -13,7 +13,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from fleet import isolation, launch, project, recovery, usage
+from fleet import isolation, launch, project, recovery, settings as fleet_settings, usage
 from messenger import engine as base
 from messenger import lead, pieces, plan, review, team as team_rules, team_prompts
 from messenger.store import FINAL, Store, now
@@ -209,6 +209,28 @@ class TeamRunner:
     def _attempts(self, job, role, piece_id=""):
         return [a for a in self.store.attempts(job["id"]) if a["role"] == role and a["piece_id"] == piece_id]
 
+    def _builder_models(self, job, piece_id):
+        """Models that authored the current candidate, including quota predecessors."""
+        attempts = self._attempts(job, "builder", piece_id)
+        if not attempts:
+            return set()
+        models, seen = set(), set()
+        attempt = attempts[-1]
+        while attempt is not None and attempt["id"] not in seen:
+            seen.add(attempt["id"])
+            if attempt["model"]:
+                models.add(attempt["model"])
+            attempt = self.store.attempt(attempt["continuation_of"]) if attempt["continuation_of"] else None
+        return models
+
+    def _independent_review_engine(self, reviewer_model, builder_models, settings_doc):
+        """Pick a configured local review model outside every author model."""
+        choices = [dict(self.e.cfg.review_models).get(reviewer_model)]
+        choices.extend(model for pair in self.e.cfg.review_models for model in pair)
+        model = next((model for model in choices if model and model not in builder_models), "")
+        return (fleet_settings.ResolvedEngine("opencode", "local", model, settings_doc.fleet.local_endpoint)
+                if model else None)
+
     def _worker_status(self, attempt):
         """A running team turn expires at its role's wall-clock limit."""
         status = self.e.worker_status(attempt)
@@ -265,7 +287,8 @@ class TeamRunner:
         if quota_prior is not None:
             provider = "local"
             resolved = resolved or self.e.cfg.engine_for(agent, provider)
-            if quota_prior["provider"] == "local" and resolved is not None:
+            if (quota_prior["provider"] == "local" and resolved is not None
+                    and not (role == "piece-review" and resolved.model != quota_prior["model"])):
                 resolved = type(resolved)(resolved.runtime, resolved.provider, quota_prior["model"], resolved.endpoint)
             use_opencode = not read_only and self.e.opencode_runtime is not None
             prompt += ("\n\nThe frontier subscription reached its usage limit. Continue this same "
@@ -284,11 +307,11 @@ class TeamRunner:
             name = isolation.new_direct_name()
             self.store.update_attempt(attempt_id, container=name)  # before Docker can run it
             if quota_prior is not None:
-                candidate = recovery.import_candidate(quota_prior["workspace"], workdir, clone, branch,
-                                                      token=self.e.token,
-                                                      starting_sha=quota_prior["starting_sha"])
-                if candidate is None:
+                if not Path(quota_prior["workspace"]).is_dir():
                     raise RuntimeError("quota handoff workspace is missing")
+                recovery.import_candidate(quota_prior["workspace"], workdir, clone, branch,
+                                          token=self.e.token,
+                                          starting_sha=quota_prior["starting_sha"])
                 sha = quota_prior["starting_sha"]
             else:
                 _, sha = recovery.prepare(workdir, clone, branch, token=self.e.token, source=source)
@@ -643,19 +666,16 @@ class TeamRunner:
         if self._parked:
             return
         reviewer = team["piece_reviewer"]
-        built_model = self._attempts(job, "builder", p["id"])[-1]["model"]
+        builder_models = self._builder_models(job, p["id"])
         quota_prior = self._quota_prior(job, "piece-review", p["id"])
         if quota_prior is not None:
             reviewer = quota_prior["agent"] or reviewer
             provider = "local"
             chosen = self.e.cfg.engine_for(reviewer, provider)
-            if chosen is not None and chosen.model == built_model:
-                swapped = team_rules.reviewer_engine(built_model, chosen.model,
-                                                     self.e.cfg.review_models,
-                                                     settings_doc.fleet.local_endpoint)
-                if swapped is None:
+            if chosen is not None and chosen.model in builder_models:
+                chosen = self._independent_review_engine(chosen.model, builder_models, settings_doc)
+                if chosen is None:
                     return self._stuck(job, p, "no independent reviewer model is available")
-                chosen = swapped
             note = f"continuing review on local model {chosen.model if chosen else 'local'}"
         elif p["failures"]:
             previous = self._attempts(job, "piece-review", p["id"])[-1]
@@ -668,11 +688,11 @@ class TeamRunner:
                     other_engine = self.e.cfg.engine_for(replacement, other_provider)
                     other_model = other_engine.model if other_engine else launch.launched_model(other_provider)
                     if (other_provider, other_model) != (previous["provider"], previous["model"]) \
-                            and other_model != built_model:
+                            and other_model not in builder_models:
                         reviewer, provider, chosen = replacement, other_provider, other_engine
             if provider is None:
                 mapped = dict(self.e.cfg.review_models).get(previous["model"])
-                if mapped and mapped not in (previous["model"], built_model):
+                if mapped and mapped != previous["model"] and mapped not in builder_models:
                     chosen = team_rules.reviewer_engine(previous["model"], previous["model"],
                                                         self.e.cfg.review_models,
                                                         settings_doc.fleet.local_endpoint)
@@ -689,14 +709,14 @@ class TeamRunner:
                     self.store.update_piece(job["id"], p["id"], note=f"waiting for the reviewer: {why}")
                 return
             chosen = self.e.cfg.engine_for(reviewer, provider)
-            swapped = team_rules.reviewer_engine(built_model, chosen.model if chosen else "",
-                                                 self.e.cfg.review_models, settings_doc.fleet.local_endpoint)
-            if swapped is not None:
+            chosen_model = chosen.model if chosen else launch.launched_model(provider)
+            if chosen_model in builder_models:
+                swapped = self._independent_review_engine(chosen_model, builder_models, settings_doc)
+                if swapped is None:
+                    return self._stuck(job, p, "no independent reviewer model is available")
                 # The owner sees the substitution on the piece until its next state change.
-                note = f"reviewed by {swapped.model} instead of {chosen.model}: same model as the builder"
+                note = f"reviewed by {swapped.model} instead of {chosen_model}: same model as the builder"
                 provider, chosen = "local", swapped
-            elif chosen is not None and built_model == chosen.model:
-                return self._stuck(job, p, "no independent reviewer model is available")
         settings = self._repo_settings(p["repo"])
         n = len(self._attempts(job, "piece-review", p["id"])) + 1
         attempt_id, problem = self._start(

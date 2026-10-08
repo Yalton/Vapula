@@ -81,6 +81,7 @@ class LaunchTests(unittest.TestCase):
                                        local_fallback=True),), ("o/r",), "x:y", 1)
         tid = self.store.create_direct("auto", "o/r", "finish task")
         old_workspace = self.eng.workspace_root / f"o-r-{tid}-1"
+        old_workspace.mkdir(parents=True)
         old = self.store.new_attempt(tid, f"direct/{tid}", str(old_workspace), "claude")
         self.store.update_attempt(old, status="quota-switch", starting_sha="sha0", finished_at=now())
         with patch("fleet.isolation.running_containers", return_value=set()), \

@@ -107,6 +107,7 @@ class RecoveryTests(unittest.TestCase):
     def test_clean_workspace_is_not_retried_as_a_candidate(self):
         worker, start, remote = self._worker()
         self.assertIsNone(self._import(worker, start, remote))
+        self.assertTrue((Path(self.tempdir.name) / "trusted" / ".git").is_dir())
 
     def test_missing_worker_workspace_is_not_a_candidate(self):
         self.assertIsNone(recovery.import_candidate(

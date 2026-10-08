@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from messenger import engine
+from messenger.store import now
 from team_fixture import TeamCase, piece
 
 
@@ -76,6 +77,24 @@ class ReviewTests(Planned):
         self.plan(piece(pid))
         self.finish("builder", pid)
         self.tick()
+
+    def test_reviewer_is_independent_of_every_builder_in_quota_lineage(self):
+        self.built()
+        first_builder = self.eng.team._attempts(self.thread(), "builder", "p1")[0]
+        self.store.update_attempt(first_builder["id"], model="opus")
+        second_builder = self.store.new_attempt(self.job, first_builder["branch"], first_builder["workspace"],
+                                                "local", role="builder", piece_id="p1",
+                                                model="nemotron-lightning:128k",
+                                                continuation_of=first_builder["id"])
+        self.store.update_attempt(second_builder, status="FINISHED", finished_at=now())
+        previous_review = self.live("piece-review", "p1")
+        self.store.update_attempt(previous_review["id"], status="interrupted", finished_at=now())
+        self.cfg._cfg = dataclasses.replace(self.cfg._cfg, review_models=(("opus", "gpt-oss-120b"),))
+        self.eng.team._start_review(self.thread(), self.store.piece(self.job, "p1"),
+                                    self.store.team(self.thread()), self.cfg.settings())
+        reviewer = self.live("piece-review", "p1")
+        self.assertEqual((reviewer["provider"], reviewer["model"]), ("local", "gpt-oss-120b"))
+        self.assertNotIn(reviewer["model"], self.eng.team._builder_models(self.thread(), "p1"))
 
     def test_approval_opens_a_pull_request_into_integration(self):
         self.built()
