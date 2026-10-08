@@ -31,7 +31,9 @@ class RecoveryTests(TeamCase):
 
     @staticmethod
     def import_partial(source, dest, *args, **kwargs):
-        shutil.copytree(source, dest, dirs_exist_ok=True)
+        # Real import_candidate never carries read-only sibling fixtures forward.
+        shutil.copytree(source, dest, dirs_exist_ok=True,
+                        ignore=lambda root, names: {".fleet-repos"} if Path(root) == Path(source) else set())
         return MagicMock(workspace=Path(dest))
 
     def test_lead_quota_handoff_survives_restart_without_new_run(self):

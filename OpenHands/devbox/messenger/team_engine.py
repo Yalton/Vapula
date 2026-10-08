@@ -128,7 +128,7 @@ class TeamRunner:
     def _drain(self, job):
         """A job that needs you steps its pieces' workers to the end but starts none, so their slots free.
 
-        Its live lead or final reviewer keeps running until it finishes or times out.
+        Its live lead or final reviewer keeps running until it finishes or fails.
         Their ordinary result is applied after the job resumes.
         """
         self._parked = True
@@ -140,9 +140,14 @@ class TeamRunner:
             for role in ("lead", "final-review"):
                 try:
                     attempt = self._live(job, role)
-                    if attempt is not None and self._worker_status(attempt) == "TIMED_OUT":
-                        self.e.finish_worker(job, attempt, "TIMED_OUT")
-                        detail = self._ended(job, attempt, "TIMED_OUT", "the " + role.replace("-", " "))
+                    status = self._worker_status(attempt) if attempt is not None else None
+                    marker = f"lead-tool-loop-{attempt['id']}" if attempt is not None else ""
+                    looped = (role == "lead" and status == "ERROR" and any(
+                        event.get("id") == marker and event.get("type") == "error"
+                        for event in self.store.attempt_events_saying(attempt, marker)))
+                    if status == "TIMED_OUT" or looped:
+                        self.e.finish_worker(job, attempt, status)
+                        detail = self._ended(job, attempt, status, "the " + role.replace("-", " "))
                         self.store.update_attempt(attempt["id"], detail=detail)
                         current = self.store.thread(job["id"])
                         self.store.set_state(job["id"], "needs-you", f"{current['reason']}; {detail} while parked")
@@ -288,6 +293,13 @@ class TeamRunner:
         status = self.e.worker_status(attempt)
         if status:
             return status
+        if (attempt["role"] == "lead" and attempt["runtime"] == "opencode-worker"
+                and self.store.repeated_tool_result(attempt)):
+            self.store.add_events(attempt["thread_id"], [{"id": f"lead-tool-loop-{attempt['id']}",
+                                  "timestamp": now(), "type": "error",
+                                  "error": "lead repeated the same tool call and result 8 times"}],
+                                  role="lead")
+            return "ERROR"
         limit = self.e.cfg.limit(f"{attempt['role'].replace('-', '_')}_timeout_seconds")
         started = datetime.fromisoformat(attempt["created_at"]).timestamp()
         return "TIMED_OUT" if self.e.clock() - started >= limit else None
@@ -333,6 +345,11 @@ class TeamRunner:
         for event in self.store.attempt_events_saying(attempt, EXHAUSTED):
             if event.get("type") == "error" and EXHAUSTED in str(event.get("error", "")).lower():
                 return f"{why}: {EXHAUSTED}"
+        if who == "the lead" and status == "ERROR":
+            marker = f"lead-tool-loop-{attempt['id']}"
+            for event in self.store.attempt_events_saying(attempt, marker):
+                if event.get("id") == marker and event.get("type") == "error":
+                    return f"{why}: repeated identical tool results"
         return why
 
     def _start(self, job, *, role, agent, provider, workdir, clone, source, branch, prompt, settings,
@@ -482,9 +499,9 @@ class TeamRunner:
         builders = team_rules.builder_order(team, settings_doc)
         resuming = self._quota_prior(job, "lead") is not None
         n = job["lead_runs"] if resuming else job["lead_runs"] + 1
-        workdir = self.e.workspace_root / f"{job['id']}-lead{n}"
-        if resuming:
-            workdir = self.e.workspace_root / f"{job['id']}-lead{n}-local-{len(self._attempts(job, 'lead')) + 1}"
+        # lead_runs resets after each merge; an attempt's checkout never does.
+        # Reusing lead1 would trip the reserved .fleet-repos guard on its next run.
+        workdir = self.e.workspace_root / f"{job['id']}-lead{len(self._attempts(job, 'lead')) + 1}"
         checkpoints = [] if resuming else self.store.take_checkpoints(job["id"])
         try:
             state = lead.lead_state(

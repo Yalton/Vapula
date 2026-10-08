@@ -13,6 +13,7 @@ import os
 import secrets
 import sqlite3
 import time
+from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1051,6 +1052,35 @@ class Store:
             "SELECT body FROM events WHERE thread_id = ? AND piece_id = ? AND role = ? AND seq > ?"
             " AND instr(lower(body), ?) > 0 ORDER BY seq",
             (attempt["thread_id"], attempt["piece_id"], attempt["role"], attempt["event_seq"], text.lower()))]
+
+    def repeated_tool_result(self, attempt, *, threshold=8, window=250):
+        """Whether one team attempt repeated an identical completed tool result.
+
+        Each OpenCode tool call sends running and completed updates. Count its
+        call ID once, across a bounded window of this attempt's own events.
+        This also catches alternating calls that OpenCode's consecutive-call
+        doom-loop guard misses.
+        """
+        rows = self._rows(
+            "SELECT body FROM events WHERE thread_id = ? AND piece_id = ? AND role = ? AND seq > ?"
+            " ORDER BY seq DESC LIMIT ?",
+            (attempt["thread_id"], attempt["piece_id"], attempt["role"], attempt["event_seq"], window))
+        calls, results = set(), Counter()
+        for row in rows:
+            event = json.loads(row["body"])
+            if (event.get("type") != "tool_call" or event.get("status") not in {"completed", "error"}
+                    or event.get("childSessionId")):
+                continue
+            call_id = event.get("callId")
+            if not call_id or call_id in calls:
+                continue
+            calls.add(call_id)
+            key = json.dumps((event.get("tool"), event.get("args"), event.get("output")),
+                             sort_keys=True, default=str)
+            results[key] += 1
+            if results[key] >= threshold:
+                return True
+        return False
 
     def last_event_timestamp(self, thread_id, piece_id=None, role=None):
         sql, args = "SELECT MAX(timestamp) AS t FROM events WHERE thread_id = ?", [thread_id]

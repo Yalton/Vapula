@@ -151,6 +151,61 @@ class FinalTests(TeamCase):
         self.assertIn("timed out", self.thread()["reason"])
         self.assertEqual(self.store.checkpoints(self.job), [])
 
+    def test_parked_looping_lead_stops_even_after_its_deadline(self):
+        self.tick()
+        attempt = self.live("lead")
+        self.store.update_attempt(attempt["id"], runtime="opencode-worker")
+        self.store.set_state(self.job, "needs-you", "waiting for owner")
+        started = datetime.fromisoformat(attempt["created_at"]).timestamp()
+        self.eng.clock = lambda: started + self.cfg.limit("lead_timeout_seconds") + 1
+        for n in range(16):
+            self.store.add_events(self.job, [{"id": f"parked-grep-{n}", "type": "tool_call",
+                                             "tool": "grep", "args": {"path": str(n % 2)},
+                                             "callId": f"parked-call-{n}", "status": "completed",
+                                             "output": "No files found"}], role="lead")
+        with patch("fleet.launch.stop_and_revoke") as stop:
+            self.eng.team.tick()
+        stop.assert_called_once_with(attempt["container"])
+        self.assertEqual(self.store.attempt(attempt["id"])["status"], "ERROR")
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("waiting for owner", self.thread()["reason"])
+        self.assertIn("repeated identical tool results", self.thread()["reason"])
+        self.assertEqual(self.store.checkpoints(self.job), [])
+
+    def test_parked_quota_error_keeps_its_local_continuation(self):
+        self.tick()
+        first = self.live("lead")
+        raw = json.loads((self.root / "fleet.json").read_text())
+        next(a for a in raw["agents"] if a["id"] == "frontier")["engine"]["fallback_model"] = "fallback-model"
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        fleet_settings._cache.pop(self.root / "fleet.json", None)
+        (Path(first["workspace"]) / "lead-progress.txt").write_text("partial plan")
+        self.store.add_events(self.job, [{"id": "parked-quota", "type": "error",
+                                          "error": "You've hit your usage limit"}], role="lead")
+        self.store.add_events(self.job, [{"id": "mentioned-loop", "type": "token",
+                                          "content": "lead repeated the same tool call and result 8 times"}], role="lead")
+        self.cap.decide.side_effect = lambda contact: ("local", "usage full")
+        self.status[first["id"]] = "ERROR"
+        self.store.set_state(self.job, "needs-you", "waiting for owner")
+        self.eng.team.tick()
+        self.assertIsNone(self.store.attempt(first["id"])["finished_at"])
+        self.assertEqual(self.thread()["reason"], "waiting for owner")
+
+        self.store.add_checkpoint(self.job, "owner-message")
+        self.eng.team.tick()
+        self.assertEqual(self.store.attempt(first["id"])["status"], "quota-switch")
+
+        def imported(source, dest, *args, **kwargs):
+            shutil.copytree(source, dest, dirs_exist_ok=True,
+                            ignore=lambda root, names: {".fleet-repos"} if Path(root) == Path(source) else set())
+            return MagicMock(workspace=Path(dest))
+
+        with patch("fleet.recovery.import_candidate", side_effect=imported):
+            self.eng.team.tick()
+        second = self.live("lead")
+        self.assertEqual((second["provider"], second["continuation_of"]), ("local", first["id"]))
+        self.assertEqual((Path(second["workspace"]) / "lead-progress.txt").read_text(), "partial plan")
+
     def test_parked_final_reviewer_timeout_stops_and_revokes(self):
         self.merged_one()
         self.lead_says({"final_review": True})
@@ -195,7 +250,9 @@ class FinalTests(TeamCase):
         self.assertEqual(self.thread()["final_rounds"], 1)
 
         def imported(source, dest, *args, **kwargs):
-            shutil.copytree(source, dest, dirs_exist_ok=True)
+            # The real importer excludes the prior attempt's read-only repo fixtures.
+            shutil.copytree(source, dest, dirs_exist_ok=True,
+                            ignore=lambda root, names: {".fleet-repos"} if Path(root) == Path(source) else set())
             return MagicMock(workspace=Path(dest))
 
         with patch("fleet.recovery.import_candidate", side_effect=imported):

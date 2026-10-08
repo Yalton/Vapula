@@ -37,6 +37,9 @@ Rules:
 - limits.lead_runs_left counts your runs since a piece last merged; every merge resets it. When it runs out
   with nothing merging, the job stops and waits for the owner.
 - A cancelled piece is already resolved; do not cancel it again.
+- Builders run tests and piece reviewers check their changes. Do not rerun piece tests or search for
+  missing tests in a lead turn. When all pieces are resolved, request final_review so the final reviewer
+  checks the whole request; if work remains, add a focused repair piece.
 - Never ask the owner questions you could answer by reading the code; decide and say what you assumed.
 """
 
