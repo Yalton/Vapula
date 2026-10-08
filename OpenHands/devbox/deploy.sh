@@ -126,6 +126,10 @@ fi
 
 # Workers must run the pinned image the controller was tested against. Built
 # before the broker and the scan timer, so no scan launches a stale image.
+# A deferred Messenger restart keeps its original image digest in the live
+# process even if worker-image.env was replaced by an earlier deploy. Keep that
+# exact image tagged before replacing latest; fail before build if it is gone.
+ssh "$HOST" "PYTHONPATH=${DEST} python3 -m fleet.pin_worker_image"
 tar -C "$stage" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar -C /tmp -xf - \
   && image=\$(docker build -q -t fleet-worker:latest /tmp/worker-image) \
   && rm -rf /tmp/worker-image \

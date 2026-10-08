@@ -47,6 +47,8 @@ FAKE_SSH = textwrap.dedent("""\
         print(f"{digest}  {relative}")
     elif "bd --version" in command:
         print(os.environ.get("FAKE_BD_VERSION", "bd version 1.3.0 (f45b249ce)"))
+    elif "-m fleet.pin_worker_image" in command:
+        sys.exit(1 if os.environ.get("FAKE_PIN_FAIL") == "yes" else 0)
     elif "enable fleet-messenger.service" in command:
         print("messenger: enabled")
     elif "messenger.direct_containers" in command:
@@ -97,7 +99,8 @@ def eyesol8_repo(root: Path) -> tuple[str, str]:
 class DeployTests(unittest.TestCase):
     def deploy(self, *, active="yes", before="a", after="b", workers="", direct="", icc="false",
                ok=True, script=None, timer="enabled active", docker_fails=False, scanning="no",
-               restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)", eyesol8_rev=None):
+               restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)", eyesol8_rev=None,
+               pin_fails=False):
         with tempfile.TemporaryDirectory() as tmp:
             eyesol8_url, rev = eyesol8_repo(Path(tmp))
             bin_dir = Path(tmp) / "bin"
@@ -112,6 +115,7 @@ class DeployTests(unittest.TestCase):
                    "FAKE_ICC": icc, "FAKE_TIMER": timer,
                    "FAKE_DOCKER_FAIL": "1" if docker_fails else "", "FAKE_SCANNING": scanning,
                    "FAKE_RESTART_RC": str(restart_rc), "FAKE_BD_VERSION": bd_version,
+                   "FAKE_PIN_FAIL": "yes" if pin_fails else "no",
                    "FLEET_EYESOL8_REPO": eyesol8_url, "FLEET_EYESOL8_REV": eyesol8_rev or rev}
             result = subprocess.run(["bash", str(script or SRC / "deploy.sh")], env=env, text=True,
                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
@@ -200,9 +204,11 @@ class DeployTests(unittest.TestCase):
 
     def test_image_and_broker_come_before_the_scan_timer(self):
         _, log = self.deploy()
+        pin = self.index(log, "-m fleet.pin_worker_image")
         build = self.index(log, "docker build")
         broker = self.index(log, "enable --now fleet-broker.service")
         timer = self.index(log, "enable --now agent-fleet-scan.timer")
+        self.assertLess(pin, build)
         self.assertLess(build, broker)
         self.assertLess(broker, timer)
         self.assertIn("python3 -m fleet.image_smoke", log[build])
@@ -210,6 +216,12 @@ class DeployTests(unittest.TestCase):
                         log[build].index("python3 -m fleet.image_smoke"))
         self.assertLess(log[build].index("python3 -m fleet.image_smoke"),
                         log[build].index("worker-image.env"))
+
+    def test_missing_active_messenger_image_stops_before_build(self):
+        result, log = self.deploy(pin_fails=True, ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(any("-m fleet.pin_worker_image" in line for line in log))
+        self.assertFalse(any("docker build" in line for line in log))
 
     def test_the_image_build_context_carries_eyesol8_at_the_pinned_commit(self):
         self.deploy()
