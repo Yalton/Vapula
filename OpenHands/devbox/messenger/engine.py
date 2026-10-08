@@ -554,8 +554,8 @@ class Engine:
         if attempt["runtime"] == "claude-code":
             self._drop_claude_state(attempt)
 
-    def _quiesce_direct_attempt(self, attempt):
-        """Prove a direct worker stopped and its grant was revoked before forgetting it."""
+    def _quiesce_attempt(self, attempt):
+        """Prove a worker stopped and its grant was revoked before finishing it."""
         if attempt["cleanup_done"]:
             return
         name = attempt["container"]
@@ -1288,29 +1288,31 @@ class Engine:
         text = (text or "").strip()
         if not text or len(text) > MESSAGE_LIMIT:
             raise ValueError(f"message must be 1-{MESSAGE_LIMIT} characters")
-        self.store.add_message(thread_id, text)
         if thread["kind"] == "team":
-            self.store.add_checkpoint(thread_id, "owner-message")
+            self.store.add_team_message(thread_id, text)
+        else:
+            self.store.add_message(thread_id, text)
         self._wake()
         return "queued"
 
     def retry(self, thread_id):
         """Record a retry request on a stalled/stopped chat or a team job that needs you."""
         thread = self.store.thread(thread_id)
-        if thread and thread["kind"] == "team" and thread["state"] == "needs-you":
-            self.store.add_checkpoint(thread_id, "retry")
+        if thread and thread["kind"] == "team" and self.store.request_team_retry(thread_id):
             self._wake()
         elif thread and thread["kind"] == "direct" and self.store.request_retry(thread_id, RETRY_REQUESTED):
             self._wake()
 
     def stop(self, thread_id):
-        """End a direct chat's worker before making the chat terminal."""
+        """Stop a direct chat or cancel a team job without discarding its history."""
         with self.lock:
             thread = self.store.thread(thread_id)
             if thread is None:
                 raise KeyError(thread_id)
+            if thread["kind"] == "team":
+                return self._stop_team(thread)
             if thread["kind"] != "direct":
-                raise ValueError("only direct chats can be stopped")
+                raise ValueError("only chats and team jobs can be stopped")
             if thread["state"] == "stopped":
                 return
             if thread["state"] in FINAL:
@@ -1319,7 +1321,7 @@ class Engine:
                 if attempt["container"]:
                     if not attempt["finished_at"] and attempt["runtime"] != "opencode":
                         self._cache_final_events(thread, attempt)
-                self._quiesce_direct_attempt(attempt)
+                self._quiesce_attempt(attempt)
                 if attempt["finished_at"]:
                     continue
                 self.store.update_attempt(attempt["id"], status="stopped", finished_at=now())
@@ -1332,6 +1334,34 @@ class Engine:
             self._failures.pop(thread_id, None)
             self._launch_failures.pop(thread_id, None)
 
+    def _stop_team(self, job):
+        if job["state"] in {"merged", "failed"}:
+            raise ValueError("this job has already finished")
+        if job["state"] == "stopped":
+            return
+        tid = job["id"]
+        # This durable fence prevents the next tick or a restart from launching
+        # replacements if Docker or Gitea cleanup needs another attempt.
+        if job["state"] not in {"stopping", "stopped"}:
+            self.store.set_state(tid, "stopping", "Stopping by owner")
+        failures = []
+        for attempt in self.store.attempts(tid):
+            try:
+                if attempt["container"] and not attempt["finished_at"] and attempt["runtime"] != "opencode":
+                    self._cache_final_events(job, attempt)
+                self._quiesce_attempt(attempt)
+                if not attempt["finished_at"]:
+                    self.store.update_attempt(attempt["id"], status="cancelled", detail="Stopped by owner",
+                                              finished_at=now())
+            except Exception as exc:  # noqa: BLE001 - other workers still need stopping
+                failures.append(f"attempt {attempt['id']}: {self._clean(exc)}")
+        failures.extend(self.team.stop_pulls(self.store.thread(tid)))
+        if failures:
+            raise RuntimeError("Team cleanup incomplete: " + "; ".join(failures))
+        self.store.set_state(tid, "stopped", "Stopped by owner")
+        self._failures.pop(tid, None)
+        self._launch_failures.pop(tid, None)
+
     def delete(self, thread_id):
         """Forget a terminal direct chat and its controller and worker checkouts."""
         with self.lock:
@@ -1343,7 +1373,7 @@ class Engine:
             if self.store.live_attempts(thread_id):
                 raise ValueError("a worker is still running; stop this chat first")
             for attempt in self.store.attempts(thread_id):
-                self._quiesce_direct_attempt(attempt)
+                self._quiesce_attempt(attempt)
             root = self.workspace_root.resolve()
             paths = set()
             for attempt in self.store.attempts(thread_id):
