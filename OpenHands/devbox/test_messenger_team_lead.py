@@ -151,6 +151,20 @@ class ActionTests(TeamCase):
         self.lead_says({"done": "nothing"})
         self.assertEqual(self.thread()["state"], "needs-you")
 
+    def test_repeating_a_piece_cancellation_does_not_spend_invalid_batch_budget(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2")]})
+        self.store.add_checkpoint(self.job, "owner-message")
+        self.tick()
+        self.lead_says({"cancel_pieces": ["p1"], "why": "not needed"})
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "cancelled")
+        self.store.add_checkpoint(self.job, "owner-message")
+        self.tick()
+        self.lead_says({"cancel_pieces": ["p1"], "why": "already resolved"})
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "cancelled")
+        self.assertEqual(self.thread()["invalid_batches"], 0)
+        self.assertNotEqual(self.thread()["state"], "needs-you")
+
     def test_read_repos_stops_the_batch_and_reruns_the_lead_with_them_checked_out(self):
         self.git.repo_exists.return_value = True
         self.tick()

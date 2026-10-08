@@ -898,7 +898,7 @@ class Engine:
                                   detail=fallback_detail if switched else attempt["detail"], finished_at=now())
         return switched
 
-    def gate(self, attempt, trusted, clone, settings, consume=lambda workspace: None):
+    def gate(self, attempt, trusted, clone, settings, consume=lambda workspace: None, *, verify_repos=()):
         """Import a finished worker's checkout into *trusted* and run every publication check."""
         start = attempt["starting_sha"]
         try:
@@ -920,6 +920,21 @@ class Engine:
         consumed = consume(candidate.workspace)
         if _no_change(candidate.workspace, start):
             return Gate(candidate, consumed, NO_CHANGE, True)
+        if verify_repos:
+            fixture_root = candidate.workspace / ".fleet-repos"
+            if fixture_root.exists() or fixture_root.is_symlink():
+                return Gate(candidate, consumed,
+                            "verification fixture path .fleet-repos already exists in the repository", False)
+            # These controller-cloned fixtures enter only the disposable
+            # verifier. Git ignores them, so neither inspection nor the later
+            # publication commit can include sibling repository files.
+            with (candidate.workspace / ".git/info/exclude").open("a") as exclude:
+                exclude.write("\n/.fleet-repos/\n")
+            for destination, repo_url, source in verify_repos:
+                if not re.fullmatch(r"\.fleet-repos/[A-Za-z0-9_.-]+__[A-Za-z0-9_.-]+", destination):
+                    raise ValueError("invalid verification repository destination")
+                recovery.prepare(candidate.workspace / destination, repo_url, source,
+                                 token=self.token, source=source)
         verification = recovery.verify(candidate, settings["verify_command"])
         if not verification.passed:
             return Gate(candidate, consumed, self._verification_reason(verification.detail, settings), False)

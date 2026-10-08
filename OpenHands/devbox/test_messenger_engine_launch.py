@@ -348,6 +348,55 @@ class LaunchTests(unittest.TestCase):
                                   lambda ws: order.append("consume") or "notes")
         self.assertEqual((gated.reason, gated.consumed, order), ("", "notes", ["consume", "verify"]))
 
+    def test_gate_prepares_sibling_fixture_before_required_verification(self):
+        root = Path(self.dir.name)
+        trusted = root / "trusted"
+        (trusted / ".git/info").mkdir(parents=True)
+        (trusted / ".git/info/exclude").write_text("")
+        candidate = MagicMock(changed=True, detail="", workspace=trusted)
+        attempt = {"workspace": str(root / "worker"), "branch": "b", "starting_sha": "s0"}
+
+        def prepare(path, *_args, **_kwargs):
+            path.mkdir(parents=True)
+            (path / "fixture.txt").write_text("ready")
+            return path, "sha"
+
+        def verify(candidate, command):
+            self.assertEqual((candidate.workspace / ".fleet-repos/o__kit/fixture.txt").read_text(), "ready")
+            self.assertIn("/.fleet-repos/", (trusted / ".git/info/exclude").read_text())
+            return MagicMock(passed=True)
+
+        with patch("fleet.recovery.import_candidate", return_value=candidate), \
+             patch("fleet.recovery.publication_rejected", return_value=False), \
+             patch.object(engine, "_no_change", return_value=False), \
+             patch("fleet.recovery.prepare", side_effect=prepare), \
+             patch("fleet.recovery.verify", side_effect=verify):
+            gated = self.eng.gate(attempt, trusted, "u", SETTINGS,
+                                  verify_repos=[(".fleet-repos/o__kit", "https://g/o/kit.git", "integration")])
+        self.assertEqual(gated.reason, "")
+
+    def test_gate_rejects_preexisting_fixture_symlink_without_touching_target(self):
+        root = Path(self.dir.name)
+        trusted = root / "trusted"
+        outside = root / "outside"
+        trusted.mkdir()
+        outside.mkdir()
+        (outside / "sentinel").write_text("keep")
+        (trusted / ".fleet-repos").symlink_to(outside, target_is_directory=True)
+        candidate = MagicMock(changed=True, detail="", workspace=trusted)
+        attempt = {"workspace": str(root / "worker"), "branch": "b", "starting_sha": "s0"}
+        with patch("fleet.recovery.import_candidate", return_value=candidate), \
+             patch("fleet.recovery.publication_rejected", return_value=False), \
+             patch.object(engine, "_no_change", return_value=False), \
+             patch("fleet.recovery.prepare") as prepare, \
+             patch("fleet.recovery.verify") as verify:
+            gated = self.eng.gate(attempt, trusted, "u", SETTINGS,
+                                  verify_repos=[(".fleet-repos/o__kit", "u", "integration")])
+        self.assertIn("already exists", gated.reason)
+        self.assertEqual((outside / "sentinel").read_text(), "keep")
+        prepare.assert_not_called()
+        verify.assert_not_called()
+
 
 class DirectRuntimeTests(unittest.TestCase):
     """Claude and codex direct tasks run on Claude Code and OpenCode."""

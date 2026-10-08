@@ -36,6 +36,7 @@ Rules:
   pieces do not count. A large request is built in stages: add the next pieces as earlier ones merge.
 - limits.lead_runs_left counts your runs since a piece last merged; every merge resets it. When it runs out
   with nothing merging, the job stops and waits for the owner.
+- A cancelled piece is already resolved; do not cancel it again.
 - Never ask the owner questions you could answer by reading the code; decide and say what you assumed.
 """
 
@@ -76,7 +77,7 @@ Done when: {acceptance}
 See the change with: git diff {starting_sha} HEAD
 You may read files and run the tests. Your edits are thrown away; only your verdict counts.
 
-Write .fleet-review.json at the workspace root and finish:
+Write .fleet-review.json at the workspace root as your last step, then finish:
 {{"verdict": "approve"}} when the piece meets its acceptance and nothing in it is wrong, or
 {{"verdict": "changes", "notes": ["one concrete fix per note"]}}.
 Ask for changes only for real defects or unmet acceptance, not for style.

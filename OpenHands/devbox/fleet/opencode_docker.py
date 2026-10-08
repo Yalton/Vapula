@@ -41,6 +41,33 @@ class OpenCodeCleanupUnconfirmed(RuntimeError):
         super().__init__(f"OpenCode container {container} cleanup unconfirmed: {reason}")
 
 
+def _launch_diagnostic(stderr: str, values: dict[str, str] | None) -> str:
+    """Keep Docker's reason while removing environment-only credentials."""
+    detail = stderr.strip()
+    if values:
+        secrets_to_hide = [value for value in values.values() if value]
+        config = values.get("OPENCODE_CONFIG_CONTENT")
+        if config:
+            try:
+                def strings(value):
+                    if isinstance(value, dict):
+                        for nested in value.values():
+                            yield from strings(nested)
+                    elif isinstance(value, list):
+                        for nested in value:
+                            yield from strings(nested)
+                    elif isinstance(value, str) and len(value) >= 8:
+                        yield value
+                secrets_to_hide.extend(strings(json.loads(config)))
+            except ValueError:
+                pass
+        for value in sorted(set(secrets_to_hide), key=len, reverse=True):
+            detail = detail.replace(value, "[redacted]")
+    detail = re.sub(r"(?i)(authorization|api[_-]?key|token|password)\s*[:=]\s*\S+",
+                    r"\1=[redacted]", detail)
+    return detail[:1200] or "Docker returned no stderr"
+
+
 def unconfirmed_path() -> Path:
     """The controller-state file naming containers whose removal is unproven."""
     if os.environ.get("FLEET_OPENCODE_UNCONFIRMED"):
@@ -135,9 +162,12 @@ def _docker_command(args: list[str], timeout: float,
         stderr.seek(0)
         result = subprocess.CompletedProcess(command, proc.returncode, stdout.read(), stderr.read())
         if result.returncode:
-            # `docker run` stderr may echo the model config. Keep it out of
-            # exception text and persisted launch failures.
-            safe_stderr = "" if args[0] == "run" else result.stderr[:200]
+            # Docker may echo launch environment values. Persist the sanitized
+            # daemon reason so exit 125 can be diagnosed from attempt detail.
+            if args[0] == "run":
+                raise RuntimeError(f"docker run exited {result.returncode}: "
+                                   f"{_launch_diagnostic(result.stderr, env)}")
+            safe_stderr = result.stderr[:200]
             raise subprocess.CalledProcessError(result.returncode, [isolation.DOCKER, args[0]],
                                                 stderr=safe_stderr)
         return result

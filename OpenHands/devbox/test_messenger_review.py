@@ -34,6 +34,26 @@ class VerdictTests(unittest.TestCase):
                 self.assertIsNone(review.read_verdict(self.ws, "final")[0])
         self.assertIsNone(review.read_verdict(self.ws, "piece")[0])
 
+    def test_final_message_fallback_uses_piece_schema(self):
+        valid = '{"verdict":"changes","notes":["fix edge case"]}'
+        self.assertEqual(review.read_verdict(self.ws, "piece", valid),
+                         ({"verdict": "changes", "notes": ["fix edge case"]}, ""))
+
+    def test_final_message_fallback_rejects_invalid_input(self):
+        for message in (
+            "not json",
+            "x" * (review.LIMIT + 1),
+            '{"verdict":"approve","gaps":[]}',
+            '{"verdict":"changes","notes":"not a list"}',
+        ):
+            with self.subTest(message=message[:40]):
+                self.assertIsNone(review.read_verdict(self.ws, "piece", message)[0])
+
+    def test_invalid_file_does_not_fall_back_to_message(self):
+        (self.ws / review.PIECE_FILE).write_text("not json")
+        result, problem = review.read_verdict(self.ws, "piece", '{"verdict":"approve"}')
+        self.assertIsNone(result)
+        self.assertIn("not valid JSON", problem)
 
 class PromptTests(unittest.TestCase):
     PIECE = {"id": "p2", "repo": "o/r", "title": "Lobby", "description": "Lobby screen", "acceptance": "Two join"}
@@ -58,3 +78,10 @@ class PromptTests(unittest.TestCase):
                                                  bases={"o/r": "abc", "o/kit": "def"})
         for needle in (".fleet-final-review.json", "git diff abc", ".fleet-repos/o__kit", "git diff def"):
             self.assertIn(needle, final)
+
+    def test_lead_and_piece_review_prompt_guidance(self):
+        lead = team_prompts.lead_prompt(main_repo="o/r", other_repos=[])
+        self.assertIn("cancelled piece is already resolved", lead)
+        prompt = team_prompts.piece_review_prompt(
+            request="r", piece=self.PIECE, starting_sha="abc", lead_note="")
+        self.assertIn("as your last step", prompt)

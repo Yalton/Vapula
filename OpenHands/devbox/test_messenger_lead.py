@@ -85,6 +85,12 @@ class ValidateTests(unittest.TestCase):
             with self.subTest(later=later):
                 self.assertTrue(self.check([{"cancel_pieces": ["p1"], "why": "x"}, later], existing))
 
+    def test_cancelling_an_already_cancelled_piece_is_idempotent(self):
+        cancelled = [dict(piece("p1"), state="cancelled")]
+        self.assertEqual(self.check([{"cancel_pieces": ["p1"], "why": "again"}], cancelled), [])
+        self.assertEqual(self.check([{"cancel_pieces": ["p1", "p1"], "why": "twice"}],
+                                    [dict(piece("p1"), state="pending")]), [])
+
     def test_long_chains_do_not_recurse(self):
         edges = {f"p{i}": [f"p{i - 1}"] for i in range(1, 5000)}
         edges["p0"] = []

@@ -14,6 +14,10 @@ from fleet import project
 
 
 class ConfigTests(unittest.TestCase):
+    def test_verify_repos_are_versioned_and_deduplicated(self):
+        raw = json.dumps({"verify_repos": ["o/kit", "o/kit"]})
+        self.assertEqual(project.config("o/r", lambda path: raw)["verify_repos"], ["o/kit"])
+
     def test_a_project_without_a_config_file_gets_the_defaults(self):
         result = project.config("o/r", lambda path: None)
 
@@ -61,6 +65,10 @@ class ConfigTests(unittest.TestCase):
 
 
 class EnrollmentTests(unittest.TestCase):
+    def test_invalid_verify_repo_declaration_blocks_dispatch(self):
+        files = {".fleet.json": json.dumps({"verify_repos": ["../../outside"]})}
+        self.assertIn("verify_repos", project.enrollment_problem(self.fetch(files)))
+
     SRC_MANIFEST = '[build-system]\nrequires = ["setuptools"]\n[tool.setuptools.packages.find]\nwhere = ["src"]\n'
 
     def fetch(self, files):

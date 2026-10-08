@@ -71,10 +71,11 @@ def _candidate_paths(source: Path):
         current = Path(root).relative_to(source)
         directories[:] = [
             name for name in directories
-            if name != ".git" and not _worker_runtime_path(current / name)
+            if name != ".git" and not (current == Path(".") and name == ".fleet-repos")
+            and not _worker_runtime_path(current / name)
         ]
         for name in [*directories, *files]:
-            if name != ".git":
+            if name != ".git" and not (current == Path(".") and name == ".fleet-repos"):
                 yield current / name
 
 
@@ -209,7 +210,8 @@ def import_candidate(worker_workdir: str | Path, workdir: str | Path, clean_url:
     tracked = _git(trusted, "ls-files", "-z").stdout.split("\0")
     for name in filter(None, tracked):
         relative = Path(name)
-        if relative in files or relative in links or _worker_runtime_path(relative):
+        if (relative.parts[0] == ".fleet-repos" or relative in files or relative in links
+                or _worker_runtime_path(relative)):
             continue
         target = _destination(trusted, relative)
         if target.is_symlink() or target.is_file():

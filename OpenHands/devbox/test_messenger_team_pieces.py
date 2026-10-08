@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 from messenger import engine
 from fleet import launch
 from messenger.store import now
-from team_fixture import TeamCase, piece
+from team_fixture import SETTINGS, TeamCase, piece
 
 ORIGINAL_WORKER_STATUS = engine.Engine.worker_status
 
@@ -30,6 +30,50 @@ class BuildTests(Planned):
         self.assertIn("build p1", prompt)
         self.assertIn("p1 works", prompt)
 
+    def test_declared_sibling_repo_is_prepared_for_builder_and_verifier(self):
+        self.git.settings.side_effect = lambda repo: dict(SETTINGS, verify_repos=["o/kit"] if repo == "o/r" else [])
+        self.plan(piece("p1"))
+        build = self.live("builder", "p1")
+        sibling = Path(build["workspace"]) / ".fleet-repos/o__kit"
+        self.assertTrue(sibling.is_dir())
+        self.assertIn(".fleet-repos/o__kit", self.launch.call_args.args[1])
+        self.finish("builder", "p1")
+        with patch.object(self.eng, "gate", wraps=self.eng.gate) as gate:
+            self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "reviewing")
+        self.assertEqual(gate.call_args.kwargs["verify_repos"],
+                         [(".fleet-repos/o__kit", "https://g/o/kit.git", "integration")])
+
+    def test_verification_repo_must_be_in_team_scope(self):
+        self.git.settings.side_effect = lambda repo: dict(SETTINGS, verify_repos=["other/private"])
+        self.plan(piece("p1"))
+        self.assertIsNone(self.live("builder", "p1"))
+        self.assertIn("outside this team job", self.thread()["reason"])
+
+    def test_builder_rejects_reserved_symlink_before_sibling_clone_or_worker(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "sentinel").write_text("keep")
+        primary = self.root / "ws/build"
+        cloned = []
+
+        def prepare(workdir, *_args, **_kwargs):
+            cloned.append(Path(workdir))
+            Path(workdir).mkdir(parents=True)
+            (Path(workdir) / ".fleet-repos").symlink_to(outside, target_is_directory=True)
+            return Path(workdir), "sha"
+
+        with patch("fleet.recovery.prepare", side_effect=prepare):
+            attempt, problem = self.eng.team._start(
+                self.thread(), role="builder", piece_id="p1", agent="local", provider="local",
+                workdir=primary, clone="https://g/o/r.git", source="integration", branch="team/test",
+                prompt="build", settings=SETTINGS, extra_repos=[("o/kit", "integration")])
+        self.assertIsNone(attempt)
+        self.assertIn("already exists", problem)
+        self.assertEqual(cloned, [primary])
+        self.assertEqual((outside / "sentinel").read_text(), "keep")
+        self.launch.assert_not_called()
+
     def test_a_verified_build_is_committed_and_reviewed_read_only(self):
         self.plan(piece("p1"))
         self.finish("builder", "p1")
@@ -40,6 +84,34 @@ class BuildTests(Planned):
         kwargs = self.launch.call_args.kwargs
         self.assertEqual((kwargs["read_only"], kwargs["writable"]), (True, (".fleet-review.json",)))
         self.assertEqual(self.live("piece-review", "p1")["provider"], "claude")
+
+    def test_finished_builder_survives_transient_repo_settings_failure(self):
+        self.plan(piece("p1"))
+        first = self.finish("builder", "p1")
+        with patch.object(self.eng.team, "_repo_settings", side_effect=RuntimeError("Gitea 403")):
+            self.tick()
+        self.assertEqual(self.store.attempt(first["id"])["status"], "FINISHED")
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
+        self.assertEqual(len(self.eng.team._attempts(self.thread(), "builder", "p1")), 1)
+        self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "reviewing")
+        self.assertEqual(len(self.eng.team._attempts(self.thread(), "builder", "p1")), 1)
+
+    def test_finished_rebuild_retries_gate_when_review_has_same_timestamp(self):
+        self.plan(piece("p1"))
+        self.finish("builder", "p1")
+        self.tick()
+        self.review("p1", "changes", ["fix this"])
+        rebuild = self.live("builder", "p1")
+        self.assertIsNotNone(rebuild)
+        self.finish("builder", "p1")
+        with patch.object(self.eng.team, "_repo_settings", side_effect=RuntimeError("Gitea 403")):
+            self.tick()
+        review_time = self.store.reviews(self.job)[-1]["created_at"]
+        self.store.update_attempt(rebuild["id"], finished_at=review_time)
+        self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "reviewing")
+        self.assertEqual(len(self.eng.team._attempts(self.thread(), "builder", "p1")), 2)
 
     def test_a_failed_build_retries_once_then_sticks_and_wakes_the_lead(self):
         self.plan(piece("p1"))
@@ -80,6 +152,16 @@ class ReviewTests(Planned):
         self.plan(piece(pid))
         self.finish("builder", pid)
         self.tick()
+
+    def test_reviewer_final_chat_json_is_accepted_without_file(self):
+        self.built()
+        attempt = self.finish("piece-review", "p1")
+        self.store.add_events(self.job, [{"id": "review-chat-json", "type": "token",
+                                          "content": '{"verdict":"approve"}', "timestamp": now()}],
+                              piece_id="p1", role="piece-review")
+        self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "awaiting-ci")
+        self.assertEqual(self.store.reviews(self.job)[-1]["verdict"], "approve")
 
     def test_completed_reviewer_waits_for_cleanup_without_losing_approval(self):
         self.built()
