@@ -1,6 +1,7 @@
 import dataclasses
 import json
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -46,6 +47,16 @@ class BuildTests(Planned):
         p = self.store.piece(self.job, "p1")
         self.assertEqual(p["state"], "stuck")
         self.assertTrue(self.woke("piece-stuck:p1"))
+
+    def test_builder_timeout_stops_worker_and_retries(self):
+        self.plan(piece("p1"))
+        first = self.live("builder", "p1")
+        started = datetime.fromisoformat(first["created_at"]).timestamp()
+        self.eng.clock = lambda: started + self.cfg.limit("builder_timeout_seconds") + 1
+        self.tick()
+        self.assertEqual(self.store.attempt(first["id"])["status"], "TIMED_OUT")
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
+        self.assertNotEqual(self.live("builder", "p1")["id"], first["id"])
 
     def test_pieces_wait_for_fleet_slots(self):
         self.store.create_direct("local", "o/r", "something else")  # not running: no slot used
@@ -111,30 +122,149 @@ class ReviewTests(Planned):
         self.review("p1", "changes", ["still no test"])  # the round limit still applies
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "stuck")
 
-    def test_a_reviewer_that_fails_twice_approves_with_a_note(self):
+    def test_two_failed_reviews_park_without_opening_a_pull_request(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["final_reviewer"] = "codex"
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
         self.built()
         for _ in range(2):
             self.finish("piece-review", "p1", status="ERROR")
             self.tick()
         p = self.store.piece(self.job, "p1")
-        self.assertEqual(p["state"], "awaiting-ci")
-        self.assertIn("approved without review", p["note"])
+        self.assertEqual((self.thread()["state"], p["state"]), ("needs-you", "reviewing"))
+        self.assertIn("review failed twice", self.thread()["reason"])
+        self.assertEqual([r for r in self.store.reviews(self.job) if r["kind"] == "piece"], [])
+        self.git.open_pull.assert_not_called()
 
-    def test_a_failed_reviewer_is_replaced_in_the_same_tick(self):
+    def test_a_failed_reviewer_is_replaced_by_the_final_reviewer_in_the_same_tick(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["final_reviewer"] = "codex"
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
         self.built()
         first = self.finish("piece-review", "p1", status="ERROR")
         self.tick()
         second = self.live("piece-review", "p1")
         self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual((first["provider"], second["provider"]), ("claude", "codex"))
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "reviewing")
 
     def test_an_approval_after_a_failed_reviewer_clears_the_failure_count(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["final_reviewer"] = "codex"
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
         self.built()
         self.finish("piece-review", "p1", status="ERROR")
         self.tick()
         self.review("p1", "approve")
         p = self.store.piece(self.job, "p1")
         self.assertEqual((p["state"], p["failures"]), ("awaiting-ci", 0))
+        piece_review = [r for r in self.store.reviews(self.job) if r["kind"] == "piece"][-1]
+        self.assertEqual((piece_review["agent"], piece_review["model"]), ("codex", "gpt-5.6-terra"))
+
+    def test_fallback_reviewer_attribution_survives_controller_restart(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["final_reviewer"] = "codex"
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        self.built()
+        self.finish("piece-review", "p1", status="ERROR")
+        self.tick()
+        fallback = self.live("piece-review", "p1")
+        self.eng = engine.Engine(self.store, self.cfg, self.git, self.cap,
+                                 workspace_root=self.root / "ws", token="T")
+        self.eng.recover()
+        self.assertEqual(self.live("piece-review", "p1")["id"], fallback["id"])
+        self.review("p1", "changes", ["fix the test"])
+        piece_review = [r for r in self.store.reviews(self.job) if r["kind"] == "piece"][-1]
+        self.assertEqual((piece_review["agent"], piece_review["verdict"]), ("codex", "changes"))
+
+    def test_owner_retry_resets_review_failure_pair(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["final_reviewer"] = "codex"
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        self.built()
+        for _ in range(2):
+            self.finish("piece-review", "p1", status="ERROR")
+            self.tick()
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.eng.retry(self.job)
+        self.eng.team.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["failures"], 0)
+        self.assertEqual(self.live("piece-review", "p1")["agent"], "claude")
+
+    def test_unrelated_owner_wake_keeps_a_live_fallback_attempt(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["final_reviewer"] = "codex"
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        self.built()
+        self.finish("piece-review", "p1", status="ERROR")
+        self.tick()
+        fallback = self.live("piece-review", "p1")
+        self.store.set_state(self.job, "needs-you", "other decision")
+        self.store.add_checkpoint(self.job, "owner-message")
+        self.eng.team.tick()
+        self.assertEqual(self.live("piece-review", "p1")["id"], fallback["id"])
+        self.assertEqual(self.store.piece(self.job, "p1")["failures"], 1)
+
+    def test_changing_primary_reviewer_recovers_without_reusing_failed_fallback(self):
+        self.built()
+        self.finish("piece-review", "p1", status="ERROR")
+        self.tick()  # no independent replacement; parked
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["piece_reviewer"] = "codex"
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        self.store.add_checkpoint(self.job, "team-changed")
+        self.eng.team.tick()
+        self.assertEqual(self.live("piece-review", "p1")["agent"], "codex")
+
+    def test_no_independent_reviewer_parks_after_first_failure(self):
+        self.built()  # the default final reviewer resolves to the same Claude model
+        self.finish("piece-review", "p1", status="ERROR")
+        self.tick()
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("no independent replacement", self.thread()["reason"])
+        self.git.open_pull.assert_not_called()
+
+    def test_fallback_never_uses_the_builders_agent(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["final_reviewer"] = "codex"
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        self.plan(piece("p1", builder="codex"))
+        self.finish("builder", "p1")
+        self.tick()
+        self.finish("piece-review", "p1", status="ERROR")
+        self.tick()
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.git.open_pull.assert_not_called()
+
+    def test_review_model_mapping_replaces_a_failed_reviewer(self):
+        self.cfg._cfg = dataclasses.replace(self.cfg._cfg, review_models=(("opus", "other-model"),))
+        self.built()
+        self.finish("piece-review", "p1", status="ERROR")
+        self.tick()
+        replacement = self.live("piece-review", "p1")
+        self.assertEqual((replacement["provider"], replacement["model"]), ("local", "other-model"))
+
+    def test_piece_reviewer_timeout_stops_worker_and_uses_failure_path(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["final_reviewer"] = "codex"
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        self.built()
+        first = self.live("piece-review", "p1")
+        started = datetime.fromisoformat(first["created_at"]).timestamp()
+        self.eng.clock = lambda: started + self.cfg.limit("piece_review_timeout_seconds") + 1
+        self.tick()
+        self.assertEqual(self.store.attempt(first["id"])["status"], "TIMED_OUT")
+        self.assertEqual(self.live("piece-review", "p1")["provider"], "codex")
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "reviewing")
 
     def test_a_reviewer_on_the_builders_model_is_swapped_for_the_paired_model(self):
         raw = json.loads((self.root / "fleet.json").read_text())
