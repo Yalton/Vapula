@@ -24,6 +24,7 @@ export type Thread = {
   repo_url?: string | null;
   /** Team jobs only: the job's own team, its repositories, pieces and reviews, and the lead's progress. */
   team?: Team; repos?: string[]; pieces?: Piece[]; reviews?: Review[]; lead_runs?: number; final_rounds?: number;
+  epic_mode?: boolean; standing_team_id?: string; epics?: Epic[]; team_context?: TeamContext[]; final_approved?: boolean;
   /** The team jobs list only: how many of the job's pieces there are and how many have merged. */
   pieces_total?: number; pieces_merged?: number;
 };
@@ -31,14 +32,17 @@ export type Team = { lead: string; builders: string[]; piece_reviewer: string; f
 export type PieceState = "pending" | "building" | "reviewing" | "publishing" | "awaiting-ci" | "merged" | "stuck" | "cancelled";
 export type Piece = {
   id: string; repo: string; title: string; description: string; acceptance: string; builder: string;
-  depends_on: string[]; state: PieceState; note: string; branch: string; pr_number: number | null; pr_url: string;
+  depends_on: string[]; state: PieceState; note: string; branch: string; pr_number: number | null; pr_url: string; epic_id?: string;
   review_rounds: number; rebases: number;
   /** When the piece entered its current state; "" for pieces from before the server recorded it. */
   state_changed_at?: string;
 };
 export type Review = {
-  piece_id: string; kind: "piece" | "final"; round: number; agent: string; model: string; verdict: string; notes: string[];
+  piece_id: string; kind: "piece" | "final" | "epic"; round: number; agent: string; model: string; verdict: string; notes: string[];
 };
+export type Epic = { epic_id: string; title: string; description: string; acceptance: string; state: string; ordinal: number; approved?: boolean };
+export type TeamContext = { job_id: string; repos: string[]; summary: string; at: string };
+export type StandingTeam = { id: string; team: Team; context_count: number };
 export type EventRole = "" | "lead" | "builder" | "piece-review" | "final-review";
 /** The running worker's broker grant so far (frontier workers only). */
 export type LiveUsage = { provider: string | null; input_tokens: number; output_tokens: number; requests: number; denied: number; budget: number; active: number };
@@ -124,13 +128,14 @@ export const api = {
 };
 
 // A null team asks the server for the saved default team.
-export const createTeamJob = (instruction: string, repos: string[], team: Team | null) =>
-  call<{ thread: Thread }>("/api/threads", { method: "POST", body: JSON.stringify({ kind: "team", instruction, repos, team }) });
+export const createTeamJob = (instruction: string, repos: string[], team: Team | null, standingTeamId = "main") =>
+  call<{ thread: Thread }>("/api/threads", { method: "POST", body: JSON.stringify({ kind: "team", instruction, repos, team, epic_mode: true, standing_team_id: standingTeamId }) });
 export const resolveRepository = (name: string) =>
   call<{ matches: string[]; create_target: string | null }>(`/api/repositories/resolve?q=${encodeURIComponent(name)}`);
 export const createRepository = (name: string) =>
   call<{ repo: string }>("/api/repositories", { method: "POST", body: JSON.stringify({ name }) });
 export const teamJobs = () => call<{ threads: Thread[] }>("/api/threads?kind=team");
+export const standingTeams = () => call<StandingTeam[]>("/api/standing-teams");
 export const changeTeam = (id: string, team: Team, repos: string[]) =>
   call<{ thread: Thread }>(`/api/threads/${id}/team`, { method: "PUT", body: JSON.stringify({ team, repos }) });
 

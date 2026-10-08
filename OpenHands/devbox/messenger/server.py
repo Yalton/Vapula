@@ -31,7 +31,7 @@ from messenger.store import TEAM_FINISHED, JobLimit, Store
 
 PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
                  "pr_number", "pr_url", "followups", "repo_created", "planner", "bead_seq", "api_client",
-                 "created_at", "updated_at")
+                 "created_at", "updated_at", "epic_mode", "standing_team_id")
 COOKIE = "fm_session"
 DRAIN_TIMEOUT = 2  # seconds a refused request may take to hand over its unread body
 MAX_BODY = 65536
@@ -41,7 +41,7 @@ LIVE_STATES = {"starting", "planning", "running"}
 TICKET_REF = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
 CONFLICT = "settings changed elsewhere; reload and reapply"
 PIECE_KEYS = ("id", "repo", "title", "description", "acceptance", "builder", "depends_on", "state", "note",
-              "branch", "pr_number", "pr_url", "review_rounds", "rebases", "state_changed_at")
+              "branch", "pr_number", "pr_url", "review_rounds", "rebases", "state_changed_at", "epic_id")
 REVIEW_KEYS = ("piece_id", "kind", "round", "agent", "model", "verdict", "notes")
 TEAM_INSTRUCTION_LIMIT = 20_000
 TEAM_REPOS = 5
@@ -198,6 +198,7 @@ class App:
             ("GET", r"/api/contacts/([a-z0-9-]+)/threads", self._threads),
             ("POST", r"/api/contacts/([a-z0-9-]+)/threads", self._create),
             ("GET", r"/api/threads", self._list_threads),
+            ("GET", r"/api/standing-teams", self._standing_teams),
             ("POST", r"/api/threads", self._create_thread),
             ("GET", r"/api/threads/([A-Za-z0-9_.-]+)", self._thread),
             ("PUT", r"/api/threads/([A-Za-z0-9_.-]+)/team", self._change_team),
@@ -363,16 +364,27 @@ class App:
             listed.append({**public_thread(row), "pieces_total": len(states), "pieces_merged": states.count("merged")})
         return self._json(200, {"threads": listed})
 
+    def _standing_teams(self, payload=None, query=None):
+        return self._json(200, [{"id": row["id"], "team": json.loads(row["team_json"]),
+                                 "context_count": len(json.loads(row["context_json"]))}
+                                for row in self.store.standing_teams()])
+
     def _create_thread(self, payload=None, query=None):
         payload = payload if isinstance(payload, dict) else {}
         if payload.get("kind") != "team":
             raise BadInput("kind", "Only team jobs are created here; chats start from an agent.")
         instruction, repos, chosen = self._team_input(payload)
-        job = self.store.create_team(repos[0], instruction, chosen, repos)
+        epic_mode, standing_team_id = self._orchestration_input(payload)
+        job = self.store.create_team(repos[0], instruction, chosen, repos, epic_mode=epic_mode,
+                                     standing_team_id=standing_team_id)
         self.wake.set()
         return self._json(201, {"thread": public_thread(self.store.thread(job))})
 
     def _change_team(self, thread_id, payload=None, query=None):
+        with self.engine.lock:
+            return self._change_team_locked(thread_id, payload, query)
+
+    def _change_team_locked(self, thread_id, payload=None, query=None):
         row = self.store.thread(thread_id)
         if row is None or row["kind"] != "team":
             return self._json(404, {"error": "no such team job"})
@@ -390,6 +402,16 @@ class App:
             return self._json(409, {"error": str(exc)})
         self.wake.set()
         return self._json(200, {"thread": public_thread(self.store.thread(thread_id))})
+
+    @staticmethod
+    def _orchestration_input(payload):
+        epic_mode = payload.get("epic_mode", False)
+        team_id = payload.get("standing_team_id", "")
+        if not isinstance(epic_mode, bool):
+            raise BadInput("epic_mode", "Choose whether this job uses ordered epics.")
+        if not isinstance(team_id, str) or (team_id and not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", team_id)):
+            raise BadInput("standing_team_id", "Use a team workspace name of up to 32 lowercase letters, digits or hyphens.")
+        return epic_mode, team_id
 
     def _team_input(self, payload, *, scope=None):
         """(instruction, repos, team) for a valid team job, else BadInput naming the field.
@@ -420,6 +442,11 @@ class App:
                 raise BadInput("repos", f"{repo} is not a repository the fleet can write to.")
         settings = fleet_settings.current(self.settings_path)
         raw = payload.get("team")
+        if not raw and payload.get("standing_team_id"):
+            saved = next((r for r in self.store.standing_teams(scope.name if scope else "")
+                          if r["id"] == payload["standing_team_id"]), None)
+            if saved:
+                raw = json.loads(saved["team_json"])
         if not raw:
             document = settings.to_json()
             raw = document.get("team") or fleet_settings.default_team(document["agents"],
@@ -661,8 +688,13 @@ class App:
         data["repo_url"] = f"{self.gitea_url.rstrip('/')}/{repo}" if repo and self.gitea_url else None
         data["live_usage"] = self._live_usage(row)
         if row.get("kind") == "team":
+            epics = self.store.epics(row["id"])
             data.update(team=Store.team(row), repos=Store.repos(row), lead_runs=row["lead_runs"],
                         final_rounds=row["final_rounds"],
+                        epics=[dict(epic, approved=self.store.review_approved(row["id"], epic))
+                               for epic in epics],
+                        final_approved=self.store.review_approved(row["id"]) if row["epic_mode"] else None,
+                        team_context=json.loads(row["context_json"] or "[]"),
                         pieces=[{key: p[key] for key in PIECE_KEYS} for p in self.store.pieces(row["id"])],
                         reviews=[{key: r[key] for key in REVIEW_KEYS} for r in self.store.reviews(row["id"])])
         return data
@@ -749,7 +781,10 @@ class App:
             return self._json(404, {"error": "no such thread"})
         if row["kind"] == "team" and row["state"] in {"stopping", "stopped"}:
             return self._json(409, {"error": "this job was stopped; start a new job to continue"})
-        self.engine.retry(thread_id)
+        try:
+            self.engine.retry(thread_id)
+        except ValueError as exc:
+            return self._json(409, {"error": str(exc)})
         self.wake.set()
         return self._json(202, {"ok": True})
 
@@ -762,8 +797,8 @@ class App:
             return self._json(409, {"error": str(exc)})
         except Exception as exc:  # noqa: BLE001 - a failed stop must leave the chat available to retry
             print(f"messenger: could not stop {thread_id}: {type(exc).__name__}", file=sys.stderr)
-            if (row := self.store.thread(thread_id)) and row["kind"] == "team":
-                return self._json(503, {"error": "Job cleanup is still in progress. Retry Stop."})
+            if self.store.thread(thread_id)["state"] == "stopping":
+                return self._json(503, {"error": "Job cleanup is still pending. Retry Stop."})
             return self._json(503, {"error": "Could not stop the worker; the chat is still active. Retry Stop."})
         return self._json(200, self._thread_data(self.store.thread(thread_id)))
 
@@ -797,6 +832,7 @@ class App:
             ("POST", r"/api/v1/jobs", self._job_create),
             ("GET", r"/api/v1/jobs/([A-Za-z0-9_.-]+)", self._job_get),
             ("POST", r"/api/v1/jobs/([A-Za-z0-9_.-]+)/messages", self._job_message),
+            ("POST", r"/api/v1/jobs/([A-Za-z0-9_.-]+)/stop", self._job_stop),
         ]
         for verb, pattern, handler in routes:
             match = re.fullmatch(pattern, path)
@@ -864,9 +900,11 @@ class App:
 
     def _job_create_team(self, client, payload, ref, callback):
         instruction, repos, chosen = self._team_input(payload, scope=client)
+        epic_mode, standing_team_id = self._orchestration_input(payload)
         try:
             tid = self.store.create_team(repos[0], instruction, chosen, repos, api_client=client.name,
-                                         client_ref=ref, callback_url=callback, max_open=client.max_open_jobs)
+                                         client_ref=ref, callback_url=callback, max_open=client.max_open_jobs,
+                                         epic_mode=epic_mode, standing_team_id=standing_team_id)
         except JobLimit as exc:
             return self._job_limit(exc)
         self.wake.set()
@@ -888,6 +926,12 @@ class App:
         if self._owned(client, job_id) is None:
             return self._json(404, {"error": "no such job"})
         return self._message(job_id, payload=payload)
+
+    def _job_stop(self, client, job_id, payload=None):
+        if self._owned(client, job_id) is None:
+            return self._json(404, {"error": "no such job"})
+        result = self._stop(job_id, payload=payload)
+        return self._json(200, self._job(self.store.thread(job_id))) if result[0] == 200 else result
 
     def _static(self, path):
         if self.ui_dir is None:

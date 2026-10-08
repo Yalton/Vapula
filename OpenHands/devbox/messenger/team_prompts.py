@@ -39,6 +39,18 @@ Rules:
 - Never ask the owner questions you could answer by reading the code; decide and say what you assumed.
 """
 
+EPIC_RULES = """
+This is a long-running epic job. Read the epics and team_context in .fleet-lead-state.json.
+First plan ordered epics with {"plan_epics": [{"id": "e1", "title": "...", "description": "...",
+"acceptance": "..."}, ...]}. You may add more epics after all existing ones merge if final review finds gaps.
+Only create pieces for the first epic whose state is not merged. Keep each piece small enough for one session.
+When its pieces are complete, use {"final_review": true} to review that epic against its acceptance.
+After an approving epic review, use {"done": "epic summary"} to advance to the next epic.
+Once all epics have been reviewed, the system runs a whole-job final review. If it finds gaps,
+plan a repair epic. After that final review approves, use {"done": "job summary"} to finish.
+Never work on a later epic before the current epic is approved. Piece ids stay unique across epics.
+"""
+
 BUILDER_PROMPT = """You are one builder on a team job in the repository {repo}.
 The owner's request (for context): {request_line}
 
@@ -70,7 +82,7 @@ Write .fleet-review.json at the workspace root and finish:
 Ask for changes only for real defects or unmet acceptance, not for style.
 """
 
-FINAL_REVIEW_PROMPT = """You review a finished team job against the owner's request.
+FINAL_REVIEW_PROMPT = """You review {scope} against its acceptance criteria.
 
 The request:
 {request}
@@ -83,7 +95,7 @@ The repositories, each at its integration branch:
 You may read files and run tests. Your edits are thrown away.
 
 Write .fleet-final-review.json at the workspace root and finish:
-{{"verdict": "approve"}} when the request is met, or
+{{"verdict": "approve"}} when {target} is met, or
 {{"verdict": "gaps", "gaps": ["one missing or broken thing per item"]}}.
 """
 
@@ -92,10 +104,10 @@ def _first_line(text, limit=200):
     return (text.strip().splitlines() or [""])[0][:limit]
 
 
-def lead_prompt(*, main_repo, other_repos):
+def lead_prompt(*, main_repo, other_repos, epic_mode=False):
     others = "".join(f"\n{repo} is checked out read-only under .fleet-repos/{repo.replace('/', '__')}/."
                      for repo in other_repos)
-    return LEAD_PROMPT.format(main_repo=main_repo, others=others)
+    return LEAD_PROMPT.format(main_repo=main_repo, others=others) + (EPIC_RULES if epic_mode else "")
 
 
 def builder_prompt(*, request, piece, merged, verify_command, notes, previous_failure):
@@ -117,13 +129,15 @@ def piece_review_prompt(*, request, piece, starting_sha, lead_note):
                                       starting_sha=starting_sha)
 
 
-def final_review_prompt(*, request, messages, pieces, bases):
+def final_review_prompt(*, request, messages, pieces, bases, epic=None):
     main = next(iter(bases), "")
     repos = []
     for repo, sha in bases.items():
         where = "the workspace root" if repo == main else f".fleet-repos/{repo.replace('/', '__')}/"
         repos.append(f"- {repo} at {where}: the job's changes are `git diff {sha} HEAD` there")
     return FINAL_REVIEW_PROMPT.format(
+        scope=f"epic {epic['title']}" if epic else "the finished team job",
+        target="this epic's acceptance" if epic else "the owner's whole request",
         request=request, messages="".join(f"The owner later added: {m}\n" for m in messages),
         pieces="".join(f"- {p['title']} in {p['repo']} ({p.get('pr_url') or 'merged'})\n" for p in pieces),
         repos="\n".join(repos))

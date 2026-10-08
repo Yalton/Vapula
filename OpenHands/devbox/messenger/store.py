@@ -8,6 +8,7 @@ the engine, poller, and HTTP threads never share one.
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import secrets
 import sqlite3
@@ -24,7 +25,7 @@ JOB_DONE = FINAL | {"needs-you"}
 # A job thread entering one of these queues a callback to its client.
 CALLBACK_EVENTS = {"merged": "job.finished", "failed": "job.finished", "stalled": "job.stalled",
                   "stopped": "job.stalled", "needs-you": "job.stalled"}
-TEAM_STATES = {"queued", "leading", "running", "final-review", "needs-you", "stopping", "stopped",
+TEAM_STATES = {"queued", "leading", "running", "final-review", "epic-final-pending", "needs-you", "stopping", "stopped",
                "merged", "failed"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
@@ -43,7 +44,9 @@ CREATE TABLE IF NOT EXISTS threads (
   checkpoints_json TEXT NOT NULL DEFAULT '[]', readable_repos_json TEXT NOT NULL DEFAULT '[]',
   lead_runs INTEGER NOT NULL DEFAULT 0, invalid_batches INTEGER NOT NULL DEFAULT 0,
   final_rounds INTEGER NOT NULL DEFAULT 0, bases_json TEXT NOT NULL DEFAULT '{}',
-  bd_parent TEXT NOT NULL DEFAULT '',
+  bd_parent TEXT NOT NULL DEFAULT '', bd_closed INTEGER NOT NULL DEFAULT 0,
+  epic_mode INTEGER NOT NULL DEFAULT 0, standing_team_id TEXT NOT NULL DEFAULT '',
+  context_json TEXT NOT NULL DEFAULT '[]', completion_summary TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS attempts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, branch TEXT NOT NULL,
@@ -57,7 +60,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   series INTEGER NOT NULL DEFAULT 0,
   piece_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
   event_seq INTEGER NOT NULL DEFAULT 0, continuation_of INTEGER NOT NULL DEFAULT 0,
-  cleanup_done INTEGER NOT NULL DEFAULT 0);
+  cleanup_done INTEGER NOT NULL DEFAULT 0, review_scope_hash TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, text TEXT NOT NULL,
   created_at TEXT NOT NULL, attempt_id INTEGER);
@@ -96,21 +99,32 @@ CREATE TABLE IF NOT EXISTS pieces (
   checkout TEXT NOT NULL DEFAULT '', pr_number INTEGER, pr_url TEXT NOT NULL DEFAULT '',
   review_rounds INTEGER NOT NULL DEFAULT 0, rebases INTEGER NOT NULL DEFAULT 0,
   failures INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', bd_id TEXT NOT NULL DEFAULT '',
-  created_seq INTEGER NOT NULL, PRIMARY KEY (thread_id, piece_id));
+  bd_closed INTEGER NOT NULL DEFAULT 0,
+  epic_id TEXT NOT NULL DEFAULT '', created_seq INTEGER NOT NULL, PRIMARY KEY (thread_id, piece_id));
 CREATE TABLE IF NOT EXISTS reviews (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, piece_id TEXT NOT NULL DEFAULT '',
   kind TEXT NOT NULL, round INTEGER NOT NULL, agent TEXT NOT NULL, model TEXT NOT NULL DEFAULT '',
   verdict TEXT NOT NULL, notes_json TEXT NOT NULL DEFAULT '[]', merged INTEGER NOT NULL DEFAULT 0,
+  scope_hash TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS epics (
+  thread_id TEXT NOT NULL, epic_id TEXT NOT NULL, title TEXT NOT NULL,
+  description TEXT NOT NULL, acceptance TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending', ordinal INTEGER NOT NULL, bd_id TEXT NOT NULL DEFAULT '',
+  bd_closed INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (thread_id, epic_id));
+CREATE TABLE IF NOT EXISTS standing_teams (
+  id TEXT PRIMARY KEY, team_json TEXT NOT NULL, context_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL);
 """
-ATTEMPT_FIELDS = {"cleanup_done", "container", "endpoint", "key", "conversation", "starting_sha", "stage",
+ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation", "starting_sha", "stage",
                   "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent"}
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq",
-                 "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent",
-                 "stop_message_id"}
+                 "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent", "bd_closed",
+                 "stop_message_id", "completion_summary"}
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 PIECE_FIELDS = {"builder", "state", "branch", "starting_sha", "commit_sha", "pr_number", "pr_url",
-                "review_rounds", "rebases", "failures", "note", "checkout", "bd_id"}
+                "review_rounds", "rebases", "failures", "note", "checkout", "bd_id", "bd_closed"}
 MIGRATIONS = {
     "threads": {"repo_created": "INTEGER NOT NULL DEFAULT 0", "planner": "TEXT NOT NULL DEFAULT ''",
                 "bead_seq": "INTEGER NOT NULL DEFAULT 0",
@@ -126,7 +140,9 @@ MIGRATIONS = {
                 "readable_repos_json": "TEXT NOT NULL DEFAULT '[]'",
                 "lead_runs": "INTEGER NOT NULL DEFAULT 0", "invalid_batches": "INTEGER NOT NULL DEFAULT 0",
                 "final_rounds": "INTEGER NOT NULL DEFAULT 0", "bases_json": "TEXT NOT NULL DEFAULT '{}'",
-                "bd_parent": "TEXT NOT NULL DEFAULT ''"},
+                "bd_parent": "TEXT NOT NULL DEFAULT ''", "bd_closed": "INTEGER NOT NULL DEFAULT 0",
+                "epic_mode": "INTEGER NOT NULL DEFAULT 0", "standing_team_id": "TEXT NOT NULL DEFAULT ''",
+                "context_json": "TEXT NOT NULL DEFAULT '[]'", "completion_summary": "TEXT NOT NULL DEFAULT ''"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'",
                  # The model the attempt launched with; steering and resumes keep it.
@@ -138,13 +154,16 @@ MIGRATIONS = {
                  # The newest event seq when the attempt was created: its own events come after it.
                  "event_seq": "INTEGER NOT NULL DEFAULT 0",
                  "continuation_of": "INTEGER NOT NULL DEFAULT 0",
-                 "cleanup_done": "INTEGER NOT NULL DEFAULT 0"},
+                 "cleanup_done": "INTEGER NOT NULL DEFAULT 0", "review_scope_hash": "TEXT NOT NULL DEFAULT ''"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''"},
     # The planner's tier for the bead: 'local-small', or '' for the thread's own agent.
     "beads": {"tier": "TEXT NOT NULL DEFAULT ''"},
     # When the piece last changed state (its creation until then); '' for pieces from before the column.
-    "pieces": {"state_changed_at": "TEXT NOT NULL DEFAULT ''"},
+    "pieces": {"state_changed_at": "TEXT NOT NULL DEFAULT ''", "epic_id": "TEXT NOT NULL DEFAULT ''",
+               "bd_closed": "INTEGER NOT NULL DEFAULT 0"},
+    "reviews": {"scope_hash": "TEXT NOT NULL DEFAULT ''"},
+    "epics": {"bd_id": "TEXT NOT NULL DEFAULT ''", "bd_closed": "INTEGER NOT NULL DEFAULT 0"},
 }
 # After MIGRATIONS: an upgraded database has no api_client column until then.
 INDEXES = """
@@ -171,6 +190,10 @@ def now() -> str:
 
 
 class Store:
+    @staticmethod
+    def _team_key(api_client, team_id):
+        return f"client:{api_client}:{team_id}" if api_client else f"owner:{team_id}"
+
     def __init__(self, path: Path):
         self.path = Path(path)
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -325,7 +348,8 @@ class Store:
         return self._rows(f"SELECT * FROM threads WHERE kind = 'direct' AND state IN ({marks})"
                           f" ORDER BY created_at, id", tuple(states))
 
-    def set_state(self, thread_id, state, reason="", held=False, pr_closed=False, **fields):
+    def set_state(self, thread_id, state, reason="", held=False, pr_closed=False,
+                  require_review=False, **fields):
         """Move a thread; *held* marks a queued thread waiting for room, and any
         other change clears it. A job thread that enters a callback state queues
         its callback in the same transaction, so a change is reported exactly
@@ -339,6 +363,10 @@ class Store:
             raise ValueError(f"unknown thread fields: {sorted(unknown)}")
         sets = ", ".join(f"{k} = ?" for k in fields)
         with closing(self._connect()) as db, db:
+            if require_review:
+                db.execute("BEGIN IMMEDIATE")
+                if not self._review_approved_db(db, thread_id):
+                    raise ValueError("final review is stale")
             before = db.execute("SELECT kind, state, callback_url, pr_number FROM threads WHERE id = ?",
                                 (thread_id,)).fetchone()
             if not before:
@@ -488,7 +516,7 @@ class Store:
                 raise KeyError(thread_id)
 
     def create_team(self, repo, instruction, team, repos, *, api_client="", client_ref="", callback_url="",
-                    max_open=None):
+                    max_open=None, epic_mode=False, standing_team_id=""):
         """A team job's id. For an API client: the job already filed under *client_ref*
         if there is one; JobLimit when it has *max_open* jobs that are not done."""
         tid = f"j-{secrets.token_hex(6)}"
@@ -500,12 +528,113 @@ class Store:
                 if existing is not None:
                     return existing
             version = self._bump(db)
+            context = []
+            if standing_team_id:
+                team_key = self._team_key(api_client, standing_team_id)
+                saved = db.execute("SELECT context_json FROM standing_teams WHERE id = ?",
+                                   (team_key,)).fetchone()
+                if saved:
+                    context = json.loads(saved["context_json"])
+                db.execute("INSERT INTO standing_teams (id, team_json, context_json, updated_at) "
+                           "VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                           "team_json = excluded.team_json, updated_at = excluded.updated_at",
+                           (team_key, json.dumps(team), json.dumps(context), stamp))
             db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, team_json, "
-                       "repos_json, api_client, client_ref, callback_url, created_at, updated_at, version) "
-                       "VALUES (?, 'team', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)",
+                       "repos_json, api_client, client_ref, callback_url, epic_mode, standing_team_id, "
+                       "context_json, created_at, updated_at, version) "
+                       "VALUES (?, 'team', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (tid, team["lead"], repo, instruction, json.dumps(team), json.dumps(repos),
-                        api_client, client_ref, callback_url, stamp, stamp, version))
+                        api_client, client_ref, callback_url, int(epic_mode), standing_team_id,
+                        json.dumps(context), stamp, stamp, version))
         return tid
+
+    def standing_teams(self, api_client=""):
+        prefix = self._team_key(api_client, "")
+        rows = self._rows("SELECT * FROM standing_teams WHERE id LIKE ? ORDER BY id", (prefix + "%",))
+        return [dict(row, id=row["id"].removeprefix(prefix)) for row in rows]
+
+    def record_team_outcome(self, thread_id, summary):
+        """Append one successful job summary exactly once under a named team."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT api_client, standing_team_id, repos_json FROM threads "
+                             "WHERE id = ? AND state = 'merged'",
+                             (thread_id,)).fetchone()
+            if not row or not row["standing_team_id"]:
+                return
+            team_id = self._team_key(row["api_client"], row["standing_team_id"])
+            saved = db.execute("SELECT context_json FROM standing_teams WHERE id = ?", (team_id,)).fetchone()
+            if saved is None:
+                return
+            entries = json.loads(saved["context_json"])
+            if any(item["job_id"] == thread_id for item in entries):
+                return
+            entries.append({"job_id": thread_id, "repos": json.loads(row["repos_json"]),
+                            "summary": summary[:2000], "at": now()})
+            db.execute("UPDATE standing_teams SET context_json = ?, updated_at = ? WHERE id = ?",
+                       (json.dumps(entries[-20:]), now(), team_id))
+            self._bump(db)
+
+    def reconcile_team_outcomes(self):
+        for row in self._rows("SELECT id, completion_summary FROM threads WHERE kind = 'team' AND state = 'merged' "
+                              "AND standing_team_id != '' AND completion_summary != ''"):
+            self.record_team_outcome(row["id"], row["completion_summary"])
+
+    def add_epics(self, thread_id, epics):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            start = db.execute("SELECT COUNT(*) FROM epics WHERE thread_id = ?", (thread_id,)).fetchone()[0]
+            for ordinal, epic in enumerate(epics, start):
+                db.execute("INSERT INTO epics (thread_id, epic_id, title, description, acceptance, ordinal) "
+                           "VALUES (?, ?, ?, ?, ?, ?)",
+                           (thread_id, epic["id"], epic["title"], epic["description"],
+                            epic["acceptance"], ordinal))
+            self._bump_thread(db, thread_id)
+
+    def epics(self, thread_id):
+        return self._rows("SELECT * FROM epics WHERE thread_id = ? ORDER BY ordinal", (thread_id,))
+
+    def active_epic(self, thread_id):
+        return next((e for e in self.epics(thread_id) if e["state"] != "merged"), None)
+
+    def update_epic(self, thread_id, epic_id, state=None, bd_id=None, bd_closed=None):
+        with closing(self._connect()) as db, db:
+            fields = {k: v for k, v in {"state": state, "bd_id": bd_id,
+                                        "bd_closed": bd_closed}.items() if v is not None}
+            sets = ", ".join(f"{key} = ?" for key in fields)
+            if db.execute(f"UPDATE epics SET {sets} WHERE thread_id = ? AND epic_id = ?",
+                          (*fields.values(), thread_id, epic_id)).rowcount != 1:
+                raise KeyError(epic_id)
+            self._bump_thread(db, thread_id)
+
+    def finish_epic(self, thread_id, epic_id):
+        """Commit epic approval and the next wake or whole-job-review intent together."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT state, checkpoints_json FROM threads WHERE id = ?", (thread_id,)).fetchone()
+            current = db.execute("SELECT epic_id FROM epics WHERE thread_id = ? AND state != 'merged' "
+                                 "ORDER BY ordinal LIMIT 1", (thread_id,)).fetchone()
+            if row is None or current is None or current["epic_id"] != epic_id:
+                raise ValueError("epic is no longer active")
+            if not self._review_approved_db(db, thread_id, epic_id):
+                raise ValueError("epic review is stale")
+            db.execute("UPDATE epics SET state = 'merged' WHERE thread_id = ? AND epic_id = ?",
+                       (thread_id, epic_id))
+            following = db.execute("SELECT epic_id FROM epics WHERE thread_id = ? AND state != 'merged' "
+                                   "ORDER BY ordinal LIMIT 1", (thread_id,)).fetchone()
+            if following:
+                next_id = following["epic_id"]
+                db.execute("UPDATE epics SET state = 'active' WHERE thread_id = ? AND epic_id = ?",
+                           (thread_id, next_id))
+                checkpoints = json.loads(row["checkpoints_json"]) + [f"epic-start:{next_id}"]
+                db.execute("UPDATE threads SET checkpoints_json = ?, final_rounds = 0, version = ?, "
+                           "updated_at = ? WHERE id = ?", (json.dumps(checkpoints), self._bump(db), now(), thread_id))
+            else:
+                next_id = None
+                db.execute("UPDATE threads SET state = 'epic-final-pending', reason = ?, final_rounds = 0, "
+                           "version = ?, updated_at = ? WHERE id = ?",
+                           ("Waiting for whole-job review", self._bump(db), now(), thread_id))
+            return next_id
 
     @staticmethod
     def team(row):
@@ -523,6 +652,12 @@ class Store:
     def team_threads(self):
         return self._rows("SELECT * FROM threads WHERE kind = 'team' ORDER BY updated_at DESC, rowid DESC", ())
 
+    def mirror_pending_jobs(self):
+        return self._rows("SELECT * FROM threads WHERE kind = 'team' AND bd_closed = 0 "
+                          "AND (bd_parent != '' OR (epic_mode = 1 AND EXISTS "
+                          "(SELECT 1 FROM epics WHERE epics.thread_id = threads.id))) "
+                          "ORDER BY updated_at DESC, rowid DESC", ())
+
     def team_threads_in(self, states):
         states = tuple(states)
         return self._rows(f"SELECT * FROM threads WHERE kind = 'team' AND state IN "
@@ -530,6 +665,11 @@ class Store:
 
     def set_team(self, thread_id, team, repos):
         self._touch(thread_id, "team_json = ?, repos_json = ?", (json.dumps(team), json.dumps(repos)))
+        row = self.thread(thread_id)
+        if row and row["standing_team_id"]:
+            with closing(self._connect()) as db, db:
+                db.execute("UPDATE standing_teams SET team_json = ?, updated_at = ? WHERE id = ?",
+                           (json.dumps(team), now(), self._team_key(row["api_client"], row["standing_team_id"])))
 
     def change_team(self, thread_id, team, repos):
         """Apply an owner change and its wakeup in the same transaction as the Stop guard."""
@@ -541,6 +681,11 @@ class Store:
                        "checkpoints_json = json_insert(checkpoints_json, '$[#]', 'team-changed'), "
                        "version = ?, updated_at = ? WHERE id = ?",
                        (json.dumps(team), json.dumps(repos), v, now(), thread_id))
+            row = db.execute("SELECT api_client, standing_team_id FROM threads WHERE id = ?",
+                             (thread_id,)).fetchone()
+            if row["standing_team_id"]:
+                db.execute("UPDATE standing_teams SET team_json = ?, updated_at = ? WHERE id = ?",
+                           (json.dumps(team), now(), self._team_key(row["api_client"], row["standing_team_id"])))
 
     @staticmethod
     def _check_open_team(db, thread_id):
@@ -594,10 +739,11 @@ class Store:
                                (thread_id,)).fetchone()[0]
             for offset, piece in enumerate(pieces, 1):
                 db.execute("INSERT INTO pieces (thread_id, piece_id, repo, title, description, acceptance, "
-                           "builder, depends_on_json, created_seq, state_changed_at) "
-                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           "builder, depends_on_json, epic_id, created_seq, state_changed_at) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            (thread_id, piece["id"], piece["repo"], piece["title"], piece["description"],
                             piece["acceptance"], piece["builder"], json.dumps(piece["depends_on"]),
+                            piece.get("epic_id", ""),
                             start + offset, now()))
             self._bump_thread(db, thread_id)
 
@@ -630,12 +776,14 @@ class Store:
                 raise KeyError(piece_id)
             self._bump_thread(db, thread_id)
 
-    def add_review(self, thread_id, piece_id, kind, round_, agent, model, verdict, notes, *, merged=0):
+    def add_review(self, thread_id, piece_id, kind, round_, agent, model, verdict, notes, *, merged=0,
+                   scope_hash=""):
         """*merged*: for a final review, how many pieces were merged when it ran."""
         with closing(self._connect()) as db, db:
             db.execute("INSERT INTO reviews (thread_id, piece_id, kind, round, agent, model, verdict, notes_json, "
-                       "merged, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                       (thread_id, piece_id, kind, round_, agent, model, verdict, json.dumps(notes), merged, now()))
+                       "merged, scope_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (thread_id, piece_id, kind, round_, agent, model, verdict, json.dumps(notes), merged,
+                        scope_hash, now()))
             self._bump_thread(db, thread_id)
 
     def reviews(self, thread_id):
@@ -643,6 +791,44 @@ class Store:
         for row in rows:
             row["notes"] = json.loads(row.pop("notes_json"))
         return rows
+
+    def review_scope(self, thread_id, epic=None):
+        with closing(self._connect()) as db:
+            return self._review_scope_db(db, thread_id, epic["epic_id"] if epic else None)
+
+    @staticmethod
+    def _review_scope_db(db, thread_id, epic_id=None):
+        job = db.execute("SELECT instruction FROM threads WHERE id = ?", (thread_id,)).fetchone()
+        epic = (db.execute("SELECT epic_id, title, description, acceptance FROM epics "
+                           "WHERE thread_id = ? AND epic_id = ?", (thread_id, epic_id)).fetchone()
+                if epic_id else None)
+        rows = db.execute("SELECT piece_id AS id, state, commit_sha, pr_number, title, description, acceptance "
+                          "FROM pieces WHERE thread_id = ?"
+                          + (" AND epic_id = ?" if epic_id else "") + " ORDER BY created_seq",
+                          (thread_id, epic_id) if epic_id else (thread_id,)).fetchall()
+        messages = db.execute("SELECT text FROM messages WHERE thread_id = ? ORDER BY id", (thread_id,))
+        evidence = {"request": job["instruction"], "messages": [m["text"] for m in messages],
+                    "epic": dict(epic) if epic else None,
+                    "pieces": [dict(p) for p in rows]}
+        return hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+
+    def _review_approved_db(self, db, thread_id, epic_id=None):
+        kind = "epic" if epic_id else "final"
+        row = db.execute("SELECT verdict, scope_hash, merged FROM reviews WHERE thread_id = ? "
+                         "AND kind = ? AND piece_id = ? ORDER BY id DESC LIMIT 1",
+                         (thread_id, kind, epic_id or "")).fetchone()
+        if row is None or row["verdict"] != "approve":
+            return False
+        if row["scope_hash"]:
+            return row["scope_hash"] == self._review_scope_db(db, thread_id, epic_id)
+        job = db.execute("SELECT epic_mode FROM threads WHERE id = ?", (thread_id,)).fetchone()
+        merged = db.execute("SELECT COUNT(*) FROM pieces WHERE thread_id = ? AND state = 'merged'",
+                            (thread_id,)).fetchone()[0]
+        return not job["epic_mode"] and row["merged"] == merged
+
+    def review_approved(self, thread_id, epic=None):
+        with closing(self._connect()) as db:
+            return self._review_approved_db(db, thread_id, epic["epic_id"] if epic else None)
 
     def record_pull(self, thread_id, series, pr_number, pr_url, state="open", *, repo=None):
         with closing(self._connect()) as db, db:

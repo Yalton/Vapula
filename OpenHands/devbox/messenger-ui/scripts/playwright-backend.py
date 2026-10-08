@@ -170,6 +170,20 @@ store.add_pieces(team_job, [{"id": f"p{n}", "repo": "yalt/agent-integration-lab"
 store.update_piece(team_job, "p1", state="merged")
 store.update_piece(team_job, "p2", state="cancelled")
 store.set_state(team_job, "failed", "seeded team failure")
+# A completed epic whose approval became stale after owner steering, followed by whole-job gaps.
+epic_job = store.create_team("yalt/agent-integration-lab", "Seeded epic review",
+                             {"lead": "frontier", "builders": ["local"], "piece_reviewer": "local",
+                              "final_reviewer": "frontier", "max_parallel": 1},
+                             ["yalt/agent-integration-lab"], epic_mode=True)
+store.add_epics(epic_job, [{"id": "e1", "title": "First epic", "description": "Build one feature",
+                            "acceptance": "Feature works"}])
+saved_epic = store.active_epic(epic_job)
+store.add_review(epic_job, "e1", "epic", 1, "frontier", "seeded", "approve", [],
+                 scope_hash=store.review_scope(epic_job, saved_epic))
+store.update_epic(epic_job, "e1", "merged")
+store.add_review(epic_job, "", "final", 1, "frontier", "seeded", "gaps", ["missing docs"])
+store.add_message(epic_job, "Include the missing docs")
+store.set_state(epic_job, "needs-you", "whole-job review found gaps")
 # A team job that needs you, for the job view: two pieces, a lead and a builder event.
 # needs-you with no checkpoint, so the engine leaves it alone until a retry, message or team change.
 TEAM = {"lead": "frontier", "builders": ["local", "codex"], "piece_reviewer": "claude",

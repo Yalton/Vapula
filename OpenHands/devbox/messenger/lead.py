@@ -9,8 +9,9 @@ from messenger.pieces import ACTIVE
 
 LEAD_FILE = ".fleet-lead.json"
 STATE_FILE = ".fleet-lead-state.json"
-ACTIONS = ("say", "read_repos", "ask_repo", "add_pieces", "reassign", "cancel_pieces", "final_review", "done")
+ACTIONS = ("say", "read_repos", "ask_repo", "plan_epics", "add_pieces", "reassign", "cancel_pieces", "final_review", "done")
 PIECE_ID = re.compile(r"p[0-9]{1,3}")
+EPIC_ID = re.compile(r"e[0-9]{1,3}")
 AGENT_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 TEXT_LIMIT = 4000
@@ -73,6 +74,18 @@ def _action(raw):
         if not isinstance(value, list) or not value:
             raise ValueError("add_pieces must be a non-empty list")
         return {kind: [_piece(p, i) for i, p in enumerate(value, 1)]}
+    if kind == "plan_epics":
+        if not isinstance(value, list) or not 1 <= len(value) <= 20:
+            raise ValueError("plan_epics needs 1-20 ordered epics")
+        result = []
+        for epic in value:
+            if not isinstance(epic, dict) or not EPIC_ID.fullmatch(str(epic.get("id", ""))):
+                raise ValueError("each epic needs an id like e1")
+            result.append({"id": epic["id"], **{key: _text(epic.get(key), limit, f"epic {key}")
+                                                     for key, limit in plan.FIELDS.items()}})
+        if len({e["id"] for e in result}) != len(result):
+            raise ValueError("epic ids must be unique")
+        return {kind: result}
     if kind == "reassign":
         if not isinstance(value, dict) or not value or any(
                 not isinstance(k, str) or not PIECE_ID.fullmatch(k) or not isinstance(v, str)
@@ -130,13 +143,31 @@ def unfinished(states):
     return [state for state in states if state == "pending" or state in ACTIVE]
 
 
-def validate(actions, *, pieces, repos, builders, readable, piece_limit, approved):
+def validate(actions, *, pieces, repos, builders, readable, piece_limit, approved,
+             epic_mode=False, epics=()):
     """Reasons to reject the whole batch (spec: Lead actions); [] when it may be applied."""
     problems = []
     states = {p["id"]: p["state"] for p in pieces}
+    piece_epics = {p["id"]: p.get("epic_id", "") for p in pieces}
     edges = {p["id"]: list(p["depends_on"]) for p in pieces}
+    planned = [dict(e, id=e.get("id", e.get("epic_id"))) for e in epics]
+    active_epic = next((e for e in planned if e["state"] != "merged"), None)
+    approval_valid = approved
     for action in actions:
-        if "add_pieces" in action:
+        if "plan_epics" in action:
+            if not epic_mode or active_epic is not None:
+                problems.append("epics can only be planned before the first or after the last epic")
+            if len(planned) + len(action["plan_epics"]) > 20:
+                problems.append("a job may have at most 20 epics")
+            for epic in action["plan_epics"]:
+                if any(e["id"] == epic["id"] for e in planned):
+                    problems.append(f"epic id {epic['id']} is already used")
+                planned.append({**epic, "state": "pending"})
+            active_epic = next((e for e in planned if e["state"] != "merged"), None)
+            approval_valid = False
+        elif "add_pieces" in action:
+            if epic_mode and active_epic is None:
+                problems.append("plan an epic before adding pieces")
             for new in action["add_pieces"]:
                 if new["id"] in states:
                     problems.append(f"piece id {new['id']} is already used")
@@ -145,7 +176,10 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
                 if new["builder"] not in builders:
                     problems.append(f"piece {new['id']}: {new['builder']} is not a builder on this team")
                 states[new["id"]] = "pending"
+                piece_epics[new["id"]] = active_epic["id"] if epic_mode and active_epic else ""
                 edges[new["id"]] = new["depends_on"]
+            if epic_mode:
+                approval_valid = False
             for new in action["add_pieces"]:
                 for dep in new["depends_on"]:
                     if dep not in states:
@@ -153,7 +187,11 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
                     elif states[dep] == "cancelled":
                         problems.append(f"piece {new['id']} depends on cancelled piece {dep}")
         elif "reassign" in action:
+            if epic_mode:
+                approval_valid = False
             for pid, agent in action["reassign"].items():
+                if epic_mode and (active_epic is None or piece_epics.get(pid) != active_epic["id"]):
+                    problems.append(f"piece {pid} is outside the active epic")
                 if states.get(pid) not in ("pending", "stuck"):
                     problems.append(f"piece {pid} cannot be reassigned now")
                 else:
@@ -161,7 +199,11 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
                 if agent not in builders:
                     problems.append(f"{agent} is not a builder on this team")
         elif "cancel_pieces" in action:
+            if epic_mode:
+                approval_valid = False
             for pid in action["cancel_pieces"]:
+                if epic_mode and (active_epic is None or piece_epics.get(pid) != active_epic["id"]):
+                    problems.append(f"piece {pid} is outside the active epic")
                 if pid not in states or states[pid] in ("merged", "cancelled"):
                     problems.append(f"piece {pid} cannot be cancelled")
                 else:
@@ -169,8 +211,8 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
         elif "read_repos" in action:
             problems += [f"{r} cannot be read" for r in action["read_repos"] if not readable(r)]
         elif "done" in action:
-            if not approved:
-                problems.append("done needs an approving final review since the last merge")
+            if not approval_valid:
+                problems.append("done needs an approving review of the current scope")
             waiting = sorted(pid for pid, state in states.items() if state == "pending" or state in ACTIVE)
             if waiting:
                 problems.append(f"done needs every piece merged, stuck or cancelled: {', '.join(waiting)}")
@@ -181,9 +223,15 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
     return problems
 
 
-def lead_state(*, request, messages, repos, builders, pieces, final_reviews, checkpoint, limits):
-    keep = ("id", "repo", "title", "description", "acceptance", "builder", "depends_on", "state",
+def lead_state(*, request, messages, repos, builders, pieces, final_reviews, checkpoint, limits,
+               epics=(), context=(), epic_mode=False):
+    keep = ("id", "epic_id", "repo", "title", "description", "acceptance", "builder", "depends_on", "state",
             "pr_url", "review_notes", "note")
-    return {"request": request, "messages": list(messages), "repos": list(repos), "builders": list(builders),
+    state = {"request": request, "messages": list(messages), "repos": list(repos), "builders": list(builders),
             "pieces": [{k: p.get(k, "" if k != "review_notes" else []) for k in keep} for p in pieces],
             "final_reviews": list(final_reviews), "checkpoint": checkpoint, "limits": dict(limits)}
+    if epic_mode:
+        state["epics"] = list(epics)
+    if epic_mode or context:
+        state["team_context"] = list(context)
+    return state

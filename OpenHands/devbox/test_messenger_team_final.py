@@ -192,9 +192,12 @@ class FinalTests(TeamCase):
         self.git.pull.return_value = {"state": "open", "merged": False}
         live = self.live("builder", "p1")
         attempt = self.finish("lead") if self.live("lead") else self.store.attempts(self.job)[0]
-        # validate refuses this batch; _apply is the second line of defence.
+        # Even a direct _apply call cannot finish without a current approval.
         self.eng.team._apply(self.thread(), TEAM, self.cfg.settings(), attempt, [{"done": "all in"}])
-        self.assertEqual(self.thread()["state"], "merged")
+        self.assertNotEqual(self.thread()["state"], "merged")
+        self.assertIsNone(self.store.attempt(live["id"])["finished_at"])
+        # The cleanup path itself still stops workers and closes open PRs.
+        self.eng.team._wind_down(self.thread(), "the team job is done")
         self.assertIsNotNone(self.store.attempt(live["id"])["finished_at"])
         self.assertEqual(self.store.live_attempts(self.job), [])
         self.git.close_pull.assert_called_once()

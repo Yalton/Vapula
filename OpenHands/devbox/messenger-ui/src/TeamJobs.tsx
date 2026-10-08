@@ -1,6 +1,6 @@
 import { Dispatch, FormEvent, SetStateAction, useEffect, useRef, useState } from "react";
 import { ArrowRight, Plus, X } from "lucide-react";
-import { ApiError, api, changeTeam, Contact, createRepository, createTeamJob, isAuthLost, resolveRepository, Team, teamJobs, Thread } from "./api";
+import { ApiError, api, changeTeam, Contact, createRepository, createTeamJob, isAuthLost, resolveRepository, StandingTeam, standingTeams, Team, teamJobs, Thread } from "./api";
 import { FieldMessage, type FieldError } from "./Settings";
 import { defaultTeam, TeamForm } from "./TeamForm";
 import { fullTime, relativeTime, when } from "./time";
@@ -114,12 +114,17 @@ function NewTeamJob({ contacts, onCreated, onAuthLost }:
   { contacts: Contact[]; onCreated: (t: Thread) => void; onAuthLost: () => void }) {
   const [instruction, setInstruction] = useState("");
   const [chosen, setChosen] = useState<string[]>([]);
+  const [standingTeamId, setStandingTeamId] = useState("main");
+  const [savedTeams, setSavedTeams] = useState<StandingTeam[]>([]);
   const [team, setTeam] = useState<Team | null>(null);
   const [error, setError] = useState<FieldError | null>(null);
   const [sending, setSending] = useState(false);
   const [repoBusy, setRepoBusy] = useState(false);
   useEffect(() => {
-    api.settings().then((s) => setTeam(s.team ?? defaultTeam(contacts, s.fleet.max_direct_workers)))
+    Promise.all([api.settings(), standingTeams()]).then(([s, saved]) => {
+      setSavedTeams(saved);
+      setTeam(saved.find((item) => item.id === "main")?.team ?? s.team ?? defaultTeam(contacts, s.fleet.max_direct_workers));
+    })
       .catch((err) => { if (isAuthLost(err)) onAuthLost(); });
   }, []);
   const submit = (e: FormEvent) => {
@@ -127,7 +132,7 @@ function NewTeamJob({ contacts, onCreated, onAuthLost }:
     if (repoBusy) return;
     setSending(true);
     // A null team (settings still loading) asks the server for the saved default team.
-    createTeamJob(instruction, chosen, team).then(({ thread }) => onCreated(thread))
+    createTeamJob(instruction, chosen, team, standingTeamId.trim().toLowerCase()).then(({ thread }) => onCreated(thread))
       .catch((err) => {
         if (isAuthLost(err)) onAuthLost();
         else setError({ field: err instanceof ApiError ? err.field : "", message: err.message });
@@ -141,6 +146,18 @@ function NewTeamJob({ contacts, onCreated, onAuthLost }:
       <textarea id="team-instruction" placeholder="Describe the outcome you want…" value={instruction}
         onChange={(e) => setInstruction(e.target.value)} rows={5} maxLength={20000} className={`${input} resize-y py-3 leading-6`} />
       <FieldMessage error={error} field="instruction" name="instruction" /></div>
+    <div><label htmlFor="standing-team-id" className="mb-1 block text-sm font-medium text-slate-200">Standing team workspace</label>
+      <input id="standing-team-id" list="saved-standing-teams" value={standingTeamId}
+        onChange={(e) => {
+          const id = e.target.value.toLowerCase();
+          setStandingTeamId(id);
+          const saved = savedTeams.find((item) => item.id === id);
+          if (saved) setTeam(saved.team);
+        }} required maxLength={32}
+        pattern="[a-z][a-z0-9-]{0,31}" placeholder="main" className={`${input} h-10`} />
+      <datalist id="saved-standing-teams">{savedTeams.map((item) => <option key={item.id} value={item.id} label={`${item.id} · ${item.context_count} saved jobs`} />)}</datalist>
+      <p className="mt-1 text-xs text-slate-400">Choose a saved workspace to reuse its roster, or enter a new lowercase id. Defaults to main.</p>
+    </div>
     <RepoChoice chosen={chosen} onChosen={setChosen} onBusyChange={setRepoBusy} error={error} onAuthLost={onAuthLost} />
     {/* A refused role opens the section so its message shows in place. */}
     <details open={teamError || undefined} className="rounded-xl border border-white/10 px-3 py-2">

@@ -129,6 +129,18 @@ class Client:
     def pull(self, repo, number):
         return self.request(f"/repos/{repo}/pulls/{number}")
 
+    def pull_for_branch(self, repo, head):
+        """Find a piece PR even when creation succeeded remotely but its reply was lost."""
+        page = 1
+        while True:
+            pulls = self.request(f"/repos/{repo}/pulls?state=all&limit=50&page={page}") or []
+            for pull in pulls:
+                if (pull.get("head") or {}).get("ref") == head:
+                    return pull
+            if len(pulls) < 50:
+                return None
+            page += 1
+
     def check_state(self, repo, sha):
         status = self.request(f"/repos/{repo}/commits/{sha}/status") or {}
         return merge.check_state(status.get("statuses") or [])

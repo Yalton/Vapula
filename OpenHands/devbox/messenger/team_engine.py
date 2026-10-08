@@ -42,14 +42,14 @@ class TeamRunner:
         self.e = engine
         self.store = engine.store
         self._parked = False  # True while a job that needs you finishes its in-flight workers
+        self._mirror_failed_until = {}
+        self._mirror_reconcile_at = 0
+        self._mirror_last_job = None
 
     # -- the loop
     def tick(self):
-        for job in self.store.team_threads_in({"stopping"}):
-            try:
-                self.e.stop(job["id"])
-            except Exception as exc:  # noqa: BLE001 - retry cleanup on the next tick
-                print(f"messenger: {job['id']} stopping: {self.e._clean(exc)}", file=sys.stderr)
+        self._retry_stopping()
+        self._reconcile_mirrors()
         for job in self.store.team_threads_in({"needs-you"}):
             if self.store.checkpoints(job["id"]):
                 self._resume(job)
@@ -61,6 +61,9 @@ class TeamRunner:
     def recover(self):
         """After a restart: unlaunched or OpenCode workers are finished (their pieces restart);
         an unfinished lead run is run again. Fleet workers keep running and are watched again."""
+        self._retry_stopping()
+        self.store.reconcile_team_outcomes()
+        self._reconcile_mirrors(force=True)
         for job in self.store.open_team():
             for attempt in self.store.live_attempts(job["id"]):
                 launched = attempt["container"] and attempt["endpoint"] and attempt["conversation"]
@@ -84,6 +87,16 @@ class TeamRunner:
                     self.store.add_checkpoint(job["id"], "restarted")
                 elif attempt["role"] == "final-review":
                     self.store.add_checkpoint(job["id"], "final-review-failed: interrupted by a restart")
+
+    def _retry_stopping(self):
+        for job in self.store.team_threads_in({"stopping"}):
+            try:
+                self.e.stop(job["id"])
+            except Exception as exc:  # noqa: BLE001 - preserve the terminal intent and retry next tick
+                reason = f"Stopping job; cleanup pending: {self.e._clean(exc, 200)}"
+                if self.store.thread(job["id"])["reason"] != reason:
+                    self.store.set_state(job["id"], "stopping", reason)
+                print(f"messenger: {job['id']} stop cleanup pending: {self.e._clean(exc)}", file=sys.stderr)
 
     def step(self, job):
         try:
@@ -158,6 +171,9 @@ class TeamRunner:
     def _advance(self, job):
         settings = self.e.cfg.settings()
         team = Store.team(job)
+        if job["state"] == "epic-final-pending":
+            self._start_final(job, team, settings)
+            return
         if job["state"] == "queued":
             self.store.add_checkpoint(job["id"], "start")
             self.store.set_state(job["id"], "leading", "")
@@ -185,7 +201,7 @@ class TeamRunner:
 
     def _settle(self, job):
         """The job's state from what is live; needs-you when nothing is left to wake anyone."""
-        if job["state"] in FINAL | {"needs-you"}:
+        if job["state"] in FINAL | {"needs-you", "epic-final-pending"}:
             return
         rows = self.store.pieces(job["id"])
         if self._live(job, "lead") or self._quota_prior(job, "lead"):
@@ -414,7 +430,8 @@ class TeamRunner:
         extra = [(r, repo_settings[r]["integration_branch"]) for r in repos[1:]]
         extra += [(r, "origin/HEAD") for r in readable]
         clone = self.e.git.clone_url(main)
-        prompt = team_prompts.lead_prompt(main_repo=main, other_repos=repos[1:] + readable)
+        prompt = team_prompts.lead_prompt(main_repo=main, other_repos=repos[1:] + readable,
+                                          epic_mode=bool(job["epic_mode"]))
         messages = [m["text"] for m in self.store.messages(job["id"])]
         builders = team_rules.builder_order(team, settings_doc)
         resuming = self._quota_prior(job, "lead") is not None
@@ -427,8 +444,12 @@ class TeamRunner:
             state = lead.lead_state(
                 request=job["instruction"], messages=messages, repos=repos, builders=builders,
                 pieces=[dict(p, review_notes=notes.get(p["id"], [])) for p in rows],
-                final_reviews=[{"verdict": r["verdict"], "gaps": r["notes"]} for r in reviews
-                               if r["kind"] == "final"],
+                final_reviews=[{"kind": r["kind"], "epic_id": r["piece_id"],
+                                "verdict": r["verdict"], "gaps": r["notes"]} for r in reviews
+                               if r["kind"] in ("final", "epic")],
+                epics=self.store.epics(job["id"]) if job["epic_mode"] else [],
+                context=json.loads(job["context_json"] or "[]"),
+                epic_mode=bool(job["epic_mode"]),
                 checkpoint="; ".join(checkpoints),
                 limits={"pieces_left": self.e.cfg.limit("pieces") - len(lead.unfinished(p["state"] for p in rows)),
                         "lead_runs_left": self.e.cfg.limit("lead_runs") - n,
@@ -474,9 +495,11 @@ class TeamRunner:
 
     def _approved(self, job):
         """An approving final review that saw every piece merged so far."""
-        finals = [r for r in self.store.reviews(job["id"]) if r["kind"] == "final"]
-        merged = sum(1 for p in self.store.pieces(job["id"]) if p["state"] == "merged")
-        return bool(finals) and finals[-1]["verdict"] == "approve" and finals[-1]["merged"] == merged
+        epic = self.store.active_epic(job["id"]) if job["epic_mode"] else None
+        return self.store.review_approved(job["id"], epic)
+
+    def _review_scope(self, job, epic):
+        return self.store.review_scope(job["id"], epic)
 
     def _lead_finished(self, job, team, settings_doc, attempt, status):
         if status == "FINISHED":
@@ -486,7 +509,8 @@ class TeamRunner:
         if actions is not None:
             problems = lead.validate(actions, pieces=self.store.pieces(job["id"]), repos=Store.repos(job),
                                      builders=team["builders"], readable=self._readable(job),
-                                     piece_limit=self.e.cfg.limit("pieces"), approved=self._approved(job))
+                                     piece_limit=self.e.cfg.limit("pieces"), approved=self._approved(job),
+                                     epic_mode=bool(job["epic_mode"]), epics=self.store.epics(job["id"]))
         if problems:
             text = "; ".join(problems)
             self.store.update_attempt(attempt["id"], detail=text[:1000])
@@ -524,8 +548,16 @@ class TeamRunner:
                 self.store.add_checkpoint(job["id"], "read-repos-ready")
                 return  # the rest of the batch waits for the lead's next run
             elif "add_pieces" in action:
-                self.store.add_pieces(job["id"], action["add_pieces"])
+                epic = self.store.active_epic(job["id"]) if job["epic_mode"] else None
+                added = [dict(p, epic_id=epic["epic_id"] if epic else "") for p in action["add_pieces"]]
+                self.store.add_pieces(job["id"], added)
                 self._mirror_pieces(job, action["add_pieces"])
+            elif "plan_epics" in action:
+                self.store.add_epics(job["id"], action["plan_epics"])
+                self.store.update_epic(job["id"], action["plan_epics"][0]["id"], "active")
+                self._mirror_epics(job)
+                self._say(job, f"Planned {len(action['plan_epics'])} epics; starting {action['plan_epics'][0]['title']}.",
+                          attempt["id"])
             elif "reassign" in action:
                 for pid, agent in action["reassign"].items():
                     self._close_open_pull(job, self.store.piece(job["id"], pid),
@@ -539,9 +571,25 @@ class TeamRunner:
             elif "final_review" in action:
                 self._start_final(self.store.thread(job["id"]), team, settings_doc)
             elif "done" in action:
+                epic = self.store.active_epic(job["id"]) if job["epic_mode"] else None
+                if epic:
+                    try:
+                        following = self.store.finish_epic(job["id"], epic["epic_id"])
+                    except ValueError as exc:
+                        self.store.add_checkpoint(job["id"], f"recheck epic approval: {exc}")
+                        return
+                    self._say(job, action["done"], attempt["id"])
+                    if not following:
+                        self._start_final(self.store.thread(job["id"]), team, settings_doc)
+                    return
+                try:
+                    self.store.set_state(job["id"], "merged", "", require_review=True,
+                                         completion_summary=action["done"][:2000])
+                except ValueError as exc:
+                    self.store.add_checkpoint(job["id"], f"recheck final approval: {exc}")
+                    return
                 self._say(job, action["done"], attempt["id"])
-                self._close_mirror(job)
-                self.store.set_state(job["id"], "merged", "")
+                self.store.record_team_outcome(job["id"], action["done"])
                 self._wind_down(job, "the team job is done")
                 return
         job = self.store.thread(job["id"])
@@ -552,7 +600,10 @@ class TeamRunner:
     def _advance_pieces(self, job, team, settings_doc):
         handlers = {"building": self._building, "reviewing": self._reviewing,
                     "publishing": self._publishing, "awaiting-ci": self._awaiting_ci}
+        current = self.store.active_epic(job["id"]) if job["epic_mode"] else None
         for p in self.store.pieces(job["id"]):
+            if job["epic_mode"] and (current is None or p["epic_id"] != current["epic_id"]):
+                continue
             if p["state"] in handlers:
                 handlers[p["state"]](job, p, team, settings_doc)
         if self._parked:
@@ -571,7 +622,9 @@ class TeamRunner:
 
     def _startable(self, job, rows):
         team = Store.team(job)
+        current = self.store.active_epic(job["id"]) if job["epic_mode"] else None
         return [p for p in pieces.ready(rows, len(rows)) if p["builder"] in team["builders"]
+                and (not job["epic_mode"] or current is not None and p["epic_id"] == current["epic_id"])
                 and p["note"] != BUILDER_GONE]
 
     def _start_build(self, job, p, team):
@@ -835,7 +888,6 @@ class TeamRunner:
             self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="merged", repo=p["repo"])
         self.store.reset_lead_runs(job["id"])
         self._wake(job, f"piece-merged:{p['id']}")
-        self._close_piece_mirror(job, p, "merged")
 
     def _cancel_piece(self, job, pid, why):
         """Stop the piece's live workers and close its open pull request."""
@@ -844,7 +896,6 @@ class TeamRunner:
         if p["state"] != "merged":
             self._close_open_pull(job, p, f"Cancelled by the team lead: {why}")
         self.store.update_piece(job["id"], pid, state="cancelled", note=why[:1000])
-        self._close_piece_mirror(job, p, f"cancelled: {why}")
 
     def _wind_down(self, job, why):
         """A finished job holds no fleet slot and leaves no pull request for the scanner to merge."""
@@ -861,19 +912,22 @@ class TeamRunner:
             if p["state"] == "merged":
                 continue
             try:
+                if p["branch"] and not p["pr_number"]:
+                    found = self.e.git.pull_for_branch(p["repo"], p["branch"])
+                    if found:
+                        url = found.get("html_url") or ""
+                        self.store.update_piece(job["id"], p["id"], pr_number=found["number"], pr_url=url)
+                        p = self.store.piece(job["id"], p["id"])
                 pull = self._close_open_pull(job, p, why, verify_closed=True)
                 if pull and (pull.get("merged") or pull.get("merged_at")):
                     self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="merged", repo=p["repo"])
                     self.store.update_piece(job["id"], p["id"], state="merged", note="")
-                    self._close_piece_mirror(job, p, "merged")
                 else:
                     if pull:
                         self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="closed", repo=p["repo"])
                     self.store.update_piece(job["id"], p["id"], state="cancelled", note="Stopped by owner")
-                    self._close_piece_mirror(job, p, "stopped by owner")
             except Exception as exc:  # noqa: BLE001 - continue closing other pieces
                 failures.append(f"piece {p['id']}: {self.e._clean(exc)}")
-        self._close_mirror(job, "team job stopped by owner")
         return failures
 
     def _stop_live(self, job, which, why):
@@ -904,12 +958,21 @@ class TeamRunner:
     def _start_final(self, job, team, settings_doc):
         if self._parked:
             return
-        resuming = self._quota_prior(job, "final-review") is not None
+        epic = self.store.active_epic(job["id"]) if job["epic_mode"] else None
+        current_scope = self._review_scope(job, epic)
+        prior = self._quota_prior(job, "final-review")
+        if prior is not None and prior["review_scope_hash"] != current_scope:
+            # Its checkout predates a merge or owner steering. A quota handoff
+            # would import that stale checkout and must not receive a new hash.
+            self.store.update_attempt(prior["id"], status="scope-changed",
+                                      detail="review inputs changed; restarting from integration branches")
+            prior = None
+        resuming = prior is not None
         if job["final_rounds"] >= self.e.cfg.limit("final_rounds") and not resuming:
             return self._needs_you(job, f"the final review found gaps {job['final_rounds']} times; "
                                         f"send a message or retry to continue")
         reviewer = team["final_reviewer"]
-        provider, why = (("local", "") if self._quota_prior(job, "final-review")
+        provider, why = (("local", "") if prior
                          else self.e.capacity.decide(self.e.cfg.contact(reviewer)))
         if provider is None:
             self.store.add_checkpoint(job["id"], f"final-review-failed: the reviewer is unavailable ({why})")
@@ -919,10 +982,12 @@ class TeamRunner:
         ordered = {r: bases.get(r, "") for r in repos}  # the prompt takes the main repo from the first key
         settings = self._repo_settings(repos[0])
         n = job["final_rounds"] if resuming else job["final_rounds"] + 1
-        workdir = self.e.workspace_root / f"{job['id']}-final{n}"
+        workdir = self.e.workspace_root / f"{job['id']}-final{len(self._attempts(job, 'final-review')) + 1}"
         if resuming:
             workdir = self.e.workspace_root / f"{job['id']}-final{n}-local-{len(self._attempts(job, 'final-review')) + 1}"
-        merged = [p for p in self.store.pieces(job["id"]) if p["state"] == "merged"]
+        merged = [p for p in self.store.pieces(job["id"]) if p["state"] == "merged"
+                  and (epic is None or p["epic_id"] == epic["epic_id"])]
+        scope_hash = prior["review_scope_hash"] if prior else current_scope
         attempt_id, problem = self._start(
             job, role="final-review", agent=reviewer, provider=provider,
             workdir=workdir, clone=self.e.git.clone_url(repos[0]),
@@ -930,15 +995,18 @@ class TeamRunner:
             settings=self._budget(settings, provider, "final_review_budget"), read_only=True,
             writable=(review.FINAL_FILE,),
             extra_repos=[(r, self._repo_settings(r)["integration_branch"]) for r in repos[1:]],
-            prompt=team_prompts.final_review_prompt(request=job["instruction"],
+            prompt=team_prompts.final_review_prompt(
+                request=(job["instruction"] + f"\n\nCurrent epic: {epic['title']}\n{epic['description']}\n"
+                         f"Done when: {epic['acceptance']}") if epic else job["instruction"],
                                                     messages=[m["text"] for m in self.store.messages(job["id"])],
-                                                    pieces=merged, bases=ordered))
+                                                    pieces=merged, bases=ordered, epic=epic))
         if attempt_id is None:
             if resuming:
                 self._needs_you(job, f"local fallback final review could not start: {problem}")
                 return
             self.store.add_checkpoint(job["id"], f"final-review-failed: {problem}")
             return
+        self.store.update_attempt(attempt_id, review_scope_hash=scope_hash)
         self.store.set_state(job["id"], "final-review", "", final_rounds=n)
 
     def _advance_final(self, job, team, settings_doc):
@@ -962,39 +1030,125 @@ class TeamRunner:
         if verdict is None:
             self.store.add_checkpoint(job["id"], f"final-review-failed: {problem}")
             return
+        epic = self.store.active_epic(job["id"]) if job["epic_mode"] else None
         merged = sum(1 for p in self.store.pieces(job["id"]) if p["state"] == "merged")
-        self.store.add_review(job["id"], "", "final", job["final_rounds"], team["final_reviewer"],
-                              attempt["model"], verdict["verdict"], verdict["gaps"], merged=merged)
-        self.store.add_checkpoint(job["id"], "final-review-done")
+        self.store.add_review(job["id"], epic["epic_id"] if epic else "", "epic" if epic else "final",
+                              job["final_rounds"], team["final_reviewer"], attempt["model"],
+                              verdict["verdict"], verdict["gaps"], merged=merged,
+                              scope_hash=attempt["review_scope_hash"])
+        self.store.add_checkpoint(job["id"], "epic-review-done" if epic else "final-review-done")
 
     # -- beads mirror: a view of the job, never a gate on it
-    def _mirror_pieces(self, job, added):
+    def _reconcile_mirrors(self, force=False):
+        if self.e.mirror is None or not force and self.e.clock() < self._mirror_reconcile_at:
+            return
+        jobs = self.store.mirror_pending_jobs()
+        after = next((i + 1 for i, job in enumerate(jobs) if job["id"] == self._mirror_last_job), 0)
+        for job in jobs[after:] + jobs[:after]:
+            if self.e.clock() < self._mirror_failed_until.get(job["id"], 0):
+                continue
+            if self._mirror_missing(job):
+                self._mirror_last_job = job["id"]
+                break  # At most one external mirror operation per pass, including failures.
+        self._mirror_reconcile_at = self.e.clock() + 60
+
+    def _mirror_missing(self, job):
+        epics = self.store.epics(job["id"])
+        pieces = self.store.pieces(job["id"])
+        if not epics and not job["bd_parent"]:
+            return False  # Legacy jobs without a mirror have nothing to reconcile.
         mirror = self.e.mirror
-        if mirror is None:
+        try:
+            if not job["bd_parent"]:
+                parent = mirror.create_parent(job["instruction"].splitlines()[0][:80], job["id"])
+                self.store.set_state(job["id"], job["state"], job["reason"], bd_parent=parent)
+                return True
+            for epic in epics:
+                if not epic["bd_id"]:
+                    bead = mirror.create_epic(epic["title"],
+                                               f"{epic['description']}\n\nDone when: {epic['acceptance']}",
+                                               job["bd_parent"], job["id"], epic["epic_id"])
+                    self.store.update_epic(job["id"], epic["epic_id"], bd_id=bead)
+                    return True
+            ids = {p["id"]: p["bd_id"] for p in pieces}
+            for piece in pieces:
+                if piece["bd_id"] or not job["epic_mode"]:
+                    continue
+                epic = next((e for e in epics if e["epic_id"] == piece["epic_id"]), None)
+                parent = epic["bd_id"] if epic else job["bd_parent"]
+                deps = [ids[d] for d in piece["depends_on"] if ids.get(d)]
+                bead = mirror.create_piece(piece["title"],
+                                           f"{piece['description']}\n\nDone when: {piece['acceptance']}",
+                                           parent, deps, external_ref=f"messenger-{job['id']}-{piece['id']}")
+                self.store.update_piece(job["id"], piece["id"], bd_id=bead or "")
+                return True
+            for piece in pieces:
+                if piece["bd_id"] and not piece["bd_closed"] and (piece["state"] in ("merged", "cancelled")
+                        or job["state"] in FINAL):
+                    mirror.close(piece["bd_id"], piece["state"])
+                    self.store.update_piece(job["id"], piece["id"], bd_closed=1)
+                    return True
+            for epic in epics:
+                if epic["bd_id"] and not epic["bd_closed"] and (epic["state"] == "merged"
+                        or job["state"] in FINAL):
+                    mirror.close(epic["bd_id"], "epic approved" if epic["state"] == "merged"
+                                 else f"team job {job['state']}")
+                    self.store.update_epic(job["id"], epic["epic_id"], bd_closed=1)
+                    return True
+            if job["state"] in FINAL and not job["bd_closed"]:
+                mirror.close(job["bd_parent"], f"team job {job['state']}")
+                self.store.set_state(job["id"], job["state"], job["reason"], bd_closed=1)
+                return True
+        except Exception as exc:  # noqa: BLE001 - the mirror never gates the job
+            self._mirror_failed_until[job["id"]] = self.e.clock() + 60
+            print(f"messenger: {job['id']} mirror reconcile failed: {self.e._clean(exc)}", file=sys.stderr)
+            return True
+        return False
+
+    def _mirror_epics(self, job):
+        mirror = self.e.mirror
+        if mirror is None or not self.store.epics(job["id"]):
+            return
+        if self.e.clock() < self._mirror_failed_until.get(job["id"], 0):
             return
         try:
             parent = job["bd_parent"] or mirror.create_parent(job["instruction"].splitlines()[0][:80], job["id"])
             if not job["bd_parent"]:
                 self.store.set_state(job["id"], job["state"], job["reason"], bd_parent=parent)
+            for epic in self.store.epics(job["id"]):
+                if epic["bd_id"]:
+                    continue
+                bead = mirror.create_epic(epic["title"], f"{epic['description']}\n\nDone when: {epic['acceptance']}",
+                                           parent, job["id"], epic["epic_id"])
+                self.store.update_epic(job["id"], epic["epic_id"], bd_id=bead)
+        except Exception as exc:  # noqa: BLE001 - the mirror is a view
+            self._mirror_failed_until[job["id"]] = self.e.clock() + 60
+            print(f"messenger: {job['id']} epic mirror failed: {self.e._clean(exc)}", file=sys.stderr)
+
+    def _mirror_pieces(self, job, added):
+        mirror = self.e.mirror
+        if mirror is None or self.e.clock() < self._mirror_failed_until.get(job["id"], 0):
+            return
+        try:
+            if job["epic_mode"]:
+                self._mirror_epics(job)
+            parent = job["bd_parent"] or mirror.create_parent(job["instruction"].splitlines()[0][:80], job["id"])
+            if not job["bd_parent"]:
+                self.store.set_state(job["id"], job["state"], job["reason"], bd_parent=parent)
             ids = {p["id"]: p["bd_id"] for p in self.store.pieces(job["id"])}
             for p in added:
-                bead = mirror.create_piece(p["title"], f"{p['description']}\n\nDone when: {p['acceptance']}",
-                                           parent, [ids[d] for d in p["depends_on"] if ids.get(d)])
+                if ids.get(p["id"]):
+                    continue
+                epic_id = p.get("epic_id") or self.store.piece(job["id"], p["id"])["epic_id"]
+                epic = (next((e for e in self.store.epics(job["id"]) if e["epic_id"] == epic_id), None)
+                        if job["epic_mode"] else None)
+                piece_parent = epic["bd_id"] if epic and epic["bd_id"] else parent
+                args = (p["title"], f"{p['description']}\n\nDone when: {p['acceptance']}",
+                        piece_parent, [ids[d] for d in p["depends_on"] if ids.get(d)])
+                bead = (mirror.create_piece(*args, external_ref=f"messenger-{job['id']}-{p['id']}")
+                        if job["epic_mode"] else mirror.create_piece(*args))
                 self.store.update_piece(job["id"], p["id"], bd_id=bead or "")
                 ids[p["id"]] = bead
         except Exception as exc:  # noqa: BLE001 - the mirror is a view; the job goes on without it
+            self._mirror_failed_until[job["id"]] = self.e.clock() + 60
             print(f"messenger: {job['id']} beads mirror failed: {self.e._clean(exc)}", file=sys.stderr)
-
-    def _close_piece_mirror(self, job, p, why):
-        if self.e.mirror is not None and p["bd_id"]:
-            try:
-                self.e.mirror.close(p["bd_id"], why)
-            except Exception as exc:  # noqa: BLE001
-                print(f"messenger: {job['id']} could not close {p['bd_id']}: {self.e._clean(exc)}", file=sys.stderr)
-
-    def _close_mirror(self, job, reason="team job done"):
-        if self.e.mirror is not None and job["bd_parent"]:
-            try:
-                self.e.mirror.close(job["bd_parent"], reason)
-            except Exception as exc:  # noqa: BLE001
-                print(f"messenger: {job['id']} could not close {job['bd_parent']}: {self.e._clean(exc)}", file=sys.stderr)

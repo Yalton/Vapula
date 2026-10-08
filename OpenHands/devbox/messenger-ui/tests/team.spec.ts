@@ -37,6 +37,29 @@ test("a team job starts from the Team jobs list", async ({ page }) => {
   await expect(page.getByRole("heading", { name: /Add a lobby/ })).toBeVisible();
 });
 
+test("the owner can stop a team job", async ({ page }) => {
+  await openTeamJobs(page);
+  expect(await page.evaluate(async () => (await fetch("/api/threads", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ kind: "team", instruction: "Stop this team job", repos: ["o/r"] }),
+  })).status)).toBe(201);
+  await page.reload();
+  await page.getByRole("button", { name: "Team jobs" }).click();
+  await page.getByRole("button", { name: /Stop this team job/ }).click();
+  await page.getByRole("button", { name: "Stop job" }).click();
+  await expect(page.getByTestId("state")).toHaveText("stopped");
+  await expect(page.getByRole("button", { name: "Stop job" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Retry", exact: true })).toHaveCount(0);
+});
+
+test("epic map distinguishes a stale approval from whole-job review gaps", async ({ page }) => {
+  await openTeamJobs(page);
+  await page.getByRole("button", { name: /Seeded epic review/ }).click();
+  await expect(page.getByRole("region", { name: "Epic sequence" }).getByText("review stale")).toBeVisible();
+  await expect(page.getByText("Gaps: missing docs")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Selected epic: First epic" }).getByText("approved")).toHaveCount(0);
+});
+
 test("repository lookup adds each named repo without a history list", async ({ page }) => {
   await page.route("**/api/repositories/resolve?*", async (route) => {
     const name = new URL(route.request().url()).searchParams.get("q");
