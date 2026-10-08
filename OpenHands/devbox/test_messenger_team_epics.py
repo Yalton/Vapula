@@ -4,6 +4,7 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from threading import Event, Thread
 from unittest.mock import MagicMock, patch
 
 from messenger import lead, server
@@ -84,6 +85,8 @@ class EpicTests(TeamCase):
 
     def test_epic_transition_rolls_back_if_next_state_write_fails(self):
         self.store.add_epics(self.job, [epic("e1")])
+        scope = self.store.review_scope(self.job, self.store.active_epic(self.job))
+        self.store.add_review(self.job, "e1", "epic", 1, "frontier", "model", "approve", [], scope_hash=scope)
         with closing(self.store._connect()) as db, db:
             db.execute("CREATE TRIGGER interrupt_epic BEFORE UPDATE ON threads "
                        "WHEN NEW.state = 'epic-final-pending' BEGIN SELECT RAISE(ABORT, 'crash'); END")
@@ -134,7 +137,7 @@ class EpicTests(TeamCase):
         self.assertEqual(self.eng.mirror.close.call_count, 1)
         self.eng.team._reconcile_mirrors()
         self.assertEqual(self.eng.mirror.close.call_count, 1)
-        self.eng.team.stop_cleanup(self.thread())
+        self.eng.stop(self.job)
         self.assertEqual(self.thread()["state"], "stopped")
         self.assertEqual(self.eng.mirror.close.call_count, 1)
 
@@ -188,6 +191,65 @@ class EpicTests(TeamCase):
         other = self.store.create_team("o/r", "Other team", dict(TEAM), ["o/r"], epic_mode=True,
                                        standing_team_id="other")
         self.assertEqual(json.loads(self.store.thread(other)["context_json"]), [])
+
+    def test_change_team_updates_saved_roster_for_next_job(self):
+        app = server.App(self.cfg, self.store, self.eng, wake=MagicMock(), ui_dir=None,
+                         settings_path=self.root / "fleet.json")
+        app.sessions.add("epic-test")
+        headers = {"Cookie": "fm_session=epic-test", "Content-Type": "application/json"}
+        changed = dict(TEAM, max_parallel=1)
+        payload = json.dumps({"team": changed, "repos": ["o/r", "o/kit"]}).encode()
+        status, _, _ = app.handle("PUT", f"/api/threads/{self.job}/team", headers, payload)
+        self.assertEqual(status, 200)
+        status, _, raw = app.handle("GET", "/api/standing-teams", headers, b"")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)[0]["team"], changed)
+        request = {"kind": "team", "instruction": "Follow-up", "repos": ["o/r"],
+                   "epic_mode": True, "standing_team_id": "main"}
+        status, _, raw = app.handle("POST", "/api/threads", headers, json.dumps(request).encode())
+        self.assertEqual(status, 201)
+        self.assertEqual(self.store.team(self.store.thread(json.loads(raw)["thread"]["id"])), changed)
+
+    def test_owner_message_after_approval_check_prevents_epic_completion(self):
+        self.tick()
+        self.lead_says({"plan_epics": [epic("e1")]}, {"add_pieces": [piece("p1")]})
+        self.merge("p1")
+        self.lead_says({"final_review": True})
+        self.approve_review()
+        self.finish("lead", files={".fleet-lead.json": {"actions": [{"done": "Epic done"}]}})
+        entered, proceed = Event(), Event()
+        approved = self.eng.team._approved
+
+        def checked(job):
+            result = approved(job)
+            entered.set()
+            self.assertTrue(proceed.wait(5))
+            return result
+
+        app = server.App(self.cfg, self.store, self.eng, wake=MagicMock(), ui_dir=None,
+                         settings_path=self.root / "fleet.json")
+        app.sessions.add("epic-test")
+        headers = {"Cookie": "fm_session=epic-test", "Content-Type": "application/json"}
+        with patch.object(self.eng.team, "_approved", side_effect=checked):
+            runner = Thread(target=self.tick)
+            runner.start()
+            self.assertTrue(entered.wait(5))
+            status, _, _ = app.handle("POST", f"/api/threads/{self.job}/messages", headers,
+                                      json.dumps({"text": "Change acceptance"}).encode())
+            proceed.set()
+            runner.join(5)
+        self.assertFalse(runner.is_alive())
+        self.assertEqual(status, 202)
+        self.assertEqual(self.store.epics(self.job)[0]["state"], "active")
+        self.assertTrue(any("recheck epic approval" in c for c in self.store.checkpoints(self.job)))
+
+    def test_whole_job_completion_rechecks_review_in_store(self):
+        scope = self.store.review_scope(self.job)
+        self.store.add_review(self.job, "", "final", 1, "frontier", "model", "approve", [], scope_hash=scope)
+        self.eng.post_message(self.job, "Change acceptance")
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.store.set_state(self.job, "merged", require_review=True)
+        self.assertEqual(self.thread()["state"], "queued")
 
     def test_restart_recovers_standing_team_summary_after_merged_state(self):
         self.store.set_state(self.job, "merged", "", completion_summary="Shipped after review")

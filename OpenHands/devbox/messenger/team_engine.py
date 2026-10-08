@@ -91,42 +91,12 @@ class TeamRunner:
     def _retry_stopping(self):
         for job in self.store.team_threads_in({"stopping"}):
             try:
-                self.stop_cleanup(job)
+                self.e.stop(job["id"])
             except Exception as exc:  # noqa: BLE001 - preserve the terminal intent and retry next tick
                 reason = f"Stopping job; cleanup pending: {self.e._clean(exc, 200)}"
                 if self.store.thread(job["id"])["reason"] != reason:
                     self.store.set_state(job["id"], "stopping", reason)
                 print(f"messenger: {job['id']} stop cleanup pending: {self.e._clean(exc)}", file=sys.stderr)
-
-    def stop_cleanup(self, job):
-        """Idempotent cleanup after a durable stop intent; called under the engine lock."""
-        for attempt in self.store.attempts(job["id"]):
-            if not attempt["cleanup_done"]:
-                self.e._quiesce_direct_attempt(attempt)
-            if not attempt["finished_at"]:
-                self.store.update_attempt(attempt["id"], status="cancelled", detail="Stopped by owner",
-                                          finished_at=now())
-        for piece in self.store.pieces(job["id"]):
-            if piece["state"] == "merged":
-                continue
-            if piece["branch"] and not piece["pr_number"]:
-                found = self.e.git.pull_for_branch(piece["repo"], piece["branch"])
-                if found:
-                    url = found.get("html_url") or ""
-                    self.store.update_piece(job["id"], piece["id"], pr_number=found["number"], pr_url=url)
-                    piece = self.store.piece(job["id"], piece["id"])
-            if piece["pr_number"]:
-                pull = self.e.git.pull(piece["repo"], piece["pr_number"])
-                if pull.get("merged"):
-                    self.store.record_pull(job["id"], 0, piece["pr_number"], piece["pr_url"], state="merged")
-                    self.store.update_piece(job["id"], piece["id"], state="merged", note="Merged before Stop")
-                    continue
-                self._close_open_pull(job, piece, "Stopped by owner")
-            self.store.update_piece(job["id"], piece["id"], state="cancelled", note="Stopped by owner")
-        self.store.take_checkpoints(job["id"])
-        self.store.set_state(job["id"], "stopped", "Stopped by owner")
-        self.e._failures.pop(job["id"], None)
-        self.e._launch_failures.pop(job["id"], None)
 
     def step(self, job):
         try:
@@ -601,14 +571,24 @@ class TeamRunner:
             elif "final_review" in action:
                 self._start_final(self.store.thread(job["id"]), team, settings_doc)
             elif "done" in action:
-                self._say(job, action["done"], attempt["id"])
                 epic = self.store.active_epic(job["id"]) if job["epic_mode"] else None
                 if epic:
-                    following = self.store.finish_epic(job["id"], epic["epic_id"])
+                    try:
+                        following = self.store.finish_epic(job["id"], epic["epic_id"])
+                    except ValueError as exc:
+                        self.store.add_checkpoint(job["id"], f"recheck epic approval: {exc}")
+                        return
+                    self._say(job, action["done"], attempt["id"])
                     if not following:
                         self._start_final(self.store.thread(job["id"]), team, settings_doc)
                     return
-                self.store.set_state(job["id"], "merged", "", completion_summary=action["done"][:2000])
+                try:
+                    self.store.set_state(job["id"], "merged", "", require_review=True,
+                                         completion_summary=action["done"][:2000])
+                except ValueError as exc:
+                    self.store.add_checkpoint(job["id"], f"recheck final approval: {exc}")
+                    return
+                self._say(job, action["done"], attempt["id"])
                 self.store.record_team_outcome(job["id"], action["done"])
                 self._wind_down(job, "the team job is done")
                 return
@@ -862,7 +842,7 @@ class TeamRunner:
                                     title=f"{base.neutralize(p['title'])} (fleet {job['id']} {p['id']})", body=body)
         url = pull.get("html_url") or ""
         self.store.update_piece(job["id"], p["id"], state="awaiting-ci", pr_number=pull["number"], pr_url=url)
-        self.store.record_pull(job["id"], 0, pull["number"], url)
+        self.store.record_pull(job["id"], 0, pull["number"], url, repo=p["repo"])
 
     def _awaiting_ci(self, job, p, team, settings_doc):
         repo, number = p["repo"], p["pr_number"]
@@ -891,7 +871,7 @@ class TeamRunner:
                 return self._stuck(job, p, f"pull request #{number} conflicted again after a rebuild")
             self.e.git.close_pull(repo, number, f"Conflicts with {repo}'s integration branch; "
                                                 f"Fleet Messenger rebuilds piece {p['id']} of job {job['id']}.")
-            self.store.record_pull(job["id"], 0, number, p["pr_url"], state="closed")
+            self.store.record_pull(job["id"], 0, number, p["pr_url"], state="closed", repo=p["repo"])
             # An empty branch makes _start_build derive a fresh one, so the closed PR's branch is never reused.
             self.store.update_piece(job["id"], p["id"], state="building", rebases=p["rebases"] + 1, branch="",
                                     commit_sha="", checkout="", starting_sha="", pr_number=None, pr_url="",
@@ -905,7 +885,7 @@ class TeamRunner:
     def _merged(self, job, p):
         self.store.update_piece(job["id"], p["id"], state="merged", note="")
         if p["pr_number"]:
-            self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="merged")
+            self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="merged", repo=p["repo"])
         self.store.reset_lead_runs(job["id"])
         self._wake(job, f"piece-merged:{p['id']}")
 
@@ -924,6 +904,32 @@ class TeamRunner:
             if p["state"] != "merged":
                 self._close_open_pull(job, p, f"Fleet Messenger job {job['id']} finished without this piece.")
 
+    def stop_pulls(self, job):
+        """Retain merged pieces and close every unfinished piece's merge path."""
+        why = f"Fleet Messenger job {job['id']} was stopped by its owner."
+        failures = []
+        for p in self.store.pieces(job["id"]):
+            if p["state"] == "merged":
+                continue
+            try:
+                if p["branch"] and not p["pr_number"]:
+                    found = self.e.git.pull_for_branch(p["repo"], p["branch"])
+                    if found:
+                        url = found.get("html_url") or ""
+                        self.store.update_piece(job["id"], p["id"], pr_number=found["number"], pr_url=url)
+                        p = self.store.piece(job["id"], p["id"])
+                pull = self._close_open_pull(job, p, why, verify_closed=True)
+                if pull and (pull.get("merged") or pull.get("merged_at")):
+                    self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="merged", repo=p["repo"])
+                    self.store.update_piece(job["id"], p["id"], state="merged", note="")
+                else:
+                    if pull:
+                        self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="closed", repo=p["repo"])
+                    self.store.update_piece(job["id"], p["id"], state="cancelled", note="Stopped by owner")
+            except Exception as exc:  # noqa: BLE001 - continue closing other pieces
+                failures.append(f"piece {p['id']}: {self.e._clean(exc)}")
+        return failures
+
     def _stop_live(self, job, which, why):
         for attempt in self.store.live_attempts(job["id"]):
             if which(attempt):
@@ -931,14 +937,22 @@ class TeamRunner:
                     self.e._stop_attempt(attempt)
                 self.store.update_attempt(attempt["id"], status="cancelled", detail=why[:1000], finished_at=now())
 
-    def _close_open_pull(self, job, p, why):
+    def _close_open_pull(self, job, p, why, *, verify_closed=False):
         """Close a piece's pull request that is still open: the scanner would merge it once green."""
         if not p["pr_number"]:
-            return
+            return None
         pull = self.e.git.pull(p["repo"], p["pr_number"])
         if pull.get("state") == "open" and not pull.get("merged"):
             self.e.git.close_pull(p["repo"], p["pr_number"], why)
-            self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="closed")
+            if verify_closed:
+                pull = self.e.git.pull(p["repo"], p["pr_number"])
+                if pull.get("state") == "open" and not pull.get("merged"):
+                    raise RuntimeError(f"piece {p['id']} pull request is still open")
+            else:
+                pull = {**pull, "state": "closed"}
+            if not pull.get("merged") and not pull.get("merged_at"):
+                self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="closed", repo=p["repo"])
+        return pull
 
     # -- final review
     def _start_final(self, job, team, settings_doc):

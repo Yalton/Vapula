@@ -16,9 +16,10 @@ import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 FINAL = {"merged", "stalled", "failed", "stopped"}
-TEAM_FINISHED = {"merged", "failed", "stopping", "stopped"}  # owner changes cannot revive these jobs
+TEAM_FINISHED = {"merged", "failed", "stopping", "stopped"}  # rejects new owner work
 # A job in one of these waits on nobody but its owner, so it no longer counts against its client's limit.
 JOB_DONE = FINAL | {"needs-you"}
 # A job thread entering one of these queues a callback to its client.
@@ -87,9 +88,9 @@ CREATE INDEX IF NOT EXISTS callbacks_due ON callbacks (status, next_at);
 -- the current series' and is cleared when a follow-up starts. state: open,
 -- merged, or closed (unmerged, or superseded by a new series).
 CREATE TABLE IF NOT EXISTS pulls (
-  thread_id TEXT NOT NULL, series INTEGER NOT NULL, pr_number INTEGER NOT NULL,
+  thread_id TEXT NOT NULL, repo TEXT NOT NULL DEFAULT '', series INTEGER NOT NULL, pr_number INTEGER NOT NULL,
   pr_url TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'open',
-  PRIMARY KEY (thread_id, pr_number));
+  PRIMARY KEY (thread_id, repo, pr_number));
 CREATE TABLE IF NOT EXISTS pieces (
   thread_id TEXT NOT NULL, piece_id TEXT NOT NULL, repo TEXT NOT NULL, title TEXT NOT NULL,
   description TEXT NOT NULL, acceptance TEXT NOT NULL, builder TEXT NOT NULL,
@@ -169,8 +170,8 @@ INDEXES = """
 CREATE UNIQUE INDEX IF NOT EXISTS threads_client_ref ON threads (api_client, client_ref)
   WHERE api_client != '' AND client_ref != '';
 -- A database from before the pulls table: keep the current PR of each thread.
-INSERT OR IGNORE INTO pulls (thread_id, series, pr_number, pr_url, state)
-  SELECT id, followups, pr_number, COALESCE(pr_url, ''),
+INSERT OR IGNORE INTO pulls (thread_id, repo, series, pr_number, pr_url, state)
+  SELECT id, repo, followups, pr_number, COALESCE(pr_url, ''),
          CASE WHEN state = 'merged' THEN 'merged' ELSE 'open' END
   FROM threads WHERE pr_number IS NOT NULL;
 """
@@ -201,12 +202,44 @@ class Store:
             os.close(os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600))
         with closing(self._connect()) as db, db:
             db.executescript(SCHEMA)
+            if "repo" not in {row[1] for row in db.execute("PRAGMA table_info(pulls)")}:
+                # Preserve old history, including closed PRs, while giving team
+                # jobs a repository-aware identity. Keep the original table as
+                # a rollback copy until the transaction completes.
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("ALTER TABLE pulls RENAME TO pulls_legacy")
+                db.execute("CREATE TABLE pulls (thread_id TEXT NOT NULL, repo TEXT NOT NULL DEFAULT '', "
+                           "series INTEGER NOT NULL, pr_number INTEGER NOT NULL, "
+                           "pr_url TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'open', "
+                           "PRIMARY KEY (thread_id, repo, pr_number))")
+                for old in db.execute("SELECT * FROM pulls_legacy").fetchall():
+                    piece = db.execute("SELECT repo FROM pieces WHERE thread_id = ? AND pr_number = ? "
+                                       "AND pr_url = ? LIMIT 1",
+                                       (old["thread_id"], old["pr_number"], old["pr_url"])).fetchone()
+                    thread = db.execute("SELECT repo FROM threads WHERE id = ?", (old["thread_id"],)).fetchone()
+                    repo = (piece["repo"] if piece else self._pull_repo_from_url(old["pr_url"], old["pr_number"])
+                            or (thread["repo"] if thread else ""))
+                    db.execute("INSERT INTO pulls (thread_id, repo, series, pr_number, pr_url, state) "
+                               "VALUES (?, ?, ?, ?, ?, ?)",
+                               (old["thread_id"], repo, old["series"], old["pr_number"],
+                                old["pr_url"], old["state"]))
+                db.execute("DROP TABLE pulls_legacy")
             for table, columns in MIGRATIONS.items():
                 have = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
                 for name, decl in columns.items():
                     if name not in have:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
             db.executescript(INDEXES)
+
+    @staticmethod
+    def _pull_repo_from_url(url, number):
+        parsed = urlsplit(url)
+        parts = parsed.path.strip("/").split("/")
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc or len(parts) < 4:
+            return ""
+        if parts[-2:] != ["pulls", str(number)]:
+            return ""
+        return "/".join(parts[-4:-2])
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=30)
@@ -315,7 +348,8 @@ class Store:
         return self._rows(f"SELECT * FROM threads WHERE kind = 'direct' AND state IN ({marks})"
                           f" ORDER BY created_at, id", tuple(states))
 
-    def set_state(self, thread_id, state, reason="", held=False, pr_closed=False, **fields):
+    def set_state(self, thread_id, state, reason="", held=False, pr_closed=False,
+                  require_review=False, **fields):
         """Move a thread; *held* marks a queued thread waiting for room, and any
         other change clears it. A job thread that enters a callback state queues
         its callback in the same transaction, so a change is reported exactly
@@ -329,7 +363,11 @@ class Store:
             raise ValueError(f"unknown thread fields: {sorted(unknown)}")
         sets = ", ".join(f"{k} = ?" for k in fields)
         with closing(self._connect()) as db, db:
-            before = db.execute("SELECT state, callback_url, pr_number FROM threads WHERE id = ?",
+            if require_review:
+                db.execute("BEGIN IMMEDIATE")
+                if not self._review_approved_db(db, thread_id):
+                    raise ValueError("final review is stale")
+            before = db.execute("SELECT kind, state, callback_url, pr_number FROM threads WHERE id = ?",
                                 (thread_id,)).fetchone()
             if not before:
                 raise KeyError(thread_id)
@@ -345,28 +383,29 @@ class Store:
                 db.execute("INSERT INTO callbacks (event_id, thread_id, client, url, event, snapshot,"
                            " next_at, first_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            (f"{thread_id}.{v}", thread_id, row["api_client"], row["callback_url"],
-                            CALLBACK_EVENTS[state], json.dumps(row), at, at, now()))
+                            "job.finished" if before["kind"] == "team" and state == "stopped"
+                            else CALLBACK_EVENTS[state], json.dumps(row), at, at, now()))
 
     @staticmethod
     def _track_pull(db, thread_id, state, old_number, closed):
-        after = db.execute("SELECT followups, pr_number, pr_url FROM threads WHERE id = ?", (thread_id,)).fetchone()
+        after = db.execute("SELECT repo, followups, pr_number, pr_url FROM threads WHERE id = ?", (thread_id,)).fetchone()
         number = after["pr_number"]
         if old_number is not None and old_number != number:
-            db.execute("UPDATE pulls SET state = 'closed' WHERE thread_id = ? AND pr_number = ? AND state = 'open'",
-                       (thread_id, old_number))
+            db.execute("UPDATE pulls SET state = 'closed' WHERE thread_id = ? AND repo = ? "
+                       "AND pr_number = ? AND state = 'open'", (thread_id, after["repo"], old_number))
         if number is None:
             return
-        db.execute("INSERT INTO pulls (thread_id, series, pr_number, pr_url) VALUES (?, ?, ?, ?)"
-                   " ON CONFLICT (thread_id, pr_number) DO UPDATE SET pr_url = excluded.pr_url",
-                   (thread_id, after["followups"], number, after["pr_url"] or ""))
+        db.execute("INSERT INTO pulls (thread_id, repo, series, pr_number, pr_url) VALUES (?, ?, ?, ?, ?)"
+                   " ON CONFLICT (thread_id, repo, pr_number) DO UPDATE SET pr_url = excluded.pr_url",
+                   (thread_id, after["repo"], after["followups"], number, after["pr_url"] or ""))
         if state == "merged" or closed:
-            db.execute("UPDATE pulls SET state = ? WHERE thread_id = ? AND pr_number = ?",
-                       ("merged" if state == "merged" else "closed", thread_id, number))
+            db.execute("UPDATE pulls SET state = ? WHERE thread_id = ? AND repo = ? AND pr_number = ?",
+                       ("merged" if state == "merged" else "closed", thread_id, after["repo"], number))
 
     @staticmethod
     def _pulls(db, thread_id):
         return [dict(r) for r in db.execute("SELECT series, pr_number, pr_url, state FROM pulls"
-                                            " WHERE thread_id = ? ORDER BY series, pr_number", (thread_id,))]
+                                            " WHERE thread_id = ? ORDER BY series, pr_number, repo", (thread_id,))]
 
     def pulls(self, thread_id):
         """Every pull request the thread has opened, oldest series first."""
@@ -577,6 +616,8 @@ class Store:
                                  "ORDER BY ordinal LIMIT 1", (thread_id,)).fetchone()
             if row is None or current is None or current["epic_id"] != epic_id:
                 raise ValueError("epic is no longer active")
+            if not self._review_approved_db(db, thread_id, epic_id):
+                raise ValueError("epic review is stale")
             db.execute("UPDATE epics SET state = 'merged' WHERE thread_id = ? AND epic_id = ?",
                        (thread_id, epic_id))
             following = db.execute("SELECT epic_id FROM epics WHERE thread_id = ? AND state != 'merged' "
@@ -629,6 +670,39 @@ class Store:
             with closing(self._connect()) as db, db:
                 db.execute("UPDATE standing_teams SET team_json = ?, updated_at = ? WHERE id = ?",
                            (json.dumps(team), now(), self._team_key(row["api_client"], row["standing_team_id"])))
+
+    def change_team(self, thread_id, team, repos):
+        """Apply an owner change and its wakeup in the same transaction as the Stop guard."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._check_open_team(db, thread_id)
+            v = self._bump(db)
+            db.execute("UPDATE threads SET team_json = ?, repos_json = ?, "
+                       "checkpoints_json = json_insert(checkpoints_json, '$[#]', 'team-changed'), "
+                       "version = ?, updated_at = ? WHERE id = ?",
+                       (json.dumps(team), json.dumps(repos), v, now(), thread_id))
+            row = db.execute("SELECT api_client, standing_team_id FROM threads WHERE id = ?",
+                             (thread_id,)).fetchone()
+            if row["standing_team_id"]:
+                db.execute("UPDATE standing_teams SET team_json = ?, updated_at = ? WHERE id = ?",
+                           (json.dumps(team), now(), self._team_key(row["api_client"], row["standing_team_id"])))
+
+    @staticmethod
+    def _check_open_team(db, thread_id):
+        row = db.execute("SELECT kind, state FROM threads WHERE id = ?", (thread_id,)).fetchone()
+        if row is None:
+            raise KeyError(thread_id)
+        if row["kind"] != "team" or row["state"] in TEAM_FINISHED:
+            raise PermissionError("this job has finished")
+
+    def request_team_retry(self, thread_id):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT kind, state FROM threads WHERE id = ?", (thread_id,)).fetchone()
+            if row is None or row["kind"] != "team" or row["state"] != "needs-you":
+                return False
+            self._append_checkpoint(db, thread_id, "retry")
+            return True
 
     def reset_lead_runs(self, thread_id):
         """A merged pull request is progress: the lead's run count starts again (it caps runs without a merge)."""
@@ -719,34 +793,54 @@ class Store:
         return rows
 
     def review_scope(self, thread_id, epic=None):
-        job = self.thread(thread_id)
-        rows = self.pieces(thread_id)
-        if epic:
-            rows = [p for p in rows if p["epic_id"] == epic["epic_id"]]
-        evidence = {"request": job["instruction"], "messages": [m["text"] for m in self.messages(thread_id)],
-                    "epic": {k: epic[k] for k in ("epic_id", "title", "description", "acceptance")}
-                    if epic else None,
-                    "pieces": [{k: p[k] for k in ("id", "state", "commit_sha", "pr_number", "title",
-                                                  "description", "acceptance")} for p in rows]}
+        with closing(self._connect()) as db:
+            return self._review_scope_db(db, thread_id, epic["epic_id"] if epic else None)
+
+    @staticmethod
+    def _review_scope_db(db, thread_id, epic_id=None):
+        job = db.execute("SELECT instruction FROM threads WHERE id = ?", (thread_id,)).fetchone()
+        epic = (db.execute("SELECT epic_id, title, description, acceptance FROM epics "
+                           "WHERE thread_id = ? AND epic_id = ?", (thread_id, epic_id)).fetchone()
+                if epic_id else None)
+        rows = db.execute("SELECT piece_id AS id, state, commit_sha, pr_number, title, description, acceptance "
+                          "FROM pieces WHERE thread_id = ?"
+                          + (" AND epic_id = ?" if epic_id else "") + " ORDER BY created_seq",
+                          (thread_id, epic_id) if epic_id else (thread_id,)).fetchall()
+        messages = db.execute("SELECT text FROM messages WHERE thread_id = ? ORDER BY id", (thread_id,))
+        evidence = {"request": job["instruction"], "messages": [m["text"] for m in messages],
+                    "epic": dict(epic) if epic else None,
+                    "pieces": [dict(p) for p in rows]}
         return hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
 
-    def review_approved(self, thread_id, epic=None):
-        kind = "epic" if epic else "final"
-        relevant = [r for r in self.reviews(thread_id) if r["kind"] == kind
-                    and (not epic or r["piece_id"] == epic["epic_id"])]
-        if not relevant or relevant[-1]["verdict"] != "approve":
+    def _review_approved_db(self, db, thread_id, epic_id=None):
+        kind = "epic" if epic_id else "final"
+        row = db.execute("SELECT verdict, scope_hash, merged FROM reviews WHERE thread_id = ? "
+                         "AND kind = ? AND piece_id = ? ORDER BY id DESC LIMIT 1",
+                         (thread_id, kind, epic_id or "")).fetchone()
+        if row is None or row["verdict"] != "approve":
             return False
-        if relevant[-1]["scope_hash"]:
-            return relevant[-1]["scope_hash"] == self.review_scope(thread_id, epic)
-        row = self.thread(thread_id)
-        return not row["epic_mode"] and relevant[-1]["merged"] == sum(
-            1 for p in self.pieces(thread_id) if p["state"] == "merged")
+        if row["scope_hash"]:
+            return row["scope_hash"] == self._review_scope_db(db, thread_id, epic_id)
+        job = db.execute("SELECT epic_mode FROM threads WHERE id = ?", (thread_id,)).fetchone()
+        merged = db.execute("SELECT COUNT(*) FROM pieces WHERE thread_id = ? AND state = 'merged'",
+                            (thread_id,)).fetchone()[0]
+        return not job["epic_mode"] and row["merged"] == merged
 
-    def record_pull(self, thread_id, series, pr_number, pr_url, state="open"):
+    def review_approved(self, thread_id, epic=None):
+        with closing(self._connect()) as db:
+            return self._review_approved_db(db, thread_id, epic["epic_id"] if epic else None)
+
+    def record_pull(self, thread_id, series, pr_number, pr_url, state="open", *, repo=None):
         with closing(self._connect()) as db, db:
-            db.execute("INSERT INTO pulls (thread_id, series, pr_number, pr_url, state) VALUES (?, ?, ?, ?, ?) "
-                       "ON CONFLICT (thread_id, pr_number) DO UPDATE SET state = excluded.state",
-                       (thread_id, series, pr_number, pr_url, state))
+            if repo is None:
+                row = db.execute("SELECT repo FROM threads WHERE id = ?", (thread_id,)).fetchone()
+                if row is None:
+                    raise KeyError(thread_id)
+                repo = row["repo"]
+            db.execute("INSERT INTO pulls (thread_id, repo, series, pr_number, pr_url, state) "
+                       "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (thread_id, repo, pr_number) "
+                       "DO UPDATE SET state = excluded.state",
+                       (thread_id, repo, series, pr_number, pr_url, state))
             self._bump_thread(db, thread_id)
 
     def set_repo(self, thread_id, repo, *, created):
@@ -834,6 +928,20 @@ class Store:
             v = self._bump(db)
             db.execute("UPDATE threads SET updated_at = ?, version = ? WHERE id = ?", (now(), v, thread_id))
             return cur.lastrowid
+
+    def add_team_message(self, thread_id, text):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._check_open_team(db, thread_id)
+            cur = db.execute("INSERT INTO messages (thread_id, text, created_at) VALUES (?, ?, ?)",
+                             (thread_id, text, now()))
+            self._append_checkpoint(db, thread_id, "owner-message")
+            return cur.lastrowid
+
+    def _append_checkpoint(self, db, thread_id, text):
+        v = self._bump(db)
+        db.execute("UPDATE threads SET checkpoints_json = json_insert(checkpoints_json, '$[#]', ?), "
+                   "version = ?, updated_at = ? WHERE id = ?", (text, v, now(), thread_id))
 
     def pending_messages(self, thread_id):
         return self._rows("SELECT * FROM messages WHERE thread_id = ? AND attempt_id IS NULL ORDER BY id",

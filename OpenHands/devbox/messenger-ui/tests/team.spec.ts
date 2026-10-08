@@ -485,3 +485,14 @@ test("the owner can message the team", async ({ page }) => {
   await page.getByRole("button", { name: "Chat", exact: true }).click();
   await expect(page.getByRole("textbox", { name: /Message/ })).toBeVisible();
 });
+
+test("the owner can stop a team job without resuming it", async ({ page }) => {
+  await openJob(page, /Keep the old team/);
+  await expect(page.getByTestId("state")).toHaveText("needs you");
+  await page.getByRole("button", { name: "Stop job" }).click();
+  await expect(page.getByTestId("state")).toHaveText("stopped");
+  await expect(page.getByText("This job was stopped. Start a new job to continue.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Retry" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Change team" })).toHaveCount(0);
+  await expect(page.getByRole("textbox", { name: /Message/ })).toHaveCount(0);
+});

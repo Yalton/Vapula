@@ -396,8 +396,10 @@ class App:
                        if p["state"] not in ("merged", "cancelled") and p["repo"] not in repos})
         if held:
             raise BadInput("repos", f"Keep {', '.join(held)}: pieces there are not finished.")
-        self.store.set_team(thread_id, chosen, repos)
-        self.store.add_checkpoint(thread_id, "team-changed")
+        try:
+            self.store.change_team(thread_id, chosen, repos)
+        except PermissionError as exc:
+            return self._json(409, {"error": str(exc)})
         self.wake.set()
         return self._json(200, {"thread": public_thread(self.store.thread(thread_id))})
 
@@ -767,15 +769,18 @@ class App:
         except KeyError:
             return self._json(404, {"error": "no such thread"})
         except PermissionError as exc:
-            return self._json(403, {"error": str(exc)})
+            return self._json(409 if "job has finished" in str(exc) else 403, {"error": str(exc)})
         except ValueError as exc:
             return self._json(400, {"error": str(exc)})
         self.wake.set()
         return self._json(202, {"ok": True, "result": result})
 
     def _retry(self, thread_id, payload=None, query=None):
-        if self.store.thread(thread_id) is None:
+        row = self.store.thread(thread_id)
+        if row is None:
             return self._json(404, {"error": "no such thread"})
+        if row["kind"] == "team" and row["state"] in {"stopping", "stopped"}:
+            return self._json(409, {"error": "this job was stopped; start a new job to continue"})
         try:
             self.engine.retry(thread_id)
         except ValueError as exc:
