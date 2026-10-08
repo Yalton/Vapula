@@ -74,6 +74,25 @@ class OpenCodeDockerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_run_preserves_redacted_docker_reason(self):
+        with tempfile.TemporaryDirectory() as temp:
+            fake_docker = Path(temp) / "docker"
+            fake_docker.write_text("#!/bin/sh\necho 'port is already allocated secret-password' >&2\nexit 125\n")
+            fake_docker.chmod(0o755)
+            with patch.object(isolation, "DOCKER", str(fake_docker)):
+                with self.assertRaisesRegex(RuntimeError, "port is already allocated") as caught:
+                    await asyncio.to_thread(_docker_command, ["run"], 2,
+                                            {"OPENCODE_SERVER_PASSWORD": "secret-password"})
+            self.assertNotIn("secret-password", str(caught.exception))
+            self.assertIn("[redacted]", str(caught.exception))
+
+    def test_launch_diagnostic_redacts_a_credential_crossing_the_limit(self):
+        secret = "secret-password-crossing-boundary"
+        message = "x" * 1190 + secret + " port is already allocated"
+        detail = opencode_docker._launch_diagnostic(message, {"OPENCODE_SERVER_PASSWORD": secret})
+        self.assertNotIn(secret[:10], detail)
+        self.assertIn("[redacted]", detail)
+
     async def test_stalled_docker_cli_has_a_real_process_deadline(self):
         with tempfile.TemporaryDirectory() as temp:
             fake_docker = Path(temp) / "docker"

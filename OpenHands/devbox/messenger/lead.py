@@ -205,6 +205,11 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
             if epic_mode:
                 approval_valid = False
             for pid in action["cancel_pieces"]:
+                # Cancellation is idempotent. A cancelled piece is already
+                # resolved, including when it was cancelled earlier in this
+                # same batch, so repeating the request must not reject it.
+                if states.get(pid) == "cancelled":
+                    continue
                 if epic_mode and (active_epic is None or piece_epics.get(pid) != active_epic["id"]):
                     problems.append(f"piece {pid} is outside the active epic")
                 if pid not in states or states[pid] in ("merged", "cancelled"):

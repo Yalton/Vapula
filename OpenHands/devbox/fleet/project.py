@@ -24,6 +24,9 @@ DEFAULTS = {
     # The controller, not a candidate-authored test, decides publication.  A
     # repository may override this with its documented CI-equivalent command.
     "verify_command": "python -m unittest discover -s tests -v",
+    # Team jobs may declare sibling job repositories required by this command.
+    # The controller accepts only repositories already in that job's scope.
+    "verify_repos": [],
     # A repository may opt in as a reusable module. The controller matches
     # these tags against a task before exposing a credential-free reference.
     "module_tags": [],
@@ -38,6 +41,12 @@ DEFAULTS = {
 }
 
 BEADS_DATABASE = re.compile(r"^[a-z][a-z0-9_-]*$")
+
+
+def _valid_verify_repos(repos):
+    return (isinstance(repos, list) and len(repos) <= 10
+            and all(isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
+                    for repo in repos))
 
 
 def beads_database(settings):
@@ -70,6 +79,8 @@ def enrollment_problem(fetch) -> str | None:
         command = declared.get("verify_command", DEFAULTS["verify_command"])
         if not isinstance(command, str) or not command.strip():
             return ".fleet.json verify_command must be a non-empty string"
+        if not _valid_verify_repos(declared.get("verify_repos", [])):
+            return ".fleet.json verify_repos must list at most 10 owner/name repositories"
 
     pyproject = fetch("pyproject.toml")
     if not pyproject:
@@ -111,6 +122,11 @@ def config(repo, fetch):
         return dict(DEFAULTS)
     merged = dict(DEFAULTS)
     merged.update({k: v for k, v in declared.items() if k in DEFAULTS})
+    repos = merged["verify_repos"]
+    if not _valid_verify_repos(repos):
+        merged["verify_repos"] = []
+    else:
+        merged["verify_repos"] = list(dict.fromkeys(repos))
     allowed_tiers = set(TIERS)
     if not isinstance(merged["tier"], str) or merged["tier"] not in allowed_tiers:
         merged["tier"] = DEFAULTS["tier"]

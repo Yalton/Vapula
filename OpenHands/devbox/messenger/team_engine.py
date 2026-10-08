@@ -238,6 +238,23 @@ class TeamRunner:
     def _attempts(self, job, role, piece_id=""):
         return [a for a in self.store.attempts(job["id"]) if a["role"] == role and a["piece_id"] == piece_id]
 
+    def _final_assistant_text(self, attempt):
+        """Last top-level assistant text from this attempt's cached events."""
+        after, last = attempt["event_seq"], None
+        while True:
+            batch = self.store.events(attempt["thread_id"], after=after)
+            if not batch:
+                return last
+            for row in batch:
+                after = row["seq"]
+                event = row["event"]
+                if (row["piece_id"] == attempt["piece_id"] and row["role"] == attempt["role"]
+                        and event.get("type") == "token" and not event.get("childSessionId")
+                        and isinstance(event.get("content"), str)):
+                    last = event["content"]
+            if len(batch) < 500:
+                return last
+
     def _builder_models(self, job, piece_id):
         """Models that authored the current candidate, including quota predecessors."""
         attempts = self._attempts(job, "builder", piece_id)
@@ -285,6 +302,16 @@ class TeamRunner:
 
     def _repo_settings(self, repo):
         return self.e._settings({"repo": repo, "repo_created": 0})
+
+    def _verify_repos(self, job, p, settings):
+        declared = settings.get("verify_repos", [])
+        allowed = set(Store.repos(job)) - {p["repo"]}
+        missing = set(declared) - allowed
+        if missing:
+            raise ValueError(f"verify_repos outside this team job: {', '.join(sorted(missing))}")
+        if len({repo_dir(repo) for repo in declared}) != len(declared):
+            raise ValueError("verify_repos map to the same checkout path")
+        return [(repo, self._repo_settings(repo)["integration_branch"]) for repo in declared]
 
     def _budget(self, settings, provider, limit="worker_budget"):
         """A frontier worker's broker budget: the fleet's own, lowered to the team *limit* when one is set."""
@@ -351,11 +378,16 @@ class TeamRunner:
             else:
                 _, sha = recovery.prepare(workdir, clone, branch, token=self.e.token, source=source)
             self.store.update_attempt(attempt_id, starting_sha=sha)
+            if extra_repos:
+                fixture_root = Path(workdir) / ".fleet-repos"
+                if fixture_root.exists() or fixture_root.is_symlink():
+                    raise RuntimeError("verification fixture path .fleet-repos already exists in the repository")
             for repo, repo_source in extra_repos:
                 try:
                     _, self.prepared[repo] = recovery.prepare(Path(workdir) / repo_dir(repo),
                                                               self.e.git.clone_url(repo), branch,
                                                               token=self.e.token, source=repo_source)
+                    recovery.make_read_only(Path(workdir) / repo_dir(repo))
                 except Exception as exc:  # noqa: BLE001 - an optional repo's failure is reported, not fatal
                     if repo not in optional:
                         raise
@@ -674,6 +706,7 @@ class TeamRunner:
                 self.store.update_piece(job["id"], p["id"], note=f"waiting: {why}")
             return
         settings = self._repo_settings(p["repo"])
+        verify_repos = self._verify_repos(job, p, settings)
         branch = p["branch"] or f"team/{job['id']}-{p['id']}" + (f"-{p['rebases'] + 1}" if p["rebases"] else "")
         if p["checkout"] and p["commit_sha"]:
             # Changes requested: the builder continues from the reviewed commit.
@@ -689,10 +722,12 @@ class TeamRunner:
         attempt_id, problem = self._start(
             job, role="builder", piece_id=p["id"], agent=p["builder"], provider=provider,
             workdir=self.e.workspace_root / f"{job['id']}-{p['id']}-build{n}", clone=clone, source=source,
-            branch=branch, settings=settings,
+            branch=branch, settings=settings, extra_repos=verify_repos,
             prompt=team_prompts.builder_prompt(request=job["instruction"], piece=p, merged=merged,
                                                verify_command=settings["verify_command"], notes=notes,
-                                               previous_failure=failure))
+                                               previous_failure=failure)
+                   + ("\n\nRequired verification repositories are available under .fleet-repos/: "
+                      + ", ".join(repo_dir(repo) for repo, _ in verify_repos) if verify_repos else ""))
         if attempt_id is None:
             return self._piece_failed(job, p, f"launch failed: {problem}")
         starting = p["starting_sha"] or self.store.attempt(attempt_id)["starting_sha"]
@@ -701,22 +736,39 @@ class TeamRunner:
     def _building(self, job, p, team, settings_doc):
         attempt = self._live(job, "builder", p["id"])
         if attempt is None:
-            return self._start_build(job, p, team)  # a restart before launch, or no capacity yet
-        if self._resume_interrupted(job, attempt):
-            return
-        status = self._worker_status(attempt)
-        if not status:
-            return
-        switched = self.e.finish_worker(job, attempt, status, fallback_agent=p["builder"])
-        if switched:
-            self.store.update_piece(job["id"], p["id"], note="frontier usage exhausted; continuing builder locally")
-            return
-        if status != "FINISHED":
-            return self._piece_failed(job, p, self._ended(job, attempt, status, "the builder"))
+            attempts = self._attempts(job, "builder", p["id"])
+            previous = attempts[-1] if attempts else None
+            # Attempt IDs are monotonic. A reviewer launched after this builder
+            # means its output was already gated, even if both timestamps fall
+            # in the same second. A newer builder has a larger ID and remains
+            # eligible for gate retry after an upstream error.
+            reviewed_after = bool(previous and any(
+                r["id"] > previous["id"] for r in self._attempts(job, "piece-review", p["id"])))
+            if (previous is None or previous["status"] != "FINISHED" or not previous["finished_at"]
+                    or reviewed_after):
+                return self._start_build(job, p, team)  # a restart before launch, or no capacity yet
+            # Gitea settings or the publication gate may have failed after the
+            # worker finished. Reuse its frozen checkout on the next tick.
+            attempt = previous
+        else:
+            if self._resume_interrupted(job, attempt):
+                return
+            status = self._worker_status(attempt)
+            if not status:
+                return
+            switched = self.e.finish_worker(job, attempt, status, fallback_agent=p["builder"])
+            if switched:
+                self.store.update_piece(job["id"], p["id"], note="frontier usage exhausted; continuing builder locally")
+                return
+            if status != "FINISHED":
+                return self._piece_failed(job, p, self._ended(job, attempt, status, "the builder"))
         settings = self._repo_settings(p["repo"])
+        verify_repos = self._verify_repos(job, p, settings)
         trusted = Path(attempt["workspace"] + "-controller")
         clone = p["checkout"] if p["checkout"] and p["commit_sha"] else self.e.git.clone_url(p["repo"])
-        gated = self.e.gate(attempt, trusted, clone, settings, base.extract_assumptions)
+        gate_kwargs = {"verify_repos": [(repo_dir(repo), self.e.git.clone_url(repo), source)
+                                        for repo, source in verify_repos]} if verify_repos else {}
+        gated = self.e.gate(attempt, trusted, clone, settings, base.extract_assumptions, **gate_kwargs)
         if gated.no_change:
             done, why = plan.read_bead_note(gated.candidate.workspace if gated.candidate else trusted)
             if not done:
@@ -838,7 +890,8 @@ class TeamRunner:
         if switched:
             self.store.update_piece(job["id"], p["id"], note="frontier usage exhausted; continuing review locally")
             return
-        verdict, problem = (review.read_verdict(attempt["workspace"], "piece") if status == "FINISHED"
+        verdict, problem = (review.read_verdict(attempt["workspace"], "piece",
+                                                self._final_assistant_text(attempt)) if status == "FINISHED"
                             else (None, self._ended(job, attempt, status, "the reviewer")))
         if verdict is None:
             self.store.update_attempt(attempt["id"], detail=problem)
@@ -1066,7 +1119,8 @@ class TeamRunner:
             self.store.set_state(job["id"], "final-review",
                                  "frontier usage exhausted; continuing final review locally")
             return
-        verdict, problem = (review.read_verdict(attempt["workspace"], "final") if status == "FINISHED"
+        verdict, problem = (review.read_verdict(attempt["workspace"], "final",
+                                                self._final_assistant_text(attempt)) if status == "FINISHED"
                             else (None, self._ended(job, attempt, status, "the final reviewer")))
         if verdict is None:
             self.store.add_checkpoint(job["id"], f"final-review-failed: {problem}")

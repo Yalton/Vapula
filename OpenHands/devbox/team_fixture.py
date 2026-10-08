@@ -68,7 +68,7 @@ class TeamCase(unittest.TestCase):
             patch("fleet.recovery.prepare", side_effect=_prepared),
             patch("fleet.recovery.commit", side_effect=lambda candidate, message: f"commit-{candidate.workspace.name}"),
             patch("fleet.recovery.push"),
-            patch.object(engine.Engine, "gate", lambda eng, attempt, trusted, clone, settings, consume=None:
+            patch.object(engine.Engine, "gate", lambda eng, attempt, trusted, clone, settings, consume=None, **kwargs:
                          self.gated.get(attempt["id"]) or self.good_gate(trusted, consume)),
         ]
         real_git = [patch("fleet.isolation.verify", return_value=(True, "Ran 1 test\n\nOK"))]
