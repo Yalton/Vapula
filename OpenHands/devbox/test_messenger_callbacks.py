@@ -84,6 +84,16 @@ class OutboxTests(unittest.TestCase):
         self.assertEqual(json.loads(rows[0]["snapshot"])["reason"], "CI failed")  # the state as it changed
         self.assertEqual((rows[0]["status"], rows[0]["client"], rows[0]["url"]), ("pending", "ancilla", "http://h/hook"))
 
+    def test_stopped_team_job_emits_one_terminal_callback(self):
+        tid = self.store.create_team("yalt/lab", "job", {"lead": "local"}, ["yalt/lab"],
+                                     api_client="ancilla", client_ref="team-ref", callback_url="http://h/hook")
+        self.store.set_state(tid, "stopping")
+        self.store.set_state(tid, "stopped", "Stopped by owner")
+        self.store.set_state(tid, "stopped", "Stopped by owner")
+        rows = self.store.callbacks(tid)
+        self.assertEqual([row["event"] for row in rows], ["job.finished"])
+        self.assertEqual(json.loads(rows[0]["snapshot"])["state"], "stopped")
+
     def test_threads_without_a_callback_queue_nothing(self):
         tid = self.store.create_direct("local", "yalt/lab", "by hand")
         no_url, _ = self.store.create_job("ancilla", "", "local", "yalt/lab", "x")

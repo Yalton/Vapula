@@ -252,6 +252,32 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.json("POST", "/api/threads/nope/stop")[0], 404)
         self.assertEqual(self.json("DELETE", "/api/threads/nope")[0], 404)
 
+    def test_owner_can_stop_team_job_but_cannot_resume_or_delete_it(self):
+        tid = self.store.create_team("o/r", "build", {"lead": "local"}, ["o/r"])
+        self.engine.stop.side_effect = lambda thread_id: self.store.set_state(thread_id, "stopped")
+        status, body = self.json("POST", f"/api/threads/{tid}/stop")
+        self.assertEqual((status, body["state"]), (200, "stopped"))
+        self.assertEqual(self.call("POST", f"/api/threads/{tid}/stop", auth=False)[0], 401)
+        self.assertEqual(self.json("POST", f"/api/threads/{tid}/stop")[0], 200)
+        self.assertEqual(self.json("POST", f"/api/threads/{tid}/retry")[0], 409)
+        self.assertEqual(self.json("POST", f"/api/threads/{tid}/messages", {"text": "continue"})[0], 409)
+        self.assertEqual(self.json("PUT", f"/api/threads/{tid}/team", {})[0], 409)
+        self.engine.delete.side_effect = ValueError("only direct chats can be deleted")
+        self.assertEqual(self.json("DELETE", f"/api/threads/{tid}")[0], 409)
+
+    def test_team_stop_cleanup_failure_remains_retryable(self):
+        tid = self.store.create_team("o/r", "build", {"lead": "local"}, ["o/r"])
+        def fail_once(thread_id):
+            self.store.set_state(thread_id, "stopping")
+            raise RuntimeError("Docker unavailable")
+        self.engine.stop.side_effect = fail_once
+        status, body = self.json("POST", f"/api/threads/{tid}/stop")
+        self.assertEqual(status, 503)
+        self.assertIn("Retry Stop", body["error"])
+        self.assertEqual(self.store.thread(tid)["state"], "stopping")
+        self.engine.stop.side_effect = lambda thread_id: self.store.set_state(thread_id, "stopped")
+        self.assertEqual(self.json("POST", f"/api/threads/{tid}/stop")[0], 200)
+
     def test_message_returns_engine_result(self):
         tid = self.store.create_direct("local", "o/r", "x")
         self.engine.post_message.return_value = "queued"

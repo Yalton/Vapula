@@ -362,11 +362,12 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
             {!Number.isNaN(when(thread.created_at)) && <span data-testid="thread-started" title={fullTime(when(thread.created_at))}> · started {clockTime(when(thread.created_at))}</span>}</div>
           {thread.kind === "team" && thread.team && <TeamChips thread={thread} team={thread.team} name={(id) => agentIdentity(contactOf(id)).name} />}
         </div>
-        {thread.kind === "team" && <ChangeTeam thread={thread} contacts={contacts} onAuthLost={onAuthLost}
+        {thread.kind === "team" && !["merged", "failed", "stopping", "stopped"].includes(thread.state) && <ChangeTeam thread={thread} contacts={contacts} onAuthLost={onAuthLost}
           onSaved={(saved) => setThread((prev) => ({ ...prev, ...saved }))} />}
         {thread.pr_url && <a className="inline-flex items-center gap-1 rounded-xl border border-white/10 px-3 py-2 text-xs text-violet-200 hover:bg-white/5" href={thread.pr_url} target="_blank" rel="noreferrer">PR #{thread.pr_number}<ExternalLink size={13} /></a>}
-        {(thread.state === "stalled" || thread.state === "stopped" || thread.state === "needs-you") && <button onClick={retry} disabled={retrying} aria-label="Retry" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{retrying ? "Retrying…" : "Retry"}</span></button>}
+        {(thread.state === "stalled" || (thread.kind === "direct" && thread.state === "stopped") || thread.state === "needs-you") && <button onClick={retry} disabled={retrying} aria-label="Retry" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{retrying ? "Retrying…" : "Retry"}</span></button>}
         {thread.kind === "direct" && !["merged", "stalled", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null} aria-label="Stop chat" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50"><Square size={13} />Stop</button>}
+        {thread.kind === "team" && !["merged", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null} aria-label="Stop job" className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300/20 px-3 py-2 text-xs text-rose-200 hover:bg-rose-300/10 disabled:opacity-50"><Square size={13} />{thread.state === "stopping" ? "Retry Stop" : "Stop job"}</button>}
         {thread.kind === "direct" && ["merged", "stalled", "failed", "stopped"].includes(thread.state) && <button onClick={deleteChat} disabled={chatAction !== null} aria-label="Delete chat" className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300/20 px-3 py-2 text-xs text-rose-200 hover:bg-rose-300/10 disabled:opacity-50"><Trash2 size={14} />Delete</button>}
       </header>
       {thread.live_usage && LIVE_STATES.includes(thread.state) && <LiveUsageBar usage={thread.live_usage} />}
@@ -375,6 +376,10 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
       {retryError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{retryError}</div>}
       {chatActionError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{chatActionError}</div>}
       {thread.reason && <div data-testid="thread-reason" className="border-b border-amber-400/15 bg-amber-400/8 px-5 py-2 text-sm text-amber-200">{thread.reason}</div>}
+      {thread.kind === "team" && ["stopping", "stopped"].includes(thread.state) &&
+        <div className="border-b border-white/8 bg-[#111827] px-6 py-3 text-center text-sm text-slate-400">
+          {thread.state === "stopping" ? "Stopping workers and closing open piece PRs…" : "This job was stopped. Start a new job to continue."}
+        </div>}
       {thread.kind === "team" && <div className="flex items-center gap-2 border-b border-white/8 bg-[#111827] px-5 py-2" role="group" aria-label="Team job view">
         <button type="button" aria-pressed={teamView === "map"} onClick={() => setTeamView("map")}
           className={`rounded-lg px-3 py-1.5 text-sm ${teamView === "map" ? "bg-violet-400/20 text-violet-100" : "text-slate-400 hover:bg-white/5 hover:text-white"}`}>Task map</button>
@@ -453,7 +458,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
         {thread.state === "merged" && thread.repo_created && thread.repo && <CreatedRepo thread={thread} />}
         </div>
       </div>
-      {thread.readonly ? (
+      {thread.kind === "team" && ["stopping", "stopped"].includes(thread.state) ? null : thread.readonly ? (
         <div className="border-t border-white/8 bg-[#111827] px-6 py-4 text-center text-sm text-slate-500">Ticket thread · discuss on the Gitea issue</div>
       ) : (
         <form onSubmit={send} className="border-t border-white/8 bg-[#111827] px-4 py-4 sm:px-7">
