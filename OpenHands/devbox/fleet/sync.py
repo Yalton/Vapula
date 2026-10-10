@@ -103,14 +103,24 @@ def sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
             continue
         beads.close(bead["id"])
 
+    refs_by_id = {bead["id"]: ref for ref, bead in existing.items()}
     for issue in issues:
         ref = external_ref(repo, issue["number"])
+        wanted = set()
         for blocker in blockers_for(issue["number"]):
             blocker_ref = external_ref(repo, blocker)
             if blocker_ref not in ids:
                 # The blocker is not agent-labelled, or lives elsewhere. Recording
                 # a link to a bead that does not exist would corrupt the graph.
                 continue
+            wanted.add(ids[blocker_ref])
             beads.dep_add(ids[ref], ids[blocker_ref])
+        # A dependency deleted in Gitea must release the bd link, or the issue
+        # stays held. Only links this projection could have made are dropped.
+        for dep in (existing.get(ref) or {}).get("dependencies") or []:
+            target = dep.get("depends_on_id")
+            if dep.get("type") == "blocks" and target not in wanted \
+                    and refs_by_id.get(target, "").startswith(prefix):
+                beads.dep_remove(ids[ref], target)
 
     return ids

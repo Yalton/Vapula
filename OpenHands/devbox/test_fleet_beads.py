@@ -109,6 +109,13 @@ class WriteTests(unittest.TestCase):
             self.calls[0][:4], ["dep", "add", "fleet-dependent", "fleet-prerequisite"]
         )
 
+    def test_dep_remove_orders_blocked_before_blocker(self):
+        beads.dep_remove("fleet-dependent", "fleet-prerequisite")
+
+        self.assertEqual(
+            self.calls[0][:4], ["dep", "remove", "fleet-dependent", "fleet-prerequisite"]
+        )
+
     def test_ready_claim_returns_none_when_nothing_is_ready(self):
         self.patcher.stop()
         with patch.object(beads, "run_json", return_value=[]):

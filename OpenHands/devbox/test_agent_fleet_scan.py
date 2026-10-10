@@ -284,17 +284,65 @@ class BlockersTests(unittest.TestCase):
 
         def fake_gitea(path, token, method="GET", payload=None):
             seen["path"] = path
-            return [{"number": 1}, {"number": 2}]
+            return [{"number": 1}, {"number": 2, "repository": {"full_name": "o/other"}}]
 
         with patch.object(scan, "gitea", side_effect=fake_gitea):
             result = scan.blockers("o/r", 3, "token")
 
         self.assertEqual(seen["path"], "/repos/o/r/issues/3/dependencies")
-        self.assertEqual(result, [1, 2])
+        self.assertEqual(result, [("o/r", 1), ("o/other", 2)])
 
     def test_no_dependencies_is_an_empty_list(self):
         with patch.object(scan, "gitea", return_value=None):
             self.assertEqual(scan.blockers("o/r", 3, "token"), [])
+
+    def test_sync_links_only_same_repo_blockers(self):
+        """o/b#1 blocked by o/a#1 must not read as o/b#1 blocking itself."""
+        seen = {}
+
+        def fake_sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
+            seen[repo] = blockers_for(1)
+            return {}
+
+        deps = [{"number": 1, "repository": {"full_name": "o/a"}}, {"number": 2}]
+        with patch.object(scan, "open_issues", return_value=[{"number": 1}]), \
+                patch.object(scan, "gitea", return_value=deps), \
+                patch.object(scan, "project_settings", return_value={"tier": "local"}), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.sync, "sync_repo", side_effect=fake_sync_repo):
+            scan.sync_all(["o/b"], "token")
+
+        self.assertEqual(seen, {"o/b": [2]})
+
+
+class IssueHealthTests(unittest.TestCase):
+    def test_cross_repo_stuck_blocker_marks_dependent_blocked(self):
+        tracked = [
+            {"id": "a-1", "status": "open", "labels": [scan.STUCK_LABEL],
+             "metadata": {"repo": "o/a", "issue": 1}},
+            {"id": "b-1", "status": "open", "labels": [], "metadata": {"repo": "o/b", "issue": 1}},
+        ]
+        posted = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/labels?limit=100"):
+                return [{"name": "agent-stuck", "id": 10}, {"name": "agent-blocked", "id": 11}]
+            if method == "POST":
+                posted.append((path, payload))
+                return {}
+            if path == "/repos/o/b/issues/1/dependencies":
+                return [{"number": 1, "repository": {"full_name": "o/a"}}]
+            if path.endswith("/dependencies"):
+                return []
+            return {"state": "open", "labels": [{"name": scan.STUCK_LABEL}] if "/o/a/" in path else []}
+
+        with patch.object(scan.beads, "list_all", return_value=tracked), \
+                patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan, "project_stall_notice"), \
+                patch.object(scan, "clear_stall_notice"):
+            scan.project_issue_health(["o/a", "o/b"], "token")
+
+        self.assertIn(("/repos/o/b/issues/1/labels", {"labels": [11]}), posted)
 
 
 class SyncAllTests(unittest.TestCase):
@@ -4629,6 +4677,15 @@ class FakeGitea:
         if path.endswith("/pulls?state=closed&limit=50"):
             return ([p for p in self.pulls.values() if p["state"] == "closed"]
                     if self.listed_closed else [])
+        found = re.fullmatch(r"/repos/o/r/pulls\?state=closed&limit=50&page=(\d+)", path)
+        if found:
+            # An unlisted pull has aged out: newer closed pulls fill page 1.
+            closed = [p for p in self.pulls.values() if p["state"] == "closed"]
+            pages = [closed] if self.listed_closed else [
+                [{"number": 1000 + n, "head": {"ref": f"other-{n}", "sha": "x"}} for n in range(50)],
+                closed]
+            page = int(found.group(1))
+            return pages[page - 1] if page <= len(pages) else []
         if "/commits/" in path and path.endswith("/status"):
             return {"statuses": [{"status": "success", "context": "ci"}]}
         found = re.fullmatch(r"/repos/o/r/pulls/(\d+)(/merge)?", path)
@@ -4789,6 +4846,37 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
         self.assertEqual(queue.rows["fleet-9"]["metadata"]["publication_state"], "merged")
         self.assertEqual(queue.rows["fleet-9"]["metadata"]["merge_commit_sha"], "m64")
         self.server.close.assert_called_once_with("vap", "vap-1", "https://g/o/r/pulls/64")
+
+    def test_a_merge_with_no_completion_pr_is_found_by_its_branch(self):
+        # vap-gb0: record_merge itself failed, and #64 has aged out of the
+        # closed-pull window. The dead worker must not read as a failure.
+        queue = FakeQueue(self.bead_mirror())
+        merged = self.bead_pull(state="closed", merged=True, merge_commit_sha="m64",
+                                merged_at="2026-10-06T18:34:00Z")
+        gitea_fake = FakeGitea(merged, listed_closed=False)
+
+        offered = self.scan_once(queue, gitea_fake)
+        self.assert_never_requeued(queue, "fleet-9", offered)
+        self.assertEqual(queue.rows["fleet-9"]["status"], "closed")
+        self.assertEqual(queue.rows["fleet-9"]["metadata"]["completion_pr"], "64")
+        self.assertEqual(queue.rows["fleet-9"]["metadata"]["merge_commit_sha"], "m64")
+        self.server.close.assert_called_once_with("vap", "vap-1", "https://g/o/r/pulls/64")
+
+    def test_a_merged_pull_of_another_commit_still_requeues(self):
+        queue = FakeQueue(self.bead_mirror())
+        older = self.bead_pull(state="closed", merged=True, merge_commit_sha="m64",
+                               head={"ref": "bead/vap-1", "sha": "older"})
+        self.scan_once(queue, FakeGitea(older, listed_closed=False))
+        self.assertEqual(queue.reopened, ["fleet-9"])
+
+    def test_an_unrecorded_issue_merge_is_found_by_its_branch(self):
+        queue = FakeQueue(self.issue_mirror(candidate_branch="fix/issue-1"))
+        gitea_fake = FakeGitea(self.issue_pull(state="closed", merged=True, merge_commit_sha="m64"),
+                               listed_closed=False)
+        offered = self.scan_once(queue, gitea_fake)
+        self.assert_never_requeued(queue, "fleet-4", offered)
+        self.assertEqual(queue.rows["fleet-4"]["status"], "closed")
+        self.assertEqual(gitea_fake.issues[1]["state"], "closed")
 
     def test_an_unverifiable_completion_pr_is_held_not_requeued(self):
         # The recorded pull's head is not this run's candidate: nothing proves

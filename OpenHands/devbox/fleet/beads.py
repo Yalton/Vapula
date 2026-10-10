@@ -151,6 +151,11 @@ def dep_add(blocked_id, blocker_id):
     run_json(["dep", "add", blocked_id, blocker_id])
 
 
+def dep_remove(blocked_id, blocker_id):
+    """Undo dep_add: `bd dep remove <blocked> <blocker>`."""
+    run_json(["dep", "remove", blocked_id, blocker_id])
+
+
 def ready(*, labels=None, exclude_labels=None):
     """Ready work, read-only. Used by dry runs, which must not mutate the queue."""
     args = ["ready"]
