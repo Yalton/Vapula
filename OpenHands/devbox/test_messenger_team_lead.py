@@ -211,6 +211,10 @@ class ActionTests(TeamCase):
         self.assertTrue(any(c.startswith("read-repos-failed:o/gone: ") and "not found" in c
                             for c in self.store.checkpoints(self.job)))
         self.assertTrue((Path(attempt["workspace"]) / ".fleet-repos" / "o__lib" / ".git").is_dir())
+        prompt = self.launch.call_args.args[1]
+        self.assertIn(".fleet-repos/o__lib/", prompt)
+        self.assertNotIn("o/gone", prompt)
+        self.assertNotIn("o__gone", prompt)
 
     def test_read_repos_stays_inside_an_api_clients_repositories(self):
         scoped = ApiClient("ancilla", "0" * 64, ("frontier",), ("o/*",))

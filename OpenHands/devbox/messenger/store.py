@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from messenger import pieces as pieces_mod
+
 FINAL = {"merged", "stalled", "failed", "stopped"}
 TEAM_FINISHED = {"merged", "failed", "stopping", "stopped"}  # rejects new owner work
 # A job in one of these waits on nobody but its owner, so it no longer counts against its client's limit.
@@ -671,6 +673,14 @@ class Store:
                           "AND (bd_parent != '' OR (epic_mode = 1 AND EXISTS "
                           "(SELECT 1 FROM epics WHERE epics.thread_id = threads.id))) "
                           "ORDER BY updated_at DESC, rowid DESC", ())
+
+    def ended_team_holding_work(self):
+        """Merged, failed or stalled team jobs that still have a live worker or an unfinished piece."""
+        ended, active = ("merged", "failed", "stalled"), tuple(pieces_mod.ACTIVE)
+        return self._rows(f"SELECT * FROM threads t WHERE kind = 'team' AND state IN ({','.join('?' * len(ended))})"
+                          " AND (EXISTS (SELECT 1 FROM attempts a WHERE a.thread_id = t.id AND a.finished_at IS NULL)"
+                          f" OR EXISTS (SELECT 1 FROM pieces p WHERE p.thread_id = t.id AND p.state IN"
+                          f" ({','.join('?' * len(active))}))) ORDER BY created_at, rowid", ended + active)
 
     def team_threads_in(self, states):
         states = tuple(states)
