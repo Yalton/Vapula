@@ -127,6 +127,15 @@ def public_thread(row):
     return data
 
 
+def _team_agents(job_team):
+    return {*job_team.get("builders", ()), *(job_team.get(role) for role in fleet_settings.TEAM_ROLES)}
+
+
+def _snippet(text, limit=60):
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
 def _after(query):
     try:
         return int((query.get("after") or ["0"])[0] or 0)
@@ -562,6 +571,12 @@ class App:
         if users:
             return self._json(409, {"error": f"API client {users[0]} uses {agent.name}; "
                                              "change its contacts first"})
+        jobs_using = [row for row in self.store.team_threads() if row["state"] not in TEAM_FINISHED
+                      and agent_id in _team_agents(Store.team(row))]
+        if jobs_using:
+            named = "; ".join(f"{row['id']} ({_snippet(row['instruction'])})" for row in jobs_using)
+            return self._json(409, {"error": f"open team jobs use {agent.name}: {named}; "
+                                             "change their teams or let them finish first"})
         raw = current.to_json()
         raw["agents"] = [item for item in raw["agents"] if item["id"] != agent_id]
         raw["team"] = fleet_settings.scrub_team(raw["team"], agent_id, raw["agents"],
@@ -699,13 +714,15 @@ class App:
         data["live_usage"] = self._live_usage(row)
         if row.get("kind") == "team":
             epics = self.store.epics(row["id"])
+            builder_agents = self.store.builder_agents(row["id"])
             data.update(team=Store.team(row), repos=Store.repos(row), lead_runs=row["lead_runs"],
                         final_rounds=row["final_rounds"],
                         epics=[dict(epic, approved=self.store.review_approved(row["id"], epic))
                                for epic in epics],
                         final_approved=self.store.review_approved(row["id"]) if row["epic_mode"] else None,
                         team_context=json.loads(row["context_json"] or "[]"),
-                        pieces=[{key: p[key] for key in PIECE_KEYS} for p in self.store.pieces(row["id"])],
+                        pieces=[{**{key: p[key] for key in PIECE_KEYS}, "builder_agent": builder_agents.get(p["id"], "")}
+                                for p in self.store.pieces(row["id"])],
                         reviews=[{key: r[key] for key in REVIEW_KEYS} for r in self.store.reviews(row["id"])])
         return data
 
