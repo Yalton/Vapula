@@ -98,13 +98,16 @@ const OTHER = "__other__";
 function ModelField({ id, title, textLabel, value, listing, error, onChange }: {
   id: string; title: string; textLabel: string; value: string; listing: ModelsReply | undefined;
   error: React.ReactNode; onChange: (value: string) => void }) {
-  // Once the typed input is shown it stays until the user picks from the select.
-  const [typed, setTyped] = useState(false);
   const known = listing?.models ?? [];
   // With no list (loading, failed, empty) the select holds just the current value.
   const usable = known.length > 0;
   const wants = usable ? !known.some((m) => m.id === value) : value === "";
-  useEffect(() => { if (wants) setTyped(true); }, [wants]);
+  // Once the typed input is shown it stays until the user picks from the select. It is set
+  // while rendering, not in an effect: an effect left a gap after the list arrived in which
+  // a pick from the select was then overwritten, leaving the typed input up.
+  const [typed, setTyped] = useState(wants);
+  const [wanted, setWanted] = useState(wants);
+  if (wants !== wanted) { setWanted(wants); if (wants) setTyped(true); }
   const typing = typed || wants;
   const options = usable ? known : value ? [{ id: value, name: value }] : [];
   const text = (m: { id: string; name: string }) =>
