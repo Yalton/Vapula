@@ -21,8 +21,10 @@ class SyncRepoTests(unittest.TestCase):
         self.created = []
         self.closed = []
         self.deps = []
+        self.removed = []
 
         self.patches = [
+            patch("fleet.sync.beads.dep_remove", side_effect=lambda a, b: self.removed.append((a, b))),
             patch("fleet.sync.beads.create", side_effect=self._create),
             patch("fleet.sync.beads.close", side_effect=self.closed.append),
             patch("fleet.sync.beads.dep_add", side_effect=lambda a, b: self.deps.append((a, b))),
@@ -70,6 +72,26 @@ class SyncRepoTests(unittest.TestCase):
         sync.sync_repo("o/r", [issue(2)], lambda n: [99], existing={})
 
         self.assertEqual(self.deps, [])
+
+    def _linked(self, *targets):
+        deps = [{"issue_id": "bead-2", "depends_on_id": t, "type": "blocks"} for t in targets]
+        return {"gitea-o/r#1": {"id": "bead-1", "status": "open"},
+                "gitea-o/r#2": {"id": "bead-2", "status": "open", "dependencies": deps},
+                "gitea-o/r#3": {"id": "bead-3", "status": "open"},
+                "gitea-other/r#1": {"id": "bead-x", "status": "open"},
+                "bead-o/r#t-1": {"id": "bead-local", "status": "open"}}
+
+    def test_a_dependency_deleted_in_gitea_is_removed_from_beads(self):
+        sync.sync_repo("o/r", [issue(1), issue(2), issue(3)],
+                       lambda n: [3] if n == 2 else [], existing=self._linked("bead-1", "bead-3"))
+
+        self.assertEqual(self.removed, [("bead-2", "bead-1")])
+
+    def test_links_sync_did_not_make_are_left_alone(self):
+        sync.sync_repo("o/r", [issue(1), issue(2)], lambda n: [],
+                       existing=self._linked("bead-x", "bead-local", "bead-unknown"))
+
+        self.assertEqual(self.removed, [])
 
 
 class DescopeTests(unittest.TestCase):
