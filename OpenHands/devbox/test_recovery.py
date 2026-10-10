@@ -251,6 +251,8 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(files.split(), ["src.rs", "work.txt"])
         self.assertTrue((candidate.workspace / crate.relative_to(worker)).is_file())
 
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0,
+                     "root reads a mode-0 directory anyway (CI runs tests as root)")
     def test_unreadable_worker_directory_fails_import_instead_of_dropping_files(self):
         worker, start, remote = self._worker()
         hidden = worker / "src"
