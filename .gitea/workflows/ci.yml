@@ -1,0 +1,29 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: python -m pip install --quiet -r OpenHands/devhost/messenger-requirements.txt
+      - name: Give git an identity
+        # Tests make real commits; a fresh runner has no user.name/email.
+        run: |
+          git config --global user.name "Vapula CI"
+          git config --global user.email "ci@localhost"
+      - name: Run the test suite
+        # Real-bd and real-dolt tests skip themselves when those tools are absent.
+        working-directory: OpenHands/devhost
+        # The job can reach the host's Docker, but the host cannot see the
+        # job's /tmp, so real verifier runs are skipped here (they run on
+        # devhost). An image name that never exists makes them skip.
+        env:
+          FLEET_AGENT_IMAGE: ci-has-no-fleet-worker-image
+        run: python -m unittest discover -q
