@@ -286,14 +286,16 @@ class TeamApiTests(ServerCase):
         self.store.add_pieces(job, [piece("p1"), piece("p2", deps=["p1"])])
         self.store.update_piece(job, "p1", state="review", branch="team/p1", pr_number=4, pr_url="u")
         self.store.add_review(job, "p1", "piece", 1, "claude", "opus", "changes", ["fix it"])
+        for role, agent in (("builder", "local"), ("builder", "codex"), ("piece-review", "claude"), ("builder", "")):
+            self.store.new_attempt(job, "team/p1", "/w", "local", piece_id="p1", role=role, agent=agent)
         detail = self.json("GET", f"/api/threads/{job}")[1]
         self.assertEqual(detail["pieces"][0].pop("state_changed_at"), self.store.piece(job, "p1")["state_changed_at"])
         self.assertTrue(self.store.piece(job, "p1")["state_changed_at"])
         self.assertEqual(detail["pieces"][0], {
             "id": "p1", "repo": "o/r", "title": "Piece p1", "description": "build p1", "acceptance": "p1 works",
             "builder": "local", "depends_on": [], "state": "review", "note": "", "branch": "team/p1",
-            "pr_number": 4, "pr_url": "u", "review_rounds": 0, "rebases": 0, "epic_id": ""})
-        self.assertEqual(detail["pieces"][1]["depends_on"], ["p1"])
+            "pr_number": 4, "pr_url": "u", "review_rounds": 0, "rebases": 0, "epic_id": "", "builder_agent": "codex"})
+        self.assertEqual((detail["pieces"][1]["depends_on"], detail["pieces"][1]["builder_agent"]), (["p1"], ""))
         self.assertEqual(detail["reviews"], [{"piece_id": "p1", "kind": "piece", "round": 1, "agent": "claude",
                                               "model": "opus", "verdict": "changes", "notes": ["fix it"]}])
 

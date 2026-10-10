@@ -30,7 +30,8 @@ function onPiece(p: Piece, team: Team, reviews: Review[]): { agent: string; role
   // The reviewer recorded on the piece's review outlives a later team change (as eventActor in timeline.ts).
   if (p.state === "reviewing") return { role: "reviewer",
     agent: reviews.filter((r) => r.kind === "piece" && r.piece_id === p.id).at(-1)?.agent || team.piece_reviewer };
-  return { role: "builder", agent: p.builder };
+  // Who last built it, recorded on the attempt; a pending piece waits for its assigned builder.
+  return { role: "builder", agent: (p.state !== "pending" && p.builder_agent) || p.builder };
 }
 
 type Point = [number, number];

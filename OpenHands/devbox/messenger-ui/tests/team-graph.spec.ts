@@ -45,12 +45,13 @@ async function highlights(graph: Locator) {
 test("every piece names its agent with their picture, never the provider tier", async ({ page }) => {
   const graph = await openJob(page, /Ship the launcher/);
   const name = await agentNames(page);
-  // Builders by piece; Save system is in review, so its recorded reviewer (local) is on it.
+  // Builders by piece; Save system is in review, so its recorded reviewer (local) is on it. Asset loader's
+  // builder id is a deleted agent's, so it names the agent its builder attempt recorded (local).
   for (const [id, agent] of [["l1", "local"], ["l2", "local"], ["l3", "local"], ["l4", "codex"], ["l5", "local"]]) {
     const box = piece(graph, id);
     await expect(box, id).toContainText(name[agent]);
     await expect(box.getByRole("img", { name: `${name[agent]} avatar` }), id).toBeVisible();
-    await expect(box, id).not.toContainText(/\b(local|codex|frontier)\b/);
+    await expect(box, id).not.toContainText(/\b(local|codex|frontier|retired)\b/);
   }
   await expect(piece(graph, "l2")).toContainText("reviewer");
   await expect(piece(graph, "l4")).toContainText("builder");

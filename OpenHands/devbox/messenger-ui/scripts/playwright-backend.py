@@ -237,7 +237,7 @@ launcher = store.create_team("yalt/agent-integration-lab", "Ship the launcher", 
 LONG_TITLE = "Level select screen with keyboard and gamepad navigation for every world"
 store.add_pieces(launcher, [
     {"id": "l1", "repo": "yalt/agent-integration-lab", "title": "Asset loader", "description": "load assets",
-     "acceptance": "loads", "builder": "local", "depends_on": []},
+     "acceptance": "loads", "builder": "retired", "depends_on": []},
     {"id": "l2", "repo": "yalt/agent-integration-lab", "title": "Save system", "description": "saves",
      "acceptance": "saves", "builder": "codex", "depends_on": ["l1"]},
     {"id": "l3", "repo": "yalt/agent-integration-lab", "title": LONG_TITLE, "description": "levels",
@@ -247,6 +247,10 @@ store.add_pieces(launcher, [
     {"id": "l5", "repo": "yalt/agent-integration-lab", "title": "Controller support", "description": "pads",
      "acceptance": "rumbles", "builder": "local", "depends_on": ["l4"]}])
 store.update_piece(launcher, "l1", state="merged", pr_number=21, pr_url="https://g/o/r/pulls/21")
+# l1's builder id is no agent's (a deleted one); the graph names the agent its builder attempt recorded.
+store.update_attempt(store.new_attempt(launcher, "team/l1", str(root / "ws" / "l1"), "local", piece_id="l1",
+                                       role="builder", agent="local"),
+                     finished_at="2026-10-07T09:00:00+00:00", status="done")
 store.update_piece(launcher, "l2", state="reviewing")
 store.update_piece(launcher, "l4", state="building")
 store.add_review(launcher, "l2", "piece", 1, "local", "", "changes", ["handle a full disk"])
