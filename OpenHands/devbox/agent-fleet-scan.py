@@ -932,6 +932,34 @@ def verified_completion_pull(metadata, token):
     return pull if merged and (pull.get("head") or {}).get("sha") == candidate else None
 
 
+MAX_CLOSED_PULL_PAGES = 20
+
+
+def merged_candidate_pull(metadata, token):
+    """The merged PR whose head is this run's candidate, found by its branch.
+
+    For a merge whose record_merge failed (vap-gb0): reconcile_merged_pulls
+    sees only the newest closed pulls, so an older merge would otherwise read
+    as a dead worker and be requeued. Pages stop once Gitea repeats itself.
+    """
+    branch, candidate = metadata.get("candidate_branch"), metadata.get("candidate_commit")
+    if not (branch and candidate):
+        return None
+    seen = set()
+    for page in range(1, MAX_CLOSED_PULL_PAGES + 1):
+        pulls = gitea(f"/repos/{metadata['repo']}/pulls?state=closed&limit=50&page={page}", token) or []
+        fresh = [pull for pull in pulls if pull.get("number") not in seen]
+        if not fresh:
+            return None
+        seen.update(pull.get("number") for pull in fresh)
+        for pull in fresh:
+            head = pull.get("head") or {}
+            if head.get("ref") == branch and head.get("sha") == candidate \
+                    and (pull.get("merged") or pull.get("has_merged")):
+                return pull
+    return None
+
+
 def finish_merged_mirrors(token):
     """Finish closing every mirror whose completion PR merged.
 
@@ -1444,6 +1472,13 @@ def reconcile(token):
             if not status:
                 continue  # running, or ambiguous: never duplicate work
             stop_and_revoke(bead, worker)
+            pull = merged_candidate_pull(metadata, token)
+            if pull:
+                url = pull.get("html_url") or f"{GITEA}/{repo}/pulls/{pull['number']}"
+                bead = record_merge(bead, pull, **({"bead_pr_url": url} if bead_source(metadata) else {}))
+                settle_merged_work(bead, token, repo, None if bead_source(metadata) else number)
+                print(f"  {work_name(metadata)}: worker {status} after PR #{pull['number']} merged; recorded")
+                continue
             tier = current_tier(bead)
             attempts = int((bead.get("metadata") or {}).get(attempts_key(tier)) or 0) + 1
             beads.set_metadata(bead["id"], **{attempts_key(tier): attempts})

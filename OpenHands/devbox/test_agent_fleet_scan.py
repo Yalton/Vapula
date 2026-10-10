@@ -4677,6 +4677,15 @@ class FakeGitea:
         if path.endswith("/pulls?state=closed&limit=50"):
             return ([p for p in self.pulls.values() if p["state"] == "closed"]
                     if self.listed_closed else [])
+        found = re.fullmatch(r"/repos/o/r/pulls\?state=closed&limit=50&page=(\d+)", path)
+        if found:
+            # An unlisted pull has aged out: newer closed pulls fill page 1.
+            closed = [p for p in self.pulls.values() if p["state"] == "closed"]
+            pages = [closed] if self.listed_closed else [
+                [{"number": 1000 + n, "head": {"ref": f"other-{n}", "sha": "x"}} for n in range(50)],
+                closed]
+            page = int(found.group(1))
+            return pages[page - 1] if page <= len(pages) else []
         if "/commits/" in path and path.endswith("/status"):
             return {"statuses": [{"status": "success", "context": "ci"}]}
         found = re.fullmatch(r"/repos/o/r/pulls/(\d+)(/merge)?", path)
@@ -4837,6 +4846,37 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
         self.assertEqual(queue.rows["fleet-9"]["metadata"]["publication_state"], "merged")
         self.assertEqual(queue.rows["fleet-9"]["metadata"]["merge_commit_sha"], "m64")
         self.server.close.assert_called_once_with("vap", "vap-1", "https://g/o/r/pulls/64")
+
+    def test_a_merge_with_no_completion_pr_is_found_by_its_branch(self):
+        # vap-gb0: record_merge itself failed, and #64 has aged out of the
+        # closed-pull window. The dead worker must not read as a failure.
+        queue = FakeQueue(self.bead_mirror())
+        merged = self.bead_pull(state="closed", merged=True, merge_commit_sha="m64",
+                                merged_at="2026-10-06T18:34:00Z")
+        gitea_fake = FakeGitea(merged, listed_closed=False)
+
+        offered = self.scan_once(queue, gitea_fake)
+        self.assert_never_requeued(queue, "fleet-9", offered)
+        self.assertEqual(queue.rows["fleet-9"]["status"], "closed")
+        self.assertEqual(queue.rows["fleet-9"]["metadata"]["completion_pr"], "64")
+        self.assertEqual(queue.rows["fleet-9"]["metadata"]["merge_commit_sha"], "m64")
+        self.server.close.assert_called_once_with("vap", "vap-1", "https://g/o/r/pulls/64")
+
+    def test_a_merged_pull_of_another_commit_still_requeues(self):
+        queue = FakeQueue(self.bead_mirror())
+        older = self.bead_pull(state="closed", merged=True, merge_commit_sha="m64",
+                               head={"ref": "bead/vap-1", "sha": "older"})
+        self.scan_once(queue, FakeGitea(older, listed_closed=False))
+        self.assertEqual(queue.reopened, ["fleet-9"])
+
+    def test_an_unrecorded_issue_merge_is_found_by_its_branch(self):
+        queue = FakeQueue(self.issue_mirror(candidate_branch="fix/issue-1"))
+        gitea_fake = FakeGitea(self.issue_pull(state="closed", merged=True, merge_commit_sha="m64"),
+                               listed_closed=False)
+        offered = self.scan_once(queue, gitea_fake)
+        self.assert_never_requeued(queue, "fleet-4", offered)
+        self.assertEqual(queue.rows["fleet-4"]["status"], "closed")
+        self.assertEqual(gitea_fake.issues[1]["state"], "closed")
 
     def test_an_unverifiable_completion_pr_is_held_not_requeued(self):
         # The recorded pull's head is not this run's candidate: nothing proves
