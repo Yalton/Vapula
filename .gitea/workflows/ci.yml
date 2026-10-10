@@ -12,7 +12,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install test dependencies
-        run: python -m pip install --quiet pyyaml httpx
+        run: python -m pip install --quiet -r OpenHands/devhost/messenger-requirements.txt
       - name: Give git an identity
         # Tests make real commits; a fresh runner has no user.name/email.
         run: |
