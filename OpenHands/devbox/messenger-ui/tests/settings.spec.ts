@@ -23,8 +23,26 @@ async function editAnvil(page: Page) {
 
 const nav = (page: Page) => page.getByRole("navigation", { name: "Agents" });
 
+// Under --repeat-each the backend keeps each earlier run's archived Anvil: count them, and
+// rename them out of the way so the /Anvil/ lookups below find only this run's.
+const archivedLabel = () => `Archived (${test.info().repeatEachIndex + 1})`;
+async function retireEarlierAnvils(page: Page) {
+  const status = await page.evaluate(async () => {
+    const { settings } = await (await fetch("/api/settings")).json();
+    const old = settings.agents.filter((a: { name: string; archived: boolean }) => a.archived && a.name.startsWith("Anvil"));
+    if (!old.length) return "none";
+    old.forEach((a: { id: string; name: string }) => { a.name = `Retired ${a.id}`; });
+    const res = await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ settings, version: settings.version }) });
+    return res.ok ? "renamed" : `${res.status} ${await res.text()}`;
+  });
+  expect(status).toMatch(/^(none|renamed)$/);
+  if (status === "renamed") await page.reload();
+}
+
 test("add an agent with its own model and give it a task", async ({ page }) => {
   await openSettings(page);
+  await retireEarlierAnvils(page);
   await page.getByRole("button", { name: "Add agent" }).click();
   await page.getByLabel("Name").fill("Anvil");
   await page.getByLabel("Handle").fill("anvil");
@@ -162,6 +180,26 @@ test("the alias opus saves as the alias", async ({ page }) => {
   await expect(page.getByLabel("Model", { exact: true })).toHaveValue("opus");
 });
 
+test("a pick made the moment the model list arrives is kept", async ({ page }) => {
+  // The list arrives after the editor opens; picking from it straight away (before React's
+  // effects flush) must not be undone by the editor switching to the typed input.
+  await page.route((url) => url.pathname === "/api/models", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    return route.fulfill({ json: { models: [{ id: "pick-me", name: "pick-me" }, { id: "other-one", name: "other-one" }], error: "" } });
+  });
+  await openSettings(page);
+  await page.evaluate(() => { new MutationObserver((_, observer) => {
+    const select = document.querySelector<HTMLSelectElement>("#agent-model");
+    if (!select?.querySelector("option[value='pick-me']")) return;
+    observer.disconnect();
+    select.value = "pick-me";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  }).observe(document.body, { childList: true, subtree: true }); });
+  await page.getByRole("main").getByRole("button", { name: /Anvil[^@]* avatar/ }).click();
+  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("pick-me");
+  await expect(page.getByLabel("Custom model ID")).toHaveCount(0);
+});
+
 test("the auto engine saves each of its two models to its own provider", async ({ page }) => {
   await editAnvil(page);
   await page.getByLabel("Engine").selectOption("auto/frontier");
@@ -212,7 +250,7 @@ test("upload a picture, cropped to a 256 pixel square", async ({ page }) => {
   await page.getByRole("button", { name: "Use picture" }).click();
   await expect(page.getByRole("status")).toHaveText("Picture updated");
   const avatar = nav(page).getByRole("img", { name: "Anvil Prime avatar" });
-  await expect(avatar).toHaveAttribute("src", /^\/avatars\/anvil-[0-9a-f]{12}\.(webp|png)$/);
+  await expect(avatar).toHaveAttribute("src", /^\/avatars\/anvil(-\d+)?-[0-9a-f]{12}\.(webp|png)$/);
   await expect(avatar).toHaveJSProperty("naturalWidth", 256);
 });
 
@@ -249,8 +287,8 @@ test("archive an agent with threads; delete is refused", async ({ page }) => {
   await expect(page.getByRole("alert")).toContainText("Anvil Prime has threads; archive it instead");
   await page.getByRole("button", { name: "Archive" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved Anvil Prime");
-  await expect(page.getByRole("region", { name: "Agent list" }).getByText("Archived (1)")).toBeVisible();
-  await expect(nav(page).getByText("Archived (1)")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Agent list" }).getByText(archivedLabel())).toBeVisible();
+  await expect(nav(page).getByText(archivedLabel())).toBeVisible();
   await expect(nav(page).getByRole("button", { name: /Anvil/ })).toBeHidden();
 });
 
@@ -258,7 +296,7 @@ test("an archived agent's thread still opens, without New task", async ({ page }
   await openSettings(page);
   await page.getByRole("button", { name: "Back to conversations" }).click();
   await expect(nav(page).getByRole("button", { name: /Anvil/ })).toBeHidden();
-  await nav(page).getByText("Archived (1)").click();
+  await nav(page).getByText(archivedLabel()).click();
   await nav(page).getByRole("button", { name: /Anvil/ }).click();
   await expect(page.getByRole("heading", { name: "Anvil Prime" })).toBeVisible();
   await expect(page.getByRole("button", { name: "New task" })).toHaveCount(0);
@@ -286,7 +324,7 @@ test("a link to an archived agent's thread opens the Archived group", async ({ p
   await expect(page.getByTestId("state")).toBeVisible();
   await expect(nav(page).getByRole("button", { name: /Anvil/ })).toBeVisible();
   await expect(nav(page).getByRole("button", { name: /Anvil/ })).toHaveAttribute("aria-current", "page");
-  await nav(page).getByText("Archived (1)").click();
+  await nav(page).getByText(archivedLabel()).click();
   await expect(nav(page).getByRole("button", { name: /Anvil/ })).toBeHidden();
 });
 
@@ -295,7 +333,7 @@ test("the Archived label stays on one line at a narrow width", async ({ page }) 
   await anvilLink(page);
   const summary = nav(page).locator("summary");
   await expect(summary).toBeVisible();
-  await expect(summary).toHaveAccessibleName(/Archived \(1\)/);
+  await expect(summary).toHaveAccessibleName(archivedLabel());
   const box = await summary.evaluate((el) => ({
     scroll: el.scrollWidth, client: el.clientWidth, height: el.getBoundingClientRect().height,
     line: parseFloat(getComputedStyle(el).lineHeight) || 20 }));
@@ -396,8 +434,9 @@ test.describe.serial("reordering agents", () => {
     const archived = all.find((r) => r.archived);
     expect(archived).toBeTruthy();
     const active = all.filter((r) => !r.archived).map((r) => r.id);
-    // Archived agent in slot 2, between active ones.
-    await putOrder(page, [active[0], active[1], archived!.id, ...active.slice(2)]);
+    // Archived agent in slot 2, between active ones (earlier repeats' archived agents go last).
+    const rest = all.filter((r) => r.archived && r.id !== archived!.id).map((r) => r.id);
+    await putOrder(page, [active[0], active[1], archived!.id, ...active.slice(2), ...rest]);
     await page.reload();
     await expect(page.getByRole("region", { name: "Agent list" }).locator("[draggable]")).toHaveCount(active.length);
     const names = await listed(page);

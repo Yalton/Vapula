@@ -1,12 +1,12 @@
 import type { Contact, Team } from "./api";
-import { FieldMessage, type FieldError } from "./Settings";
+import { FieldMessage, type FieldError } from "./FieldMessage";
 
-// TIER_COST in fleet/settings.py, cheapest first (codex and claude tie there; codex is listed first); keep in step.
-const TIER_ORDER = ["local-small", "local", "codex", "claude", "frontier"];
+// TIER_COST in fleet/settings.py, cheapest first; keep in step. Codex and claude tie, and ties keep the owner's agent order.
+const TIER_COST: Record<string, number> = { "local-small": 0, local: 1, codex: 2, claude: 2, frontier: 3 };
 const LOCAL_PROVIDERS = ["local", "local-small"];
 const AUTO_PROVIDERS = ["claude", "codex"];
 const TEAM_BUILDERS = 8;
-const input = "mt-1 w-full rounded-xl border border-white/10 bg-[#0e1422] px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
+const input = "mt-1 w-full rounded-xl border border-white/10 bg-(--surface-input) px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
 const label = "block text-xs font-medium text-slate-300";
 
 /** The agent's engine provider: /api/contacts sets provider for claude and codex agents and files them under tier "frontier". */
@@ -15,10 +15,7 @@ export const tierOf = (agent: Contact) => agent.provider ?? agent.tier;
 // The engine label ends in the model ("OpenCode · local · qwen3"); local models are never renamed for display.
 const modelOf = (agent: Contact) => agent.engine?.split(" · ").pop() ?? "";
 
-const rank = (agent: Contact) => {
-  const at = TIER_ORDER.indexOf(tierOf(agent));
-  return at < 0 ? TIER_ORDER.length : at;  // an unknown tier sorts last
-};
+const rank = (agent: Contact) => TIER_COST[tierOf(agent)] ?? 9;  // an unknown tier sorts last, as on the server
 
 /** default_team in fleet/settings.py: the team a fleet starts with, for *agents* in settings order. */
 export function defaultTeam(agents: Contact[], maxDirectWorkers: number): Team {
@@ -47,8 +44,8 @@ type Role = "lead" | "piece_reviewer" | "final_reviewer";
 export function TeamForm({ agents, value, onChange, error }:
   { agents: Contact[]; value: Team; onChange: (team: Team) => void; error: FieldError | null }) {
   // Only active agents that take direct tasks can work on a team (messenger/team.py check).
-  const live = agents.filter((a) => !a.archived && a.modes.includes("direct"))
-    .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+  // *agents* is in the owner's settings order, and the sort is stable, so equal costs keep it.
+  const live = agents.filter((a) => !a.archived && a.modes.includes("direct")).sort((a, b) => rank(a) - rank(b));
   const unavailable = (id: string) => `${agents.find((a) => a.id === id)?.name ?? id} (unavailable)`;
   const offered = new Set(live.map((a) => a.id));
   const role = (key: Role, title: string) => <div>

@@ -1,54 +1,107 @@
 @import "tailwindcss";
 
-:root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-html, body, #root { min-height: 100%; margin: 0; background: #0b1020; }
-body { color: #e8edf8; }
+/* Theme tokens. Dark is the default; prefers-color-scheme: light swaps them below.
+   Components name surfaces as bg-(--surface-*) and use Tailwind's palette for text,
+   so the light block also remaps the palette shades the app uses as light-on-dark. */
+:root {
+  color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --app-bg: #0b1020; --ink: #e8edf8; --focus: #b9a7fa; --scrim: #050916;
+  --surface-sunken: #0a1020; --surface-main: #0c1221; --surface-well: #0d1320; --surface-input: #0e1422;
+  --surface-strip: #0f1626; --surface-band: #101626; --surface-panel: #111827; --surface-sidebar: #151b2b;
+  --surface-card: #161e2e; --surface-dialog: #171e30; --surface-bubble: #1b2436; --surface-composer: #20283a;
+  --surface-track: #282c42; --surface-selected: #283047;
+  --login-glow: #8d6ce6; --login-top: #27304f; --login-mid: #10192b;
+  --pill-bg: #31394e; --pill-ink: #cbd5e1; --pill-active-bg: #493963; --pill-active-ink: #e8d8ff;
+  --pill-done-bg: #17463e; --pill-done-ink: #a8f0d6; --pill-bad-bg: #543739; --pill-bad-ink: #ffc7c7;
+  --pill-stopped-bg: #453b55; --pill-stopped-ink: #e7d7ff; --pill-lead-bg: #1f3a5f; --pill-lead-ink: #c7ddff;
+  --pill-wait-bg: #4d3f1c; --pill-wait-ink: #fde3a1;
+  --piece-bg: #161d2f; --piece-border: #4b5568; --piece-hover: #8b97ad; --piece-lead-bg: #1a2236; --piece-lead-border: #5b5f8a;
+  --piece-building-border: #7aa7e8; --piece-reviewing-border: #b9a7fa; --piece-ci-border: #e5b94e;
+  --piece-merged-border: #4fd1a5; --piece-stuck-border: #f08080; --piece-cancelled-bg: #12182a; --piece-cancelled-border: #31394e;
+  --piece-ink: #e8edf8; --piece-edge: #7c8aa3; --piece-edge-on: #c4b5fd; --piece-meta: #a3aec4; --piece-pr: #c2b1ff; --piece-pr-hover: #fff;
+  --code-bg: #0e1422; --quote-border: #9d88e5; --quote-ink: #b9c2d4; --link: #c2b1ff;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --app-bg: #f3f5fa; --ink: #0f172a; --focus: #6d28d9; --scrim: #475569;
+    --surface-sunken: #eef1f6; --surface-main: #f8fafc; --surface-well: #f1f4f9; --surface-input: #ffffff;
+    --surface-strip: #f1f4f9; --surface-band: #f1f4f9; --surface-panel: #ffffff; --surface-sidebar: #eef1f7;
+    --surface-card: #ffffff; --surface-dialog: #ffffff; --surface-bubble: #ffffff; --surface-composer: #ffffff;
+    --surface-track: #dfe3ee; --surface-selected: #e6e1fb;
+    --login-glow: #a78bfa; --login-top: #e4e0fb; --login-mid: #eef1f7;
+    --pill-bg: #e2e8f0; --pill-ink: #334155; --pill-active-bg: #ede4ff; --pill-active-ink: #5b21b6;
+    --pill-done-bg: #d5f5ea; --pill-done-ink: #065f46; --pill-bad-bg: #fde2e2; --pill-bad-ink: #9f1239;
+    --pill-stopped-bg: #ece6f7; --pill-stopped-ink: #553c87; --pill-lead-bg: #dbeafe; --pill-lead-ink: #1e40af;
+    --pill-wait-bg: #fdf1d0; --pill-wait-ink: #854d0e;
+    --piece-bg: #ffffff; --piece-border: #94a3b8; --piece-hover: #475569; --piece-lead-bg: #f1f2fb; --piece-lead-border: #8b8fc7;
+    --piece-building-border: #3b74c9; --piece-reviewing-border: #7c5cd6; --piece-ci-border: #b7891c;
+    --piece-merged-border: #2a9d78; --piece-stuck-border: #d05050; --piece-cancelled-bg: #f1f3f7; --piece-cancelled-border: #cbd2dc;
+    --piece-ink: #0f172a; --piece-edge: #7c8aa3; --piece-edge-on: #7c3aed; --piece-meta: #475569; --piece-pr: #6d28d9; --piece-pr-hover: #3b0764;
+    --code-bg: #eef1f6; --quote-border: #8b6fe0; --quote-ink: #475569; --link: #6d28d9; --eyebrow: #6d28d9;
+    /* Tailwind palette shades used as light text, borders and overlays on dark, turned to ink on light.
+       white backs text-white, bg-white/5 hovers and border-white/10 rules alike. slate-950 (text on
+       violet buttons) and violet-300/400 (button fills) stay as they are. */
+    --color-white: #0f172a;
+    --color-slate-100: #0f172a; --color-slate-200: #1e293b; --color-slate-300: #334155; --color-slate-400: #475569;
+    --color-slate-500: #556377; --color-slate-600: #64748b; --color-slate-700: #cbd5e1;
+    --color-violet-100: #4c1d95; --color-violet-200: #5b21b6;
+    --color-rose-100: #881337; --color-rose-200: #9f1239; --color-rose-300: #be123c;
+    --color-amber-200: #92400e; --color-amber-300: #b45309;
+    --color-emerald-100: #064e3b; --color-emerald-200: #065f46; --color-emerald-300: #047857;
+    --color-sky-200: #075985; --color-red-400: #b91c1c; --color-neutral-400: #525252;
+  }
+  /* violet-300 also fills button hovers, so only its text use changes. */
+  .text-violet-300 { color: var(--eyebrow); }
+}
+html, body, #root { min-height: 100%; margin: 0; background: var(--app-bg); }
+body { color: var(--ink); }
 /* Element defaults stay in the base layer so Tailwind utilities (text-xs, cursor-not-allowed, ...) win. */
 @layer base {
   button, input, textarea { font: inherit; }
   button { cursor: pointer; }
 }
-button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid #b9a7fa; outline-offset: 2px; }
+button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 summary::-webkit-details-marker { display: none; }
 
-.login-screen { position: relative; overflow: hidden; background: radial-gradient(circle at 50% -15%, #27304f 0, #10192b 40%, #0b1020 75%); }
-.login-glow { position: absolute; width: 38rem; height: 38rem; border-radius: 50%; background: #8d6ce6; opacity: .09; filter: blur(110px); left: calc(50% - 19rem); top: -17rem; pointer-events: none; }
+.login-screen { position: relative; overflow: hidden; background: radial-gradient(circle at 50% -15%, var(--login-top) 0, var(--login-mid) 40%, var(--app-bg) 75%); }
+.login-glow { position: absolute; width: 38rem; height: 38rem; border-radius: 50%; background: var(--login-glow); opacity: .09; filter: blur(110px); left: calc(50% - 19rem); top: -17rem; pointer-events: none; }
 .login-screen input:focus-visible { outline: none; }
-.messenger-shell { background: #0c1221; }
+.messenger-shell { background: var(--surface-main); }
 
-.state-pill { display: inline-flex; align-items: center; border-radius: 999px; padding: .2rem .55rem; background: #31394e; color: #cbd5e1; font-size: 10px; font-weight: 600; text-transform: capitalize; white-space: nowrap; }
-.state-running, .state-planning, .state-starting, .state-publishing { background: #493963; color: #e8d8ff; }
-.state-merged, .state-done { background: #17463e; color: #a8f0d6; }
-.state-stalled, .state-failed { background: #543739; color: #ffc7c7; }
-.state-stopped { background: #453b55; color: #e7d7ff; }
-.state-stopping { background: #543739; color: #ffc7c7; }
-.state-leading { background: #1f3a5f; color: #c7ddff; }
-.state-final-review { background: #493963; color: #e8d8ff; }
-.state-needs-you { background: #4d3f1c; color: #fde3a1; }
+.state-pill { display: inline-flex; align-items: center; border-radius: 999px; padding: .2rem .55rem; background: var(--pill-bg); color: var(--pill-ink); font-size: 10px; font-weight: 600; text-transform: capitalize; white-space: nowrap; }
+.state-running, .state-planning, .state-starting, .state-publishing { background: var(--pill-active-bg); color: var(--pill-active-ink); }
+.state-merged, .state-done { background: var(--pill-done-bg); color: var(--pill-done-ink); }
+.state-stalled, .state-failed { background: var(--pill-bad-bg); color: var(--pill-bad-ink); }
+.state-stopped { background: var(--pill-stopped-bg); color: var(--pill-stopped-ink); }
+.state-stopping { background: var(--pill-bad-bg); color: var(--pill-bad-ink); }
+.state-leading { background: var(--pill-lead-bg); color: var(--pill-lead-ink); }
+.state-final-review { background: var(--pill-active-bg); color: var(--pill-active-ink); }
+.state-needs-you { background: var(--pill-wait-bg); color: var(--pill-wait-ink); }
 
-/* Piece graph boxes: the state-pill palette, on the app's dark surface. */
-.piece-box { background-color: #161d2f; border-color: #4b5568; }
-.piece-box:has(> [role=button]:hover), .piece-lead:hover { border-color: #8b97ad; }
-.piece-lead { background-color: #1a2236; border-color: #5b5f8a; }
-.piece-building { background-color: #1f3a5f; border-color: #7aa7e8; }
-.piece-reviewing, .piece-publishing { background-color: #493963; border-color: #b9a7fa; }
-.piece-awaiting-ci { background-color: #4d3f1c; border-color: #e5b94e; }
-.piece-merged { background-color: #17463e; border-color: #4fd1a5; }
-.piece-stuck { background-color: #543739; border-color: #f08080; }
-.piece-cancelled { background-color: #12182a; border-color: #31394e; }
-.piece-on { box-shadow: 0 0 0 2px #b9a7fa; }
-.piece-box [role=button]:focus-visible, .piece-lead:focus-visible { outline: 2px solid #b9a7fa; outline-offset: 2px; }
-.piece-title, .piece-agent { color: #e8edf8; }
+/* Piece graph boxes: the state-pill palette, on the app's surface. */
+.piece-box { background-color: var(--piece-bg); border-color: var(--piece-border); }
+.piece-box:has(> [role=button]:hover), .piece-lead:hover { border-color: var(--piece-hover); }
+.piece-lead { background-color: var(--piece-lead-bg); border-color: var(--piece-lead-border); }
+.piece-building { background-color: var(--pill-lead-bg); border-color: var(--piece-building-border); }
+.piece-reviewing, .piece-publishing { background-color: var(--pill-active-bg); border-color: var(--piece-reviewing-border); }
+.piece-awaiting-ci { background-color: var(--pill-wait-bg); border-color: var(--piece-ci-border); }
+.piece-merged { background-color: var(--pill-done-bg); border-color: var(--piece-merged-border); }
+.piece-stuck { background-color: var(--pill-bad-bg); border-color: var(--piece-stuck-border); }
+.piece-cancelled { background-color: var(--piece-cancelled-bg); border-color: var(--piece-cancelled-border); }
+.piece-on { box-shadow: 0 0 0 2px var(--focus); }
+.piece-box [role=button]:focus-visible, .piece-lead:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.piece-title, .piece-agent { color: var(--piece-ink); }
 .piece-dim { opacity: .38; }
 /* Dependency arrows: lit into and out of the hovered or chosen piece, faded elsewhere. */
-.piece-edge { fill: none; stroke: #7c8aa3; stroke-width: 1.5; stroke-linejoin: round; transition: opacity .12s, stroke .12s; }
-.piece-edge-on { stroke: #c4b5fd; stroke-width: 2.25; }
+.piece-edge { fill: none; stroke: var(--piece-edge); stroke-width: 1.5; stroke-linejoin: round; transition: opacity .12s, stroke .12s; }
+.piece-edge-on { stroke: var(--piece-edge-on); stroke-width: 2.25; }
 .piece-edge-dim { opacity: .22; }
-.piece-arrow { fill: #7c8aa3; }
-.piece-arrow-on { fill: #c4b5fd; }
-.piece-meta { color: #a3aec4; }
-.piece-pr { color: #c2b1ff; }
-.piece-pr:hover { color: #fff; }
+.piece-arrow { fill: var(--piece-edge); }
+.piece-arrow-on { fill: var(--piece-edge-on); }
+.piece-meta { color: var(--piece-meta); }
+.piece-pr { color: var(--piece-pr); }
+.piece-pr:hover { color: var(--piece-pr-hover); }
 
 .chat-markdown > :first-child { margin-top: 0; }
 .chat-markdown > :last-child { margin-bottom: 0; }
@@ -57,12 +110,12 @@ summary::-webkit-details-marker { display: none; }
 .chat-markdown ul { list-style: disc; }
 .chat-markdown ol { list-style: decimal; }
 .chat-markdown li { margin: .18rem 0; }
-.chat-markdown code { border-radius: .3rem; background: #0e1422; padding: .1rem .3rem; font-size: .86em; }
-.chat-markdown pre { overflow-x: auto; border-radius: .7rem; background: #0e1422; padding: .85rem; }
+.chat-markdown code { border-radius: .3rem; background: var(--code-bg); padding: .1rem .3rem; font-size: .86em; }
+.chat-markdown pre { overflow-x: auto; border-radius: .7rem; background: var(--code-bg); padding: .85rem; }
 .chat-markdown pre code { padding: 0; background: transparent; }
-.chat-markdown a { color: #c2b1ff; text-decoration: underline; }
+.chat-markdown a { color: var(--link); text-decoration: underline; }
 .chat-markdown h1, .chat-markdown h2, .chat-markdown h3 { margin: .8rem 0 .3rem; font-weight: 650; }
-.chat-markdown blockquote { border-left: 2px solid #9d88e5; padding-left: .75rem; color: #b9c2d4; }
+.chat-markdown blockquote { border-left: 2px solid var(--quote-border); padding-left: .75rem; color: var(--quote-ink); }
 
 @keyframes planning-sweep {
   from { transform: translateX(-100%); }

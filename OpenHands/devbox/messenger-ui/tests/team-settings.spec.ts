@@ -2,8 +2,8 @@ import { expect, test, type Page } from "@playwright/test";
 import type { Contact } from "../src/api";
 import { defaultTeam } from "../src/TeamForm";
 
-// Cheapest first, as TIER_COST in fleet/settings.py ranks them (codex and claude tie there).
-const TIERS = ["local-small", "local", "codex", "claude", "frontier"];
+// Cheapest first, as TIER_COST in fleet/settings.py ranks them; codex and claude tie there.
+const TIER_COST: Record<string, number> = { "local-small": 0, local: 1, codex: 2, claude: 2, frontier: 3 };
 
 async function openTeam(page: Page) {
   await page.goto("/");
@@ -33,7 +33,11 @@ test("a builder list orders cheapest first, each with its tier", async ({ page }
   const tiers = await builders.getByRole("checkbox").evaluateAll(
     (boxes) => boxes.map((b) => b.getAttribute("data-tier") ?? ""));
   expect(tiers.length).toBeGreaterThan(1);
-  expect(tiers).toEqual([...tiers].sort((a, b) => TIERS.indexOf(a) - TIERS.indexOf(b)));
+  expect(tiers).toEqual([...tiers].sort((a, b) => TIER_COST[a] - TIER_COST[b]));
+  // The tie keeps the owner's agent order: Clio (claude) is before Vector (codex) in the settings.
+  const names = await builders.getByRole("checkbox").evaluateAll(
+    (boxes) => boxes.map((b) => b.parentElement?.textContent ?? ""));
+  expect(names.findIndex((n) => n.startsWith("Clio"))).toBeLessThan(names.findIndex((n) => n.startsWith("Vector")));
   await expect(builders.getByRole("checkbox", { name: /Vector codex/ })).toHaveAttribute("data-tier", "codex");
   await expect(builders.getByRole("checkbox", { name: /Nova frontier/ })).toHaveAttribute("data-tier", "frontier");
 });

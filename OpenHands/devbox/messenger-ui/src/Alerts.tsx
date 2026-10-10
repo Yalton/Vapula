@@ -59,7 +59,7 @@ export function Alerts({ onOpenThread, onAuthLost }:
       <span className="min-w-0 truncate max-lg:hidden">{count ? `${count} alert${count === 1 ? "" : "s"}` : "No alerts"}</span>
     </button>
     {open && <div ref={panelRef} role="dialog" aria-label="Controller alerts" tabIndex={-1}
-      className="absolute left-full top-0 z-30 ml-3 flex max-h-[min(32rem,calc(100dvh-6rem))] w-[min(24rem,calc(100vw-6rem))] flex-col overflow-hidden rounded-3xl border border-white/10 bg-[#171e30] text-slate-100 shadow-2xl shadow-black/50 outline-none max-lg:ml-2">
+      className="absolute left-full top-0 z-30 ml-3 flex max-h-[min(32rem,calc(100dvh-6rem))] w-[min(24rem,calc(100vw-6rem))] flex-col overflow-hidden rounded-3xl border border-white/10 bg-(--surface-dialog) text-slate-100 shadow-2xl shadow-black/50 outline-none max-lg:ml-2">
       <div className="flex items-center justify-between gap-3 border-b border-white/8 px-5 py-4">
         <div><div className="text-xs uppercase tracking-[.15em] text-violet-300">Fleet controller</div>
           <h2 className="mt-0.5 text-base font-semibold">Alerts</h2></div>
