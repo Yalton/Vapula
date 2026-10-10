@@ -83,6 +83,10 @@ class BeadsMirror:
                                                "--external-ref", external_ref, "--json"))
             else:
                 bead = self.create_child(title, description, parent_id, None)
+        self.depend(bead, depends_on_ids)
+        return bead
+
+    def depend(self, bead, depends_on_ids):
         for other in depends_on_ids:
             if bead != other:
                 try:
@@ -91,7 +95,6 @@ class BeadsMirror:
                     existing = json.loads(self._run("dep", "list", bead, "--json") or "[]")
                     if not any(item.get("id") == other for item in existing):
                         raise
-        return bead
 
     def close(self, bead_id, reason):
         data = json.loads(self._run("show", bead_id, "--json") or "[]")

@@ -129,3 +129,8 @@ class MirrorTests(unittest.TestCase):
         bead = self.m.create_piece("Lobby", "build the lobby", parent, ["msg-8", "msg-9"])
         deps = [c[2:] for c in self.calls() if c[2:4] == ["dep", "add"]]
         self.assertEqual(deps, [["dep", "add", bead, "msg-8"], ["dep", "add", bead, "msg-9"]])
+
+    def test_depend_skips_self_and_dependencies_already_present(self):
+        self.m.ensure()
+        self.m.depend("msg-3", ["msg-3", "msg-1"])
+        self.assertEqual([c[2:] for c in self.calls() if "dep" in c], [["dep", "add", "msg-3", "msg-1"]])
