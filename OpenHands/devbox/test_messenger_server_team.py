@@ -201,7 +201,8 @@ class TeamApiTests(ServerCase):
         empty = self.create()[1]["thread"]["id"]
         self.store.add_pieces(job, [piece("p1"), piece("p2"), piece("p3")])
         self.store.update_piece(job, "p1", state="merged")
-        listed = {t["id"]: t for t in self.json("GET", "/api/threads?kind=team")[1]["threads"]}
+        with patch.object(self.store, "pieces", side_effect=AssertionError("one query per job")):
+            listed = {t["id"]: t for t in self.json("GET", "/api/threads?kind=team")[1]["threads"]}
         self.assertEqual((listed[job]["pieces_merged"], listed[job]["pieces_total"]), (1, 3))
         self.assertEqual((listed[empty]["pieces_merged"], listed[empty]["pieces_total"]), (0, 0))
 

@@ -233,6 +233,9 @@ class Store:
                 for name, decl in columns.items():
                     if name not in have:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+            # Pieces from before state_changed_at: their thread's last change is the closest known time.
+            db.execute("UPDATE pieces SET state_changed_at = COALESCE((SELECT updated_at FROM threads"
+                       " WHERE threads.id = pieces.thread_id), '') WHERE state_changed_at = ''")
             db.executescript(INDEXES)
 
     @staticmethod
@@ -519,10 +522,15 @@ class Store:
             if cursor.rowcount != 1:
                 raise KeyError(thread_id)
 
-    def create_team(self, repo, instruction, team, repos, *, api_client="", client_ref="", callback_url="",
-                    max_open=None, epic_mode=False, standing_team_id=""):
-        """A team job's id. For an API client: the job already filed under *client_ref*
-        if there is one; JobLimit when it has *max_open* jobs that are not done."""
+    def create_team(self, repo, instruction, team, repos, **options):
+        """A team job's id; create_team_job without the created flag."""
+        return self.create_team_job(repo, instruction, team, repos, **options)[0]
+
+    def create_team_job(self, repo, instruction, team, repos, *, api_client="", client_ref="", callback_url="",
+                        max_open=None, epic_mode=False, standing_team_id=""):
+        """(id, True) for a new team job. For an API client: (existing id, False) when
+        it already has a job under *client_ref*; JobLimit when it has *max_open* jobs
+        that are not done."""
         tid = f"j-{secrets.token_hex(6)}"
         stamp = now()
         with closing(self._connect()) as db, db:
@@ -530,7 +538,7 @@ class Store:
                 db.execute("BEGIN IMMEDIATE")
                 existing = self._claim_job(db, api_client, client_ref, max_open)
                 if existing is not None:
-                    return existing
+                    return existing, False
             version = self._bump(db)
             context = []
             if standing_team_id:
@@ -550,7 +558,7 @@ class Store:
                        (tid, team["lead"], repo, instruction, json.dumps(team), json.dumps(repos),
                         api_client, client_ref, callback_url, int(epic_mode), standing_team_id,
                         json.dumps(context), stamp, stamp, version))
-        return tid
+        return tid, True
 
     def standing_teams(self, api_client=""):
         prefix = self._team_key(api_client, "")
@@ -757,6 +765,15 @@ class Store:
             row["id"] = row.pop("piece_id")
             row["depends_on"] = json.loads(row.pop("depends_on_json"))
         return rows
+
+    def piece_counts(self, thread_ids):
+        """{thread id: (pieces, merged pieces)} for *thread_ids*, in one query."""
+        if not thread_ids:
+            return {}
+        marks = ",".join("?" for _ in thread_ids)
+        rows = self._rows(f"SELECT thread_id, COUNT(*) AS total, SUM(state = 'merged') AS merged FROM pieces"
+                          f" WHERE thread_id IN ({marks}) GROUP BY thread_id", tuple(thread_ids))
+        return {row["thread_id"]: (row["total"], row["merged"]) for row in rows}
 
     def piece(self, thread_id, piece_id):
         return next((p for p in self.pieces(thread_id) if p["id"] == piece_id), None)

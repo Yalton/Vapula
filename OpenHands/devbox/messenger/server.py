@@ -359,10 +359,12 @@ class App:
     def _list_threads(self, payload=None, query=None):
         if (query or {}).get("kind") != ["team"]:
             raise BadInput("kind", "kind must be team")
+        rows = self.store.team_threads()
+        counts = self.store.piece_counts([row["id"] for row in rows])
         listed = []
-        for row in self.store.team_threads():
-            states = [p["state"] for p in self.store.pieces(row["id"])]
-            listed.append({**public_thread(row), "pieces_total": len(states), "pieces_merged": states.count("merged")})
+        for row in rows:
+            total, merged = counts.get(row["id"], (0, 0))
+            listed.append({**public_thread(row), "pieces_total": total, "pieces_merged": merged})
         return self._json(200, {"threads": listed})
 
     def _standing_teams(self, payload=None, query=None):
@@ -443,12 +445,12 @@ class App:
                 raise BadInput("repos", f"{repo} is not a repository the fleet can write to.")
         settings = fleet_settings.current(self.settings_path)
         raw = payload.get("team")
-        if not raw and payload.get("standing_team_id"):
+        if raw is None and payload.get("standing_team_id"):
             saved = next((r for r in self.store.standing_teams(scope.name if scope else "")
                           if r["id"] == payload["standing_team_id"]), None)
             if saved:
                 raw = json.loads(saved["team_json"])
-        if not raw:
+        if raw is None:
             document = settings.to_json()
             raw = document.get("team") or fleet_settings.default_team(document["agents"],
                                                                       document["fleet"]["max_direct_workers"])
@@ -910,13 +912,15 @@ class App:
         instruction, repos, chosen = self._team_input(payload, scope=client)
         epic_mode, standing_team_id = self._orchestration_input(payload)
         try:
-            tid = self.store.create_team(repos[0], instruction, chosen, repos, api_client=client.name,
-                                         client_ref=ref, callback_url=callback, max_open=client.max_open_jobs,
-                                         epic_mode=epic_mode, standing_team_id=standing_team_id)
+            tid, created = self.store.create_team_job(repos[0], instruction, chosen, repos, api_client=client.name,
+                                                      client_ref=ref, callback_url=callback,
+                                                      max_open=client.max_open_jobs, epic_mode=epic_mode,
+                                                      standing_team_id=standing_team_id)
         except JobLimit as exc:
             return self._job_limit(exc)
-        self.wake.set()
-        return self._json(201, self._job(self.store.thread(tid)))
+        if created:
+            self.wake.set()
+        return self._json(201 if created else 200, self._job(self.store.thread(tid)))
 
     def _job_limit(self, exc):
         return self._json(429, {"error": f"this client already has {exc.open_jobs} jobs that are not done"
