@@ -1077,7 +1077,7 @@ class TeamRunner:
             prior = None
         resuming = prior is not None
         if job["final_rounds"] >= self.e.cfg.limit("final_rounds") and not resuming:
-            return self._needs_you(job, f"the final review found gaps {job['final_rounds']} times; "
+            return self._needs_you(job, f"the final review ran {job['final_rounds']} times; "
                                         f"send a message or retry to continue")
         reviewer = team["final_reviewer"]
         provider, why = (("local", "") if prior

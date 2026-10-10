@@ -303,7 +303,27 @@ class FinalTests(TeamCase):
                          [["no lobby"], ["no lobby"]])
         self.lead_says({"final_review": True})
         self.assertEqual(self.thread()["state"], "needs-you")
-        self.assertIn("final review", self.thread()["reason"])
+        self.assertIn("the final review ran 2 times", self.thread()["reason"])
+
+    def assert_final_review_failed(self, files=None, status="FINISHED", why=""):
+        self.merged_one()
+        self.lead_says({"final_review": True})
+        self.finish("final-review", files=files, status=status)
+        self.tick()
+        self.assertIsNone(self.live("final-review"))
+        self.assertTrue(self.woke(f"final-review-failed: {why}"), self.store.checkpoints(self.job))
+        self.assertFalse(self.woke("final-review-done"))
+        self.assertEqual([r for r in self.store.reviews(self.job) if r["kind"] == "final"], [])
+
+    def test_a_final_reviewer_that_ends_unfinished_wakes_the_lead_without_a_review(self):
+        self.assert_final_review_failed(status="ERROR", why="the final reviewer ended ERROR")
+
+    def test_a_final_reviewer_without_a_verdict_wakes_the_lead_without_a_review(self):
+        self.assert_final_review_failed(why="the reviewer wrote no .fleet-final-review.json")
+
+    def test_a_final_reviewer_with_an_invalid_verdict_wakes_the_lead_without_a_review(self):
+        self.assert_final_review_failed(files={".fleet-final-review.json": {"verdict": "maybe"}},
+                                        why=".fleet-final-review.json needs a verdict of approve or gaps")
 
     def test_done_after_a_refused_final_review_leaves_the_job_needing_you(self):
         self.merged_one()
