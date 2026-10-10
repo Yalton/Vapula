@@ -249,6 +249,23 @@ class TeamApiTests(ServerCase):
                 self.assertEqual(self.json("PUT", f"/api/threads/{job}/team", put)[0], 409)
         self.assertEqual(self.store.checkpoints(job), [])
 
+    def test_an_agent_on_an_open_team_job_cannot_be_deleted(self):
+        long = "Rebuild the billing exporter so every invoice carries its tax lines and totals " * 2
+        open_job = self.store.create_team("o/r", long, dict(TEAM), ["o/r"])
+        done = self.store.create_team("o/r", "old work", dict(TEAM), ["o/r"])
+        self.store.set_state(done, "merged")
+        other = self.store.create_team("o/r", "no codex", {**TEAM, "builders": ["local"]}, ["o/r"])
+        status, body = self.json("DELETE", "/api/agents/codex")
+        self.assertEqual(status, 409)
+        self.assertIn(open_job, body["error"])
+        self.assertIn(long[:40], body["error"])
+        self.assertNotIn(long, body["error"])
+        self.assertNotIn(done, body["error"])
+        self.assertNotIn(other, body["error"])
+        self.assertIsNotNone(self.cfg.contact("codex"))
+        self.store.set_state(open_job, "failed")  # a finished job does not hold its agents
+        self.assertEqual(self.json("DELETE", "/api/agents/codex")[0], 204)
+
     def test_messages_reach_team_jobs(self):
         job = self.create()[1]["thread"]
         status, _ = self.json("POST", f"/api/threads/{job['id']}/messages", {"text": "hello"})
