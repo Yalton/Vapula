@@ -128,7 +128,7 @@ THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", 
                  "stop_message_id", "completion_summary"}
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 PIECE_FIELDS = {"builder", "state", "branch", "starting_sha", "commit_sha", "pr_number", "pr_url",
-                "review_rounds", "rebases", "failures", "note", "checkout", "bd_id", "bd_closed"}
+                "review_rounds", "rebases", "failures", "note", "checkout", "bd_id", "bd_closed", "last_failure"}
 MIGRATIONS = {
     "threads": {"repo_created": "INTEGER NOT NULL DEFAULT 0", "planner": "TEXT NOT NULL DEFAULT ''",
                 "bead_seq": "INTEGER NOT NULL DEFAULT 0",
@@ -165,7 +165,9 @@ MIGRATIONS = {
     "beads": {"tier": "TEXT NOT NULL DEFAULT ''"},
     # When the piece last changed state (its creation until then); '' for pieces from before the column.
     "pieces": {"state_changed_at": "TEXT NOT NULL DEFAULT ''", "epic_id": "TEXT NOT NULL DEFAULT ''",
-               "bd_closed": "INTEGER NOT NULL DEFAULT 0"},
+               "bd_closed": "INTEGER NOT NULL DEFAULT 0",
+               # Why the last build failed, for the rebuild's prompt; the note may since say it waits.
+               "last_failure": "TEXT NOT NULL DEFAULT ''"},
     "reviews": {"scope_hash": "TEXT NOT NULL DEFAULT ''"},
     "epics": {"bd_id": "TEXT NOT NULL DEFAULT ''", "bd_closed": "INTEGER NOT NULL DEFAULT 0"},
 }

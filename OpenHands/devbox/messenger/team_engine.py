@@ -627,7 +627,7 @@ class TeamRunner:
                                           f"Reassigned to {agent} by the team lead; the piece is rebuilt.")
                     self.store.update_piece(job["id"], pid, builder=agent, state="pending", note="", failures=0,
                                             review_rounds=0, rebases=0, commit_sha="", checkout="",
-                                            pr_number=None, pr_url="")
+                                            pr_number=None, pr_url="", last_failure="")
             elif "cancel_pieces" in action:
                 for pid in action["cancel_pieces"]:
                     self._cancel_piece(job, pid, action["why"])
@@ -733,7 +733,7 @@ class TeamRunner:
             clone, source = self.e.git.clone_url(p["repo"]), settings["integration_branch"]
         latest = [r for r in self.store.reviews(job["id"]) if r["kind"] == "piece" and r["piece_id"] == p["id"]]
         notes = latest[-1]["notes"] if latest and latest[-1]["verdict"] == "changes" and p["review_rounds"] else []
-        failure = p["note"][len("retrying: "):] if p["note"].startswith("retrying: ") else ""
+        failure = p["last_failure"]
         merged = [m for m in self.store.pieces(job["id"]) if m["state"] == "merged"]
         n = len(self._attempts(job, "builder", p["id"])) + 1
         attempt_id, problem = self._start(
@@ -748,7 +748,8 @@ class TeamRunner:
         if attempt_id is None:
             return self._piece_failed(job, p, f"launch failed: {problem}")
         starting = p["starting_sha"] or self.store.attempt(attempt_id)["starting_sha"]
-        self.store.update_piece(job["id"], p["id"], state="building", branch=branch, note="", starting_sha=starting)
+        self.store.update_piece(job["id"], p["id"], state="building", branch=branch, note="",
+                                starting_sha=starting, last_failure="")
 
     def _building(self, job, p, team, settings_doc):
         attempt = self._live(job, "builder", p["id"])
@@ -811,7 +812,7 @@ class TeamRunner:
     def _piece_failed(self, job, p, reason):
         if p["failures"] < 1:
             self.store.update_piece(job["id"], p["id"], state="pending", failures=p["failures"] + 1,
-                                    note=f"retrying: {reason[:500]}")
+                                    note=f"retrying: {reason[:500]}", last_failure=reason[:500])
         else:
             self._stuck(job, p, reason)
 
