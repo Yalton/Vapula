@@ -21,6 +21,8 @@ def _validate(data, kind, source):
     items = data.get(list_key, [])
     if not isinstance(items, list) or len(items) > ITEMS:
         return None, f"{source}: {list_key} must be a list of at most {ITEMS} items"
+    if data["verdict"] != "approve" and not items:
+        return None, f"{source}: a {data['verdict']} verdict needs at least one of {list_key}"
     cleaned = [plan._clean(i) if isinstance(i, str) else "" for i in items]
     if any(not 1 <= len(i) <= ITEM_LIMIT for i in cleaned):
         return None, f"{source}: each of {list_key} needs 1-{ITEM_LIMIT} characters"
