@@ -6,7 +6,7 @@ const TIER_COST: Record<string, number> = { "local-small": 0, local: 1, codex: 2
 const LOCAL_PROVIDERS = ["local", "local-small"];
 const AUTO_PROVIDERS = ["claude", "codex"];
 const TEAM_BUILDERS = 8;
-const input = "mt-1 w-full rounded-xl border border-white/10 bg-[#0e1422] px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
+const input = "mt-1 w-full rounded-xl border border-white/10 bg-(--surface-input) px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
 const label = "block text-xs font-medium text-slate-300";
 
 /** The agent's engine provider: /api/contacts sets provider for claude and codex agents and files them under tier "frontier". */

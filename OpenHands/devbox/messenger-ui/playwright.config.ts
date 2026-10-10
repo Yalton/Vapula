@@ -8,7 +8,8 @@ export default defineConfig({
   testDir: "./tests",
   // One worker: every spec file shares the one backend, and some change state (agent order) the others read.
   workers: 1,
-  use: { baseURL: `http://localhost:${port}` },
+  // Dark is the app's default look and what the specs assert; theme.spec.ts emulates light itself.
+  use: { baseURL: `http://localhost:${port}`, colorScheme: "dark" },
   webServer: {
     command: "python3 scripts/playwright-backend.py",
     port,

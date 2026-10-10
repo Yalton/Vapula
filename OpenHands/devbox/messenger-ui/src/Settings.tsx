@@ -24,7 +24,7 @@ const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.
 const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team" } as const;
 const CONFLICT = "settings changed elsewhere; reload and reapply";
 const AVATAR_SIZE = 256;
-const input = "mt-1 w-full rounded-xl border border-white/10 bg-[#0e1422] px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
+const input = "mt-1 w-full rounded-xl border border-white/10 bg-(--surface-input) px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
 const label = "block text-xs font-medium text-slate-300";
 const button = "inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50";
 
@@ -266,7 +266,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const select = (agent: AgentSettings) => { setDraft(agent); setPicture(""); setError(null); setNotice(""); setWarnings([]); };
 
   if (!settings || !fleet) {
-    return <main className="flex h-full items-center justify-center bg-[#0c1221] text-sm text-slate-400">
+    return <main className="flex h-full items-center justify-center bg-(--surface-main) text-sm text-slate-400">
       {error ? <span role="alert" className="text-rose-300">{error.message}</span> : <span role="status">Loading settings…</span>}
     </main>;
   }
@@ -295,8 +295,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const localModel = active.find((a) => a.engine.provider === "local")?.engine.model ?? DEFAULT_MODELS.local;
   const archived = settings.agents.filter((a) => a.archived);
 
-  return <main className="flex h-full min-h-0 flex-col overflow-y-auto bg-[#0c1221]">
-    <header className="flex flex-wrap items-center gap-3 border-b border-white/8 bg-[#111827] px-5 py-4">
+  return <main className="flex h-full min-h-0 flex-col overflow-y-auto bg-(--surface-main)">
+    <header className="flex flex-wrap items-center gap-3 border-b border-white/8 bg-(--surface-panel) px-5 py-4">
       <button onClick={onBack} aria-label="Back to conversations" className="rounded-lg p-2 text-slate-400 hover:bg-white/5"><ArrowLeft size={19} /></button>
       <h1 className="text-lg font-semibold tracking-tight text-white">Fleet settings</h1>
       <div role="tablist" aria-label="Settings sections" className="ml-auto flex gap-1 rounded-xl bg-white/5 p-1">

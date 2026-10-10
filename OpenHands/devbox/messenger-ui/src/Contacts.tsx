@@ -22,7 +22,7 @@ export function Contacts({ contacts, selected, onSelect, alerts, onSettings, onT
         </span>
       </button>;
   };
-  return <nav aria-label="Agents" className="flex min-h-0 flex-col border-r border-white/8 bg-[#101626] px-2 py-5 max-sm:px-1.5">
+  return <nav aria-label="Agents" className="flex min-h-0 flex-col border-r border-white/8 bg-(--surface-band) px-2 py-5 max-sm:px-1.5">
     <div className="mb-5 flex items-center gap-3 px-3 max-lg:justify-center max-lg:px-0">
       <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-violet-400/15 text-xl text-violet-200 ring-1 ring-violet-300/20">✦</div>
       <div className="min-w-0 max-lg:hidden"><div className="truncate text-sm font-semibold tracking-tight text-white">Fleet Messenger</div><div className="text-[11px] text-slate-500">AGENT WORKSPACE</div></div>
