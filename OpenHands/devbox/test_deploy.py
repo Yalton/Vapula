@@ -37,7 +37,15 @@ FAKE_SSH = textwrap.dedent("""\
     if "is-enabled" in command and "agent-fleet-scan.timer" in command:
         print(os.environ.get("FAKE_TIMER", "enabled active"))
         sys.exit(0)
-    if "is-active" in command:
+    if "beads-dolt.service" in command and "FAKE_BEADS_HOME" in os.environ:
+        # The beads install runs as real shell against fake sudo/systemctl, so
+        # which running units it restarts is the script's own decision.
+        import subprocess
+        command = (command.replace("/tmp/fleet-deploy.ABCDEFGHIJ", os.environ["FAKE_SRC"])
+                   .replace("/usr/local/bin/dolt", "/bin/sh"))
+        env = {**os.environ, "HOME": os.environ["FAKE_BEADS_HOME"]}
+        sys.exit(subprocess.run(["bash", "-c", command], env=env).returncode)
+    if command.startswith("systemctl --user is-active"):
         sys.exit(0 if os.environ["FAKE_ACTIVE"] == "yes" else 3)
     if "| sha256sum" in command:
         seen = state / "fingerprints"
@@ -78,11 +86,14 @@ FAKE_SYSTEMCTL = textwrap.dedent("""\
     #!/bin/sh
     echo "EXEC systemctl $*" >> "$FAKE_STATE/log"
     case "$*" in
+      *is-active*beads-*) for unit; do :; done
+        case " $FAKE_BEADS_ACTIVE " in *" $unit "*) exit 0 ;; esac; exit 3 ;;
       *is-active*) [ "$FAKE_SCANNING" = yes ] && exit 0; exit 3 ;;
       *restart*) exit "${FAKE_RESTART_RC:-0}" ;;
     esac
 """)
 FAKE_NPM = "#!/bin/sh\nmkdir -p dist\n"
+FAKE_SUDO = "#!/bin/sh\necho \"sudo $*\" >> \"$FAKE_STATE/log\"\n"
 FAKE_SCP = "#!/bin/sh\necho \"scp $*\" >> \"$FAKE_STATE/log\"\n"
 
 
@@ -103,7 +114,7 @@ class DeployTests(unittest.TestCase):
     def deploy(self, *, active="yes", before="a", after="b", workers="", direct="", icc="false",
                ok=True, script=None, timer="enabled active", docker_fails=False, scanning="no",
                restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)", eyesol8_rev=None,
-               pin_fails=False):
+               pin_fails=False, beads=None):
         with tempfile.TemporaryDirectory() as tmp:
             eyesol8_url, rev = eyesol8_repo(Path(tmp))
             bin_dir = Path(tmp) / "bin"
@@ -112,6 +123,20 @@ class DeployTests(unittest.TestCase):
                                ("docker", FAKE_DOCKER), ("systemctl", FAKE_SYSTEMCTL)):
                 (bin_dir / name).write_text(body)
                 (bin_dir / name).chmod(0o755)
+            beads_env = {}
+            if beads is not None:
+                # {unit: (running, installed copy matches this checkout)}
+                home = Path(tmp) / "home"
+                units = home / ".config/systemd/user"
+                for d in (units, home / ".local/bin", home / "beads-server", Path(tmp) / "sbin"):
+                    d.mkdir(parents=True)
+                for unit, (_, same) in beads.items():
+                    (units / unit).write_text((SRC / unit).read_text() if same else "old\n")
+                (Path(tmp) / "sbin" / "sudo").write_text(FAKE_SUDO)
+                (Path(tmp) / "sbin" / "sudo").chmod(0o755)
+                beads_env = {"FAKE_BEADS_HOME": str(home),
+                             "FAKE_BEADS_ACTIVE": " ".join(u for u, (up, _) in beads.items() if up),
+                             "PATH": f"{bin_dir}:{Path(tmp) / 'sbin'}:{os.environ['PATH']}"}
             env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_STATE": tmp,
                    "FAKE_SRC": str(SRC), "FAKE_ACTIVE": active, "FAKE_BEFORE": before,
                    "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_DIRECT": direct,
@@ -119,7 +144,8 @@ class DeployTests(unittest.TestCase):
                    "FAKE_DOCKER_FAIL": "1" if docker_fails else "", "FAKE_SCANNING": scanning,
                    "FAKE_RESTART_RC": str(restart_rc), "FAKE_BD_VERSION": bd_version,
                    "FAKE_PIN_FAIL": "yes" if pin_fails else "no",
-                   "FLEET_EYESOL8_REPO": eyesol8_url, "FLEET_EYESOL8_REV": eyesol8_rev or rev}
+                   "FLEET_EYESOL8_REPO": eyesol8_url, "FLEET_EYESOL8_REV": eyesol8_rev or rev,
+                   **beads_env}
             result = subprocess.run(["bash", str(script or SRC / "deploy.sh")], env=env, text=True,
                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
             log_path = Path(tmp) / "log"
@@ -161,6 +187,28 @@ class DeployTests(unittest.TestCase):
         line = log[self.index(log, "enable --now beads-dolt.service")]
         self.assertLess(line.index("if [ -d $HOME/beads-server ]"),
                         line.index("enable --now beads-dolt.service beads-backup.timer"))
+
+    def test_a_redeploy_restarts_only_running_beads_units_it_changed(self):
+        cases = {"unchanged": ({"beads-dolt.service": (True, True), "beads-backup.timer": (True, True)}, []),
+                 "server changed": ({"beads-dolt.service": (True, False),
+                                     "beads-backup.timer": (True, True)}, ["beads-dolt.service"]),
+                 "both changed": ({"beads-dolt.service": (True, False), "beads-backup.timer": (True, False)},
+                                  ["beads-dolt.service", "beads-backup.timer"]),
+                 "first start": ({"beads-dolt.service": (False, False),
+                                  "beads-backup.timer": (False, False)}, [])}
+        for name, (beads, restarted) in cases.items():
+            with self.subTest(name):
+                result, log = self.deploy(beads=beads)
+                calls = [line for line in log if line.startswith("EXEC systemctl") and "beads-" in line]
+                enable = calls.index("EXEC systemctl --user enable --now beads-dolt.service beads-backup.timer")
+                restarts = [line for line in calls if " restart " in line]
+                self.assertEqual(restarts, [f"EXEC systemctl --user restart {' '.join(restarted)}"]
+                                 if restarted else [])
+                if restarts:
+                    self.assertGreater(calls.index(restarts[0]), enable)
+                    self.assertLess(self.index(log, "EXEC systemctl --user daemon-reload"),
+                                    self.index(log, restarts[0]))
+                self.assertIn("beads-server: enabled", result.stdout)
 
     def test_the_beads_unit_listens_on_the_lan_only_after_the_firewall(self):
         values = self.unit_values("beads-dolt.service")

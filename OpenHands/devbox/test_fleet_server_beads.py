@@ -402,7 +402,10 @@ class _RealServerCase(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         root = self.root = Path(self.temp.name)
-        env = self.env = {**os.environ, "DOLT_ROOT_PATH": str(root / "dolt-home")}
+        # Every dolt command otherwise spawns a detached `dolt send-metrics`
+        # that rewrites dolt-home after the test, racing the rmtree (vap-kig).
+        env = self.env = {**os.environ, "DOLT_ROOT_PATH": str(root / "dolt-home"),
+                          "DOLT_DISABLE_EVENT_FLUSH": "1"}
         for key, value in (("user.name", "test"), ("user.email", "test@example.invalid")):
             subprocess.run(["dolt", "config", "--global", "--add", key, value], env=env,
                            check=True, capture_output=True)
