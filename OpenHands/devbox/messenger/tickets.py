@@ -21,9 +21,13 @@ def sync(store):
         if not isinstance(entry, dict) or any(not entry.get(k) for k in REQUIRED):
             continue
         thread_id = f"t-{entry['container']}"
+        title = entry.get("title") or ""
+        if entry.get("issue") is None and entry.get("source_bead"):
+            # A repo bead run has no issue number; its bead id labels it instead.
+            title = f"{entry['source_bead']} {title}".strip()
         try:
             store.upsert_ticket(thread_id, contact_tier=entry["tier"], repo=entry["repo"],
-                                title=entry.get("title") or "", issue=entry.get("issue"),
+                                title=title, issue=entry.get("issue"),
                                 container=entry["container"], started_at=entry["started_at"],
                                 stopped_at=entry.get("stopped_at"))
         except Exception as exc:  # noqa: BLE001 - one bad entry must not hide the rest

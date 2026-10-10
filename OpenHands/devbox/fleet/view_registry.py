@@ -64,13 +64,13 @@ def _update():
 
 
 def record(worker, *, tier: str, broker_token: str, repo: str, issue, title: str,
-           bead: str, attempt: str) -> None:
+           bead: str, attempt: str, source_bead: str = "") -> None:
     with _update() as entries:
         entries[worker.container] = {
             "container": worker.container, "endpoint": worker.endpoint, "key": worker.key,
             "conversation": worker.conversation, "runtime": worker.runtime,
             "tier": tier, "broker_token": broker_token,
-            "repo": repo, "issue": issue, "title": title, "bead": bead, "attempt": attempt,
+            "repo": repo, "issue": issue, "title": title, "bead": bead, "source_bead": source_bead, "attempt": attempt,
             "started_at": now(), "stopped_at": None, "broker_usage": None,
         }
 

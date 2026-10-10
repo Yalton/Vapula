@@ -197,6 +197,36 @@ class DiscoveryIntakeTests(unittest.TestCase):
                                  for call in gitea.call_args_list))
 
 
+    def test_bead_run_discovery_becomes_a_child_bead_not_an_issue(self):
+        row = {"title": "Fix latent collision bug", "body": "Found while testing", "tier": "local"}
+        ref = "fleet-discovery:" + __import__("hashlib").sha256(
+            json.dumps(row, sort_keys=True).encode()).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / scan.DISCOVERIES_FILE
+            path.write_text(json.dumps([row, row]))
+            with patch.object(scan, "gitea") as gitea, \
+                    patch.object(scan.server_beads, "file_child", side_effect=["vap-1.1", None]) as child:
+                self.assertEqual(scan.ingest_discoveries(tmp, "acme/game", "token", source=("vap", "vap-1")),
+                                 ["vap-1.1"])
+            self.assertFalse(path.exists())
+        gitea.assert_not_called()
+        child.assert_called_with("vap", "vap-1", "Fix latent collision bug", "Found while testing",
+                                 labels=["tier:local"], ref=ref)
+
+    def test_bead_run_discovery_is_kept_when_the_server_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / scan.DISCOVERIES_FILE
+            path.write_text(json.dumps([{"title": "Fix it"}]))
+            with patch.object(scan.server_beads, "file_child", side_effect=scan.server_beads.Unreachable("down")), \
+                    self.assertRaises(scan.server_beads.Unreachable):
+                scan.ingest_discoveries(tmp, "acme/game", "token", source=("vap", "vap-1"))
+            self.assertTrue(path.exists())
+
+    def test_bead_worker_prompt_says_discoveries_become_beads(self):
+        self.assertIn("child bead", scan.BEAD_WORKER_PROMPT)
+        self.assertNotIn("remote issue", scan.BEAD_WORKER_PROMPT)
+
+
 class FailingBotPrsTests(unittest.TestCase):
     def test_only_bot_prs_with_branch_only_failure_are_eligible(self):
         responses = {
@@ -255,6 +285,14 @@ class CiFixPromptTests(unittest.TestCase):
         self.assertIn("ci / unit", prompt)
         self.assertIn("https://ci/log", prompt)
         self.assertNotIn("provider", start.call_args.kwargs)  # local-coder runs the local model
+
+    def test_ci_fix_prompt_names_the_work(self):
+        with patch.object(scan, "prepare_worker_workspace", return_value=(Path("/w"), "base")), \
+                worker_start(return_value=worker("conversation-1")) as start:
+            scan.spawn_ci_fix("acme/widget", pull(7), {"statuses": []}, "bot", "token", False,
+                              work="bead vap-1")
+        self.assertIn("Work: bead vap-1", start.call_args.args[1])
+        self.assertNotIn("None", start.call_args.args[1])
 
     def test_ci_workspace_starts_at_the_failing_pr_head_sha(self):
         pr = pull(7, head_sha="pr-head-sha")
@@ -400,7 +438,7 @@ class DispatchTests(unittest.TestCase):
                 patch.object(scan, "spawn", return_value=(worker("conv-1"), "/w", "base")) as spawn:
             scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
         self.assertEqual(spawn.call_args.kwargs["view"], {
-            "repo": "o/r", "issue": 1, "title": "Storage", "bead": "fleet-1", "attempt": "normal"})
+            "repo": "o/r", "issue": 1, "title": "Storage", "bead": "fleet-1", "source_bead": "", "attempt": "normal"})
 
     def test_dry_run_inspects_without_claiming(self):
         """A dry run must not mutate the queue. Claiming first and checking the
@@ -2767,7 +2805,7 @@ class BrokerWiringTests(unittest.TestCase):
                 patch.object(scan.beads, "set_metadata"):
             scan.repair_retained_candidate(bead, "token")
         self.assertEqual(start.call_args.kwargs["view"], {
-            "repo": "o/r", "issue": 9, "title": "Storage", "bead": "fleet-repair", "attempt": "repair"})
+            "repo": "o/r", "issue": 9, "title": "Storage", "bead": "fleet-repair", "source_bead": "", "attempt": "repair"})
 
 
 class BrokerRefusalTests(unittest.TestCase):
@@ -3653,6 +3691,22 @@ class BeadWorkerTests(unittest.TestCase):
         self.assertIn(call("fleet-9", learned=json.dumps(["bd lives in ~/.local/bin"])),
                       set_metadata.call_args_list)
 
+    def test_finalize_files_a_bead_run_discovery_against_its_source_bead(self):
+        bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace="/projects/c",
+                      candidate_branch="bead/vap-1", starting_sha="base", **worker_metadata())
+        with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                patch.object(scan.server_beads, "held", return_value=True), \
+                patch.object(scan, "stop_and_revoke"), \
+                patch.object(scan.isolation, "reclaim_candidate"), \
+                patch.object(scan, "ingest_discoveries", return_value=["vap-1.1"]) as ingest, \
+                patch.object(scan.bead_work, "read_learned", return_value=[]), \
+                patch.object(scan.recovery, "import_candidate", return_value=None), \
+                patch.object(scan, "queue_retained_repair"), \
+                patch("builtins.print") as printed:
+            scan.finalize_terminal_candidate(bead, "token")
+        ingest.assert_called_once_with("/projects/c", "o/r", "token", source=("vap", "vap-1"))
+        self.assertIn("o/r vap-1: filed 1 discovered bead(s)", str(printed.call_args_list))
+
     def test_lost_claim_fences_candidate_before_worker_import(self):
         bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace="/projects/c",
                       candidate_branch="bead/vap-1", starting_sha="base", **worker_metadata())
@@ -3921,6 +3975,21 @@ class BeadPullTests(unittest.TestCase):
                 patch.object(scan, "spawn_ci_fix", return_value=None) as fix, patch("builtins.print"):
             scan.remediate_ci_failures(["o/r"], "bot", "token", True, 1, {})
         fix.assert_called_once()
+        self.assertEqual(fix.call_args.kwargs["work"], "bead vap-1")
+
+    def test_a_bead_ci_repair_view_names_the_source_bead(self):
+        index = {"bead-o/r#vap-1": mirror(phase="ci-failed")}
+        status = {"statuses": [{"status": "failure", "context": "ci"}]}
+        with patch.object(scan.beads, "index_by_external_ref", return_value=index), \
+                patch.object(scan, "failing_bot_prs", return_value=[(self.bead_pull(), status)]), \
+                patch.object(scan, "ci_fix_attempts", return_value=0), \
+                patch.object(scan, "provider_usage", return_value={}), \
+                patch.object(scan, "spawn_ci_fix", side_effect=RuntimeError("stop")) as fix, \
+                patch("builtins.print"):
+            scan.remediate_ci_failures(["o/r"], "bot", "token", False, 1, {})
+        view = fix.call_args.kwargs["view"]
+        self.assertIsNone(view["issue"])
+        self.assertEqual(view["source_bead"], "vap-1")
 
 
 class BeadStatusTests(unittest.TestCase):

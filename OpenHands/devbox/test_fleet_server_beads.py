@@ -28,7 +28,7 @@ class FakeBd:
     """
 
     VERBS = ("init", "config", "count", "ready", "show", "note", "close", "unclaim", "label",
-             "remember", "memories", "update", "heartbeat")
+             "remember", "memories", "update", "heartbeat", "list", "create")
 
     def __init__(self, answers=None, fail=(), existing=False, bare=False):
         self.calls, self.answers, self.fail = [], answers or {}, set(fail)
@@ -285,6 +285,26 @@ class CommandTests(ServerBeadsTestCase):
         server_beads.remember("vap", "fleet-vap-1-1", "-starts with a dash")
         self.assertEqual(fake.calls[-1][0][-5:],
                          ["remember", "--key", "fleet-vap-1-1", "--", "-starts with a dash"])
+
+    def test_file_child_creates_one_child_per_external_ref(self):
+        fake = self.bd(answers={"list": "[]", "create": "vap-1.1\n"})
+        self.assertEqual(server_beads.file_child("vap", "vap-1", "-odd title", "", labels=["tier:local"],
+                                                 ref="fleet-discovery:ab"), "vap-1.1")
+        lookup = fake.commands("list")[-1]
+        self.assertEqual(lookup[lookup.index("list"):],
+                         ["list", "--all", "--external-ref", "fleet-discovery:ab", "--limit", "1", "--json"])
+        command, kwargs = fake.calls[-1]
+        self.assertEqual(command[command.index("--actor") + 1], "fleet")
+        self.assertEqual(command[command.index("create"):], [
+            "create", "--title", "-odd title", "--parent", "vap-1", "--no-inherit-labels",
+            "--labels", "tier:local", "--external-ref", "fleet-discovery:ab",
+            "--stdin", "--allow-empty-description", "--silent"])
+        self.assertEqual(kwargs["input"], "")
+
+    def test_file_child_skips_a_ref_already_filed(self):
+        fake = self.bd(answers={"list": json.dumps([{"id": "vap-1.1"}])})
+        self.assertIsNone(server_beads.file_child("vap", "vap-1", "t", "b", labels=[], ref="r"))
+        self.assertEqual(fake.commands("create"), [])
 
     def test_release_hands_back_only_a_fleet_claim(self):
         fake = self.bd()
