@@ -229,8 +229,10 @@ def gitea(path, token, method="GET", payload=None):
     return _request(f"{GITEA}/api/v1{path}", token, method, payload)
 
 
-def ingest_discoveries(workspace, repo, token):
-    """Create labeled Gitea issues from a worker's credential-free JSON file."""
+def ingest_discoveries(workspace, repo, token, source=None):
+    """File a worker's credential-free JSON file as labeled Gitea issues, or,
+    for a run of a repo bead (*source* is (database, bead id)), as child beads
+    of that bead on the beads server."""
     path = Path(workspace) / DISCOVERIES_FILE
     if path.is_symlink():
         # The worker owns this path; following it would let the controller
@@ -261,6 +263,16 @@ def ingest_discoveries(workspace, repo, token):
             # attempts, so the issue would be parked and block the review PR.
             tier = "local"
         normalized.append({"title": title, "body": body.strip(), "tier": tier})
+    if source:
+        created = []
+        for row in normalized:
+            ref = "fleet-discovery:" + hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+            child = server_beads.file_child(*source, row["title"], row["body"],
+                                            labels=[f"tier:{row['tier']}"], ref=ref)
+            if child:
+                created.append(child)
+        path.unlink()
+        return created
     labels = {label.get("name"): label.get("id") for label in (gitea(f"/repos/{repo}/labels?limit=100", token) or [])}
     existing = []
     # A controller retry after an ambiguous issue POST is safe only if it sees
@@ -832,7 +844,7 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
                 verify_command=settings["verify_command"]),
                     resolved, settings, on_worker=names.append, on_launch=preparing,
                     view={"repo": repo, "issue": issue, "title": metadata.get("issue_title", ""),
-                          "bead": bead["id"], "attempt": "merge-conflict"})
+                          "bead": bead["id"], "source_bead": source_bead_id(metadata), "attempt": "merge-conflict"})
             except Exception as exc:  # noqa: BLE001 - preparing phase fences ambiguous launch
                 print(f"  {work_name(metadata)}: conflict launch deferred ({one_line(exc, token)})",
                       file=sys.stderr)
@@ -1588,7 +1600,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                 on_worker=lambda name, bead_id=bead["id"]: beads.set_metadata(
                     bead_id, worker_container=name),
                 view={"repo": repo, "issue": number, "title": issue.get("title", ""),
-                      "bead": bead["id"], "attempt": "normal"})
+                      "bead": bead["id"], "source_bead": source_bead_id(metadata), "attempt": "normal"})
         except ScanTimeout:
             raise
         except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
@@ -2025,6 +2037,11 @@ def work_label(metadata):
     """How a prompt names the work: "issue #4" or "bead vap-1"."""
     source = bead_source(metadata)
     return f"bead {source[1]}" if source else f"issue #{metadata.get('issue')}"
+
+
+def source_bead_id(metadata):
+    """The repo bead a queue entry mirrors, for Messenger; "" for an issue."""
+    return (bead_source(metadata) or ("", ""))[1]
 
 
 def work_branch(number, bead_id):
@@ -2670,9 +2687,10 @@ def finalize_terminal_candidate(bead, token):
     stop_and_revoke(bead, worker)
     isolation.reclaim_candidate(workspace)
     try:
-        discovered = ingest_discoveries(workspace, metadata["repo"], token)
+        discovered = ingest_discoveries(workspace, metadata["repo"], token, source=bead_source(metadata))
         if discovered:
-            print(f" {work_name(metadata)}: filed {len(discovered)} discovered issue(s)")
+            print(f" {work_name(metadata)}: filed {len(discovered)} discovered "
+                  f"{'bead' if bead_source(metadata) else 'issue'}(s)")
         if bead_source(metadata):
             # Read and removed before import, so it is never committed.
             learned = bead_work.read_learned(workspace)
@@ -2931,7 +2949,7 @@ Report the result. The controller will verify and publish the existing candidate
                                 on_worker=names.append,
                                 view={"repo": metadata["repo"], "issue": metadata.get("issue"),
                                       "title": metadata.get("issue_title", ""),
-                                      "bead": bead["id"], "attempt": "repair"})
+                                      "bead": bead["id"], "source_bead": source_bead_id(metadata), "attempt": "repair"})
     except Exception as exc:  # noqa: BLE001 - one repair must not abort the scan
         if launched:
             # The worker may have been half-started: leave PREPARING for the
@@ -2989,6 +3007,7 @@ CI_FIX_PROMPT = """A controller-prepared pull request workspace is failing CI. F
 
 Repository: {repo}
 Pull request: #{number}
+Work: {work}
 Branch: {branch}
 Failing checks: {checks}
 Job logs: {urls}
@@ -3052,13 +3071,14 @@ help the next agent (a test command, a layout rule, a pitfall), write them one
 per line, each under 300 characters, to `{workdir}/.fleet-learned.txt`. They are
 kept only if your change merges. Do not write anything else there.
 """
-BEAD_WORKER_PROMPT = WORKER_PROMPT.replace("Work issue #{number}", "Work bead {number}", 1) + LEARNED_STEP
+BEAD_WORKER_PROMPT = WORKER_PROMPT.replace("Work issue #{number}", "Work bead {number}", 1).replace(
+    "The controller creates the remote issue.", "The controller files it as a child bead.", 1) + LEARNED_STEP
 assert BEAD_WORKER_PROMPT.startswith("Work bead {number}")
 assert bead_work.LEARNED_FILE in LEARNED_STEP
 
 
 def spawn_ci_fix(repo, pr, status, bot, token, dry_run, *, tier="local", attempt=0,
-                 used=None, on_launch=None, on_worker=None, view=None):
+                 used=None, on_launch=None, on_worker=None, view=None, work=None):
     number = pr["number"]
     branch = (pr.get("head") or {}).get("ref", "")
     base = (pr.get("base") or {}).get("ref", "master")
@@ -3082,7 +3102,7 @@ def spawn_ci_fix(repo, pr, status, bot, token, dry_run, *, tier="local", attempt
 
     prompt = CI_FIX_PROMPT.format(
         gitea=GITEA, host=GITEA.split("//", 1)[1], repo=repo, number=number,
-        branch=branch, base=base, checks=checks, urls=urls, workdir=ISOLATED_WORKDIR,
+        work=work or f"pull request #{number}", branch=branch, base=base, checks=checks, urls=urls, workdir=ISOLATED_WORKDIR,
         bot=bot, marker=CI_MARKER,
     )
     settings = project_settings(repo, token)
@@ -3260,11 +3280,12 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
             try:
                 spawned_fix = spawn_ci_fix(repo, pr, status, bot, token, dry_run,
                                            tier=tier, attempt=attempts + 1, used=used,
+                                           work=work_label(metadata),
                                       on_launch=record, on_worker=None if dry_run else name_worker,
                                            view=None if dry_run else {
                                                "repo": repo, "issue": issue_number,
                                                "title": metadata.get("issue_title", ""),
-                                               "bead": bead["id"], "attempt": "ci"})
+                                               "bead": bead["id"], "source_bead": source_bead_id(metadata), "attempt": "ci"})
             except Exception as exc:  # noqa: BLE001 - one PR must not stop the scan
                 if launch_recorded[0]:
                     beads.set_metadata(bead["id"], phase="ci-failed", worker_container="")

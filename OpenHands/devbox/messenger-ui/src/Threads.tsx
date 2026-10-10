@@ -65,7 +65,7 @@ export function Threads({ contact, selected, onSelect, onAuthLost, refreshKey }:
         aria-current={selected?.id === t.id ? "page" : undefined}
         className={`w-full rounded-2xl px-3 py-3 text-left transition ${selected?.id === t.id ? "bg-[#283047] ring-1 ring-violet-300/20" : "hover:bg-white/5"}`}>
         <span className="flex items-start justify-between gap-2">
-          <span className="line-clamp-2 text-sm font-medium leading-5 text-slate-100">{t.kind === "ticket" ? `#${t.issue ?? ""} ${t.title ?? ""}` : t.instruction}</span>
+          <span className="line-clamp-2 text-sm font-medium leading-5 text-slate-100">{t.kind === "ticket" ? `${t.issue != null ? `#${t.issue} ` : ""}${t.title ?? ""}` : t.instruction}</span>
           <span className={`state-pill state-${t.state} shrink-0`}>{stateLabel(t.state)}</span>
         </span>
         <span className="mt-2 flex items-center gap-2 text-xs text-slate-400"><span className="truncate">{t.repo || "New repository"}{t.readonly ? " · ticket" : ""}</span>
