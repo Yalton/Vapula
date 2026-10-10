@@ -108,6 +108,39 @@ class StoreTests(unittest.TestCase):
         store.add_events("d-old", [{"id": "old"}])
         self.assertEqual(store.events("d-old")[0]["series"], 0)
 
+    def test_existing_pieces_gain_state_changed_at_from_their_thread(self):
+        path = Path(self.dir.name) / "old-pieces.db"
+        db = sqlite3.connect(path)
+        db.executescript(SCHEMA_WITHOUT_BEADS)
+        db.executescript("""
+CREATE TABLE pieces (
+  thread_id TEXT NOT NULL, piece_id TEXT NOT NULL, repo TEXT NOT NULL, title TEXT NOT NULL,
+  description TEXT NOT NULL, acceptance TEXT NOT NULL, builder TEXT NOT NULL,
+  depends_on_json TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'pending',
+  branch TEXT NOT NULL DEFAULT '', starting_sha TEXT NOT NULL DEFAULT '', commit_sha TEXT NOT NULL DEFAULT '',
+  checkout TEXT NOT NULL DEFAULT '', pr_number INTEGER, pr_url TEXT NOT NULL DEFAULT '',
+  review_rounds INTEGER NOT NULL DEFAULT 0, rebases INTEGER NOT NULL DEFAULT 0,
+  failures INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', bd_id TEXT NOT NULL DEFAULT '',
+  created_seq INTEGER NOT NULL, PRIMARY KEY (thread_id, piece_id));
+INSERT INTO threads (id, kind, repo, state, created_at, updated_at, version)
+  VALUES ('j-old', 'team', 'o/r', 'running', '2026-10-01T00:00:00+00:00', '2026-10-02T12:00:00+00:00', 1);
+INSERT INTO pieces (thread_id, piece_id, repo, title, description, acceptance, builder, state, created_seq)
+  VALUES ('j-old', 'p1', 'o/r', 'a', 'd', 't', 'local', 'building', 1),
+         ('j-gone', 'p1', 'o/r', 'a', 'd', 't', 'local', 'pending', 1);
+""")
+        db.commit(); db.close()
+        store = Store(path)
+        check = sqlite3.connect(path)
+        self.assertIn("state_changed_at", {row[1] for row in check.execute("PRAGMA table_info(pieces)")})
+        check.close()
+        self.assertEqual([p["state_changed_at"] for p in store.pieces("j-old")], ["2026-10-02T12:00:00+00:00"])
+        self.assertEqual([p["state_changed_at"] for p in store.pieces("j-gone")], [""])  # no thread to read
+        store.update_piece("j-old", "p1", state="review")
+        changed = store.pieces("j-old")[0]["state_changed_at"]
+        self.assertNotEqual(changed, "2026-10-02T12:00:00+00:00")
+        Store(path)  # reopening leaves recorded times alone
+        self.assertEqual(store.pieces("j-old")[0]["state_changed_at"], changed)
+
     def test_plan_keeps_each_beads_tier(self):
         tid = self.store.create_direct("local", "o/r", "x")
         self.store.set_plan(tid, 0, [{"title": "a", "description": "d", "acceptance": "t", "tier": "local-small"},
@@ -418,6 +451,19 @@ class TeamStoreTests(unittest.TestCase):
         self.assertIsNone(self.store.piece(self.tid, "p9"))
         with self.assertRaises(ValueError):
             self.store.update_piece(self.tid, "p1", title="no")
+
+    def test_piece_counts_group_pieces_by_job(self):
+        other = self.store.create_team("o/r", "Other", TEAM, ["o/r"])
+        empty = self.store.create_team("o/r", "Empty", TEAM, ["o/r"])
+        piece = {"repo": "o/r", "title": "t", "description": "d", "acceptance": "a", "builder": "local",
+                 "depends_on": []}
+        self.store.add_pieces(self.tid, [dict(piece, id="p1"), dict(piece, id="p2"), dict(piece, id="p3")])
+        self.store.add_pieces(other, [dict(piece, id="p1")])
+        self.store.update_piece(self.tid, "p1", state="merged")
+        self.store.update_piece(self.tid, "p3", state="merged")
+        self.assertEqual(self.store.piece_counts([self.tid, other, empty]), {self.tid: (3, 2), other: (1, 0)})
+        self.assertEqual(self.store.piece_counts([other]), {other: (1, 0)})
+        self.assertEqual(self.store.piece_counts([]), {})
 
     def test_a_piece_records_when_its_state_last_changed(self):
         with mock.patch.object(store_module, "now", return_value="2026-10-07T10:00:00+00:00"):

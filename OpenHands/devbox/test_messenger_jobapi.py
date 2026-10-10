@@ -359,6 +359,30 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual(self.call("GET", f"/api/v1/jobs/{job['id']}", token=OTHER_TOKEN)[0], 404)
         self.assertNotIn("repos", self.submit()[1])  # a direct job's body is unchanged
 
+    def test_a_racing_team_resend_returns_the_existing_job(self):
+        first, created = self.store.create_team_job("yalt/lab", "x", SAMPLE["team"], ["yalt/lab"],
+                                                    api_client="ancilla", client_ref="t-race")
+        again, created_again = self.store.create_team_job("yalt/lab", "y", SAMPLE["team"], ["yalt/lab"],
+                                                          api_client="ancilla", client_ref="t-race")
+        self.assertEqual((created, again, created_again), (True, first, False))
+        self.team_settings()
+        self.wake.clear()
+        # The resend slips past the early job_for check, as the second of two racing requests can.
+        with patch.object(self.store, "job_for", return_value=None):
+            status, job, _ = self.submit_team(client_ref="t-race")
+        self.assertEqual((status, job["id"]), (200, first))
+        self.assertFalse(self.wake.is_set())
+
+    def test_an_empty_team_is_refused_not_replaced_by_the_default(self):
+        self.team_settings()
+        for chosen in ({}, []):
+            with self.subTest(team=chosen):
+                status, got, _ = self.submit_team(team=chosen)
+                self.assertEqual((status, got.get("field")), (400, "team"))
+        self.assertEqual(self.store.team_threads(), [])
+        status, job, _ = self.submit_team(team=None)
+        self.assertEqual((status, job["team"]), (201, SAMPLE["team"]))
+
     def test_client_can_stop_only_its_own_team_job(self):
         self.team_settings()
         _, job, _ = self.submit_team(epic_mode=True, standing_team_id="docs")
