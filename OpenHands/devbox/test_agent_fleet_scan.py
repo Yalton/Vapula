@@ -284,17 +284,65 @@ class BlockersTests(unittest.TestCase):
 
         def fake_gitea(path, token, method="GET", payload=None):
             seen["path"] = path
-            return [{"number": 1}, {"number": 2}]
+            return [{"number": 1}, {"number": 2, "repository": {"full_name": "o/other"}}]
 
         with patch.object(scan, "gitea", side_effect=fake_gitea):
             result = scan.blockers("o/r", 3, "token")
 
         self.assertEqual(seen["path"], "/repos/o/r/issues/3/dependencies")
-        self.assertEqual(result, [1, 2])
+        self.assertEqual(result, [("o/r", 1), ("o/other", 2)])
 
     def test_no_dependencies_is_an_empty_list(self):
         with patch.object(scan, "gitea", return_value=None):
             self.assertEqual(scan.blockers("o/r", 3, "token"), [])
+
+    def test_sync_links_only_same_repo_blockers(self):
+        """o/b#1 blocked by o/a#1 must not read as o/b#1 blocking itself."""
+        seen = {}
+
+        def fake_sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
+            seen[repo] = blockers_for(1)
+            return {}
+
+        deps = [{"number": 1, "repository": {"full_name": "o/a"}}, {"number": 2}]
+        with patch.object(scan, "open_issues", return_value=[{"number": 1}]), \
+                patch.object(scan, "gitea", return_value=deps), \
+                patch.object(scan, "project_settings", return_value={"tier": "local"}), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.sync, "sync_repo", side_effect=fake_sync_repo):
+            scan.sync_all(["o/b"], "token")
+
+        self.assertEqual(seen, {"o/b": [2]})
+
+
+class IssueHealthTests(unittest.TestCase):
+    def test_cross_repo_stuck_blocker_marks_dependent_blocked(self):
+        tracked = [
+            {"id": "a-1", "status": "open", "labels": [scan.STUCK_LABEL],
+             "metadata": {"repo": "o/a", "issue": 1}},
+            {"id": "b-1", "status": "open", "labels": [], "metadata": {"repo": "o/b", "issue": 1}},
+        ]
+        posted = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/labels?limit=100"):
+                return [{"name": "agent-stuck", "id": 10}, {"name": "agent-blocked", "id": 11}]
+            if method == "POST":
+                posted.append((path, payload))
+                return {}
+            if path == "/repos/o/b/issues/1/dependencies":
+                return [{"number": 1, "repository": {"full_name": "o/a"}}]
+            if path.endswith("/dependencies"):
+                return []
+            return {"state": "open", "labels": [{"name": scan.STUCK_LABEL}] if "/o/a/" in path else []}
+
+        with patch.object(scan.beads, "list_all", return_value=tracked), \
+                patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan, "project_stall_notice"), \
+                patch.object(scan, "clear_stall_notice"):
+            scan.project_issue_health(["o/a", "o/b"], "token")
+
+        self.assertIn(("/repos/o/b/issues/1/labels", {"labels": [11]}), posted)
 
 
 class SyncAllTests(unittest.TestCase):

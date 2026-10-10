@@ -1156,7 +1156,7 @@ def sync_all(repos, token):
         ids.update(sync.sync_repo(
             repo,
             open_issues(repo, token),
-            lambda number, r=repo: blockers(r, number, token),
+            lambda number, r=repo: [n for owner, n in blockers(r, number, token) if owner == r],
             existing,
             default_tier=project_settings(repo, token)["tier"],
         ))
@@ -1776,14 +1776,15 @@ def sync_all_safely(repos, token):
 
 
 def blockers(repo, number, token):
-    """Issue numbers blocking *number*, from Gitea's native dependency graph.
+    """(repo, number) pairs blocking *number*, from Gitea's native dependency graph.
 
     Replaces parsing "Depends on #N" out of the issue body: re.search takes only
     the first match, so an issue with two prerequisites silently lost one, and
-    nothing checked for cycles.
+    nothing checked for cycles. A blocker may live in another repository.
     """
     found = gitea(f"/repos/{repo}/issues/{number}/dependencies", token) or []
-    return [dep["number"] for dep in found]
+    return [((dep.get("repository") or {}).get("full_name") or repo, dep["number"])
+            for dep in found]
 
 
 def project_issue_health(repos, token):
@@ -1815,18 +1816,18 @@ def project_issue_health(repos, token):
             if not required:
                 # A dependency is blocked when any tracked upstream issue is
                 # stuck, even through another waiting prerequisite.
-                seen = {number}
+                seen = {(repo, number)}
                 pending = list(blockers(repo, number, token))
                 while pending:
-                    upstream = int(pending.pop())
+                    upstream = pending.pop()
                     if upstream in seen:
                         continue
                     seen.add(upstream)
-                    if (repo, upstream) in stuck:
+                    if upstream in stuck:
                         required.add("agent-blocked")
                         break
-                    if (repo, upstream) in by_issue:
-                        pending.extend(blockers(repo, upstream, token))
+                    if upstream in by_issue:
+                        pending.extend(blockers(*upstream, token))
             for name in HEALTH_LABELS:
                 label_id = label_ids[repo].get(name)
                 if label_id is None:
