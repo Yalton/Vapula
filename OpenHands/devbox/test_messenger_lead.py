@@ -46,6 +46,27 @@ class ReadTests(unittest.TestCase):
                 self.assertIsNone(actions)
                 self.assertTrue(problems)
 
+    def test_ids_with_leading_zeros_are_refused_so_p01_never_shadows_p1(self):
+        for bad in ({"add_pieces": [piece("p01")]}, {"add_pieces": [piece("p2", depends_on=["p01"])]},
+                    {"reassign": {"p01": "forge"}}, {"cancel_pieces": ["p00"], "why": "x"},
+                    {"plan_epics": [{"id": "e01", "title": "T", "description": "D", "acceptance": "A"}]}):
+            with self.subTest(bad=bad):
+                self.write({"actions": [bad]})
+                self.assertIsNone(lead.read_actions(self.ws)[0])
+        self.write({"actions": [{"add_pieces": [piece("p0"), piece("p10", depends_on=["p0"])]}]})
+        self.assertEqual([p["id"] for p in lead.read_actions(self.ws)[0][0]["add_pieces"]], ["p0", "p10"])
+
+    def test_why_is_refused_on_actions_that_would_drop_it(self):
+        for bad in ({"say": "hi", "why": "x"}, {"add_pieces": [piece("p1")], "why": "x"},
+                    {"reassign": {"p1": "forge"}, "why": "x"}, {"final_review": True, "why": "x"}):
+            with self.subTest(bad=bad):
+                self.write({"actions": [bad]})
+                actions, problems = lead.read_actions(self.ws)
+                self.assertIsNone(actions)
+                self.assertIn("why", problems[0])
+        self.write({"actions": [{"ask_repo": "o/kit", "why": "shared code"}, {"cancel_pieces": ["p1"], "why": "x"}]})
+        self.assertEqual([a["why"] for a in lead.read_actions(self.ws)[0]], ["shared code", "x"])
+
 
 class ValidateTests(unittest.TestCase):
     KW = dict(repos=["o/r", "o/kit"], builders=["forge", "clio"], readable=lambda repo: repo.startswith("o/"),

@@ -452,6 +452,17 @@ class TeamStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.update_piece(self.tid, "p1", title="no")
 
+    def test_team_writes_for_a_missing_job_raise_and_leave_nothing(self):
+        piece = {"id": "p1", "repo": "o/r", "title": "t", "description": "d", "acceptance": "a",
+                 "builder": "local", "depends_on": []}
+        for write in (lambda: self.store.add_pieces("j-missing", [piece]),
+                      lambda: self.store.add_review("j-missing", "p1", "piece", 1, "a", "m", "approve", []),
+                      lambda: self.store.record_pull("j-missing", 0, 7, "u", repo="o/r")):
+            with self.subTest(write=write), self.assertRaises(KeyError):
+                write()
+        self.assertEqual((self.store.pieces("j-missing"), self.store.reviews("j-missing"),
+                          self.store.pulls("j-missing")), ([], [], []))
+
     def test_piece_counts_group_pieces_by_job(self):
         other = self.store.create_team("o/r", "Other", TEAM, ["o/r"])
         empty = self.store.create_team("o/r", "Empty", TEAM, ["o/r"])

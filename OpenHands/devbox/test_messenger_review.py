@@ -34,6 +34,21 @@ class VerdictTests(unittest.TestCase):
                 self.assertIsNone(review.read_verdict(self.ws, "final")[0])
         self.assertIsNone(review.read_verdict(self.ws, "piece")[0])
 
+    def test_changes_and_gaps_verdicts_must_say_what(self):
+        for kind, name, data in (("piece", review.PIECE_FILE, {"verdict": "changes"}),
+                                 ("piece", review.PIECE_FILE, {"verdict": "changes", "notes": []}),
+                                 ("final", review.FINAL_FILE, {"verdict": "gaps"}),
+                                 ("final", review.FINAL_FILE, {"verdict": "gaps", "gaps": []})):
+            with self.subTest(data=data):
+                self.put(name, data)
+                result, problem = review.read_verdict(self.ws, kind)
+                self.assertIsNone(result)
+                self.assertIn("at least one", problem)
+        self.put(review.PIECE_FILE, {"verdict": "approve", "notes": []})
+        self.assertEqual(review.read_verdict(self.ws, "piece")[0], {"verdict": "approve", "notes": []})
+        self.put(review.FINAL_FILE, {"verdict": "approve"})
+        self.assertEqual(review.read_verdict(self.ws, "final")[0], {"verdict": "approve", "gaps": []})
+
     def test_final_message_fallback_uses_piece_schema(self):
         valid = '{"verdict":"changes","notes":["fix edge case"]}'
         self.assertEqual(review.read_verdict(self.ws, "piece", valid),

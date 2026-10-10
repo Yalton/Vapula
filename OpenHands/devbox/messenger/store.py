@@ -515,8 +515,10 @@ class Store:
 
     # -- team jobs
     def _bump_thread(self, db, thread_id):
-        db.execute("UPDATE threads SET version = ?, updated_at = ? WHERE id = ?",
-                   (self._bump(db), now(), thread_id))
+        """Raises KeyError for a missing thread, rolling back the caller's writes with it."""
+        if db.execute("UPDATE threads SET version = ?, updated_at = ? WHERE id = ?",
+                      (self._bump(db), now(), thread_id)).rowcount != 1:
+            raise KeyError(thread_id)
 
     def _touch(self, thread_id, assignments, params):
         with closing(self._connect()) as db, db:

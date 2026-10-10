@@ -835,7 +835,11 @@ class TeamRunner:
         else:
             self._stuck(job, p, reason)
 
+    def _forget_conflict(self, job, p):
+        self.e._unmergeable.pop(f"{job['id']}/{p['id']}", None)  # keyed like _awaiting_ci's conflict checks
+
     def _stuck(self, job, p, reason):
+        self._forget_conflict(job, p)
         self._close_open_pull(job, p, f"Fleet Messenger piece {p['id']} of job {job['id']} is stuck: {reason}")
         self.store.update_piece(job["id"], p["id"], state="stuck", note=reason[:1000])
         self._wake(job, f"piece-stuck:{p['id']}")
@@ -1007,6 +1011,7 @@ class TeamRunner:
         self._merged(job, p)
 
     def _merged(self, job, p):
+        self._forget_conflict(job, p)
         self.store.update_piece(job["id"], p["id"], state="merged", note="")
         if p["pr_number"]:
             self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="merged", repo=p["repo"])
@@ -1016,6 +1021,7 @@ class TeamRunner:
     def _cancel_piece(self, job, pid, why):
         """Stop the piece's live workers and close its open pull request."""
         p = self.store.piece(job["id"], pid)
+        self._forget_conflict(job, p)
         self._stop_live(job, lambda attempt: attempt["piece_id"] == pid, why)
         if p["state"] != "merged":
             self._close_open_pull(job, p, f"Cancelled by the team lead: {why}")
@@ -1025,6 +1031,7 @@ class TeamRunner:
         """A finished job holds no fleet slot and leaves no pull request for the scanner to merge."""
         self._stop_live(job, lambda attempt: True, why)
         for p in self.store.pieces(job["id"]):
+            self._forget_conflict(job, p)
             if p["state"] != "merged":
                 self._close_open_pull(job, p, f"Fleet Messenger job {job['id']} finished without this piece.")
             if p["state"] in pieces.ACTIVE:
