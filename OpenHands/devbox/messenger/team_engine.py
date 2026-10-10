@@ -1277,12 +1277,17 @@ class TeamRunner:
                 epic = (next((e for e in self.store.epics(job["id"]) if e["epic_id"] == epic_id), None)
                         if job["epic_mode"] else None)
                 piece_parent = epic["bd_id"] if epic and epic["bd_id"] else parent
-                args = (p["title"], f"{p['description']}\n\nDone when: {p['acceptance']}",
-                        piece_parent, [ids[d] for d in p["depends_on"] if ids.get(d)])
+                args = (p["title"], f"{p['description']}\n\nDone when: {p['acceptance']}", piece_parent, [])
                 bead = (mirror.create_piece(*args, external_ref=f"messenger-{job['id']}-{p['id']}")
                         if job["epic_mode"] else mirror.create_piece(*args))
+                # Record the bead before linking it, so a failed dep add never orphans it.
                 self.store.update_piece(job["id"], p["id"], bd_id=bead or "")
                 ids[p["id"]] = bead
+                try:
+                    mirror.depend(bead, [ids[d] for d in p["depends_on"] if ids.get(d)])
+                except Exception as exc:  # noqa: BLE001 - a missing link must not stop the rest of the batch
+                    print(f"messenger: {job['id']} piece {p['id']} dependency mirror failed: {self.e._clean(exc)}",
+                          file=sys.stderr)
         except Exception as exc:  # noqa: BLE001 - the mirror is a view; the job goes on without it
             self._mirror_failed_until[job["id"]] = self.e.clock() + 60
             print(f"messenger: {job['id']} beads mirror failed: {self.e._clean(exc)}", file=sys.stderr)
