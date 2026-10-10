@@ -369,7 +369,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
       <header className="flex min-h-20 items-center gap-3 border-b border-white/8 bg-[#111827] px-5">
         <button onClick={onBack} aria-label={thread.kind === "team" ? "Back to team jobs" : "Back to conversations"}
           className={`mr-1 rounded-lg p-2 text-slate-400 hover:bg-white/5 ${thread.kind === "team" ? "" : "hidden max-sm:block"}`}><ArrowLeft size={19} /></button>
-        <AgentAvatar contact={agent} size={42} />
+        {/* A team job has no one agent to picture. */}
+        {thread.kind !== "team" && <AgentAvatar contact={agent} size={42} />}
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">{thread.kind === "team"
             // A team job has no one agent; its request names it.
@@ -381,7 +382,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
             {!Number.isNaN(when(thread.created_at)) && <span data-testid="thread-started" title={fullTime(when(thread.created_at))}> · started {clockTime(when(thread.created_at))}</span>}</div>
           {thread.kind === "team" && thread.team && <TeamChips thread={thread} team={thread.team} name={(id) => agentIdentity(contactOf(id)).name} />}
         </div>
-        {thread.kind === "team" && !["merged", "failed", "stopping", "stopped"].includes(thread.state) && <ChangeTeam thread={thread} contacts={contacts} onAuthLost={onAuthLost}
+        {thread.kind === "team" && thread.team && !["merged", "failed", "stopping", "stopped"].includes(thread.state) && <ChangeTeam thread={thread} contacts={contacts} onAuthLost={onAuthLost}
           onSaved={(saved) => setThread((prev) => ({ ...prev, ...saved }))} />}
         {thread.pr_url && <a className="inline-flex items-center gap-1 rounded-xl border border-white/10 px-3 py-2 text-xs text-violet-200 hover:bg-white/5" href={thread.pr_url} target="_blank" rel="noreferrer">PR #{thread.pr_number}<ExternalLink size={13} /></a>}
         {(thread.state === "stalled" || (thread.kind === "direct" && thread.state === "stopped") || thread.state === "needs-you") && <button onClick={retry} disabled={retrying} aria-label="Retry" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{retrying ? "Retrying…" : "Retry"}</span></button>}

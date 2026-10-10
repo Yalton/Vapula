@@ -1,7 +1,7 @@
 import { Dispatch, FormEvent, SetStateAction, useEffect, useRef, useState } from "react";
 import { ArrowRight, Plus, X } from "lucide-react";
 import { ApiError, api, changeTeam, Contact, createRepository, createTeamJob, isAuthLost, resolveRepository, StandingTeam, standingTeams, Team, teamJobs, Thread } from "./api";
-import { FieldMessage, type FieldError } from "./Settings";
+import { FieldMessage, type FieldError } from "./FieldMessage";
 import { defaultTeam, TeamForm } from "./TeamForm";
 import { fullTime, relativeTime, when } from "./time";
 
@@ -130,6 +130,7 @@ function NewTeamJob({ contacts, onCreated, onAuthLost }:
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (repoBusy) return;
+    setError(null);
     setSending(true);
     // A null team (settings still loading) asks the server for the saved default team.
     createTeamJob(instruction, chosen, team, standingTeamId.trim().toLowerCase()).then(({ thread }) => onCreated(thread))
@@ -228,7 +229,8 @@ export function TeamJobs({ contacts, selected, onSelect, onAuthLost }:
   </section>;
 }
 
-/** The job's team and repositories, changed in a dialog; the server's field errors show under their fields. */
+/** The job's team and repositories, changed in a dialog; the server's field errors show under their fields.
+ * Only for a job that has a team: the caller hides it otherwise. */
 export function ChangeTeam({ thread, contacts, onSaved, onAuthLost }:
   { thread: Thread; contacts: Contact[]; onSaved: (t: Thread) => void; onAuthLost: () => void }) {
   const [open, setOpen] = useState(false);
@@ -270,8 +272,7 @@ export function ChangeTeam({ thread, contacts, onSaved, onAuthLost }:
         <button onClick={() => dialogRef.current?.close()} aria-label="Close change team" className="rounded-lg p-2 text-slate-400 hover:bg-white/5 hover:text-white"><X size={18} /></button></div>
       {/* noValidate: the server's limits and messages are the ones that count. */}
       <form onSubmit={submit} noValidate className="space-y-5">
-        {team ? <TeamForm agents={contacts} value={team} onChange={setTeam} error={error} />
-          : <p className="text-xs text-slate-500" role="status">This job has no team to change.</p>}
+        {team && <TeamForm agents={contacts} value={team} onChange={setTeam} error={error} />}
         <RepoChoice chosen={chosen} onChosen={setChosen} onBusyChange={setRepoBusy} error={error} onAuthLost={onAuthLost} />
         {error && !placed && <p className="text-sm text-rose-300" role="alert">{error.message}</p>}
         <button disabled={saving || !team || repoBusy} className="flex h-11 w-full items-center justify-center rounded-xl bg-violet-400 font-semibold text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-50">

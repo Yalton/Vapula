@@ -2,6 +2,7 @@ import { ChangeEvent, useEffect, useRef, useState } from "react";
 import { Archive, ArrowDown, ArrowLeft, ArrowUp, GripVertical, Plus, Trash2, Upload } from "lucide-react";
 import { AgentSettings, ApiError, api, Contact, EngineSettings, FleetLimits, FleetSettings, isAuthLost, LocalProvider, ModelsReply, Team } from "./api";
 import { AgentAvatar } from "./AgentIdentity";
+import { FieldMessage, type FieldError } from "./FieldMessage";
 import { defaultTeam, TeamForm } from "./TeamForm";
 
 // Copied from ENGINES in fleet/settings.py, the source of truth; keep the two in step.
@@ -26,8 +27,6 @@ const AVATAR_SIZE = 256;
 const input = "mt-1 w-full rounded-xl border border-white/10 bg-[#0e1422] px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
 const label = "block text-xs font-medium text-slate-300";
 const button = "inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50";
-
-export type FieldError = { field: string; message: string };
 
 const engineKey = (engine: EngineSettings) => `${engine.runtime}/${engine.provider}`;
 
@@ -125,11 +124,6 @@ function ModelField({ id, title, textLabel, value, listing, error, onChange }: {
     {listing?.error && <p id={`${id}-error`} className="mt-1 text-xs text-amber-300">{listing.error}</p>}
     {error}
   </div>;
-}
-
-export function FieldMessage({ error, field, name }: { error: FieldError | null; field: string; name: string }) {
-  if (!error || error.field !== field) return null;
-  return <p className="mt-1 text-xs text-rose-300" role="alert" data-testid={`error-${name}`}>{error.message}</p>;
 }
 
 export function Settings({ contacts, onBack, onSaved, onAuthLost }:
