@@ -137,6 +137,34 @@ In order:
 Merge detection reuses the scanner's existing PR tracking (`fleet/merge.py`); a
 bead-sourced run records its bead id and database alongside the PR.
 
+### Blockers in another database
+
+A bd dependency cannot cross databases, so a bead names foreign blockers in
+metadata, each as `<database>/<bead-id>` (the server database, which need not
+match the id prefix):
+
+```bash
+bd update vap-5 --set-metadata fleet_blocked_by=wel/wel-3,cat/cat-9
+```
+
+- When the scanner claims a bead whose blockers are not all closed, it parks
+  it: a note naming the open blockers, the label `fleet:waiting`, and the
+  claim handed back. `fleet:waiting` is excluded from the ready query, so a
+  parked bead never starves the rest of its repo.
+- Every intake starts with a wake pass: a `fleet:waiting` bead whose blockers
+  have all closed loses the label and is claimable in the same scan.
+- Only databases some project enrolls are queried. A blocker anywhere else,
+  or one that does not exist, counts as open; the bead stays parked and its
+  note says so.
+- A malformed `fleet_blocked_by`, or a cycle of beads waiting on each other,
+  gets the `human` label and a note instead. Fix the metadata or break the
+  cycle, then remove `human`.
+- To unpark by hand, clear the blockers and drop the label:
+  `bd update <id> --set-metadata fleet_blocked_by= --remove-label fleet:waiting`.
+  Removing only the label gets the bead parked again on its next claim.
+- A blocker reopened after its dependent was woken does not stop work already
+  running, as with native bd blocking.
+
 ### Coexistence with run-beads
 
 `run-beads` on any machine claims through the same server, so a bead is never

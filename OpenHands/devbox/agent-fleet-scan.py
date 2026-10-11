@@ -1742,12 +1742,112 @@ def queue_repo_bead(repo, database, claimed, tier, index):
     return existing["id"]
 
 
+def blocker_names(blockers):
+    return ", ".join(f"{database}/{bead_id}" for database, bead_id in blockers)
+
+
+def blocker_cycle(database, bead_id, databases):
+    """The fleet_blocked_by path from *bead_id* back to itself, or None.
+
+    Only unclosed beads in enrolled databases are followed: a closed blocker
+    blocks nothing and an unenrolled one is never queried.
+    """
+    start, parents, frontier = (database, bead_id), {}, [(database, bead_id)]
+    while frontier:
+        node = frontier.pop()
+        row = server_beads.show(*node) or {}
+        if row.get("status") == "closed" and node != start:
+            continue
+        try:
+            nexts = server_beads.parse_blockers(row.get("metadata"))
+        except ValueError:
+            continue
+        for following in nexts:
+            if following == start:
+                path, step = [start], node
+                while step != start:
+                    path.insert(1, step)
+                    step = parents[step]
+                return path + [start]
+            if following[0] in databases and following not in parents:
+                parents[following] = node
+                frontier.append(following)
+    return None
+
+
+def wake_waiting_beads(databases):
+    """Drop fleet:waiting from every parked bead whose blockers all closed,
+    so it is claimable this same scan. A cycle or a malformed blocker list
+    goes to a human instead. A server error skips that database."""
+    for database in sorted(databases):
+        try:
+            for row in server_beads.waiting(database):
+                if server_beads.HUMAN_LABEL in (row.get("labels") or []):
+                    continue
+                try:
+                    blockers = server_beads.parse_blockers(row.get("metadata"))
+                except ValueError as exc:
+                    server_beads.note(database, row["id"], f"Fleet cannot read this bead's blockers: {exc}.")
+                    server_beads.add_labels(database, row["id"], [server_beads.HUMAN_LABEL])
+                    print(f"  {database} {row['id']}: unreadable {server_beads.BLOCKED_BY_KEY}; "
+                          "handed to a human")
+                    continue
+                cycle = blocker_cycle(database, row["id"], databases)
+                if cycle:
+                    server_beads.note(database, row["id"], "Fleet found a cross-database blocker cycle: "
+                                      f"{' -> '.join(f'{d}/{b}' for d, b in cycle)}. Break it, then "
+                                      f"remove the {server_beads.HUMAN_LABEL} label.")
+                    server_beads.add_labels(database, row["id"], [server_beads.HUMAN_LABEL])
+                    print(f"  {database} {row['id']}: blocker cycle; handed to a human")
+                elif not server_beads.open_blockers(blockers, databases):
+                    server_beads.wake(database, row["id"])
+                    print(f"  {database} {row['id']}: blockers closed; no longer waiting")
+        except Exception as exc:  # noqa: BLE001 - next database, next scan
+            print(f"  {database}: wake pass skipped ({exc})", file=sys.stderr)
+
+
+def park_if_blocked(repo, database, claimed, databases):
+    """Hand *claimed* back when its fleet_blocked_by names an open blocker
+    (parked fleet:waiting) or cannot be read (labelled for a human); True
+    when it was handed back."""
+    if not (claimed.get("metadata") or {}).get(server_beads.BLOCKED_BY_KEY):
+        return False
+    bead_id = claimed["id"]
+    try:
+        blockers = server_beads.parse_blockers(claimed["metadata"])
+    except ValueError as exc:
+        server_beads.note(database, bead_id, f"Fleet cannot read this bead's blockers: {exc}. Fix "
+                          f"{server_beads.BLOCKED_BY_KEY}, then remove the {server_beads.HUMAN_LABEL} label.")
+        server_beads.add_labels(database, bead_id, [server_beads.HUMAN_LABEL])
+        if not server_beads.release(database, bead_id, "unreadable blockers"):
+            print(f"  {repo} {bead_id}: handing the claim back failed, it stays claimed by fleet",
+                  file=sys.stderr)
+        print(f"  {repo} {bead_id}: unreadable {server_beads.BLOCKED_BY_KEY}; handed to a human")
+        return True
+    pending = server_beads.open_blockers(blockers, databases)
+    if not pending:
+        return False
+    text = f"Fleet parked this bead: waiting on {blocker_names(pending)}."
+    unenrolled = [blocker for blocker in pending if blocker[0] not in databases]
+    if unenrolled:
+        text += (f" {blocker_names(unenrolled)} is in a database not enrolled in any project, "
+                 "so the fleet never checks it; enroll it or remove the blocker.")
+    if server_beads.park(database, bead_id, text):
+        print(f"  {repo} {bead_id}: waiting on {blocker_names(pending)}; claim handed back")
+    else:
+        print(f"  {repo} {bead_id}: parked, but handing the claim back failed; it stays claimed "
+              "by fleet", file=sys.stderr)
+    return True
+
+
 def intake_repo_beads(repos, token, budget, used):
     """Claim ready repo beads from the shared server into the fleet queue.
 
     Runs after Gitea dispatch, so issues keep priority, and claims one bead at
     a time within what is left of the spawn budget. A bead whose tier has no
-    capacity is handed straight back rather than held with nothing working it.
+    capacity is handed straight back rather than held with nothing working it,
+    and so is one parked behind an open fleet_blocked_by blocker in another
+    database; parked beads whose blockers all closed are woken first.
     """
     if budget <= 0:
         return 0
@@ -1767,6 +1867,8 @@ def intake_repo_beads(repos, token, budget, used):
         print(f"beads server {server_beads.HOST}:{server_beads.PORT} unreachable; "
               "bead intake skipped this scan")
         return 0
+    databases = {database for _, database, _ in enrolled}
+    wake_waiting_beads(databases)
     missing = set(tiers_without_agent())
     blocked = set(usage.unavailable_tiers(used)) | missing
     index = beads.index_by_external_ref()
@@ -1783,6 +1885,16 @@ def intake_repo_beads(repos, token, budget, used):
                 print(f"  {repo}: bead claim failed ({one_line(exc, token)})", file=sys.stderr)
                 break
             if not claimed:
+                break
+            try:
+                if park_if_blocked(repo, database, claimed, databases):
+                    continue
+            except Exception as exc:  # noqa: BLE001 - hand the claim back, then stop
+                print(f"  {repo} {claimed['id']}: blocker check failed ({one_line(exc, token)})",
+                      file=sys.stderr)
+                if not server_beads.release(database, claimed["id"], "blocker check failed"):
+                    print(f"  {repo} {claimed['id']}: handing the claim back failed, "
+                          "it stays claimed by fleet", file=sys.stderr)
                 break
             tier = bead_work.choose_tier(claimed.get("labels"), ladder, start=settings.get("tier"))
             if f"tier:{tier}" in blocked:
