@@ -5,7 +5,8 @@ on:
 
 jobs:
   unit:
-    runs-on: ubuntu-latest
+    # ci-box (192.168.1.29): a Vapula-only runner, so CI stays off devhost.
+    runs-on: ci-box
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
