@@ -1582,7 +1582,8 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     try:
         refuse_unmergeable_work(token, exclude)
     except Exception as exc:  # noqa: BLE001 - reported, dispatch continues
-        print(f"  CI precheck skipped ({exc})", file=sys.stderr)
+        why = (getattr(exc, "stderr", None) or "").strip()
+        print(f"  CI precheck skipped ({exc}{': ' + why if why else ''})", file=sys.stderr)
 
     spawned = 0
     while spawned < max_spawn:

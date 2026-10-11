@@ -41,9 +41,23 @@ SPEC.loader.exec_module(scan)
 import fleet_test_guard  # noqa: E402  (needs the sys.path entry above)
 
 
+FORBIDDEN_BD = "/nonexistent/fleet-scan-unit-tests-must-not-run-bd"
+
+
 def setUpModule():
-    # No scanner test may run `docker rm --force` or reach the real broker.
+    # No scanner test may run `docker rm --force`, reach the real broker or
+    # read the host's fleet queue.
     fleet_test_guard.install(unittest.addModuleCleanup)
+    bd = patch.object(scan.beads, "BD_BIN", FORBIDDEN_BD)
+    bd.start()
+    unittest.addModuleCleanup(bd.stop)
+
+
+def empty_precheck(test):
+    """Dispatch's CI precheck reads the ready queue; give it an empty one."""
+    ready = patch.object(scan.beads, "ready", return_value=[])
+    ready.start()
+    test.addCleanup(ready.stop)
 
 
 class HostGuardTests(unittest.TestCase):
@@ -56,6 +70,13 @@ class HostGuardTests(unittest.TestCase):
             scan.isolation._run(["ps"])
         with self.assertRaises(scan.broker_client.BrokerUnavailable):
             scan.broker_client.revoke("fleet-test-worker")
+
+    def test_scanner_tests_cannot_reach_the_real_fleet_queue(self):
+        # An unstubbed bd call is a missing binary on every host, never a read
+        # of whatever queue happens to live at the default DB_DIR.
+        self.assertFalse(os.path.exists(scan.beads.BD_BIN))
+        with self.assertRaises(FileNotFoundError):
+            scan.beads.run(["ready"])
 
 
 def pull(number, author="openhands-bot", head_sha="head", base_sha="base"):
@@ -409,6 +430,9 @@ class SyncIsObservationalTests(unittest.TestCase):
 
 
 class DispatchTests(unittest.TestCase):
+    def setUp(self):
+        empty_precheck(self)
+
     VIEW = {"repo": "o/r", "issue": 4, "title": "t", "bead": "fleet-4", "attempt": "normal"}
     def _bead(self, number):
         return {
@@ -464,11 +488,13 @@ class DispatchTests(unittest.TestCase):
     def test_a_failed_launch_reopens_the_bead_rather_than_stranding_it(self):
         with patch.object(scan.beads, "ready_claim", side_effect=[self._bead(1), None]), \
                 patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan.beads, "set_metadata"), \
                 patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
-                patch.object(scan, "spawn", side_effect=RuntimeError("launch down")):
+                patch.object(scan, "spawn", side_effect=RuntimeError("launch down")) as spawn:
             count = scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
 
         self.assertEqual(count, 0)
+        spawn.assert_called_once()
         reopen.assert_called_once_with("fleet-1")
 
 
@@ -1019,6 +1045,9 @@ class DirectPullTests(unittest.TestCase):
 
 
 class WorkerBaseTests(unittest.TestCase):
+    def setUp(self):
+        empty_precheck(self)
+
     def test_a_worker_is_launched_against_the_integration_branch(self):
         bead = {"id": "fleet-1", "labels": ["tier:local"], "metadata": {"repo": "o/r", "issue": 1}}
         seen = {}
@@ -1245,6 +1274,9 @@ class ReviewPullTests(unittest.TestCase):
 
 
 class FrontierRoutingTests(unittest.TestCase):
+    def setUp(self):
+        empty_precheck(self)
+
     def test_a_spent_provider_is_excluded_from_the_claim(self):
         seen = {}
 
@@ -1588,6 +1620,18 @@ class DispatchCiPrecheckTests(unittest.TestCase):
         self.assertEqual(set_metadata.call_args.kwargs["phase"], scan.PHASE_STUCK)
         self.assertEqual(len(comments), 1)
         self.assertIn("no CI workflow", comments[0])
+
+    def test_a_failed_precheck_reports_why_bd_failed_and_dispatch_continues(self):
+        failure = scan.subprocess.CalledProcessError(
+            1, ["bd", "ready"], stderr="Error: no beads database found\n")
+        with patch.object(scan, "provider_usage", return_value={"claude": 5.0, "codex": 5.0}), \
+                patch.object(scan.beads, "ready", side_effect=failure), \
+                patch.object(scan.beads, "ready_claim", return_value=None) as ready_claim, \
+                patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
+        ready_claim.assert_called_once()
+        self.assertIn("CI precheck skipped", stderr.getvalue())
+        self.assertIn("no beads database found", stderr.getvalue())
 
     VALID = "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
 
