@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
+import fleet_test_guard
 from fleet.isolation import Worker
 from messenger import engine
 from messenger.config import Config, Contact
@@ -22,6 +23,11 @@ _STATE_TMP = tempfile.TemporaryDirectory()
 os.environ["FLEET_OPENCODE_UNCONFIRMED"] = os.path.join(_STATE_TMP.name, "opencode-unconfirmed.json")
 
 CFG = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y", 2)
+
+
+def setUpModule():
+    # Recovery stops fixture containers; never let them reach the host's docker.
+    fleet_test_guard.install(unittest.addModuleCleanup)
 
 
 class CiTests(unittest.TestCase):
