@@ -32,7 +32,10 @@ STUB_ROOT = Path(os.environ.get("BEADS_ROOT", "/home/openhands/.openhands/beads"
 ACTOR = "fleet"
 FAILED_LABEL = "fleet:failed"
 HUMAN_LABEL = "human"
-EXCLUDED_LABELS = (FAILED_LABEL, HUMAN_LABEL)
+# Parked until every fleet_blocked_by blocker in another database closes (vap-y6j.14).
+WAITING_LABEL = "fleet:waiting"
+EXCLUDED_LABELS = (FAILED_LABEL, HUMAN_LABEL, WAITING_LABEL)
+BLOCKED_BY_KEY = "fleet_blocked_by"
 
 
 class Unreachable(RuntimeError):
@@ -99,6 +102,14 @@ def claim(database):
         database, ["ready", "--claim", "--exclude-label", ",".join(EXCLUDED_LABELS),
                    "--exclude-type", "epic"],
         actor=ACTOR))
+
+
+def show(database, bead_id):
+    """The live server record for *bead_id*, or None when bd cannot show it."""
+    try:
+        return beads._first(run_json(database, ["show", bead_id]))
+    except subprocess.CalledProcessError:
+        return None
 
 
 def status(database, bead_id):
@@ -178,3 +189,45 @@ def remember(database, key, text):
 
 def memories(database):
     return run(database, ["memories"]).strip()
+
+
+def parse_blockers(metadata):
+    """(database, bead id) pairs from *metadata*'s fleet_blocked_by, a comma
+    list of <database>/<bead-id>. A malformed entry raises ValueError."""
+    value = (metadata or {}).get(BLOCKED_BY_KEY) or ""
+    if not isinstance(value, str):
+        raise ValueError(f"{BLOCKED_BY_KEY} must be a string, not {value!r}")
+    if not value.strip():
+        return []
+    pairs = []
+    for entry in value.split(","):
+        parts = entry.strip().split("/")
+        if len(parts) != 2 or not all(parts):
+            raise ValueError(f"{BLOCKED_BY_KEY} entry {entry.strip()!r} is not <database>/<bead-id>")
+        pairs.append((parts[0], parts[1]))
+    return pairs
+
+
+def open_blockers(blockers, databases):
+    """The *blockers* not closed. A database outside *databases* is never
+    queried (stub() would bd-init it) and a bead bd cannot show is missing:
+    both count as open, so a parked bead fails closed."""
+    return [(database, bead_id) for database, bead_id in blockers
+            if database not in databases or (show(database, bead_id) or {}).get("status") != "closed"]
+
+
+def park(database, bead_id, text):
+    """Note why, label the bead fleet:waiting, then hand the claim back;
+    release()'s result."""
+    note(database, bead_id, text)
+    add_labels(database, bead_id, [WAITING_LABEL])
+    return release(database, bead_id, "waiting on cross-database blockers")
+
+
+def waiting(database):
+    return [row for row in run_json(database, ["list", "--label", WAITING_LABEL, "--limit", "0"])
+            if row.get("status") != "closed"]
+
+
+def wake(database, bead_id):
+    remove_labels(database, bead_id, [WAITING_LABEL])
