@@ -373,6 +373,23 @@ class BlockersTests(unittest.TestCase):
 
         self.assertEqual(seen, {"o/b": [2]})
 
+    def test_sync_links_a_same_repo_blocker_named_in_other_casing(self):
+        seen = {}
+
+        def fake_sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
+            seen[repo] = blockers_for(1)
+            return {}
+
+        deps = [{"number": 2, "repository": {"full_name": "O/B"}}]
+        with patch.object(scan, "open_issues", return_value=[{"number": 1}]), \
+                patch.object(scan, "gitea", return_value=deps), \
+                patch.object(scan, "project_settings", return_value={"tier": "local"}), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.sync, "sync_repo", side_effect=fake_sync_repo):
+            scan.sync_all(["o/b"], "token")
+
+        self.assertEqual(seen, {"o/b": [2]})
+
 
 class IssueHealthTests(unittest.TestCase):
     def test_cross_repo_stuck_blocker_marks_dependent_blocked(self):
@@ -394,6 +411,36 @@ class IssueHealthTests(unittest.TestCase):
             if path.endswith("/dependencies"):
                 return []
             return {"state": "open", "labels": [{"name": scan.STUCK_LABEL}] if "/o/a/" in path else []}
+
+        with patch.object(scan.beads, "list_all", return_value=tracked), \
+                patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan, "project_stall_notice"), \
+                patch.object(scan, "clear_stall_notice"):
+            scan.project_issue_health(["o/a", "o/b"], "token")
+
+        self.assertIn(("/repos/o/b/issues/1/labels", {"labels": [11]}), posted)
+
+
+    def test_blocker_named_in_other_casing_still_marks_dependent_blocked(self):
+        """Gitea repository names are case-insensitive; o/a and O/A are one repo."""
+        tracked = [
+            {"id": "a-1", "status": "open", "labels": [scan.STUCK_LABEL],
+             "metadata": {"repo": "o/a", "issue": 1}},
+            {"id": "b-1", "status": "open", "labels": [], "metadata": {"repo": "o/b", "issue": 1}},
+        ]
+        posted = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/labels?limit=100"):
+                return [{"name": "agent-stuck", "id": 10}, {"name": "agent-blocked", "id": 11}]
+            if method == "POST":
+                posted.append((path, payload))
+                return {}
+            if path == "/repos/o/b/issues/1/dependencies":
+                return [{"number": 1, "repository": {"full_name": "O/A"}}]
+            if path.endswith("/dependencies"):
+                return []
+            return {"state": "open", "labels": []}
 
         with patch.object(scan.beads, "list_all", return_value=tracked), \
                 patch.object(scan, "gitea", side_effect=fake_gitea), \
@@ -523,6 +570,38 @@ class BeadReconcileTests(unittest.TestCase):
         # dies repeatedly escalates instead of being retried forever.
         set_metadata.assert_called_once_with("fleet-1", attempts_local=1)
         self.assertTrue(any("comments" in c.args[0] for c in gitea.call_args_list))
+
+    def test_dead_workers_in_one_repo_share_the_closed_pull_pages(self):
+        """merged_candidate_pull pages up to 20 x 50 closed pulls; a second dead
+        worker in the same repo must not page through them again this scan."""
+        dead = [{"id": f"fleet-{n}", "status": "in_progress", "metadata": {
+            "repo": repo, "issue": n, "candidate_branch": f"fix/issue-{n}",
+            "candidate_commit": f"c{n}", **worker_metadata(conversation=f"conv-{n}")}}
+            for n, repo in ((1, "o/r"), (2, "O/R"))]
+        fetched = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            found = re.search(r"/pulls\?state=closed&limit=50&page=(\d+)$", path)
+            if found:
+                fetched.append(path)
+                return [{"number": 100 + n, "head": {"ref": "other", "sha": "x"}} for n in range(50)] \
+                    if found.group(1) == "1" else []
+            return {}
+
+        with patch.object(scan.beads, "list_all", return_value=dead), \
+                patch.object(scan, "finalize_terminal_candidate", return_value=False), \
+                patch.object(scan, "has_open_pr", return_value=False), \
+                patch.object(scan.isolation, "terminal_status", return_value="ERROR"), \
+                patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "project_settings", return_value={"ladder": ["local", "claude"]}), \
+                patch.object(scan.beads, "set_labels"), \
+                patch.object(scan.beads, "reopen") as reopen:
+            scan.reconcile("token")
+
+        self.assertEqual(sorted(c.args[0] for c in reopen.call_args_list), ["fleet-1", "fleet-2"])
+        self.assertEqual(fetched, ["/repos/o/r/pulls?state=closed&limit=50&page=1",
+                                   "/repos/o/r/pulls?state=closed&limit=50&page=2"])
 
     def test_scan_timeout_escapes_reconciliation(self):
         with patch.object(scan.beads, "list_all", return_value=self._in_progress()), \

@@ -947,19 +947,25 @@ def verified_completion_pull(metadata, token):
 MAX_CLOSED_PULL_PAGES = 20
 
 
-def merged_candidate_pull(metadata, token):
+def merged_candidate_pull(metadata, token, pages=None):
     """The merged PR whose head is this run's candidate, found by its branch.
 
     For a merge whose record_merge failed (vap-gb0): reconcile_merged_pulls
     sees only the newest closed pulls, so an older merge would otherwise read
     as a dead worker and be requeued. Pages stop once Gitea repeats itself.
+    *pages* caches the closed-pull pages across one scan's dead workers.
     """
     branch, candidate = metadata.get("candidate_branch"), metadata.get("candidate_commit")
     if not (branch and candidate):
         return None
+    pages = {} if pages is None else pages
     seen = set()
     for page in range(1, MAX_CLOSED_PULL_PAGES + 1):
-        pulls = gitea(f"/repos/{metadata['repo']}/pulls?state=closed&limit=50&page={page}", token) or []
+        key = (metadata["repo"].lower(), page)
+        if key not in pages:
+            pages[key] = gitea(f"/repos/{metadata['repo']}/pulls?state=closed&limit=50&page={page}",
+                               token) or []
+        pulls = pages[key]
         fresh = [pull for pull in pulls if pull.get("number") not in seen]
         if not fresh:
             return None
@@ -1196,7 +1202,7 @@ def sync_all(repos, token):
         ids.update(sync.sync_repo(
             repo,
             open_issues(repo, token),
-            lambda number, r=repo: [n for owner, n in blockers(r, number, token) if owner == r],
+            lambda number, r=repo: [n for owner, n in blockers(r, number, token) if owner.lower() == r.lower()],
             existing,
             default_tier=project_settings(repo, token)["tier"],
         ))
@@ -1434,6 +1440,7 @@ def reconcile(token):
     a worker recorded without a runtime (LEGACY agent-server) reads as ERROR,
     so its bead is released rather than waited on forever.
     """
+    closed_pages = {}
     for bead in beads.list_all():
         if bead.get("status") != "in_progress":
             continue
@@ -1484,7 +1491,7 @@ def reconcile(token):
             if not status:
                 continue  # running, or ambiguous: never duplicate work
             stop_and_revoke(bead, worker)
-            pull = merged_candidate_pull(metadata, token)
+            pull = merged_candidate_pull(metadata, token, closed_pages)
             if pull:
                 url = pull.get("html_url") or f"{GITEA}/{repo}/pulls/{pull['number']}"
                 bead = record_merge(bead, pull, **({"bead_pr_url": url} if bead_source(metadata) else {}))
@@ -1835,6 +1842,11 @@ def blockers(repo, number, token):
             for dep in found]
 
 
+def issue_ref(repo, number):
+    """An issue's identity: Gitea repository names are case-insensitive."""
+    return repo.lower(), int(number)
+
+
 def project_issue_health(repos, token):
     """Mirror controller stalls onto Gitea, where the owner sees the queue.
 
@@ -1846,7 +1858,8 @@ def project_issue_health(repos, token):
                and bead.get("status") != "closed"]
     by_issue = {(b["metadata"]["repo"], int(b["metadata"]["issue"])): b
                 for b in tracked if (b.get("metadata") or {}).get("issue")}
-    stuck = {ref for ref, bead in by_issue.items()
+    known = {issue_ref(*ref) for ref in by_issue}
+    stuck = {issue_ref(*ref) for ref, bead in by_issue.items()
              if (bead.get("metadata") or {}).get("phase") in
              {PHASE_STUCK, PHASE_QUIESCENCE_BLOCKED}
              or STUCK_LABEL in (bead.get("labels") or [])}
@@ -1860,21 +1873,22 @@ def project_issue_health(repos, token):
             if issue.get("state") != "open":
                 continue
             current = {label["name"] for label in issue.get("labels") or []}
-            required = {STUCK_LABEL} if (repo, number) in stuck else set()
+            required = {STUCK_LABEL} if issue_ref(repo, number) in stuck else set()
             if not required:
                 # A dependency is blocked when any tracked upstream issue is
                 # stuck, even through another waiting prerequisite.
-                seen = {(repo, number)}
+                seen = {issue_ref(repo, number)}
                 pending = list(blockers(repo, number, token))
                 while pending:
                     upstream = pending.pop()
-                    if upstream in seen:
+                    ref = issue_ref(*upstream)
+                    if ref in seen:
                         continue
-                    seen.add(upstream)
-                    if upstream in stuck:
+                    seen.add(ref)
+                    if ref in stuck:
                         required.add("agent-blocked")
                         break
-                    if upstream in by_issue:
+                    if ref in known:
                         pending.extend(blockers(*upstream, token))
             for name in HEALTH_LABELS:
                 label_id = label_ids[repo].get(name)
