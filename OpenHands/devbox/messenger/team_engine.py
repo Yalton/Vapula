@@ -45,6 +45,7 @@ class TeamRunner:
         self._mirror_failed_until = {}
         self._mirror_reconcile_at = 0
         self._mirror_last_job = None
+        self._mirror_unlinked = {}  # job id -> pieces whose bd dependency link failed; reconcile retries them
         self._repeating = {}  # job id -> the error last logged for a job that retries it every tick
 
     # -- the loop
@@ -1231,6 +1232,11 @@ class TeamRunner:
                 self.store.update_piece(job["id"], piece["id"], bd_id=bead or "")
                 return True
             for piece in pieces:
+                if piece["id"] in self._mirror_unlinked.get(job["id"], ()):
+                    mirror.depend(piece["bd_id"], [ids[d] for d in piece["depends_on"] if ids.get(d)])
+                    self._mirror_unlinked[job["id"]].discard(piece["id"])
+                    return True
+            for piece in pieces:
                 if piece["bd_id"] and not piece["bd_closed"] and (piece["state"] in ("merged", "cancelled")
                         or job["state"] in FINAL):
                     mirror.close(piece["bd_id"], piece["state"])
@@ -1300,6 +1306,7 @@ class TeamRunner:
                 try:
                     mirror.depend(bead, [ids[d] for d in p["depends_on"] if ids.get(d)])
                 except Exception as exc:  # noqa: BLE001 - a missing link must not stop the rest of the batch
+                    self._mirror_unlinked.setdefault(job["id"], set()).add(p["id"])
                     print(f"messenger: {job['id']} piece {p['id']} dependency mirror failed: {self.e._clean(exc)}",
                           file=sys.stderr)
         except Exception as exc:  # noqa: BLE001 - the mirror is a view; the job goes on without it

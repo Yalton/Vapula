@@ -321,6 +321,25 @@ class MirrorTests(TeamCase):
         self.assertIn("p2", err.getvalue())
         self.assertEqual(self.eng.team._mirror_failed_until.get(self.job, 0), 0)
 
+    def test_a_failed_dependency_is_linked_on_a_later_tick(self):
+        links = []
+
+        def depend(bead, deps):
+            if bead == "vap-p2" and not links:
+                links.append("failed")
+                raise RuntimeError("bd dep add failed")
+            if deps:
+                links.append((bead, deps))
+        self.eng.mirror.depend.side_effect = depend
+        self.tick()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.lead_says({"add_pieces": [piece("p1"), piece("p2", deps=["p1"])]})
+        self.assertEqual(links, ["failed"])
+        self.eng.team._reconcile_mirrors(force=True)
+        self.assertEqual(links, ["failed", ("vap-p2", ["vap-p1"])])
+        self.eng.team._reconcile_mirrors(force=True)
+        self.assertEqual(len(links), 2)  # linked once, never again
+
     def test_a_mirror_failure_never_stops_the_job(self):
         self.eng.mirror.create_parent.side_effect = RuntimeError("bd down")
         self.tick()
