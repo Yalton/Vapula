@@ -201,6 +201,9 @@ test("a pick made the moment the model list arrives is kept", async ({ page }) =
 });
 
 test("the auto engine saves each of its two models to its own provider", async ({ page }) => {
+  // The live local server's model list changes; a fixed one keeps the fallback a custom ID.
+  await page.route("**/api/models?provider=local*", (route) =>
+    route.fulfill({ json: { models: [{ id: "listed-local", name: "listed-local" }], error: "" } }));
   await editAnvil(page);
   await page.getByLabel("Engine").selectOption("auto/frontier");
   await page.getByLabel("Claude model").selectOption("claude-haiku-4-5-20251001");
@@ -223,7 +226,8 @@ test("the auto engine saves each of its two models to its own provider", async (
   await expect(page.getByLabel("Claude model")).toHaveValue("claude-haiku-4-5-20251001");
   await expect(page.getByLabel("Custom model ID (codex)")).toHaveValue("gpt-5.6-custom");
   await expect(page.getByLabel("Use local fallback when frontier usage is full")).toBeChecked();
-  await expect(page.getByLabel("Local fallback model")).toHaveValue("qwen3.6-35b-a3b");
+  await expect(page.getByLabel("Local fallback model")).toHaveValue("__other__");
+  await expect(page.getByLabel("Custom model ID (local fallback)")).toHaveValue("qwen3.6-35b-a3b");
 });
 
 test("the fleet tab edits both local endpoints, each with its own error", async ({ page }) => {
