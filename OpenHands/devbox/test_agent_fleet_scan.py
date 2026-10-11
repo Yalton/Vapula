@@ -41,9 +41,23 @@ SPEC.loader.exec_module(scan)
 import fleet_test_guard  # noqa: E402  (needs the sys.path entry above)
 
 
+FORBIDDEN_BD = "/nonexistent/fleet-scan-unit-tests-must-not-run-bd"
+
+
 def setUpModule():
-    # No scanner test may run `docker rm --force` or reach the real broker.
+    # No scanner test may run `docker rm --force`, reach the real broker or
+    # read the host's fleet queue.
     fleet_test_guard.install(unittest.addModuleCleanup)
+    bd = patch.object(scan.beads, "BD_BIN", FORBIDDEN_BD)
+    bd.start()
+    unittest.addModuleCleanup(bd.stop)
+
+
+def empty_precheck(test):
+    """Dispatch's CI precheck reads the ready queue; give it an empty one."""
+    ready = patch.object(scan.beads, "ready", return_value=[])
+    ready.start()
+    test.addCleanup(ready.stop)
 
 
 class HostGuardTests(unittest.TestCase):
@@ -56,6 +70,13 @@ class HostGuardTests(unittest.TestCase):
             scan.isolation._run(["ps"])
         with self.assertRaises(scan.broker_client.BrokerUnavailable):
             scan.broker_client.revoke("fleet-test-worker")
+
+    def test_scanner_tests_cannot_reach_the_real_fleet_queue(self):
+        # An unstubbed bd call is a missing binary on every host, never a read
+        # of whatever queue happens to live at the default DB_DIR.
+        self.assertFalse(os.path.exists(scan.beads.BD_BIN))
+        with self.assertRaises(FileNotFoundError):
+            scan.beads.run(["ready"])
 
 
 def pull(number, author="openhands-bot", head_sha="head", base_sha="base"):
@@ -352,6 +373,23 @@ class BlockersTests(unittest.TestCase):
 
         self.assertEqual(seen, {"o/b": [2]})
 
+    def test_sync_links_a_same_repo_blocker_named_in_other_casing(self):
+        seen = {}
+
+        def fake_sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
+            seen[repo] = blockers_for(1)
+            return {}
+
+        deps = [{"number": 2, "repository": {"full_name": "O/B"}}]
+        with patch.object(scan, "open_issues", return_value=[{"number": 1}]), \
+                patch.object(scan, "gitea", return_value=deps), \
+                patch.object(scan, "project_settings", return_value={"tier": "local"}), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.sync, "sync_repo", side_effect=fake_sync_repo):
+            scan.sync_all(["o/b"], "token")
+
+        self.assertEqual(seen, {"o/b": [2]})
+
 
 class IssueHealthTests(unittest.TestCase):
     def test_cross_repo_stuck_blocker_marks_dependent_blocked(self):
@@ -373,6 +411,36 @@ class IssueHealthTests(unittest.TestCase):
             if path.endswith("/dependencies"):
                 return []
             return {"state": "open", "labels": [{"name": scan.STUCK_LABEL}] if "/o/a/" in path else []}
+
+        with patch.object(scan.beads, "list_all", return_value=tracked), \
+                patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan, "project_stall_notice"), \
+                patch.object(scan, "clear_stall_notice"):
+            scan.project_issue_health(["o/a", "o/b"], "token")
+
+        self.assertIn(("/repos/o/b/issues/1/labels", {"labels": [11]}), posted)
+
+
+    def test_blocker_named_in_other_casing_still_marks_dependent_blocked(self):
+        """Gitea repository names are case-insensitive; o/a and O/A are one repo."""
+        tracked = [
+            {"id": "a-1", "status": "open", "labels": [scan.STUCK_LABEL],
+             "metadata": {"repo": "o/a", "issue": 1}},
+            {"id": "b-1", "status": "open", "labels": [], "metadata": {"repo": "o/b", "issue": 1}},
+        ]
+        posted = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/labels?limit=100"):
+                return [{"name": "agent-stuck", "id": 10}, {"name": "agent-blocked", "id": 11}]
+            if method == "POST":
+                posted.append((path, payload))
+                return {}
+            if path == "/repos/o/b/issues/1/dependencies":
+                return [{"number": 1, "repository": {"full_name": "O/A"}}]
+            if path.endswith("/dependencies"):
+                return []
+            return {"state": "open", "labels": []}
 
         with patch.object(scan.beads, "list_all", return_value=tracked), \
                 patch.object(scan, "gitea", side_effect=fake_gitea), \
@@ -409,6 +477,9 @@ class SyncIsObservationalTests(unittest.TestCase):
 
 
 class DispatchTests(unittest.TestCase):
+    def setUp(self):
+        empty_precheck(self)
+
     VIEW = {"repo": "o/r", "issue": 4, "title": "t", "bead": "fleet-4", "attempt": "normal"}
     def _bead(self, number):
         return {
@@ -464,11 +535,13 @@ class DispatchTests(unittest.TestCase):
     def test_a_failed_launch_reopens_the_bead_rather_than_stranding_it(self):
         with patch.object(scan.beads, "ready_claim", side_effect=[self._bead(1), None]), \
                 patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan.beads, "set_metadata"), \
                 patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
-                patch.object(scan, "spawn", side_effect=RuntimeError("launch down")):
+                patch.object(scan, "spawn", side_effect=RuntimeError("launch down")) as spawn:
             count = scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
 
         self.assertEqual(count, 0)
+        spawn.assert_called_once()
         reopen.assert_called_once_with("fleet-1")
 
 
@@ -497,6 +570,38 @@ class BeadReconcileTests(unittest.TestCase):
         # dies repeatedly escalates instead of being retried forever.
         set_metadata.assert_called_once_with("fleet-1", attempts_local=1)
         self.assertTrue(any("comments" in c.args[0] for c in gitea.call_args_list))
+
+    def test_dead_workers_in_one_repo_share_the_closed_pull_pages(self):
+        """merged_candidate_pull pages up to 20 x 50 closed pulls; a second dead
+        worker in the same repo must not page through them again this scan."""
+        dead = [{"id": f"fleet-{n}", "status": "in_progress", "metadata": {
+            "repo": repo, "issue": n, "candidate_branch": f"fix/issue-{n}",
+            "candidate_commit": f"c{n}", **worker_metadata(conversation=f"conv-{n}")}}
+            for n, repo in ((1, "o/r"), (2, "O/R"))]
+        fetched = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            found = re.search(r"/pulls\?state=closed&limit=50&page=(\d+)$", path)
+            if found:
+                fetched.append(path)
+                return [{"number": 100 + n, "head": {"ref": "other", "sha": "x"}} for n in range(50)] \
+                    if found.group(1) == "1" else []
+            return {}
+
+        with patch.object(scan.beads, "list_all", return_value=dead), \
+                patch.object(scan, "finalize_terminal_candidate", return_value=False), \
+                patch.object(scan, "has_open_pr", return_value=False), \
+                patch.object(scan.isolation, "terminal_status", return_value="ERROR"), \
+                patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "project_settings", return_value={"ladder": ["local", "claude"]}), \
+                patch.object(scan.beads, "set_labels"), \
+                patch.object(scan.beads, "reopen") as reopen:
+            scan.reconcile("token")
+
+        self.assertEqual(sorted(c.args[0] for c in reopen.call_args_list), ["fleet-1", "fleet-2"])
+        self.assertEqual(fetched, ["/repos/o/r/pulls?state=closed&limit=50&page=1",
+                                   "/repos/o/r/pulls?state=closed&limit=50&page=2"])
 
     def test_scan_timeout_escapes_reconciliation(self):
         with patch.object(scan.beads, "list_all", return_value=self._in_progress()), \
@@ -1019,6 +1124,9 @@ class DirectPullTests(unittest.TestCase):
 
 
 class WorkerBaseTests(unittest.TestCase):
+    def setUp(self):
+        empty_precheck(self)
+
     def test_a_worker_is_launched_against_the_integration_branch(self):
         bead = {"id": "fleet-1", "labels": ["tier:local"], "metadata": {"repo": "o/r", "issue": 1}}
         seen = {}
@@ -1245,6 +1353,9 @@ class ReviewPullTests(unittest.TestCase):
 
 
 class FrontierRoutingTests(unittest.TestCase):
+    def setUp(self):
+        empty_precheck(self)
+
     def test_a_spent_provider_is_excluded_from_the_claim(self):
         seen = {}
 
@@ -1588,6 +1699,18 @@ class DispatchCiPrecheckTests(unittest.TestCase):
         self.assertEqual(set_metadata.call_args.kwargs["phase"], scan.PHASE_STUCK)
         self.assertEqual(len(comments), 1)
         self.assertIn("no CI workflow", comments[0])
+
+    def test_a_failed_precheck_reports_why_bd_failed_and_dispatch_continues(self):
+        failure = scan.subprocess.CalledProcessError(
+            1, ["bd", "ready"], stderr="Error: no beads database found\n")
+        with patch.object(scan, "provider_usage", return_value={"claude": 5.0, "codex": 5.0}), \
+                patch.object(scan.beads, "ready", side_effect=failure), \
+                patch.object(scan.beads, "ready_claim", return_value=None) as ready_claim, \
+                patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
+        ready_claim.assert_called_once()
+        self.assertIn("CI precheck skipped", stderr.getvalue())
+        self.assertIn("no beads database found", stderr.getvalue())
 
     VALID = "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
 
