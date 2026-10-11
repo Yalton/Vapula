@@ -776,8 +776,15 @@ class Engine:
                 parent = self.mirror.create_parent(lines[0].strip() if lines else thread["id"], thread["id"])
                 previous = None
                 for seq, bead in enumerate(beads, 1):
-                    previous = self.mirror.create_child(bead["title"], bead["description"], parent, previous)
-                    self.store.update_bead(thread["id"], series, seq, bd_id=previous)
+                    bd_id = self.mirror.create_child(bead["title"], bead["description"], parent, None)
+                    # Record the bead before linking it, so a failed dep add never orphans it.
+                    self.store.update_bead(thread["id"], series, seq, bd_id=bd_id)
+                    if previous:
+                        try:
+                            self.mirror.depend(bd_id, [previous])
+                        except Exception as exc:  # noqa: BLE001 - a missing link must not stop the rest of the plan
+                            notes.append(f"beads mirror link {seq} failed: {self._clean(exc, 200)}")
+                    previous = bd_id
             except Exception as exc:  # noqa: BLE001 - the store is the source of truth; bd is a mirror
                 notes.append(f"beads mirror failed: {self._clean(exc, 200)}")
         self.store.set_state(thread["id"], "queued", "; ".join(notes), bead_seq=1, retries_used=0)
