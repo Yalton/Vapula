@@ -211,6 +211,10 @@ class ActionTests(TeamCase):
         self.assertTrue(any(c.startswith("read-repos-failed:o/gone: ") and "not found" in c
                             for c in self.store.checkpoints(self.job)))
         self.assertTrue((Path(attempt["workspace"]) / ".fleet-repos" / "o__lib" / ".git").is_dir())
+        prompt = self.launch.call_args.args[1]
+        self.assertIn(".fleet-repos/o__lib/", prompt)
+        self.assertNotIn("o/gone", prompt)
+        self.assertNotIn("o__gone", prompt)
 
     def test_read_repos_stays_inside_an_api_clients_repositories(self):
         scoped = ApiClient("ancilla", "0" * 64, ("frontier",), ("o/*",))
@@ -298,10 +302,24 @@ class MirrorTests(TeamCase):
     def test_pieces_become_child_beads_with_their_dependencies(self):
         self.tick()
         self.lead_says({"add_pieces": [piece("p1"), piece("p2", deps=["p1"])]})
-        calls = self.eng.mirror.create_piece.call_args_list
-        self.assertEqual(calls[1].args[2:], ("vap-10", ["vap-p1"]))
+        self.assertEqual(self.eng.mirror.create_piece.call_args_list[1].args[2], "vap-10")
+        self.assertEqual(self.eng.mirror.depend.call_args_list[1].args, ("vap-p2", ["vap-p1"]))
         self.assertEqual(self.store.piece(self.job, "p2")["bd_id"], "vap-p2")
         self.assertEqual(self.thread()["bd_parent"], "vap-10")
+
+    def test_a_failed_dependency_keeps_the_bead_and_mirrors_the_rest(self):
+        def depend(bead, deps):
+            if bead == "vap-p2":
+                raise RuntimeError("bd dep add failed")
+        self.eng.mirror.depend.side_effect = depend
+        self.tick()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.lead_says({"add_pieces": [piece("p1"), piece("p2", deps=["p1"]), piece("p3", deps=["p2"])]})
+        self.assertEqual([self.store.piece(self.job, p)["bd_id"] for p in ("p1", "p2", "p3")],
+                         ["vap-p1", "vap-p2", "vap-p3"])
+        self.assertEqual(self.eng.mirror.depend.call_args.args, ("vap-p3", ["vap-p2"]))
+        self.assertIn("p2", err.getvalue())
+        self.assertEqual(self.eng.team._mirror_failed_until.get(self.job, 0), 0)
 
     def test_a_mirror_failure_never_stops_the_job(self):
         self.eng.mirror.create_parent.side_effect = RuntimeError("bd down")

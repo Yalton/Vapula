@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -90,6 +91,21 @@ class MirrorTests(unittest.TestCase):
         self.assertNotEqual(longer, exact)
         self.assertEqual(self.m.create_parent("Again", "d-abc"), exact)
 
+    def test_first_time_init_gets_a_longer_timeout_than_routine_calls(self):
+        # bd init builds an embedded Dolt store: ~3 s idle, 8 s under load, against <1 s for other calls.
+        real, timeouts = subprocess.run, []
+        def run(cmd, *args, **kwargs):
+            timeouts.append(("init" if "init" in cmd else "other", kwargs["timeout"]))
+            return real(cmd, *args, **kwargs)
+        with unittest.mock.patch("messenger.bd_mirror.subprocess.run", run):
+            self.m.ensure()
+            self.m.create_parent("x", "d-1")
+            (self.m.db_dir / ".beads").mkdir()
+            self.m.ensure()
+        self.assertEqual(timeouts[:2], [("init", 60), ("init", 60)])  # git init, then bd init
+        self.assertEqual(sorted(set(timeouts[2:])), [("init", 10), ("other", 10)])
+        self.assertEqual(BeadsMirror(".").timeout, 10)
+
     def test_failure_raises(self):
         self.mode.write_text("--fail")
         with self.assertRaises(RuntimeError):
@@ -129,3 +145,8 @@ class MirrorTests(unittest.TestCase):
         bead = self.m.create_piece("Lobby", "build the lobby", parent, ["msg-8", "msg-9"])
         deps = [c[2:] for c in self.calls() if c[2:4] == ["dep", "add"]]
         self.assertEqual(deps, [["dep", "add", bead, "msg-8"], ["dep", "add", bead, "msg-9"]])
+
+    def test_depend_skips_self_and_dependencies_already_present(self):
+        self.m.ensure()
+        self.m.depend("msg-3", ["msg-3", "msg-1"])
+        self.assertEqual([c[2:] for c in self.calls() if "dep" in c], [["dep", "add", "msg-3", "msg-1"]])

@@ -246,15 +246,22 @@ ssh "$HOST" "unit=\$HOME/.config/systemd/user/fleet-view.service; \
 # first, so no fleet worker can reach SQL (3307) or the remotes API (50051).
 # The server itself starts only once an operator has created ~/beads-server
 # and installed dolt; until then the units are installed and left stopped.
+# enable --now leaves a running unit alone, so one whose file this deploy
+# changes is restarted; beads-backup.service is a oneshot the timer re-reads.
 scp "$SRC/beads-firewall.sh" "$SRC/beads-backup.sh" "$SRC/beads-dolt.service" \
   "$SRC/beads-backup.service" "$SRC/beads-backup.timer" "$HOST:$remote_stage/"
-beads_state="$(ssh "$HOST" "sudo install -m 0755 -o root -g root '$remote_stage/beads-firewall.sh' /usr/local/sbin/beads-firewall \
+beads_state="$(ssh "$HOST" "changed=; for u in beads-dolt.service beads-backup.timer; do \
+    systemctl --user is-active --quiet \$u && ! cmp -s '$remote_stage/'\$u \$HOME/.config/systemd/user/\$u \
+      && changed=\"\$changed \$u\"; done; \
+  sudo install -m 0755 -o root -g root '$remote_stage/beads-firewall.sh' /usr/local/sbin/beads-firewall \
   && sudo /usr/local/sbin/beads-firewall \
   && install -m 0755 '$remote_stage/beads-backup.sh' \$HOME/.local/bin/beads-backup \
   && install -m 0644 '$remote_stage/beads-dolt.service' '$remote_stage/beads-backup.service' '$remote_stage/beads-backup.timer' \$HOME/.config/systemd/user/ \
   && systemctl --user daemon-reload \
   && if [ -d \$HOME/beads-server ] && [ -x /usr/local/bin/dolt ]; then \
-       systemctl --user enable --now beads-dolt.service beads-backup.timer && echo 'beads-server: enabled'; \
+       systemctl --user enable --now beads-dolt.service beads-backup.timer \
+       && { [ -z \"\$changed\" ] || systemctl --user restart \$changed; } \
+       && echo \"beads-server: enabled\${changed:+; restarted\$changed}\"; \
      else echo 'beads-server: ~/beads-server or dolt missing; not started'; fi")"
 echo "$beads_state"
 

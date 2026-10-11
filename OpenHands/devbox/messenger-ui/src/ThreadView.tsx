@@ -148,7 +148,7 @@ function sectionLabel(thread: Thread, series: number, beadSeq: number) {
 }
 
 function eventBody(event: CachedEvent["event"], all: CachedEvent["event"][], index: number, visibleLength: number) {
-  return openCodeTypes.has(String(event.type ?? "")) ? <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[#0a1020] p-3 text-xs text-slate-300">{String(event.output ?? event.error ?? event.content ?? "").slice(0, 4000)}</pre> :
+  return openCodeTypes.has(String(event.type ?? "")) ? <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-(--surface-sunken) p-3 text-xs text-slate-300">{String(event.output ?? event.error ?? event.content ?? "").slice(0, 4000)}</pre> :
     <EventMessage event={event as never} messages={all as never} isLastMessage={index === visibleLength - 1} isInLast10Actions={index >= visibleLength - 10} />;
 }
 
@@ -195,10 +195,10 @@ function LiveUsageBar({ usage }: { usage: LiveUsage }) {
   const share = usage.budget > 0 ? Math.min(1, used / usage.budget) : 0;
   const tone = share >= 0.9 ? "bg-rose-400" : share >= 0.7 ? "bg-amber-300" : "bg-violet-400";
   const detail = `in ${count.format(usage.input_tokens)} · out ${count.format(usage.output_tokens)} · ${count.format(usage.requests)} request${usage.requests === 1 ? "" : "s"}${usage.active ? ` · ${usage.active} open` : ""}${usage.denied ? ` · ${usage.denied} denied` : ""}`;
-  return <div data-testid="live-usage" role="group" aria-label="Live token usage" className="flex items-center gap-3 border-b border-white/8 bg-[#0f1626] px-5 py-2 text-xs text-slate-400">
+  return <div data-testid="live-usage" role="group" aria-label="Live token usage" className="flex items-center gap-3 border-b border-white/8 bg-(--surface-strip) px-5 py-2 text-xs text-slate-400">
     <Gauge size={14} className="shrink-0 text-violet-300" aria-hidden="true" />
     <span className="shrink-0 font-medium text-slate-300">Live usage</span>
-    <div className="h-1.5 w-28 shrink-0 overflow-hidden rounded bg-[#282c42] max-sm:w-16" role="progressbar" aria-label="Token budget used"
+    <div className="h-1.5 w-28 shrink-0 overflow-hidden rounded bg-(--surface-track) max-sm:w-16" role="progressbar" aria-label="Token budget used"
       aria-valuemin={0} aria-valuemax={usage.budget} aria-valuenow={Math.min(used, usage.budget)}>
       <div className={`h-full rounded ${tone}`} style={{ width: `${Math.max(share * 100, used > 0 ? 2 : 0)}%` }} />
     </div>
@@ -365,11 +365,12 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
     epicGraphReviews.push({ ...selectedEpicReview, kind: "final" });
   const wholeReview = (thread.reviews ?? []).filter((r) => r.kind === "final").at(-1);
   return (
-    <main className="flex h-full min-h-0 flex-col bg-[#0c1221]">
-      <header className="flex min-h-20 items-center gap-3 border-b border-white/8 bg-[#111827] px-5">
+    <main className="flex h-full min-h-0 flex-col bg-(--surface-main)">
+      <header className="flex min-h-20 items-center gap-3 border-b border-white/8 bg-(--surface-panel) px-5">
         <button onClick={onBack} aria-label={thread.kind === "team" ? "Back to team jobs" : "Back to conversations"}
           className={`mr-1 rounded-lg p-2 text-slate-400 hover:bg-white/5 ${thread.kind === "team" ? "" : "hidden max-sm:block"}`}><ArrowLeft size={19} /></button>
-        <AgentAvatar contact={agent} size={42} />
+        {/* A team job has no one agent to picture. */}
+        {thread.kind !== "team" && <AgentAvatar contact={agent} size={42} />}
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">{thread.kind === "team"
             // A team job has no one agent; its request names it.
@@ -381,7 +382,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
             {!Number.isNaN(when(thread.created_at)) && <span data-testid="thread-started" title={fullTime(when(thread.created_at))}> · started {clockTime(when(thread.created_at))}</span>}</div>
           {thread.kind === "team" && thread.team && <TeamChips thread={thread} team={thread.team} name={(id) => agentIdentity(contactOf(id)).name} />}
         </div>
-        {thread.kind === "team" && !["merged", "failed", "stopping", "stopped"].includes(thread.state) && <ChangeTeam thread={thread} contacts={contacts} onAuthLost={onAuthLost}
+        {thread.kind === "team" && thread.team && !["merged", "failed", "stopping", "stopped"].includes(thread.state) && <ChangeTeam thread={thread} contacts={contacts} onAuthLost={onAuthLost}
           onSaved={(saved) => setThread((prev) => ({ ...prev, ...saved }))} />}
         {thread.pr_url && <a className="inline-flex items-center gap-1 rounded-xl border border-white/10 px-3 py-2 text-xs text-violet-200 hover:bg-white/5" href={thread.pr_url} target="_blank" rel="noreferrer">PR #{thread.pr_number}<ExternalLink size={13} /></a>}
         {(thread.state === "stalled" || (thread.kind === "direct" && thread.state === "stopped") || thread.state === "needs-you") && <button onClick={retry} disabled={retrying} aria-label="Retry" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{retrying ? "Retrying…" : "Retry"}</span></button>}
@@ -399,10 +400,10 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
       {chatActionError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{chatActionError}</div>}
       {thread.reason && <div data-testid="thread-reason" className="border-b border-amber-400/15 bg-amber-400/8 px-5 py-2 text-sm text-amber-200">{thread.reason}</div>}
       {thread.kind === "team" && ["stopping", "stopped"].includes(thread.state) &&
-        <div className="border-b border-white/8 bg-[#111827] px-6 py-3 text-center text-sm text-slate-400">
+        <div className="border-b border-white/8 bg-(--surface-panel) px-6 py-3 text-center text-sm text-slate-400">
           {thread.state === "stopping" ? "Stopping workers and closing open piece PRs…" : "This job was stopped. Start a new job to continue."}
         </div>}
-      {thread.kind === "team" && <div className="flex items-center gap-2 border-b border-white/8 bg-[#111827] px-5 py-2" role="group" aria-label="Team job view">
+      {thread.kind === "team" && <div className="flex items-center gap-2 border-b border-white/8 bg-(--surface-panel) px-5 py-2" role="group" aria-label="Team job view">
         <button type="button" aria-pressed={teamView === "map"} onClick={() => setTeamView("map")}
           className={`rounded-lg px-3 py-1.5 text-sm ${teamView === "map" ? "bg-violet-400/20 text-violet-100" : "text-slate-400 hover:bg-white/5 hover:text-white"}`}>Task map</button>
         <button type="button" aria-pressed={teamView === "chat"} onClick={() => setTeamView("chat")}
@@ -425,7 +426,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
               return <li key={item.epic_id}>
                 <button type="button" aria-pressed={selectedEpic?.epic_id === item.epic_id}
                   onClick={() => { setEpic(item.epic_id); setPiece(null); }}
-                  className={`h-full w-full rounded-xl border p-4 text-left transition ${selectedEpic?.epic_id === item.epic_id ? "border-violet-300/50 bg-violet-300/10" : "border-white/10 bg-[#111827] hover:border-white/20"}`}>
+                  className={`h-full w-full rounded-xl border p-4 text-left transition ${selectedEpic?.epic_id === item.epic_id ? "border-violet-300/50 bg-violet-300/10" : "border-white/10 bg-(--surface-panel) hover:border-white/20"}`}>
                   <span className="flex items-center justify-between gap-3">
                     <span className="text-xs font-semibold uppercase tracking-wider text-violet-200">Step {index + 1}</span>
                     <span className="rounded-full border border-white/10 px-2 py-0.5 text-xs text-slate-300">{stateLabel(status || "pending")}</span>
@@ -435,15 +436,15 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
                 </button>
               </li>;
             })}
-          </ol> : <p className="rounded-xl border border-white/10 bg-[#111827] p-5 text-sm text-slate-400" role="status">The lead is preparing the epic sequence…</p>}
-          {epics.length > 0 && epics.every((item) => item.state === "merged") && <div className="mt-5 rounded-xl border border-white/10 bg-[#111827] p-4" role="status">
+          </ol> : <p className="rounded-xl border border-white/10 bg-(--surface-panel) p-5 text-sm text-slate-400" role="status">The lead is preparing the epic sequence…</p>}
+          {epics.length > 0 && epics.every((item) => item.state === "merged") && <div className="mt-5 rounded-xl border border-white/10 bg-(--surface-panel) p-4" role="status">
             <p className="text-sm font-semibold text-white">Whole-job final review</p>
             <p className="mt-1 text-xs text-slate-300">{thread.state === "final-review" ? "Review running" :
               wholeReview?.verdict === "approve" && thread.final_approved ? "Approved" :
               wholeReview?.verdict === "gaps" ? `Gaps: ${wholeReview.notes.join("; ")}` :
               wholeReview?.verdict === "approve" ? "Approval needs a fresh review" : "Waiting for review"}</p>
           </div>}
-          {selectedEpic && <section className="mt-5 overflow-hidden rounded-xl border border-white/10 bg-[#111827]" aria-label={`Selected epic: ${selectedEpic.title}`}>
+          {selectedEpic && <section className="mt-5 overflow-hidden rounded-xl border border-white/10 bg-(--surface-panel)" aria-label={`Selected epic: ${selectedEpic.title}`}>
             <div className="border-b border-white/8 p-4">
               <div className="flex flex-wrap items-start justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-wider text-violet-200">Step {epics.indexOf(selectedEpic) + 1} · selected epic</p>
                 <h3 className="mt-1 text-base font-semibold text-white">{selectedEpic.title}</h3></div>
@@ -471,11 +472,11 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
         </section>}
         {thread.state === "planning" && <section className="rounded-2xl border border-violet-300/15 bg-violet-300/7 p-5" role="status" aria-label="Planning in progress">
           <div className="mb-3 text-sm font-medium text-violet-100">Planning your task… <span className="font-normal text-slate-400">Reading the repository and drafting steps can take a few minutes.</span></div>
-          <div className="h-1.5 overflow-hidden rounded bg-[#282c42]" role="progressbar" aria-label="Planning in progress">
+          <div className="h-1.5 overflow-hidden rounded bg-(--surface-track)" role="progressbar" aria-label="Planning in progress">
             <div className="planning-progress h-full w-1/3 rounded bg-violet-400" />
           </div>
         </section>}
-        {thread.beads?.length > 0 && <details aria-label="Bead plan" className="group rounded-2xl border border-white/10 bg-[#161e2e] p-5" open={thread.beads.length <= 8}>
+        {thread.beads?.length > 0 && <details aria-label="Bead plan" className="group rounded-2xl border border-white/10 bg-(--surface-card) p-5" open={thread.beads.length <= 8}>
           <summary className="flex cursor-pointer list-none items-center justify-between gap-3 text-sm font-semibold text-slate-100">
             <span>Plan{thread.planner ? ` · planned by ${thread.planner === "local" ? "Local/fallback" : thread.planner === "claude" ? "Claude" : thread.planner === "codex" ? "Codex" : thread.planner}` : ""}</span>
             <span className="flex items-center gap-2 text-xs font-normal text-slate-400">{Math.min(thread.bead_seq, thread.beads.length)}/{thread.beads.length} steps <ChevronDown size={16} className="transition group-open:rotate-180" /></span>
@@ -511,7 +512,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
                 <div className="mb-1 text-xs font-semibold text-violet-200">You</div>
                 <EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} />
               </div> : <div className="flex items-start gap-3"><AgentAvatar contact={entry.actor ? contactOf(entry.actor.agent) : agent} size={32} />
-              <div className={`min-w-0 max-w-[88%] rounded-2xl rounded-tl-sm border px-4 py-3 text-sm leading-6 text-slate-100 ${entry.kind === "event" && (entry.event.kind === "AgentErrorEvent" || entry.event.type === "error") ? "border-rose-300/25 bg-rose-300/10" : "border-white/8 bg-[#1b2436]"}`}>
+              <div className={`min-w-0 max-w-[88%] rounded-2xl rounded-tl-sm border px-4 py-3 text-sm leading-6 text-slate-100 ${entry.kind === "event" && (entry.event.kind === "AgentErrorEvent" || entry.event.type === "error") ? "border-rose-300/25 bg-rose-300/10" : "border-white/8 bg-(--surface-bubble)"}`}>
                 <div className="mb-1 flex items-baseline gap-2 text-xs"><span className="font-semibold text-violet-200">{entry.actor ? agentIdentity(contactOf(entry.actor.agent)).name : identity.name}</span>
                   {entry.actor && <span data-testid="event-role" className="rounded-md bg-white/8 px-1.5 py-0.5 text-[11px] text-slate-300">{entry.actor.label}</span>}
                   <Stamp at={entry.kind === "tokens" ? entry.events[0].at : entry.at} className="text-[11px] text-slate-500" /></div>
@@ -527,12 +528,12 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
         </div>
       </div>
       {thread.kind === "team" && ["stopping", "stopped"].includes(thread.state) ? null : thread.readonly ? (
-        <div className="border-t border-white/8 bg-[#111827] px-6 py-4 text-center text-sm text-slate-500">Ticket thread · discuss on the Gitea issue</div>
+        <div className="border-t border-white/8 bg-(--surface-panel) px-6 py-4 text-center text-sm text-slate-500">Ticket thread · discuss on the Gitea issue</div>
       ) : (
-        <form onSubmit={send} className="border-t border-white/8 bg-[#111827] px-4 py-4 sm:px-7">
+        <form onSubmit={send} className="border-t border-white/8 bg-(--surface-panel) px-4 py-4 sm:px-7">
           <div className="mx-auto max-w-4xl">
             {notice && <p className="mb-2 text-sm text-amber-200" role="status">{notice}</p>}
-            <div className="flex items-center gap-2 rounded-2xl border border-white/10 bg-[#20283a] p-1.5 focus-within:border-violet-300/50">
+            <div className="flex items-center gap-2 rounded-2xl border border-white/10 bg-(--surface-composer) p-1.5 focus-within:border-violet-300/50">
               <input aria-label="Message" value={text} onChange={(e) => setText(e.target.value)} maxLength={8000}
                 className="h-10 min-w-0 flex-1 bg-transparent px-3 text-sm text-white outline-none placeholder:text-slate-400" placeholder="Steer or follow up…" />
               <button disabled={sending || !text.trim()} aria-label="Send message" className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-400 text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-40"><ArrowUp size={18} /></button>

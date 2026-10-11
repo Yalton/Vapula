@@ -150,6 +150,17 @@ def heartbeat(database, bead_id):
     return True
 
 
+def file_child(database, parent, title, body, *, labels, ref):
+    """File a child of *parent* once per external *ref*; its id, or None when
+    *ref* is already filed (a scan retried after a partial write)."""
+    if run_json(database, ["list", "--all", "--external-ref", ref, "--limit", "1"]):
+        return None
+    # --title and stdin, so a title or body that starts with "-" is never a flag.
+    return run(database, ["create", "--title", title, "--parent", parent, "--no-inherit-labels",
+                          "--labels", ",".join(labels), "--external-ref", ref,
+                          "--stdin", "--allow-empty-description", "--silent"],
+               actor=ACTOR, stdin=body).strip()
+
 def add_labels(database, bead_id, labels):
     run(database, ["label", "add", bead_id, ",".join(labels)], actor=ACTOR)
 

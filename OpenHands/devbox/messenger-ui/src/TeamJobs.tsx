@@ -1,12 +1,12 @@
 import { Dispatch, FormEvent, SetStateAction, useEffect, useRef, useState } from "react";
 import { ArrowRight, Plus, X } from "lucide-react";
 import { ApiError, api, changeTeam, Contact, createRepository, createTeamJob, isAuthLost, resolveRepository, StandingTeam, standingTeams, Team, teamJobs, Thread } from "./api";
-import { FieldMessage, type FieldError } from "./Settings";
+import { FieldMessage, type FieldError } from "./FieldMessage";
 import { defaultTeam, TeamForm } from "./TeamForm";
 import { fullTime, relativeTime, when } from "./time";
 
 const TEAM_REPOS = 5;  // TEAM_REPOS in messenger/server.py
-const input = "w-full rounded-xl border border-white/10 bg-[#0e1422] px-3 text-sm text-white outline-none placeholder:text-slate-500 focus:border-violet-300/60";
+const input = "w-full rounded-xl border border-white/10 bg-(--surface-input) px-3 text-sm text-white outline-none placeholder:text-slate-500 focus:border-violet-300/60";
 
 const titleOf = (t: Thread) => (t.instruction ?? "").split("\n")[0];
 /** "needs-you" reads "needs you"; direct thread states use underscores, team job states hyphens. */
@@ -130,6 +130,7 @@ function NewTeamJob({ contacts, onCreated, onAuthLost }:
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (repoBusy) return;
+    setError(null);
     setSending(true);
     // A null team (settings still loading) asks the server for the saved default team.
     createTeamJob(instruction, chosen, team, standingTeamId.trim().toLowerCase()).then(({ thread }) => onCreated(thread))
@@ -193,7 +194,7 @@ export function TeamJobs({ contacts, selected, onSelect, onAuthLost }:
       dialogRef.current.querySelector("textarea")?.focus();
     }
   }, [composing]);
-  return <section className="flex h-full min-h-0 flex-col border-r border-white/8 bg-[#151b2b]">
+  return <section className="flex h-full min-h-0 flex-col border-r border-white/8 bg-(--surface-sidebar)">
     <header className="border-b border-white/8 px-5 pb-5 pt-6">
       <div className="flex items-start justify-between gap-3">
         <div><div className="text-xs font-medium uppercase tracking-[.15em] text-violet-300">Teams</div>
@@ -207,7 +208,7 @@ export function TeamJobs({ contacts, selected, onSelect, onAuthLost }:
     <ul className="min-h-0 flex-1 space-y-1 overflow-y-auto px-2 py-3">
       {jobs.map((t) => <li key={t.id}><button onClick={() => onSelect(t)}
         aria-current={selected?.id === t.id ? "page" : undefined}
-        className={`w-full rounded-2xl px-3 py-3 text-left transition ${selected?.id === t.id ? "bg-[#283047] ring-1 ring-violet-300/20" : "hover:bg-white/5"}`}>
+        className={`w-full rounded-2xl px-3 py-3 text-left transition ${selected?.id === t.id ? "bg-(--surface-selected) ring-1 ring-violet-300/20" : "hover:bg-white/5"}`}>
         <span className="flex items-start justify-between gap-2">
           <span className="line-clamp-2 text-sm font-medium leading-5 text-slate-100">{titleOf(t)}</span>
           <span className={`state-pill state-${t.state} shrink-0`}>{stateLabel(t.state)}</span>
@@ -220,7 +221,7 @@ export function TeamJobs({ contacts, selected, onSelect, onAuthLost }:
       {jobs.length === 0 && <li className="px-5 py-10 text-center text-sm text-slate-500">No team jobs yet. Start one to begin.</li>}
     </ul>
     {composing && <dialog ref={dialogRef} onClose={() => { setComposing(false); requestAnimationFrame(() => newJobButtonRef.current?.focus()); }} aria-label="New team job"
-      className="m-auto max-h-[calc(100dvh-2rem)] w-[min(32rem,calc(100vw-2rem))] overflow-y-auto rounded-3xl border border-white/10 bg-[#171e30] p-6 text-slate-100 shadow-2xl shadow-black/50 backdrop:bg-[#050916]/80 backdrop:backdrop-blur-sm">
+      className="m-auto max-h-[calc(100dvh-2rem)] w-[min(32rem,calc(100vw-2rem))] overflow-y-auto rounded-3xl border border-white/10 bg-(--surface-dialog) p-6 text-slate-100 shadow-2xl shadow-black/50 backdrop:bg-(--scrim)/80 backdrop:backdrop-blur-sm">
         <div className="mb-5 flex items-center justify-between"><div><div className="text-xs uppercase tracking-[.15em] text-violet-300">Start a team job</div><h2 className="mt-1 text-xl font-semibold">New team job</h2></div>
           <button onClick={() => dialogRef.current?.close()} aria-label="Close new team job" className="rounded-lg p-2 text-slate-400 hover:bg-white/5 hover:text-white"><X size={18} /></button></div>
         <NewTeamJob contacts={contacts} onAuthLost={onAuthLost} onCreated={(t) => { setComposing(false); load(); onSelect(t); }} />
@@ -228,7 +229,8 @@ export function TeamJobs({ contacts, selected, onSelect, onAuthLost }:
   </section>;
 }
 
-/** The job's team and repositories, changed in a dialog; the server's field errors show under their fields. */
+/** The job's team and repositories, changed in a dialog; the server's field errors show under their fields.
+ * Only for a job that has a team: the caller hides it otherwise. */
 export function ChangeTeam({ thread, contacts, onSaved, onAuthLost }:
   { thread: Thread; contacts: Contact[]; onSaved: (t: Thread) => void; onAuthLost: () => void }) {
   const [open, setOpen] = useState(false);
@@ -265,13 +267,12 @@ export function ChangeTeam({ thread, contacts, onSaved, onAuthLost }:
   return <>
     <button ref={buttonRef} onClick={start} className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5">Change team</button>
     {open && <dialog ref={dialogRef} onClose={() => { setOpen(false); requestAnimationFrame(() => buttonRef.current?.focus()); }} aria-label="Change team"
-      className="m-auto max-h-[calc(100dvh-2rem)] w-[min(32rem,calc(100vw-2rem))] overflow-y-auto rounded-3xl border border-white/10 bg-[#171e30] p-6 text-slate-100 shadow-2xl shadow-black/50 backdrop:bg-[#050916]/80 backdrop:backdrop-blur-sm">
+      className="m-auto max-h-[calc(100dvh-2rem)] w-[min(32rem,calc(100vw-2rem))] overflow-y-auto rounded-3xl border border-white/10 bg-(--surface-dialog) p-6 text-slate-100 shadow-2xl shadow-black/50 backdrop:bg-(--scrim)/80 backdrop:backdrop-blur-sm">
       <div className="mb-5 flex items-center justify-between"><div><div className="text-xs uppercase tracking-[.15em] text-violet-300">This job only</div><h2 className="mt-1 text-xl font-semibold">Change team</h2></div>
         <button onClick={() => dialogRef.current?.close()} aria-label="Close change team" className="rounded-lg p-2 text-slate-400 hover:bg-white/5 hover:text-white"><X size={18} /></button></div>
       {/* noValidate: the server's limits and messages are the ones that count. */}
       <form onSubmit={submit} noValidate className="space-y-5">
-        {team ? <TeamForm agents={contacts} value={team} onChange={setTeam} error={error} />
-          : <p className="text-xs text-slate-500" role="status">This job has no team to change.</p>}
+        {team && <TeamForm agents={contacts} value={team} onChange={setTeam} error={error} />}
         <RepoChoice chosen={chosen} onChosen={setChosen} onBusyChange={setRepoBusy} error={error} onAuthLost={onAuthLost} />
         {error && !placed && <p className="text-sm text-rose-300" role="alert">{error.message}</p>}
         <button disabled={saving || !team || repoBusy} className="flex h-11 w-full items-center justify-center rounded-xl bg-violet-400 font-semibold text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-50">

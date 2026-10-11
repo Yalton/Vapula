@@ -8,15 +8,17 @@ from pathlib import Path
 
 
 class BeadsMirror:
-    def __init__(self, db_dir, bd_bin="bd", timeout=5):
-        self.db_dir, self.bd_bin, self.timeout = Path(db_dir), bd_bin, timeout
+    # Routine calls take under a second, so a short timeout keeps a stuck bd from stalling a controller tick.
+    # Only a first-time bd init, which builds an embedded Dolt store, needs longer: about 3 s idle, 8 s under load.
+    def __init__(self, db_dir, bd_bin="bd", timeout=10, init_timeout=60):
+        self.db_dir, self.bd_bin, self.timeout, self.init_timeout = Path(db_dir), bd_bin, timeout, init_timeout
 
-    def _run(self, *args, _cwd=None):
+    def _run(self, *args, _cwd=None, _timeout=None):
         cmd = [self.bd_bin]
         if _cwd is None:
             cmd += ["-C", str(self.db_dir)]
         done = subprocess.run(cmd + list(args), capture_output=True,
-                              text=True, timeout=self.timeout, check=False, cwd=_cwd)
+                              text=True, timeout=_timeout or self.timeout, check=False, cwd=_cwd)
         if done.returncode:
             raise RuntimeError(f"bd {args[0]} failed: {(done.stderr or done.stdout)[-300:]}")
         return done.stdout
@@ -34,9 +36,10 @@ class BeadsMirror:
         # workspace, so establish a boundary at the Messenger-owned directory.
         if not (self.db_dir / ".git").exists():
             subprocess.run(["git", "init", "-q", str(self.db_dir)],
-                           capture_output=True, text=True, timeout=self.timeout, check=True)
+                           capture_output=True, text=True, timeout=self.init_timeout, check=True)
         self._run("init", "--prefix", "msg", "--non-interactive", "--init-if-missing",
-                  "--stealth", _cwd=str(self.db_dir))
+                  "--stealth", _cwd=str(self.db_dir),
+                  _timeout=self.timeout if (self.db_dir / ".beads").exists() else self.init_timeout)
         location = json.loads(self._run("where", "--json"))["path"]
         expected = (self.db_dir / ".beads").resolve()
         if Path(location).resolve() != expected:
@@ -83,6 +86,10 @@ class BeadsMirror:
                                                "--external-ref", external_ref, "--json"))
             else:
                 bead = self.create_child(title, description, parent_id, None)
+        self.depend(bead, depends_on_ids)
+        return bead
+
+    def depend(self, bead, depends_on_ids):
         for other in depends_on_ids:
             if bead != other:
                 try:
@@ -91,7 +98,6 @@ class BeadsMirror:
                     existing = json.loads(self._run("dep", "list", bead, "--json") or "[]")
                     if not any(item.get("id") == other for item in existing):
                         raise
-        return bead
 
     def close(self, bead_id, reason):
         data = json.loads(self._run("show", bead_id, "--json") or "[]")

@@ -45,6 +45,7 @@ class TeamRunner:
         self._mirror_failed_until = {}
         self._mirror_reconcile_at = 0
         self._mirror_last_job = None
+        self._repeating = {}  # job id -> the error last logged for a job that retries it every tick
 
     # -- the loop
     def tick(self):
@@ -55,6 +56,13 @@ class TeamRunner:
                 self._resume(job)
             else:
                 self._drain(job)
+        for job in self.store.ended_team_holding_work():
+            try:
+                self._wind_down(job, f"the team job {job['state']}")
+            except Exception as exc:  # noqa: BLE001 - retried next tick; one job must not block the rest
+                self._log_once(job, f"{job['state']} wind-down: {self.e._clean(exc, 300)}")
+            else:
+                self._repeating.pop(job["id"], None)
         for job in self.store.open_team():
             self.step(job)
 
@@ -135,8 +143,9 @@ class TeamRunner:
         try:
             try:
                 self._advance_pieces(job, Store.team(job), self.e.cfg.settings())
+                self._repeating.pop(job["id"], None)
             except Exception as exc:  # noqa: BLE001 - piece failure must not skip worker deadlines
-                print(f"messenger: {job['id']} needs-you: {self.e._clean(exc, 300)}", file=sys.stderr)
+                self._log_once(job, f"needs-you: {self.e._clean(exc, 300)}")
             for role in ("lead", "final-review"):
                 try:
                     attempt = self._live(job, role)
@@ -156,6 +165,11 @@ class TeamRunner:
         finally:
             self._parked = False
 
+    def _log_once(self, job, text):
+        if self._repeating.get(job["id"]) != text:
+            self._repeating[job["id"]] = text
+            print(f"messenger: {job['id']} {text}", file=sys.stderr)
+
     def _wake(self, job, text):
         """Wake the lead; a job that needs you wakes only for the owner, so its pieces' news waits."""
         if not self._parked:
@@ -163,6 +177,7 @@ class TeamRunner:
 
     def _resume(self, job):
         """A message, a retry or a team change wakes a job that needs you; its counters start afresh."""
+        self._repeating.pop(job["id"], None)
         if "timed out after" in job["reason"]:
             self.store.add_checkpoint(job["id"], f"parked-worker: {job['reason']}")
         for p in self.store.pieces(job["id"]):
@@ -359,7 +374,7 @@ class TeamRunner:
         Returns (attempt id, "") or (None, why it could not start). *extra_repos* are
         (repo, source) pairs, checked out under .fleet-repos/; their starting shas
         are returned through self.prepared. An *optional* repo that cannot be checked
-        out is left out, with why, in self.dropped.
+        out is left out, with why, in self.dropped. A callable *prompt* is built once they are.
         """
         use_opencode = (not read_only and provider in usage.LOCAL_TIERS and self.e.opencode_runtime is not None)
         quota_prior = self._quota_prior(job, role, piece_id)
@@ -370,9 +385,11 @@ class TeamRunner:
                     and not (role == "piece-review" and resolved.model != quota_prior["model"])):
                 resolved = type(resolved)(resolved.runtime, resolved.provider, quota_prior["model"], resolved.endpoint)
             use_opencode = not read_only and self.e.opencode_runtime is not None
-            prompt += ("\n\nThe frontier subscription reached its usage limit. Continue this same "
+            handoff = ("\n\nThe frontier subscription reached its usage limit. Continue this same "
                        "assignment from the files already present. Inspect unfinished work and finish it; "
                        "do not repeat completed pieces or reviews.")
+        else:
+            handoff = ""
         attempt_id = name = None
         self.prepared, self.dropped = {}, {}
         try:
@@ -411,6 +428,7 @@ class TeamRunner:
                     # git's own message says why (not found, no access); the exception text alone does not.
                     said = getattr(exc, "stderr", None) or ""
                     self.dropped[repo] = self.e._clean(f"{exc} {said}".strip(), 300)
+            prompt = (prompt() if callable(prompt) else prompt) + handoff
             for file_name, text in (() if quota_prior else (files or {}).items()):
                 (Path(workdir) / file_name).write_text(text)
             # Team workers are one turn each: never resumed, so no Claude session is kept.
@@ -493,8 +511,9 @@ class TeamRunner:
         extra = [(r, repo_settings[r]["integration_branch"]) for r in repos[1:]]
         extra += [(r, "origin/HEAD") for r in readable]
         clone = self.e.git.clone_url(main)
-        prompt = team_prompts.lead_prompt(main_repo=main, other_repos=repos[1:] + readable,
-                                          epic_mode=bool(job["epic_mode"]))
+        prompt = lambda: team_prompts.lead_prompt(  # noqa: E731 - built after unclonable readable repos drop
+            main_repo=main, other_repos=repos[1:] + [r for r in readable if r not in self.dropped],
+            epic_mode=bool(job["epic_mode"]))
         messages = [m["text"] for m in self.store.messages(job["id"])]
         builders = team_rules.builder_order(team, settings_doc)
         resuming = self._quota_prior(job, "lead") is not None
@@ -627,7 +646,7 @@ class TeamRunner:
                                           f"Reassigned to {agent} by the team lead; the piece is rebuilt.")
                     self.store.update_piece(job["id"], pid, builder=agent, state="pending", note="", failures=0,
                                             review_rounds=0, rebases=0, commit_sha="", checkout="",
-                                            pr_number=None, pr_url="")
+                                            pr_number=None, pr_url="", last_failure="")
             elif "cancel_pieces" in action:
                 for pid in action["cancel_pieces"]:
                     self._cancel_piece(job, pid, action["why"])
@@ -733,7 +752,7 @@ class TeamRunner:
             clone, source = self.e.git.clone_url(p["repo"]), settings["integration_branch"]
         latest = [r for r in self.store.reviews(job["id"]) if r["kind"] == "piece" and r["piece_id"] == p["id"]]
         notes = latest[-1]["notes"] if latest and latest[-1]["verdict"] == "changes" and p["review_rounds"] else []
-        failure = p["note"][len("retrying: "):] if p["note"].startswith("retrying: ") else ""
+        failure = p["last_failure"]
         merged = [m for m in self.store.pieces(job["id"]) if m["state"] == "merged"]
         n = len(self._attempts(job, "builder", p["id"])) + 1
         attempt_id, problem = self._start(
@@ -748,7 +767,8 @@ class TeamRunner:
         if attempt_id is None:
             return self._piece_failed(job, p, f"launch failed: {problem}")
         starting = p["starting_sha"] or self.store.attempt(attempt_id)["starting_sha"]
-        self.store.update_piece(job["id"], p["id"], state="building", branch=branch, note="", starting_sha=starting)
+        self.store.update_piece(job["id"], p["id"], state="building", branch=branch, note="",
+                                starting_sha=starting, last_failure="")
 
     def _building(self, job, p, team, settings_doc):
         attempt = self._live(job, "builder", p["id"])
@@ -811,11 +831,15 @@ class TeamRunner:
     def _piece_failed(self, job, p, reason):
         if p["failures"] < 1:
             self.store.update_piece(job["id"], p["id"], state="pending", failures=p["failures"] + 1,
-                                    note=f"retrying: {reason[:500]}")
+                                    note=f"retrying: {reason[:500]}", last_failure=reason[:500])
         else:
             self._stuck(job, p, reason)
 
+    def _forget_conflict(self, job, p):
+        self.e._unmergeable.pop(f"{job['id']}/{p['id']}", None)  # keyed like _awaiting_ci's conflict checks
+
     def _stuck(self, job, p, reason):
+        self._forget_conflict(job, p)
         self._close_open_pull(job, p, f"Fleet Messenger piece {p['id']} of job {job['id']} is stuck: {reason}")
         self.store.update_piece(job["id"], p["id"], state="stuck", note=reason[:1000])
         self._wake(job, f"piece-stuck:{p['id']}")
@@ -987,6 +1011,7 @@ class TeamRunner:
         self._merged(job, p)
 
     def _merged(self, job, p):
+        self._forget_conflict(job, p)
         self.store.update_piece(job["id"], p["id"], state="merged", note="")
         if p["pr_number"]:
             self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="merged", repo=p["repo"])
@@ -996,6 +1021,7 @@ class TeamRunner:
     def _cancel_piece(self, job, pid, why):
         """Stop the piece's live workers and close its open pull request."""
         p = self.store.piece(job["id"], pid)
+        self._forget_conflict(job, p)
         self._stop_live(job, lambda attempt: attempt["piece_id"] == pid, why)
         if p["state"] != "merged":
             self._close_open_pull(job, p, f"Cancelled by the team lead: {why}")
@@ -1005,8 +1031,11 @@ class TeamRunner:
         """A finished job holds no fleet slot and leaves no pull request for the scanner to merge."""
         self._stop_live(job, lambda attempt: True, why)
         for p in self.store.pieces(job["id"]):
+            self._forget_conflict(job, p)
             if p["state"] != "merged":
                 self._close_open_pull(job, p, f"Fleet Messenger job {job['id']} finished without this piece.")
+            if p["state"] in pieces.ACTIVE:
+                self.store.update_piece(job["id"], p["id"], state="cancelled", note=why[:1000])
 
     def stop_pulls(self, job):
         """Retain merged pieces and close every unfinished piece's merge path."""
@@ -1076,7 +1105,7 @@ class TeamRunner:
             prior = None
         resuming = prior is not None
         if job["final_rounds"] >= self.e.cfg.limit("final_rounds") and not resuming:
-            return self._needs_you(job, f"the final review found gaps {job['final_rounds']} times; "
+            return self._needs_you(job, f"the final review ran {job['final_rounds']} times; "
                                         f"send a message or retry to continue")
         reviewer = team["final_reviewer"]
         provider, why = (("local", "") if prior
@@ -1255,12 +1284,17 @@ class TeamRunner:
                 epic = (next((e for e in self.store.epics(job["id"]) if e["epic_id"] == epic_id), None)
                         if job["epic_mode"] else None)
                 piece_parent = epic["bd_id"] if epic and epic["bd_id"] else parent
-                args = (p["title"], f"{p['description']}\n\nDone when: {p['acceptance']}",
-                        piece_parent, [ids[d] for d in p["depends_on"] if ids.get(d)])
+                args = (p["title"], f"{p['description']}\n\nDone when: {p['acceptance']}", piece_parent, [])
                 bead = (mirror.create_piece(*args, external_ref=f"messenger-{job['id']}-{p['id']}")
                         if job["epic_mode"] else mirror.create_piece(*args))
+                # Record the bead before linking it, so a failed dep add never orphans it.
                 self.store.update_piece(job["id"], p["id"], bd_id=bead or "")
                 ids[p["id"]] = bead
+                try:
+                    mirror.depend(bead, [ids[d] for d in p["depends_on"] if ids.get(d)])
+                except Exception as exc:  # noqa: BLE001 - a missing link must not stop the rest of the batch
+                    print(f"messenger: {job['id']} piece {p['id']} dependency mirror failed: {self.e._clean(exc)}",
+                          file=sys.stderr)
         except Exception as exc:  # noqa: BLE001 - the mirror is a view; the job goes on without it
             self._mirror_failed_until[job["id"]] = self.e.clock() + 60
             print(f"messenger: {job['id']} beads mirror failed: {self.e._clean(exc)}", file=sys.stderr)

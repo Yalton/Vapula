@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import shutil
 import unittest
@@ -231,6 +233,21 @@ class FinalTests(TeamCase):
         stop.assert_called_once_with(attempt["container"])
         self.assertEqual(self.store.attempt(attempt["id"])["status"], "TIMED_OUT")
         self.assertEqual(self.thread()["state"], "needs-you")
+    def test_a_parked_piece_error_is_logged_once_not_every_tick(self):
+        self.tick()
+        self.store.set_state(self.job, "needs-you", "waiting for owner")
+        err = io.StringIO()
+        with patch.object(self.eng.team, "_advance_pieces", side_effect=RuntimeError("Gitea down")), \
+                contextlib.redirect_stderr(err):
+            for _ in range(3):
+                self.eng.team.tick()
+        self.assertEqual(err.getvalue().count("Gitea down"), 1, err.getvalue())
+        self.eng.team.tick()  # the piece steps again
+        with patch.object(self.eng.team, "_advance_pieces", side_effect=RuntimeError("Gitea down")), \
+                contextlib.redirect_stderr(err):
+            self.eng.team.tick()
+        self.assertEqual(err.getvalue().count("Gitea down"), 2, err.getvalue())
+
     def test_final_review_quota_handoff_keeps_the_same_round_and_requires_a_verdict(self):
         self.merged_one()
         raw = json.loads((self.root / "fleet.json").read_text())
@@ -303,7 +320,27 @@ class FinalTests(TeamCase):
                          [["no lobby"], ["no lobby"]])
         self.lead_says({"final_review": True})
         self.assertEqual(self.thread()["state"], "needs-you")
-        self.assertIn("final review", self.thread()["reason"])
+        self.assertIn("the final review ran 2 times", self.thread()["reason"])
+
+    def assert_final_review_failed(self, files=None, status="FINISHED", why=""):
+        self.merged_one()
+        self.lead_says({"final_review": True})
+        self.finish("final-review", files=files, status=status)
+        self.tick()
+        self.assertIsNone(self.live("final-review"))
+        self.assertTrue(self.woke(f"final-review-failed: {why}"), self.store.checkpoints(self.job))
+        self.assertFalse(self.woke("final-review-done"))
+        self.assertEqual([r for r in self.store.reviews(self.job) if r["kind"] == "final"], [])
+
+    def test_a_final_reviewer_that_ends_unfinished_wakes_the_lead_without_a_review(self):
+        self.assert_final_review_failed(status="ERROR", why="the final reviewer ended ERROR")
+
+    def test_a_final_reviewer_without_a_verdict_wakes_the_lead_without_a_review(self):
+        self.assert_final_review_failed(why="the reviewer wrote no .fleet-final-review.json")
+
+    def test_a_final_reviewer_with_an_invalid_verdict_wakes_the_lead_without_a_review(self):
+        self.assert_final_review_failed(files={".fleet-final-review.json": {"verdict": "maybe"}},
+                                        why=".fleet-final-review.json needs a verdict of approve or gaps")
 
     def test_done_after_a_refused_final_review_leaves_the_job_needing_you(self):
         self.merged_one()
@@ -335,6 +372,27 @@ class FinalTests(TeamCase):
         self.assertEqual(self.store.live_attempts(self.job), [])
         self.git.close_pull.assert_called_once()
         self.assertEqual(self.git.close_pull.call_args.args[:2], ("o/r", 1))
+
+    def test_a_failed_job_stops_its_workers_and_closes_open_pull_requests_once(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2")]})
+        self.finish("builder", "p2")
+        self.tick()
+        self.review("p2", "approve")
+        self.git.pull.return_value = {"state": "open", "merged": False}
+        live = self.live("builder", "p1")
+        self.store.set_state(self.job, "failed", "gave up")
+        self.eng.team.tick()
+        self.assertIsNotNone(self.store.attempt(live["id"])["finished_at"])
+        self.assertEqual(self.store.live_attempts(self.job), [])
+        self.assertEqual(self.eng.running_count(), 0)
+        self.git.close_pull.assert_called_once()
+        self.assertEqual(self.git.close_pull.call_args.args[:2], ("o/r", 1))
+        self.assertEqual({p["state"] for p in self.store.pieces(self.job)}, {"cancelled"})
+        calls = self.git.pull.call_count
+        self.eng.team.tick()
+        self.assertEqual((self.git.pull.call_count, self.git.close_pull.call_count), (calls, 1))
+        self.assertEqual(self.thread()["state"], "failed")
 
     def test_an_unavailable_final_reviewer_wakes_the_lead(self):
         self.merged_one()

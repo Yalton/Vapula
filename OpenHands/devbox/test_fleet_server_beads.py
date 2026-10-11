@@ -28,7 +28,7 @@ class FakeBd:
     """
 
     VERBS = ("init", "config", "count", "ready", "show", "note", "close", "unclaim", "label",
-             "remember", "memories", "update", "heartbeat")
+             "remember", "memories", "update", "heartbeat", "list", "create")
 
     def __init__(self, answers=None, fail=(), existing=False, bare=False):
         self.calls, self.answers, self.fail = [], answers or {}, set(fail)
@@ -286,6 +286,26 @@ class CommandTests(ServerBeadsTestCase):
         self.assertEqual(fake.calls[-1][0][-5:],
                          ["remember", "--key", "fleet-vap-1-1", "--", "-starts with a dash"])
 
+    def test_file_child_creates_one_child_per_external_ref(self):
+        fake = self.bd(answers={"list": "[]", "create": "vap-1.1\n"})
+        self.assertEqual(server_beads.file_child("vap", "vap-1", "-odd title", "", labels=["tier:local"],
+                                                 ref="fleet-discovery:ab"), "vap-1.1")
+        lookup = fake.commands("list")[-1]
+        self.assertEqual(lookup[lookup.index("list"):],
+                         ["list", "--all", "--external-ref", "fleet-discovery:ab", "--limit", "1", "--json"])
+        command, kwargs = fake.calls[-1]
+        self.assertEqual(command[command.index("--actor") + 1], "fleet")
+        self.assertEqual(command[command.index("create"):], [
+            "create", "--title", "-odd title", "--parent", "vap-1", "--no-inherit-labels",
+            "--labels", "tier:local", "--external-ref", "fleet-discovery:ab",
+            "--stdin", "--allow-empty-description", "--silent"])
+        self.assertEqual(kwargs["input"], "")
+
+    def test_file_child_skips_a_ref_already_filed(self):
+        fake = self.bd(answers={"list": json.dumps([{"id": "vap-1.1"}])})
+        self.assertIsNone(server_beads.file_child("vap", "vap-1", "t", "b", labels=[], ref="r"))
+        self.assertEqual(fake.commands("create"), [])
+
     def test_release_hands_back_only_a_fleet_claim(self):
         fake = self.bd()
         self.assertTrue(server_beads.release("vap", "vap-1", "ladder exhausted"))
@@ -382,7 +402,10 @@ class _RealServerCase(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         root = self.root = Path(self.temp.name)
-        env = self.env = {**os.environ, "DOLT_ROOT_PATH": str(root / "dolt-home")}
+        # Every dolt command otherwise spawns a detached `dolt send-metrics`
+        # that rewrites dolt-home after the test, racing the rmtree (vap-kig).
+        env = self.env = {**os.environ, "DOLT_ROOT_PATH": str(root / "dolt-home"),
+                          "DOLT_DISABLE_EVENT_FLUSH": "1"}
         for key, value in (("user.name", "test"), ("user.email", "test@example.invalid")):
             subprocess.run(["dolt", "config", "--global", "--add", key, value], env=env,
                            check=True, capture_output=True)

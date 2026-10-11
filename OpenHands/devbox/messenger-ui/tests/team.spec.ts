@@ -2,6 +2,8 @@ import { expect, test, type Page } from "@playwright/test";
 
 // A known default team of live direct agents, whatever earlier specs saved.
 const TEAM = { lead: "frontier", builders: ["local"], piece_reviewer: "local", final_reviewer: "frontier", max_parallel: 1 };
+// The default team before this file first set TEAM; afterAll puts it back for the specs that follow.
+let original: { team: unknown } | null = null;
 
 async function openTeamJobs(page: Page) {
   await page.goto("/");
@@ -9,13 +11,31 @@ async function openTeamJobs(page: Page) {
   await page.getByRole("button", { name: "Sign in" }).click();
   const teamJobs = page.getByRole("button", { name: "Team jobs" });
   await expect(teamJobs).toBeVisible();  // signed in: the settings calls below carry the session
+  const { status, before } = await page.evaluate(async (team) => {
+    const { settings } = await (await fetch("/api/settings")).json();
+    const res = await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ settings: { ...settings, team }, version: settings.version }) });
+    return { status: res.status, before: settings.team };
+  }, TEAM);
+  expect(status).toBe(200);
+  original ??= { team: before };
+  await teamJobs.click();
+}
+
+test.afterAll(async ({ browser }) => {
+  if (!original) return;
+  const page = await browser.newPage();
+  await page.goto("/");
+  await page.getByLabel("Password").fill("pw");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("button", { name: "Team jobs" })).toBeVisible();
   expect(await page.evaluate(async (team) => {
     const { settings } = await (await fetch("/api/settings")).json();
     return (await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ settings: { ...settings, team }, version: settings.version }) })).status;
-  }, TEAM)).toBe(200);
-  await teamJobs.click();
-}
+  }, original.team)).toBe(200);
+  await page.close();
+});
 
 test("a team job starts from the Team jobs list", async ({ page }) => {
   await page.route("**/api/repositories/resolve?*", async (route) => route.fulfill({
@@ -249,6 +269,18 @@ test("a field error from the server shows under its field", async ({ page }) => 
   await page.getByLabel("What should the team build?").fill("x");
   await page.getByRole("button", { name: "Start" }).click();
   await expect(page.getByTestId("error-repos")).toHaveText("Choose between one and 5 repositories.");
+  // A second Start clears the last refusal while it waits for the server's answer.
+  let answer!: () => void;
+  await page.route("**/api/threads", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    await new Promise<void>((resolve) => { answer = resolve; });
+    await route.fulfill({ status: 400, json: { error: "Choose between one and 5 repositories.", field: "repos" } });
+  });
+  await page.getByRole("button", { name: "Start" }).click();
+  await expect(page.getByRole("button", { name: "Starting…" })).toBeVisible();
+  await expect(page.getByTestId("error-repos")).toHaveCount(0);
+  answer();
+  await expect(page.getByTestId("error-repos")).toBeVisible();
 });
 
 test("each team job shows how many of its pieces have merged", async ({ page }) => {
@@ -482,6 +514,26 @@ test("the header shows the job's team", async ({ page }) => {
   await expect(team).toContainText(`Reviewers ${name.claude}/${name.frontier}`);
   await expect(team).toContainText("3 at a time");
   await expect(team).toContainText("yalt/agent-integration-lab");
+  // A team job has no one agent, so the header shows no agent's picture.
+  const header = page.locator("header").filter({ has: page.getByTestId("state") });
+  await expect(header.getByRole("img", { name: / avatar$/ })).toHaveCount(0);
+});
+
+test("a team job with no team offers no Change team", async ({ page }) => {
+  await openTeamJobs(page);
+  // The job as the server sends it, but with no team (fetched in the page, which carries the session).
+  const job = await page.evaluate(async () => {
+    const { threads } = await (await fetch("/api/threads?kind=team")).json();
+    const id = threads.find((thread: { instruction: string }) => thread.instruction === "Keep the old team").id;
+    return { ...(await (await fetch(`/api/threads/${id}`)).json()), team: null };
+  });
+  await page.route(`**/api/threads/${job.id}`, (route) =>
+    route.request().method() === "GET" ? route.fulfill({ json: job }) : route.fallback());
+  // The live stream would send the job's real team back.
+  await page.route(`**/api/threads/${job.id}/stream?*`, (route) => route.abort());
+  await page.getByRole("button", { name: /Keep the old team/ }).click();
+  await expect(page.getByTestId("state")).toHaveText("needs you");
+  await expect(page.getByRole("button", { name: "Change team" })).toHaveCount(0);
 });
 
 test("needs-you explains why and offers Retry", async ({ page }) => {

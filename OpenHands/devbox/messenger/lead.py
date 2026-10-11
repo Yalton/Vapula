@@ -10,8 +10,8 @@ from messenger.pieces import ACTIVE
 LEAD_FILE = ".fleet-lead.json"
 STATE_FILE = ".fleet-lead-state.json"
 ACTIONS = ("say", "read_repos", "ask_repo", "plan_epics", "add_pieces", "reassign", "cancel_pieces", "final_review", "done")
-PIECE_ID = re.compile(r"p[0-9]{1,3}")
-EPIC_ID = re.compile(r"e[0-9]{1,3}")
+PIECE_ID = re.compile(r"p(?:0|[1-9][0-9]{0,2})")  # no leading zeros, so p01 can never shadow p1
+EPIC_ID = re.compile(r"e(?:0|[1-9][0-9]{0,2})")
 AGENT_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 TEXT_LIMIT = 4000
@@ -60,7 +60,7 @@ def _action(raw):
     if len(kinds) != 1:
         raise ValueError(f"each action needs exactly one of: {', '.join(ACTIONS)}")
     kind = kinds[0]
-    extra = set(raw) - {kind, "why"}
+    extra = set(raw) - {kind, *(("why",) if kind in ("ask_repo", "cancel_pieces") else ())}
     if extra:
         raise ValueError(f"unexpected keys in {kind}: {sorted(extra)}")
     value = raw[kind]

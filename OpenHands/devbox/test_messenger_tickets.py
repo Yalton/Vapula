@@ -37,6 +37,14 @@ class TicketTests(unittest.TestCase):
         self.assertEqual(self.store.thread("t-fleet-worker-2")["state"], "finished")
         self.assertEqual(self.store.thread("t-fleet-worker-1")["title"], "Fix it")
 
+    def test_a_bead_ticket_is_titled_by_its_bead_id(self):
+        entry = dict(ENTRY, issue=None, source_bead="vap-1")
+        with patch("fleet.view_registry.load", return_value={"fleet-worker-1": entry}):
+            tickets.sync(self.store)
+        thread = self.store.thread("t-fleet-worker-1")
+        self.assertIsNone(thread["issue"])
+        self.assertEqual(thread["title"], "vap-1 Fix it")
+
     def test_malformed_entries_are_skipped(self):
         with patch("fleet.view_registry.load", return_value={"x": {"container": "x"}, "y": "junk"}):
             self.assertEqual(tickets.sync(self.store), [])

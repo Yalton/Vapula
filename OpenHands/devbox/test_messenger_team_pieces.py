@@ -124,6 +124,25 @@ class BuildTests(Planned):
         self.assertEqual(p["state"], "stuck")
         self.assertTrue(self.woke("piece-stuck:p1"))
 
+    def test_a_rebuild_that_waits_for_a_worker_keeps_the_failure_reason(self):
+        self.plan(piece("p1"))
+        attempt = self.live("builder", "p1")
+        self.gated[attempt["id"]] = engine.Gate(None, None, "verification failed: boom", False)
+        self.finish("builder", "p1")
+        others = []
+        for i in range(self.workers):
+            others.append(self.store.create_direct("local", "o/r", f"other task {i}"))
+            self.store.set_state(others[-1], "running", "")
+        self.tick()
+        p = self.store.piece(self.job, "p1")
+        self.assertEqual(p["state"], "pending")
+        self.assertIn("waiting for a free worker", p["note"])
+        for other in others:
+            self.store.set_state(other, "merged", "")
+        self.tick()
+        self.assertNotEqual(self.live("builder", "p1")["id"], attempt["id"])
+        self.assertIn("verification failed: boom", self.launch.call_args.args[1])
+
     def test_builder_timeout_stops_worker_and_retries(self):
         self.plan(piece("p1"))
         first = self.live("builder", "p1")

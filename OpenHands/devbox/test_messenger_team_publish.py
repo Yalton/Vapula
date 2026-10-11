@@ -80,6 +80,25 @@ class PublishTests(TeamCase):
         # One close for the rebuild, one for the rebuilt piece's pull request when it sticks.
         self.assertEqual([c.args[:2] for c in self.git.close_pull.call_args_list], [("o/r", 1), ("o/r", 2)])
 
+    def unmergeable_then(self, **ending):
+        self.approved(piece("p1"))
+        self.pull(mergeable=False)
+        self.git.check_state.return_value = "green"
+        self.eng.clock = lambda: 0
+        self.tick()  # first sighting, not yet confirmed
+        self.assertIn(f"{self.job}/p1", self.eng._unmergeable)
+        self.pull(**ending)
+        self.tick()
+        self.assertNotIn(f"{self.job}/p1", self.eng._unmergeable)
+
+    def test_an_unmergeable_sighting_is_forgotten_when_the_pull_request_merges(self):
+        self.unmergeable_then(merged=True)
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "merged")
+
+    def test_an_unmergeable_sighting_is_forgotten_when_the_pull_request_closes(self):
+        self.unmergeable_then(state="closed")
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "stuck")
+
     def test_conflict_rebuild_waits_when_fleet_fills_after_publication(self):
         self.approved(piece("p1"))
         self.pull(mergeable=False)

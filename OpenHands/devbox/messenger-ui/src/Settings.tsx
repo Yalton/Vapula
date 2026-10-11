@@ -2,6 +2,7 @@ import { ChangeEvent, useEffect, useRef, useState } from "react";
 import { Archive, ArrowDown, ArrowLeft, ArrowUp, GripVertical, Plus, Trash2, Upload } from "lucide-react";
 import { AgentSettings, ApiError, api, Contact, EngineSettings, FleetLimits, FleetSettings, isAuthLost, LocalProvider, ModelsReply, Team } from "./api";
 import { AgentAvatar } from "./AgentIdentity";
+import { FieldMessage, type FieldError } from "./FieldMessage";
 import { defaultTeam, TeamForm } from "./TeamForm";
 
 // Copied from ENGINES in fleet/settings.py, the source of truth; keep the two in step.
@@ -23,11 +24,9 @@ const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.
 const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team" } as const;
 const CONFLICT = "settings changed elsewhere; reload and reapply";
 const AVATAR_SIZE = 256;
-const input = "mt-1 w-full rounded-xl border border-white/10 bg-[#0e1422] px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
+const input = "mt-1 w-full rounded-xl border border-white/10 bg-(--surface-input) px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
 const label = "block text-xs font-medium text-slate-300";
 const button = "inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50";
-
-export type FieldError = { field: string; message: string };
 
 const engineKey = (engine: EngineSettings) => `${engine.runtime}/${engine.provider}`;
 
@@ -98,13 +97,16 @@ const OTHER = "__other__";
 function ModelField({ id, title, textLabel, value, listing, error, onChange }: {
   id: string; title: string; textLabel: string; value: string; listing: ModelsReply | undefined;
   error: React.ReactNode; onChange: (value: string) => void }) {
-  // Once the typed input is shown it stays until the user picks from the select.
-  const [typed, setTyped] = useState(false);
   const known = listing?.models ?? [];
   // With no list (loading, failed, empty) the select holds just the current value.
   const usable = known.length > 0;
   const wants = usable ? !known.some((m) => m.id === value) : value === "";
-  useEffect(() => { if (wants) setTyped(true); }, [wants]);
+  // Once the typed input is shown it stays until the user picks from the select. It is set
+  // while rendering, not in an effect: an effect left a gap after the list arrived in which
+  // a pick from the select was then overwritten, leaving the typed input up.
+  const [typed, setTyped] = useState(wants);
+  const [wanted, setWanted] = useState(wants);
+  if (wants !== wanted) { setWanted(wants); if (wants) setTyped(true); }
   const typing = typed || wants;
   const options = usable ? known : value ? [{ id: value, name: value }] : [];
   const text = (m: { id: string; name: string }) =>
@@ -122,11 +124,6 @@ function ModelField({ id, title, textLabel, value, listing, error, onChange }: {
     {listing?.error && <p id={`${id}-error`} className="mt-1 text-xs text-amber-300">{listing.error}</p>}
     {error}
   </div>;
-}
-
-export function FieldMessage({ error, field, name }: { error: FieldError | null; field: string; name: string }) {
-  if (!error || error.field !== field) return null;
-  return <p className="mt-1 text-xs text-rose-300" role="alert" data-testid={`error-${name}`}>{error.message}</p>;
 }
 
 export function Settings({ contacts, onBack, onSaved, onAuthLost }:
@@ -269,7 +266,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const select = (agent: AgentSettings) => { setDraft(agent); setPicture(""); setError(null); setNotice(""); setWarnings([]); };
 
   if (!settings || !fleet) {
-    return <main className="flex h-full items-center justify-center bg-[#0c1221] text-sm text-slate-400">
+    return <main className="flex h-full items-center justify-center bg-(--surface-main) text-sm text-slate-400">
       {error ? <span role="alert" className="text-rose-300">{error.message}</span> : <span role="status">Loading settings…</span>}
     </main>;
   }
@@ -298,8 +295,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const localModel = active.find((a) => a.engine.provider === "local")?.engine.model ?? DEFAULT_MODELS.local;
   const archived = settings.agents.filter((a) => a.archived);
 
-  return <main className="flex h-full min-h-0 flex-col overflow-y-auto bg-[#0c1221]">
-    <header className="flex flex-wrap items-center gap-3 border-b border-white/8 bg-[#111827] px-5 py-4">
+  return <main className="flex h-full min-h-0 flex-col overflow-y-auto bg-(--surface-main)">
+    <header className="flex flex-wrap items-center gap-3 border-b border-white/8 bg-(--surface-panel) px-5 py-4">
       <button onClick={onBack} aria-label="Back to conversations" className="rounded-lg p-2 text-slate-400 hover:bg-white/5"><ArrowLeft size={19} /></button>
       <h1 className="text-lg font-semibold tracking-tight text-white">Fleet settings</h1>
       <div role="tablist" aria-label="Settings sections" className="ml-auto flex gap-1 rounded-xl bg-white/5 p-1">

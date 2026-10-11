@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from messenger import pieces as pieces_mod
+
 FINAL = {"merged", "stalled", "failed", "stopped"}
 TEAM_FINISHED = {"merged", "failed", "stopping", "stopped"}  # rejects new owner work
 # A job in one of these waits on nobody but its owner, so it no longer counts against its client's limit.
@@ -128,7 +130,7 @@ THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", 
                  "stop_message_id", "completion_summary"}
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 PIECE_FIELDS = {"builder", "state", "branch", "starting_sha", "commit_sha", "pr_number", "pr_url",
-                "review_rounds", "rebases", "failures", "note", "checkout", "bd_id", "bd_closed"}
+                "review_rounds", "rebases", "failures", "note", "checkout", "bd_id", "bd_closed", "last_failure"}
 MIGRATIONS = {
     "threads": {"repo_created": "INTEGER NOT NULL DEFAULT 0", "planner": "TEXT NOT NULL DEFAULT ''",
                 "bead_seq": "INTEGER NOT NULL DEFAULT 0",
@@ -165,7 +167,9 @@ MIGRATIONS = {
     "beads": {"tier": "TEXT NOT NULL DEFAULT ''"},
     # When the piece last changed state (its creation until then); '' for pieces from before the column.
     "pieces": {"state_changed_at": "TEXT NOT NULL DEFAULT ''", "epic_id": "TEXT NOT NULL DEFAULT ''",
-               "bd_closed": "INTEGER NOT NULL DEFAULT 0"},
+               "bd_closed": "INTEGER NOT NULL DEFAULT 0",
+               # Why the last build failed, for the rebuild's prompt; the note may since say it waits.
+               "last_failure": "TEXT NOT NULL DEFAULT ''"},
     "reviews": {"scope_hash": "TEXT NOT NULL DEFAULT ''"},
     "epics": {"bd_id": "TEXT NOT NULL DEFAULT ''", "bd_closed": "INTEGER NOT NULL DEFAULT 0"},
 }
@@ -511,8 +515,10 @@ class Store:
 
     # -- team jobs
     def _bump_thread(self, db, thread_id):
-        db.execute("UPDATE threads SET version = ?, updated_at = ? WHERE id = ?",
-                   (self._bump(db), now(), thread_id))
+        """Raises KeyError for a missing thread, rolling back the caller's writes with it."""
+        if db.execute("UPDATE threads SET version = ?, updated_at = ? WHERE id = ?",
+                      (self._bump(db), now(), thread_id)).rowcount != 1:
+            raise KeyError(thread_id)
 
     def _touch(self, thread_id, assignments, params):
         with closing(self._connect()) as db, db:
@@ -670,6 +676,14 @@ class Store:
                           "(SELECT 1 FROM epics WHERE epics.thread_id = threads.id))) "
                           "ORDER BY updated_at DESC, rowid DESC", ())
 
+    def ended_team_holding_work(self):
+        """Merged, failed or stalled team jobs that still have a live worker or an unfinished piece."""
+        ended, active = ("merged", "failed", "stalled"), tuple(pieces_mod.ACTIVE)
+        return self._rows(f"SELECT * FROM threads t WHERE kind = 'team' AND state IN ({','.join('?' * len(ended))})"
+                          " AND (EXISTS (SELECT 1 FROM attempts a WHERE a.thread_id = t.id AND a.finished_at IS NULL)"
+                          f" OR EXISTS (SELECT 1 FROM pieces p WHERE p.thread_id = t.id AND p.state IN"
+                          f" ({','.join('?' * len(active))}))) ORDER BY created_at, rowid", ended + active)
+
     def team_threads_in(self, states):
         states = tuple(states)
         return self._rows(f"SELECT * FROM threads WHERE kind = 'team' AND state IN "
@@ -758,6 +772,12 @@ class Store:
                             piece.get("epic_id", ""),
                             start + offset, now()))
             self._bump_thread(db, thread_id)
+
+    def builder_agents(self, thread_id):
+        """{piece_id: agent} from each piece's latest builder attempt that recorded one."""
+        return {row["piece_id"]: row["agent"] for row in self._rows(
+            "SELECT piece_id, agent FROM attempts WHERE thread_id = ? AND role = 'builder' AND agent != ''"
+            " ORDER BY id", (thread_id,))}
 
     def pieces(self, thread_id):
         rows = self._rows("SELECT * FROM pieces WHERE thread_id = ? ORDER BY created_seq", (thread_id,))

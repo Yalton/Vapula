@@ -75,7 +75,7 @@ export function App() {
   };
 
   if (authed === false) return <Login onDone={() => setAuthed(null)} />;
-  if (authed === null) return <div className="flex min-h-screen items-center justify-center bg-[#0b1020] text-slate-400" role="status">Opening Fleet Messenger…</div>;
+  if (authed === null) return <div className="flex min-h-screen items-center justify-center bg-(--app-bg) text-slate-400" role="status">Opening Fleet Messenger…</div>;
   const focusedTeam = page === "main" && thread?.kind === "team";
   return <div className={`messenger-shell grid h-dvh min-h-[36rem] text-slate-100 ${focusedTeam
     ? "grid-cols-[minmax(0,1fr)]" : "grid-cols-[14rem_22rem_minmax(0,1fr)] max-lg:grid-cols-[5.5rem_20rem_minmax(0,1fr)] max-sm:grid-cols-[4.5rem_minmax(0,1fr)]"}`}>
@@ -97,7 +97,7 @@ export function App() {
         onBack={() => { setThread(null); if (thread.kind === "team") setPane("team"); }}
         onDeleted={() => { setThread(null); setListVersion((version) => version + 1); }}
         onAuthLost={() => setAuthed(false)} />
-    </div> : <main className="flex min-w-0 items-center justify-center bg-[#0c1221] max-sm:hidden">
+    </div> : <main className="flex min-w-0 items-center justify-center bg-(--surface-main) max-sm:hidden">
       <div className="max-w-md px-8 text-center">
         <div className="mx-auto mb-7 flex h-20 w-20 items-center justify-center rounded-3xl bg-violet-400/10 text-violet-200 ring-1 ring-violet-300/15"><MessageCircleMore size={35} /></div>
         <h1 className="text-2xl font-semibold tracking-tight text-white">The work, in conversation</h1>
