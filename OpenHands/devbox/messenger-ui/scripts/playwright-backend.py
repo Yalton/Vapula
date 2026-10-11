@@ -1,15 +1,18 @@
 """Test-only: write the scratch config for the Playwright run, then exec the backend.
 
-MESSENGER_UI_TEST_ROOT (scratch dir) and MESSENGER_UI_TEST_PORT let suites run side by side.
+MESSENGER_UI_TEST_ROOT (scratch dir) and MESSENGER_UI_TEST_PORT let suites run side by side; the
+default root is already unique per checkout and port (see scratch_root.py).
 """
 import json, os, shutil, socket, sys
 from pathlib import Path
 
-root = Path(os.environ.get("MESSENGER_UI_TEST_ROOT") or "/tmp/claude-1000/fm-task12")
-port = os.environ.get("MESSENGER_UI_TEST_PORT") or "8899"
-root.mkdir(parents=True, exist_ok=True)
 here = Path(__file__).resolve().parent.parent          # messenger-ui
 devhost = here.parent
+sys.path.insert(0, str(here / "scripts"))
+from scratch_root import resolve  # noqa: E402
+
+root, port = resolve(os.environ, here)                 # default: /tmp/claude-<uid>/fm-<port>-<checkout hash>
+root.mkdir(parents=True, exist_ok=True)
 sys.path.insert(0, str(devhost))
 from messenger import config  # noqa: E402
 
