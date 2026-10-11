@@ -9,11 +9,12 @@ jobs:
     runs-on: ci-box
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - name: Install test dependencies
-        run: python -m pip install --quiet -r OpenHands/devhost/messenger-requirements.txt
+        # The runner image (Ubuntu 24.04) ships Python 3.12; setup-python fails on it.
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet -r OpenHands/devhost/messenger-requirements.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Give git an identity
         # Tests make real commits; a fresh runner has no user.name/email.
         run: |
@@ -22,9 +23,9 @@ jobs:
       - name: Run the test suite
         # Real-bd and real-dolt tests skip themselves when those tools are absent.
         working-directory: OpenHands/devhost
-        # The job can reach the host's Docker, but the host cannot see the
-        # job's /tmp, so real verifier runs are skipped here (they run on
-        # devhost). An image name that never exists makes them skip.
+        # Real verifier runs need the fleet worker image and a Docker host that
+        # sees the job's /tmp; they run on devhost. An image name that never
+        # exists makes them skip here.
         env:
           FLEET_AGENT_IMAGE: ci-has-no-fleet-worker-image
         run: python -m unittest discover -q
