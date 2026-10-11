@@ -3,7 +3,7 @@ import { Archive, ArrowDown, ArrowLeft, ArrowUp, GripVertical, Plus, Trash2, Upl
 import { AgentSettings, ApiError, api, Contact, EngineSettings, FleetLimits, FleetSettings, isAuthLost, LocalProvider, ModelsReply, Team } from "./api";
 import { AgentAvatar } from "./AgentIdentity";
 import { FieldMessage, type FieldError } from "./FieldMessage";
-import { defaultTeam, TeamForm } from "./TeamForm";
+import { defaultTeam, TeamForm, useTeamLimits } from "./TeamForm";
 
 // Copied from ENGINES in fleet/settings.py, the source of truth; keep the two in step.
 const ENGINES = [
@@ -161,6 +161,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   };
 
   useEffect(() => { load(null); }, []);
+  const limits = useTeamLimits();  // after the settings read above, so it reuses that reply
 
   const draftLocal: LocalProvider | null = draft && isLocal(draft.engine.provider) ? draft.engine.provider : null;
   const wanted: ModelProvider[] = !draft ? [] : draft.engine.runtime === "auto" ? ["claude", "codex", ...(draft.engine.fallback_model ? ["local" as const] : [])]
@@ -275,7 +276,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const at = (name: string) => `agents.${index}.${name}`;
   const rendered = tab === "fleet" ? FLEET_FIELDS : tab === "team" ? TEAM_FIELDS : draft ? [...AGENT_FIELDS.map(at), "avatar"] : [];
   // A file from before the team has none until its first save; start from the server's default.
-  const shownTeam = team ?? defaultTeam(contacts, fleet.max_direct_workers);
+  const shownTeam = team ?? defaultTeam(contacts, fleet.max_direct_workers, limits.builders);
   const placed = error !== null && (rendered.includes(error.field) || (tab === "team" && error.field.startsWith("team.builders.")));
   const update = (change: Partial<AgentSettings>) => { if (draft) setDraft({ ...draft, ...change }); };
   const toggleMode = (mode: string, on: boolean) => {
@@ -415,7 +416,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       </section> : <p className="text-sm text-slate-400">Choose an agent to edit it, or add one.</p>}
     </div> : tab === "team" ? <section aria-label="Default team" className="max-w-xl space-y-4 p-5">
       <p className="text-sm text-slate-400">New team jobs start with this team; each job can change its own.</p>
-      <TeamForm agents={contacts} value={shownTeam} onChange={setTeam} error={error} />
+      <TeamForm agents={contacts} value={shownTeam} onChange={setTeam} error={error} limits={limits} />
       <button onClick={() => saveTeam(shownTeam)} disabled={busy}
         className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save default team</button>
     </section> : <section aria-label="Fleet limits" className="max-w-xl space-y-4 p-5">

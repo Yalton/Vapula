@@ -128,3 +128,9 @@ test("defaultTeam prefers a claude or codex agent as lead over the first", () =>
   const agents = [contact("forge", "local", null, "qwen"), contact("vector", "frontier", "codex", "gpt")];
   expect(defaultTeam(agents, 1)).toMatchObject({ lead: "vector", builders: ["forge"], piece_reviewer: "vector", max_parallel: 1 });
 });
+
+test("defaultTeam keeps at most the server's builder limit, eight without one", () => {
+  const locals = Array.from({ length: 10 }, (_, i) => contact(`b${i}`, "local", null, "qwen"));
+  expect(defaultTeam(locals, 1, 3).builders).toEqual(["b0", "b1", "b2"]);
+  expect(defaultTeam(locals, 1).builders).toHaveLength(8);
+});

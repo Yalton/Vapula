@@ -45,6 +45,9 @@ PIECE_KEYS = ("id", "repo", "title", "description", "acceptance", "builder", "de
 REVIEW_KEYS = ("piece_id", "kind", "round", "agent", "model", "verdict", "notes")
 TEAM_INSTRUCTION_LIMIT = 20_000
 TEAM_REPOS = 5
+# What GET /api/settings tells the UI, so its forms never keep their own copies of these.
+LIMITS = {"team": {"repos": TEAM_REPOS, "builders": fleet_settings.TEAM_BUILDERS,
+                   "max_parallel": fleet_settings.TEAM_PARALLEL, "instruction_length": TEAM_INSTRUCTION_LIMIT}}
 
 
 class RequestError(Exception):
@@ -485,7 +488,7 @@ class App:
     # -- fleet settings (owner only: cookie session; job-API bearer tokens never reach these)
     def _settings(self, payload=None, query=None):
         current = fleet_settings.current(self.settings_path)
-        return self._json(200, {"settings": current.to_json(), "version": current.version})
+        return self._json(200, {"settings": current.to_json(), "version": current.version, "limits": LIMITS})
 
     def _conflict(self, version):
         return self._json(409, {"error": CONFLICT, "version": version})
