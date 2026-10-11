@@ -45,6 +45,7 @@ class TeamRunner:
         self._mirror_failed_until = {}
         self._mirror_reconcile_at = 0
         self._mirror_last_job = None
+        self._mirror_ready = False  # the messenger bd workspace was ensured by this controller
         self._mirror_unlinked = {}  # job id -> pieces whose bd dependency link failed; reconcile retries them
         self._repeating = {}  # job id -> the error last logged for a job that retries it every tick
 
@@ -1201,13 +1202,20 @@ class TeamRunner:
                 break  # At most one external mirror operation per pass, including failures.
         self._mirror_reconcile_at = self.e.clock() + 60
 
+    def _ensured_mirror(self):
+        """Initialize the messenger bd workspace once, before the first team mirror call; a failure retries."""
+        if not self._mirror_ready:
+            self.e.mirror.ensure()
+            self._mirror_ready = True
+        return self.e.mirror
+
     def _mirror_missing(self, job):
         epics = self.store.epics(job["id"])
         pieces = self.store.pieces(job["id"])
         if not epics and not job["bd_parent"]:
             return False  # Legacy jobs without a mirror have nothing to reconcile.
-        mirror = self.e.mirror
         try:
+            mirror = self._ensured_mirror()
             if not job["bd_parent"]:
                 parent = mirror.create_parent(job["instruction"].splitlines()[0][:80], job["id"])
                 self.store.set_state(job["id"], job["state"], job["reason"], bd_parent=parent)
@@ -1266,6 +1274,7 @@ class TeamRunner:
         if self.e.clock() < self._mirror_failed_until.get(job["id"], 0):
             return
         try:
+            self._ensured_mirror()
             parent = job["bd_parent"] or mirror.create_parent(job["instruction"].splitlines()[0][:80], job["id"])
             if not job["bd_parent"]:
                 self.store.set_state(job["id"], job["state"], job["reason"], bd_parent=parent)
@@ -1284,6 +1293,7 @@ class TeamRunner:
         if mirror is None or self.e.clock() < self._mirror_failed_until.get(job["id"], 0):
             return
         try:
+            self._ensured_mirror()
             if job["epic_mode"]:
                 self._mirror_epics(job)
             parent = job["bd_parent"] or mirror.create_parent(job["instruction"].splitlines()[0][:80], job["id"])
