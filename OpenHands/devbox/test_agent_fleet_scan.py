@@ -3537,6 +3537,169 @@ class BeadIntakeTests(unittest.TestCase):
         self.assertIn("bd: locked", errors)
 
 
+class CrossDatabaseBlockerTests(unittest.TestCase):
+    """fleet_blocked_by (vap-y6j.14): park on claim, wake once every blocker closes."""
+
+    SETTINGS = {"o/r": {"ladder": ["local", "frontier"], "beads": {"database": "vap"}},
+                "o/w": {"ladder": ["local", "frontier"], "beads": {"database": "wel"}}}
+
+    def setUp(self):
+        self.store = {}
+
+    def bead(self, database, bead_id, *, status="open", labels=(), blocked_by=None):
+        metadata = {"fleet_blocked_by": blocked_by} if blocked_by is not None else {}
+        self.store[database, bead_id] = {"id": bead_id, "title": bead_id, "description": "Do it.",
+                                         "status": status, "labels": list(labels), "metadata": metadata}
+
+    def labels(self, database, bead_id):
+        return self.store[database, bead_id]["labels"]
+
+    def intake(self, budget=3, waiting_error=()):
+        store, server = self.store, scan.server_beads
+        shown = []
+
+        def claim(database):
+            for (db, _), row in sorted(store.items()):
+                if db == database and row["status"] == "open" and not set(row["labels"]) & set(
+                        server.EXCLUDED_LABELS):
+                    row.update(status="in_progress", assignee="fleet")
+                    return json.loads(json.dumps(row))
+            return None
+
+        def show(database, bead_id):
+            shown.append(database)
+            row = store.get((database, bead_id))
+            return json.loads(json.dumps(row)) if row else None
+
+        def waiting(database):
+            if database in waiting_error:
+                raise server.Unreachable("down")
+            return [json.loads(json.dumps(row)) for (db, _), row in sorted(store.items())
+                    if db == database and server.WAITING_LABEL in row["labels"] and row["status"] != "closed"]
+
+        def add_labels(database, bead_id, labels):
+            store[database, bead_id]["labels"] += [l for l in labels if l not in store[database, bead_id]["labels"]]
+
+        def remove_labels(database, bead_id, labels):
+            store[database, bead_id]["labels"] = [l for l in store[database, bead_id]["labels"] if l not in labels]
+
+        def release(database, bead_id, reason):
+            store[database, bead_id].update(status="open", assignee=None)
+            return True
+
+        self.notes = []
+        with patch.object(scan, "project_settings", side_effect=lambda repo, _token: self.SETTINGS[repo]), \
+                patch.object(server, "reachable", return_value=True), \
+                patch.object(server, "claim", side_effect=claim), \
+                patch.object(server, "show", side_effect=show), \
+                patch.object(server, "waiting", side_effect=waiting), \
+                patch.object(server, "add_labels", side_effect=add_labels), \
+                patch.object(server, "remove_labels", side_effect=remove_labels), \
+                patch.object(server, "release", side_effect=release) as released, \
+                patch.object(server, "note", side_effect=lambda *a: self.notes.append(a)), \
+                patch.object(server, "run", side_effect=AssertionError("no live bd")), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.beads, "create", side_effect=lambda title, **kw: f"fleet-{title}") as create, \
+                patch.object(scan.usage, "unavailable_tiers", return_value=[]), \
+                patch.object(scan, "tiers_without_agent", return_value=[]), \
+                patch("builtins.print") as printed:
+            count = scan.intake_repo_beads(["o/r", "o/w"], "token", budget, {})
+        self.shown, self.released, self.printed = shown, released, printed
+        return count, [c.args[0] for c in create.call_args_list]
+
+    def test_a_bead_with_an_open_blocker_is_parked_and_released(self):
+        self.bead("vap", "vap-5", blocked_by="wel/wel-3")
+        self.bead("vap", "vap-6")
+        self.bead("wel", "wel-3", status="in_progress", labels=["x"])
+        count, queued = self.intake()
+        self.assertEqual(queued, ["vap-6"])  # a parked bead never starves its repo
+        self.assertEqual(count, 1)
+        self.assertEqual(self.store["vap", "vap-5"]["status"], "open")
+        self.assertIn("fleet:waiting", self.labels("vap", "vap-5"))
+        self.assertEqual(self.released.call_args_list[0].args[:2], ("vap", "vap-5"))
+        (note,) = [n for n in self.notes if n[1] == "vap-5"]
+        self.assertIn("wel/wel-3", note[2])
+
+    def test_a_waiting_bead_whose_blockers_closed_is_woken_and_claimed_the_same_scan(self):
+        self.bead("vap", "vap-5", labels=["fleet:waiting"], blocked_by="wel/wel-3,wel/wel-4")
+        self.bead("wel", "wel-3", status="closed")
+        self.bead("wel", "wel-4", status="closed")
+        count, queued = self.intake()
+        self.assertEqual((count, queued), (1, ["vap-5"]))
+        self.assertNotIn("fleet:waiting", self.labels("vap", "vap-5"))
+        self.assertEqual(self.store["vap", "vap-5"]["status"], "in_progress")
+
+    def test_a_waiting_bead_with_an_open_blocker_stays_parked_without_a_new_note(self):
+        self.bead("vap", "vap-5", labels=["fleet:waiting"], blocked_by="wel/wel-3")
+        self.bead("wel", "wel-3", labels=["x"])
+        count, queued = self.intake()
+        self.assertEqual(queued, ["wel-3"])
+        self.assertIn("fleet:waiting", self.labels("vap", "vap-5"))
+        self.assertEqual(self.notes, [])
+
+    def test_a_blocker_in_a_database_no_project_enrolls_is_never_queried(self):
+        self.bead("vap", "vap-5", blocked_by="cat/cat-9")
+        count, queued = self.intake()
+        self.assertEqual((count, queued), (0, []))
+        self.assertNotIn("cat", self.shown)
+        self.assertIn("fleet:waiting", self.labels("vap", "vap-5"))
+        (note,) = self.notes
+        self.assertIn("cat/cat-9", note[2])
+        self.assertIn("not enrolled", note[2])
+
+    def test_a_cross_database_cycle_gets_the_human_label_not_a_wake(self):
+        self.bead("vap", "vap-5", labels=["fleet:waiting"], blocked_by="wel/wel-3")
+        self.bead("wel", "wel-3", labels=["fleet:waiting"], blocked_by="vap/vap-5")
+        count, queued = self.intake()
+        self.assertEqual((count, queued), (0, []))
+        for database, bead_id in (("vap", "vap-5"), ("wel", "wel-3")):
+            self.assertIn("human", self.labels(database, bead_id))
+            self.assertIn("fleet:waiting", self.labels(database, bead_id))
+        self.assertEqual(len(self.notes), 2)
+        self.assertTrue(all("cycle" in n[2] and "vap/vap-5" in n[2] and "wel/wel-3" in n[2]
+                            for n in self.notes))
+        # Already with a human: the next scan notes nothing new.
+        self.notes.clear()
+        self.intake()
+        self.assertEqual(self.notes, [])
+
+    def test_a_waiting_bead_with_a_malformed_blocker_list_goes_to_a_human(self):
+        self.bead("vap", "vap-5", labels=["fleet:waiting"], blocked_by="wel-3")
+        self.intake()
+        self.assertIn("human", self.labels("vap", "vap-5"))
+        (note,) = self.notes
+        self.assertIn("wel-3", note[2])
+
+    def test_a_malformed_blocker_list_is_handed_back_to_a_human(self):
+        self.bead("vap", "vap-5", blocked_by="wel-3")
+        self.bead("vap", "vap-6")
+        count, queued = self.intake()
+        self.assertEqual(queued, ["vap-6"])
+        self.assertIn("human", self.labels("vap", "vap-5"))
+        self.assertNotIn("fleet:waiting", self.labels("vap", "vap-5"))
+        self.assertEqual(self.store["vap", "vap-5"]["status"], "open")
+        (note,) = self.notes
+        self.assertIn("fleet_blocked_by", note[2])
+
+    def test_a_server_error_in_the_wake_pass_skips_that_database_only(self):
+        self.bead("vap", "vap-5", labels=["fleet:waiting"], blocked_by="wel/wel-3")
+        self.bead("wel", "wel-3", status="closed")
+        self.bead("wel", "wel-4", labels=["fleet:waiting"], blocked_by="wel/wel-3")
+        count, queued = self.intake(waiting_error=("vap",))
+        self.assertEqual(queued, ["wel-4"])
+        self.assertIn("fleet:waiting", self.labels("vap", "vap-5"))
+
+    def test_a_blocker_lookup_failure_after_a_claim_hands_the_claim_back(self):
+        self.bead("vap", "vap-5", blocked_by="wel/wel-3")
+        self.bead("vap", "vap-6")
+        with patch.object(scan.server_beads, "open_blockers", side_effect=scan.server_beads.Unreachable("down")):
+            count, queued = self.intake()
+        self.assertEqual((count, queued), (0, []))
+        self.assertEqual(self.store["vap", "vap-5"]["status"], "open")
+        self.assertNotIn("fleet:waiting", self.labels("vap", "vap-5"))
+        self.assertEqual(self.store["vap", "vap-6"]["status"], "open")
+
+
 class BeadIntakeDispatchTests(unittest.TestCase):
     def test_new_mirrors_are_dispatched_in_the_same_scan(self):
         with patch.object(scan, "intake_repo_beads", return_value=1) as intake, \
