@@ -1,6 +1,8 @@
 name: ci
 on:
+  # PR branches are tested by pull_request; push covers master after a merge.
   push:
+    branches: [master]
   pull_request:
 
 jobs:
@@ -13,7 +15,8 @@ jobs:
         # The runner image (Ubuntu 24.04) ships Python 3.12; setup-python fails on it.
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --quiet -r OpenHands/devhost/messenger-requirements.txt
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet -r OpenHands/devhost/messenger-requirements.txt \
+            -r OpenHands/devhost/ci-requirements.txt
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Give git an identity
         # Tests make real commits; a fresh runner has no user.name/email.
@@ -28,4 +31,6 @@ jobs:
         # exists makes them skip here.
         env:
           FLEET_AGENT_IMAGE: ci-has-no-fleet-worker-image
-        run: python -m unittest discover -q
+        # One worker per test module (loadfile), so module-level setup and
+        # patches stay in one process.
+        run: python -m pytest -n 4 --dist loadfile -q -p no:cacheprovider --durations=10
