@@ -226,7 +226,7 @@ def park(database, bead_id, text):
 
 def waiting(database):
     return [row for row in run_json(database, ["list", "--label", WAITING_LABEL, "--limit", "0"])
-            if row.get("status") != "closed"]
+            if row.get("status") == "open"]  # a claim still held (release failed) waits for its lease to lapse
 
 
 def wake(database, bead_id):

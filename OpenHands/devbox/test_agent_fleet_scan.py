@@ -51,6 +51,12 @@ def setUpModule():
     bd = patch.object(scan.beads, "BD_BIN", FORBIDDEN_BD)
     bd.start()
     unittest.addModuleCleanup(bd.stop)
+    # Nor may a beads-server stub be written under the host's real beads root.
+    stubs = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(stubs.cleanup)
+    root = patch.object(scan.server_beads, "STUB_ROOT", Path(stubs.name))
+    root.start()
+    unittest.addModuleCleanup(root.stop)
 
 
 def empty_precheck(test):
@@ -3527,6 +3533,7 @@ class BeadIntakeTests(unittest.TestCase):
                 patch.object(scan.server_beads, "reachable", return_value=reachable), \
                 patch.object(scan.server_beads, "claim", side_effect=claims) as claim, \
                 patch.object(scan.server_beads, "release", return_value=released) as release, \
+                patch.object(scan.server_beads, "waiting", return_value=[]), \
                 patch.object(scan.beads, "index_by_external_ref", return_value=index or {}), \
                 patch.object(scan.beads, "create", side_effect=list(created) * 10) as create, \
                 patch.object(scan.usage, "unavailable_tiers", return_value=list(blocked)), \

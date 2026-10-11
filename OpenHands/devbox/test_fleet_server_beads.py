@@ -443,7 +443,8 @@ class WaitingTests(ServerBeadsTestCase):
 
     def test_waiting_lists_open_waiting_beads(self):
         fake = self.bd(answers={"list": json.dumps([{"id": "vap-5", "status": "open"},
-                                                    {"id": "vap-6", "status": "closed"}])})
+                                                    {"id": "vap-6", "status": "closed"},
+                                                    {"id": "vap-7", "status": "in_progress"}])})  # still claimed
         self.assertEqual([row["id"] for row in server_beads.waiting("vap")], ["vap-5"])
         args = fake.commands("list")[-1]
         self.assertEqual(args[args.index("list"):],
