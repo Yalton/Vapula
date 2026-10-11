@@ -61,6 +61,18 @@ class ServerTests(unittest.TestCase):
         self.assertIn("HttpOnly", headers["Set-Cookie"])
         self.assertIn("SameSite=Strict", headers["Set-Cookie"])
 
+    def test_header_names_are_case_insensitive(self):
+        # Playwright's page.request and HTTP/2 proxies send lowercase header names.
+        value = self.cookie.split("=", 1)[1]
+        for name in ("cookie", "COOKIE", "Cookie"):
+            with self.subTest(name=name):
+                status, _, _ = self.app.handle("GET", "/api/contacts", {name: self.cookie}, b"")
+                self.assertEqual(status, 200)
+                self.assertTrue(self.app.authed({name: f"{server.COOKIE}={value}"}))
+        status, _, _ = self.app.handle("POST", "/api/alerts/dismiss",
+                                       {"cookie": self.cookie, "content-type": "application/json"}, b"{}")
+        self.assertNotIn(status, (401, 415))
+
     def test_a_non_string_password_is_a_wrong_password(self):
         for password in (123, ["pw"], {"pw": 1}, True):
             with self.subTest(password=password), patch("time.sleep"):

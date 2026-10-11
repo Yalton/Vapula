@@ -168,7 +168,9 @@ class App:
         return status, {"Content-Type": "application/json", **(headers or {})}, json.dumps(body).encode()
 
     def authed(self, headers):
-        cookie = SimpleCookie(headers.get("Cookie") or "")
+        # Header names are case-insensitive: HTTP/2 proxies and Playwright send them lowercase.
+        h = {k.lower(): v for k, v in headers.items()}
+        cookie = SimpleCookie(h.get("cookie") or "")
         return COOKIE in cookie and cookie[COOKIE].value in self.sessions
 
     # -- routing
