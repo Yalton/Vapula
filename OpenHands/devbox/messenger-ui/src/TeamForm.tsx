@@ -1,11 +1,11 @@
-import type { Contact, Team } from "./api";
+import { useEffect, useState } from "react";
+import { type Contact, DEFAULT_TEAM_LIMITS, type Team, type TeamLimits, teamLimits } from "./api";
 import { FieldMessage, type FieldError } from "./FieldMessage";
 
 // TIER_COST in fleet/settings.py, cheapest first; keep in step. Codex and claude tie, and ties keep the owner's agent order.
 const TIER_COST: Record<string, number> = { "local-small": 0, local: 1, codex: 2, claude: 2, frontier: 3 };
 const LOCAL_PROVIDERS = ["local", "local-small"];
 const AUTO_PROVIDERS = ["claude", "codex"];
-const TEAM_BUILDERS = 8;
 const input = "mt-1 w-full rounded-xl border border-white/10 bg-(--surface-input) px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
 const label = "block text-xs font-medium text-slate-300";
 
@@ -17,8 +17,19 @@ const modelOf = (agent: Contact) => agent.engine?.split(" · ").pop() ?? "";
 
 const rank = (agent: Contact) => TIER_COST[tierOf(agent)] ?? 9;  // an unknown tier sorts last, as on the server
 
+/** The server's team limits: today's defaults until GET /api/settings answers. */
+export function useTeamLimits(): TeamLimits {
+  const [limits, setLimits] = useState(DEFAULT_TEAM_LIMITS);
+  useEffect(() => {
+    let live = true;
+    void teamLimits().then((known) => { if (live) setLimits(known); });
+    return () => { live = false; };
+  }, []);
+  return limits;
+}
+
 /** default_team in fleet/settings.py: the team a fleet starts with, for *agents* in settings order. */
-export function defaultTeam(agents: Contact[], maxDirectWorkers: number): Team {
+export function defaultTeam(agents: Contact[], maxDirectWorkers: number, maxBuilders = DEFAULT_TEAM_LIMITS.builders): Team {
   const live = agents.filter((a) => !a.archived);
   const usable = [live.filter((a) => a.modes.includes("direct")), live, agents].find((list) => list.length > 0) ?? [];
   const first = usable[0]?.id ?? "";
@@ -34,15 +45,15 @@ export function defaultTeam(agents: Contact[], maxDirectWorkers: number): Team {
   const reviewer = alternatives.length > 0
     ? [...alternatives].sort((a, b) => count(modelOf(a)) - count(modelOf(b)))[0].id
     : local.length > 0 && modelOf(usable.find((a) => a.id === lead)!) !== common ? lead : builders[0];
-  return { lead, builders: builders.slice(0, TEAM_BUILDERS), piece_reviewer: reviewer, final_reviewer: lead,
+  return { lead, builders: builders.slice(0, maxBuilders), piece_reviewer: reviewer, final_reviewer: lead,
     max_parallel: Math.max(1, Math.min(3, maxDirectWorkers)) };
 }
 
 type Role = "lead" | "piece_reviewer" | "final_reviewer";
 
 /** The four team roles and the parallel-piece cap; *error* is the last refused save's field error. */
-export function TeamForm({ agents, value, onChange, error }:
-  { agents: Contact[]; value: Team; onChange: (team: Team) => void; error: FieldError | null }) {
+export function TeamForm({ agents, value, onChange, error, limits }: { agents: Contact[]; value: Team;
+  onChange: (team: Team) => void; error: FieldError | null; limits: TeamLimits }) {
   // Only active agents that take direct tasks can work on a team (messenger/team.py check).
   // *agents* is in the owner's settings order, and the sort is stable, so equal costs keep it.
   const live = agents.filter((a) => !a.archived && a.modes.includes("direct")).sort((a, b) => rank(a) - rank(b));
@@ -83,7 +94,7 @@ export function TeamForm({ agents, value, onChange, error }:
     <div>
       <label htmlFor="team-max-parallel" className={label}>Max parallel pieces</label>
       <p className="mt-1 text-xs text-slate-400">At most this many pieces can be active at once, from building through CI. Worker capacity may lower it.</p>
-      <input id="team-max-parallel" type="number" min={1} max={8} className={input} value={value.max_parallel}
+      <input id="team-max-parallel" type="number" min={1} max={limits.max_parallel} className={input} value={value.max_parallel}
         onChange={(e) => onChange({ ...value, max_parallel: Number(e.target.value) })} />
       <FieldMessage error={error} field="team.max_parallel" name="team-max_parallel" />
     </div>
