@@ -1029,13 +1029,20 @@ class TeamRunner:
 
     def _wind_down(self, job, why):
         """A finished job holds no fleet slot and leaves no pull request for the scanner to merge."""
-        self._stop_live(job, lambda attempt: True, why)
+        failures = []
+        for attempt in self.store.live_attempts(job["id"]):
+            try:
+                self._stop_live(job, lambda a: a["id"] == attempt["id"], why)
+            except Exception as exc:  # noqa: BLE001 - one stuck worker must not keep the PRs open
+                failures.append(f"attempt {attempt['id']}: {self.e._clean(exc, 200)}")
         for p in self.store.pieces(job["id"]):
             self._forget_conflict(job, p)
             if p["state"] != "merged":
                 self._close_open_pull(job, p, f"Fleet Messenger job {job['id']} finished without this piece.")
             if p["state"] in pieces.ACTIVE:
                 self.store.update_piece(job["id"], p["id"], state="cancelled", note=why[:1000])
+        if failures:
+            raise RuntimeError(f"worker stop failed: {'; '.join(failures)}")  # the sweep retries it
 
     def stop_pulls(self, job):
         """Retain merged pieces and close every unfinished piece's merge path."""
