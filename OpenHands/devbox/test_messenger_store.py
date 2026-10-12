@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -13,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
+from messenger import config
 from messenger import store as store_module
 from messenger.store import Store
 
@@ -597,9 +599,10 @@ class AgentMessageStoreTests(unittest.TestCase):
         self.assertFalse(self.send(self.p2, "lead", "", "fyi")["woke"])
         self.assertFalse(self.send(self.p1, "builder", "p2", "use v2", urgent=True)["woke"])
         self.assertFalse(self.send(self.lead, "builder", "p2", "stop", urgent=True)["woke"])
-        owner = self.send(0, "lead", "", "owner here", urgent=True)
+        # The owner's message box reaches the lead; an owner message here never does.
+        self.assertEqual(str(self.refused("address", 0, "lead", "", "owner here", urgent=True)), "no such address")
+        owner = self.send(0, "builder", "p1", "rename it", urgent=True)
         self.assertEqual((owner["woke"], owner["left"]), (False, None))
-        self.send(0, "builder", "p1", "rename it", urgent=True)
         self.assertEqual(self.store.checkpoints(self.tid), [])  # owner messages never wake the lead
         owner_row = self.store.agent_messages(self.tid)[-1]
         self.assertEqual((owner_row["from_role"], owner_row["from_attempt"]), ("owner", 0))
@@ -641,6 +644,31 @@ class AgentMessageStoreTests(unittest.TestCase):
         self.send(self.lead, "builder", "p1", "kept for the next builder")
         self.assertEqual(len(self.store.agent_messages(self.tid)), 1)
 
+    def test_a_finished_worker_cannot_send_but_the_newest_lead_run_can(self):
+        self.store.update_attempt(self.p1, finished_at="2026-10-12T10:00:00+00:00")
+        with self.assertRaises(KeyError):
+            self.send(self.p1, "lead", "", "too late")
+        # The controller applies a lead run's batch after finishing the run.
+        self.store.update_attempt(self.lead, finished_at="2026-10-12T10:00:00+00:00")
+        self.send(self.lead, "builder", "p2", "from the finished run")
+        newer = self.store.new_attempt(self.tid, "main", "/w", "frontier", role="lead")
+        with self.assertRaises(KeyError):  # an older run's batch is long applied
+            self.send(self.lead, "builder", "p2", "from an old run")
+        self.send(newer, "builder", "p2", "from the newest run")
+        self.assertEqual([m["text"] for m in self.store.agent_messages(self.tid)],
+                         ["from the finished run", "from the newest run"])
+
+    def test_no_message_is_bigger_than_one_inbox_read(self):
+        error = self.refused("message_bytes", self.lead, "builder", "p1", "é" * 9000, limits={"message_chars": 16000})
+        self.assertEqual((error.count, error.cap), (18000, store_module.INBOX_BYTES))
+        self.send(self.lead, "builder", "p1", "x" * 16000, limits={"message_chars": 16000})
+
+    def test_limits_may_come_from_the_config(self):
+        values = dict(config.TEAM_LIMITS, messages_per_job=1)
+        cfg = mock.Mock(limit=lambda name: values[name])
+        self.send(self.p1, "lead", "", "first", limits=cfg)
+        self.refused("messages_per_job", self.p2, "lead", "", "second", limits=cfg)
+
     def test_message_size_and_the_per_attempt_count_and_spacing(self):
         error = self.refused("message_chars", self.p1, "lead", "", "x" * 4001)
         self.assertEqual((error.count, error.cap), (4001, 4000))
@@ -670,6 +698,18 @@ class AgentMessageStoreTests(unittest.TestCase):
                 error = self.refused("messages_per_job", sender, *to, "one more", limits=limits)
                 self.assertEqual((error.count, error.cap), (3, 3))
 
+    def test_the_time_is_taken_once_the_write_lock_is_held(self):
+        blocker = sqlite3.connect(self.store.path, timeout=30)
+        self.addCleanup(blocker.close)
+        blocker.execute("BEGIN IMMEDIATE")
+        sender = threading.Thread(target=self.store.add_agent_message, args=(self.tid, 0, "builder", "p1", "hi"))
+        sender.start()
+        time.sleep(0.3)  # the sender now waits for the lock
+        self.tick(100)
+        blocker.rollback()
+        sender.join(10)
+        self.assertEqual(self.store.agent_messages(self.tid)[0]["created_at"], self.clock.isoformat(timespec="seconds"))
+
     def test_concurrent_senders_cannot_both_take_the_last_place(self):
         outcomes, start = [], threading.Barrier(8)
 
@@ -698,8 +738,8 @@ class AgentMessageStoreTests(unittest.TestCase):
         self.send(self.lead, "builder", "p1", "go ahead")
         self.send(self.lead, "builder", "p2", "go ahead")  # a broadcast is one row per builder
         self.send(0, "builder", "p1", "owner says hi")
-        self.send(0, "builder", "p1", "owner says hi")  # the owner is not held to it
-        self.assertEqual(len(self.store.agent_messages(self.tid)), 7)
+        self.refused("repeat", 0, "builder", "p1", "owner says hi")  # the owner is held to it too
+        self.assertEqual(len(self.store.agent_messages(self.tid)), 6)
 
     def test_ping_pong_between_two_addresses_stops_until_a_piece_moves(self):
         for n in range(3):
@@ -762,6 +802,10 @@ class AgentMessageStoreTests(unittest.TestCase):
         self.assertEqual(self.store.mark_agent_delivered([], rebuilt, "inbox"), [])
         with self.assertRaises(ValueError):
             self.store.mark_agent_delivered(ids, rebuilt, "carrier-pigeon")
+        self.store.update_attempt(self.p1, finished_at="2026-10-12T10:00:00+00:00")
+        with self.assertRaises(KeyError):  # a finished attempt takes no delivery
+            self.store.mark_agent_delivered([to_p1], self.p1, "inbox")
+        self.assertIsNone(self.store.agent_messages(self.tid)[3]["delivered_attempt"])
         # A later attempt reads only what no attempt has had, plus the earlier ones on request.
         newer = self.store.new_attempt(self.tid, "team/p2", "/w", "local", piece_id="p2", role="builder")
         inbox = self.store.inbox(self.tid, "builder", "p2", newer, earlier=2)
@@ -815,9 +859,11 @@ class AgentMessageStoreTests(unittest.TestCase):
             columns = {row[1] for row in db.execute("PRAGMA table_info(agent_messages)")}
             indexes = {row[1] for row in db.execute("PRAGMA index_list(agent_messages)")}
         self.assertTrue({"from_role", "from_attempt", "to_piece", "delivered_by"} <= columns)
-        self.assertIn("agent_messages_to", indexes)
+        self.assertTrue({"agent_messages_to", "agent_messages_from"} <= indexes)
         old = store.attempts("j-old")[0]
         self.assertEqual(old["team_token_hash"], "")
         store.set_team_token(old["id"], store_module.hash_team_token("x"))
-        store.add_agent_message("j-old", 0, "lead", "", "migrated")
+        store.add_pieces("j-old", [{"id": "p1", "repo": "o/r", "title": "t", "description": "d", "acceptance": "a",
+                                    "builder": "local", "depends_on": []}])
+        store.add_agent_message("j-old", 0, "builder", "p1", "migrated")
         self.assertEqual([m["text"] for m in store.agent_messages("j-old")], ["migrated"])

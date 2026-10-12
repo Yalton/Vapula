@@ -110,6 +110,9 @@ class ConfigTests(unittest.TestCase):
                          (2, 50, 6))
         with self.assertRaises(config.ConfigError):
             self.load_with({"team": {"message_chars": 0}})
+        # A message must fit one 16 KB inbox read, whatever messenger.json says.
+        self.assertEqual(self.load_with({"team": {"message_chars": 50_000}}).limit("message_chars"), 16000)
+        self.assertEqual(self.load_with({"team": {"message_chars": 8000}}).limit("message_chars"), 8000)
 
     def test_the_old_budget_key_still_sets_the_worker_budget(self):
         cfg = self.load_with({"team": {"budget": 300_000}})

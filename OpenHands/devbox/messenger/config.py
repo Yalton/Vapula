@@ -36,6 +36,9 @@ TEAM_LIMITS = {"pieces": 12, "lead_runs": 25, "invalid_batches": 2, "review_roun
                # text to the same address counts as a repeat.
                "message_chars": 4000, "messages_per_attempt": 12, "message_interval_seconds": 10,
                "messages_per_job": 300, "pair_exchanges": 6, "agent_wakes": 4, "repeat_window_seconds": 600}
+# message_chars' ceiling, whatever messenger.json says: one message stays under one inbox read's
+# 16 KB (store.INBOX_BYTES), which the store also enforces in bytes.
+MAX_MESSAGE_CHARS = 16000
 TEAM_ALIASES = {"budget": "worker_budget"}  # the old name of a key, still accepted
 MAX_OPEN_JOBS = 10  # a client's default cap on jobs that are not done
 
@@ -246,6 +249,8 @@ def load(path: Path | None = None, *, agent_ids=None) -> Config:
         if old_name in team and name in team:
             raise ConfigError(f"team sets both {old_name} and {name}; keep only {name}")
     team = {TEAM_ALIASES.get(k, k): v for k, v in team.items()}
+    if "message_chars" in team:
+        team["message_chars"] = min(team["message_chars"], MAX_MESSAGE_CHARS)
     pairs = raw.get("review_models", {})
     if not isinstance(pairs, dict) or any(not isinstance(k, str) or not isinstance(v, str) or not k or not v
                                           for k, v in pairs.items()):
