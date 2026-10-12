@@ -57,7 +57,9 @@ ATTEMPT_RUNTIMES = {isolation.LEGACY: "openhands", isolation.OPENCODE: "opencode
 WORKER_RUNTIMES = {name: runtime for runtime, name in ATTEMPT_RUNTIMES.items()}
 NO_CHANGE = "the agent finished with no change"
 # What a finished worker's checkout gave: the verified candidate, what consume() read, and why it was refused.
-Gate = collections.namedtuple("Gate", "candidate consumed reason no_change")
+# pending: the project's verification is still running off the engine thread; step again later.
+Gate = collections.namedtuple("Gate", "candidate consumed reason no_change pending", defaults=(False,))
+VERIFYING = "verifying the candidate"
 CLAUDE_QUEUED = "message queued: Claude takes it when its current turn ends"
 CLAUDE_FOLLOW_UP = ("The owner sent these messages while you worked (newest last). "
                     "Apply them to the same task, then finish as before:\n")
@@ -195,9 +197,86 @@ def _no_change(workspace, starting_sha):
     return done.returncode == 0
 
 
+class Verifications:
+    """Project verifications, one per controller checkout, kept off the engine thread.
+
+    A verify can take up to the project's verify_timeout_seconds (an hour), and
+    the engine thread steps every chat and team job, so *background* runs each
+    one on a daemon thread and a later step takes its result. Only the check
+    runs there: the import before it and the commit, push and store writes
+    after it stay on the engine thread, so publication happens once, as before.
+    While a run is under way its checkout is never imported over or deleted.
+
+    Memory only. A restart forgets every run while the thread is still at the
+    step that started it, so the new process imports and verifies the
+    candidate again. The old verifier container dies with its
+    ``docker start --attach`` client or is reaped as stale.
+    Without *background* (the tests) a run finishes before start() returns.
+    """
+
+    RUNNING = object()
+    # Verifier containers at once; the rest wait their turn, still RUNNING.
+    PARALLEL = 2
+
+    def __init__(self, background=False, wake=lambda: None):
+        self.background, self._wake = background, wake
+        self._lock = threading.Lock()
+        self._slots = threading.BoundedSemaphore(self.PARALLEL)
+        self._runs = {}  # str(trusted checkout) -> {"owner", "payload", "done", "result", "error"}
+
+    def busy(self, trusted):
+        with self._lock:
+            run = self._runs.get(str(trusted))
+            return bool(run and not run["done"])
+
+    def poll(self, trusted, owner):
+        """RUNNING while *trusted* is being verified; (payload, verification) once
+        *owner*'s run finished, raising what the run raised; None when there is none."""
+        with self._lock:
+            run = self._runs.get(str(trusted))
+            if run is None:
+                return None
+            if not run["done"]:
+                return self.RUNNING
+            del self._runs[str(trusted)]
+        if run["owner"] != owner:
+            return None  # an earlier attempt's result, for a candidate that is gone
+        if run["error"] is not None:
+            raise run["error"]
+        return run["payload"], run["result"]
+
+    def start(self, trusted, owner, payload, check):
+        """Run *check* on *owner*'s candidate in *trusted*; *payload* comes back with its result."""
+        run = {"owner": owner, "payload": payload, "done": False, "result": None, "error": None}
+        with self._lock:
+            if str(trusted) in self._runs:
+                raise RuntimeError(f"{trusted} is already being verified")
+            self._runs[str(trusted)] = run
+
+        def body():
+            try:
+                with self._slots:
+                    run["result"] = check()
+            except BaseException as exc:  # noqa: BLE001 - raised again on the engine thread by poll()
+                run["error"] = exc
+            with self._lock:
+                run["done"] = True
+            if self.background:
+                self._wake()
+
+        if self.background:
+            threading.Thread(target=body, name=f"verify {Path(trusted).name}", daemon=True).start()
+        else:
+            body()
+
+    def forget(self, trusted):
+        with self._lock:
+            self._runs.pop(str(trusted), None)
+
+
 class Engine:
     def __init__(self, store, cfg, gitea_client, capacity, *, workspace_root, token, clock=time.time,
-                 wake=None, mirror=None, beads=False, opencode_runtime=None):
+                 wake=None, mirror=None, beads=False, opencode_runtime=None, background_verify=False):
         self.store, self.cfg, self.git, self.capacity = store, cfg, gitea_client, capacity
         # beads: plan Local direct tasks into beads. mirror: a BeadsMirror, or None to skip mirroring.
         self.beads, self.mirror = beads, mirror
@@ -213,6 +292,8 @@ class Engine:
         # container -> broker token of a live Claude Code attempt, for its resumed
         # turns. Memory only: after a restart queued messages become a follow-up task.
         self._grants = {}
+        # background_verify: run project verification off the engine thread (the service does).
+        self.verifications = Verifications(background_verify, wake=self._wake)
         from messenger.team_engine import TeamRunner  # imports this module
         self.team = TeamRunner(self)
 
@@ -920,7 +1001,17 @@ class Engine:
         return switched
 
     def gate(self, attempt, trusted, clone, settings, consume=lambda workspace: None, *, verify_repos=()):
-        """Import a finished worker's checkout into *trusted* and run every publication check."""
+        """Import a finished worker's checkout into *trusted* and run every publication check.
+
+        The verify itself may run off the engine thread: until it finishes the
+        Gate is pending, and a later call with the same attempt takes its result.
+        """
+        polled = self.verifications.poll(trusted, attempt.get("id"))
+        if polled is Verifications.RUNNING:
+            return Gate(None, None, VERIFYING, False, True)
+        if polled is not None:
+            (candidate, consumed), verification = polled
+            return self._verified(candidate, consumed, verification, settings)
         start = attempt["starting_sha"]
         try:
             candidate = recovery.import_candidate(attempt["workspace"], trusted, clone, attempt["branch"],
@@ -956,11 +1047,22 @@ class Engine:
                     raise ValueError("invalid verification repository destination")
                 recovery.prepare(candidate.workspace / destination, repo_url, source,
                                  token=self.token, source=source)
-        verification = recovery.verify(candidate, settings["verify_command"],
-                                       timeout_seconds=settings.get("verify_timeout_seconds"))
+        polled = self._verify(trusted, attempt, (candidate, consumed), candidate, settings)
+        if polled is Verifications.RUNNING:
+            return Gate(candidate, consumed, VERIFYING, False, True)
+        return self._verified(candidate, consumed, polled[1], settings)
+
+    def _verified(self, candidate, consumed, verification, settings):
         if not verification.passed:
             return Gate(candidate, consumed, self._verification_reason(verification.detail, settings), False)
         return Gate(candidate, consumed, "", False)
+
+    def _verify(self, trusted, attempt, payload, candidate, settings):
+        """Start the project's verification of *candidate*; poll() it at once (inline runs are done)."""
+        command, timeout = settings["verify_command"], settings.get("verify_timeout_seconds")
+        self.verifications.start(trusted, attempt.get("id"), payload,
+                                 lambda: recovery.verify(candidate, command, timeout_seconds=timeout))
+        return self.verifications.poll(trusted, attempt.get("id"))
 
     def _deliver_pending(self, thread, attempt):
         """Send the owner's queued messages to the live worker, oldest first."""
@@ -1085,6 +1187,8 @@ class Engine:
                 return (extract_assumptions(workspace),
                         naming.read_request(workspace) if thread["repo_created"] else None)
             gated = self.gate(attempt, trusted, self.git.clone_url(repo), settings, consume)
+            if gated.pending:
+                return self._verifying(thread)
             if gated.reason:
                 return self._fail_attempt(thread, attempt, gated.reason)
             candidate, (assumptions, request) = gated.candidate, gated.consumed
@@ -1137,7 +1241,6 @@ class Engine:
         total, bead = len(beads), beads[n - 1]
         thread_repo = self.thread_repo(thread)
         trusted = Path(attempt["workspace"] + "-controller")
-        start = attempt["starting_sha"]
         assumptions, request = "", None
         if attempt["commit_sha"] and self._head(thread_repo) == attempt["commit_sha"]:
             # Committed and fast-forwarded before a crash: record it, never redo it.
@@ -1150,32 +1253,21 @@ class Engine:
             self.store.update_bead(tid, series, n, state="done", commit_sha=sha)
             note = self._close_mirrored(bead, f"verified {sha[:12]}")
         else:
-            try:
-                candidate = recovery.import_candidate(attempt["workspace"], trusted, str(thread_repo),
-                                                      attempt["branch"], token=self.token, starting_sha=start)
-                if candidate and candidate.changed and candidate.detail.startswith(tidy.CHECK_PREFIX):
-                    tidy.strip_whitespace(candidate.workspace, start)
-                    candidate = recovery.inspect_trusted(candidate.workspace)
-                rejected = bool(candidate and candidate.changed and recovery.publication_rejected(candidate))
-            except Exception as exc:  # noqa: BLE001 - an unimportable candidate is a failed attempt
-                return self._fail_attempt(thread, attempt,
-                                          f"the candidate could not be imported: {self._clean(exc, 300)}")
-            if rejected:
-                return self._fail_attempt(thread, attempt, tidy.summarize(self._clean(candidate.detail, 4000)))
-            workspace = candidate.workspace if candidate else trusted
-            done_already, why = plan.read_bead_note(workspace)
-            assumptions = extract_assumptions(workspace)
-            request = naming.read_request(workspace) if thread["repo_created"] else None
-            if not candidate or not candidate.changed or _no_change(workspace, start):
-                if not done_already:
-                    return self._fail_attempt(thread, attempt, "the agent finished with no change")
+            polled = self.verifications.poll(trusted, attempt["id"])
+            if polled is None:
+                polled = self._import_bead(thread, attempt, trusted, thread_repo, settings)
+                if polled is None:
+                    return  # the attempt was failed
+            if polled is Verifications.RUNNING:
+                return self._verifying(thread)
+            (candidate, assumptions, request), verification = polled
+            if candidate is None:  # done already: the worker changed nothing, and said why
+                why = verification
                 _write_private(bead_metadata_path(thread_repo, n), json.dumps(
                     {"assumptions": assumptions, "request": request}))
                 self.store.update_bead(tid, series, n, state="done", note=why)
                 note = self._close_mirrored(bead, why or "done already")
             else:
-                verification = recovery.verify(candidate, settings["verify_command"],
-                                               timeout_seconds=settings.get("verify_timeout_seconds"))
                 if not verification.passed:
                     return self._fail_attempt(thread, attempt,
                                               self._verification_reason(verification.detail, settings))
@@ -1208,6 +1300,42 @@ class Engine:
         _write_private(pr_body_path(thread_repo), body)
         self.store.update_attempt(attempt["id"], stage="committed", commit_sha=self._head(thread_repo))
         self.store.set_state(tid, "publishing", note, bead_seq=total + 1)
+
+    def _import_bead(self, thread, attempt, trusted, thread_repo, settings):
+        """Import one bead's candidate and start its verification.
+
+        Returns ((candidate, assumptions, request), verification) when the
+        verdict is in, with candidate None and the worker's reason in place of
+        a verification for a bead that was done already; RUNNING while the
+        verify runs; None once the attempt has been failed here.
+        """
+        start = attempt["starting_sha"]
+        try:
+            candidate = recovery.import_candidate(attempt["workspace"], trusted, str(thread_repo),
+                                                  attempt["branch"], token=self.token, starting_sha=start)
+            if candidate and candidate.changed and candidate.detail.startswith(tidy.CHECK_PREFIX):
+                tidy.strip_whitespace(candidate.workspace, start)
+                candidate = recovery.inspect_trusted(candidate.workspace)
+            rejected = bool(candidate and candidate.changed and recovery.publication_rejected(candidate))
+        except Exception as exc:  # noqa: BLE001 - an unimportable candidate is a failed attempt
+            return self._fail_attempt(thread, attempt,
+                                      f"the candidate could not be imported: {self._clean(exc, 300)}")
+        if rejected:
+            return self._fail_attempt(thread, attempt, tidy.summarize(self._clean(candidate.detail, 4000)))
+        workspace = candidate.workspace if candidate else trusted
+        done_already, why = plan.read_bead_note(workspace)
+        assumptions = extract_assumptions(workspace)
+        request = naming.read_request(workspace) if thread["repo_created"] else None
+        if not candidate or not candidate.changed or _no_change(workspace, start):
+            if not done_already:
+                return self._fail_attempt(thread, attempt, "the agent finished with no change")
+            return (None, assumptions, request), why
+        return self._verify(trusted, attempt, (candidate, assumptions, request), candidate, settings)
+
+    def _verifying(self, thread):
+        """Leave a thread publishing while its verification runs, saying so once."""
+        if thread["reason"] != VERIFYING:
+            self.store.set_state(thread["id"], thread["state"], VERIFYING)
 
     def _close_mirrored(self, bead, reason):
         """Close the bead's bd mirror; return a note on failure, which never blocks the thread."""
@@ -1428,6 +1556,9 @@ class Engine:
                 raise ValueError("stop this chat before deleting it")
             if self.store.live_attempts(thread_id):
                 raise ValueError("a worker is still running; stop this chat first")
+            if any(self.verifications.busy(attempt["workspace"] + "-controller")
+                   for attempt in self.store.attempts(thread_id)):
+                raise ValueError("its verification is still running; delete it when that finishes")
             for attempt in self.store.attempts(thread_id):
                 self._quiesce_attempt(attempt)
             root = self.workspace_root.resolve()
@@ -1437,6 +1568,7 @@ class Engine:
                 if workdir.parent.resolve() != root:
                     raise ValueError("chat workspace is outside the fleet workspace")
                 trusted = Path(str(workdir) + "-controller")
+                self.verifications.forget(trusted)  # a finished run nobody will take
                 paths.update((workdir, trusted, Path(str(workdir) + ".claude-state"),
                               pr_body_path(workdir), repo_request_path(workdir),
                               pr_body_path(trusted), repo_request_path(trusted)))

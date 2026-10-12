@@ -72,7 +72,7 @@ def main():
                          bd_bin=os.environ.get("BD_BIN", "bd"))
     eng = engine.Engine(store, cfg, client, capacity.Capacity(threshold=cfg.usage_threshold),
                         workspace_root=Path(os.environ["FLEET_WORKSPACE_ROOT"]), token=token, wake=wake,
-                        mirror=mirror, beads=True, opencode_runtime=opencode_runtime)
+                        mirror=mirror, beads=True, opencode_runtime=opencode_runtime, background_verify=True)
     eng.recover()
     eng.reap_orphans()
 
