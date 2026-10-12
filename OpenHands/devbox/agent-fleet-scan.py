@@ -2901,7 +2901,9 @@ def finalize_terminal_candidate(bead, token):
             queue_retained_repair(bead, token, candidate.detail)
             return True
         set_phase(bead, PHASE_VERIFYING, candidate_head=candidate.head)
-        verification = recovery.verify(candidate, project_settings(metadata["repo"], token)["verify_command"])
+        settings = project_settings(metadata["repo"], token)
+        verification = recovery.verify(candidate, settings["verify_command"],
+                                       timeout_seconds=settings.get("verify_timeout_seconds"))
         if not verification.passed:
             queue_retained_repair(bead, token, verification.detail)
             # A controller failure must never discard the only candidate by
@@ -2973,7 +2975,9 @@ def finalize_conflict_candidate(bead, token):
             if not candidate or recovery.publication_rejected(candidate):
                 mark_repair_stuck(bead, token, "conflict worker left no valid resolution")
                 return True
-            verification = recovery.verify(candidate, project_settings(repo, token)["verify_command"])
+            settings = project_settings(repo, token)
+            verification = recovery.verify(candidate, settings["verify_command"],
+                                           timeout_seconds=settings.get("verify_timeout_seconds"))
             if not verification.passed:
                 mark_repair_stuck(bead, token, "conflict resolution failed verification: "
                                   + verification.detail[-1200:])

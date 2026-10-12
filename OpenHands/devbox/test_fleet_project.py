@@ -124,6 +124,34 @@ class BrokerBudgetTests(unittest.TestCase):
             self.assertEqual((settings["broker_budget"], settings["broker_deadline_seconds"]), (3_000_000, 7_200))
 
 
+class VerifyTimeoutTests(unittest.TestCase):
+    def config(self, raw):
+        with patch("builtins.print") as printed:
+            result = project.config("o/r", lambda path: raw)
+        return result["verify_timeout_seconds"], printed
+
+    def test_no_setting_keeps_the_fleet_timeout_without_a_warning(self):
+        for raw in (None, json.dumps({"tier": "local"}), json.dumps({"verify_timeout_seconds": None})):
+            with self.subTest(raw=raw):
+                timeout, printed = self.config(raw)
+                self.assertIsNone(timeout)
+                printed.assert_not_called()
+
+    def test_a_project_may_set_its_own_verify_timeout(self):
+        for declared in (60, 1200, 3600):
+            with self.subTest(declared=declared):
+                timeout, printed = self.config(json.dumps({"verify_timeout_seconds": declared}))
+                self.assertEqual(timeout, declared)
+                printed.assert_not_called()
+
+    def test_an_invalid_verify_timeout_falls_back_with_a_warning(self):
+        for bad in (59, 3601, 0, -5, "1200", True, 1200.0, [1200]):
+            with self.subTest(bad=bad):
+                timeout, printed = self.config(json.dumps({"verify_timeout_seconds": bad}))
+                self.assertIsNone(timeout)
+                self.assertIn("verify_timeout_seconds", printed.call_args.args[0])
+
+
 class BeadsEnrollmentTests(unittest.TestCase):
     def config(self, declared):
         with patch("builtins.print") as printed:

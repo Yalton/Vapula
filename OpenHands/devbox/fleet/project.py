@@ -24,6 +24,9 @@ DEFAULTS = {
     # The controller, not a candidate-authored test, decides publication.  A
     # repository may override this with its documented CI-equivalent command.
     "verify_command": "python -m unittest discover -s tests -v",
+    # How long that command may run in the verifier. None keeps the fleet-wide
+    # FLEET_VERIFY_TIMEOUT (fleet/isolation.py); a slower suite sets 60 to 3600.
+    "verify_timeout_seconds": None,
     # Team jobs may declare sibling job repositories required by this command.
     # The controller accepts only repositories already in that job's scope.
     "verify_repos": [],
@@ -40,6 +43,7 @@ DEFAULTS = {
     "beads": None,
 }
 
+VERIFY_TIMEOUT_RANGE = (60, 3600)
 BEADS_DATABASE = re.compile(r"^[a-z][a-z0-9_-]*$")
 
 
@@ -47,6 +51,17 @@ def _valid_verify_repos(repos):
     return (isinstance(repos, list) and len(repos) <= 10
             and all(isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
                     for repo in repos))
+
+
+def _verify_timeout(repo, declared):
+    if declared is None:
+        return None
+    low, high = VERIFY_TIMEOUT_RANGE
+    if isinstance(declared, int) and not isinstance(declared, bool) and low <= declared <= high:
+        return declared
+    print(f"{repo}: {CONFIG_PATH} verify_timeout_seconds must be an integer from "
+          f"{low} to {high}; using the fleet default")
+    return None
 
 
 def beads_database(settings):
@@ -148,5 +163,6 @@ def config(repo, fetch):
         value = merged[key]
         if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
             merged[key] = DEFAULTS[key]
+    merged["verify_timeout_seconds"] = _verify_timeout(repo, merged["verify_timeout_seconds"])
     merged["beads"] = _beads_enrollment(repo, merged["beads"])
     return merged

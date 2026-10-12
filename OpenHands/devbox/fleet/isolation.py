@@ -29,8 +29,9 @@ VERIFY_TIMEOUT_SECONDS = int(os.environ.get("FLEET_VERIFY_TIMEOUT", "300"))
 # `docker create` only prepares the container; it is not the verification.
 CREATE_TIMEOUT_SECONDS = 60
 CREATE_GRACE_SECONDS = 15
-# A Created or Exited verifier older than this was leaked by its launch.
-STALE_VERIFIER_SECONDS = 3600
+# A Created or Exited verifier older than this was leaked by its launch. Twice
+# the longest verify_timeout_seconds a project may set (fleet/project.py).
+STALE_VERIFIER_SECONDS = 7200
 # Workers run on a dedicated bridge created by deploy.sh with inter-container
 # traffic disabled, so no worker can reach another worker's server.
 WORKER_NETWORK = os.environ.get("FLEET_WORKER_NETWORK", "fleet-workers")

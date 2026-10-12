@@ -81,6 +81,7 @@ SCRIPT = "; ".join([
     "echo claude $(claude --version)",
     "python3 --version",
     "python -m pytest --version",
+    'python -c "import xdist"',
     "git --version",
     "rg --version | head -n 1",
     *(_mcp_check(name) for name in claude_worker.MCP_SERVERS),

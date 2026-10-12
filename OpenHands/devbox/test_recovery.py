@@ -381,6 +381,16 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn("discovered zero tests", result.detail)
         verify.assert_called_once()
 
+    @patch.object(recovery.isolation, "verify", return_value=(True, "ok"))
+    def test_verification_runs_within_the_project_or_fleet_timeout(self, verify):
+        candidate = recovery.Candidate(self.repo, "head", True, "candidate")
+
+        recovery.verify(candidate, "make test", timeout_seconds=1200)
+        recovery.verify(candidate, "make test")
+
+        self.assertEqual([c.kwargs["timeout_seconds"] for c in verify.call_args_list],
+                         [1200, recovery.VERIFY_TIMEOUT_SECONDS])
+
     @needs_worker_image
     def test_verification_runs_compound_shell_checks(self):
         (self.repo / "project.godot").write_text("[application]\n")

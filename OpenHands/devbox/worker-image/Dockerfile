@@ -23,7 +23,8 @@ RUN apt-get update \
         bash build-essential ca-certificates curl git jq less openssh-client \
         procps ripgrep unzip wget xz-utils \
     && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir uv==0.12.23 pytest==9.1.1
+# pytest-xdist, so a slow suite can verify in parallel (pytest -n).
+RUN pip install --no-cache-dir uv==0.12.23 pytest==9.1.1 pytest-xdist==3.8.0
 # Python packages project checks import in the offline verifier: Vapula's own
 # suite (messenger-requirements.txt) and ancilla-capabilities' manifest check.
 RUN pip install --no-cache-dir httpx==0.28.1 PyYAML==6.0.3 Pillow==12.3.0 jsonschema==4.26.0

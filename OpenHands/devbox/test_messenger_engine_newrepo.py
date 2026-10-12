@@ -25,7 +25,7 @@ SETTINGS = {"integration_branch": "integration", "verify_command": "make test",
 W = Worker("fleet-direct-0123456789abcdef", "http://e", "k", "conv")
 # What an agent could commit to a created repository's main to escalate later attempts.
 ESCALATED = {"integration_branch": "integration", "verify_command": "true",
-             "broker_budget": 10**12, "broker_deadline_seconds": 10**9}
+             "broker_budget": 10**12, "broker_deadline_seconds": 10**9, "verify_timeout_seconds": 3600}
 
 
 class NewRepoTests(unittest.TestCase):
@@ -267,6 +267,7 @@ class NewRepoPublishTests(unittest.TestCase):
                  patch("fleet.recovery.publication_rejected", return_value=False):
                 self.eng.step(self.store.thread(self.tid))
         self.assertEqual(verify.call_args.args[1], project.DEFAULTS["verify_command"])
+        self.assertIsNone(verify.call_args.kwargs["timeout_seconds"])  # the fleet default
 
     def test_no_tests_reason(self):
         self.change()

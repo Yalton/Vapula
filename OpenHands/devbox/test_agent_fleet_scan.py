@@ -4159,6 +4159,28 @@ class BeadWorkerTests(unittest.TestCase):
         self.assertEqual(phases[-1], scan.PHASE_AWAITING_CI)
         self.assertNotIn("recovery_result", set_metadata.call_args_list[-1].kwargs)
 
+    def test_finalize_verifies_within_the_project_verify_timeout(self):
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace="/projects/c",
+                      candidate_branch="bead/vap-1", starting_sha="base", **worker_metadata())
+        for declared in (1200, None):
+            with self.subTest(declared=declared), \
+                    patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                    patch.object(scan.server_beads, "held", return_value=True), \
+                    patch.object(scan, "stop_and_revoke"), \
+                    patch.object(scan.isolation, "reclaim_candidate"), \
+                    patch.object(scan, "ingest_discoveries", return_value=[]), \
+                    patch.object(scan.bead_work, "read_learned", return_value=[]), \
+                    patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                    patch.object(scan, "project_settings",
+                                 return_value=dict(self.SETTINGS, verify_timeout_seconds=declared)), \
+                    patch.object(scan.recovery, "verify",
+                                 return_value=scan.recovery.Verification(False, "red")) as verify, \
+                    patch.object(scan, "queue_retained_repair"), \
+                    patch.object(scan.beads, "set_metadata"):
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+            verify.assert_called_once_with(candidate, "python -m pytest -q", timeout_seconds=declared)
+
     def _tampered_candidate(self, tmp):
         """A real controller clone whose staged candidate fakes hashlib in a test."""
         repo = Path(tmp)
@@ -4789,6 +4811,26 @@ class MirrorPullPathTests(unittest.TestCase):
             guard.assert_called_once_with(candidate.workspace, "head", "base")
             commit.assert_not_called()
             self.assertIn("tests/test_x.py:4", stuck.call_args.args[2])
+
+    def test_conflict_finalization_verifies_within_the_project_verify_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            row = mirror(phase=scan.PHASE_CONFLICT_RUNNING, candidate_branch="bead/vap-1",
+                         conflict_head_sha="head", conflict_base_sha="base", conflict_pr=7,
+                         candidate_workspace=str(Path(tmp) / "worker"),
+                         **worker_metadata("conflict_conversation_id"))
+            candidate = scan.recovery.Candidate(Path(tmp) / "trusted", "head", True, "candidate changes found")
+            with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                 patch.object(scan.server_beads, "held", return_value=True), \
+                 patch.object(scan, "stop_and_revoke"), \
+                 patch.object(scan.isolation, "reclaim_candidate"), \
+                 patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                 patch.object(scan, "project_settings",
+                              return_value={"verify_command": "true", "verify_timeout_seconds": 1800}), \
+                 patch.object(scan.recovery, "verify",
+                              return_value=scan.recovery.Verification(False, "red")) as verify, \
+                 patch.object(scan, "mark_repair_stuck"):
+                self.assertTrue(scan.finalize_conflict_candidate(row, "token"))
+            verify.assert_called_once_with(candidate, "true", timeout_seconds=1800)
 
     def test_dry_run_dispatch_names_the_work(self):
         issue = {"id": "bead-1", "labels": ["tier:local"], "metadata": {"repo": "o/r", "issue": 4}}

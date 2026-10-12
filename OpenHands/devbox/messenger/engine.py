@@ -378,6 +378,7 @@ class Engine:
             for key in ("broker_budget", "broker_deadline_seconds"):
                 settings[key] = min(settings.get(key, project.DEFAULTS[key]), project.DEFAULTS[key])
             settings["verify_command"] = project.DEFAULTS["verify_command"]
+            settings["verify_timeout_seconds"] = project.DEFAULTS["verify_timeout_seconds"]
         return settings
 
     def verify_command(self, thread):
@@ -955,7 +956,8 @@ class Engine:
                     raise ValueError("invalid verification repository destination")
                 recovery.prepare(candidate.workspace / destination, repo_url, source,
                                  token=self.token, source=source)
-        verification = recovery.verify(candidate, settings["verify_command"])
+        verification = recovery.verify(candidate, settings["verify_command"],
+                                       timeout_seconds=settings.get("verify_timeout_seconds"))
         if not verification.passed:
             return Gate(candidate, consumed, self._verification_reason(verification.detail, settings), False)
         return Gate(candidate, consumed, "", False)
@@ -1172,7 +1174,8 @@ class Engine:
                 self.store.update_bead(tid, series, n, state="done", note=why)
                 note = self._close_mirrored(bead, why or "done already")
             else:
-                verification = recovery.verify(candidate, settings["verify_command"])
+                verification = recovery.verify(candidate, settings["verify_command"],
+                                               timeout_seconds=settings.get("verify_timeout_seconds"))
                 if not verification.passed:
                     return self._fail_attempt(thread, attempt,
                                               self._verification_reason(verification.detail, settings))

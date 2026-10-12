@@ -331,7 +331,8 @@ plan: `docs/superpowers/plans/2026-09-23-fleet-credential-broker.md`.
   files changed and no fleet worker is running; refuses a `fleet-workers`
   network that allows inter-container traffic).
 - Per-project caps: `.fleet.json` `broker_budget` (default 3,000,000 tokens)
-  and `broker_deadline_seconds` (default 7,200).
+  and `broker_deadline_seconds` (default 7,200); `verify_timeout_seconds`
+  (60 to 3,600; default `FLEET_VERIFY_TIMEOUT`, 300) for a slow verify command.
 
 ### Open follow-ups (local Beads, prefix `lads`)
 
