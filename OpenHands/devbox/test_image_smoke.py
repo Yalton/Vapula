@@ -27,7 +27,8 @@ class ImageSmokeTests(unittest.TestCase):
 
     def test_the_smoke_checks_both_agents_and_the_verifier_toolchain(self):
         for check in ("opencode --version", "claude --version", "python3 --version",
-                      "python -m pytest --version", "git --version", "rg --version",
+                      "python -m pytest --version", 'python -c "import xdist"',
+                      "git --version", "rg --version",
                       "cargo --version", "rustc --version", "/workspace/.fleet-cache/cargo",
                       'test "$(id -u)" = 10001', "/workspace/.fleet-image-smoke",
                       '"$HOME/.fleet-image-smoke"'):

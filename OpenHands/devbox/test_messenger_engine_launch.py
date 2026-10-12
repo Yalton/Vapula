@@ -343,10 +343,23 @@ class LaunchTests(unittest.TestCase):
         with patch("fleet.recovery.import_candidate", return_value=candidate), \
              patch("fleet.recovery.publication_rejected", return_value=False), \
              patch.object(engine, "_no_change", return_value=False), \
-             patch("fleet.recovery.verify", side_effect=lambda *a: order.append("verify") or MagicMock(passed=True)):
+             patch("fleet.recovery.verify", side_effect=lambda *a, **_k: order.append("verify") or MagicMock(passed=True)):
             gated = self.eng.gate(attempt, candidate.workspace, "u", SETTINGS,
                                   lambda ws: order.append("consume") or "notes")
         self.assertEqual((gated.reason, gated.consumed, order), ("", "notes", ["consume", "verify"]))
+
+    def test_gate_verifies_within_the_project_verify_timeout(self):
+        root = Path(self.dir.name)
+        attempt = {"workspace": str(root / "w"), "branch": "b", "starting_sha": "s0"}
+        candidate = MagicMock(changed=True, detail="", workspace=root / "w-controller")
+        for settings, expected in ((dict(SETTINGS, verify_timeout_seconds=1200), 1200), (SETTINGS, None)):
+            with self.subTest(expected=expected), \
+                 patch("fleet.recovery.import_candidate", return_value=candidate), \
+                 patch("fleet.recovery.publication_rejected", return_value=False), \
+                 patch.object(engine, "_no_change", return_value=False), \
+                 patch("fleet.recovery.verify", return_value=MagicMock(passed=True)) as verify:
+                self.eng.gate(attempt, candidate.workspace, "u", settings)
+            verify.assert_called_once_with(candidate, "make test", timeout_seconds=expected)
 
     def test_gate_prepares_sibling_fixture_before_required_verification(self):
         root = Path(self.dir.name)
@@ -361,7 +374,7 @@ class LaunchTests(unittest.TestCase):
             (path / "fixture.txt").write_text("ready")
             return path, "sha"
 
-        def verify(candidate, command):
+        def verify(candidate, command, **_kwargs):
             self.assertEqual((candidate.workspace / ".fleet-repos/o__kit/fixture.txt").read_text(), "ready")
             self.assertIn("/.fleet-repos/", (trusted / ".git/info/exclude").read_text())
             return MagicMock(passed=True)

@@ -92,6 +92,27 @@ detached, so they outlive the scan that started them; later scans read their
 outcome, verify the result in a networkless verifier container and open the
 pull request. Fleet Messenger launches direct tasks through the same contract.
 
+The verifier runs the repository's `.fleet.json` `verify_command` (default
+`python -m unittest discover -s tests -v`) in the worker image with no network.
+It is stopped after `FLEET_VERIFY_TIMEOUT` seconds (default 300). A project
+whose suite is slower than that sets its own limit, a whole number of seconds
+from 60 to 3600. Any other value is ignored with a warning, and the fleet
+default applies:
+
+```json
+{
+  "verify_command": "python -m pytest -n 4 --dist loadfile -q -p no:cacheprovider",
+  "verify_timeout_seconds": 1200
+}
+```
+
+The image includes pytest-xdist, so `pytest -n` can run a suite in parallel.
+When Messenger verifies a repository it created (in its gate and in its
+per-bead publish), it uses the fleet default limit. That repository's
+`.fleet.json` was written by an agent, so Messenger ignores its verify command
+and limit. The scanner does not do this reset. Scanner tickets use the
+repository's own `.fleet.json`, including its `verify_command`.
+
 Twenty claimed issues means twenty workers. Whether twenty workers *run* at
 once is a different question, answered below.
 

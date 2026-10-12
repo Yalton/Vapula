@@ -405,7 +405,7 @@ def git(path, *args):
                           check=True).stdout.strip()
 
 
-def run_unittests(candidate, command):
+def run_unittests(candidate, command, **_kwargs):
     """The verifier, without Docker: the project's tests on a copy of the candidate."""
     with tempfile.TemporaryDirectory() as scratch:
         copy = Path(scratch) / "candidate"
@@ -518,6 +518,11 @@ class BeadTests(BeadFixture, unittest.TestCase):
         body = engine.pr_body_path(self.repo).read_text()
         self.assertIn("**Beads**", body)
         self.assertIn("1. Core\n2. CLI", body)
+
+    def test_a_bead_verifies_within_the_project_verify_timeout(self):
+        self.git.settings.return_value = dict(SETTINGS, verify_timeout_seconds=1500)
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
+        self.assertEqual(self.verify.call_args.kwargs["timeout_seconds"], 1500)
 
     def test_bead_that_breaks_earlier_tests_is_not_committed(self):
         self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
