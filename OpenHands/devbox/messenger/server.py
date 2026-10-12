@@ -37,6 +37,8 @@ COOKIE = "fm_session"
 DRAIN_TIMEOUT = 2  # seconds a refused request may take to hand over its unread body
 MAX_BODY = 65536
 KEEPALIVE_SECONDS = 5
+WORKER_TIMEOUT = 30  # seconds an idle worker connection is kept
+WORKER_CONNECTIONS = 32  # worker connections served at once; more are answered 503
 JOB_LIMIT_RETRY_SECONDS = 60  # a job takes minutes; sooner would only be refused again
 JOB_LIST_LIMIT = 100
 LIVE_STATES = {"starting", "planning", "running"}
@@ -1161,16 +1163,25 @@ def serve(app, host, port, on_ready=None):
     httpd.serve_forever()
 
 
-def worker_server(host, port, routes):
+def worker_server(host, port, routes, connections=WORKER_CONNECTIONS):
     """The worker-facing listener (FLEET_TEAM_MCP_HOST:FLEET_TEAM_MCP_PORT), bound but not yet serving.
 
     Only `routes` answer, each an exact path mapped to handle(method, path,
     headers, body) -> (status, headers, payload); every other path is 404. It
     shares nothing with `serve`'s router, so a worker that reaches it never
     reaches the UI, /api/, /api/v1/ or /mcp. The caller runs serve_forever.
+
+    Workers are untrusted, so an idle connection is dropped after
+    WORKER_TIMEOUT seconds and at most `connections` are served at once;
+    one more is answered 503 and closed.
     """
     class Handler(BaseHTTPRequestHandler):
+        timeout = WORKER_TIMEOUT
+
         def _respond(self, method):
+            if "Transfer-Encoding" in self.headers:
+                self.close_connection = True  # a chunked body is never read, so never parsed as a request
+                return self._error(411, "Content-Length required")
             try:
                 body = self.rfile.read(body_length(self.headers) or 0)
             except RequestError as exc:
@@ -1212,4 +1223,36 @@ def worker_server(host, port, routes):
         def log_message(self, fmt, *args):
             pass  # requests carry worker tokens; keep them out of the journal
 
-    return ThreadingHTTPServer((host, port), Handler)
+    class Server(ThreadingHTTPServer):
+        slots = threading.BoundedSemaphore(connections)
+
+        def process_request(self, request, client_address):
+            if not self.slots.acquire(blocking=False):
+                payload = json.dumps({"error": "too many connections"}).encode()
+                try:
+                    # Take what has already arrived, without waiting: unread
+                    # bytes would make close() reset the reply away.
+                    request.setblocking(False)
+                    try:
+                        request.recv(65536)
+                    except BlockingIOError:
+                        pass
+                    request.settimeout(1)  # never stall the accept loop on a slow client
+                    request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                                    b"Connection: close\r\nContent-Length: %d\r\n\r\n%s" % (len(payload), payload))
+                except OSError:
+                    pass
+                return self.shutdown_request(request)
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                self.slots.release()
+                raise
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self.slots.release()
+
+    return Server((host, port), Handler)
