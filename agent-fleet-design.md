@@ -374,8 +374,11 @@ stay eligible.
 
 Trusted, as logins compared without case:
 
-- the repository's owner name (for a user's repo, that user; an organisation
-  name never labels anything, so it adds nobody) and the bot itself;
+- the bot itself, and the repository's owner when the owner is a user. The
+  scanner's token cannot read `/orgs` (403), so it asks Gitea's user search,
+  which lists users and never organisations. If that lookup fails, the owner
+  counts as an organisation. **An organisation repository has no default
+  human labeler**: only users listed below can start work there;
 - `fleet.trusted_labelers` in `fleet-settings.json`, for every repository;
 - `trusted_labelers` in a repository's `.fleet.json`, for that repository only.
   Both lists can only add users; nothing removes the owner or the bot.
@@ -383,16 +386,41 @@ Trusted, as logins compared without case:
 An untrusted issue is skipped before it is projected into Beads, so it is never
 queued, claimed or assigned. The scanner posts one comment saying who applied
 the label and how to fix it: a trusted user removes and re-applies the label,
-or the owner adds that user to `fleet.trusted_labelers`. The comment carries a
-hidden marker, `<!-- fleet-untrusted-labeler:<event id> -->`, and is not posted
-again while a comment by the bot with that marker exists; a later untrusted
-re-label is a new event and gets its own comment. A timeline that cannot be read,
-or has no add event for the label, fails closed for that scan, with a log line
-and no comment.
+or the owner adds that user to `fleet.trusted_labelers`. On an organisation
+repository the comment names only a listed trusted labeler, never "the
+repository owner". The comment carries a hidden marker,
+`<!-- fleet-untrusted-labeler:<event id> -->`. It is not posted again while a
+comment by the bot with that marker is in the timeline. Separately, at most one
+such notice is posted per issue per 24 hours, checked through the comments API
+(`?since=`, which Gitea honours there although it ignores `?page`), so a
+re-label war or a marker that fell outside the timeline read cannot become a
+comment flood. If that check cannot be read, nothing is posted.
+
+The timeline read fails closed. It stops only on an empty or short page. A full
+page that brings no event id not already seen (Gitea ignoring `?page`, as the
+comments endpoint does) or a history past 20 pages of 50 raises, as does a
+timeline with no add event for the label. Each of those skips the issue for that
+scan, with a log line and no comment.
+
+The issue list itself is read to its last page too (`open_issues`, at most 20
+pages of 50, failing on a page that repeats earlier ones), because sync closes
+the bead of any issue missing from the list as descoped. If the list cannot be
+read in full, that repository's sync is skipped for the scan and its beads are
+left exactly as they were.
 
 Only new pickups are gated. An issue that already has a bead (queued, claimed,
 in progress or finished) is left to run, without a timeline read. Dropping such
-an issue from the projection would make sync close its bead mid-flight.
+an issue from the projection would make sync close its bead mid-flight. This
+grandfathers every issue projected before the check existed, whoever labelled
+it: none was open when the check shipped (2026-10-12), and there is no sweep
+that re-checks them.
+
+The shared beads server is a second way in, and this check does not cover it.
+`intake_repo_beads` and `queue_repo_bead` claim ready beads from an enrolled
+repository's database on the beads server and run them with the bead's title
+and description as the task. There is no Gitea label and no labeler check on
+that path. Its trust boundary is who can write that beads database: anyone who
+can create or edit a bead there can start a worker on that repository.
 
 What this does not cover: the label check says who accepted the issue, not who
 wrote it last. Anyone with write access can still edit the title or body of an

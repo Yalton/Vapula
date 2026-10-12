@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import atexit
 import base64
+import copy
 import json
 import io
 import os
@@ -504,6 +505,88 @@ class SyncAllTests(unittest.TestCase):
         self.assertIn("gitea: 502", " ".join(str(c.args[0]) for c in printed.call_args_list))
 
 
+# Captured 2026-10-12 from Gitea 1.27.3, yalt/agent-integration-lab#57: a
+# discovery issue openhands-bot filed with its labels set at creation. Gitea
+# records that as label events by the poster. Trimmed to the fields read.
+DISCOVERY_TIMELINE = [
+    {"id": 4111, "type": "label", "body": "1", "label": {"name": "agent"},
+     "user": {"login": "openhands-bot"}, "created_at": "2026-10-06T00:00:14-05:00"},
+    {"id": 4112, "type": "label", "body": "1", "label": {"name": "tier:local-small"},
+     "user": {"login": "openhands-bot"}, "created_at": "2026-10-06T00:00:14-05:00"},
+    {"id": 4126, "type": "pull_ref", "body": "", "label": None,
+     "user": {"login": "openhands-bot"}, "created_at": "2026-10-06T00:31:47-05:00"},
+    {"id": 4137, "type": "close", "body": "", "label": None,
+     "user": {"login": "openhands-bot"}, "created_at": "2026-10-06T00:46:40-05:00"},
+]
+
+
+class OpenIssuesPagingTests(unittest.TestCase):
+    """Sync closes the bead of any issue open_issues leaves out, so it reads
+    every page or raises."""
+
+    def run_open_issues(self, pages, ignore_page=False):
+        reads = []
+
+        def fake(path, token, method="GET", payload=None):
+            if path.startswith("/repos/o/r/labels"):
+                return [{"name": "agent"}]
+            page = 1 if ignore_page else int(re.search(r"&page=(\d+)$", path).group(1))
+            reads.append(path)
+            return pages[page - 1] if page <= len(pages) else []
+
+        with patch.object(scan, "gitea", side_effect=fake):
+            return scan.open_issues("o/r", "token"), reads
+
+    @staticmethod
+    def page(start, count=50):
+        return [{"number": n, "labels": [{"name": "agent"}]} for n in range(start, start + count)]
+
+    def test_every_page_is_read(self):
+        issues, reads = self.run_open_issues([self.page(1), self.page(51), self.page(101, 20)])
+        self.assertEqual([i["number"] for i in issues], list(range(1, 121)))
+        self.assertEqual(len(reads), 3)
+
+    def test_an_exactly_full_last_page_ends_on_the_empty_one(self):
+        issues, reads = self.run_open_issues([self.page(1)])
+        self.assertEqual(len(issues), 50)
+        self.assertEqual(len(reads), 2)
+
+    def test_a_server_ignoring_page_raises(self):
+        with self.assertRaisesRegex(RuntimeError, "repeated earlier pages"):
+            self.run_open_issues([self.page(1)], ignore_page=True)
+
+    def test_the_page_cap_raises(self):
+        pages = [self.page(1 + 50 * n) for n in range(scan.MAX_ISSUE_PAGES)]
+        with self.assertRaisesRegex(RuntimeError, "more than 20 pages"):
+            self.run_open_issues(pages)
+
+    def test_an_unreadable_issue_list_leaves_that_repos_beads_alone(self):
+        existing = {"gitea-o/a#1": {"id": "a-1", "status": "in_progress"},
+                    "gitea-o/a#2": {"id": "a-2", "status": "closed"}}
+        synced = []
+
+        def fake_open(repo, token):
+            if repo == "o/a":
+                raise RuntimeError("o/a has more than 20 pages of agent issues")
+            return [{"number": 1}]
+
+        linked = {}
+        with patch.object(scan, "open_issues", side_effect=fake_open), trust_all(), \
+                patch.object(scan, "blockers", return_value=[]), \
+                patch.object(scan, "project_settings", return_value={"tier": "local"}), \
+                patch.object(scan.beads, "index_by_external_ref", return_value=existing), \
+                patch.object(scan.sync, "sync_repo",
+                             side_effect=lambda repo, *a, **k: synced.append(repo) or {}), \
+                patch.object(scan.sync, "link_blockers",
+                             side_effect=lambda r, ids, found, e: linked.update(ids=ids, found=found)), \
+                patch("builtins.print") as printed:
+            scan.sync_all(["o/a", "o/b"], "token", "bot")
+        self.assertEqual(synced, ["o/b"])
+        self.assertEqual(linked["ids"], {"gitea-o/a#1": "a-1"})
+        self.assertIsNone(linked["found"]["gitea-o/a#1"])
+        self.assertIn("o/a: issue list unreadable", " ".join(str(c.args[0]) for c in printed.call_args_list))
+
+
 def label_event(event_id, login, added=True, name="agent"):
     """A Gitea 1.27 timeline label event: body "1" adds, "" removes."""
     return {"id": event_id, "type": "label", "body": "1" if added else "",
@@ -517,6 +600,8 @@ class TrustedLabelerTests(unittest.TestCase):
 
     def setUp(self):
         self.timelines = {}
+        self.comments = {}
+        self.orgs = set()
         self.posted = []
         self.reads = []
         patcher = patch.object(scan, "FLEET_SETTINGS", None)
@@ -527,6 +612,17 @@ class TrustedLabelerTests(unittest.TestCase):
         if method == "POST":
             self.posted.append((path, payload))
             return {"id": 900}
+        search = re.fullmatch(r"/users/search\?q=([^&]+)&limit=50", path)
+        if search:
+            # Gitea's user search lists users, never organisations.
+            name = search.group(1)
+            return {"ok": True, "data": [] if name in self.orgs else [{"login": name}]}
+        notices = re.fullmatch(r"/repos/(.+)/issues/(\d+)/comments\?since=[0-9T%A-Z-]+", path)
+        if notices:
+            found = self.comments.get(int(notices.group(2)), [])
+            if isinstance(found, Exception):
+                raise found
+            return found
         match = re.fullmatch(r"/repos/(.+)/issues/(\d+)/timeline\?limit=50&page=(\d+)", path)
         if not match:
             raise AssertionError(f"unexpected {method} {path}")
@@ -555,9 +651,34 @@ class TrustedLabelerTests(unittest.TestCase):
 
     def test_an_issue_the_bot_filed_with_the_label_is_trusted(self):
         """Discovery creates issues with labels set; Gitea records that as the poster's add."""
-        self.timelines = {57: [label_event(4158, "openhands-bot"),
-                               label_event(4159, "openhands-bot", name="tier:local")]}
+        self.timelines = {57: copy.deepcopy(DISCOVERY_TIMELINE)}
+        self.assertEqual(scan.agent_labeler(DISCOVERY_TIMELINE), ("openhands-bot", 4111))
         self.assertEqual(self.gate([57], repo="someone/else"), [57])
+
+    def test_an_org_repo_has_no_default_human_labeler(self):
+        self.orgs = {"acme"}
+        self.timelines = {1: [label_event(10, "acme")], 2: [label_event(11, "openhands-bot")]}
+        self.assertEqual(self.gate([1, 2], repo="acme/r"), [2])
+        body = self.posted[0][1]["body"]
+        self.assertNotIn("repository owner", body)
+        self.assertIn("a trusted labeler (someone in `fleet.trusted_labelers` or in this "
+                      "repository's .fleet.json `trusted_labelers`", body)
+        self.posted.clear()
+        self.timelines = {1: [label_event(10, "dev")]}
+        self.assertEqual(self.gate([1], repo="acme/r", settings={"trusted_labelers": ["dev"]}), [1])
+
+    def test_an_unknown_owner_type_trusts_only_listed_labelers(self):
+        self.timelines = {1: [label_event(10, "yalt")]}
+        real = self.fake_gitea
+
+        def failing_search(path, token, method="GET", payload=None):
+            if path.startswith("/users/search"):
+                raise RuntimeError("GET /users/search -> 500")
+            return real(path, token, method, payload)
+
+        self.fake_gitea = failing_search
+        self.assertEqual(self.gate([1]), [])
+        self.assertIn("owner type unreadable", self.printed)
 
     def test_a_fleet_trusted_labeler_is_trusted_on_every_repo(self):
         self.timelines = {1: [label_event(10, "purple-bot")]}
@@ -626,6 +747,57 @@ class TrustedLabelerTests(unittest.TestCase):
         self.assertEqual(self.gate([1]), [])
         self.assertIn("no agent label event", self.printed)
         self.assertEqual(self.posted, [])
+
+    def test_a_timeline_that_ignores_page_fails_closed(self):
+        """A server repeating page 1 would otherwise hide the newest label event."""
+        first = [label_event(1, "yalt")] + [
+            {"id": n, "type": "comment", "body": "", "user": {"login": "x"}} for n in range(2, 51)]
+        real = self.fake_gitea
+
+        def ignores_page(path, token, method="GET", payload=None):
+            if "/timeline?" in path:
+                self.reads.append(path)
+                return first
+            return real(path, token, method, payload)
+
+        self.fake_gitea = ignores_page
+        self.assertEqual(self.gate([1]), [])
+        self.assertIn("timeline page 2 repeated earlier pages", self.printed)
+        self.assertEqual(self.posted, [])
+
+    def test_a_timeline_past_the_page_cap_fails_closed(self):
+        self.timelines = {1: [label_event(n, "yalt") for n in range(1, 50 * scan.MAX_TIMELINE_PAGES + 2)]}
+        self.assertEqual(self.gate([1]), [])
+        self.assertIn(f"timeline exceeded {scan.MAX_TIMELINE_PAGES} pages", self.printed)
+        self.assertEqual(len(self.reads), scan.MAX_TIMELINE_PAGES)
+
+    def test_notices_are_limited_to_one_a_day_per_issue(self):
+        """A re-label war makes new events, and an old marker may fall out of
+        the timeline read; the comments API still shows a recent notice."""
+        self.timelines = {1: [label_event(20, "mallory")]}
+        self.comments = {1: [{"id": 5, "user": {"login": "openhands-bot"},
+                              "body": "<!-- fleet-untrusted-labeler:11 -->\nThe `agent` label..."}]}
+        self.assertEqual(self.gate([1]), [])
+        self.assertEqual(self.posted, [])
+        # Someone else quoting the marker does not count.
+        self.comments = {1: [{"id": 6, "user": {"login": "mallory"},
+                              "body": "<!-- fleet-untrusted-labeler:11 -->"}]}
+        self.assertEqual(self.gate([1]), [])
+        self.assertEqual(len(self.posted), 1)
+
+    def test_the_notice_window_is_the_last_24_hours(self):
+        seen = []
+        now = datetime(2026, 10, 12, 15, 30, tzinfo=timezone.utc)
+        with patch.object(scan, "gitea", side_effect=lambda path, token: seen.append(path) or []):
+            self.assertFalse(scan.recent_notice("yalt/r", 1, "openhands-bot", "token", now=now))
+        self.assertEqual(seen, ["/repos/yalt/r/issues/1/comments?since=2026-10-11T15%3A30%3A00Z"])
+
+    def test_an_unreadable_notice_history_posts_nothing(self):
+        self.timelines = {1: [label_event(20, "mallory")]}
+        self.comments = {1: RuntimeError("GET comments -> 502")}
+        self.assertEqual(self.gate([1]), [])
+        self.assertEqual(self.posted, [])
+        self.assertIn("untrusted-labeler notice failed", self.printed)
 
     def test_a_long_timeline_is_read_to_its_last_page(self):
         filler = [{"id": n, "type": "comment", "body": "", "user": {"login": "x"}} for n in range(1, 61)]
