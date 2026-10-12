@@ -660,6 +660,43 @@ drift apart. Removing the collaborator stops the tracking.
 Issues are only picked up when labelled `agent`, so a repository being tracked
 does not mean every issue in it gets worked.
 
+**Issue text is untrusted input to the worker**, which has a shell, so the
+label only counts when a trusted user added it. The scanner reads the issue
+timeline and takes the user who most recently added `agent`. Trusted users are
+the repository owner when it is a user (an organisation repository has no
+default human labeler), `openhands-bot` (which labels its own discoveries), anyone
+in `fleet.trusted_labelers` in `~/.config/agent-fleet/fleet-settings.json`, and
+for one repository, anyone in that repository's `.fleet.json`
+`trusted_labelers`. Neither list can remove the defaults. The settings page does
+not edit the list yet; edit the file, and a later save from the page keeps it:
+
+```json
+"fleet": {"max_direct_workers": 2, "usage_threshold": 70,
+          "local_endpoint": "http://192.168.1.174:8080/v1",
+          "trusted_labelers": ["purpleteam-bot"]}
+```
+
+An issue labelled by anyone else is skipped, never queued or claimed, and gets
+one comment from the bot naming the labeler and the fix (the comment starts
+with a hidden `<!-- fleet-untrusted-labeler:<event id> -->` marker, which is
+what stops it repeating), and never more than one such comment per issue a
+day. To accept it, a trusted user removes and re-applies `agent`, or the owner
+adds the labeler to `fleet.trusted_labelers`. The scan log shows
+`agent label applied by <user>, not a trusted labeler; skipped`. A timeline the
+scanner cannot read in full logs `label timeline unreadable` and the issue waits
+for a later scan; an issue list it cannot read in full logs
+`issue list unreadable` and that repository's beads are left untouched.
+
+**Known risk: grandfathered beads.** The check gates new pickups only. An issue
+that already had a bead before 2026-10-12, whoever labelled it, keeps running
+and is never re-checked. None was open when the check shipped, so there is no
+sweep; if one turns up, close its bead by hand or remove its `agent` label.
+
+The shared beads server intake is not covered: a repository enrolled for bead
+intake runs whatever ready beads its database holds, so write access to that
+database is the trust boundary there. Design and limits:
+[agent-fleet-design.md](agent-fleet-design.md#who-may-start-work-trusted-labelers).
+
 The claim is the Gitea assignment. A second scan while agents are running skips
 everything already assigned, which was verified by running the scan twice back to
 back. Assigned issues with no pull request and no movement for 45 minutes are

@@ -233,6 +233,25 @@ class ValidationTests(unittest.TestCase):
         raw["fleet"]["local_endpoint"] = "http://mlbox:11434/v1/"
         self.assertEqual(fleet_settings.validate(raw).fleet.local_endpoint, "http://mlbox:11434/v1")
 
+    def test_trusted_labelers_are_optional_and_round_trip(self):
+        raw = sample()
+        self.assertEqual(fleet_settings.validate(raw).fleet.trusted_labelers, ())
+        self.assertNotIn("trusted_labelers", fleet_settings.validate(raw).to_json()["fleet"])
+        raw["fleet"]["trusted_labelers"] = ["purple-bot", "Ancilla.bot", "PURPLE-BOT"]
+        settings = fleet_settings.validate(raw)
+        self.assertEqual(settings.fleet.trusted_labelers, ("purple-bot", "Ancilla.bot"))
+        self.assertEqual(settings.to_json()["fleet"]["trusted_labelers"], ["purple-bot", "Ancilla.bot"])
+        self.assertEqual(fleet_settings.validate(settings.to_json()), settings)
+
+    def test_invalid_trusted_labelers_are_refused_at_their_field(self):
+        for value, field in (("purple-bot", "fleet.trusted_labelers"), (["x"] * 51, "fleet.trusted_labelers"),
+                             ([3], "fleet.trusted_labelers.0"), (["ok", "has space"], "fleet.trusted_labelers.1"),
+                             ([""], "fleet.trusted_labelers.0"), (["-dash"], "fleet.trusted_labelers.0")):
+            raw = sample()
+            raw["fleet"]["trusted_labelers"] = value
+            with self.subTest(value=value):
+                self.assertEqual(field_of(raw), field)
+
 
 class EngineTests(unittest.TestCase):
     def setUp(self):

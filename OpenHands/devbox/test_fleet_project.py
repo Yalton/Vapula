@@ -202,5 +202,27 @@ class BeadsEnrollmentTests(unittest.TestCase):
                 self.assertIn("beads.database", printed.call_args.args[0])
 
 
+class TrustedLabelerConfigTests(unittest.TestCase):
+    def config(self, declared):
+        with patch("builtins.print") as printed:
+            result = project.config("o/r", lambda path: json.dumps(declared))
+        return result, printed
+
+    def test_defaults_add_nobody(self):
+        self.assertEqual(project.config("o/r", lambda path: None)["trusted_labelers"], [])
+
+    def test_declared_logins_are_kept_once_each(self):
+        result, printed = self.config({"trusted_labelers": ["purple-bot", "ancilla.bot", "purple-bot"]})
+        self.assertEqual(result["trusted_labelers"], ["purple-bot", "ancilla.bot"])
+        printed.assert_not_called()
+
+    def test_an_invalid_list_adds_nobody_with_a_warning(self):
+        for bad in ("purple-bot", [3], ["has space"], [""], ["-dash"], ["x"] * 51, None):
+            with self.subTest(bad=bad):
+                result, printed = self.config({"trusted_labelers": bad})
+                self.assertEqual(result["trusted_labelers"], [])
+                self.assertIn("trusted_labelers", printed.call_args.args[0])
+
+
 if __name__ == "__main__":
     unittest.main()

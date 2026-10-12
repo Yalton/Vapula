@@ -548,6 +548,9 @@ def repo_has_label(repo, token):
     return any(l.get("name") == LABEL for l in labels)
 
 
+MAX_ISSUE_PAGES = 20
+
+
 def open_issues(repo, token):
     """Open issues carrying the fleet label.
 
@@ -555,15 +558,198 @@ def open_issues(repo, token):
     issue must actually carry it. The server-side filter is treated as an
     optimisation, never as the guarantee. Pull requests share the issue endpoint
     in Gitea, so they are excluded by the absence of `pull_request`.
+
+    Read to the last page: sync closes the bead of any issue missing from this
+    list as descoped, so a partial list must raise, never return.
     """
     if not repo_has_label(repo, token):
         return []
-    issues = gitea(f"/repos/{repo}/issues?state=open&labels={LABEL}&limit=50", token) or []
+    issues, seen = [], set()
+    for page in range(1, MAX_ISSUE_PAGES + 1):
+        rows = gitea(f"/repos/{repo}/issues?state=open&labels={LABEL}&limit=50&page={page}",
+                     token) or []
+        fresh = [i for i in rows if i.get("number") not in seen]
+        if rows and not fresh:
+            raise RuntimeError(f"{repo} issue page {page} repeated earlier pages")
+        seen.update(i.get("number") for i in fresh)
+        issues.extend(fresh)
+        if len(rows) < 50:
+            break
+    else:
+        raise RuntimeError(f"{repo} has more than {MAX_ISSUE_PAGES} pages of {LABEL} issues")
     return [
         i for i in issues
         if not i.get("pull_request")
         and any(l.get("name") == LABEL for l in (i.get("labels") or []))
     ]
+
+
+# Gitea 1.27 honours ?page on the timeline endpoint (checked 2026-10-12), but
+# the bound stays: an issue with a thousand events is not worth a scan.
+MAX_TIMELINE_PAGES = 20
+UNTRUSTED_MARKER_PREFIX = "<!-- fleet-untrusted-labeler:"
+UNTRUSTED_MARKER = UNTRUSTED_MARKER_PREFIX + "{event} -->"
+# At most one untrusted-labeler notice per issue in this window, whatever the
+# timeline shows: a re-label war must not become a comment flood.
+UNTRUSTED_NOTICE_INTERVAL = timedelta(hours=24)
+
+
+def issue_timeline(repo, number, token):
+    """Every timeline event of an issue, oldest first, each id once.
+
+    Stops only on an empty or short page. A full page that brings nothing new
+    means Gitea ignored ?page (the comments endpoint does), and a history past
+    the page cap is unread; either way the latest label event is unknown, so
+    this raises and the caller fails closed.
+    """
+    seen, events = set(), []
+    for page in range(1, MAX_TIMELINE_PAGES + 1):
+        rows = gitea(f"/repos/{repo}/issues/{number}/timeline?limit=50&page={page}", token) or []
+        fresh = [event for event in rows if event.get("id") not in seen]
+        if rows and not fresh:
+            raise RuntimeError(f"timeline page {page} repeated earlier pages")
+        seen.update(event.get("id") for event in fresh)
+        events.extend(fresh)
+        if len(rows) < 50:
+            return events
+    raise RuntimeError(f"timeline exceeded {MAX_TIMELINE_PAGES} pages")
+
+
+def owner_is_user(repo, token):
+    """Whether *repo*'s owner is a user rather than an organisation.
+
+    The scanner's token cannot read /orgs (403), but Gitea's user search lists
+    users only, never organisations. Unknown answers False: an organisation
+    repository has no default human labeler, so that is the safe side.
+    """
+    owner = repo.split("/", 1)[0]
+    try:
+        found = gitea(f"/users/search?{urllib.parse.urlencode({'q': owner, 'limit': 50})}", token) or {}
+    except Exception as exc:  # noqa: BLE001 - fail closed: no default human labeler
+        print(f"  {repo}: owner type unreadable ({one_line(exc, token)}); "
+              "trusting only listed labelers", file=sys.stderr)
+        return False
+    return any((user.get("login") or "").lower() == owner.lower()
+               for user in found.get("data") or [])
+
+
+def agent_labeler(events):
+    """(login, event id) of whoever last added the fleet label, or None.
+
+    Gitea records a label change as a "label" event whose body is "1" for an
+    add and "" for a removal; labels set when an issue is created are recorded
+    the same way, as added by its poster. Event ids only grow, so the highest
+    add is the most recent one.
+    """
+    adds = [event for event in events
+            if event.get("type") == "label" and event.get("body") == "1"
+            and (event.get("label") or {}).get("name") == LABEL]
+    if not adds:
+        return None
+    latest = max(adds, key=lambda event: event.get("id") or 0)
+    login = (latest.get("user") or {}).get("login")
+    return (login, latest.get("id")) if login else None
+
+
+def trusted_labelers(repo, bot, settings, user_owner=True):
+    """Logins whose agent label starts work on *repo*, lowercased.
+
+    The bot always qualifies: it labels the issues it files itself
+    (discoveries). So does the owner when the owner is a user (*user_owner*);
+    an organisation repository has no default human labeler.
+    fleet.trusted_labelers adds users fleet-wide, and a repository's
+    .fleet.json trusted_labelers adds users for that repository only; neither
+    can remove the defaults.
+    """
+    extra = FLEET_SETTINGS.fleet.trusted_labelers if FLEET_SETTINGS else ()
+    owner = (repo.split("/", 1)[0],) if user_owner else ()
+    return {name.lower() for name in
+            (*owner, bot, *extra, *(settings.get("trusted_labelers") or ()))}
+
+
+def recent_notice(repo, number, bot, token, now=None):
+    """Whether the bot posted an untrusted-labeler notice on this issue lately.
+
+    Read from the comments API, not the timeline, so the limit holds however
+    long the timeline grows. Gitea ignores ?page there but honours ?since,
+    which keeps the answer to one short request.
+    """
+    since = ((now or datetime.now(timezone.utc)) - UNTRUSTED_NOTICE_INTERVAL)
+    query = urllib.parse.urlencode({"since": since.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    comments = gitea(f"/repos/{repo}/issues/{number}/comments?{query}", token) or []
+    return any((comment.get("body") or "").startswith(UNTRUSTED_MARKER_PREFIX)
+               and ((comment.get("user") or {}).get("login") or "").lower() == bot.lower()
+               for comment in comments)
+
+
+def post_untrusted_notice(repo, number, login, event, events, bot, token, user_owner=True):
+    """Explain the skip once per label event, and at most once a day per
+    issue; False when it was not posted."""
+    marker = UNTRUSTED_MARKER.format(event=event)
+    if any(item.get("type") == "comment" and marker in (item.get("body") or "")
+           and ((item.get("user") or {}).get("login") or "").lower() == bot.lower()
+           for item in events):
+        return False
+    if recent_notice(repo, number, bot, token):
+        return False
+    if user_owner:
+        who = f"a trusted user (the repository owner, {bot}, or someone in `fleet.trusted_labelers`)"
+        adder = "the owner"
+    else:
+        who = (f"a trusted labeler (someone in `fleet.trusted_labelers` or in this repository's "
+               f".fleet.json `trusted_labelers`; this organisation repository has no default one)")
+        adder = "the fleet owner"
+    gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST", {"body": (
+        f"{marker}\nThe `{LABEL}` label on this issue was applied by {login}, who is not a "
+        f"trusted labeler for {repo}, so the fleet will not pick it up.\n\n"
+        f"To have it worked, either {who} removes and re-applies the `{LABEL}` label, or "
+        f"{adder} adds {login} to `fleet.trusted_labelers` in fleet-settings.json or to "
+        f"`trusted_labelers` in this repository's .fleet.json.")})
+    return True
+
+
+def trusted_new_issues(repo, issues, existing, settings, bot, token):
+    """*issues* the fleet may work: everything already projected, plus new
+    pickups whose agent label was last added by a trusted user.
+
+    Issue text goes to a worker with a shell, so whoever turned the issue into
+    work must be someone the owner trusts. Only new pickups are gated: an issue
+    that already has a bead was accepted earlier, and dropping it here would
+    make the projection close its bead mid-flight. A timeline that cannot be
+    read fails closed for this scan.
+    """
+    trusted = user_owner = None
+    kept = []
+    for issue in issues:
+        number = issue["number"]
+        if sync.external_ref(repo, number) in existing:
+            kept.append(issue)
+            continue
+        if trusted is None:
+            user_owner = owner_is_user(repo, token)
+            trusted = trusted_labelers(repo, bot, settings, user_owner)
+        try:
+            events = issue_timeline(repo, number, token)
+        except Exception as exc:  # noqa: BLE001 - this issue only, and only this scan
+            print(f"  {repo}#{number}: label timeline unreadable ({one_line(exc, token)}); "
+                  "not picked up this scan", file=sys.stderr)
+            continue
+        found = agent_labeler(events)
+        if not found:
+            print(f"  {repo}#{number}: no {LABEL} label event in the timeline; "
+                  "not picked up this scan", file=sys.stderr)
+            continue
+        login, event = found
+        if login.lower() in trusted:
+            kept.append(issue)
+            continue
+        print(f"  {repo}#{number}: {LABEL} label applied by {login}, not a trusted labeler; skipped")
+        try:
+            post_untrusted_notice(repo, number, login, event, events, bot, token, user_owner)
+        except Exception as exc:  # noqa: BLE001 - the skip stands; the notice retries next scan
+            print(f"  {repo}#{number}: untrusted-labeler notice failed ({one_line(exc, token)})",
+                  file=sys.stderr)
+    return kept
 
 
 def has_open_pr(repo, number, token):
@@ -1306,23 +1492,40 @@ def ensure_tier_labels(repo, token):
     return created
 
 
-def sync_all(repos, token):
+def sync_all(repos, token, bot):
     """Project every enrolled repository's agent issues into Beads.
 
     The index is read once per scan rather than once per repository: it is a
     single bd invocation covering every project, and reading it repeatedly would
-    let one repository's sync see a stale view of another's.
+    let one repository's sync see a stale view of another's. A new issue is
+    projected only when a trusted user labelled it (trusted_new_issues).
     """
     existing = beads.index_by_external_ref()
     ids = {}
     blockers_by_ref = {}
     for repo in repos:
-        issues = open_issues(repo, token)
+        settings = project_settings(repo, token)
+        try:
+            listed = open_issues(repo, token)
+        except Exception as exc:  # noqa: BLE001 - this repo only; never "no issues"
+            # Its beads stay as they were: sync_repo, which would close them as
+            # descoped, is skipped. They still go in ids with unknown blockers,
+            # so their own links stay and another repo's link to them is not
+            # mistaken for a link to a bead that no longer exists.
+            print(f"  {repo}: issue list unreadable ({one_line(exc, token)}); "
+                  "its beads left as they were", file=sys.stderr)
+            prefix = sync.external_ref(repo, "")
+            for ref, bead in existing.items():
+                if ref.startswith(prefix) and bead.get("status") != "closed":
+                    ids[ref] = bead["id"]
+                    blockers_by_ref[ref] = None
+            continue
+        issues = trusted_new_issues(repo, listed, existing, settings, bot, token)
         ids.update(sync.sync_repo(
             repo,
             issues,
             existing,
-            default_tier=project_settings(repo, token)["tier"],
+            default_tier=settings["tier"],
         ))
         for issue in issues:
             ref = sync.external_ref(repo, issue["number"])
@@ -2065,7 +2268,7 @@ def intake_and_dispatch_beads(repos, token, bot, budget, used):
         return 0, False
     return dispatch_safely(token, bot, budget, False, used)
 
-def sync_all_safely(repos, token):
+def sync_all_safely(repos, token, bot):
     """Run the projection without letting it take the scan down with it.
 
     While dispatch still runs off Gitea labels, the Beads projection is an
@@ -2074,7 +2277,7 @@ def sync_all_safely(repos, token):
     which are still the parts doing real work.
     """
     try:
-        sync_all(repos, token)
+        sync_all(repos, token, bot)
     except Exception as exc:  # noqa: BLE001 - observation must never break the fleet
         print(f"beads projection failed ({exc}); continuing", file=sys.stderr)
 
@@ -3682,7 +3885,7 @@ def _main():
     # back anything whose worker died, before new work is claimed.
     if not args.dry_run:
         phase("sync")
-        sync_all_safely(repos, token)
+        sync_all_safely(repos, token, bot)
         # Include tickets enrolled by this scan before projecting health.
         for repo in sorted(enrolled_repos() & set(repos)):
             try:

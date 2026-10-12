@@ -43,10 +43,16 @@ DEFAULTS = {
     # Bead intake from the shared beads server (vap-y6j.6): {"database": "<prefix>"}
     # opts the repo in; None leaves its beads to local run-beads sessions only.
     "beads": None,
+    # Gitea logins, besides the owner, the bot and fleet.trusted_labelers,
+    # whose agent label starts work on this repository. It can only add users.
+    "trusted_labelers": [],
 }
 
 VERIFY_TIMEOUT_RANGE = (60, 3600)
 BEADS_DATABASE = re.compile(r"^[a-z][a-z0-9_-]*$")
+# A Gitea login: the same rule fleet/settings.py applies to fleet.trusted_labelers.
+LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
+MAX_TRUSTED_LABELERS = 50
 
 
 def _valid_verify_repos(repos):
@@ -64,6 +70,15 @@ def _verify_timeout(repo, declared):
     print(f"{repo}: {CONFIG_PATH} verify_timeout_seconds must be an integer from "
           f"{low} to {high}; using the fleet default")
     return None
+
+
+def _trusted_labelers(repo, declared):
+    if (isinstance(declared, list) and len(declared) <= MAX_TRUSTED_LABELERS
+            and all(isinstance(name, str) and LOGIN.fullmatch(name) for name in declared)):
+        return list(dict.fromkeys(declared))
+    print(f"{repo}: {CONFIG_PATH} trusted_labelers must list at most "
+          f"{MAX_TRUSTED_LABELERS} Gitea logins; adding none")
+    return []
 
 
 def beads_database(settings):
@@ -174,4 +189,5 @@ def config(repo, fetch):
             merged[key] = DEFAULTS[key]
     merged["verify_timeout_seconds"] = _verify_timeout(repo, merged["verify_timeout_seconds"])
     merged["beads"] = _beads_enrollment(repo, merged["beads"])
+    merged["trusted_labelers"] = _trusted_labelers(repo, merged["trusted_labelers"])
     return merged
