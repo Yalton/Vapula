@@ -129,6 +129,17 @@ class McpTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.rpc("ping", headers={"MCP-Protocol-Version": "2025-06-18"})
 
+    def test_a_tool_name_that_is_not_a_string_is_invalid_params(self):
+        for name in (["job_status"], {"a": 1}, 5, None):
+            with self.subTest(name=name):
+                self.assertEqual(self.rpc("tools/call", {"name": name})["error"]["code"], mcp.INVALID_PARAMS)
+
+    def test_a_failing_tool_is_a_json_rpc_internal_error(self):
+        with patch.object(mcp.Server, "_job_status", side_effect=RuntimeError("boom")), \
+                patch("sys.stderr"):
+            error = self.rpc("tools/call", {"name": "job_status", "arguments": {"job_id": "d-1"}})["error"]
+        self.assertEqual(error, {"code": mcp.INTERNAL_ERROR, "message": "internal error"})
+
     def test_get_and_delete_get_405(self):
         for method in ("GET", "DELETE"):
             status, _, headers = self.post(b"", method=method)
@@ -161,6 +172,17 @@ class McpTests(unittest.TestCase):
         for origin in ("http://devhost:8800", "http://devhost:8800", "http://localhost:6274"):
             with self.subTest(origin=origin):
                 self.rpc("ping", headers={"Origin": origin})
+
+    def test_an_empty_or_opaque_origin_never_passes(self):
+        for cfg in (self.cfg, Config(self.cfg.contacts, (), "x:y", 2, api_clients=self.cfg.api_clients),
+                    Config(self.cfg.contacts, (), "x:y", 2, api_clients=self.cfg.api_clients, public_url="nonsense")):
+            self.app.cfg = cfg
+            for origin in ("", "null", " ", "http://"):
+                with self.subTest(public_url=cfg.public_url, origin=origin):
+                    status, _, _ = self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers={"Origin": origin})
+                    self.assertEqual(status, 403)
+        self.app.cfg = self.cfg
+        self.rpc("ping")  # no Origin at all still passes
 
     def test_mcp_origins_config(self):
         path = Path(self.dir.name) / "messenger.json"
@@ -274,6 +296,26 @@ class McpTests(unittest.TestCase):
         self.assertEqual((result["state"], result["pr_state"], result["branch"], result["timed_out"]),
                          ("merged", "merged", f"direct/{tid}", False))
 
+    def test_only_a_thread_write_wakes_waiters(self):
+        tid = self.submit()["job"]["id"]
+        attempt = self.store.new_attempt(tid, f"direct/{tid}", "/w", "local")
+        before = self.store.writes
+        self.store.update_attempt(attempt, container="c-1")  # an attempt write, no thread change
+        self.assertEqual(self.store.writes, before)
+        self.store.set_state(tid, "running")
+        self.assertEqual(self.store.writes, before + 1)
+        self.store.update_attempt(attempt, stage="pushed")  # bumps the thread's version
+        self.assertEqual(self.store.writes, before + 2)
+
+    def test_listing_jobs_opens_one_connection_for_their_details(self):
+        for _ in range(5):
+            self.submit()
+        opened = []
+        connect = Store._connect
+        with patch.object(Store, "_connect", lambda store: opened.append(1) or connect(store)):
+            jobs = self.tool("list_my_jobs", limit=100)["structuredContent"]["jobs"]
+        self.assertEqual((len(jobs), len(opened)), (5, 2))  # the list, then every job's PRs and branch
+
     def test_wait_for_job_returns_when_the_job_needs_input(self):
         tid = self.submit()["job"]["id"]
         threading.Timer(0.2, self.store.set_state, (tid, "stalled", "the agent made no changes")).start()
@@ -289,7 +331,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual((result["state"], result["timed_out"]), ("queued", True))
         now = self.tool("wait_for_job", job_id=tid, timeout_seconds=0)["structuredContent"]
         self.assertTrue(now["timed_out"])
-        for bad in (-1, "10", True):
+        for bad in (-1, "10", True, float("nan"), float("inf"), float("-inf")):  # json.loads reads NaN, Infinity
             self.assertIn("timeout_seconds", self.refused("wait_for_job", job_id=tid, timeout_seconds=bad))
         self.assertIn("no such job", self.refused("wait_for_job", job_id=tid, token=OTHER_TOKEN))
 

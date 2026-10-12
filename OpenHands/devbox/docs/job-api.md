@@ -228,7 +228,7 @@ Every tool calls the same code as the matching route, so its checks and results 
 
 A `title` becomes the first line of the instruction, and the engine titles the PR with that line.
 
-`wait_for_job` is a long poll. It returns as soon as the job is done (`merged`, `failed`, `stopped`) or needs input (`stalled`, or `needs-you` for a team job), or when the timeout passes. Either way it returns the current status, so call it again to keep waiting. The request's own server thread sleeps until the store commits a write, then checks the job again. It also rechecks every 5 seconds. The engine thread is never involved. Each client may have 4 waits running at once.
+`wait_for_job` is a long poll. It returns as soon as the job is done (`merged`, `failed`, `stopped`) or needs input (`stalled`, or `needs-you` for a team job), or when the timeout passes. Either way it returns the current status, so call it again to keep waiting. The request's own server thread sleeps until the store commits a write that changes some thread, then checks the job again. It also rechecks every 5 seconds. The engine thread is never involved. Each client may have 4 waits running at once.
 
 ### Client setup
 

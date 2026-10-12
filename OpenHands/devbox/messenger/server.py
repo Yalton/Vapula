@@ -893,8 +893,11 @@ class App:
         return self._json(404, {"error": "not found"})
 
     def _job(self, row):
-        row = {**row, "prs": self.store.pulls(row["id"]), "branch": self.store.job_branch(row["id"])}
-        return jobs.view(row, gitea_url=self.gitea_url, public_url=self.cfg.public_url)
+        return self._jobs([row])[0]
+
+    def _jobs(self, rows):
+        return [jobs.view(row, gitea_url=self.gitea_url, public_url=self.cfg.public_url)
+                for row in self.store.job_details(rows)]
 
     def _owned(self, client, job_id):
         """The client's own job thread, or None: another client's job reads as missing."""
@@ -976,7 +979,7 @@ class App:
             return self._json(400, {"error": f"limit must be 1-{JOB_LIST_LIMIT}"})
         rows = self.store.client_jobs(client.name, done={"": None, "true": True, "false": False}[done],
                                       limit=int(limit))
-        return self._json(200, {"jobs": [self._job(row) for row in rows]})
+        return self._json(200, {"jobs": self._jobs(rows)})
 
     def _job_get(self, client, job_id, payload=None, query=None):
         row = self._owned(client, job_id)

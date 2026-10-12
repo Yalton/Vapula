@@ -15,13 +15,15 @@ holding the route's error text. An Origin header must be public_url's or one
 of mcp_origins (DNS rebinding); a request without one, as from Claude Code, passes.
 
 wait_for_job is a long poll: the request's own thread (http.server runs one
-per request) sleeps in Store.wait, which wakes on each committed write, never
+per request) sleeps in Store.wait, which wakes on each committed thread write, never
 on the engine's thread.
 """
 
 from __future__ import annotations
 
 import json
+import math
+import sys
 import threading
 from collections import Counter
 
@@ -104,7 +106,7 @@ TOOLS = [
 ]
 _TOOL_NAMES = {tool["name"] for tool in TOOLS}
 
-PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS = -32700, -32600, -32601, -32602
+PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR = -32700, -32600, -32601, -32602, -32603
 
 
 class ToolError(Exception):
@@ -183,9 +185,11 @@ class Server:
         if origin is None:
             return True  # not a browser: no rebinding to defend against
         allowed = set(self.app.cfg.mcp_origins)
-        if self.app.cfg.public_url:
-            allowed.add(config.origin(self.app.cfg.public_url))
-        return config.origin(origin) in allowed
+        public = config.origin(self.app.cfg.public_url or "")
+        if public:
+            allowed.add(public)
+        found = config.origin(origin)
+        return found != "" and found in allowed  # an empty or opaque one ("null") never passes
 
     def _request(self, client, message_id, method, params):
         if method == "initialize":
@@ -200,11 +204,16 @@ class Server:
             return _rpc(200, message_id, result={"tools": TOOLS})
         if method == "tools/call":
             name, arguments = params.get("name"), params.get("arguments", {})
-            if name not in _TOOL_NAMES:
+            if not isinstance(name, str) or name not in _TOOL_NAMES:
                 return _rpc(200, message_id, error={"code": INVALID_PARAMS, "message": f"unknown tool: {name}"})
             if not isinstance(arguments, dict):
                 return _rpc(200, message_id, error={"code": INVALID_PARAMS, "message": "arguments must be an object"})
-            return _rpc(200, message_id, result=self.call(client, name, arguments))
+            try:
+                result = self.call(client, name, arguments)
+            except Exception as exc:  # noqa: BLE001 - a bug in one tool is a JSON-RPC error, not a dropped request
+                print(f"messenger: mcp {name} failed ({type(exc).__name__})", file=sys.stderr)
+                return _rpc(200, message_id, error={"code": INTERNAL_ERROR, "message": "internal error"})
+            return _rpc(200, message_id, result=result)
         return _rpc(200, message_id, error={"code": METHOD_NOT_FOUND, "message": f"method not found: {method}"})
 
     # -- tools
@@ -278,7 +287,8 @@ class Server:
 
     def _wait_for_job(self, client, arguments):
         job_id, timeout = self._job_id(arguments), arguments.get("timeout_seconds", WAIT_DEFAULT)
-        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout < 0:
+        if (not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout)
+                or timeout < 0):
             raise ToolError("timeout_seconds must be a number of seconds")
         timeout = min(timeout, WAIT_LIMIT)
         if self.app._owned(client, job_id) is None:

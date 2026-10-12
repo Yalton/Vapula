@@ -200,17 +200,21 @@ WAIT_RECHECK_SECONDS = 5
 
 
 class _Connection(sqlite3.Connection):
-    """Calls on_write when a `with db:` block ends, after its commit, so a waiter
-    that wakes reads the change instead of the state before it."""
+    """Calls on_write when a `with db:` block that changed a thread ends, after
+    its commit, so a waiter that wakes reads the change instead of the state
+    before it. Store._bump marks the change: every thread write bumps the
+    version, and writes that touch no thread (callbacks, attempts) wake nobody."""
 
     on_write = None
+    bumped = False
 
     def __exit__(self, *exc):
         try:
             return super().__exit__(*exc)
         finally:
-            if self.on_write is not None:
+            if self.bumped and self.on_write is not None:
                 self.on_write()
+            self.bumped = False
 
 
 def now() -> str:
@@ -306,6 +310,7 @@ class Store:
                     self.written.wait(min(left, recheck))
 
     def _bump(self, db) -> int:
+        db.bumped = True  # a thread changed: wake Store.wait once this commits
         db.execute("UPDATE meta SET v = v + 1 WHERE k = 'version'")
         return db.execute("SELECT v FROM meta WHERE k = 'version'").fetchone()[0]
 
@@ -487,9 +492,11 @@ class Store:
                          " ORDER BY a.id DESC LIMIT 1", (thread_id,)).fetchone()
         return row["branch"] if row else ""
 
-    def job_branch(self, thread_id):
+    def job_details(self, rows):
+        """*rows* (threads) with the "prs" and "branch" jobs.view reads, over one connection for all of them."""
         with closing(self._connect()) as db:
-            return self._job_branch(db, thread_id)
+            return [{**row, "prs": self._pulls(db, row["id"]), "branch": self._job_branch(db, row["id"])}
+                    for row in rows]
 
     def pulls(self, thread_id):
         """Every pull request the thread has opened, oldest series first."""
