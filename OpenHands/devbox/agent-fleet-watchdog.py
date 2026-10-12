@@ -38,17 +38,31 @@ BLOCKED_PHASES = {
 
 # A scan that runs a project's verifier holds the scanner for up to that
 # project's .fleet.json verify_timeout_seconds, which validation caps at the
-# top of project.VERIFY_TIMEOUT_RANGE. The watchdog does not read .fleet.json
-# (that needs Gitea, whose outage it must still report), so it allows the
-# longest verify any project may configure, plus two scan intervals.
+# top of project.VERIFY_TIMEOUT_RANGE. The scanner moves its deadline out for
+# one such verify per scan, so its worst case is its normal deadline, the
+# longest verify, and the margin it allows both for the verify's publish and
+# for the rest of the scan afterwards:
+#   600 + 3600 + 2 * 120 = 4440s.
+# The watchdog does not read .fleet.json (that needs Gitea, whose outage it
+# must still report), so it allows that worst-case scan plus two scan
+# intervals: 4440 + 2 * 900 = 6240s. The deadline and margin mirror
+# agent-fleet-scan.py's; test_agent_fleet_scan checks they agree.
 SCAN_INTERVAL_SECONDS = 900  # agent-fleet-scan.timer OnUnitActiveSec
+SCAN_DEADLINE_SECONDS = 600  # agent-fleet-scan.py SCAN_DEADLINE_SECONDS default
+VERIFY_DEADLINE_MARGIN_SECONDS = 120  # agent-fleet-scan.py, same name
 DEFAULT_SCAN_STALE_SECONDS = 2700
+
+
+def longest_scan_seconds() -> int:
+    """The longest a scan may run when it spends its one long verify."""
+    return (SCAN_DEADLINE_SECONDS + project.VERIFY_TIMEOUT_RANGE[1]
+            + 2 * VERIFY_DEADLINE_MARGIN_SECONDS)
 
 
 def scan_stale_seconds() -> int:
     """Heartbeat age past which no scanner run counts as successful."""
     floor = int(os.environ.get("FLEET_SCAN_STALE_SECONDS", str(DEFAULT_SCAN_STALE_SECONDS)))
-    return max(floor, project.VERIFY_TIMEOUT_RANGE[1] + 2 * SCAN_INTERVAL_SECONDS)
+    return max(floor, longest_scan_seconds() + 2 * SCAN_INTERVAL_SECONDS)
 
 
 def failure_reason(exc: BaseException) -> str:

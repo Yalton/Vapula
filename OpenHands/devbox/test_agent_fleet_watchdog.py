@@ -120,13 +120,16 @@ class OpsIssueTests(unittest.TestCase):
             return [p for p in watchdog.detect(now=now) if "successful scanner run" in p]
 
     def test_scan_stale_limit_allows_the_longest_project_verify(self):
-        """vap-pybt: one scan may hold the scanner for a 3600 s project verify."""
-        longest = watchdog.project.VERIFY_TIMEOUT_RANGE[1]
-        self.assertEqual(longest, 3600)
+        """vap-pybt, vap-rufq: one scan may run its deadline, a 3600 s project
+        verify, and the margins the scanner adds around it."""
+        self.assertEqual(watchdog.project.VERIFY_TIMEOUT_RANGE[1], 3600)
+        longest = watchdog.longest_scan_seconds()
+        self.assertEqual(longest, 600 + 3600 + 2 * 120)
         limit = watchdog.scan_stale_seconds()
-        self.assertGreater(limit, longest + watchdog.SCAN_INTERVAL_SECONDS)
+        self.assertEqual(limit, longest + 2 * watchdog.SCAN_INTERVAL_SECONDS)
+        self.assertEqual(limit, 6240)
         self.assertGreater(limit, watchdog.DEFAULT_SCAN_STALE_SECONDS)
-        # Past the old fixed 45 minutes, inside a maximal verify plus a scan gap: no alert.
+        # Past the old fixed 45 minutes, inside a worst-case scan plus a scan gap: no alert.
         self.assertEqual(self.scan_age_problems(longest + watchdog.SCAN_INTERVAL_SECONDS), [])
         self.assertEqual(self.scan_age_problems(limit + 1),
                          [f"No successful scanner run for over {limit // 60} minutes"])
@@ -136,7 +139,7 @@ class OpsIssueTests(unittest.TestCase):
             self.assertEqual(watchdog.scan_stale_seconds(), 9000)
         with patch.dict(os.environ, {"FLEET_SCAN_STALE_SECONDS": "60"}):
             self.assertEqual(watchdog.scan_stale_seconds(),
-                             watchdog.project.VERIFY_TIMEOUT_RANGE[1] + 2 * watchdog.SCAN_INTERVAL_SECONDS)
+                             watchdog.longest_scan_seconds() + 2 * watchdog.SCAN_INTERVAL_SECONDS)
 
     def test_detect_names_stalled_roots_and_blocked_descendants(self):
         now = 2_000_000_000

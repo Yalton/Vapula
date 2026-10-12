@@ -115,8 +115,11 @@ seconds if none is left. Each scan runs at most one of these long verifies. Any
 other bead that needs one in the same scan is skipped untouched, in its current
 phase, and the next scan finalizes it. A scan that runs a long verify holds the
 scanner lock for that whole time, up to about 74 minutes, and no other scan
-runs until it finishes. This is accepted. The watchdog's scan-stale limit
-(5400 seconds) is sized for it.
+runs until it finishes. This is accepted. Such a scan lasts at most
+600 + 3600 + 2 × 120 = 4440 seconds. The watchdog's scan-stale limit is 6240
+seconds, which is that worst case plus two 900-second scan intervals. When an
+extended deadline expires, the scan's timeout error states the limit it
+exceeded.
 
 The image includes pytest-xdist, so `pytest -n` can run a suite in parallel.
 When Messenger verifies a repository it created (in its gate and in its

@@ -162,8 +162,9 @@ class ScanTimeout(BaseException):
 
 
 def _on_deadline(signum, frame):  # noqa: ARG001 - signal handler signature
+    limit = _deadline["limit"] or f"{SCAN_DEADLINE_SECONDS}s"
     raise ScanTimeout(
-        f"scan exceeded {SCAN_DEADLINE_SECONDS}s and was abandoned; "
+        f"scan exceeded {limit} and was abandoned; "
         "a hung request or subprocess is the usual cause")
 
 
@@ -183,15 +184,16 @@ def phase(name):
 # that follow it. Only one such verify runs per scan; later ones wait for the
 # next scan. One scan therefore lasts at most
 #   SCAN_DEADLINE_SECONDS + VERIFY_TIMEOUT_RANGE[1] + 2 * margin
-#   = 600 + 3600 + 240 = 4440s,
-# and that plus one 900s scan interval stays under the 5400s scan-stale limit
-# in agent-fleet-watchdog.py (scan_stale_seconds). Raising either number here
-# means raising that limit too.
+#   = 600 + 3600 + 240 = 4440s.
+# agent-fleet-watchdog.py mirrors these numbers (longest_scan_seconds) and
+# allows that plus two 900s scan intervals, 6240s, before calling the scanner
+# stale. Change them there too; test_agent_fleet_scan checks they agree.
 VERIFY_DEADLINE_MARGIN_SECONDS = 120
 
-# The running scan's alarm: when it fires (monotonic), and whether this scan has
-# already spent its one extended verify.
-_deadline = {"at": None, "extended": False}
+# The running scan's alarm: when its original deadline falls (monotonic),
+# whether this scan has already spent its one extended verify, and how the
+# armed limit reads in the ScanTimeout it raises.
+_deadline = {"at": None, "extended": False, "limit": None}
 
 
 def _set_alarm(seconds):
@@ -210,7 +212,7 @@ def arm_watchdog(seconds=None):
     signal interrupts that where a cooperative check would never be reached.
     """
     seconds = SCAN_DEADLINE_SECONDS if seconds is None else seconds
-    _deadline.update(at=None, extended=False)
+    _deadline.update(at=None, extended=False, limit=f"{seconds}s")
     if _set_alarm(seconds):
         _deadline["at"] = time.monotonic() + seconds
 
@@ -247,7 +249,10 @@ def extend_deadline_for_verify(timeout_seconds):
     _deadline["extended"] = True
     # Never shorter than what the scan already had left.
     remaining = math.ceil(_deadline["at"] - time.monotonic())
-    _set_alarm(max(remaining, int(timeout_seconds) + VERIFY_DEADLINE_MARGIN_SECONDS))
+    seconds = max(remaining, int(timeout_seconds) + VERIFY_DEADLINE_MARGIN_SECONDS)
+    _deadline["limit"] = (f"the {seconds}s it was extended to for a {int(timeout_seconds)}s "
+                          "project verify and its publish")
+    _set_alarm(seconds)
 
 
 @contextmanager
@@ -259,13 +264,19 @@ def scan_deadline_restored():
     still record its heartbeat. That keeps the total bounded (see above)
     instead of granting a fresh full window.
     """
-    extended_before = _deadline["extended"]
+    extended_before, limit_before = _deadline["extended"], _deadline["limit"]
     try:
         yield
     finally:
         if _deadline["at"] is not None and _deadline["extended"] and not extended_before:
             remaining = math.ceil(_deadline["at"] - time.monotonic())
-            _set_alarm(max(remaining, VERIFY_DEADLINE_MARGIN_SECONDS))
+            if remaining > VERIFY_DEADLINE_MARGIN_SECONDS:
+                _deadline["limit"] = limit_before
+            else:
+                remaining = VERIFY_DEADLINE_MARGIN_SECONDS
+                _deadline["limit"] = (f"the {remaining}s it had left after a long project "
+                                      f"verify outlasted its {limit_before} deadline")
+            _set_alarm(remaining)
 
 
 def _request(url, token, method="GET", payload=None, header="Authorization"):

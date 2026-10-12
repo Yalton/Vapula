@@ -5637,9 +5637,53 @@ class ScannerVerifyDeadlineTests(unittest.TestCase):
         spec.loader.exec_module(watchdog)
         longest = (scan.SCAN_DEADLINE_SECONDS + scan.project.VERIFY_TIMEOUT_RANGE[1]
                    + 2 * scan.VERIFY_DEADLINE_MARGIN_SECONDS)
+        # The watchdog mirrors the scanner's numbers rather than importing it.
+        self.assertEqual(watchdog.SCAN_DEADLINE_SECONDS, scan.SCAN_DEADLINE_SECONDS)
+        self.assertEqual(watchdog.VERIFY_DEADLINE_MARGIN_SECONDS, scan.VERIFY_DEADLINE_MARGIN_SECONDS)
+        self.assertEqual(watchdog.longest_scan_seconds(), longest)
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("FLEET_SCAN_STALE_SECONDS", None)
+            # A worst-case scan, then one full interval before the next scan
+            # starts, must still not read as stale.
             self.assertLess(longest + watchdog.SCAN_INTERVAL_SECONDS, watchdog.scan_stale_seconds())
+
+    def test_an_extended_alarm_names_the_limit_it_exceeded(self):
+        scan.arm_watchdog()
+        with patch.object(scan, "extend_deadline_for_verify",
+                          side_effect=scan.extend_deadline_for_verify) as extend, \
+                patch.object(scan.recovery, "verify", side_effect=lambda *a, **k: scan._on_deadline(14, None)):
+            with self.assertRaises(scan.ScanTimeout) as raised, \
+                    patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                    patch.object(scan.server_beads, "held", return_value=True), \
+                    patch.object(scan, "stop_and_revoke"), \
+                    patch.object(scan.isolation, "reclaim_candidate"), \
+                    patch.object(scan, "ingest_discoveries", return_value=[]), \
+                    patch.object(scan.bead_work, "read_learned", return_value=[]), \
+                    patch.object(scan.recovery, "import_candidate",
+                                 return_value=scan.recovery.Candidate(Path("/c"), "b", True, "d")), \
+                    patch.object(scan, "project_settings",
+                                 return_value=dict(self.SETTINGS, verify_timeout_seconds=1800)), \
+                    patch.object(scan.beads, "set_metadata"):
+                scan.finalize_terminal_candidate(self.bead(), "token")
+        extend.assert_called_once_with(1800)
+        self.assertIn("1920s", str(raised.exception))
+        self.assertIn("1800s project verify", str(raised.exception))
+        self.assertNotIn(f"{scan.SCAN_DEADLINE_SECONDS}s and", str(raised.exception))
+
+    def test_the_alarm_message_follows_the_restored_limit(self):
+        scan.arm_watchdog()
+        self.finalize(self.bead(1), 1200, 400)
+        self.assertIn(f"exceeded {scan.SCAN_DEADLINE_SECONDS}s and", self.expiry())
+        scan.arm_watchdog()
+        self.finalize(self.bead(2), 3600, 3000)
+        message = self.expiry()
+        self.assertIn(f"{scan.VERIFY_DEADLINE_MARGIN_SECONDS}s it had left", message)
+        self.assertIn(f"{scan.SCAN_DEADLINE_SECONDS}s deadline", message)
+
+    def expiry(self):
+        with self.assertRaises(scan.ScanTimeout) as raised:
+            scan._on_deadline(14, None)
+        return str(raised.exception)
 
 
 if __name__ == "__main__":
