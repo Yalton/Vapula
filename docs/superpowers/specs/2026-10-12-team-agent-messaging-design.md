@@ -1,7 +1,7 @@
 # Fleet Messenger: messaging between the agents of one team job — design
 
 Date: 2026-10-12
-Status: draft, awaiting review with the owner
+Status: owner's answers to the open questions folded in (2026-10-12); awaiting final review
 Bead: `vap-ggvs.3` (epic `vap-ggvs`)
 Builds on: `docs/superpowers/specs/2026-10-07-fleet-team-jobs-design.md`,
 `OpenHands/devhost/docs/job-api.md` (the job API and its MCP server)
@@ -30,8 +30,9 @@ lets a worker reach another job, a direct chat, or the fleet at large.
 ## Decisions
 
 - **Workers send and read messages through MCP tools Messenger serves.** A new
-  worker-facing endpoint on Messenger, `/team-mcp`, offers `send_to_agent`,
-  `read_inbox` and `list_team`. Both runtimes already load remote MCP servers
+  worker-facing endpoint, `/team-mcp`, on its own Messenger listener at
+  `172.17.0.1:8801`, offers `send_to_agent`, `read_inbox` and `list_team`.
+  Workers are blocked from Messenger's main port 8800. Both runtimes already load remote MCP servers
   (OpenCode's `searxng` entry), and MCP is the only tool path the read-only
   roles have: they have no shell, so a REST endpoint and `curl` would not reach
   them.
@@ -48,7 +49,7 @@ lets a worker reach another job, a direct chat, or the fleet at large.
   when the message is delivered.
 - **The inbox is the delivery guarantee; pushing is a bonus, and never an
   interrupt.** Every message is stored first. A running OpenCode worker is
-  sent an `urgent` message from the lead between its steps, without stopping
+  sent an `urgent` message from the lead or the owner between its steps, without stopping
   the current one; everything else waits until the recipient calls
   `read_inbox` or starts its next run. Headless Claude Code takes no input
   mid-turn, so for Claude workers the inbox is the only path. Claude Code and
@@ -60,7 +61,10 @@ lets a worker reach another job, a direct chat, or the fleet at large.
   in the order Messenger stored it.
 - **Builders cannot message reviewers.** A reviewer's verdict must rest on the
   code and the acceptance criteria, not on the builder lobbying it. A builder
-  explains itself through `.fleet-assumptions.md`, as today.
+  with a clarifying question asks the lead, who may relay it; a builder explains
+  its choices through `.fleet-assumptions.md`, as today.
+- **The owner can message one agent** from the thread, through the owner's
+  existing authenticated thread routes, never through the worker endpoint.
 
 ## Research
 
@@ -222,14 +226,47 @@ The facts this design relies on, from the code at `04acca8`:
 
 ### Recommended: worker-facing MCP tools on Messenger
 
-A second MCP endpoint in `messenger/mcp.py`, `POST /team-mcp`, served by the
-same `http.server` on port 8800. It reuses the transport code (`handle`,
+A second MCP endpoint in `messenger/mcp.py`, `POST /team-mcp`, served by its
+own `ThreadingHTTPServer` in the Messenger process, bound to
+`FLEET_TEAM_MCP_HOST:FLEET_TEAM_MCP_PORT` (default `172.17.0.1:8801`). That
+listener serves `/team-mcp` and nothing else: every other path is 404, so a
+worker that reaches it cannot reach the UI, the owner's routes or the job API.
+It shares the process, and so the `Store` and its `wait`, with the main
+listener. It reuses the transport code (`handle`,
 `_request`, JSON-RPC errors, protocol versions) with its own tool list,
 instructions and authentication. A separate path, not new tools on `/mcp`,
 because the two have different callers and tokens: a job-API token must never
 open the team tools, and a worker token must never submit or stop jobs.
 
-Workers reach it at `http://172.17.0.1:8800/team-mcp`. Each worker's MCP
+### Keeping workers off port 8800
+
+Messenger's main listener binds `0.0.0.0:8800`, and today only the beads ports
+are dropped for traffic arriving from Docker bridges, so a worker can reach the
+owner's UI, thread routes and job API, where it meets only their
+authentication. With this design workers are blocked from 8800:
+
+- A new idempotent script, `messenger-firewall.sh`, installed as
+  `/usr/local/sbin/messenger-firewall` like `beads-firewall.sh`, inserts an
+  `iptables` `INPUT` rule dropping TCP to port 8800 arriving on the
+  `fleet-workers` bridge interface (looked up from `docker network inspect`:
+  `br-` and the first 12 characters of the network id). As with the beads rule,
+  a worker reaches the host's own address through the bridge, so the traffic is
+  `INPUT`, not `FORWARD`.
+- Only the worker bridge is blocked, not every `br-+`, in case a reverse proxy
+  or another container on a Docker bridge needs the UI; the port bead checks
+  what on devhost reaches 8800 before settling the interface list.
+- `deploy.sh` installs and runs the script beside `beads-firewall`, after it
+  creates `fleet-workers`, and `fleet-messenger.service` runs it in
+  `ExecStartPre` (through `sudo -n`, as `beads-dolt.service` does) so a reboot
+  cannot reopen the port. `deploy.sh` also checks from a throwaway container on
+  `fleet-workers` that 8800 is refused and 8801 answers.
+- `fleet-messenger.service` sets `FLEET_TEAM_MCP_HOST` and
+  `FLEET_TEAM_MCP_PORT`, and the worker-side URL `FLEET_TEAM_MCP_URL`
+  (`http://172.17.0.1:8801/team-mcp`).
+
+### Worker configuration
+
+Workers reach the endpoint at `FLEET_TEAM_MCP_URL`. Each worker's MCP
 configuration gains one remote entry, named `team`:
 
 - Claude Code (`FLEET_MCP_CONFIG`): `{"type": "http", "url": "...",
@@ -284,7 +321,7 @@ so a worker that uses any tool learns it has mail.
 
 | Option | For | Against |
 |--------|-----|---------|
-| **MCP tools on Messenger** (recommended) | Works in both runtimes and for read-only roles; one durable store; Messenger already has the transport and the long poll | Changes three config builders and the read-only rules; Messenger becomes reachable by every team worker (it already is on 8800; see Open questions) |
+| **MCP tools on Messenger** (chosen) | Works in both runtimes and for read-only roles; one durable store; Messenger already has the transport and the long poll | Changes three config builders and the read-only rules; needs a second listener and a firewall rule to keep workers off the main port |
 | Files in the checkout: `.fleet-outbox.json` read when a run ends, `.fleet-inbox.json` written before it starts | No network, no tokens; how the lead already works | Messages move only at turn boundaries; a one-turn builder could only send when it has finished, too late to coordinate. Kept for the lead only |
 | A REST endpoint called with `curl`, like the catalog | Simplest server side | Read-only roles have no shell; tool discovery and schemas would live in prompts |
 | A stdio MCP server in the worker image that forwards to Messenger | The token could stay out of the MCP config | One more process and image change per runtime for no gain: the config is already in the worker's own environment |
@@ -321,7 +358,10 @@ An address names a role in the job, never an agent id or a container:
 
   Reviewers send only to the lead: their verdict files remain the one channel
   from a reviewer to a builder, so a review round still means one structured
-  set of notes.
+  set of notes. A builder's question about a review goes to the lead, which may
+  relay it with a `message` action.
+- The owner may message any address except `lead` (the owner's message box
+  already reaches the lead); see Owner messages to one agent.
 
 ## Delivery
 
@@ -337,9 +377,9 @@ event (see Visibility). Then:
    recipient sees `unread` on its next team tool result and reads it with
    `read_inbox`. The prompts tell builders to check their inbox when they start,
    before they finish, and when they are blocked.
-3. **Recipient running an OpenCode turn, message urgent and from the lead:**
+3. **Recipient running an OpenCode turn, message urgent and from the lead or the owner:**
    Messenger pushes it into the session between steps, wrapped ("A message from
-   your team lead: …"). For frontier OpenCode that is
+   your team lead: …", or "from the owner"). For frontier OpenCode that is
    `opencode_worker.send_prompt`, whose `prompt_async` OpenCode takes after the
    current step. For local workers on Messenger's `OpenCodeRuntime` it is a new
    non-interrupting variant of `steer`: today's `steer` calls
@@ -347,11 +387,12 @@ event (see Visibility). Then:
    builder's edit for a teammate's note. How to queue a prompt on a runtime
    session without stopping it, and without confusing the harness's turn
    settlement, is left to its bead. If the push is refused (the turn already
-   ended) the message stays in the inbox for the next run. Only the lead may
+   ended) the message stays in the inbox for the next run. Only the lead and the owner may
    push, so builders cannot drive each other's turns.
 4. **Recipient running Claude Code, urgent:** as case 2. Headless Claude Code
    takes no input mid-turn (`worker_events.send_message`), and team workers keep
-   no session to resume. See Open questions for a hook-based push.
+   no session to resume. Pull only: the owner decided against a `PostToolUse`
+   hook that would push messages into a running Claude Code worker.
 
 A message is delivered once per attempt: steering, a prompt or `read_inbox`
 each record `delivered_attempt`. A later attempt for the same address also gets
@@ -370,10 +411,35 @@ The lead is not a process that waits; it is started at checkpoints. So:
 - Urgent wakes have a budget, `agent_wakes` (default 4), counted per job and
   reset when a piece merges. When it is spent, urgent messages to the lead are
   still stored but wake nothing, and the sender's result says so. Each run they
-  cause also counts against `lead_runs`.
+  cause also counts against `lead_runs`. Local builders may wake a frontier
+  lead within this budget; there is no separate allowance by tier.
 - A builder waiting for an answer calls `read_inbox(wait_seconds=…)`. The lead's
   reply, sent with the `message` action, lands in that inbox when the lead's
   batch is applied and ends the wait.
+
+## Owner messages to one agent
+
+The owner can write to one agent of the job, for example to steer one builder,
+without going through the lead.
+
+- **Route:** `POST /api/threads/<id>/agent-messages` with `{"to", "text",
+  "urgent"}`, on the main listener, behind the same owner authentication as the
+  other thread routes (`messenger/server.py`). The job API and the worker
+  endpoint do not offer it.
+- **Sender** is recorded as `owner`. Addresses are as in Addressing, except
+  `lead`; `builders` is allowed. Text up to the message size limit.
+- **Delivery** follows the lead's rules: stored first; an urgent owner message
+  is pushed between steps into a running OpenCode worker (case 3), and
+  otherwise waits for `read_inbox` or the next run. The prompts present it as
+  the owner's message, which, unlike a teammate's, may change the piece's
+  direction within the job's request.
+- **Limits:** owner messages do not count against agents' budgets or the pair
+  counter, and never wake the lead. They count against the per-job total.
+- **UI:** the job conversation's message box gains a "To" picker (Lead, which is
+  today's behaviour and the default; each unfinished piece's builder; the
+  reviewers; All builders), plus an Urgent toggle when the recipient is not
+  Lead; each piece node's menu has "Message builder". The message shows in the
+  timeline as "You → Clio · p2".
 
 ## Store
 
@@ -407,8 +473,8 @@ CREATE INDEX IF NOT EXISTS agent_messages_to ON agent_messages (thread_id, to_ro
   the new attempt gets its unread messages, and the last five read ones, in its
   prompt. An OpenCode steer that was accepted but not confirmed follows the
   existing `delivery_uncertain` rule.
-- **Retention:** messages live as long as the thread, and go when the thread is
-  deleted (the store's delete path removes the job's rows with the rest).
+- **Retention (owner's decision):** messages live as long as the thread,
+  including after the job finishes, and go only when the thread is deleted (the store's delete path removes the job's rows with the rest).
 
 ## Visibility
 
@@ -444,9 +510,10 @@ CREATE INDEX IF NOT EXISTS agent_messages_to ON agent_messages (thread_id, to_ro
   only its own job. A bad address answers "no such address" whatever the
   reason, so a worker learns nothing about other jobs (A2A's rule). A request
   with an unknown or revoked token gets 401, the same for every case.
-- **Isolation from the owner's surfaces:** `/team-mcp` accepts only worker
-  tokens, and worker tokens open nothing else (not `/mcp`, `/api/v1/`, or the
-  UI).
+- **Isolation from the owner's surfaces:** the worker listener on 8801 serves
+  only `/team-mcp` and accepts only worker tokens; worker tokens open nothing on
+  8800, and workers cannot connect to 8800 at all (Keeping workers off port
+  8800). The owner's per-agent messages arrive on 8800 only.
 - **Untrusted content:** messages are written by models. Prompts present them
   as information from a teammate that never overrides the piece, its acceptance,
   or the owner's request. The lead's `message` action is validated like its
@@ -542,74 +609,88 @@ a reviewer that messages "looks fine" has still to write its verdict.
 - **Recovery (`test_messenger_team_recovery.py`):** a restart keeps messages and
   Claude workers' tokens; a restarted OpenCode piece gets its messages in the
   new prompt.
+- **Owner route (`test_messenger_server_team.py`):** `POST
+  /api/threads/<id>/agent-messages` needs the owner's authentication, refuses
+  `lead`, stores sender `owner`, and neither touches agents' budgets nor wakes
+  the lead.
+- **Listener and firewall (`test_messenger_main.py`, `test_deploy.py`):** the
+  8801 listener answers `/team-mcp` and 404s everything else; deploy installs
+  and runs `messenger-firewall`, and the unit runs it before start.
 - **UI (Playwright, `messenger-ui/tests/team.spec.ts`):** the message row with
   sender, recipient and urgent marker; the piece filter shows messages to and
-  from the piece.
+  from the piece; the "To" picker and "Message builder" post to the owner
+  route.
 - **Live (devhost):** on `yalt/agent-integration-lab`, a two-piece job where p2
   depends on an interface p1 defines: the p2 builder asks the lead, the lead
   answers in one wake, both pieces merge, and the thread shows the exchange. One
-  run with a Claude Code builder and one with a local OpenCode builder.
+  run with a Claude Code builder and one with a local OpenCode builder. From a
+  worker container, 8800 is refused and 8801 answers.
 
-## Open questions for the owner
+## Decisions (owner, 2026-10-12)
 
-1. **Builders messaging reviewers.** This design forbids it to keep reviews
-   independent. Allow it, read-only for the reviewer, or keep the ban?
-2. **Lead broadcasts.** Is `builders` (every unfinished piece's builder) wanted,
-   or should the lead address pieces one by one?
-3. **Owner in the inbox.** Should the owner be able to post to one agent's inbox
-   (say, to steer one builder) rather than only to the lead as today?
-4. **Urgent wakes of the lead.** Is four per merge right? Should urgent wakes
-   from local builders be allowed at all, given each one starts a frontier lead
-   run?
-5. **Push into Claude Code.** Headless Claude Code cannot be steered mid-turn. A
-   `PostToolUse` hook in the worker image could check the inbox and add the
-   messages as context after each tool call. Worth a spike, or is pull enough?
-6. **Worker access to port 8800.** Workers can already reach Messenger's port
-   (it binds `0.0.0.0`, and only the beads ports are firewalled on the bridge).
-   Serve `/team-mcp` on a separate listener bound to `172.17.0.1` (say 8801) and
-   firewall 8800 from `fleet-workers`, or keep one port?
-7. **Retention.** Keep messages for the life of the thread (this design), or
-   drop them when the job finishes?
+The owner's answers to the draft's open questions, folded into the sections
+above:
+
+1. **Builders to reviewers: no.** A builder with a clarifying question asks the
+   lead, and the lead can relay it (Addressing).
+2. **The lead's `builders` broadcast stays** (Addressing).
+3. **The owner may post into one agent's inbox**, from the thread UI through the
+   owner's authenticated thread routes, not the worker endpoint (Owner messages
+   to one agent).
+4. **Four urgent wakes per merge**, and local builders may wake a frontier lead
+   within that budget (Waking the lead).
+5. **No Claude Code push hook:** pull only for now (Delivery, case 4).
+6. **A separate listener:** `/team-mcp` on its own listener at
+   `172.17.0.1:8801`, configurable, and workers blocked from 8800 (Transport).
+7. **Retention:** messages are kept for the life of the thread (Store).
 
 ## Out of scope
 
 - Messaging across jobs, with direct-chat workers, or with agents on other
   machines (the job API's `/mcp` stays the only outside surface).
 - Long-running agents that keep a session between pieces.
-- Owner-to-single-agent messages (open question 3).
+- Pushing messages into a running Claude Code worker (decision 5).
 
 ## Implementation beads
 
 Filed under epic `vap-ggvs`. `vap-ggvs.5` depends on this design bead
-(`vap-ggvs.3`), so none of them is ready until the owner approves the design.
-`size:l` marks a bead that changes an interface or data format others depend
-on, or holds a design choice.
+(`vap-ggvs.3`), so the messaging chain is not ready until the design is
+approved. `vap-ggvs.15`, the listener and firewall, stands alone and needs no
+approval. `size:l` marks a bead that changes an interface or data format others
+depend on, or holds a design choice.
 
-1. `vap-ggvs.5` (`size:l`) — `agent_messages` table, `attempts.team_token_hash`,
+1. `vap-ggvs.15` (`size:l`) — the worker listener on `172.17.0.1:8801`
+   (configurable, serving nothing yet), the `messenger-firewall` rule keeping
+   workers off 8800, and the `deploy.sh` and unit changes
+   (`messenger/__main__.py`, `messenger/server.py`, new
+   `messenger-firewall.sh`, `deploy.sh`, `fleet-messenger.service`).
+   Independent.
+2. `vap-ggvs.5` (`size:l`) — `agent_messages` table, `attempts.team_token_hash`,
    the Store methods and the new limits (`messenger/store.py`,
    `messenger/config.py`).
-2. `vap-ggvs.6` — addressing, the permission matrix and the limit checks in a
-   new `messenger/team_messages.py`. After 1.
-3. `vap-ggvs.7` (`size:l`) — mint, pass and revoke the per-worker token
+3. `vap-ggvs.6` — addressing, the permission matrix and the limit checks in a
+   new `messenger/team_messages.py`. After 2.
+4. `vap-ggvs.7` (`size:l`) — mint, pass and revoke the per-worker token
    (`team_engine.py`, `engine.py`, `fleet/launch.py`, `opencode_runtime.py`).
-   After 1.
-4. `vap-ggvs.8` (`size:l`) — the `team` MCP entry in the Claude Code and
+   After 2.
+5. `vap-ggvs.8` (`size:l`) — the `team` MCP entry in the Claude Code and
    OpenCode configs, read-only workers included (`fleet/claude_worker.py`,
    `fleet/opencode_worker.py`, `fleet/opencode_config.py`,
-   `messenger/opencode_runtime.py`). After 3.
-5. `vap-ggvs.9` — the `/team-mcp` endpoint and its three tools
-   (`messenger/mcp.py`, `messenger/server.py`). After 1 and 2.
-6. `vap-ggvs.10` (`size:l`) — the lead's `message` action, `agent_messages` and
+   `messenger/opencode_runtime.py`). After 4.
+6. `vap-ggvs.9` — the `/team-mcp` endpoint and its three tools on the worker
+   listener (`messenger/mcp.py`, `messenger/server.py`). After 1, 2 and 3.
+7. `vap-ggvs.10` (`size:l`) — the lead's `message` action, `agent_messages` and
    `agent_wakes_left` in its state, the wake budget's reset on merge
-   (`messenger/lead.py`, `team_engine.py`, `team_prompts.py`). After 1 and 2.
-7. `vap-ggvs.11` — waiting messages and tool instructions in builder and
-   reviewer prompts (`team_prompts.py`, `team_engine.py`). After 1 and 5.
-8. `vap-ggvs.12` (`size:l`) — non-interrupting push of the lead's urgent
-   messages into running OpenCode workers (`opencode_runtime.py`,
-   `fleet/opencode_worker.py`, `fleet/opencode_harness.py`). After 6.
-9. `vap-ggvs.13` — agent messages in the job timeline (`messenger-ui`). After 1.
-10. `vap-ggvs.15` (`size:l`) — check whether workers can reach port 8800 and,
-    with the owner's answer to open question 6, give `/team-mcp` its own
-    listener. Independent.
-11. `vap-ggvs.14` (`size:l`) — the live test on devhost with a Claude Code and a
-    local OpenCode builder. After 4, 5, 6, 7, 8, 9 and 10.
+   (`messenger/lead.py`, `team_engine.py`, `team_prompts.py`). After 2 and 3.
+8. `vap-ggvs.11` — waiting messages and tool instructions in builder and
+   reviewer prompts (`team_prompts.py`, `team_engine.py`). After 2 and 6.
+9. `vap-ggvs.16` — the owner's route to message one agent
+   (`messenger/server.py`). After 2 and 3.
+10. `vap-ggvs.12` (`size:l`) — non-interrupting push of the lead's and the
+    owner's urgent messages into running OpenCode workers
+    (`opencode_runtime.py`, `fleet/opencode_worker.py`,
+    `fleet/opencode_harness.py`). After 7 and 9.
+11. `vap-ggvs.13` — agent messages in the job timeline, and the "To" picker and
+    "Message builder" for the owner (`messenger-ui`). After 2 and 9.
+12. `vap-ggvs.14` (`size:l`) — the live test on devhost with a Claude Code and a
+    local OpenCode builder. After all of the above.
