@@ -3,8 +3,8 @@ import { type Contact, DEFAULT_TEAM_LIMITS, type Team, type TeamLimits, teamLimi
 import { FieldMessage, type FieldError } from "./FieldMessage";
 
 // TIER_COST in fleet/settings.py, cheapest first; keep in step. Codex and claude tie, and ties keep the owner's agent order.
-const TIER_COST: Record<string, number> = { "local-small": 0, local: 1, codex: 2, claude: 2, frontier: 3 };
-const LOCAL_PROVIDERS = ["local", "local-small"];
+const TIER_COST: Record<string, number> = { local: 1, codex: 2, claude: 2, frontier: 3 };
+const LOCAL_PROVIDERS = ["local"];
 const AUTO_PROVIDERS = ["claude", "codex"];
 const input = "mt-1 w-full rounded-xl border border-white/10 bg-(--surface-input) px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
 const label = "block text-xs font-medium text-slate-300";

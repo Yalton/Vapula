@@ -25,14 +25,13 @@ HANDLE = re.compile(r"[a-z0-9_]{1,24}")
 # <agent id>-<12 hex of the image's sha256>.<kind>, as avatar_name() makes them.
 AVATAR = re.compile(r"[a-z][a-z0-9-]{0,31}-[0-9a-f]{12}\.(?:webp|png)")
 MODES = ("direct", "tickets")
-PROVIDERS = ("local", "local-small", "claude", "codex", "frontier")
-# The providers that run OpenCode on a fleet endpoint (fleet.local_endpoint, fleet.local_small_endpoint).
+PROVIDERS = ("local", "claude", "codex", "frontier")
+# The providers that run OpenCode on the fleet endpoint (fleet.local_endpoint).
 LOCAL_PROVIDERS = usage.LOCAL_TIERS
 # The one table of allowed engines: (runtime, provider) -> the model field it takes.
 # A new engine type is added here (and taught to fleet/launch.py), nowhere else.
 # messenger-ui/src/Settings.tsx copies this list as ENGINES.
-ENGINES = {("opencode", "local"): "model", ("opencode", "local-small"): "model",
-           ("opencode", "codex"): "model", ("claude-code", "claude"): "model", ("auto", "frontier"): "models"}
+ENGINES = {("opencode", "local"): "model", ("opencode", "codex"): "model", ("claude-code", "claude"): "model", ("auto", "frontier"): "models"}
 AUTO_PROVIDERS = ("claude", "codex")
 RUNTIME_LABELS = {"opencode": "OpenCode", "claude-code": "Claude Code", "auto": "Auto"}
 MODEL_LIMIT = 200
@@ -40,14 +39,15 @@ NAME_LIMIT = 40
 ENDPOINT_LIMIT = 500
 # Migration defaults. ChatGPT-plan accounts reject the older *-codex models (probe, 2026-09-23).
 CODEX_MODEL = "gpt-5.6-terra"
-DEFAULT_LOCAL_MODEL = "qwen3.6-35b-a3b"  # the llama.cpp server
-DEFAULT_SMALL_MODEL = "nemotron-lightning:128k"  # Nemotron on mlbox, the simplest tasks
+DEFAULT_LOCAL_MODEL = "ornith-1.5-q4"  # the llama.cpp server on llmhost
 DEFAULT_CLAUDE_MODEL = "opus"  # an alias for the current Opus model
 DEFAULT_ENDPOINT = "http://192.168.1.174:8080/v1"
-DEFAULT_SMALL_ENDPOINT = "http://172.17.0.1:8787/v1"  # Headroom, in front of mlbox
-# The local-small ticket agent the migration (and the upgrade) adds: (name, handle).
-SMALL_AGENT = ("Pip", "pip")
-# The local default before the second local engine; the upgrade moves agents still on it.
+# The retired local-small tier (Nemotron on mlbox, ticket agent Pip). A settings
+# file that still names it is upgraded without it (upgrade()).
+RETIRED_PROVIDER = "local-small"
+RETIRED_FLEET_KEY = "local_small_endpoint"
+# The local default before the second local engine. It is gone from mlbox, so the
+# upgrade moves every local agent still on it to the default.
 OLD_LOCAL_MODEL = "nemotron-lightning:128k"
 # Today's personas, by contact id: (name, handle, bundled portrait in the UI build).
 PERSONAS = {"local": ("Forge", "forge", "forge.webp"), "claude": ("Clio", "clio", "clio.webp"),
@@ -64,9 +64,9 @@ TEAM_KEYS = {"lead", "builders", "piece_reviewer", "final_reviewer", "max_parall
 TEAM_ROLES = ("lead", "piece_reviewer", "final_reviewer")
 TEAM_BUILDERS = 8
 TEAM_PARALLEL = 8
-TIER_COST = {"local-small": 0, "local": 1, "codex": 2, "claude": 2, "frontier": 3}
+TIER_COST = {"local": 1, "codex": 2, "claude": 2, "frontier": 3}
 AGENT_KEYS = {"id", "name", "handle", "avatar", "engine", "modes", "archived"}
-FLEET_KEYS = {"max_direct_workers", "usage_threshold", "local_endpoint", "local_small_endpoint"}
+FLEET_KEYS = {"max_direct_workers", "usage_threshold", "local_endpoint"}
 
 
 class SettingsError(ValueError):
@@ -144,15 +144,14 @@ class Fleet:
     max_direct_workers: int
     usage_threshold: int
     local_endpoint: str
-    local_small_endpoint: str
 
     def endpoint(self, provider):
-        """The fleet endpoint *provider* runs on: one per local provider, "" for the others."""
-        return {"local": self.local_endpoint, "local-small": self.local_small_endpoint}.get(provider, "")
+        """The fleet endpoint *provider* runs on: fleet.local_endpoint for local, "" for the others."""
+        return self.local_endpoint if provider in LOCAL_PROVIDERS else ""
 
     def to_json(self):
         return {"max_direct_workers": self.max_direct_workers, "usage_threshold": self.usage_threshold,
-                "local_endpoint": self.local_endpoint, "local_small_endpoint": self.local_small_endpoint}
+                "local_endpoint": self.local_endpoint}
 
 
 @dataclass(frozen=True)
@@ -358,8 +357,7 @@ def validate(raw) -> Settings:
     fleet_raw = _object(raw["fleet"], FLEET_KEYS, "fleet")
     fleet = Fleet(_int(fleet_raw["max_direct_workers"], 1, 16, "fleet.max_direct_workers"),
                   _int(fleet_raw["usage_threshold"], 1, 100, "fleet.usage_threshold"),
-                  _endpoint(fleet_raw["local_endpoint"], "fleet.local_endpoint"),
-                  _endpoint(fleet_raw["local_small_endpoint"], "fleet.local_small_endpoint"))
+                  _endpoint(fleet_raw["local_endpoint"], "fleet.local_endpoint"))
     # Archived agents stay valid team names so archiving never makes a save fail; use-time checks are elsewhere.
     team = _team(raw["team"], ids)
     return Settings(version, tuple(agents), fleet, team)
@@ -408,17 +406,12 @@ def last_good_path(path) -> Path:
 def default_models():
     """Today's models: the env values the runtimes read, else their defaults."""
     return {"local": os.environ.get("FLEET_OPENCODE_MODEL") or DEFAULT_LOCAL_MODEL,
-            "local-small": os.environ.get("FLEET_OPENCODE_SMALL_MODEL") or DEFAULT_SMALL_MODEL,
             "claude": os.environ.get("FLEET_CLAUDE_MODEL") or DEFAULT_CLAUDE_MODEL,
             "codex": CODEX_MODEL}
 
 
 def default_endpoint():
     return os.environ.get("FLEET_OPENCODE_BASE_URL") or DEFAULT_ENDPOINT
-
-
-def default_small_endpoint():
-    return os.environ.get("FLEET_OPENCODE_SMALL_BASE_URL") or DEFAULT_SMALL_ENDPOINT
 
 
 def avatar_name(agent_id, data, kind):
@@ -485,31 +478,6 @@ def _portrait(agent_id, portrait, ui, avatars):
     return name
 
 
-def _has_small_ticket_agent(agents):
-    """True when an active agent in the raw *agents* list already takes local-small tickets."""
-    return any(isinstance(a, dict) and not a.get("archived") and "tickets" in (a.get("modes") or [])
-               and isinstance(a.get("engine"), dict) and a["engine"].get("provider") == "local-small"
-               for a in agents)
-
-
-def _small_agent(agents, model):
-    """Pip, the local-small ticket agent, with a handle and id no agent in raw *agents* uses.
-
-    Handles allow no hyphen, so a taken "pip" becomes "pip_2", "pip_3", ...;
-    the id comes from the handle as for any new agent ("pip-2").
-    """
-    name, base = SMALL_AGENT
-    handles = {a.get("handle") for a in agents if isinstance(a, dict)}
-    ids = {a.get("id") for a in agents if isinstance(a, dict)}
-    handle, n = base, 1
-    while handle in handles:
-        n += 1
-        handle = f"{base}_{n}"
-    return {"id": new_agent_id(handle, ids), "name": name, "handle": handle, "avatar": "",
-            "engine": {"runtime": "opencode", "provider": "local-small", "model": model},
-            "modes": ["tickets"], "archived": False}
-
-
 def _provider(agent):
     return agent.get("engine", {}).get("provider", "")
 
@@ -556,8 +524,7 @@ def migrate(messenger_config=None, *, ui=None, avatars=None, copy_avatars=True) 
     messenger.json contacts (or today's four when it has none) with the
     hard-coded personas, the env/default models, the worker limit and the
     usage threshold. Every ticket tier keeps an agent, because the scanner
-    works local and frontier tickets today whatever the contacts say, and
-    Pip takes the opt-in local-small tickets.
+    works local and frontier tickets today whatever the contacts say.
     *copy_avatars* copies the bundled portraits from the UI build into the
     avatars directory; without it every agent shows its initial.
     """
@@ -593,47 +560,77 @@ def migrate(messenger_config=None, *, ui=None, avatars=None, copy_avatars=True) 
         agents.append({"id": provider, "name": name, "handle": handle,
                        "avatar": _portrait(provider, portrait, ui, avatars) if copy_avatars else "",
                        "engine": _contact_engine(contact, models), "modes": ["tickets"], "archived": False})
-    if not _has_small_ticket_agent(agents):
-        agents.append(_small_agent(agents, models["local-small"]))
     document = {"version": 1, "agents": agents,
                 "fleet": {"max_direct_workers": min(max(workers, 1), 16),
                           "usage_threshold": min(max(int(round(usage.THRESHOLD)), 1), 100),
-                          "local_endpoint": default_endpoint(),
-                          "local_small_endpoint": default_small_endpoint()}}
+                          "local_endpoint": default_endpoint()}}
     document["team"] = default_team(agents, document["fleet"]["max_direct_workers"])
     return document
 
 
+def _retired_agent(agent):
+    return (isinstance(agent, dict) and isinstance(agent.get("engine"), dict)
+            and agent["engine"].get("provider") == RETIRED_PROVIDER)
+
+
+def _old_model_agent(agent):
+    return (isinstance(agent, dict) and isinstance(agent.get("engine"), dict)
+            and agent["engine"].get("provider") == "local" and agent["engine"].get("model") == OLD_LOCAL_MODEL)
+
+
 def needs_upgrade(raw):
-    """True for a settings document from before the second local engine (no fleet.local_small_endpoint) or the team."""
-    return (isinstance(raw, dict) and isinstance(raw.get("fleet"), dict)
-            and ("local_small_endpoint" not in raw["fleet"] or "team" not in raw))
+    """True for a settings document upgrade() changes.
+
+    That is one from before the team, one that still names the retired
+    local-small tier (fleet.local_small_endpoint or an agent on it), or one
+    with a local agent still on the removed Nemotron model.
+    """
+    if not (isinstance(raw, dict) and isinstance(raw.get("fleet"), dict)):
+        return False
+    agents = raw.get("agents")
+    return ("team" not in raw or RETIRED_FLEET_KEY in raw["fleet"]
+            or isinstance(agents, list) and any(_retired_agent(a) or _old_model_agent(a) for a in agents))
 
 
 def upgrade(raw) -> dict:
-    """A needs_upgrade() document moved to two local engines; *raw* itself is left as it was.
+    """A needs_upgrade() document brought up to date; *raw* itself is left as it was.
 
-    The old endpoint (Headroom to Nemotron) becomes the small endpoint and the
-    new server the local one. Local agents still on the old default model move
-    to the new default; any other model is the owner's choice and stays. Pip is
-    added unless an active agent already takes local-small tickets. The version
-    is unchanged: load() writes the result as the next version.
+    A document from before the second local engine (no small endpoint and no
+    team) had one endpoint, Headroom to Nemotron, which is gone: the local
+    endpoint becomes the default. A local agent still on Nemotron, in any
+    document, moves to the default local model, since Nemotron is no longer
+    served. Any other model is the owner's choice and stays.
+
+    The retired local-small tier is dropped with a warning: its endpoint and
+    every agent on it (Pip), who also leaves the team. A document without a
+    team gets the default one. The version is unchanged: load() writes the
+    result as the next version.
     """
     data = copy.deepcopy(raw)
     fleet = data["fleet"]
     agents = data.get("agents")
-    if "local_small_endpoint" not in fleet:
-        fleet["local_small_endpoint"] = fleet.get("local_endpoint")
+    if RETIRED_FLEET_KEY not in fleet and "team" not in data:
         fleet["local_endpoint"] = default_endpoint()
-        if isinstance(agents, list):
-            models = default_models()
-            for agent in agents:
-                engine = agent.get("engine") if isinstance(agent, dict) else None
-                if (isinstance(engine, dict) and engine.get("provider") == "local"
-                        and engine.get("model") == OLD_LOCAL_MODEL):
-                    engine["model"] = models["local"]
-            if not _has_small_ticket_agent(agents):
-                agents.append(_small_agent(agents, models["local-small"]))
+    if isinstance(agents, list):
+        for agent in agents:
+            if _old_model_agent(agent):
+                agent["engine"]["model"] = default_models()["local"]
+    if RETIRED_FLEET_KEY in fleet:
+        del fleet[RETIRED_FLEET_KEY]
+        print(f"fleet settings: dropped fleet.{RETIRED_FLEET_KEY}; the local-small tier is retired",
+              file=sys.stderr)
+    if isinstance(agents, list):
+        retired = [a for a in agents if _retired_agent(a)]
+        agents[:] = [a for a in agents if not _retired_agent(a)]
+        for agent in retired:
+            print(f"fleet settings: removed agent {agent.get('id')!r} ({agent.get('name')}); the "
+                  "local-small tier is retired and its tickets run on local", file=sys.stderr)
+            if isinstance(data.get("team"), dict) and agents and all(isinstance(a, dict) for a in agents):
+                try:
+                    data["team"] = scrub_team(data["team"], agent.get("id"), agents,
+                                              fleet.get("max_direct_workers", 2))
+                except (KeyError, TypeError, SettingsError):
+                    pass  # a malformed team fails validation, naming its own field
     if "team" not in data and isinstance(agents, list) and all(isinstance(a, dict) for a in agents) and agents:
         data["team"] = default_team(agents, fleet.get("max_direct_workers", 2))
     return data
@@ -647,7 +644,7 @@ def _raw(path):
 
 
 def _read(path):
-    """The settings in the file at *path*; one from before the second local engine is upgraded in memory."""
+    """The settings in the file at *path*; one needs_upgrade() is upgraded in memory."""
     raw = _raw(path)
     return validate(upgrade(raw) if needs_upgrade(raw) else raw)
 
@@ -660,7 +657,7 @@ def load(path=None, *, create=True, messenger_config=None) -> Settings:
     migration with its last-good copy, and the portraits copied); without it
     (the scanner, which never writes) it stays in memory.
 
-    A file from before the second local engine is upgraded (upgrade()). With
+    An old file, or one naming the retired local-small tier, is upgraded (upgrade()). With
     *create* the upgrade is saved as the next version, with its last-good
     copy, so it runs once; without it the upgrade stays in memory.
     """
@@ -695,7 +692,7 @@ def load(path=None, *, create=True, messenger_config=None) -> Settings:
         settings = save(settings, settings.version, path)
     except SettingsConflict:
         return _read(path)  # another save won the race; serve what it wrote
-    print(f"fleet settings: upgraded {path} to two local engines (version {settings.version})", file=sys.stderr)
+    print(f"fleet settings: upgraded {path} (version {settings.version})", file=sys.stderr)
     return settings
 
 

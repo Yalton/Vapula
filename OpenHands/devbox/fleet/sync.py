@@ -22,6 +22,21 @@ WAITING_LABEL = "blocked:external"
 CROSS_REPO_KEY = "gitea_cross_repo_blockers"
 
 
+# Tier labels the fleet no longer runs, and the tier each one now means.
+# tier:local-small was the retired Nemotron tier: its tickets run on local.
+# Gitea keeps the old labels; only their beads are relabelled.
+LEGACY_TIERS = {"tier:claude": "tier:frontier", "tier:codex": "tier:frontier",
+                "tier:local-coder": "tier:local", "tier:local-small": "tier:local"}
+
+
+RETIRED_TIER = "tier:local-small"
+
+
+def _declares(issue, name):
+    return any((label.get("name") if isinstance(label, dict) else label) == name
+               for label in issue.get("labels") or [])
+
+
 def external_ref(repo, number):
     return f"gitea-{repo}#{number}"
 
@@ -31,8 +46,7 @@ def tier_label(issue):
     for label in issue.get("labels") or []:
         name = label.get("name") if isinstance(label, dict) else label
         if name and name.startswith("tier:"):
-            return {"tier:claude": "tier:frontier", "tier:codex": "tier:frontier",
-                    "tier:local-coder": "tier:local"}.get(name, name)
+            return LEGACY_TIERS.get(name, name)
     return None
 
 
@@ -41,16 +55,14 @@ def _has_tier(bead):
 
 
 def _has_legacy_tier(bead):
-    return any(str(label) in {"tier:claude", "tier:codex", "tier:local-coder"}
-               for label in (bead.get("labels") or []))
+    return any(str(label) in LEGACY_TIERS for label in (bead.get("labels") or []))
 
 
 def _canonical_bead_tier(bead):
     for label in bead.get("labels") or []:
         name = str(label)
         if name.startswith("tier:"):
-            return {"tier:claude": "tier:frontier", "tier:codex": "tier:frontier",
-                    "tier:local-coder": "tier:local"}.get(name, name)
+            return LEGACY_TIERS.get(name, name)
     return None
 
 
@@ -74,6 +86,7 @@ def sync_repo(repo, issues, existing, default_tier="local"):
         ref = external_ref(repo, issue["number"])
         known = existing.get(ref)
         declared = tier_label(issue)
+        retired = _declares(issue, RETIRED_TIER)
         if known:
             # Closed beads are left closed. A bead closes when its work merges,
             # which does not close the Gitea issue, so an open Gitea issue is not
@@ -91,10 +104,14 @@ def sync_repo(repo, issues, existing, default_tier="local"):
                 and not _has_attempts(known) and known.get("status") == "open" \
                 and not known.get("assignee")
             if desired_tier and (not _has_tier(known) or _has_legacy_tier(known) or relabel):
+                if RETIRED_TIER in (known.get("labels") or []) or retired:
+                    print(f"  {repo}#{issue['number']}: {RETIRED_TIER} is retired; {desired_tier} instead")
                 # Replace only the tier; agent-stuck and other labels stay.
                 kept = [l for l in known.get("labels") or [] if not str(l).startswith("tier:")]
                 beads.set_labels(known["id"], [*kept, desired_tier])
             continue
+        if retired:
+            print(f"  {repo}#{issue['number']}: {RETIRED_TIER} is retired; {declared} instead")
         ids[ref] = beads.create(
             issue["title"],
             body=issue.get("body") or "",

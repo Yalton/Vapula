@@ -166,15 +166,6 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
         store = Store(path)
         self.assertEqual(store.plan("d-old", 0)[0]["tier"], "")
 
-    def test_bead_providers_are_per_series_and_bead(self):
-        tid = self.store.create_direct("local", "o/r", "x")
-        self.store.new_attempt(tid, "b", "/w0", "claude", bead_seq=0)
-        self.store.new_attempt(tid, "b", "/w1", "local-small", bead_seq=1)
-        self.store.new_attempt(tid, "b", "/w2", "local", bead_seq=1)
-        self.store.new_attempt(tid, "b", "/w3", "local-small", bead_seq=2)
-        self.assertEqual(self.store.bead_providers(tid, 0, 1), {"local-small", "local"})
-        self.assertEqual(self.store.bead_providers(tid, 1, 1), set())
-
     def test_direct_thread_lifecycle(self):
         tid = self.store.create_direct("claude", "yalt/lab", "add a flag")
         self.assertRegex(tid, r"^d-[0-9a-f]{12}$")

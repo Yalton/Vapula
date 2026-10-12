@@ -122,7 +122,7 @@ RUN groupadd --gid 10001 openhands \
     && chown -R openhands:openhands /opt/serena /opt/uv-cache
 # /etc/opencode is OpenCode's managed directory and overrides inline worker
 # configuration. Keep scanner defaults in the explicit config path instead.
-# Its provider points at Headroom on docker0.
+# Its provider points at the local llama.cpp server (fleet_settings.DEFAULT_ENDPOINT).
 COPY opencode.json /etc/fleet/opencode.json
 ENV OPENCODE_CONFIG=/etc/fleet/opencode.json \
     CARGO_HOME=/workspace/.fleet-cache/cargo \

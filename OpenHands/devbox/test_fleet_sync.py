@@ -287,16 +287,35 @@ class TierLabelTests(unittest.TestCase):
         for p in self.patches:
             p.stop()
 
-    def test_a_declared_small_tier_is_kept_and_local_coder_still_maps_to_local(self):
-        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"]),
-                               self._issue(2, ["agent", "tier:local-coder"])], existing={})
+    def test_the_retired_small_tier_and_local_coder_both_map_to_local(self):
+        with patch("builtins.print") as said:
+            sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"]),
+                                   self._issue(2, ["agent", "tier:local-coder"])], existing={})
 
-        self.assertEqual(self.created, [("gitea-o/r#1", ["tier:local-small"]), ("gitea-o/r#2", ["tier:local"])])
+        self.assertEqual(self.created, [("gitea-o/r#1", ["tier:local"]), ("gitea-o/r#2", ["tier:local"])])
+        said.assert_called_once_with("  o/r#1: tier:local-small is retired; tier:local instead")
 
-    def test_a_project_defaulting_to_the_small_tier_labels_new_beads_with_it(self):
-        sync.sync_repo("o/r", [self._issue(1, ["agent"])], existing={}, default_tier="local-small")
+    def test_a_bead_still_labelled_local_small_is_relabelled_local_even_after_attempts(self):
+        """Nothing runs the retired tier, so the bead must not keep it (as with tier:claude)."""
+        for issue_labels in (["agent", "tier:local-small"], ["agent"]):
+            with self.subTest(issue_labels=issue_labels), patch("builtins.print") as said:
+                self.labelled.clear()
+                existing = {"gitea-o/r#1": {"id": "bead-1", "status": "in_progress",
+                                            "labels": ["agent-stuck", "tier:local-small"],
+                                            "metadata": {"attempts_local_small": 1}}}
 
-        self.assertEqual(self.created, [("gitea-o/r#1", ["tier:local-small"])])
+                sync.sync_repo("o/r", [self._issue(1, issue_labels)], existing=existing)
+
+                self.assertEqual(self.labelled, [("bead-1", ["agent-stuck", "tier:local"])])
+                said.assert_called_once_with("  o/r#1: tier:local-small is retired; tier:local instead")
+
+    def test_a_local_small_issue_whose_bead_is_already_local_is_left_alone(self):
+        existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open", "labels": ["tier:local"],
+                                    "metadata": {}}}
+
+        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"])], existing=existing)
+
+        self.assertEqual(self.labelled, [])
 
     def _create(self, title, *, body, external_ref, metadata, labels=None):
         self.created.append((external_ref, labels))
@@ -341,16 +360,16 @@ class TierLabelTests(unittest.TestCase):
         existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open", "labels": ["tier:local"],
                                     "metadata": {"repo": "o/r", "issue": 1}}}
 
-        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"])],
+        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:frontier"])],
                        existing=existing)
 
-        self.assertEqual(self.labelled, [("bead-1", ["tier:local-small"])])
+        self.assertEqual(self.labelled, [("bead-1", ["tier:frontier"])])
 
     def test_a_late_tier_label_is_ignored_once_the_bead_has_any_attempt(self):
         existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open", "labels": ["tier:local"],
                                     "metadata": {"attempts_local": 1}}}
 
-        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"])],
+        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:frontier"])],
                        existing=existing)
 
         self.assertEqual(self.labelled, [])
@@ -365,10 +384,10 @@ class TierLabelTests(unittest.TestCase):
         self.assertEqual(self.labelled, [])
 
     def test_an_unchanged_declared_tier_is_not_rewritten(self):
-        existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open", "labels": ["tier:local-small"],
+        existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open", "labels": ["tier:frontier"],
                                     "metadata": {}}}
 
-        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"])],
+        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:frontier"])],
                        existing=existing)
 
         self.assertEqual(self.labelled, [])
@@ -377,10 +396,10 @@ class TierLabelTests(unittest.TestCase):
         existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open",
                                     "labels": ["agent-stuck", "tier:local"], "metadata": {}}}
 
-        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"])],
+        sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:frontier"])],
                        existing=existing)
 
-        self.assertEqual(self.labelled, [("bead-1", ["agent-stuck", "tier:local-small"])])
+        self.assertEqual(self.labelled, [("bead-1", ["agent-stuck", "tier:frontier"])])
 
     def test_a_bead_in_flight_is_not_relabelled_even_without_attempts(self):
         for extra in ({"status": "in_progress"}, {"status": "open", "assignee": "fleet"}):
@@ -389,7 +408,7 @@ class TierLabelTests(unittest.TestCase):
                 existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open", "labels": ["tier:local"],
                                             "metadata": {}, **extra}}
 
-                sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"])],
+                sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:frontier"])],
                                existing=existing)
 
                 self.assertEqual(self.labelled, [])

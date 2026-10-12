@@ -51,7 +51,8 @@ def choose_tier(labels, ladder, start=None):
     """A `tier:` label the ladder has, else size:l at the top, else *start*
     (the project's tier, where unlabelled issues begin) when the ladder has it,
     else the bottom."""
-    labels = list(labels or [])
+    # tier:local-small is retired; a bead still carrying it runs on local.
+    labels = ["tier:local" if label == "tier:local-small" else label for label in labels or []]
     for label in labels:
         if label.startswith("tier:") and label.split(":", 1)[1] in ladder:
             return label.split(":", 1)[1]

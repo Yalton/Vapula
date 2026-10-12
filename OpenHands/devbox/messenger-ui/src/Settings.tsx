@@ -8,18 +8,17 @@ import { defaultTeam, TeamForm, useTeamLimits } from "./TeamForm";
 // Copied from ENGINES in fleet/settings.py, the source of truth; keep the two in step.
 const ENGINES = [
   { value: "opencode/local", label: "OpenCode · local" },
-  { value: "opencode/local-small", label: "OpenCode · local (small)" },
   { value: "opencode/codex", label: "OpenCode · codex" },
   { value: "claude-code/claude", label: "Claude Code · claude" },
   { value: "auto/frontier", label: "Auto · frontier" },
 ];
-const LOCAL_PROVIDERS: string[] = ["local", "local-small"];
+const LOCAL_PROVIDERS: string[] = ["local"];
 const isLocal = (provider: string): provider is LocalProvider => LOCAL_PROVIDERS.includes(provider);
 const RUNTIME_LABELS: Record<string, string> = { opencode: "OpenCode", "claude-code": "Claude Code", auto: "Auto" };
 const MODES = [{ value: "direct", label: "Direct tasks" }, { value: "tickets", label: "Tickets" }];
 const AGENT_FIELDS = ["name", "handle", "engine", "engine.model", "engine.models.claude", "engine.models.codex",
   "engine.fallback_model", "modes", "archived"];
-const FLEET_FIELDS = ["fleet.max_direct_workers", "fleet.usage_threshold", "fleet.local_endpoint", "fleet.local_small_endpoint"];
+const FLEET_FIELDS = ["fleet.max_direct_workers", "fleet.usage_threshold", "fleet.local_endpoint"];
 const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.final_reviewer", "team.max_parallel"];
 const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team" } as const;
 const CONFLICT = "settings changed elsewhere; reload and reapply";
@@ -38,7 +37,7 @@ function engineSummary(engine: EngineSettings) {
 // Where a switched engine's model comes from: an agent already on that provider, else these
 // (the migration defaults in fleet/settings.py).
 const DEFAULT_MODELS: Record<string, string> = {
-  local: "qwen3.6-35b-a3b", "local-small": "nemotron-lightning:128k", claude: "opus", codex: "gpt-5.6-terra",
+  local: "ornith-1.5-q4", claude: "opus", codex: "gpt-5.6-terra",
 };
 
 /** The new engine for *key*; a provider change prefills that provider's model, never the old one's. */
@@ -90,7 +89,7 @@ function cropToAvatar(file: File): Promise<string> {
   });
 }
 
-type ModelProvider = "local" | "local-small" | "claude" | "codex";
+type ModelProvider = "local" | "claude" | "codex";
 const OTHER = "__other__";
 
 /** A model select over one provider's list, ending in "Other…" for a typed id. */
@@ -165,7 +164,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
 
   const draftLocal: LocalProvider | null = draft && isLocal(draft.engine.provider) ? draft.engine.provider : null;
   const wanted: ModelProvider[] = !draft ? [] : draft.engine.runtime === "auto" ? ["claude", "codex", ...(draft.engine.fallback_model ? ["local" as const] : [])]
-    : ["local", "local-small", "claude", "codex"].includes(draft.engine.provider) ? [draft.engine.provider as ModelProvider] : [];
+    : ["local", "claude", "codex"].includes(draft.engine.provider) ? [draft.engine.provider as ModelProvider] : [];
   const wantedKey = wanted.join();
   useEffect(() => {
     wanted.filter((provider) => !models[provider]).forEach((provider) => {
@@ -401,7 +400,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
               <input type="checkbox" checked={draft.modes.includes(mode.value)} onChange={(e) => toggleMode(mode.value, e.target.checked)} />
               {mode.label}</label>)}
             {["claude", "codex"].includes(draft.engine.provider) &&
-              <span className="self-center text-xs text-amber-300">only the local (small), local and frontier ticket tiers exist today</span>}
+              <span className="self-center text-xs text-amber-300">only the local and frontier ticket tiers exist today</span>}
           </div>
           <FieldMessage error={error} field={at("modes")} name="modes" />
           <FieldMessage error={error} field={at("archived")} name="archived" />
@@ -437,12 +436,6 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
         <input id="fleet-endpoint" className={input} value={fleet.local_endpoint}
           onChange={(e) => setFleet({ ...fleet, local_endpoint: e.target.value })} />
         <FieldMessage error={error} field="fleet.local_endpoint" name="local_endpoint" />
-      </div>
-      <div>
-        <label htmlFor="fleet-small-endpoint" className={label}>Small local endpoint</label>
-        <input id="fleet-small-endpoint" className={input} value={fleet.local_small_endpoint}
-          onChange={(e) => setFleet({ ...fleet, local_small_endpoint: e.target.value })} />
-        <FieldMessage error={error} field="fleet.local_small_endpoint" name="local_small_endpoint" />
       </div>
       <button onClick={saveFleet} disabled={busy}
         className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save fleet settings</button>

@@ -61,8 +61,8 @@ export type CachedEvent = { seq: number; series: number; bead_seq: number; piece
 export type Alert = { text: string; time: string; first: string; count: number; repo: string | null; issue: number | null; thread: string | null; contact: string | null };
 export type MessageResult = { ok: true; result: "delivered" | "queued" };
 
-/** The two local engines: the llama.cpp server and the small model behind Headroom. */
-export type LocalProvider = "local" | "local-small";
+/** The local engine: the llama.cpp server at fleet.local_endpoint. */
+export type LocalProvider = "local";
 export type EngineSettings = {
   runtime: "opencode" | "claude-code" | "auto"; provider: LocalProvider | "claude" | "codex" | "frontier";
   model?: string; models?: { claude: string; codex: string };
@@ -72,7 +72,7 @@ export type AgentSettings = {
   id: string; name: string; handle: string; avatar: string; engine: EngineSettings; modes: string[]; archived: boolean;
 };
 export type FleetLimits = {
-  max_direct_workers: number; usage_threshold: number; local_endpoint: string; local_small_endpoint: string;
+  max_direct_workers: number; usage_threshold: number; local_endpoint: string;
 };
 /** The settings document; its version rides inside and is also sent at the top level of a save. */
 export type FleetSettings = { version: number; agents: AgentSettings[]; fleet: FleetLimits; team: Team | null };

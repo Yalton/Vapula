@@ -7,9 +7,10 @@ still apply.
 
 The fleet now runs without Canvas. A scanner and Fleet Messenger launch
 disposable worker containers through one contract (`OpenHands/devhost/fleet/launch.py`);
-local work goes to the llama.cpp server (`qwen3.6-35b-a3b`), the opt-in
-local-small work to Nemotron on mlbox through the Headroom proxy, and frontier
-work goes to the Claude and ChatGPT subscriptions through a credential broker.
+local work goes to the llama.cpp server (`ornith-1.5-q4`), and frontier
+work goes to the Claude and ChatGPT subscriptions through a credential broker,
+whose upstream is the Headroom proxy. (The opt-in local-small tier, Nemotron on
+mlbox through Headroom, was retired on 2026-10-12.)
 
 ## What is running
 
@@ -29,8 +30,7 @@ work goes to the Claude and ChatGPT subscriptions through a credential broker.
 Fleet Messenger (devhost:8800)    agent-fleet-scan.timer
               \                    /
                fleet/launch.py  (one worker container per task)
-                 |-- local tier:        OpenCode --> llama.cpp (192.168.1.174:8080) --> qwen3.6-35b-a3b
-                 |-- local-small tier:  OpenCode --> headroom (172.17.0.1:8787) --> ollama on mlbox
+                 |-- local tier:        OpenCode --> llama.cpp (192.168.1.174:8080) --> ornith-1.5-q4
                  |-- codex tier:  OpenCode --> fleet-broker (172.17.0.1:8790) --> ChatGPT subscription
                  `-- claude tier: Claude Code CLI, headless --> fleet-broker --> Claude subscription
 ```
@@ -197,16 +197,20 @@ login.
 
 ## Agent backends
 
-A bead carries `tier:local-small`, `tier:local` or `tier:frontier`. Frontier
-resolves at launch to whichever subscription has more room (`fleet/usage.py`).
-`tier:local-small` is opt-in: the owner adds the label, a repository's
-`.fleet.json` sets `"tier": "local-small"`, or a worker files a trivial
-out-of-scope discovery as `local-small`. Messenger's planner sets no tier: every
-bead of a direct task runs on that thread's agent. Two failures on a tier escalate to
-the next (`local-small`, then `local`, then `frontier`), and failing at the top
-marks the ticket `agent-stuck`. While no active agent takes local-small tickets
-(for example if Pip is archived), `tier:local-small` tickets stay unclaimed, and a worker's
-`local-small` discovery is filed as `tier:local` instead.
+A bead carries `tier:local` or `tier:frontier`. Frontier resolves at launch to
+whichever subscription has more room (`fleet/usage.py`). Messenger's planner
+sets no tier: every bead of a direct task runs on that thread's agent. Two
+failures on a tier escalate to the next (`local`, then `frontier`), and failing
+at the top marks the ticket `agent-stuck`.
+
+The `local-small` tier (Nemotron on mlbox, ticket agent Pip) is retired.
+`tier:local-small` labels stay on the repositories that have them, but the
+scanner no longer creates the label, and an issue carrying it gets a
+`tier:local` bead, with a line in the scan log. A bead, discovery or
+`.fleet.json` tier or ladder that names `local-small` runs on `local`. A
+`fleet-settings.json` that still has `fleet.local_small_endpoint` or a
+local-small agent loads with both removed and a warning; Messenger saves the
+result as the next version (and its `.last-good` copy) the first time it reads it.
 
 A `tier:*` label added to an issue after its bead was synced takes effect only
 while the bead has no attempts at any tier; once a worker has run it, the bead's
@@ -216,7 +220,6 @@ tier label does not revert the bead; it keeps the tier it has.
 
 | Tier | Runtime | Model path | Cost |
 |---|---|---|---|
-| local-small | OpenCode, detached container | Headroom to ollama on mlbox (`fleet.local_small_endpoint`, Pip) | free |
 | local | OpenCode, detached container | llama.cpp server on 192.168.1.174:8080 (`fleet.local_endpoint`) | free |
 | codex | OpenCode, detached container | broker to the ChatGPT subscription | subscription |
 | claude | Claude Code CLI, headless (`claude -p`) | broker to the Claude subscription | subscription |
@@ -233,7 +236,7 @@ profiles, adapters and mounts are gone.
 
 ### Web search
 
-OpenCode workers (local, local-small, and Messenger's direct workers) search
+OpenCode workers (local, and Messenger's direct workers) search
 the web through a self-hosted SearXNG, never OpenCode's built-in `websearch`,
 which calls the hosted Exa service (`OPENCODE_ENABLE_EXA`; it has returned
 HTTP 402). `deploy.sh` starts `search/compose.yml` as Compose project

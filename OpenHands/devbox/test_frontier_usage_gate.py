@@ -36,9 +36,19 @@ class ScannerUsageGateTests(unittest.TestCase):
             if method == "GET": return [{"name": "tier:frontier"}]
             created.append(payload); return {}
         with patch.object(scan, "gitea", side_effect=gitea):
-            self.assertEqual(scan.ensure_tier_labels("o/r", "token"), 4)
+            self.assertEqual(scan.ensure_tier_labels("o/r", "token"), 3)
         self.assertEqual({item["name"] for item in created},
-                         {"tier:local-small", "tier:local", "agent-stuck", "agent-blocked"})
+                         {"tier:local", "agent-stuck", "agent-blocked"})
+
+    def test_ensure_tier_labels_never_creates_the_retired_small_label_or_deletes_it(self):
+        calls = []
+        def gitea(path, token, method="GET", payload=None):
+            calls.append((method, payload))
+            return [{"name": "tier:local-small"}, {"name": "tier:frontier"}] if method == "GET" else {}
+        with patch.object(scan, "gitea", side_effect=gitea), patch("builtins.print"):
+            scan.ensure_tier_labels("o/r", "token")
+        self.assertEqual({method for method, _ in calls}, {"GET", "POST"})
+        self.assertNotIn("tier:local-small", {(payload or {}).get("name") for _, payload in calls})
 
     def test_frontier_ci_fix_launches_the_resolved_provider_with_a_broker_grant(self):
         pull = {"number": 7, "head": {"ref": "fix/issue-7", "sha": "abc"}, "base": {"ref": "integration"}}

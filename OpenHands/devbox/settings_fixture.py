@@ -11,7 +11,7 @@ SAMPLE = {
     "version": 1,
     "agents": [
         {"id": "local", "name": "Forge", "handle": "forge", "avatar": "local-3f9a1c0b2d4e.webp",
-         "engine": {"runtime": "opencode", "provider": "local", "model": "nemotron-lightning:128k"},
+         "engine": {"runtime": "opencode", "provider": "local", "model": "ornith-1.5-q4"},
          "modes": ["direct", "tickets"], "archived": False},
         {"id": "claude", "name": "Clio", "handle": "clio", "avatar": "",
          "engine": {"runtime": "claude-code", "provider": "claude", "model": "opus"},
@@ -25,8 +25,7 @@ SAMPLE = {
          "modes": ["direct", "tickets"], "archived": False},
     ],
     "fleet": {"max_direct_workers": 2, "usage_threshold": 70,
-              "local_endpoint": "http://172.17.0.1:8787/v1",
-              "local_small_endpoint": "http://mlbox:8787/v1"},
+              "local_endpoint": "http://172.17.0.1:8787/v1"},
 }
 
 SAMPLE["team"] = fleet_settings.default_team(SAMPLE["agents"], SAMPLE["fleet"]["max_direct_workers"])
@@ -37,16 +36,18 @@ def sample():
     return copy.deepcopy(SAMPLE)
 
 
-# The local-small ticket agent the migration and the upgrade add.
+# The retired local-small tier's ticket agent, as settings files written before
+# its retirement have it (beside fleet.local_small_endpoint): what upgrade() removes.
 PIP = {"id": "pip", "name": "Pip", "handle": "pip", "avatar": "",
        "engine": {"runtime": "opencode", "provider": "local-small", "model": "nemotron-lightning:128k"},
        "modes": ["tickets"], "archived": False}
 
 
 def with_pip(raw=None):
-    """*raw* (default: a fresh sample) with a copy of PIP appended; returns *raw*."""
+    """*raw* (default: a fresh sample) as a pre-retirement file: PIP and its endpoint added; returns *raw*."""
     raw = sample() if raw is None else raw
     raw["agents"].append(copy.deepcopy(PIP))
+    raw["fleet"]["local_small_endpoint"] = "http://mlbox:8787/v1"
     return raw
 
 
