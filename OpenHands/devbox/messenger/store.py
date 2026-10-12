@@ -10,17 +10,19 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import re
 import secrets
 import sqlite3
 import threading
 import time
 from collections import Counter
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from messenger import pieces as pieces_mod
+from messenger.config import TEAM_LIMITS
 
 FINAL = {"merged", "stalled", "failed", "stopped"}
 TEAM_FINISHED = {"merged", "failed", "stopping", "stopped"}  # rejects new owner work
@@ -64,7 +66,8 @@ CREATE TABLE IF NOT EXISTS attempts (
   series INTEGER NOT NULL DEFAULT 0,
   piece_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
   event_seq INTEGER NOT NULL DEFAULT 0, continuation_of INTEGER NOT NULL DEFAULT 0,
-  cleanup_done INTEGER NOT NULL DEFAULT 0, review_scope_hash TEXT NOT NULL DEFAULT '');
+  cleanup_done INTEGER NOT NULL DEFAULT 0, review_scope_hash TEXT NOT NULL DEFAULT '',
+  team_token_hash TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, text TEXT NOT NULL,
   created_at TEXT NOT NULL, attempt_id INTEGER);
@@ -123,6 +126,15 @@ CREATE TABLE IF NOT EXISTS epics (
 CREATE TABLE IF NOT EXISTS standing_teams (
   id TEXT PRIMARY KEY, team_json TEXT NOT NULL, context_json TEXT NOT NULL DEFAULT '[]',
   updated_at TEXT NOT NULL);
+-- Messages between the agents of one team job; from_attempt 0 is the owner. Kept for the
+-- life of the thread. delivered_by: steered, prompt, inbox or lead-state.
+CREATE TABLE IF NOT EXISTS agent_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL,
+  from_role TEXT NOT NULL, from_piece TEXT NOT NULL DEFAULT '', from_attempt INTEGER NOT NULL,
+  to_role TEXT NOT NULL, to_piece TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL, urgent INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL, delivered_attempt INTEGER, delivered_at TEXT, delivered_by TEXT);
+CREATE INDEX IF NOT EXISTS agent_messages_to ON agent_messages (thread_id, to_role, to_piece, id);
 """
 ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation", "starting_sha", "stage",
                   "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent"}
@@ -161,7 +173,9 @@ MIGRATIONS = {
                  # The newest event seq when the attempt was created: its own events come after it.
                  "event_seq": "INTEGER NOT NULL DEFAULT 0",
                  "continuation_of": "INTEGER NOT NULL DEFAULT 0",
-                 "cleanup_done": "INTEGER NOT NULL DEFAULT 0", "review_scope_hash": "TEXT NOT NULL DEFAULT ''"},
+                 "cleanup_done": "INTEGER NOT NULL DEFAULT 0", "review_scope_hash": "TEXT NOT NULL DEFAULT ''",
+                 # SHA-256 of the team worker's /team-mcp token; '' once revoked. The token itself is kept nowhere.
+                 "team_token_hash": "TEXT NOT NULL DEFAULT ''"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''"},
     # The planner's tier for the bead. Unused since the local-small tier was retired: older
@@ -185,6 +199,36 @@ INSERT OR IGNORE INTO pulls (thread_id, repo, series, pr_number, pr_url, state)
          CASE WHEN state = 'merged' THEN 'merged' ELSE 'open' END
   FROM threads WHERE pr_number IS NOT NULL;
 """
+
+
+# Team roles that send and receive agent messages, as attempts.role names them; "owner" only sends.
+AGENT_ROLES = {"lead", "builder", "piece-review", "final-review"}
+AGENT_MESSAGE_LIMITS = ("message_chars", "messages_per_attempt", "message_interval_seconds", "messages_per_job",
+                        "pair_exchanges", "agent_wakes", "repeat_window_seconds")
+INBOX_MESSAGES, INBOX_BYTES = 20, 16 * 1024  # the most one inbox read returns
+TOKEN_HASH = re.compile(r"[0-9a-f]{64}")
+
+
+def agent_address(role, piece=""):
+    """The address *role* answers to: lead, p3 (its builder), reviewer:p3, final-reviewer, or owner."""
+    return {"builder": piece, "piece-review": f"reviewer:{piece}",
+            "final-review": "final-reviewer"}.get(role, role)
+
+
+def hash_team_token(token):
+    """What attempts.team_token_hash keeps. The token is 256 random bits, so SHA-256 needs no salt."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+class AgentMessageRefused(Exception):
+    """Store.add_agent_message stored nothing. *limit* names the check that refused: "address" (no
+    such recipient), "repeat" (the same text to the same address within repeat_window_seconds), or
+    the TEAM_LIMITS key reached. *count* is how far the sender or job already got, *cap* the limit,
+    and *retry_after* the seconds to wait (message_interval_seconds only)."""
+
+    def __init__(self, limit, reason, *, count=None, cap=None, retry_after=None):
+        super().__init__(reason)
+        self.limit, self.count, self.cap, self.retry_after = limit, count, cap, retry_after
 
 
 class JobLimit(Exception):
@@ -563,7 +607,8 @@ class Store:
             if db.execute("SELECT 1 FROM attempts WHERE thread_id = ? AND finished_at IS NULL",
                           (thread_id,)).fetchone():
                 raise ValueError("a worker is still running; stop this chat first")
-            for table in ("attempts", "messages", "events", "beads", "callbacks", "pulls", "pieces", "reviews"):
+            for table in ("attempts", "messages", "events", "beads", "callbacks", "pulls", "pieces", "reviews",
+                          "agent_messages"):
                 db.execute(f"DELETE FROM {table} WHERE thread_id = ?", (thread_id,))
             db.execute("DELETE FROM threads WHERE id = ?", (thread_id,))
             self._bump(db)
@@ -1077,6 +1122,204 @@ class Store:
     def latest_message_id(self, thread_id):
         return self._rows("SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE thread_id = ?",
                           (thread_id,))[0]["id"]
+
+    # -- messages between a team job's agents
+    def add_agent_message(self, thread_id, from_attempt, to_role, to_piece, text, *, urgent=False, limits=None):
+        """Store one message for the address (*to_role*, *to_piece*) of a team job, sent by the
+        attempt *from_attempt* or, when it is 0, by the owner. Returns {"id", "woke", "wakes_left",
+        "left"}: whether it appended the agent-message:<sender> checkpoint (urgent, to the lead, from
+        an agent, wakes left), the urgent wakes left until the next merge, and the sending worker's
+        remaining messages (None for the lead and the owner, whom that limit does not cover).
+
+        One BEGIN IMMEDIATE transaction holds the Stop fence, every limit count, the row, its
+        fleet.agent-message event and the checkpoint: a message exists with its event or not at all,
+        and two senders cannot both take the last place under a limit. Raises AgentMessageRefused
+        for a limit, PermissionError once the job has finished, KeyError for an unknown job or a
+        sender of another job. *limits* overrides TEAM_LIMITS by name, as Config.limit does. Who may
+        address whom is the caller's to check (messenger.team_messages)."""
+        limit = {name: TEAM_LIMITS[name] for name in AGENT_MESSAGE_LIMITS} | dict(limits or {})
+        if to_role not in AGENT_ROLES or bool(to_piece) != (to_role in {"builder", "piece-review"}):
+            raise ValueError(f"not an agent address: {to_role!r} {to_piece!r}")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("an agent message needs text")
+        stamp = now()
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._check_open_team(db, thread_id)
+            sender = {"role": "owner", "piece_id": "", "bead_seq": 0, "series": 0}
+            if from_attempt:
+                row = db.execute("SELECT role, piece_id, bead_seq, series FROM attempts WHERE id = ? AND thread_id = ?",
+                                 (from_attempt, thread_id)).fetchone()
+                if row is None or row["role"] not in AGENT_ROLES:
+                    raise KeyError(from_attempt)
+                sender = dict(row)
+            from_role, from_piece = sender["role"], sender["piece_id"]
+            sent = self._check_agent_message(db, thread_id, from_attempt, from_role, from_piece, to_role, to_piece,
+                                             text, stamp, limit)
+            # Urgent messages to the lead since the last merge; each woke it while the budget lasted.
+            merged_at = db.execute("SELECT COALESCE(MAX(state_changed_at), '') FROM pieces"
+                                   " WHERE thread_id = ? AND state = 'merged'", (thread_id,)).fetchone()[0]
+            wakes = db.execute("SELECT COUNT(*) FROM agent_messages WHERE thread_id = ? AND to_role = 'lead'"
+                               " AND urgent = 1 AND from_role != 'owner' AND created_at >= ?",
+                               (thread_id, merged_at)).fetchone()[0]
+            woke = bool(urgent) and to_role == "lead" and from_role != "owner" and wakes < limit["agent_wakes"]
+            cur = db.execute("INSERT INTO agent_messages (thread_id, from_role, from_piece, from_attempt, to_role,"
+                             " to_piece, text, urgent, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             (thread_id, from_role, from_piece, from_attempt, to_role, to_piece, text,
+                              int(bool(urgent)), stamp))
+            message_id = cur.lastrowid
+            sender_address = agent_address(from_role, from_piece)
+            event = {"id": f"agent-message-{message_id}", "type": "fleet.agent-message", "message_id": message_id,
+                     "from": sender_address, "to": agent_address(to_role, to_piece), "text": text,
+                     "urgent": bool(urgent), "timestamp": stamp}
+            # Tagged with the sender's piece and role, so the piece filter finds it; the owner has neither.
+            db.execute("INSERT INTO events (thread_id, event_id, timestamp, body, bead_seq, series, piece_id, role)"
+                       " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       (thread_id, event["id"], stamp, json.dumps(event), sender["bead_seq"], sender["series"],
+                        from_piece, "" if from_role == "owner" else from_role))
+            if woke:
+                self._append_checkpoint(db, thread_id, f"agent-message:{sender_address}")
+            else:
+                self._bump_thread(db, thread_id)
+        left = None if sent is None else limit["messages_per_attempt"] - sent - 1
+        return {"id": message_id, "woke": woke, "left": left,
+                "wakes_left": max(0, limit["agent_wakes"] - wakes - woke)}
+
+    @staticmethod
+    def _check_agent_message(db, thread_id, from_attempt, from_role, from_piece, to_role, to_piece, text, stamp,
+                             limit):
+        """Inside add_agent_message's transaction: raise AgentMessageRefused for the first limit
+        the message would pass. Returns how many messages a worker attempt has sent, or None for
+        the lead and the owner. The owner's messages count against the job's total only."""
+        if len(text) > limit["message_chars"]:
+            raise AgentMessageRefused("message_chars", f"a message is at most {limit['message_chars']} characters",
+                                      count=len(text), cap=limit["message_chars"])
+        if to_piece:
+            piece = db.execute("SELECT state FROM pieces WHERE thread_id = ? AND piece_id = ?",
+                               (thread_id, to_piece)).fetchone()
+            if piece is None or piece["state"] in ("merged", "cancelled"):
+                raise AgentMessageRefused("address", "no such address")
+        total = db.execute("SELECT COUNT(*) FROM agent_messages WHERE thread_id = ?", (thread_id,)).fetchone()[0]
+        if total >= limit["messages_per_job"]:
+            raise AgentMessageRefused("messages_per_job", f"this job has sent its {limit['messages_per_job']} messages",
+                                      count=total, cap=limit["messages_per_job"])
+        if from_role == "owner":
+            return None
+        at = datetime.fromisoformat(stamp)
+        sent = None
+        if from_role != "lead":  # the lead's messages count against the job's total, not an attempt's
+            sent, last = db.execute("SELECT COUNT(*), MAX(created_at) FROM agent_messages WHERE from_attempt = ?",
+                                    (from_attempt,)).fetchone()
+            if sent >= limit["messages_per_attempt"]:
+                raise AgentMessageRefused("messages_per_attempt", f"you have sent your {sent} messages",
+                                          count=sent, cap=limit["messages_per_attempt"])
+            waited = (at - datetime.fromisoformat(last)).total_seconds() if last else None
+            if waited is not None and waited < limit["message_interval_seconds"]:
+                wait = int(limit["message_interval_seconds"] - waited)
+                raise AgentMessageRefused("message_interval_seconds", f"wait {wait} seconds before the next message",
+                                          retry_after=wait, cap=limit["message_interval_seconds"])
+        since = (at - timedelta(seconds=limit["repeat_window_seconds"])).isoformat(timespec="seconds")
+        if db.execute("SELECT 1 FROM agent_messages WHERE thread_id = ? AND from_role = ? AND from_piece = ?"
+                      " AND to_role = ? AND to_piece = ? AND text = ? AND created_at >= ? LIMIT 1",
+                      (thread_id, from_role, from_piece, to_role, to_piece, text, since)).fetchone():
+            raise AgentMessageRefused("repeat", "you sent this message to this address already",
+                                      cap=limit["repeat_window_seconds"])
+        # Ping-pong: the agents' messages between the two addresses, either way, since a piece last moved.
+        moved = db.execute("SELECT COALESCE(MAX(state_changed_at), '') FROM pieces WHERE thread_id = ?",
+                           (thread_id,)).fetchone()[0]
+        pair = db.execute("SELECT COUNT(*) FROM agent_messages WHERE thread_id = ? AND from_role != 'owner'"
+                          " AND created_at >= ? AND ((from_role = ? AND from_piece = ? AND to_role = ? AND to_piece = ?)"
+                          " OR (from_role = ? AND from_piece = ? AND to_role = ? AND to_piece = ?))",
+                          (thread_id, moved, from_role, from_piece, to_role, to_piece,
+                           to_role, to_piece, from_role, from_piece)).fetchone()[0]
+        if pair >= limit["pair_exchanges"]:
+            raise AgentMessageRefused("pair_exchanges", f"{pair} messages between {agent_address(from_role, from_piece)}"
+                                      f" and {agent_address(to_role, to_piece)} since a piece last changed state;"
+                                      " wait until one does", count=pair, cap=limit["pair_exchanges"])
+        return sent
+
+    @staticmethod
+    def _agent_message(row):
+        return {"id": row["id"], "from": agent_address(row["from_role"], row["from_piece"]),
+                "from_role": row["from_role"], "from_piece": row["from_piece"],
+                "to": agent_address(row["to_role"], row["to_piece"]), "text": row["text"],
+                "urgent": bool(row["urgent"]), "at": row["created_at"]}
+
+    def inbox(self, thread_id, to_role, to_piece, attempt_id, *, earlier=0):
+        """The messages for an address that no attempt has had yet, oldest first, for *attempt_id*,
+        which must hold that address: {"messages", "more", "earlier"}. At most INBOX_MESSAGES of them
+        and INBOX_BYTES of text (always the first); *more* says some were held back. *earlier* is up
+        to that many of the newest messages already delivered to the address's other attempts,
+        oldest first, so a rebuilt piece keeps its conversation. Reading marks nothing:
+        mark_agent_delivered does."""
+        with closing(self._connect()) as db:
+            if db.execute("SELECT 1 FROM attempts WHERE id = ? AND thread_id = ? AND role = ? AND piece_id = ?",
+                          (attempt_id, thread_id, to_role, to_piece)).fetchone() is None:
+                raise KeyError(attempt_id)
+            rows = db.execute("SELECT * FROM agent_messages WHERE thread_id = ? AND to_role = ? AND to_piece = ?"
+                              " AND delivered_attempt IS NULL ORDER BY id LIMIT ?",
+                              (thread_id, to_role, to_piece, INBOX_MESSAGES + 1)).fetchall()
+            old = db.execute("SELECT * FROM agent_messages WHERE thread_id = ? AND to_role = ? AND to_piece = ?"
+                             " AND delivered_attempt IS NOT NULL AND delivered_attempt != ? ORDER BY id DESC LIMIT ?",
+                             (thread_id, to_role, to_piece, attempt_id, earlier)).fetchall()
+        messages, size = [], 0
+        for row in rows[:INBOX_MESSAGES]:
+            size += len(row["text"].encode())
+            if messages and size > INBOX_BYTES:
+                break
+            messages.append(self._agent_message(row))
+        return {"messages": messages, "more": len(messages) < len(rows),
+                "earlier": [self._agent_message(row) for row in reversed(old)]}
+
+    def mark_agent_delivered(self, ids, attempt_id, how):
+        """Record that *attempt_id* had the messages *ids* (*how*: steered, prompt, inbox or
+        lead-state). Only messages to the attempt's own address that no attempt has had yet are
+        marked, so a second call changes nothing; returns the ids this call marked, in order."""
+        if how not in {"steered", "prompt", "inbox", "lead-state"}:
+            raise ValueError(f"unknown delivery: {how}")
+        ids = sorted({int(i) for i in ids})
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            attempt = db.execute("SELECT thread_id, role, piece_id FROM attempts WHERE id = ?",
+                                 (attempt_id,)).fetchone()
+            if attempt is None:
+                raise KeyError(attempt_id)
+            if not ids:
+                return []
+            where = (f"id IN ({','.join('?' * len(ids))}) AND thread_id = ? AND to_role = ? AND to_piece = ?"
+                     " AND delivered_attempt IS NULL")
+            args = (*ids, attempt["thread_id"], attempt["role"], attempt["piece_id"])
+            marked = [r["id"] for r in db.execute(f"SELECT id FROM agent_messages WHERE {where} ORDER BY id", args)]
+            db.execute(f"UPDATE agent_messages SET delivered_attempt = ?, delivered_at = ?, delivered_by = ?"
+                       f" WHERE {where}", (attempt_id, now(), how, *args))
+        return marked
+
+    def agent_messages(self, thread_id):
+        """Every agent message of the job, in the order stored, with its delivery."""
+        return self._rows("SELECT * FROM agent_messages WHERE thread_id = ? ORDER BY id", (thread_id,))
+
+    def set_team_token(self, attempt_id, token_hash):
+        """Keep the SHA-256 (hash_team_token) of a team worker's token; '' revokes it. A plain
+        token is refused, so it cannot be stored by mistake."""
+        if not isinstance(token_hash, str) or not (token_hash == "" or TOKEN_HASH.fullmatch(token_hash)):
+            raise ValueError("team_token_hash takes a SHA-256 hex digest or ''")
+        with closing(self._connect()) as db, db:
+            if db.execute("UPDATE attempts SET team_token_hash = ? WHERE id = ?",
+                          (token_hash, attempt_id)).rowcount != 1:
+                raise KeyError(attempt_id)
+
+    def attempt_for_team_token(self, token_hash):
+        """The attempt holding the token with *token_hash*, or None. Only while the attempt has not
+        finished, holds a team role, and its thread is a team job not yet finished (the Stop
+        fence's rule), so a token whose clear was missed still stops working."""
+        if not isinstance(token_hash, str) or not TOKEN_HASH.fullmatch(token_hash):
+            return None
+        marks, roles = ",".join("?" * len(TEAM_FINISHED)), ",".join("?" * len(AGENT_ROLES))
+        rows = self._rows(f"SELECT a.* FROM attempts a JOIN threads t ON t.id = a.thread_id"
+                          f" WHERE a.team_token_hash = ? AND a.finished_at IS NULL AND t.kind = 'team'"
+                          f" AND t.state NOT IN ({marks}) AND a.role IN ({roles})",
+                          (token_hash, *sorted(TEAM_FINISHED), *sorted(AGENT_ROLES)))
+        return rows[0] if len(rows) == 1 else None
 
     def add_events(self, thread_id, events, bead_seq=0, series=0, piece_id="", role=""):
         added = 0

@@ -29,7 +29,13 @@ TOKEN_PREFIX = "vap_"
 TEAM_LIMITS = {"pieces": 12, "lead_runs": 25, "invalid_batches": 2, "review_rounds": 2,
                "final_rounds": 2, "worker_budget": None, "final_review_budget": 800_000,
                "lead_timeout_seconds": 1800, "builder_timeout_seconds": 3600,
-               "piece_review_timeout_seconds": 900, "final_review_timeout_seconds": 900}
+               "piece_review_timeout_seconds": 900, "final_review_timeout_seconds": 900,
+               # Messages between a team job's agents (Store.add_agent_message): the longest text, a
+               # worker attempt's total and spacing, the job's total, the exchanges between two addresses
+               # without a piece changing state, urgent lead wakes between merges, and how long the same
+               # text to the same address counts as a repeat.
+               "message_chars": 4000, "messages_per_attempt": 12, "message_interval_seconds": 10,
+               "messages_per_job": 300, "pair_exchanges": 6, "agent_wakes": 4, "repeat_window_seconds": 600}
 TEAM_ALIASES = {"budget": "worker_budget"}  # the old name of a key, still accepted
 MAX_OPEN_JOBS = 10  # a client's default cap on jobs that are not done
 

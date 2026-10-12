@@ -7,6 +7,8 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -532,3 +534,290 @@ class TeamStoreTests(unittest.TestCase):
         with sqlite3.connect(path) as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
         self.assertTrue({"team_json", "repos_json", "checkpoints_json", "lead_runs", "stop_message_id"} <= columns)
+
+
+NO_PAIR_LIMIT = {"pair_exchanges": 99}
+
+
+class AgentMessageStoreTests(unittest.TestCase):
+    """Messages between the agents of one team job (spec 2026-10-12: Store, Limits, Auth and isolation)."""
+
+    def setUp(self):
+        # The limits compare stored times, so every write, the pieces' included, reads this clock.
+        self.clock = datetime(2026, 10, 12, 10, 0, 0, tzinfo=timezone.utc)
+        patcher = mock.patch.object(store_module, "now", side_effect=lambda: self.clock.isoformat(timespec="seconds"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.store = Store(Path(self.dir.name) / "m.db")
+        self.tid = self.store.create_team("o/r", "Add co-op", TEAM, ["o/r"])
+        piece = {"repo": "o/r", "title": "t", "description": "d", "acceptance": "a", "builder": "local",
+                 "depends_on": []}
+        self.store.add_pieces(self.tid, [dict(piece, id="p1"), dict(piece, id="p2"), dict(piece, id="p3")])
+        self.lead = self.store.new_attempt(self.tid, "main", "/w", "frontier", role="lead")
+        self.p1 = self.store.new_attempt(self.tid, "team/p1", "/w", "local", piece_id="p1", role="builder")
+        self.p2 = self.store.new_attempt(self.tid, "team/p2", "/w", "local", piece_id="p2", role="builder")
+
+    def tick(self, seconds=11):
+        self.clock += timedelta(seconds=seconds)
+
+    def send(self, attempt, to_role, to_piece, text, **options):
+        """Send 11 seconds after the last one, past the per-attempt spacing."""
+        self.tick()
+        return self.store.add_agent_message(self.tid, attempt, to_role, to_piece, text, **options)
+
+    def refused(self, limit, attempt, to_role, to_piece, text, **options):
+        with self.assertRaises(store_module.AgentMessageRefused) as caught:
+            self.send(attempt, to_role, to_piece, text, **options)
+        self.assertEqual(caught.exception.limit, limit)
+        return caught.exception
+
+    def agent_events(self):
+        return [e for e in self.store.events(self.tid) if e["event"]["type"] == "fleet.agent-message"]
+
+    def test_an_urgent_message_to_the_lead_stores_its_row_event_and_checkpoint_together(self):
+        self.store.take_checkpoints(self.tid)
+        version = self.store.thread(self.tid)["version"]
+        result = self.send(self.p2, "lead", "", "Is the port 8080?", urgent=True)
+        self.assertEqual(result, {"id": result["id"], "woke": True, "left": 11, "wakes_left": 3})
+        self.assertEqual(self.store.checkpoints(self.tid), ["agent-message:p2"])
+        self.assertGreater(self.store.thread(self.tid)["version"], version)
+        row, = self.store.agent_messages(self.tid)
+        self.assertEqual((row["from_role"], row["from_piece"], row["from_attempt"], row["to_role"], row["to_piece"],
+                          row["urgent"], row["delivered_attempt"]), ("builder", "p2", self.p2, "lead", "", 1, None))
+        event, = self.agent_events()
+        self.assertEqual((event["piece_id"], event["role"]), ("p2", "builder"))
+        self.assertEqual({k: event["event"][k] for k in ("from", "to", "text", "urgent", "message_id")},
+                         {"from": "p2", "to": "lead", "text": "Is the port 8080?", "urgent": True,
+                          "message_id": result["id"]})
+
+    def test_only_an_agents_urgent_message_to_the_lead_wakes_it(self):
+        self.store.take_checkpoints(self.tid)
+        self.assertFalse(self.send(self.p2, "lead", "", "fyi")["woke"])
+        self.assertFalse(self.send(self.p1, "builder", "p2", "use v2", urgent=True)["woke"])
+        self.assertFalse(self.send(self.lead, "builder", "p2", "stop", urgent=True)["woke"])
+        owner = self.send(0, "lead", "", "owner here", urgent=True)
+        self.assertEqual((owner["woke"], owner["left"]), (False, None))
+        self.send(0, "builder", "p1", "rename it", urgent=True)
+        self.assertEqual(self.store.checkpoints(self.tid), [])  # owner messages never wake the lead
+        owner_row = self.store.agent_messages(self.tid)[-1]
+        self.assertEqual((owner_row["from_role"], owner_row["from_attempt"]), ("owner", 0))
+        last = self.agent_events()[-1]
+        self.assertEqual((last["piece_id"], last["role"], last["event"]["from"], last["event"]["to"]),
+                         ("", "", "owner", "p1"))
+
+    def test_nothing_is_stored_once_the_job_is_stopping(self):
+        self.store.set_state(self.tid, "stopping", "owner stopped it")
+        before = len(self.store.events(self.tid))
+        with self.assertRaises(PermissionError):
+            self.send(self.p2, "lead", "", "hello", urgent=True)
+        self.assertEqual((self.store.agent_messages(self.tid), len(self.store.events(self.tid))), ([], before))
+        with self.assertRaises(KeyError):
+            self.store.add_agent_message("j-missing", 0, "builder", "p1", "hi")
+
+    def test_a_failure_after_the_insert_leaves_neither_row_nor_event(self):
+        with mock.patch.object(Store, "_append_checkpoint", side_effect=sqlite3.OperationalError("disk")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.send(self.p2, "lead", "", "hello", urgent=True)
+        self.assertEqual((self.store.agent_messages(self.tid), self.agent_events()), ([], []))
+
+    def test_a_sender_of_another_job_or_a_bad_address_is_refused(self):
+        other = self.store.create_team("o/r", "Other", TEAM, ["o/r"])
+        stranger = self.store.new_attempt(other, "b", "/w", "local", piece_id="p1", role="builder")
+        with self.assertRaises(KeyError):
+            self.send(stranger, "lead", "", "hi")
+        for to_role, to_piece in (("builder", ""), ("lead", "p1"), ("owner", ""), ("builders", "")):
+            with self.subTest(to=(to_role, to_piece)), self.assertRaises(ValueError):
+                self.send(self.p1, to_role, to_piece, "hi")
+        with self.assertRaises(ValueError):
+            self.send(self.p1, "lead", "", "   ")
+        self.store.update_piece(self.tid, "p3", state="merged")
+        self.store.update_piece(self.tid, "p2", state="cancelled")
+        for piece in ("p2", "p3", "p9"):
+            with self.subTest(piece=piece):
+                self.assertEqual(str(self.refused("address", self.lead, "builder", piece, "hi")), "no such address")
+        self.store.update_piece(self.tid, "p1", state="stuck")
+        self.send(self.lead, "builder", "p1", "kept for the next builder")
+        self.assertEqual(len(self.store.agent_messages(self.tid)), 1)
+
+    def test_message_size_and_the_per_attempt_count_and_spacing(self):
+        error = self.refused("message_chars", self.p1, "lead", "", "x" * 4001)
+        self.assertEqual((error.count, error.cap), (4001, 4000))
+        self.send(self.p1, "lead", "", "x" * 4000)
+        self.tick(3)
+        with self.assertRaises(store_module.AgentMessageRefused) as caught:
+            self.store.add_agent_message(self.tid, self.p1, "lead", "", "too soon")
+        self.assertEqual((caught.exception.limit, caught.exception.retry_after), ("message_interval_seconds", 7))
+        for n in range(2, 13):
+            self.send(self.p1, *(("builder", "p2") if n % 2 else ("lead", "")), f"m{n}", limits=NO_PAIR_LIMIT)
+        error = self.refused("messages_per_attempt", self.p1, "lead", "", "m13", limits=NO_PAIR_LIMIT)
+        self.assertEqual((error.count, error.cap), (12, 12))
+        # The count is the attempt's: p1's next builder may send again.
+        rebuilt = self.store.new_attempt(self.tid, "team/p1", "/w", "local", piece_id="p1", role="builder")
+        self.assertEqual(self.send(rebuilt, "lead", "", "m13", limits=NO_PAIR_LIMIT)["left"], 11)
+        for n in range(15):  # the lead is held to neither the count nor the spacing
+            self.tick(-10)
+            self.assertIsNone(self.send(self.lead, "builder", "p3", f"lead {n}", limits=NO_PAIR_LIMIT)["left"])
+
+    def test_the_job_total_counts_everyone_including_the_owner(self):
+        limits = {"messages_per_job": 3}
+        self.send(0, "builder", "p1", "owner 1", limits=limits)
+        self.send(self.lead, "builder", "p2", "lead 1", limits=limits)
+        self.send(self.p1, "lead", "", "p1 1", limits=limits)
+        for sender, to in ((0, ("builder", "p1")), (self.lead, ("builder", "p1")), (self.p2, ("lead", ""))):
+            with self.subTest(sender=sender):
+                error = self.refused("messages_per_job", sender, *to, "one more", limits=limits)
+                self.assertEqual((error.count, error.cap), (3, 3))
+
+    def test_concurrent_senders_cannot_both_take_the_last_place(self):
+        outcomes, start = [], threading.Barrier(8)
+
+        def send(n):
+            start.wait()
+            try:
+                self.store.add_agent_message(self.tid, 0, "builder", "p1", f"owner {n}", limits={"messages_per_job": 1})
+                outcomes.append("stored")
+            except store_module.AgentMessageRefused as error:
+                outcomes.append(error.limit)
+
+        workers = [threading.Thread(target=send, args=(n,)) for n in range(8)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        self.assertEqual(sorted(outcomes), ["messages_per_job"] * 7 + ["stored"])
+        self.assertEqual((len(self.store.agent_messages(self.tid)), len(self.agent_events())), (1, 1))
+
+    def test_the_same_text_to_the_same_address_is_a_repeat_for_ten_minutes(self):
+        self.send(self.p1, "lead", "", "blocked on p2")
+        self.refused("repeat", self.p1, "lead", "", "blocked on p2")
+        self.send(self.p1, "builder", "p2", "blocked on p2")  # another address
+        self.tick(600)
+        self.send(self.p1, "lead", "", "blocked on p2")
+        self.send(self.lead, "builder", "p1", "go ahead")
+        self.send(self.lead, "builder", "p2", "go ahead")  # a broadcast is one row per builder
+        self.send(0, "builder", "p1", "owner says hi")
+        self.send(0, "builder", "p1", "owner says hi")  # the owner is not held to it
+        self.assertEqual(len(self.store.agent_messages(self.tid)), 7)
+
+    def test_ping_pong_between_two_addresses_stops_until_a_piece_moves(self):
+        for n in range(3):
+            self.send(self.p1, "builder", "p2", f"p1 says {n}")
+            self.send(self.p2, "builder", "p1", f"p2 says {n}")
+        self.send(0, "builder", "p2", "the owner is outside the count")
+        error = self.refused("pair_exchanges", self.p2, "builder", "p1", "p2 says 3")
+        self.assertEqual((error.count, error.cap), (6, 6))
+        self.refused("pair_exchanges", self.p1, "builder", "p2", "p1 says 3")
+        self.send(self.p1, "lead", "", "another pair is fine")
+        self.tick()
+        self.store.update_piece(self.tid, "p3", state="building")
+        self.send(self.p1, "builder", "p2", "p1 says 3")
+
+    def test_urgent_wakes_have_a_budget_that_a_merge_resets(self):
+        results = [self.send(sender, "lead", "", f"help {n}", urgent=True)
+                   for n, sender in enumerate((self.p1, self.p2, self.p1, self.p2, self.p1))]
+        self.assertEqual([(r["woke"], r["wakes_left"]) for r in results],
+                         [(True, 3), (True, 2), (True, 1), (True, 0), (False, 0)])
+        self.assertEqual(self.store.checkpoints(self.tid).count("agent-message:p1"), 2)
+        self.assertEqual(len(self.store.agent_messages(self.tid)), 5)  # stored, even with no wake
+        self.tick()
+        self.store.update_piece(self.tid, "p3", state="merged")
+        self.assertEqual(self.send(self.p2, "lead", "", "help again", urgent=True)["wakes_left"], 3)
+
+    def test_the_inbox_is_oldest_first_and_capped_at_twenty(self):
+        reviewer = self.store.new_attempt(self.tid, "team/p2", "/w", "local", piece_id="p2", role="piece-review")
+        for n in range(22):
+            self.send(self.lead if n % 2 else 0, "builder", "p2", f"note {n}", limits=NO_PAIR_LIMIT)
+        self.send(self.lead, "builder", "p1", "for p1")
+        self.send(self.lead, "piece-review", "p2", "for the reviewer")
+        inbox = self.store.inbox(self.tid, "builder", "p2", self.p2)
+        self.assertEqual([m["text"] for m in inbox["messages"]], [f"note {n}" for n in range(20)])
+        self.assertEqual((inbox["more"], inbox["earlier"]), (True, []))
+        self.assertEqual([{k: m[k] for k in ("from", "to", "urgent")} for m in inbox["messages"][:2]],
+                         [{"from": "owner", "to": "p2", "urgent": False}, {"from": "lead", "to": "p2", "urgent": False}])
+        review = self.store.inbox(self.tid, "piece-review", "p2", reviewer)
+        self.assertEqual(([m["text"] for m in review["messages"]], review["more"]), (["for the reviewer"], False))
+        self.assertEqual(review["messages"][0]["to"], "reviewer:p2")
+        with self.assertRaises(KeyError):  # the attempt must hold the address it reads
+            self.store.inbox(self.tid, "builder", "p2", self.p1)
+
+    def test_the_inbox_holds_back_past_sixteen_kilobytes(self):
+        for n in range(5):
+            self.send(self.lead, "builder", "p2", f"{n}" + "é" * 1999)  # 3,999 bytes each
+        inbox = self.store.inbox(self.tid, "builder", "p2", self.p2)
+        self.assertEqual((len(inbox["messages"]), inbox["more"]), (4, True))
+
+    def test_delivery_is_marked_once_and_only_for_the_attempts_own_address(self):
+        ids = [self.send(self.lead, "builder", "p2", f"note {n}")["id"] for n in range(3)]
+        to_p1 = self.send(self.lead, "builder", "p1", "for p1")["id"]
+        self.assertEqual(self.store.mark_agent_delivered([*ids[:2], to_p1], self.p2, "inbox"), ids[:2])
+        self.assertEqual(self.store.mark_agent_delivered(ids[:2], self.p2, "inbox"), [])
+        rebuilt = self.store.new_attempt(self.tid, "team/p2", "/w", "local", piece_id="p2", role="builder")
+        self.assertEqual(self.store.mark_agent_delivered(ids, rebuilt, "prompt"), ids[2:])
+        rows = {r["id"]: r for r in self.store.agent_messages(self.tid)}
+        self.assertEqual([(rows[i]["delivered_attempt"], rows[i]["delivered_by"]) for i in ids],
+                         [(self.p2, "inbox"), (self.p2, "inbox"), (rebuilt, "prompt")])
+        self.assertIsNone(rows[to_p1]["delivered_attempt"])
+        self.assertEqual(self.store.mark_agent_delivered([], rebuilt, "inbox"), [])
+        with self.assertRaises(ValueError):
+            self.store.mark_agent_delivered(ids, rebuilt, "carrier-pigeon")
+        # A later attempt reads only what no attempt has had, plus the earlier ones on request.
+        newer = self.store.new_attempt(self.tid, "team/p2", "/w", "local", piece_id="p2", role="builder")
+        inbox = self.store.inbox(self.tid, "builder", "p2", newer, earlier=2)
+        self.assertEqual(([m["text"] for m in inbox["messages"]], [m["text"] for m in inbox["earlier"]]),
+                         ([], ["note 1", "note 2"]))
+        self.assertEqual([m["text"] for m in self.store.inbox(self.tid, "builder", "p2", rebuilt, earlier=5)["earlier"]],
+                         ["note 0", "note 1"])
+
+    def test_a_team_token_is_kept_as_its_hash_and_works_only_while_the_attempt_and_job_are_open(self):
+        token = "t" * 43
+        digest = store_module.hash_team_token(token)
+        with self.assertRaises(ValueError):
+            self.store.set_team_token(self.p1, token)  # never the token itself
+        with self.assertRaises(KeyError):
+            self.store.set_team_token(999, digest)
+        self.store.set_team_token(self.p1, digest)
+        self.assertEqual(self.store.attempt(self.p1)["team_token_hash"], digest)
+        self.assertEqual(self.store.attempt_for_team_token(digest)["id"], self.p1)
+        for bad in ("", token, None, digest.upper()):
+            self.assertIsNone(self.store.attempt_for_team_token(bad))
+        self.store.update_attempt(self.p1, finished_at="2026-10-12T10:00:00+00:00")
+        self.assertIsNone(self.store.attempt_for_team_token(digest))  # a missed clear cannot keep it working
+        self.store.set_team_token(self.p2, digest)
+        self.assertEqual(self.store.attempt_for_team_token(digest)["id"], self.p2)
+        self.store.set_team_token(self.p2, "")
+        self.assertIsNone(self.store.attempt_for_team_token(digest))
+        self.store.set_team_token(self.p2, digest)
+        for state in ("stopping", "stopped", "merged", "failed"):
+            with self.subTest(state=state):
+                self.store.set_state(self.tid, state)
+                self.assertIsNone(self.store.attempt_for_team_token(digest))
+        self.store.set_state(self.tid, "running")
+        self.assertEqual(self.store.attempt_for_team_token(digest)["id"], self.p2)
+        direct = self.store.create_direct("local", "o/r", "x")
+        other = self.store.new_attempt(direct, "b", "/w", "local", role="builder", piece_id="p2")
+        self.store.set_team_token(self.p2, "")
+        self.store.set_team_token(other, digest)
+        self.assertIsNone(self.store.attempt_for_team_token(digest))  # not a team job
+
+    def test_an_old_database_gains_the_agent_messages_table_and_token_column(self):
+        path = Path(self.dir.name) / "old-team.db"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript(SCHEMA_WITHOUT_BEADS)
+            db.execute("INSERT INTO threads (id, kind, repo, state, created_at, updated_at, version)"
+                       " VALUES ('j-old', 'team', 'o/r', 'running', 't', 't', 1)")
+            db.execute("INSERT INTO attempts (thread_id, branch, workspace, provider, created_at)"
+                       " VALUES ('j-old', 'b', '/w', 'local', 't')")
+        Store(path)
+        store = Store(path)  # opening it again changes nothing
+        with closing(sqlite3.connect(path)) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(agent_messages)")}
+            indexes = {row[1] for row in db.execute("PRAGMA index_list(agent_messages)")}
+        self.assertTrue({"from_role", "from_attempt", "to_piece", "delivered_by"} <= columns)
+        self.assertIn("agent_messages_to", indexes)
+        old = store.attempts("j-old")[0]
+        self.assertEqual(old["team_token_hash"], "")
+        store.set_team_token(old["id"], store_module.hash_team_token("x"))
+        store.add_agent_message("j-old", 0, "lead", "", "migrated")
+        self.assertEqual([m["text"] for m in store.agent_messages("j-old")], ["migrated"])
