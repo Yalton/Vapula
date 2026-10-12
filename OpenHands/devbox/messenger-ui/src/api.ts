@@ -14,6 +14,8 @@ export type Thread = {
   /** The job API client that submitted this thread; null for the owner's own. */
   api_client?: string | null;
   messages?: OwnerMessage[]; live_usage?: LiveUsage | null;
+  /** While a worker is busy on the thread: its liveness for the working indicator; null otherwise. */
+  activity?: Activity | null;
   /** The model the current attempt launched with; "" before the first launch. */
   model?: string;
   /** How far the current attempt's publishing got: "launched" (checking), "committed", "pushed", "pr"; "" before a launch. */
@@ -48,12 +50,15 @@ export type StandingTeam = { id: string; team: Team; context_count: number };
 export type EventRole = "" | "lead" | "builder" | "piece-review" | "final-review";
 /** The running worker's broker grant so far (frontier workers only). */
 export type LiveUsage = { provider: string | null; input_tokens: number; output_tokens: number; requests: number; denied: number; budget: number; active: number };
+/** The newest worker event's time (null before the first) and the tool still running, if any. */
+export type Activity = { last_event_at: string | null; tool: string | null };
 export type Bead = { seq: number; title: string; state: string; note: string };
 export type BeadPlan = { series: number; beads: Bead[] };
 export type OwnerMessage = { text: string; created_at: string; delivered: boolean };
 /** piece_id and role tag a team job's events; both are "" elsewhere. */
 export type CachedEvent = { seq: number; series: number; bead_seq: number; piece_id: string; role: EventRole; origin?: "owner" | "controller"; event: { id: string; kind?: string; [k: string]: unknown } };
-export type Alert = { text: string; time: string; repo: string | null; issue: number | null; thread: string | null; contact: string | null };
+/** time is when the alert was last seen; a repeat raises count and keeps first. */
+export type Alert = { text: string; time: string; first: string; count: number; repo: string | null; issue: number | null; thread: string | null; contact: string | null };
 export type MessageResult = { ok: true; result: "delivered" | "queued" };
 
 /** The two local engines: the llama.cpp server and the small model behind Headroom. */
@@ -108,8 +113,9 @@ export const api = {
   login: (password: string) => call<{ ok: true }>("/login", { method: "POST", body: JSON.stringify({ password }) }),
   contacts: () => call<Contact[]>("/api/contacts"),
   alerts: () => call<Alert[]>("/api/alerts"),
-  dismissAlert: (alert: Pick<Alert, "text" | "time">) =>
-    call<{ ok: true }>("/api/alerts/dismiss", { method: "POST", body: JSON.stringify({ text: alert.text, time: alert.time }) }),
+  // The first-seen time, unlike the last-seen one, does not move when the alert repeats.
+  dismissAlert: (alert: Pick<Alert, "text" | "first">) =>
+    call<{ ok: true }>("/api/alerts/dismiss", { method: "POST", body: JSON.stringify({ text: alert.text, time: alert.first }) }),
   dismissAllAlerts: () => call<{ ok: true }>("/api/alerts/dismiss", { method: "POST", body: JSON.stringify({ all: true }) }),
   threads: (contact: string) => call<Thread[]>(`/api/contacts/${contact}/threads`),
   thread: (id: string) => call<Thread>(`/api/threads/${id}`),

@@ -849,7 +849,7 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
                     workspace, CONFLICT_PROMPT.format(repo=repo, work=work_label(metadata), pr=pr["number"],
                 head=head, base=base, conflict_paths=conflict_paths,
                 verify_command=settings["verify_command"]),
-                    resolved, settings, on_worker=names.append, on_launch=preparing,
+                    resolved, settings, on_worker=names.append, on_launch=preparing, gitea_token=token,
                     view={"repo": repo, "issue": issue, "title": metadata.get("issue_title", ""),
                           "bead": bead["id"], "source_bead": source_bead_id(metadata), "attempt": "merge-conflict"})
             except Exception as exc:  # noqa: BLE001 - preparing phase fences ambiguous launch
@@ -1234,15 +1234,18 @@ TERMINAL_STATUSES = {"FINISHED", "STOPPED", "PAUSED", "ERROR", "FAILED"}
 ISOLATED_WORKDIR = "/workspace"
 
 
-def record_view(worker, tier, broker_token, view):
-    """Record a launched worker in the view registry Fleet Messenger reads;
-    never fails a launch."""
+def record_view(worker, tier, broker_token, view, prompt="", prompt_at=None, gitea_token=""):
+    """Record a launched worker, and the prompt it was started on, in the view
+    registry Fleet Messenger reads; never fails a launch. *gitea_token* is only
+    redacted from the prompt, never recorded."""
     if view is not None:
         try:
             # Each local tier keeps its own name, so Messenger shows Pip's tickets under Pip.
             public_tier = ("frontier" if tier in usage.PROVIDERS
                            else tier if tier in usage.LOCAL_TIERS else "local")
-            view_registry.record(worker, tier=public_tier, broker_token=broker_token, **view)
+            started = {"prompt": prompt, "prompt_at": prompt_at} if prompt else {}
+            view_registry.record(worker, tier=public_tier, broker_token=broker_token,
+                                 gitea_token=gitea_token, **started, **view)
         except Exception as exc:  # noqa: BLE001 - visibility must not block a scan
             print(f"  fleet view: could not record {worker.container} ({exc})", file=sys.stderr)
     return worker
@@ -1303,7 +1306,8 @@ def tiers_without_agent():
             if FLEET_SETTINGS.ticket_agent(provider) is None]
 
 
-def start_isolated(workdir, prompt, tier, settings, on_launch=None, on_worker=None, view=None):
+def start_isolated(workdir, prompt, tier, settings, on_launch=None, on_worker=None, view=None,
+                   gitea_token=""):
     """Launch one worker, minting a broker grant first for subscription tiers.
 
     No grant, no launch: a broker that is down or logged out fails the frontier
@@ -1317,13 +1321,17 @@ def start_isolated(workdir, prompt, tier, settings, on_launch=None, on_worker=No
     *on_launch*, local tiers included, so a crash after `docker run` still
     leaves the container (and any grant it holds) on record for recovery to
     stop and revoke.
+
+    *gitea_token* is the scan's Gitea token, redacted from the recorded prompt.
     """
     name = isolation.new_worker_name()
     engine = ticket_engine(tier)
     extra = {"engine": engine} if engine is not None else {}
+    # Taken before the launch, so the prompt sorts ahead of the worker's first event.
+    prompt_at = view_registry.now()
     worker, token = launch.start(workdir, prompt, tier, settings=settings,
                                  name=name, on_worker=on_worker, on_launch=on_launch, **extra)
-    return record_view(worker, tier, token, view)
+    return record_view(worker, tier, token, view, prompt, prompt_at, gitea_token)
 
 
 def one_line(exc, token):
@@ -3135,7 +3143,7 @@ Report the result. The controller will verify and publish the existing candidate
 
     try:
         worker = start_isolated(workspace, prompt, tier, settings, on_launch=preparing,
-                                on_worker=names.append,
+                                on_worker=names.append, gitea_token=token,
                                 view={"repo": metadata["repo"], "issue": metadata.get("issue"),
                                       "title": metadata.get("issue_title", ""),
                                       "bead": bead["id"], "source_bead": source_bead_id(metadata), "attempt": "repair"})
@@ -3296,7 +3304,7 @@ def spawn_ci_fix(repo, pr, status, bot, token, dry_run, *, tier="local", attempt
     )
     settings = project_settings(repo, token)
     return (start_isolated(workdir, prompt, resolved_tier, settings,
-                           on_launch=on_launch, on_worker=on_worker, view=view),
+                           on_launch=on_launch, on_worker=on_worker, view=view, gitea_token=token),
             workdir, starting_sha)
 
 
@@ -3401,7 +3409,7 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
         # Direct polling has no blind-run bootstrap.
         pass
     return (start_isolated(workdir, prompt, resolved_tier, settings, on_worker=on_worker,
-                           view=view),
+                           view=view, gitea_token=token),
             workdir, starting_sha)
 
 

@@ -113,6 +113,22 @@ class BuildTests(Planned):
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "reviewing")
         self.assertEqual(len(self.eng.team._attempts(self.thread(), "builder", "p1")), 2)
 
+    def test_a_build_waits_for_its_background_verify_without_relaunching(self):
+        self.plan(piece("p1"))
+        attempt = self.live("builder", "p1")
+        self.gated[attempt["id"]] = engine.Gate(None, None, engine.VERIFYING, False, True)
+        self.finish("builder", "p1")
+        for _ in range(2):
+            self.tick()
+            p = self.store.piece(self.job, "p1")
+            self.assertEqual((p["state"], p["note"], p["commit_sha"]), ("building", engine.VERIFYING, ""))
+        self.assertEqual(len(self.eng.team._attempts(self.thread(), "builder", "p1")), 1)
+        del self.gated[attempt["id"]]  # the verify passed
+        self.tick()
+        p = self.store.piece(self.job, "p1")
+        self.assertEqual((p["state"], p["note"]), ("reviewing", ""))
+        self.assertTrue(p["commit_sha"].startswith("commit-"))
+
     def test_a_failed_build_retries_once_then_sticks_and_wakes_the_lead(self):
         self.plan(piece("p1"))
         for _ in range(2):

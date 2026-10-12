@@ -352,6 +352,29 @@ view_registry.record_alert("Could not publish yalt/agent-integration-lab#7: seed
                            at="2026-10-01T09:40:00+00:00")
 view_registry.record_alert("Watchdog could not publish to Gitea (seeded-alert)", at="2026-10-01T09:45:00+00:00")
 
+# Two finished scanner workers in the registry, mirrored the way the messenger does, each
+# with the prompt it was started on: a long one (folded) and a short one (shown whole).
+from fleet import isolation  # noqa: E402
+from messenger import tickets  # noqa: E402
+
+view_registry.path().unlink(missing_ok=True)
+LONG_PROMPT = ("You are working on issue #9 in yalt/agent-integration-lab: Add Public Holidays capability\n"
+               + "".join(f"{n}. seeded fleet instruction {n}\n" for n in range(1, 25))
+               + "Report with seeded-worker-key when done.\nprompt-final-line")
+for container, issue, title, prompt in (
+        ("fleet-worker-prompted", 9, "Add Public Holidays capability", LONG_PROMPT),
+        ("fleet-worker-short", 10, "Short prompt ticket", "Fix the typo in README.md, then run the tests.")):
+    view_registry.record(isolation.Worker(container, "http://127.0.0.1:1", "seeded-worker-key", "c",
+                                          isolation.OPENCODE),
+                         tier="local", broker_token="", repo="yalt/agent-integration-lab", issue=issue,
+                         title=title, bead=f"seeded-{issue}", attempt="normal", prompt=prompt,
+                         prompt_at="2026-10-01T08:00:00+00:00")
+    view_registry.stopped(container)
+tickets.sync(store)
+store.add_events("t-fleet-worker-prompted", [{
+    "id": "prompted-token", "timestamp": "2026-10-01T08:00:02+00:00", "source": "agent", "type": "token",
+    "messageId": "turn-1", "partId": "p1", "content": "I'll start by exploring the workspace."}])
+
 # Stand-in docker: only the seeded bead worker exists, and it is running; every other
 # command succeeds with no output, so the test never touches the host's Docker.
 fake_docker = root / "docker"

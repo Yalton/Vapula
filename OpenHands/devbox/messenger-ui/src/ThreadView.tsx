@@ -1,15 +1,15 @@
-import { FormEvent, ReactNode, useEffect, useMemo, useState } from "react";
+import { FormEvent, ReactNode, useEffect, useId, useMemo, useState } from "react";
 import { EventMessage, shouldRenderEvent } from "#/components/conversation-events/chat";
-import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, ExternalLink, Gauge, LoaderCircle, RotateCcw, Square, Trash2 } from "lucide-react";
+import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, CircleAlert, ExternalLink, Gauge, LoaderCircle, RotateCcw, Square, Trash2 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { api, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, stream, Thread } from "./api";
+import { Activity, api, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, stream, Thread } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 import { PieceGraph } from "./PieceGraph";
 import { ImagePreview } from "#/components/features/images/image-preview";
 import { ChangeTeam, stateLabel } from "./TeamJobs";
 import { type Actor, contactFor, eventActor, latestSnapshots, nestChildren, toolSummary } from "./timeline";
-import { clockTime, duration, fullTime, when } from "./time";
+import { clockTime, duration, fullTime, shortDuration, when } from "./time";
 
 
 type Entry =
@@ -24,6 +24,8 @@ const benignFallback = /^Warning: Falling back from WebSockets to HTTPS transpor
 const openCodeTypes = new Set(["token", "tool_call", "step_start", "step_finish", "error", "compaction", "execution_complete"]);
 /** A team lead's message to the owner (SAY_TYPE in messenger/team_engine.py). */
 const SAY = "fleet.say";
+/** The prompt a worker was started on, once per attempt (PROMPT_TYPE in messenger/worker_events.py). */
+const PROMPT = "fleet.prompt";
 
 /** Keep the stored event intact; omit a known broker transport notice from the UI. */
 function displayEvent(event: CachedEvent["event"]): CachedEvent["event"] {
@@ -42,9 +44,12 @@ function timeline(visible: CachedEvent[], messages: OwnerMessage[], thread: Thre
   messages.forEach((message, key) => entries.push({ kind: "message", at: when(message.created_at), message, key }));
   // Stable: anything without a usable time keeps its place relative to its own kind.
   let previousSection: string | undefined;
+  // At the same time, an attempt's prompt comes before what the worker did with it.
+  const rank = (entry: Entry) => entry.kind === "event" && entry.event.type === PROMPT ? 0 : 1;
   return entries
     .map((entry, order) => ({ entry, order }))
-    .sort((a, b) => (Number.isNaN(a.entry.at) || Number.isNaN(b.entry.at) ? a.order - b.order : a.entry.at - b.entry.at || a.order - b.order))
+    .sort((a, b) => (Number.isNaN(a.entry.at) || Number.isNaN(b.entry.at) ? a.order - b.order
+      : a.entry.at - b.entry.at || rank(a.entry) - rank(b.entry) || a.order - b.order))
     .map(({ entry }) => {
       if (entry.kind !== "event") return entry;
       const section = `${entry.series}:${entry.bead_seq}`;
@@ -80,7 +85,7 @@ function agentText(event: CachedEvent["event"]): string {
 }
 
 function isConversationEvent(event: CachedEvent["event"]) {
-  return event.type === "fleet.screenshot" || event.kind === "MessageEvent" || event.kind === "StreamingDeltaEvent" || Boolean(agentText(event));
+  return event.type === "fleet.screenshot" || event.type === PROMPT || event.kind === "MessageEvent" || event.kind === "StreamingDeltaEvent" || Boolean(agentText(event));
 }
 
 function screenshotId(event: CachedEvent["event"]): number | null {
@@ -184,7 +189,58 @@ function ActivityBlock({ events, all, visibleLength, subagents, actor }: { event
   </details>;
 }
 
+/** The prompt the worker was started on: its attempt's first message, folded when long. */
+function KickoffPrompt({ text, at }: { text: string; at: number }) {
+  const long = text.length > PROMPT_FOLD_CHARS || text.split("\n").length > PROMPT_FOLD_LINES;
+  const [open, setOpen] = useState(!long);
+  const id = useId();
+  return <section data-testid="kickoff-prompt" aria-label="Prompt sent to the agent"
+    className="rounded-2xl border border-white/10 bg-(--surface-card) px-4 py-3">
+    <div className="mb-2 flex items-baseline gap-2 text-xs">
+      <span className="rounded-md bg-violet-400/15 px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-[.12em] text-violet-200">Prompt</span>
+      <span className="text-slate-400">sent to the agent when it started</span>
+      <Stamp at={at} className="ml-auto text-[11px] text-slate-500" />
+    </div>
+    <div id={id} data-testid="kickoff-prompt-text" className={`whitespace-pre-wrap break-words font-mono text-xs leading-5 text-slate-200 ${open ? "" : "prompt-folded max-h-28 overflow-hidden"}`}>{text}</div>
+    {long && <button type="button" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}
+      className="mt-2 inline-flex items-center gap-1 rounded-md text-xs text-violet-200 hover:text-white">
+      <ChevronDown size={14} aria-hidden="true" className={`transition ${open ? "rotate-180" : ""}`} />{open ? "Show less" : "Show the whole prompt"}</button>}
+  </section>;
+}
+
+const PROMPT_FOLD_CHARS = 600, PROMPT_FOLD_LINES = 8;
+/** Past this long without a worker event, the indicator stops spinning and says so. */
+const STALE_MS = 5 * 60_000;
+const ACTIVITY_TICK_MS = 15_000;
+
+/** The bottom-of-chat sign that the agent is working, from the newest worker event and the tool still running. */
+function WorkingIndicator({ activity, fallback }: { activity: Activity; fallback: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), ACTIVITY_TICK_MS);
+    return () => clearInterval(t);
+  }, []);
+  // Before the first event, the thread's own last change stands in.
+  const last = when(activity.last_event_at);
+  const at = Number.isNaN(last) ? fallback : last;
+  const idle = Math.max(0, now - at);
+  const known = !Number.isNaN(at);
+  const stale = known && idle >= STALE_MS;
+  const doing = activity.tool ? `Running ${activity.tool}` : "Working";
+  return <div data-testid="working-indicator" data-stale={stale ? "true" : "false"} role="status" aria-live="polite"
+    className={`flex items-center gap-2.5 rounded-xl border px-4 py-2.5 text-sm ${stale ? "border-amber-300/20 bg-amber-300/7 text-amber-100" : "border-violet-300/15 bg-violet-300/7 text-violet-100"}`}>
+    {stale ? <CircleAlert size={16} aria-hidden="true" className="shrink-0 text-amber-300" />
+      : <LoaderCircle size={16} aria-hidden="true" className="shrink-0 animate-spin text-violet-300 motion-reduce:animate-none" />}
+    <span className="min-w-0 break-words">{stale
+      ? <>No activity for {shortDuration(idle)}{activity.tool ? ` · last tool ${activity.tool}` : ""}</>
+      : <>{doing}{known ? ` · last activity ${idle < 60_000 ? "just now" : `${shortDuration(idle)} ago`}` : ""}</>}</span>
+    {known && <span className="ml-auto shrink-0 text-xs text-slate-500" title={fullTime(at)}>{clockTime(at)}</span>}
+  </div>;
+}
+
 const LIVE_STATES = ["starting", "planning", "running"];
+/** States with a worker busy on the thread, team states included (ACTIVE_STATES in messenger/server.py). */
+const ACTIVE_STATES = [...LIVE_STATES, "leading", "final-review"];
 const USAGE_POLL_MS = 10000;
 const count = new Intl.NumberFormat();
 const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
@@ -285,7 +341,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
       if (piece !== null && piece_id !== piece) return false;
       // The owner's message already has its own bubble; its echo would show it twice.
       if (origin === "owner" && isUserMessage(event)) return false;
-      return event.kind === "AgentErrorEvent" || event.type === SAY || event.type === "fleet.screenshot" || openCodeTypes.has(String(event.type ?? "")) || shouldRenderEvent(event as never);
+      return event.kind === "AgentErrorEvent" || event.type === SAY || event.type === PROMPT || event.type === "fleet.screenshot" || openCodeTypes.has(String(event.type ?? "")) || shouldRenderEvent(event as never);
     });
   }, [shown, piece]);
   // The owner's messages belong to no piece.
@@ -503,7 +559,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
               <div className="whitespace-pre-wrap">{entry.message.text}</div>
               <div className="mt-1 text-right text-[11px] text-slate-400"><Stamp at={entry.at} />
                 {!entry.message.delivered && <span className="ml-2 rounded bg-amber-400/15 px-1.5 py-0.5 text-amber-200">queued</span>}</div>
-            </div> : entry.kind === "activity" ? <ActivityBlock events={entry.events} all={all} visibleLength={visible.length} subagents={subagents} actor={entry.actor} /> : entry.kind === "event" && isUserMessage(entry.event) && entry.origin === "controller" ?
+            </div> : entry.kind === "event" && entry.event.type === PROMPT ? <KickoffPrompt text={contentText(entry.event.text)} at={entry.at} />
+            : entry.kind === "activity" ? <ActivityBlock events={entry.events} all={all} visibleLength={visible.length} subagents={subagents} actor={entry.actor} /> : entry.kind === "event" && isUserMessage(entry.event) && entry.origin === "controller" ?
               <details data-testid="controller-prompt" className="group rounded-xl border border-white/8 bg-white/[.025] text-xs text-slate-400">
                 <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5"><ChevronDown size={15} className="transition group-open:rotate-180" />Instructions sent to agent</summary>
                 <div className="border-t border-white/8 px-4 py-3 text-sm text-slate-300"><EventMessage event={entry.event as never} messages={all as never} isLastMessage={entry.index === visible.length - 1} isInLast10Actions={entry.index >= visible.length - 10} /></div>
@@ -523,6 +580,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
               </div></div>}
           </div>;
         })}
+        {thread.activity && ACTIVE_STATES.includes(thread.state) && <WorkingIndicator activity={thread.activity} fallback={when(thread.updated_at)} />}
         {thread.state === "publishing" && <PublishingStatus thread={thread} />}
         {thread.state === "merged" && thread.repo_created && thread.repo && <CreatedRepo thread={thread} />}
         </div>

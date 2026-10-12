@@ -72,12 +72,12 @@ def main():
                          bd_bin=os.environ.get("BD_BIN", "bd"))
     eng = engine.Engine(store, cfg, client, capacity.Capacity(threshold=cfg.usage_threshold),
                         workspace_root=Path(os.environ["FLEET_WORKSPACE_ROOT"]), token=token, wake=wake,
-                        mirror=mirror, beads=True, opencode_runtime=opencode_runtime)
+                        mirror=mirror, beads=True, opencode_runtime=opencode_runtime, background_verify=True)
     eng.recover()
     eng.reap_orphans()
 
     def poll():
-        live = tickets.sync(store)
+        live = tickets.sync(store, token)
         series_by_thread = {}
         for thread in store.open_direct():
             attempt = store.current_attempt(thread["id"])

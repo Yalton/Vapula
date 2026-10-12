@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -269,6 +270,33 @@ class LaunchTests(unittest.TestCase):
             _, start = self.launch(tid)
         start.assert_called_once()
         self.assertEqual(self.store.thread(tid)["state"], "running")
+
+    def test_the_launch_prompt_is_recorded_once_as_the_attempts_first_event(self):
+        eng = engine.Engine(self.store, CFG, self.git, self.cap,
+                            workspace_root=Path(self.dir.name), token="gitea-token-123")
+        tid = self.store.create_direct("local", "o/r", "add a --verbose flag")
+        worker = Worker("fleet-direct-0123456789abcdef", "http://e", "k", "conv")
+        with patch("fleet.recovery.prepare", return_value=(Path("/w"), "sha0")), \
+             patch("fleet.isolation.new_direct_name", return_value=worker.container), \
+             patch("messenger.engine.direct_prompt", return_value="Do it; token gitea-token-123"), \
+             patch("fleet.launch.start", return_value=(worker, "")) as start:
+            eng.step(self.store.thread(tid))
+        attempt = self.store.current_attempt(tid)
+        [item] = self.store.events(tid)
+        self.assertEqual(item["event"]["id"], f"prompt-{attempt['id']}")
+        self.assertEqual(item["event"]["type"], "fleet.prompt")
+        self.assertTrue(start.call_args.args[1].startswith("Do it; token gitea-token-123"))
+        self.assertTrue(item["event"]["text"].startswith("Do it; token [redacted]"))
+        self.assertNotIn("gitea-token-123", json.dumps(item))
+
+    def test_a_failed_launch_records_no_prompt(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        with patch("fleet.recovery.prepare", return_value=(Path("/w"), "sha0")), \
+             patch("fleet.isolation.new_direct_name", return_value="fleet-direct-0123456789abcdef"), \
+             patch("fleet.launch.start", side_effect=RuntimeError("docker run failed")), \
+             patch("fleet.launch.stop_and_revoke"):
+            self.eng.step(self.store.thread(tid))
+        self.assertEqual(self.store.events(tid), [])
 
     def test_pending_messages_go_into_the_first_prompt(self):
         tid = self.store.create_direct("local", "o/r", "x")

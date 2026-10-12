@@ -38,6 +38,8 @@ MAX_BODY = 65536
 KEEPALIVE_SECONDS = 5
 JOB_LIMIT_RETRY_SECONDS = 60  # a job takes minutes; sooner would only be refused again
 LIVE_STATES = {"starting", "planning", "running"}
+# States in which some worker is busy on the thread, team states included.
+ACTIVE_STATES = LIVE_STATES | {"leading", "final-review"}
 TICKET_REF = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
 CONFLICT = "settings changed elsewhere; reload and reapply"
 PIECE_KEYS = ("id", "repo", "title", "description", "acceptance", "builder", "depends_on", "state", "note",
@@ -717,6 +719,8 @@ class App:
         repo = row.get("repo") or ""
         data["repo_url"] = f"{self.gitea_url.rstrip('/')}/{repo}" if repo and self.gitea_url else None
         data["live_usage"] = self._live_usage(row)
+        # The working indicator's liveness: only while a worker is busy on the thread.
+        data["activity"] = self.store.activity(row["id"]) if row.get("state") in ACTIVE_STATES else None
         if row.get("kind") == "team":
             epics = self.store.epics(row["id"])
             builder_agents = self.store.builder_agents(row["id"])

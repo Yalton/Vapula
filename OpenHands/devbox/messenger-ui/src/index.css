@@ -123,6 +123,8 @@ summary::-webkit-details-marker { display: none; }
 }
 
 .planning-progress { animation: planning-sweep 1.6s ease-in-out infinite; }
+/* A long kickoff prompt, folded: its first lines fade out above the "Show the whole prompt" button. */
+.prompt-folded { mask-image: linear-gradient(to bottom, black 55%, transparent); }
 
 @media (prefers-reduced-motion: reduce) {
   .planning-progress { animation: none; width: 100%; }

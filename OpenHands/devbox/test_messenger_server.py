@@ -524,6 +524,7 @@ class AlertTests(unittest.TestCase):
         self.assertEqual([a["time"] for a in body],
                          ["2026-10-01T10:10:00+00:00", "2026-10-01T10:05:00+00:00", "2026-10-01T10:00:00+00:00"])
         self.assertEqual(body[0], {"text": "Watchdog could not publish to Gitea", "time": "2026-10-01T10:10:00+00:00",
+                                   "first": "2026-10-01T10:10:00+00:00", "count": 1,
                                    "repo": None, "issue": None, "thread": None, "contact": None})
         self.assertEqual((body[1]["repo"], body[1]["issue"], body[1]["thread"]), ("o/other", 3, None))
         self.assertEqual((body[2]["repo"], body[2]["issue"], body[2]["thread"], body[2]["contact"]),
@@ -540,6 +541,37 @@ class AlertTests(unittest.TestCase):
                                    {"text": "second", "time": "2026-10-01T10:01:00+00:00"})[0], 404)
         self.assertEqual(self.json("POST", "/api/alerts/dismiss", {"all": True})[0], 200)
         self.assertEqual(self.json("GET", "/api/alerts"), (200, []))
+
+    def test_repeated_alert_is_one_entry_with_a_count_and_last_seen_time(self):
+        view_registry.record_alert("Watchdog could not publish to Gitea (URLError)", at="2026-10-09T12:18:00+00:00")
+        view_registry.record_alert("Could not publish o/r#12: push rejected", at="2026-10-09T12:20:00+00:00")
+        view_registry.record_alert("Watchdog could not publish to Gitea (URLError)", at="2026-10-09T12:24:00+00:00")
+        view_registry.record_alert("Watchdog could not publish to Gitea (URLError)", at="2026-10-09T12:29:00+00:00")
+        body = self.json("GET", "/api/alerts")[1]
+        self.assertEqual([(a["text"], a["time"], a["first"], a["count"]) for a in body], [
+            ("Watchdog could not publish to Gitea (URLError)", "2026-10-09T12:29:00+00:00",
+             "2026-10-09T12:18:00+00:00", 3),
+            ("Could not publish o/r#12: push rejected", "2026-10-09T12:20:00+00:00",
+             "2026-10-09T12:20:00+00:00", 1),
+        ])
+        # The UI dismisses by first-seen time, which a later repeat does not move.
+        status, _ = self.json("POST", "/api/alerts/dismiss",
+                              {"text": "Watchdog could not publish to Gitea (URLError)", "time": "2026-10-09T12:18:00+00:00"})
+        self.assertEqual(status, 200)
+        self.assertEqual([a["text"] for a in self.json("GET", "/api/alerts")[1]],
+                         ["Could not publish o/r#12: push rejected"])
+
+    def test_alert_written_before_counts_reads_as_seen_once(self):
+        view_registry.alert_path().parent.mkdir(parents=True, exist_ok=True)
+        view_registry.alert_path().write_text(json.dumps([
+            {"text": "old", "time": "2026-10-01T10:00:00+00:00"},
+            {"text": "odd", "time": "2026-10-01T10:01:00+00:00", "first": 5, "count": True}]))
+        self.assertEqual([(a["first"], a["count"]) for a in view_registry.alerts()],
+                         [("2026-10-01T10:00:00+00:00", 1), ("2026-10-01T10:01:00+00:00", 1)])
+        view_registry.record_alert("old", at="2026-10-01T11:00:00+00:00")
+        view_registry.record_alert("odd", at="2026-10-01T11:01:00+00:00")
+        self.assertEqual([(a["text"], a["first"], a["count"]) for a in view_registry.alerts()],
+                         [("old", "2026-10-01T10:00:00+00:00", 2), ("odd", "2026-10-01T10:01:00+00:00", 2)])
 
     def test_dismiss_validates_its_body(self):
         for body in ({}, {"text": 1, "time": "x"}, {"text": "x"}, ["all"], {"all": "yes"}):
@@ -669,6 +701,42 @@ class LiveUsageTests(unittest.TestCase):
         fetch.side_effect, fetch.return_value = None, self.grants
         now[0] += 5
         self.assertEqual(usage.get("fleet-direct-1")["budget"], 500000)
+
+
+class ActivityTests(unittest.TestCase):
+    """A busy thread carries its liveness: the newest event time and the tool still running."""
+
+    setUp, app, running_direct = LiveUsageTests.setUp, LiveUsageTests.app, LiveUsageTests.running_direct
+
+    def event(self, tid, eid, at, **fields):
+        self.store.add_events(tid, [{"id": eid, "timestamp": at, **fields}])
+
+    def test_a_running_thread_reports_its_last_event_and_running_tool(self):
+        tid, _ = self.running_direct(container="fleet-direct-local")
+        self.assertEqual(self.app()(tid)[1]["activity"], {"last_event_at": None, "tool": None})
+        self.event(tid, "p", "2026-10-12T10:00:00+00:00", type="fleet.prompt", text="go")
+        self.event(tid, "c1", "2026-10-12T10:00:05+00:00", type="tool_call", tool="read", callId="1", status="running")
+        self.event(tid, "c1b", "2026-10-12T10:00:05+00:00", type="tool_call", tool="read", callId="1", status="completed")
+        self.event(tid, "c2", "2026-10-12T10:01:00+00:00", type="tool_call", tool="bash", callId="2", status="running")
+        self.assertEqual(self.app()(tid)[1]["activity"],
+                         {"last_event_at": "2026-10-12T10:01:00+00:00", "tool": "bash"})
+        # Claude Code's result names no tool, but closes the call all the same.
+        self.event(tid, "c2b", "2026-10-12T10:02:00+00:00", type="tool_call", tool="", callId="2", status="completed")
+        self.assertEqual(self.app()(tid)[1]["activity"],
+                         {"last_event_at": "2026-10-12T10:02:00+00:00", "tool": None})
+
+    def test_finished_stalled_or_waiting_threads_report_no_activity(self):
+        tid, _ = self.running_direct(container="fleet-direct-local")
+        self.event(tid, "c1", "2026-10-12T10:00:05+00:00", type="tool_call", tool="bash", callId="1", status="running")
+        get = self.app()
+        for state in ("stalled", "needs-you", "merged", "publishing"):
+            with self.subTest(state=state):
+                self.store.set_state(tid, state)
+                self.assertIsNone(get(tid)[1]["activity"])
+        self.store.upsert_ticket("t-done", contact_tier="local", repo="o/r", title="T", issue=1,
+                                 container="fleet-ticket-1", started_at="2026-10-01T09:00:00Z",
+                                 stopped_at="2026-10-01T09:30:00Z")
+        self.assertIsNone(get("t-done")[1]["activity"])
 
 
 class StreamTests(unittest.TestCase):

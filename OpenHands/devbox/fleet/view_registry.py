@@ -63,8 +63,38 @@ def _update():
         _write(entries)
 
 
+# The kickoff prompt Fleet Messenger shows as a ticket thread's first message.
+# Issue bodies and CI logs can be long; the worker had the whole prompt anyway.
+PROMPT_LIMIT = 100_000
+
+
+def redact_prompt(text: object, secrets=()) -> str:
+    """A worker's kickoff prompt as Fleet Messenger may show it.
+
+    The prompts carry no credentials by design; this is the backstop. Each
+    known secret (a broker grant, a worker key, the Gitea token) is replaced,
+    then URL userinfo, Authorization values and common API-token shapes.
+    """
+    text = str(text or "")
+    for secret in sorted({s for s in secrets if isinstance(s, str) and len(s) >= 8}, key=len, reverse=True):
+        text = text.replace(secret, "[redacted]")
+    text = re.sub(r"(https?://)[^/\s@]+@", r"\1[redacted]@", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(authorization:\s*(?:bearer|basic|token)\s+)\S+", r"\1[redacted]", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(?:sk-(?:ant-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,})",
+                  "[redacted]", text)
+    if len(text) > PROMPT_LIMIT:
+        text = text[:PROMPT_LIMIT] + "\n… [prompt truncated]"
+    return text
+
+
 def record(worker, *, tier: str, broker_token: str, repo: str, issue, title: str,
-           bead: str, attempt: str, source_bead: str = "") -> None:
+           bead: str, attempt: str, source_bead: str = "", prompt: str = "",
+           prompt_at: str | None = None, gitea_token: str = "") -> None:
+    """Record a launched worker; *prompt* is what it was started on, sent at *prompt_at*.
+
+    *gitea_token* is only redacted from the prompt; it is never recorded.
+    """
+    shown = redact_prompt(prompt, (broker_token, worker.key, gitea_token)) if prompt else ""
     with _update() as entries:
         entries[worker.container] = {
             "container": worker.container, "endpoint": worker.endpoint, "key": worker.key,
@@ -72,6 +102,7 @@ def record(worker, *, tier: str, broker_token: str, repo: str, issue, title: str
             "tier": tier, "broker_token": broker_token,
             "repo": repo, "issue": issue, "title": title, "bead": bead, "source_bead": source_bead, "attempt": attempt,
             "started_at": now(), "stopped_at": None, "broker_usage": None,
+            **({"prompt": shown, "prompt_at": prompt_at or now()} if shown else {}),
         }
 
 
@@ -130,6 +161,11 @@ def _load_alerts() -> list[dict]:
     return data[:ALERT_LIMIT] if isinstance(data, list) else []
 
 
+def _count(item: dict) -> int:
+    count = item.get("count")
+    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 1
+
+
 def record_alert(message: object, *, at: str | None = None) -> None:
     """Record one short controller alert, retaining no structured context."""
     text = " ".join(str(message).split())
@@ -138,8 +174,19 @@ def record_alert(message: object, *, at: str | None = None) -> None:
     text = text[:ALERT_TEXT_LIMIT]
     if not text:
         return
+    at = at or now()
     with _update_alerts() as alerts:
-        alerts.append({"text": text, "time": at or now()})
+        # A repeat of an alert already listed (a watchdog failing every five
+        # minutes through an outage) moves that one entry to the end with a
+        # count and its last-seen time instead of stacking copies of it.
+        first, count = at, 1
+        for item in [item for item in alerts if isinstance(item, dict) and item.get("text") == text]:
+            alerts.remove(item)
+            prior = item.get("first") if isinstance(item.get("first"), str) else item.get("time")
+            if isinstance(prior, str):
+                first = min(first, prior)
+            count += _count(item)
+        alerts.append({"text": text, "time": at, "first": first, "count": count})
 
 
 @contextmanager
@@ -159,12 +206,17 @@ def _update_alerts():
 
 
 def dismiss_alert(text: str, time: str) -> bool:
-    """Drop the alerts matching *text* and *time*; True when one was removed."""
+    """Drop the alerts matching *text* and *time*; True when one was removed.
+
+    *time* may be the first-seen time, which a repeat never moves, so a reader
+    dismissing a repeated alert still finds it after a newer repeat.
+    """
     if not alert_path().exists():
         return False
     with _update_alerts() as alerts:
         kept = [item for item in alerts
-                if not (isinstance(item, dict) and item.get("text") == text and item.get("time") == time)]
+                if not (isinstance(item, dict) and item.get("text") == text
+                        and time in (item.get("time"), item.get("first")))]
         removed = len(kept) != len(alerts)
         alerts[:] = kept
     return removed
@@ -177,12 +229,20 @@ def clear_alerts() -> None:
 
 
 def alerts() -> list[dict]:
-    """Return only bounded text/time fields; malformed alerts are ignored."""
+    """Return only bounded text/time/first/count fields; malformed alerts are ignored.
+
+    *time* is when the alert was last seen, *first* when it was first seen and
+    *count* how many times it was recorded; alerts written before repeats
+    collapsed read as seen once.
+    """
     result = []
     for item in _load_alerts():
         if not isinstance(item, dict):
             continue
         text, timestamp = item.get("text"), item.get("time")
         if isinstance(text, str) and isinstance(timestamp, str):
-            result.append({"text": text[:ALERT_TEXT_LIMIT], "time": timestamp})
+            first = item.get("first")
+            result.append({"text": text[:ALERT_TEXT_LIMIT], "time": timestamp,
+                           "first": first if isinstance(first, str) else timestamp,
+                           "count": _count(item)})
     return result[-ALERT_LIMIT:]

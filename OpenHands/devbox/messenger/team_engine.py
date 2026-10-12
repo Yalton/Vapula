@@ -808,6 +808,10 @@ class TeamRunner:
         gate_kwargs = {"verify_repos": [(repo_dir(repo), self.e.git.clone_url(repo), source)
                                         for repo, source in verify_repos]} if verify_repos else {}
         gated = self.e.gate(attempt, trusted, clone, settings, base.extract_assumptions, **gate_kwargs)
+        if gated.pending:
+            if p["note"] != base.VERIFYING:
+                self.store.update_piece(job["id"], p["id"], note=base.VERIFYING)
+            return
         if gated.no_change:
             done, why = plan.read_bead_note(gated.candidate.workspace if gated.candidate else trusted)
             if not done:
