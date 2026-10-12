@@ -107,9 +107,11 @@ default applies:
 ```
 
 The image includes pytest-xdist, so `pytest -n` can run a suite in parallel.
-A repository that Messenger created always uses the fleet default limit. Its
-`.fleet.json` was written by an agent, so it cannot change how the repository
-is verified.
+When Messenger verifies a repository it created (in its gate and in its
+per-bead publish), it uses the fleet default limit. That repository's
+`.fleet.json` was written by an agent, so Messenger ignores its verify command
+and limit. The scanner does not do this reset. Scanner tickets use the
+repository's own `.fleet.json`, including its `verify_command`.
 
 Twenty claimed issues means twenty workers. Whether twenty workers *run* at
 once is a different question, answered below.
