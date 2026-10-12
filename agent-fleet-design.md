@@ -246,6 +246,13 @@ Polling costs latency measured in minutes, which for issue triage is nothing.
 (This investigation was of the OpenHands Automation Server, retired with
 Canvas.)
 
+Agents on other machines skip the issue and the timer altogether. Messenger's
+job API (`OpenHands/devhost/docs/job-api.md`) takes a job straight away under a
+per-client token, and the same API is an MCP server at `POST /mcp` on port
+8800, so a Claude Code session can submit a job, wait for it, and read back
+the branch, PR URL and merge state. Neither path claims issues, so they cannot
+collide with the scanner.
+
 ## Where the scanner runs
 
 The scanner runs on the devhost host from the user timer `agent-fleet-scan.timer`

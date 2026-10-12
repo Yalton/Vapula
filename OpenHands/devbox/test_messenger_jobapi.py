@@ -252,7 +252,7 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual(job, {
             "id": row["id"], "state": "queued", "reason": "", "held": False, "contact": "local",
             "repo": "yalt/lab", "repo_url": "https://repo.example/yalt/lab", "pr_number": None, "pr_url": None,
-            "prs": [], "client_ref": "ticket-7", "created_at": row["created_at"], "updated_at": row["updated_at"],
+            "pr_state": None, "prs": [], "branch": None, "summary": None, "client_ref": "ticket-7", "created_at": row["created_at"], "updated_at": row["updated_at"],
             "done": False, "outcome": None, "url": f"http://devhost:8800/?contact=local&thread={row['id']}"})
         self.assertNotIn("callback_url", job)
 
@@ -580,6 +580,38 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual(got["pr_number"], 53)
         self.assertEqual([(p["series"], p["pr_number"], p["pr_url"], p["state"]) for p in got["prs"]],
                          [(0, 51, url + "51", "merged"), (2, 52, url + "52", "closed"), (3, 53, None, "open")])
+
+    def test_the_job_says_which_branch_and_pr_state_its_code_is_in(self):
+        _, job, _ = self.submit(callback_url="https://ancilla.lan/hook")
+        tid = job["id"]
+        self.store.new_attempt(tid, f"direct/{tid}", "/w", "local")
+        self.store.set_state(tid, "awaiting-ci", pr_number=5, pr_url="https://repo.example/yalt/lab/pulls/5")
+        _, got, _ = self.call("GET", f"/api/v1/jobs/{tid}")
+        self.assertEqual((got["branch"], got["pr_state"]), (f"direct/{tid}", "open"))
+        self.store.set_state(tid, "merged")
+        _, got, _ = self.call("GET", f"/api/v1/jobs/{tid}")
+        self.assertEqual((got["branch"], got["pr_state"], got["outcome"]), (f"direct/{tid}", "merged", "merged"))
+        snapshot = jobs.view(json.loads(self.store.callbacks(tid)[-1]["snapshot"]))
+        self.assertEqual((snapshot["branch"], snapshot["pr_state"]), (f"direct/{tid}", "merged"))
+        # A follow-up is a new series: no branch until its own attempt launches.
+        self.store.set_state(tid, "queued", "follow-up requested", followups=1, pr_number=None, pr_url=None)
+        _, got, _ = self.call("GET", f"/api/v1/jobs/{tid}")
+        self.assertEqual((got["branch"], got["pr_state"]), (None, None))
+
+    def test_list_shows_only_the_clients_own_jobs(self):
+        _, first, _ = self.submit()
+        _, second, _ = self.submit()
+        self.submit(token=OTHER_TOKEN)
+        self.store.create_direct("local", "yalt/lab", "the owner's own")
+        self.store.set_state(first["id"], "merged")
+        status, body, _ = self.call("GET", "/api/v1/jobs")
+        self.assertEqual((status, [j["id"] for j in body["jobs"]]), (200, [second["id"], first["id"]]))
+        _, body, _ = self.call("GET", "/api/v1/jobs?done=true")
+        self.assertEqual([j["id"] for j in body["jobs"]], [first["id"]])
+        _, body, _ = self.call("GET", "/api/v1/jobs?done=false&limit=1")
+        self.assertEqual([j["id"] for j in body["jobs"]], [second["id"]])
+        for bad in ("?done=yes", "?limit=0", "?limit=101", "?limit=x"):
+            self.assertEqual(self.call("GET", f"/api/v1/jobs{bad}")[0], 400, bad)
 
     def test_superseding_a_stalled_pr_marks_it_closed(self):
         tid, _ = self.store.create_job("ancilla", "", "local", "yalt/lab", "x")

@@ -100,6 +100,8 @@ class Config:
     public_url: str = ""  # the Messenger's own address, for links handed to API clients
     review_models: tuple = ()
     team_limits: tuple = ()
+    # Browser origins besides public_url's that /mcp accepts (messenger.mcp); requests without one always pass.
+    mcp_origins: tuple[str, ...] = ()
 
     def limit(self, name):
         return dict(self.team_limits).get(name, TEAM_LIMITS[name])
@@ -242,8 +244,24 @@ def load(path: Path | None = None, *, agent_ids=None) -> Config:
     if not isinstance(pairs, dict) or any(not isinstance(k, str) or not isinstance(v, str) or not k or not v
                                           for k, v in pairs.items()):
         raise ConfigError("review_models must map model ids to model ids")
+    origins = raw.get("mcp_origins", [])
+    if not isinstance(origins, list) or any(not isinstance(o, str) or origin(o) != o.lower().rstrip("/")
+                                            for o in origins):
+        raise ConfigError("mcp_origins must be a list of http(s) origins, e.g. http://localhost:6274")
     return Config(contacts, tuple(repos), stored, workers, org, clients, public_url.rstrip("/"),
-                  tuple(pairs.items()), tuple(team.items()))
+                  tuple(pairs.items()), tuple(team.items()), tuple(origin(o) for o in origins))
+
+
+def origin(url):
+    """The lowercased scheme://host[:port] of an http(s) *url*, or "" when it has none."""
+    try:
+        parts = urlsplit(url)
+        parts.port  # noqa: B018 - raises on a bad port
+    except ValueError:
+        return ""
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
+        return ""
+    return f"{parts.scheme}://{parts.netloc}".lower()
 
 
 def new_token() -> tuple[str, str]:
