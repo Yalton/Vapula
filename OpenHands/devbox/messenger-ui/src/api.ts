@@ -53,7 +53,8 @@ export type BeadPlan = { series: number; beads: Bead[] };
 export type OwnerMessage = { text: string; created_at: string; delivered: boolean };
 /** piece_id and role tag a team job's events; both are "" elsewhere. */
 export type CachedEvent = { seq: number; series: number; bead_seq: number; piece_id: string; role: EventRole; origin?: "owner" | "controller"; event: { id: string; kind?: string; [k: string]: unknown } };
-export type Alert = { text: string; time: string; repo: string | null; issue: number | null; thread: string | null; contact: string | null };
+/** time is when the alert was last seen; a repeat raises count and keeps first. */
+export type Alert = { text: string; time: string; first: string; count: number; repo: string | null; issue: number | null; thread: string | null; contact: string | null };
 export type MessageResult = { ok: true; result: "delivered" | "queued" };
 
 /** The two local engines: the llama.cpp server and the small model behind Headroom. */
@@ -108,8 +109,9 @@ export const api = {
   login: (password: string) => call<{ ok: true }>("/login", { method: "POST", body: JSON.stringify({ password }) }),
   contacts: () => call<Contact[]>("/api/contacts"),
   alerts: () => call<Alert[]>("/api/alerts"),
-  dismissAlert: (alert: Pick<Alert, "text" | "time">) =>
-    call<{ ok: true }>("/api/alerts/dismiss", { method: "POST", body: JSON.stringify({ text: alert.text, time: alert.time }) }),
+  // The first-seen time, unlike the last-seen one, does not move when the alert repeats.
+  dismissAlert: (alert: Pick<Alert, "text" | "first">) =>
+    call<{ ok: true }>("/api/alerts/dismiss", { method: "POST", body: JSON.stringify({ text: alert.text, time: alert.first }) }),
   dismissAllAlerts: () => call<{ ok: true }>("/api/alerts/dismiss", { method: "POST", body: JSON.stringify({ all: true }) }),
   threads: (contact: string) => call<Thread[]>(`/api/contacts/${contact}/threads`),
   thread: (id: string) => call<Thread>(`/api/threads/${id}`),

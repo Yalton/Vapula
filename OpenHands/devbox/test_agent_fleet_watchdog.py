@@ -81,6 +81,63 @@ class OpsIssueTests(unittest.TestCase):
                 watchdog.main()
             self.assertIn("1 problem(s)", watchdog.view_registry.alerts()[-1]["text"])
 
+    def test_repeated_gitea_outage_collapses_into_one_counted_alert(self):
+        """vap-76pc: a 40-minute outage alerted every five minutes, one row per run."""
+        token_file = Path(self.tempdir.name) / "token"
+        token_file.write_text("test-token")
+        unreachable = watchdog.urllib.error.URLError(OSError(113, "No route to host"))
+        with patch.dict(os.environ, {"FLEET_OPS_REPO": "o/ops",
+                                  "FLEET_GITEA_TOKEN_FILE": str(token_file),
+                                  "FLEET_VIEW_REGISTRY": str(Path(self.tempdir.name) / "registry.json")}), \
+             patch.object(watchdog.sys, "argv", ["watchdog"]), \
+             patch.object(watchdog, "detect", return_value=[]), \
+             patch.object(watchdog, "keep_claims", return_value=["beads server unreachable"]), \
+             patch.object(watchdog, "publish", side_effect=unreachable):
+            for _ in range(3):
+                with self.assertRaises(watchdog.urllib.error.URLError):
+                    watchdog.main()
+            alerts = watchdog.view_registry.alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["count"], 3)
+        self.assertEqual(alerts[0]["text"], "Watchdog could not publish to Gitea "
+                         "(URLError: [Errno 113] No route to host); 1 problem(s) detected")
+
+    def test_publish_failure_reason_names_only_network_detail(self):
+        denied = watchdog.urllib.error.HTTPError("u", 401, "Unauthorized", {}, None)
+        self.addCleanup(denied.close)
+        self.assertEqual(watchdog.failure_reason(denied), "HTTPError 401")
+        self.assertEqual(watchdog.failure_reason(TimeoutError("read timed out")), "TimeoutError: timed out")
+        self.assertEqual(watchdog.failure_reason(ValueError("FLEET_OPS_REPO must be set")), "ValueError")
+
+    def scan_age_problems(self, age, env=None):
+        now = 2_000_000_000
+        heartbeat = Path(self.tempdir.name) / "last-successful-scan"
+        heartbeat.write_text("healthy")
+        os.utime(heartbeat, (now - age, now - age))
+        with patch.dict(os.environ, env or {}), \
+             patch.object(watchdog, "systemd_property", side_effect=["active", "success"]), \
+             patch.object(watchdog, "bead_rows", side_effect=[[], []]):
+            return [p for p in watchdog.detect(now=now) if "successful scanner run" in p]
+
+    def test_scan_stale_limit_allows_the_longest_project_verify(self):
+        """vap-pybt: one scan may hold the scanner for a 3600 s project verify."""
+        longest = watchdog.project.VERIFY_TIMEOUT_RANGE[1]
+        self.assertEqual(longest, 3600)
+        limit = watchdog.scan_stale_seconds()
+        self.assertGreater(limit, longest + watchdog.SCAN_INTERVAL_SECONDS)
+        self.assertGreater(limit, watchdog.DEFAULT_SCAN_STALE_SECONDS)
+        # Past the old fixed 45 minutes, inside a maximal verify plus a scan gap: no alert.
+        self.assertEqual(self.scan_age_problems(longest + watchdog.SCAN_INTERVAL_SECONDS), [])
+        self.assertEqual(self.scan_age_problems(limit + 1),
+                         [f"No successful scanner run for over {limit // 60} minutes"])
+
+    def test_scan_stale_setting_still_raises_the_limit(self):
+        with patch.dict(os.environ, {"FLEET_SCAN_STALE_SECONDS": "9000"}):
+            self.assertEqual(watchdog.scan_stale_seconds(), 9000)
+        with patch.dict(os.environ, {"FLEET_SCAN_STALE_SECONDS": "60"}):
+            self.assertEqual(watchdog.scan_stale_seconds(),
+                             watchdog.project.VERIFY_TIMEOUT_RANGE[1] + 2 * watchdog.SCAN_INTERVAL_SECONDS)
+
     def test_detect_names_stalled_roots_and_blocked_descendants(self):
         now = 2_000_000_000
         heartbeat = Path(self.tempdir.name) / "last-successful-scan"
