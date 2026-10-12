@@ -7,7 +7,7 @@ still apply.
 
 The fleet now runs without Canvas. A scanner and Fleet Messenger launch
 disposable worker containers through one contract (`OpenHands/devhost/fleet/launch.py`);
-local work goes to the llama.cpp server (`qwen3.6-35b-a3b`), and frontier
+local work goes to the llama.cpp server (`ornith-1.5-q4`), and frontier
 work goes to the Claude and ChatGPT subscriptions through a credential broker,
 whose upstream is the Headroom proxy. (The opt-in local-small tier, Nemotron on
 mlbox through Headroom, was retired on 2026-10-12.)
@@ -30,7 +30,7 @@ mlbox through Headroom, was retired on 2026-10-12.)
 Fleet Messenger (devhost:8800)    agent-fleet-scan.timer
               \                    /
                fleet/launch.py  (one worker container per task)
-                 |-- local tier:        OpenCode --> llama.cpp (192.168.1.174:8080) --> qwen3.6-35b-a3b
+                 |-- local tier:        OpenCode --> llama.cpp (192.168.1.174:8080) --> ornith-1.5-q4
                  |-- codex tier:  OpenCode --> fleet-broker (172.17.0.1:8790) --> ChatGPT subscription
                  `-- claude tier: Claude Code CLI, headless --> fleet-broker --> Claude subscription
 ```

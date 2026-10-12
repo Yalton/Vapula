@@ -184,9 +184,13 @@ With two tier labels on one issue, the first one Gitea lists wins, and removing
 a tier label does not revert the bead.
 
 - **local**: OpenCode in a detached worker container, pointed at the llama.cpp
-  server (`fleet.local_endpoint`, `http://192.168.1.174:8080/v1`,
-  `qwen3.6-35b-a3b`). It takes everything that is not worth paying for. Zero
-  cost per token.
+  server on llmhost (`fleet.local_endpoint`, `http://192.168.1.174:8080/v1`).
+  It takes everything that is not worth paying for. Zero cost per token. The
+  default local model is `ornith-1.5-q4` (35B-A3B, 12 slots of 128K context
+  each). The server also serves `qwen3.8-27b-q4` (slower, kept for computer
+  use) and `openjev-q4`, and answers HTTP 400 for any other model id. Sending
+  `chat_template_kwargs: {"enable_thinking": false}` in a chat request turns
+  thinking off for fast turns; the fleet does not send it yet.
 - **codex**: the same OpenCode runtime, reaching the ChatGPT subscription
   through the credential broker.
 - **claude**: the Claude Code CLI run headless (`claude -p`) in the worker
@@ -302,7 +306,7 @@ What survives is escalation across **cost tiers**, which was always the valuable
 half:
 
 ```
-qwen3.6 (local)  --fails twice-->  Claude / Codex (frontier)
+ornith-1.5 (local)  --fails twice-->  Claude / Codex (frontier)
 ```
 
 Nemotron, the pick measured above, ran below `local` as the opt-in

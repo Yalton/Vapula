@@ -3455,7 +3455,7 @@ class FleetSettingsTests(unittest.TestCase):
         self.assertFalse(self.avatars.exists())
         with worker_start(return_value=worker()) as start:
             scan.start_isolated("/w", "prompt", "local", BrokerLaunchTests.SETTINGS)
-        self.assertEqual(start.call_args.kwargs["model"], "qwen3.6-35b-a3b")
+        self.assertEqual(start.call_args.kwargs["model"], "ornith-1.5-q4")
         self.assertEqual(start.call_args.kwargs["base_url"], "http://192.168.1.174:8080/v1")
         self.assertIsNone(settings.agent("pip"))
         self.assertFalse(self.path.exists())

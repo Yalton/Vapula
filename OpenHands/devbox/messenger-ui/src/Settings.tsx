@@ -37,7 +37,7 @@ function engineSummary(engine: EngineSettings) {
 // Where a switched engine's model comes from: an agent already on that provider, else these
 // (the migration defaults in fleet/settings.py).
 const DEFAULT_MODELS: Record<string, string> = {
-  local: "qwen3.6-35b-a3b", claude: "opus", codex: "gpt-5.6-terra",
+  local: "ornith-1.5-q4", claude: "opus", codex: "gpt-5.6-terra",
 };
 
 /** The new engine for *key*; a provider change prefills that provider's model, never the old one's. */

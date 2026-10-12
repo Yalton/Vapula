@@ -393,7 +393,7 @@ class ModelsAndContactsTests(SettingsApiCase):
     def test_contacts_carry_handle_avatar_url_and_engine(self):
         forge = self.call("GET", "/api/contacts")[1][0]
         self.assertEqual((forge["handle"], forge["avatar"], forge["engine"]),
-                         ("forge", "/avatars/local-3f9a1c0b2d4e.webp", "OpenCode · local · nemotron-lightning:128k"))
+                         ("forge", "/avatars/local-3f9a1c0b2d4e.webp", "OpenCode · local · ornith-1.5-q4"))
         clio = self.call("GET", "/api/contacts")[1][1]
         self.assertEqual(clio["avatar"], "")
 

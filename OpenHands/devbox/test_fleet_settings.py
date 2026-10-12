@@ -47,7 +47,7 @@ class ValidationTests(unittest.TestCase):
     def test_sample_round_trips(self):
         settings = fleet_settings.validate(sample())
         self.assertEqual(settings.to_json(), sample())
-        self.assertEqual(settings.agent("local").engine.model, "nemotron-lightning:128k")
+        self.assertEqual(settings.agent("local").engine.model, "ornith-1.5-q4")
         self.assertIsNone(settings.agent("nobody"))
 
     def test_auto_local_fallback_is_opt_in_and_uses_the_selected_model(self):
@@ -241,8 +241,8 @@ class EngineTests(unittest.TestCase):
     def test_local_engine_carries_the_fleet_endpoint(self):
         local = self.settings.agent("local")
         self.assertEqual(self.settings.engine_for(local), fleet_settings.ResolvedEngine(
-            "opencode", "local", "nemotron-lightning:128k", "http://172.17.0.1:8787/v1"))
-        self.assertEqual(self.settings.engine_for(local, "local").model, "nemotron-lightning:128k")
+            "opencode", "local", "ornith-1.5-q4", "http://172.17.0.1:8787/v1"))
+        self.assertEqual(self.settings.engine_for(local, "local").model, "ornith-1.5-q4")
         with self.assertRaises(ValueError):
             self.settings.engine_for(local, "claude")
 
@@ -275,7 +275,7 @@ class EngineTests(unittest.TestCase):
 
     def test_summaries(self):
         self.assertEqual(self.settings.agent("local").engine.summary(),
-                         "OpenCode · local · nemotron-lightning:128k")
+                         "OpenCode · local · ornith-1.5-q4")
         self.assertEqual(self.settings.agent("frontier").engine.summary(),
                          "Auto · frontier · opus / gpt-5.6-terra")
         self.assertEqual(self.settings.agent("claude").engine.summary(), "Claude Code · claude · opus")
@@ -339,7 +339,7 @@ class FileTests(FileCase):
         self.assertEqual([(a.id, a.name, a.handle) for a in settings.agents],
                          [("local", "Forge", "forge"), ("claude", "Clio", "clio"), ("frontier", "Nova", "nova")])
         self.assertEqual(settings.engine_for(settings.agent("local")), fleet_settings.ResolvedEngine(
-            "opencode", "local", "qwen3.6-35b-a3b", "http://192.168.1.174:8080/v1"))
+            "opencode", "local", "ornith-1.5-q4", "http://192.168.1.174:8080/v1"))
         self.assertNotIn("local_small_endpoint", settings.to_json()["fleet"])
         self.assertEqual(settings.agent("claude").engine.model, "opus")
         self.assertEqual(dict(settings.agent("frontier").engine.models), {"claude": "opus", "codex": "gpt-5.6-terra"})
@@ -649,7 +649,22 @@ class UpgradeTests(FileCase):
         settings = fleet_settings.load(self.path)
         self.assertEqual(settings.team.to_json(),
                          fleet_settings.default_team(raw["agents"], raw["fleet"]["max_direct_workers"]))
-        self.assertEqual(settings.agent("local").engine.model, "nemotron-lightning:128k")  # not a pre-engine file
+        self.assertEqual(settings.fleet.local_endpoint, raw["fleet"]["local_endpoint"])  # not a pre-engine file
+
+    def test_a_local_agent_on_nemotron_moves_to_the_default_model_in_any_file(self):
+        raw = sample()  # a current file: a team and no small endpoint
+        raw["agents"][0]["engine"]["model"] = "nemotron-lightning:128k"
+        raw["agents"].append({"id": "anvil", "name": "Anvil", "handle": "anvil", "avatar": "",
+                              "engine": {"runtime": "opencode", "provider": "local", "model": "qwen3-coder:30b"},
+                              "modes": ["direct"], "archived": False})
+        self.assertTrue(fleet_settings.needs_upgrade(raw))
+        self.write_old(raw)
+        settings = fleet_settings.load()
+        self.assertEqual(settings.version, raw["version"] + 1)
+        self.assertEqual(settings.agent("local").engine.model, "ornith-1.5-q4")
+        self.assertEqual(settings.agent("anvil").engine.model, "qwen3-coder:30b")  # the owner's choice stays
+        self.assertEqual(settings.fleet.local_endpoint, raw["fleet"]["local_endpoint"])
+        self.assertFalse(fleet_settings.needs_upgrade(json.loads(self.path.read_text())))
 
     def test_the_old_endpoint_is_replaced_by_the_new_server(self):
         self.write_old()
@@ -658,14 +673,14 @@ class UpgradeTests(FileCase):
         self.assertEqual(set(settings.to_json()["fleet"]), {"max_direct_workers", "usage_threshold", "local_endpoint"})
         self.assertIsNone(settings.agent("pip"))  # the upgrade no longer adds the retired small agent
 
-    def test_old_default_models_move_to_qwen_and_custom_models_stay(self):
+    def test_old_default_models_move_to_ornith_and_custom_models_stay(self):
         raw = old_settings()
         raw["agents"].append({"id": "anvil", "name": "Anvil", "handle": "anvil", "avatar": "",
                               "engine": {"runtime": "opencode", "provider": "local", "model": "qwen3-coder:30b"},
                               "modes": ["direct"], "archived": False})
         self.write_old(raw)
         settings = fleet_settings.load()
-        self.assertEqual(settings.agent("local").engine.model, "qwen3.6-35b-a3b")
+        self.assertEqual(settings.agent("local").engine.model, "ornith-1.5-q4")
         self.assertEqual(settings.agent("anvil").engine.model, "qwen3-coder:30b")
         self.assertEqual(settings.agent("claude").engine.model, "opus")
 

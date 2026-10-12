@@ -100,15 +100,15 @@ test("the local engine fills in the local model and lists the local server's mod
   const asked: string[] = [];
   await page.route((url) => url.pathname === "/api/models", (route) => {
     asked.push(new URL(route.request().url()).searchParams.get("provider") ?? "");
-    return route.fulfill({ json: { models: [{ id: "qwen3.6-35b-a3b", name: "qwen3.6-35b-a3b" }], error: "" } });
+    return route.fulfill({ json: { models: [{ id: "ornith-1.5-q4", name: "ornith-1.5-q4" }], error: "" } });
   });
   await editAnvil(page);
   // The local-small tier is retired: there is one local engine.
   await expect(page.getByLabel("Engine").locator("option[value='opencode/local-small']")).toHaveCount(0);
   await page.getByLabel("Engine").selectOption("claude-code/claude");
   await page.getByLabel("Engine").selectOption("opencode/local");
-  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("qwen3.6-35b-a3b");
-  await expect(page.locator("#agent-model option[value='qwen3.6-35b-a3b']")).toHaveCount(1);
+  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("ornith-1.5-q4");
+  await expect(page.locator("#agent-model option[value='ornith-1.5-q4']")).toHaveCount(1);
   expect(asked).toContain("local");
   expect(asked).not.toContain("local-small");
 });

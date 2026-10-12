@@ -62,7 +62,7 @@ class ContactTests(unittest.TestCase):
         local = got["local"]
         self.assertEqual((local.name, local.handle, local.avatar, local.modes, local.archived),
                          ("Forge", "forge", "local-3f9a1c0b2d4e.webp", ("direct", "tickets"), False))
-        self.assertEqual(local.engine, "OpenCode · local · nemotron-lightning:128k")
+        self.assertEqual(local.engine, "OpenCode · local · ornith-1.5-q4")
 
     def test_labels_use_display_names_where_known_and_raw_ids_otherwise(self):
         settings = fleet_settings.validate(sample())
@@ -72,7 +72,7 @@ class ContactTests(unittest.TestCase):
         got = {a.id: agents.contact(a, label) for a in settings.agents}
         self.assertEqual(got["claude"].engine, "Claude Code · claude · Opus 5.5 (latest)")
         self.assertEqual(got["frontier"].engine, "Auto · frontier · Opus 5.5 (latest) / GPT-5.6 Terra")
-        self.assertEqual(got["local"].engine, "OpenCode · local · nemotron-lightning:128k")
+        self.assertEqual(got["local"].engine, "OpenCode · local · ornith-1.5-q4")
         self.assertEqual(agents.contact(settings.agent("claude"), lambda p, m: None).engine,
                          "Claude Code · claude · opus")
 
@@ -123,20 +123,20 @@ class LiveConfigTests(LiveSettingsCase):
 
     def test_engines_per_agent_and_provider(self):
         self.assertEqual(self.cfg.engine_for("local", "local"), ResolvedEngine(
-            "opencode", "local", "nemotron-lightning:128k", "http://172.17.0.1:8787/v1"))
+            "opencode", "local", "ornith-1.5-q4", "http://172.17.0.1:8787/v1"))
         self.assertEqual(self.cfg.engine_for("frontier", "codex"),
                          ResolvedEngine("opencode", "codex", "gpt-5.6-terra"))
         self.assertIsNone(self.cfg.engine_for("nobody", "local"))
 
     def test_planner_engine_prefers_the_threads_agent_then_auto_then_the_provider(self):
-        self.assertEqual(self.cfg.planner_engine("local", "local").model, "nemotron-lightning:128k")
+        self.assertEqual(self.cfg.planner_engine("local", "local").model, "ornith-1.5-q4")
         self.assertEqual(self.cfg.planner_engine("claude", "frontier"),
                          ResolvedEngine("claude-code", "claude", "opus"))
         self.write(lambda raw: raw["agents"][3]["engine"]["models"].update(claude="sonnet"))
         self.assertEqual(self.cfg.planner_engine("claude", "local").model, "sonnet")  # auto agent
         self.write(lambda raw: raw["agents"][3].update(archived=True, modes=["direct"]))
         self.assertEqual(self.cfg.planner_engine("claude", "local").model, "opus")  # Clio
-        self.assertEqual(self.cfg.planner_engine("local", "claude").model, "nemotron-lightning:128k")
+        self.assertEqual(self.cfg.planner_engine("local", "claude").model, "ornith-1.5-q4")
 
     def test_a_broken_file_alerts_once_and_keeps_serving(self):
         self.path.write_text("{broken")

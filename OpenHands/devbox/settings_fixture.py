@@ -11,7 +11,7 @@ SAMPLE = {
     "version": 1,
     "agents": [
         {"id": "local", "name": "Forge", "handle": "forge", "avatar": "local-3f9a1c0b2d4e.webp",
-         "engine": {"runtime": "opencode", "provider": "local", "model": "nemotron-lightning:128k"},
+         "engine": {"runtime": "opencode", "provider": "local", "model": "ornith-1.5-q4"},
          "modes": ["direct", "tickets"], "archived": False},
         {"id": "claude", "name": "Clio", "handle": "clio", "avatar": "",
          "engine": {"runtime": "claude-code", "provider": "claude", "model": "opus"},
