@@ -1,7 +1,9 @@
 [Unit]
 Description=Independently check fleet scanner and ticket progress
-After=network-online.target
-Wants=network-online.target
+# No After=network-online.target: a user manager has no such unit (devhost
+# reports it not-found), so it never ordered anything. The timer's OnBootSec
+# and the script's retry of an unreachable Gitea cover a just-booted network
+# (vap-ww40).
 
 [Service]
 Type=oneshot
