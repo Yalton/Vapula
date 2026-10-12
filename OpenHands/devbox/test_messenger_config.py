@@ -100,6 +100,20 @@ class ConfigTests(unittest.TestCase):
         cfg = self.load_with({"team": {"piece_review_timeout_seconds": 60}})
         self.assertEqual(cfg.limit("piece_review_timeout_seconds"), 60)
 
+    def test_agent_message_limits_default_and_override(self):
+        cfg = self.load_with({})
+        names = ("message_chars", "messages_per_attempt", "message_interval_seconds", "messages_per_job",
+                 "pair_exchanges", "agent_wakes", "repeat_window_seconds")
+        self.assertEqual([cfg.limit(n) for n in names], [4000, 12, 10, 300, 6, 4, 600])
+        cfg = self.load_with({"team": {"agent_wakes": 2, "messages_per_job": 50}})
+        self.assertEqual((cfg.limit("agent_wakes"), cfg.limit("messages_per_job"), cfg.limit("pair_exchanges")),
+                         (2, 50, 6))
+        with self.assertRaises(config.ConfigError):
+            self.load_with({"team": {"message_chars": 0}})
+        # A message must fit one 16 KB inbox read, whatever messenger.json says.
+        self.assertEqual(self.load_with({"team": {"message_chars": 50_000}}).limit("message_chars"), 16000)
+        self.assertEqual(self.load_with({"team": {"message_chars": 8000}}).limit("message_chars"), 8000)
+
     def test_the_old_budget_key_still_sets_the_worker_budget(self):
         cfg = self.load_with({"team": {"budget": 300_000}})
         self.assertEqual(cfg.limit("worker_budget"), 300_000)
