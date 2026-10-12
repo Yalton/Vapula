@@ -215,7 +215,9 @@ class CiTests(unittest.TestCase):
         with self.eng.lock:
             worker = threading.Thread(target=lambda: (call(), done.set()))
             worker.start()
-            finished = done.wait(2)
+            # Generous: a call that needs the lock never finishes here, while
+            # one that does not can still take seconds on a disk-starved runner.
+            finished = done.wait(15)
         worker.join(5)
         return finished
 
