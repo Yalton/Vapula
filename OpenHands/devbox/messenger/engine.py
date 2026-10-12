@@ -845,12 +845,15 @@ class Engine:
               resumable=False, read_only=False, writable=()):
         """Start one worker in a prepared checkout. An OpenCode worker is recorded here;
         a fleet worker is returned for record_worker once the caller is ready."""
+        # Taken before the launch, so the prompt sorts ahead of the worker's first event.
+        prompt_at = now()
         if use_opencode:
             models = {"model": resolved.model, "base_url": resolved.endpoint} if resolved else {}
             worker = self.opencode_runtime.launch(str(workdir), name, **models)
             self.store.update_attempt(attempt_id, endpoint=worker.endpoint,
                                       key=worker.key, conversation=worker.conversation, stage="launched")
             self.opencode_runtime.start_turn(self.store.attempt(attempt_id), prompt)
+            self._record_prompt(attempt_id, prompt, prompt_at, worker.key)
             return worker
         options = {"read_only": True, "writable": tuple(writable)} if read_only else {}
         if resumable:
@@ -868,7 +871,20 @@ class Engine:
         # The grant is kept only to resume a session; a one-turn worker's is revoked on its stop.
         if resumable and worker.runtime == isolation.CLAUDE_CODE and token:
             self._grants[worker.container] = token
+        self._record_prompt(attempt_id, prompt, prompt_at, worker.key, token)
         return worker
+
+    def _record_prompt(self, attempt_id, prompt, at, *secrets):
+        """Show the prompt a started worker was given as its attempt's first message; never fails a launch."""
+        try:
+            attempt = self.store.attempt(attempt_id)
+            self.store.add_events(attempt["thread_id"], [worker_events.prompt_event(
+                f"prompt-{attempt_id}", prompt, at, (self.token, *secrets))],
+                bead_seq=attempt["bead_seq"], series=attempt["series"],
+                piece_id=attempt["piece_id"], role=attempt["role"])
+        except Exception as exc:  # noqa: BLE001 - the prompt is decoration; the worker already runs
+            print(f"messenger: could not record the prompt of attempt {attempt_id} ({type(exc).__name__})",
+                  file=sys.stderr)
 
     def record_worker(self, attempt_id, worker, **fields):
         self.store.update_attempt(attempt_id, container=worker.container, endpoint=worker.endpoint,

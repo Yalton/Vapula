@@ -82,6 +82,47 @@ class TicketTests(unittest.TestCase):
                 self.assertIsNone(view_registry.load()[ENTRY["container"]]["stopped_at"])
                 self.assertEqual(len(tickets.sync(self.store)), 1)
 
+    def test_the_recorded_prompt_is_the_threads_first_message_once(self):
+        registry = Path(self.dir.name) / "registry.json"
+        with patch.dict("os.environ", {"FLEET_VIEW_REGISTRY": str(registry)}):
+            from fleet import isolation, view_registry
+            worker = isolation.Worker("fleet-worker-1", "http://e", "worker-key-123", "c", isolation.OPENCODE)
+            view_registry.record(worker, tier="local", broker_token="grant-token-456", repo="o/r", issue=3,
+                                 title="Fix it", bead="b", attempt="normal",
+                                 prompt="Fix issue #3\nkey worker-key-123, grant grant-token-456",
+                                 prompt_at="2026-10-02T00:00:00+00:00")
+            tickets.sync(self.store)
+            tickets.sync(self.store)
+            self.store.add_events("t-fleet-worker-1", [{"id": "e1", "type": "token", "content": "I'll start",
+                                                        "timestamp": "2026-10-02T00:00:01+00:00"}])
+            view_registry.stopped("fleet-worker-1")
+            tickets.sync(self.store)  # finished: the thread changes state, the prompt stays single
+        events = [item["event"] for item in self.store.events("t-fleet-worker-1")]
+        self.assertEqual([e["id"] for e in events], ["prompt-fleet-worker-1", "e1"])
+        self.assertEqual(events[0]["type"], worker_events.PROMPT_TYPE)
+        self.assertEqual(events[0]["timestamp"], "2026-10-02T00:00:00+00:00")
+        self.assertEqual(events[0]["text"], "Fix issue #3\nkey [redacted], grant [redacted]")
+
+    def test_an_entry_without_a_prompt_adds_no_message(self):
+        with patch("fleet.view_registry.load", return_value={"fleet-worker-1": ENTRY}):
+            tickets.sync(self.store)
+        self.assertEqual(self.store.events("t-fleet-worker-1"), [])
+
+    def test_prompts_lose_credentials_and_stay_bounded(self):
+        from fleet import view_registry
+        text = ("clone https://oauth2:abcdef123456@gitea.local/o/r.git\n"
+                "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9\n"
+                "use sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV and ghp_ABCDEFGHIJKLMNOPQRSTUVWX and the-secret-value\n"
+                "api_key = os.environ['KEY']")
+        shown = view_registry.redact_prompt(text, ("the-secret-value", "", None, "short"))
+        for secret in ("abcdef123456", "eyJhbGciOiJIUzI1NiJ9", "sk-ant-api03", "ghp_ABC", "the-secret-value"):
+            self.assertNotIn(secret, shown)
+        self.assertIn("https://[redacted]@gitea.local/o/r.git", shown)
+        self.assertIn("api_key = os.environ['KEY']", shown)  # ordinary code in an issue body is kept
+        long = view_registry.redact_prompt("x" * (view_registry.PROMPT_LIMIT + 10))
+        self.assertTrue(long.endswith("[prompt truncated]"))
+        self.assertLess(len(long), view_registry.PROMPT_LIMIT + 40)
+
     def test_ticket_tiers_follow_contact_modes(self):
         self.assertEqual(tickets.ticket_tiers(Contact("l", "L", "local", None, ("tickets", "direct"))), {"local"})
         self.assertEqual(tickets.ticket_tiers(Contact("c", "C", "frontier", "claude", ("direct",))), set())

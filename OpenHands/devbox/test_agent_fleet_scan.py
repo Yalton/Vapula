@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from contextlib import nullcontext
 from pathlib import Path
 from contextlib import contextmanager
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 
 # The scanner imports the `fleet` package that sits beside it. importlib does
@@ -2433,7 +2433,18 @@ class BrokerLaunchTests(unittest.TestCase):
         with worker_start(return_value=worker()), \
                 patch.object(scan.view_registry, "record") as record:
             scan.start_isolated("/w", "prompt", "local", self.SETTINGS, view=self.VIEW)
-        record.assert_called_once_with(worker(), tier="local", broker_token="", **self.VIEW)
+        record.assert_called_once_with(worker(), tier="local", broker_token="", prompt="prompt",
+                                       prompt_at=ANY, **self.VIEW)
+
+    def test_the_view_gets_the_prompt_stamped_before_the_launch(self):
+        order = []
+        with patch.object(scan.view_registry, "now", side_effect=lambda: order.append("stamp") or "T0"), \
+                worker_start(side_effect=lambda *a, **k: order.append("launch") or worker()), \
+                patch.object(scan.view_registry, "record") as record:
+            scan.start_isolated("/w", "Fix issue #4", "local", self.SETTINGS, view=self.VIEW)
+        self.assertEqual(order, ["stamp", "launch"])
+        self.assertEqual((record.call_args.kwargs["prompt"], record.call_args.kwargs["prompt_at"]),
+                         ("Fix issue #4", "T0"))
 
     def test_frontier_launch_gives_the_view_its_token_for_redaction_only(self):
         with patch.object(scan.isolation, "new_worker_name", return_value="fleet-worker-0123456789abcdef"), \

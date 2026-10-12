@@ -11,6 +11,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 from fleet import isolation, view_registry
+from messenger import worker_events
 
 REQUIRED = ("container", "endpoint", "key", "conversation", "tier", "repo", "started_at")
 
@@ -26,10 +27,16 @@ def sync(store):
             # A repo bead run has no issue number; its bead id labels it instead.
             title = f"{entry['source_bead']} {title}".strip()
         try:
-            store.upsert_ticket(thread_id, contact_tier=entry["tier"], repo=entry["repo"],
-                                title=title, issue=entry.get("issue"),
-                                container=entry["container"], started_at=entry["started_at"],
-                                stopped_at=entry.get("stopped_at"))
+            changed = store.upsert_ticket(thread_id, contact_tier=entry["tier"], repo=entry["repo"],
+                                          title=title, issue=entry.get("issue"),
+                                          container=entry["container"], started_at=entry["started_at"],
+                                          stopped_at=entry.get("stopped_at"))
+            if changed and isinstance(entry.get("prompt"), str) and entry["prompt"]:
+                # The registry stored it redacted; redacting again keeps a hand-edited entry safe.
+                store.add_events(thread_id, [worker_events.prompt_event(
+                    f"prompt-{entry['container']}", entry["prompt"],
+                    entry.get("prompt_at") or entry["started_at"],
+                    (entry.get("broker_token"), entry.get("key")))])
         except Exception as exc:  # noqa: BLE001 - one bad entry must not hide the rest
             print(f"messenger: could not mirror {entry['container']} ({exc})", file=sys.stderr)
             continue

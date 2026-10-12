@@ -14,6 +14,8 @@ export type Thread = {
   /** The job API client that submitted this thread; null for the owner's own. */
   api_client?: string | null;
   messages?: OwnerMessage[]; live_usage?: LiveUsage | null;
+  /** While a worker is busy on the thread: its liveness for the working indicator; null otherwise. */
+  activity?: Activity | null;
   /** The model the current attempt launched with; "" before the first launch. */
   model?: string;
   /** How far the current attempt's publishing got: "launched" (checking), "committed", "pushed", "pr"; "" before a launch. */
@@ -48,6 +50,8 @@ export type StandingTeam = { id: string; team: Team; context_count: number };
 export type EventRole = "" | "lead" | "builder" | "piece-review" | "final-review";
 /** The running worker's broker grant so far (frontier workers only). */
 export type LiveUsage = { provider: string | null; input_tokens: number; output_tokens: number; requests: number; denied: number; budget: number; active: number };
+/** The newest worker event's time (null before the first) and the tool still running, if any. */
+export type Activity = { last_event_at: string | null; tool: string | null };
 export type Bead = { seq: number; title: string; state: string; note: string };
 export type BeadPlan = { series: number; beads: Bead[] };
 export type OwnerMessage = { text: string; created_at: string; delivered: boolean };
