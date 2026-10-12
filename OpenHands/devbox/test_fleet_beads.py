@@ -135,6 +135,12 @@ class WriteTests(unittest.TestCase):
         self.assertEqual(self.calls[0], ["reopen", "fleet-abc"])
         self.assertEqual(self.calls[1], ["unclaim", "fleet-abc", "--force"])
 
+    def test_add_and_remove_label_touch_only_that_label(self):
+        beads.add_label("fleet-abc", "blocked:external")
+        beads.remove_label("fleet-abc", "blocked:external")
+        self.assertEqual(self.calls[0], ["update", "fleet-abc", "--add-label", "blocked:external"])
+        self.assertEqual(self.calls[1], ["update", "fleet-abc", "--remove-label", "blocked:external"])
+
     def test_set_description_replaces_the_body(self):
         beads.set_description("fleet-abc", "new body")
         self.assertEqual(self.calls[0], ["update", "fleet-abc", "-d", "new body"])

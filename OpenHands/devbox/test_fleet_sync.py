@@ -41,14 +41,14 @@ class SyncRepoTests(unittest.TestCase):
         return f"bead-for-{external_ref}"
 
     def test_new_issue_becomes_a_bead_keyed_by_external_ref(self):
-        sync.sync_repo("o/r", [issue(1)], lambda n: [], existing={})
+        sync.sync_repo("o/r", [issue(1)], existing={})
 
         self.assertEqual(self.created, ["gitea-o/r#1"])
 
     def test_existing_issue_is_not_created_twice(self):
         existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open"}}
 
-        sync.sync_repo("o/r", [issue(1)], lambda n: [], existing=existing)
+        sync.sync_repo("o/r", [issue(1)], existing=existing)
 
         self.assertEqual(self.created, [])
 
@@ -57,39 +57,124 @@ class SyncRepoTests(unittest.TestCase):
         # the Gitea issue. Recreating it here would resurrect finished work.
         existing = {"gitea-o/r#1": {"id": "bead-1", "status": "closed"}}
 
-        sync.sync_repo("o/r", [issue(1)], lambda n: [], existing=existing)
+        sync.sync_repo("o/r", [issue(1)], existing=existing)
 
         self.assertEqual(self.created, [])
 
-    def test_dependencies_are_mirrored_as_beads_links(self):
-        issues = [issue(1), issue(2)]
 
-        sync.sync_repo("o/r", issues, lambda n: [1] if n == 2 else [], existing={})
+class LinkBlockersTests(unittest.TestCase):
+    """Dependencies are linked after every repository has synced, so a blocker in
+    one repository can hold back an issue in another."""
 
-        self.assertIn(("bead-for-gitea-o/r#2", "bead-for-gitea-o/r#1"), self.deps)
+    def setUp(self):
+        self.deps = []
+        self.removed = []
+        self.added = []
+        self.unlabelled = []
+        self.patches = [
+            patch("fleet.sync.beads.dep_add", side_effect=lambda a, b: self.deps.append((a, b))),
+            patch("fleet.sync.beads.dep_remove", side_effect=lambda a, b: self.removed.append((a, b))),
+            patch("fleet.sync.beads.add_label", side_effect=lambda i, l: self.added.append((i, l))),
+            patch("fleet.sync.beads.remove_label",
+                  side_effect=lambda i, l: self.unlabelled.append((i, l))),
+        ]
+        for p in self.patches:
+            p.start()
 
-    def test_a_blocker_outside_the_synced_set_is_skipped_rather_than_crashing(self):
-        sync.sync_repo("o/r", [issue(2)], lambda n: [99], existing={})
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def test_a_same_repo_dependency_is_mirrored_as_a_beads_link(self):
+        ids = {"gitea-o/r#1": "b1", "gitea-o/r#2": "b2"}
+
+        sync.link_blockers(["o/r"], ids, {"gitea-o/r#2": [("o/r", 1, "open")]}, existing={})
+
+        self.assertEqual(self.deps, [("b2", "b1")])
+
+    def test_a_blocker_in_another_repository_is_linked_to_that_repositorys_bead(self):
+        ids = {"gitea-o/a#1": "a1", "gitea-o/b#1": "b1", "gitea-o/b#5": "b5"}
+
+        sync.link_blockers(["o/a", "o/b"], ids, {"gitea-o/b#1": [("o/a", 1, "open")]},
+                           existing={})
+
+        # Not o/b#1 or o/b#5: the blocker's own repository decides which bead.
+        self.assertEqual(self.deps, [("b1", "a1")])
+
+    def test_a_blocker_named_in_other_casing_links_the_enrolled_repositorys_bead(self):
+        ids = {"gitea-o/a#1": "a1", "gitea-o/b#1": "b1"}
+
+        sync.link_blockers(["o/a", "o/b"], ids, {"gitea-o/b#1": [("O/A", 1, "open")]},
+                           existing={})
+
+        self.assertEqual((self.deps, self.added), ([("b1", "a1")], []))
+
+    def test_an_open_blocker_the_fleet_does_not_track_marks_the_bead_waiting(self):
+        ids = {"gitea-o/b#1": "b1"}
+
+        sync.link_blockers(["o/b"], ids, {"gitea-o/b#1": [("o/human", 3, "open")]}, existing={})
 
         self.assertEqual(self.deps, [])
+        self.assertEqual(self.added, [("b1", sync.WAITING_LABEL)])
+
+    def test_a_closed_untracked_blocker_does_not_hold_the_bead(self):
+        ids = {"gitea-o/b#1": "b1"}
+
+        sync.link_blockers(["o/b"], ids, {"gitea-o/b#1": [("o/human", 3, "closed")]},
+                           existing={})
+
+        self.assertEqual((self.deps, self.added), ([], []))
+
+    def test_the_waiting_label_is_cleared_once_the_untracked_blocker_closes(self):
+        ids = {"gitea-o/b#1": "b1"}
+        existing = {"gitea-o/b#1": {"id": "b1", "labels": ["tier:local", sync.WAITING_LABEL]}}
+
+        sync.link_blockers(["o/b"], ids, {"gitea-o/b#1": [("o/human", 3, "closed")]},
+                           existing=existing)
+
+        self.assertEqual(self.unlabelled, [("b1", sync.WAITING_LABEL)])
+
+    def test_an_already_waiting_bead_is_not_relabelled(self):
+        ids = {"gitea-o/b#1": "b1"}
+        existing = {"gitea-o/b#1": {"id": "b1", "labels": [sync.WAITING_LABEL]}}
+
+        sync.link_blockers(["o/b"], ids, {"gitea-o/b#1": [("o/human", 3, "open")]},
+                           existing=existing)
+
+        self.assertEqual((self.added, self.unlabelled), ([], []))
 
     def _linked(self, *targets):
         deps = [{"issue_id": "bead-2", "depends_on_id": t, "type": "blocks"} for t in targets]
         return {"gitea-o/r#1": {"id": "bead-1", "status": "open"},
                 "gitea-o/r#2": {"id": "bead-2", "status": "open", "dependencies": deps},
                 "gitea-o/r#3": {"id": "bead-3", "status": "open"},
+                "gitea-o/a#1": {"id": "bead-a", "status": "open"},
                 "gitea-other/r#1": {"id": "bead-x", "status": "open"},
                 "bead-o/r#t-1": {"id": "bead-local", "status": "open"}}
 
+    def _ids(self, existing):
+        return {ref: bead["id"] for ref, bead in existing.items() if ref.startswith("gitea-o/")}
+
     def test_a_dependency_deleted_in_gitea_is_removed_from_beads(self):
-        sync.sync_repo("o/r", [issue(1), issue(2), issue(3)],
-                       lambda n: [3] if n == 2 else [], existing=self._linked("bead-1", "bead-3"))
+        existing = self._linked("bead-1", "bead-3")
+
+        sync.link_blockers(["o/r", "o/a"], self._ids(existing),
+                           {"gitea-o/r#2": [("o/r", 3, "open")]}, existing=existing)
 
         self.assertEqual(self.removed, [("bead-2", "bead-1")])
 
+    def test_a_cross_repo_dependency_deleted_in_gitea_is_removed_from_beads(self):
+        existing = self._linked("bead-a")
+
+        sync.link_blockers(["o/r", "o/a"], self._ids(existing), {}, existing=existing)
+
+        self.assertEqual(self.removed, [("bead-2", "bead-a")])
+
     def test_links_sync_did_not_make_are_left_alone(self):
-        sync.sync_repo("o/r", [issue(1), issue(2)], lambda n: [],
-                       existing=self._linked("bead-x", "bead-local", "bead-unknown"))
+        # bead-x is in a repository this scan did not sync, so its link stays.
+        existing = self._linked("bead-x", "bead-local", "bead-unknown")
+
+        sync.link_blockers(["o/r", "o/a"], self._ids(existing), {}, existing=existing)
 
         self.assertEqual(self.removed, [])
 
@@ -112,21 +197,21 @@ class DescopeTests(unittest.TestCase):
     def test_a_bead_whose_issue_left_scope_is_closed(self):
         existing = {"gitea-o/r#9": {"id": "bead-9", "status": "open"}}
 
-        sync.sync_repo("o/r", [], lambda n: [], existing=existing)
+        sync.sync_repo("o/r", [], existing=existing)
 
         self.assertEqual(self.closed, ["bead-9"])
 
     def test_an_already_closed_bead_is_not_closed_again(self):
         existing = {"gitea-o/r#9": {"id": "bead-9", "status": "closed"}}
 
-        sync.sync_repo("o/r", [], lambda n: [], existing=existing)
+        sync.sync_repo("o/r", [], existing=existing)
 
         self.assertEqual(self.closed, [])
 
     def test_another_repositorys_beads_are_untouched(self):
         existing = {"gitea-other/repo#1": {"id": "bead-x", "status": "open"}}
 
-        sync.sync_repo("o/r", [], lambda n: [], existing=existing)
+        sync.sync_repo("o/r", [], existing=existing)
 
         self.assertEqual(self.closed, [])
 
@@ -151,12 +236,12 @@ class TierLabelTests(unittest.TestCase):
 
     def test_a_declared_small_tier_is_kept_and_local_coder_still_maps_to_local(self):
         sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"]),
-                               self._issue(2, ["agent", "tier:local-coder"])], lambda n: [], existing={})
+                               self._issue(2, ["agent", "tier:local-coder"])], existing={})
 
         self.assertEqual(self.created, [("gitea-o/r#1", ["tier:local-small"]), ("gitea-o/r#2", ["tier:local"])])
 
     def test_a_project_defaulting_to_the_small_tier_labels_new_beads_with_it(self):
-        sync.sync_repo("o/r", [self._issue(1, ["agent"])], lambda n: [], existing={}, default_tier="local-small")
+        sync.sync_repo("o/r", [self._issue(1, ["agent"])], existing={}, default_tier="local-small")
 
         self.assertEqual(self.created, [("gitea-o/r#1", ["tier:local-small"])])
 
@@ -170,12 +255,12 @@ class TierLabelTests(unittest.TestCase):
 
     def test_a_new_bead_carries_the_issues_tier_label(self):
         sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:frontier"])],
-                       lambda n: [], existing={})
+                       existing={})
 
         self.assertEqual(self.created, [("gitea-o/r#1", ["tier:frontier"])])
 
     def test_an_issue_without_a_tier_label_creates_an_unlabelled_bead(self):
-        sync.sync_repo("o/r", [self._issue(1, ["agent"])], lambda n: [], existing={})
+        sync.sync_repo("o/r", [self._issue(1, ["agent"])], existing={})
 
         self.assertEqual(self.created, [("gitea-o/r#1", ["tier:local"])])
 
@@ -183,7 +268,7 @@ class TierLabelTests(unittest.TestCase):
         existing = {"gitea-o/r#1": {"id": "bead-1", "status": "open", "labels": []}}
 
         sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:claude"])],
-                       lambda n: [], existing=existing)
+                       existing=existing)
 
         self.assertEqual(self.labelled, [("bead-1", ["tier:frontier"])])
 
@@ -195,7 +280,7 @@ class TierLabelTests(unittest.TestCase):
                                     "metadata": {"attempts_local": 2}}}
 
         sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local"])],
-                       lambda n: [], existing=existing)
+                       existing=existing)
 
         self.assertEqual(self.labelled, [])
 
@@ -204,7 +289,7 @@ class TierLabelTests(unittest.TestCase):
                                     "metadata": {"repo": "o/r", "issue": 1}}}
 
         sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"])],
-                       lambda n: [], existing=existing)
+                       existing=existing)
 
         self.assertEqual(self.labelled, [("bead-1", ["tier:local-small"])])
 
@@ -213,7 +298,7 @@ class TierLabelTests(unittest.TestCase):
                                     "metadata": {"attempts_local": 1}}}
 
         sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"])],
-                       lambda n: [], existing=existing)
+                       existing=existing)
 
         self.assertEqual(self.labelled, [])
 
@@ -222,7 +307,7 @@ class TierLabelTests(unittest.TestCase):
                                     "metadata": {"attempts_local_small": 2}}}
 
         sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local"])],
-                       lambda n: [], existing=existing)
+                       existing=existing)
 
         self.assertEqual(self.labelled, [])
 
@@ -231,7 +316,7 @@ class TierLabelTests(unittest.TestCase):
                                     "metadata": {}}}
 
         sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"])],
-                       lambda n: [], existing=existing)
+                       existing=existing)
 
         self.assertEqual(self.labelled, [])
 
@@ -240,7 +325,7 @@ class TierLabelTests(unittest.TestCase):
                                     "labels": ["agent-stuck", "tier:local"], "metadata": {}}}
 
         sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"])],
-                       lambda n: [], existing=existing)
+                       existing=existing)
 
         self.assertEqual(self.labelled, [("bead-1", ["agent-stuck", "tier:local-small"])])
 
@@ -252,7 +337,7 @@ class TierLabelTests(unittest.TestCase):
                                             "metadata": {}, **extra}}
 
                 sync.sync_repo("o/r", [self._issue(1, ["agent", "tier:local-small"])],
-                               lambda n: [], existing=existing)
+                               existing=existing)
 
                 self.assertEqual(self.labelled, [])
 

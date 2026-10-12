@@ -10,6 +10,7 @@ import io
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -349,52 +350,38 @@ class BlockersTests(unittest.TestCase):
 
         def fake_gitea(path, token, method="GET", payload=None):
             seen["path"] = path
-            return [{"number": 1}, {"number": 2, "repository": {"full_name": "o/other"}}]
+            return [{"number": 1, "state": "open"},
+                    {"number": 2, "state": "closed", "repository": {"full_name": "o/other"}}]
 
         with patch.object(scan, "gitea", side_effect=fake_gitea):
             result = scan.blockers("o/r", 3, "token")
 
         self.assertEqual(seen["path"], "/repos/o/r/issues/3/dependencies")
-        self.assertEqual(result, [("o/r", 1), ("o/other", 2)])
+        self.assertEqual(result, [("o/r", 1, "open"), ("o/other", 2, "closed")])
 
     def test_no_dependencies_is_an_empty_list(self):
         with patch.object(scan, "gitea", return_value=None):
             self.assertEqual(scan.blockers("o/r", 3, "token"), [])
 
-    def test_sync_links_only_same_repo_blockers(self):
-        """o/b#1 blocked by o/a#1 must not read as o/b#1 blocking itself."""
-        seen = {}
+    def test_sync_hands_every_repos_blockers_to_one_link_pass(self):
+        """o/b#1 blocked by o/a#1 is linked across repositories, not dropped."""
+        linked = {}
 
-        def fake_sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
-            seen[repo] = blockers_for(1)
-            return {}
+        def fake_link(repos, ids, blockers_by_ref, existing):
+            linked.update(repos=repos, blockers=blockers_by_ref)
 
-        deps = [{"number": 1, "repository": {"full_name": "o/a"}}, {"number": 2}]
+        deps = [{"number": 1, "state": "open", "repository": {"full_name": "o/a"}},
+                {"number": 2, "state": "open"}]
         with patch.object(scan, "open_issues", return_value=[{"number": 1}]), \
                 patch.object(scan, "gitea", return_value=deps), \
                 patch.object(scan, "project_settings", return_value={"tier": "local"}), \
                 patch.object(scan.beads, "index_by_external_ref", return_value={}), \
-                patch.object(scan.sync, "sync_repo", side_effect=fake_sync_repo):
+                patch.object(scan.sync, "sync_repo", return_value={}), \
+                patch.object(scan.sync, "link_blockers", side_effect=fake_link):
             scan.sync_all(["o/b"], "token")
 
-        self.assertEqual(seen, {"o/b": [2]})
-
-    def test_sync_links_a_same_repo_blocker_named_in_other_casing(self):
-        seen = {}
-
-        def fake_sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
-            seen[repo] = blockers_for(1)
-            return {}
-
-        deps = [{"number": 2, "repository": {"full_name": "O/B"}}]
-        with patch.object(scan, "open_issues", return_value=[{"number": 1}]), \
-                patch.object(scan, "gitea", return_value=deps), \
-                patch.object(scan, "project_settings", return_value={"tier": "local"}), \
-                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
-                patch.object(scan.sync, "sync_repo", side_effect=fake_sync_repo):
-            scan.sync_all(["o/b"], "token")
-
-        self.assertEqual(seen, {"o/b": [2]})
+        self.assertEqual(linked, {"repos": ["o/b"], "blockers": {
+            "gitea-o/b#1": [("o/a", 1, "open"), ("o/b", 2, "open")]}})
 
 
 class IssueHealthTests(unittest.TestCase):
@@ -461,16 +448,101 @@ class SyncAllTests(unittest.TestCase):
     def test_each_enrolled_repo_is_synced_with_its_own_issues(self):
         synced = []
 
-        def fake_sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
+        def fake_sync_repo(repo, issues, existing, default_tier="local"):
             synced.append((repo, [i["number"] for i in issues]))
             return {}
 
         with patch.object(scan, "open_issues", side_effect=lambda r, t: [{"number": 1}]), \
+                patch.object(scan, "blockers", return_value=[]), \
+                patch.object(scan, "project_settings", return_value={"tier": "local"}), \
                 patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.sync, "link_blockers"), \
                 patch.object(scan.sync, "sync_repo", side_effect=fake_sync_repo):
             scan.sync_all(["o/a", "o/b"], "token")
 
         self.assertEqual(synced, [("o/a", [1]), ("o/b", [1])])
+
+    def test_blockers_are_linked_once_every_repository_has_synced(self):
+        """A blocker in o/a can only be linked from o/b after o/a's beads exist."""
+        order = []
+        linked = {}
+
+        def fake_sync_repo(repo, issues, existing, default_tier="local"):
+            order.append(repo)
+            return {f"gitea-{repo}#1": f"{repo}-bead"}
+
+        def fake_link(repos, ids, blockers_by_ref, existing):
+            order.append("link")
+            linked.update(ids=ids, blockers=blockers_by_ref)
+
+        cross = [("o/a", 1, "open")]
+        with patch.object(scan, "open_issues", side_effect=lambda r, t: [{"number": 1}]), \
+                patch.object(scan, "blockers",
+                             side_effect=lambda r, n, t: cross if r == "o/b" else []), \
+                patch.object(scan, "project_settings", return_value={"tier": "local"}), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.sync, "link_blockers", side_effect=fake_link), \
+                patch.object(scan.sync, "sync_repo", side_effect=fake_sync_repo):
+            scan.sync_all(["o/a", "o/b"], "token")
+
+        self.assertEqual(order, ["o/a", "o/b", "link"])
+        self.assertEqual(linked["ids"], {"gitea-o/a#1": "o/a-bead", "gitea-o/b#1": "o/b-bead"})
+        self.assertEqual(linked["blockers"], {"gitea-o/a#1": [], "gitea-o/b#1": cross})
+
+
+@unittest.skipUnless(shutil.which("bd") and shutil.which("git"), "real bd and git required")
+class CrossRepoBlockerDispatchTests(unittest.TestCase):
+    """Sync then claim against a real bd in a temporary database: dispatch must
+    skip work blocked from another repository and take it once the blocker is
+    done."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        db = Path(self.temp.name)
+        subprocess.run(["git", "init", "-q", str(db)], check=True)
+        subprocess.run([shutil.which("bd"), "init", "--prefix", "t", "--non-interactive",
+                        "--init-if-missing", "--stealth"], cwd=db, check=True,
+                       capture_output=True, text=True)
+        for name, value in (("BD_BIN", shutil.which("bd")), ("DB_DIR", db)):
+            patcher = patch.object(scan.beads, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.deps = {}
+
+    def _sync(self):
+        issues = {"o/a": [{"number": 1, "title": "api", "labels": [{"name": "agent"}]}],
+                  "o/b": [{"number": 1, "title": "ui", "labels": [{"name": "agent"}]}]}
+        with patch.object(scan, "open_issues", side_effect=lambda r, t: issues[r]), \
+                patch.object(scan, "blockers",
+                             side_effect=lambda r, n, t: self.deps.get((r, n), [])), \
+                patch.object(scan, "project_settings", return_value={"tier": "local"}):
+            return scan.sync_all(["o/a", "o/b"], "token")
+
+    def _claim(self):
+        bead = scan.beads.ready_claim(actor="local-fleet",
+                                      exclude_labels=[scan.sync.WAITING_LABEL])
+        return bead and bead["external_ref"]
+
+    def test_an_issue_blocked_from_another_repo_waits_for_that_repos_work(self):
+        self.deps[("o/b", 1)] = [("o/a", 1, "open")]
+        ids = self._sync()
+
+        self.assertEqual(self._claim(), "gitea-o/a#1")
+        self.assertIsNone(self._claim())  # o/b#1 is held while o/a#1 is unfinished
+
+        scan.beads.close(ids["gitea-o/a#1"])
+        self.assertEqual(self._claim(), "gitea-o/b#1")
+
+    def test_an_issue_blocked_by_untracked_work_waits_until_it_closes(self):
+        self.deps[("o/b", 1)] = [("o/human", 4, "open")]
+        self._sync()
+        self.assertEqual(self._claim(), "gitea-o/a#1")
+        self.assertIsNone(self._claim())
+
+        self.deps[("o/b", 1)] = [("o/human", 4, "closed")]
+        self._sync()
+        self.assertEqual(self._claim(), "gitea-o/b#1")
 
 
 class SyncIsObservationalTests(unittest.TestCase):

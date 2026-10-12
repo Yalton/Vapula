@@ -1198,14 +1198,21 @@ def sync_all(repos, token):
     """
     existing = beads.index_by_external_ref()
     ids = {}
+    blockers_by_ref = {}
     for repo in repos:
+        issues = open_issues(repo, token)
         ids.update(sync.sync_repo(
             repo,
-            open_issues(repo, token),
-            lambda number, r=repo: [n for owner, n in blockers(r, number, token) if owner.lower() == r.lower()],
+            issues,
             existing,
             default_tier=project_settings(repo, token)["tier"],
         ))
+        for issue in issues:
+            blockers_by_ref[sync.external_ref(repo, issue["number"])] = \
+                blockers(repo, issue["number"], token)
+    # Linked only now: a blocker in a later repository has no bead until its
+    # own repository has synced.
+    sync.link_blockers(repos, ids, blockers_by_ref, existing)
     return ids
 
 
@@ -1555,7 +1562,8 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         print(f"  no settings agent takes {label.split(':', 1)[1]} tickets; left unclaimed")
     blocked = usage.unavailable_tiers(used) + missing
     exclude = (blocked
-               + ["tier:claude", "tier:codex", "tier:local-coder", STUCK_LABEL])
+               + ["tier:claude", "tier:codex", "tier:local-coder", STUCK_LABEL,
+                  sync.WAITING_LABEL])
     if dry_run:
         # Read-only: claiming here would leave beads in_progress with no worker
         # behind them, which is the opposite of what a dry run is for.
@@ -1943,14 +1951,16 @@ def sync_all_safely(repos, token):
 
 
 def blockers(repo, number, token):
-    """(repo, number) pairs blocking *number*, from Gitea's native dependency graph.
+    """(repo, number, state) for each issue blocking *number*, from Gitea's
+    native dependency graph.
 
     Replaces parsing "Depends on #N" out of the issue body: re.search takes only
     the first match, so an issue with two prerequisites silently lost one, and
     nothing checked for cycles. A blocker may live in another repository.
     """
     found = gitea(f"/repos/{repo}/issues/{number}/dependencies", token) or []
-    return [((dep.get("repository") or {}).get("full_name") or repo, dep["number"])
+    return [((dep.get("repository") or {}).get("full_name") or repo, dep["number"],
+             dep.get("state"))
             for dep in found]
 
 
@@ -1992,7 +2002,7 @@ def project_issue_health(repos, token):
                 seen = {issue_ref(repo, number)}
                 pending = list(blockers(repo, number, token))
                 while pending:
-                    upstream = pending.pop()
+                    upstream = pending.pop()[:2]
                     ref = issue_ref(*upstream)
                     if ref in seen:
                         continue

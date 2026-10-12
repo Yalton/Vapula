@@ -188,6 +188,15 @@ def set_labels(bead_id, labels):
     run_json(["update", bead_id, "--set-labels", ",".join(labels)])
 
 
+def add_label(bead_id, label):
+    """Add one label, leaving the tier and every other label in place."""
+    run_json(["update", bead_id, "--add-label", label])
+
+
+def remove_label(bead_id, label):
+    run_json(["update", bead_id, "--remove-label", label])
+
+
 def reopen_closed(bead_id):
     """Return a closed bead to open and unclaimed (a repo bead the fleet works again).
 
