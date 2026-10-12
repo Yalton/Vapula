@@ -41,9 +41,29 @@ SPEC.loader.exec_module(scan)
 import fleet_test_guard  # noqa: E402  (needs the sys.path entry above)
 
 
+FORBIDDEN_BD = "/nonexistent/fleet-scan-unit-tests-must-not-run-bd"
+
+
 def setUpModule():
-    # No scanner test may run `docker rm --force` or reach the real broker.
+    # No scanner test may run `docker rm --force`, reach the real broker or
+    # read the host's fleet queue.
     fleet_test_guard.install(unittest.addModuleCleanup)
+    bd = patch.object(scan.beads, "BD_BIN", FORBIDDEN_BD)
+    bd.start()
+    unittest.addModuleCleanup(bd.stop)
+    # Nor may a beads-server stub be written under the host's real beads root.
+    stubs = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(stubs.cleanup)
+    root = patch.object(scan.server_beads, "STUB_ROOT", Path(stubs.name))
+    root.start()
+    unittest.addModuleCleanup(root.stop)
+
+
+def empty_precheck(test):
+    """Dispatch's CI precheck reads the ready queue; give it an empty one."""
+    ready = patch.object(scan.beads, "ready", return_value=[])
+    ready.start()
+    test.addCleanup(ready.stop)
 
 
 class HostGuardTests(unittest.TestCase):
@@ -56,6 +76,13 @@ class HostGuardTests(unittest.TestCase):
             scan.isolation._run(["ps"])
         with self.assertRaises(scan.broker_client.BrokerUnavailable):
             scan.broker_client.revoke("fleet-test-worker")
+
+    def test_scanner_tests_cannot_reach_the_real_fleet_queue(self):
+        # An unstubbed bd call is a missing binary on every host, never a read
+        # of whatever queue happens to live at the default DB_DIR.
+        self.assertFalse(os.path.exists(scan.beads.BD_BIN))
+        with self.assertRaises(FileNotFoundError):
+            scan.beads.run(["ready"])
 
 
 def pull(number, author="openhands-bot", head_sha="head", base_sha="base"):
@@ -352,6 +379,23 @@ class BlockersTests(unittest.TestCase):
 
         self.assertEqual(seen, {"o/b": [2]})
 
+    def test_sync_links_a_same_repo_blocker_named_in_other_casing(self):
+        seen = {}
+
+        def fake_sync_repo(repo, issues, blockers_for, existing, default_tier="local"):
+            seen[repo] = blockers_for(1)
+            return {}
+
+        deps = [{"number": 2, "repository": {"full_name": "O/B"}}]
+        with patch.object(scan, "open_issues", return_value=[{"number": 1}]), \
+                patch.object(scan, "gitea", return_value=deps), \
+                patch.object(scan, "project_settings", return_value={"tier": "local"}), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.sync, "sync_repo", side_effect=fake_sync_repo):
+            scan.sync_all(["o/b"], "token")
+
+        self.assertEqual(seen, {"o/b": [2]})
+
 
 class IssueHealthTests(unittest.TestCase):
     def test_cross_repo_stuck_blocker_marks_dependent_blocked(self):
@@ -373,6 +417,36 @@ class IssueHealthTests(unittest.TestCase):
             if path.endswith("/dependencies"):
                 return []
             return {"state": "open", "labels": [{"name": scan.STUCK_LABEL}] if "/o/a/" in path else []}
+
+        with patch.object(scan.beads, "list_all", return_value=tracked), \
+                patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan, "project_stall_notice"), \
+                patch.object(scan, "clear_stall_notice"):
+            scan.project_issue_health(["o/a", "o/b"], "token")
+
+        self.assertIn(("/repos/o/b/issues/1/labels", {"labels": [11]}), posted)
+
+
+    def test_blocker_named_in_other_casing_still_marks_dependent_blocked(self):
+        """Gitea repository names are case-insensitive; o/a and O/A are one repo."""
+        tracked = [
+            {"id": "a-1", "status": "open", "labels": [scan.STUCK_LABEL],
+             "metadata": {"repo": "o/a", "issue": 1}},
+            {"id": "b-1", "status": "open", "labels": [], "metadata": {"repo": "o/b", "issue": 1}},
+        ]
+        posted = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            if path.endswith("/labels?limit=100"):
+                return [{"name": "agent-stuck", "id": 10}, {"name": "agent-blocked", "id": 11}]
+            if method == "POST":
+                posted.append((path, payload))
+                return {}
+            if path == "/repos/o/b/issues/1/dependencies":
+                return [{"number": 1, "repository": {"full_name": "O/A"}}]
+            if path.endswith("/dependencies"):
+                return []
+            return {"state": "open", "labels": []}
 
         with patch.object(scan.beads, "list_all", return_value=tracked), \
                 patch.object(scan, "gitea", side_effect=fake_gitea), \
@@ -409,6 +483,9 @@ class SyncIsObservationalTests(unittest.TestCase):
 
 
 class DispatchTests(unittest.TestCase):
+    def setUp(self):
+        empty_precheck(self)
+
     VIEW = {"repo": "o/r", "issue": 4, "title": "t", "bead": "fleet-4", "attempt": "normal"}
     def _bead(self, number):
         return {
@@ -464,11 +541,13 @@ class DispatchTests(unittest.TestCase):
     def test_a_failed_launch_reopens_the_bead_rather_than_stranding_it(self):
         with patch.object(scan.beads, "ready_claim", side_effect=[self._bead(1), None]), \
                 patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan.beads, "set_metadata"), \
                 patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
-                patch.object(scan, "spawn", side_effect=RuntimeError("launch down")):
+                patch.object(scan, "spawn", side_effect=RuntimeError("launch down")) as spawn:
             count = scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
 
         self.assertEqual(count, 0)
+        spawn.assert_called_once()
         reopen.assert_called_once_with("fleet-1")
 
 
@@ -497,6 +576,38 @@ class BeadReconcileTests(unittest.TestCase):
         # dies repeatedly escalates instead of being retried forever.
         set_metadata.assert_called_once_with("fleet-1", attempts_local=1)
         self.assertTrue(any("comments" in c.args[0] for c in gitea.call_args_list))
+
+    def test_dead_workers_in_one_repo_share_the_closed_pull_pages(self):
+        """merged_candidate_pull pages up to 20 x 50 closed pulls; a second dead
+        worker in the same repo must not page through them again this scan."""
+        dead = [{"id": f"fleet-{n}", "status": "in_progress", "metadata": {
+            "repo": repo, "issue": n, "candidate_branch": f"fix/issue-{n}",
+            "candidate_commit": f"c{n}", **worker_metadata(conversation=f"conv-{n}")}}
+            for n, repo in ((1, "o/r"), (2, "O/R"))]
+        fetched = []
+
+        def fake_gitea(path, token, method="GET", payload=None):
+            found = re.search(r"/pulls\?state=closed&limit=50&page=(\d+)$", path)
+            if found:
+                fetched.append(path)
+                return [{"number": 100 + n, "head": {"ref": "other", "sha": "x"}} for n in range(50)] \
+                    if found.group(1) == "1" else []
+            return {}
+
+        with patch.object(scan.beads, "list_all", return_value=dead), \
+                patch.object(scan, "finalize_terminal_candidate", return_value=False), \
+                patch.object(scan, "has_open_pr", return_value=False), \
+                patch.object(scan.isolation, "terminal_status", return_value="ERROR"), \
+                patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "project_settings", return_value={"ladder": ["local", "claude"]}), \
+                patch.object(scan.beads, "set_labels"), \
+                patch.object(scan.beads, "reopen") as reopen:
+            scan.reconcile("token")
+
+        self.assertEqual(sorted(c.args[0] for c in reopen.call_args_list), ["fleet-1", "fleet-2"])
+        self.assertEqual(fetched, ["/repos/o/r/pulls?state=closed&limit=50&page=1",
+                                   "/repos/o/r/pulls?state=closed&limit=50&page=2"])
 
     def test_scan_timeout_escapes_reconciliation(self):
         with patch.object(scan.beads, "list_all", return_value=self._in_progress()), \
@@ -1019,6 +1130,9 @@ class DirectPullTests(unittest.TestCase):
 
 
 class WorkerBaseTests(unittest.TestCase):
+    def setUp(self):
+        empty_precheck(self)
+
     def test_a_worker_is_launched_against_the_integration_branch(self):
         bead = {"id": "fleet-1", "labels": ["tier:local"], "metadata": {"repo": "o/r", "issue": 1}}
         seen = {}
@@ -1245,6 +1359,9 @@ class ReviewPullTests(unittest.TestCase):
 
 
 class FrontierRoutingTests(unittest.TestCase):
+    def setUp(self):
+        empty_precheck(self)
+
     def test_a_spent_provider_is_excluded_from_the_claim(self):
         seen = {}
 
@@ -1588,6 +1705,18 @@ class DispatchCiPrecheckTests(unittest.TestCase):
         self.assertEqual(set_metadata.call_args.kwargs["phase"], scan.PHASE_STUCK)
         self.assertEqual(len(comments), 1)
         self.assertIn("no CI workflow", comments[0])
+
+    def test_a_failed_precheck_reports_why_bd_failed_and_dispatch_continues(self):
+        failure = scan.subprocess.CalledProcessError(
+            1, ["bd", "ready"], stderr="Error: no beads database found\n")
+        with patch.object(scan, "provider_usage", return_value={"claude": 5.0, "codex": 5.0}), \
+                patch.object(scan.beads, "ready", side_effect=failure), \
+                patch.object(scan.beads, "ready_claim", return_value=None) as ready_claim, \
+                patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False)
+        ready_claim.assert_called_once()
+        self.assertIn("CI precheck skipped", stderr.getvalue())
+        self.assertIn("no beads database found", stderr.getvalue())
 
     VALID = "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
 
@@ -3404,6 +3533,7 @@ class BeadIntakeTests(unittest.TestCase):
                 patch.object(scan.server_beads, "reachable", return_value=reachable), \
                 patch.object(scan.server_beads, "claim", side_effect=claims) as claim, \
                 patch.object(scan.server_beads, "release", return_value=released) as release, \
+                patch.object(scan.server_beads, "waiting", return_value=[]), \
                 patch.object(scan.beads, "index_by_external_ref", return_value=index or {}), \
                 patch.object(scan.beads, "create", side_effect=list(created) * 10) as create, \
                 patch.object(scan.usage, "unavailable_tiers", return_value=list(blocked)), \
@@ -3535,6 +3665,169 @@ class BeadIntakeTests(unittest.TestCase):
         release.assert_called_once()
         self.assertEqual(release.call_args.args, ("vap", "vap-2", "fleet queue write failed"))
         self.assertIn("bd: locked", errors)
+
+
+class CrossDatabaseBlockerTests(unittest.TestCase):
+    """fleet_blocked_by (vap-y6j.14): park on claim, wake once every blocker closes."""
+
+    SETTINGS = {"o/r": {"ladder": ["local", "frontier"], "beads": {"database": "vap"}},
+                "o/w": {"ladder": ["local", "frontier"], "beads": {"database": "wel"}}}
+
+    def setUp(self):
+        self.store = {}
+
+    def bead(self, database, bead_id, *, status="open", labels=(), blocked_by=None):
+        metadata = {"fleet_blocked_by": blocked_by} if blocked_by is not None else {}
+        self.store[database, bead_id] = {"id": bead_id, "title": bead_id, "description": "Do it.",
+                                         "status": status, "labels": list(labels), "metadata": metadata}
+
+    def labels(self, database, bead_id):
+        return self.store[database, bead_id]["labels"]
+
+    def intake(self, budget=3, waiting_error=()):
+        store, server = self.store, scan.server_beads
+        shown = []
+
+        def claim(database):
+            for (db, _), row in sorted(store.items()):
+                if db == database and row["status"] == "open" and not set(row["labels"]) & set(
+                        server.EXCLUDED_LABELS):
+                    row.update(status="in_progress", assignee="fleet")
+                    return json.loads(json.dumps(row))
+            return None
+
+        def show(database, bead_id):
+            shown.append(database)
+            row = store.get((database, bead_id))
+            return json.loads(json.dumps(row)) if row else None
+
+        def waiting(database):
+            if database in waiting_error:
+                raise server.Unreachable("down")
+            return [json.loads(json.dumps(row)) for (db, _), row in sorted(store.items())
+                    if db == database and server.WAITING_LABEL in row["labels"] and row["status"] != "closed"]
+
+        def add_labels(database, bead_id, labels):
+            store[database, bead_id]["labels"] += [l for l in labels if l not in store[database, bead_id]["labels"]]
+
+        def remove_labels(database, bead_id, labels):
+            store[database, bead_id]["labels"] = [l for l in store[database, bead_id]["labels"] if l not in labels]
+
+        def release(database, bead_id, reason):
+            store[database, bead_id].update(status="open", assignee=None)
+            return True
+
+        self.notes = []
+        with patch.object(scan, "project_settings", side_effect=lambda repo, _token: self.SETTINGS[repo]), \
+                patch.object(server, "reachable", return_value=True), \
+                patch.object(server, "claim", side_effect=claim), \
+                patch.object(server, "show", side_effect=show), \
+                patch.object(server, "waiting", side_effect=waiting), \
+                patch.object(server, "add_labels", side_effect=add_labels), \
+                patch.object(server, "remove_labels", side_effect=remove_labels), \
+                patch.object(server, "release", side_effect=release) as released, \
+                patch.object(server, "note", side_effect=lambda *a: self.notes.append(a)), \
+                patch.object(server, "run", side_effect=AssertionError("no live bd")), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.beads, "create", side_effect=lambda title, **kw: f"fleet-{title}") as create, \
+                patch.object(scan.usage, "unavailable_tiers", return_value=[]), \
+                patch.object(scan, "tiers_without_agent", return_value=[]), \
+                patch("builtins.print") as printed:
+            count = scan.intake_repo_beads(["o/r", "o/w"], "token", budget, {})
+        self.shown, self.released, self.printed = shown, released, printed
+        return count, [c.args[0] for c in create.call_args_list]
+
+    def test_a_bead_with_an_open_blocker_is_parked_and_released(self):
+        self.bead("vap", "vap-5", blocked_by="wel/wel-3")
+        self.bead("vap", "vap-6")
+        self.bead("wel", "wel-3", status="in_progress", labels=["x"])
+        count, queued = self.intake()
+        self.assertEqual(queued, ["vap-6"])  # a parked bead never starves its repo
+        self.assertEqual(count, 1)
+        self.assertEqual(self.store["vap", "vap-5"]["status"], "open")
+        self.assertIn("fleet:waiting", self.labels("vap", "vap-5"))
+        self.assertEqual(self.released.call_args_list[0].args[:2], ("vap", "vap-5"))
+        (note,) = [n for n in self.notes if n[1] == "vap-5"]
+        self.assertIn("wel/wel-3", note[2])
+
+    def test_a_waiting_bead_whose_blockers_closed_is_woken_and_claimed_the_same_scan(self):
+        self.bead("vap", "vap-5", labels=["fleet:waiting"], blocked_by="wel/wel-3,wel/wel-4")
+        self.bead("wel", "wel-3", status="closed")
+        self.bead("wel", "wel-4", status="closed")
+        count, queued = self.intake()
+        self.assertEqual((count, queued), (1, ["vap-5"]))
+        self.assertNotIn("fleet:waiting", self.labels("vap", "vap-5"))
+        self.assertEqual(self.store["vap", "vap-5"]["status"], "in_progress")
+
+    def test_a_waiting_bead_with_an_open_blocker_stays_parked_without_a_new_note(self):
+        self.bead("vap", "vap-5", labels=["fleet:waiting"], blocked_by="wel/wel-3")
+        self.bead("wel", "wel-3", labels=["x"])
+        count, queued = self.intake()
+        self.assertEqual(queued, ["wel-3"])
+        self.assertIn("fleet:waiting", self.labels("vap", "vap-5"))
+        self.assertEqual(self.notes, [])
+
+    def test_a_blocker_in_a_database_no_project_enrolls_is_never_queried(self):
+        self.bead("vap", "vap-5", blocked_by="cat/cat-9")
+        count, queued = self.intake()
+        self.assertEqual((count, queued), (0, []))
+        self.assertNotIn("cat", self.shown)
+        self.assertIn("fleet:waiting", self.labels("vap", "vap-5"))
+        (note,) = self.notes
+        self.assertIn("cat/cat-9", note[2])
+        self.assertIn("not enrolled", note[2])
+
+    def test_a_cross_database_cycle_gets_the_human_label_not_a_wake(self):
+        self.bead("vap", "vap-5", labels=["fleet:waiting"], blocked_by="wel/wel-3")
+        self.bead("wel", "wel-3", labels=["fleet:waiting"], blocked_by="vap/vap-5")
+        count, queued = self.intake()
+        self.assertEqual((count, queued), (0, []))
+        for database, bead_id in (("vap", "vap-5"), ("wel", "wel-3")):
+            self.assertIn("human", self.labels(database, bead_id))
+            self.assertIn("fleet:waiting", self.labels(database, bead_id))
+        self.assertEqual(len(self.notes), 2)
+        self.assertTrue(all("cycle" in n[2] and "vap/vap-5" in n[2] and "wel/wel-3" in n[2]
+                            for n in self.notes))
+        # Already with a human: the next scan notes nothing new.
+        self.notes.clear()
+        self.intake()
+        self.assertEqual(self.notes, [])
+
+    def test_a_waiting_bead_with_a_malformed_blocker_list_goes_to_a_human(self):
+        self.bead("vap", "vap-5", labels=["fleet:waiting"], blocked_by="wel-3")
+        self.intake()
+        self.assertIn("human", self.labels("vap", "vap-5"))
+        (note,) = self.notes
+        self.assertIn("wel-3", note[2])
+
+    def test_a_malformed_blocker_list_is_handed_back_to_a_human(self):
+        self.bead("vap", "vap-5", blocked_by="wel-3")
+        self.bead("vap", "vap-6")
+        count, queued = self.intake()
+        self.assertEqual(queued, ["vap-6"])
+        self.assertIn("human", self.labels("vap", "vap-5"))
+        self.assertNotIn("fleet:waiting", self.labels("vap", "vap-5"))
+        self.assertEqual(self.store["vap", "vap-5"]["status"], "open")
+        (note,) = self.notes
+        self.assertIn("fleet_blocked_by", note[2])
+
+    def test_a_server_error_in_the_wake_pass_skips_that_database_only(self):
+        self.bead("vap", "vap-5", labels=["fleet:waiting"], blocked_by="wel/wel-3")
+        self.bead("wel", "wel-3", status="closed")
+        self.bead("wel", "wel-4", labels=["fleet:waiting"], blocked_by="wel/wel-3")
+        count, queued = self.intake(waiting_error=("vap",))
+        self.assertEqual(queued, ["wel-4"])
+        self.assertIn("fleet:waiting", self.labels("vap", "vap-5"))
+
+    def test_a_blocker_lookup_failure_after_a_claim_hands_the_claim_back(self):
+        self.bead("vap", "vap-5", blocked_by="wel/wel-3")
+        self.bead("vap", "vap-6")
+        with patch.object(scan.server_beads, "open_blockers", side_effect=scan.server_beads.Unreachable("down")):
+            count, queued = self.intake()
+        self.assertEqual((count, queued), (0, []))
+        self.assertEqual(self.store["vap", "vap-5"]["status"], "open")
+        self.assertNotIn("fleet:waiting", self.labels("vap", "vap-5"))
+        self.assertEqual(self.store["vap", "vap-6"]["status"], "open")
 
 
 class BeadIntakeDispatchTests(unittest.TestCase):

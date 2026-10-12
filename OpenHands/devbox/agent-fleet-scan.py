@@ -947,19 +947,25 @@ def verified_completion_pull(metadata, token):
 MAX_CLOSED_PULL_PAGES = 20
 
 
-def merged_candidate_pull(metadata, token):
+def merged_candidate_pull(metadata, token, pages=None):
     """The merged PR whose head is this run's candidate, found by its branch.
 
     For a merge whose record_merge failed (vap-gb0): reconcile_merged_pulls
     sees only the newest closed pulls, so an older merge would otherwise read
     as a dead worker and be requeued. Pages stop once Gitea repeats itself.
+    *pages* caches the closed-pull pages across one scan's dead workers.
     """
     branch, candidate = metadata.get("candidate_branch"), metadata.get("candidate_commit")
     if not (branch and candidate):
         return None
+    pages = {} if pages is None else pages
     seen = set()
     for page in range(1, MAX_CLOSED_PULL_PAGES + 1):
-        pulls = gitea(f"/repos/{metadata['repo']}/pulls?state=closed&limit=50&page={page}", token) or []
+        key = (metadata["repo"].lower(), page)
+        if key not in pages:
+            pages[key] = gitea(f"/repos/{metadata['repo']}/pulls?state=closed&limit=50&page={page}",
+                               token) or []
+        pulls = pages[key]
         fresh = [pull for pull in pulls if pull.get("number") not in seen]
         if not fresh:
             return None
@@ -1196,7 +1202,7 @@ def sync_all(repos, token):
         ids.update(sync.sync_repo(
             repo,
             open_issues(repo, token),
-            lambda number, r=repo: [n for owner, n in blockers(r, number, token) if owner == r],
+            lambda number, r=repo: [n for owner, n in blockers(r, number, token) if owner.lower() == r.lower()],
             existing,
             default_tier=project_settings(repo, token)["tier"],
         ))
@@ -1434,6 +1440,7 @@ def reconcile(token):
     a worker recorded without a runtime (LEGACY agent-server) reads as ERROR,
     so its bead is released rather than waited on forever.
     """
+    closed_pages = {}
     for bead in beads.list_all():
         if bead.get("status") != "in_progress":
             continue
@@ -1484,7 +1491,7 @@ def reconcile(token):
             if not status:
                 continue  # running, or ambiguous: never duplicate work
             stop_and_revoke(bead, worker)
-            pull = merged_candidate_pull(metadata, token)
+            pull = merged_candidate_pull(metadata, token, closed_pages)
             if pull:
                 url = pull.get("html_url") or f"{GITEA}/{repo}/pulls/{pull['number']}"
                 bead = record_merge(bead, pull, **({"bead_pr_url": url} if bead_source(metadata) else {}))
@@ -1582,7 +1589,8 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     try:
         refuse_unmergeable_work(token, exclude)
     except Exception as exc:  # noqa: BLE001 - reported, dispatch continues
-        print(f"  CI precheck skipped ({exc})", file=sys.stderr)
+        why = (getattr(exc, "stderr", None) or "").strip()
+        print(f"  CI precheck skipped ({exc}{': ' + why if why else ''})", file=sys.stderr)
 
     spawned = 0
     while spawned < max_spawn:
@@ -1734,12 +1742,112 @@ def queue_repo_bead(repo, database, claimed, tier, index):
     return existing["id"]
 
 
+def blocker_names(blockers):
+    return ", ".join(f"{database}/{bead_id}" for database, bead_id in blockers)
+
+
+def blocker_cycle(database, bead_id, databases):
+    """The fleet_blocked_by path from *bead_id* back to itself, or None.
+
+    Only unclosed beads in enrolled databases are followed: a closed blocker
+    blocks nothing and an unenrolled one is never queried.
+    """
+    start, parents, frontier = (database, bead_id), {}, [(database, bead_id)]
+    while frontier:
+        node = frontier.pop()
+        row = server_beads.show(*node) or {}
+        if row.get("status") == "closed" and node != start:
+            continue
+        try:
+            nexts = server_beads.parse_blockers(row.get("metadata"))
+        except ValueError:
+            continue
+        for following in nexts:
+            if following == start:
+                path, step = [start], node
+                while step != start:
+                    path.insert(1, step)
+                    step = parents[step]
+                return path + [start]
+            if following[0] in databases and following not in parents:
+                parents[following] = node
+                frontier.append(following)
+    return None
+
+
+def wake_waiting_beads(databases):
+    """Drop fleet:waiting from every parked bead whose blockers all closed,
+    so it is claimable this same scan. A cycle or a malformed blocker list
+    goes to a human instead. A server error skips that database."""
+    for database in sorted(databases):
+        try:
+            for row in server_beads.waiting(database):
+                if server_beads.HUMAN_LABEL in (row.get("labels") or []):
+                    continue
+                try:
+                    blockers = server_beads.parse_blockers(row.get("metadata"))
+                except ValueError as exc:
+                    server_beads.note(database, row["id"], f"Fleet cannot read this bead's blockers: {exc}.")
+                    server_beads.add_labels(database, row["id"], [server_beads.HUMAN_LABEL])
+                    print(f"  {database} {row['id']}: unreadable {server_beads.BLOCKED_BY_KEY}; "
+                          "handed to a human")
+                    continue
+                cycle = blocker_cycle(database, row["id"], databases)
+                if cycle:
+                    server_beads.note(database, row["id"], "Fleet found a cross-database blocker cycle: "
+                                      f"{' -> '.join(f'{d}/{b}' for d, b in cycle)}. Break it, then "
+                                      f"remove the {server_beads.HUMAN_LABEL} label.")
+                    server_beads.add_labels(database, row["id"], [server_beads.HUMAN_LABEL])
+                    print(f"  {database} {row['id']}: blocker cycle; handed to a human")
+                elif not server_beads.open_blockers(blockers, databases):
+                    server_beads.wake(database, row["id"])
+                    print(f"  {database} {row['id']}: blockers closed; no longer waiting")
+        except Exception as exc:  # noqa: BLE001 - next database, next scan
+            print(f"  {database}: wake pass skipped ({exc})", file=sys.stderr)
+
+
+def park_if_blocked(repo, database, claimed, databases):
+    """Hand *claimed* back when its fleet_blocked_by names an open blocker
+    (parked fleet:waiting) or cannot be read (labelled for a human); True
+    when it was handed back."""
+    if not (claimed.get("metadata") or {}).get(server_beads.BLOCKED_BY_KEY):
+        return False
+    bead_id = claimed["id"]
+    try:
+        blockers = server_beads.parse_blockers(claimed["metadata"])
+    except ValueError as exc:
+        server_beads.note(database, bead_id, f"Fleet cannot read this bead's blockers: {exc}. Fix "
+                          f"{server_beads.BLOCKED_BY_KEY}, then remove the {server_beads.HUMAN_LABEL} label.")
+        server_beads.add_labels(database, bead_id, [server_beads.HUMAN_LABEL])
+        if not server_beads.release(database, bead_id, "unreadable blockers"):
+            print(f"  {repo} {bead_id}: handing the claim back failed, it stays claimed by fleet",
+                  file=sys.stderr)
+        print(f"  {repo} {bead_id}: unreadable {server_beads.BLOCKED_BY_KEY}; handed to a human")
+        return True
+    pending = server_beads.open_blockers(blockers, databases)
+    if not pending:
+        return False
+    text = f"Fleet parked this bead: waiting on {blocker_names(pending)}."
+    unenrolled = [blocker for blocker in pending if blocker[0] not in databases]
+    if unenrolled:
+        text += (f" {blocker_names(unenrolled)} is in a database not enrolled in any project, "
+                 "so the fleet never checks it; enroll it or remove the blocker.")
+    if server_beads.park(database, bead_id, text):
+        print(f"  {repo} {bead_id}: waiting on {blocker_names(pending)}; claim handed back")
+    else:
+        print(f"  {repo} {bead_id}: parked, but handing the claim back failed; it stays claimed "
+              "by fleet", file=sys.stderr)
+    return True
+
+
 def intake_repo_beads(repos, token, budget, used):
     """Claim ready repo beads from the shared server into the fleet queue.
 
     Runs after Gitea dispatch, so issues keep priority, and claims one bead at
     a time within what is left of the spawn budget. A bead whose tier has no
-    capacity is handed straight back rather than held with nothing working it.
+    capacity is handed straight back rather than held with nothing working it,
+    and so is one parked behind an open fleet_blocked_by blocker in another
+    database; parked beads whose blockers all closed are woken first.
     """
     if budget <= 0:
         return 0
@@ -1759,6 +1867,8 @@ def intake_repo_beads(repos, token, budget, used):
         print(f"beads server {server_beads.HOST}:{server_beads.PORT} unreachable; "
               "bead intake skipped this scan")
         return 0
+    databases = {database for _, database, _ in enrolled}
+    wake_waiting_beads(databases)
     missing = set(tiers_without_agent())
     blocked = set(usage.unavailable_tiers(used)) | missing
     index = beads.index_by_external_ref()
@@ -1775,6 +1885,16 @@ def intake_repo_beads(repos, token, budget, used):
                 print(f"  {repo}: bead claim failed ({one_line(exc, token)})", file=sys.stderr)
                 break
             if not claimed:
+                break
+            try:
+                if park_if_blocked(repo, database, claimed, databases):
+                    continue
+            except Exception as exc:  # noqa: BLE001 - hand the claim back, then stop
+                print(f"  {repo} {claimed['id']}: blocker check failed ({one_line(exc, token)})",
+                      file=sys.stderr)
+                if not server_beads.release(database, claimed["id"], "blocker check failed"):
+                    print(f"  {repo} {claimed['id']}: handing the claim back failed, "
+                          "it stays claimed by fleet", file=sys.stderr)
                 break
             tier = bead_work.choose_tier(claimed.get("labels"), ladder, start=settings.get("tier"))
             if f"tier:{tier}" in blocked:
@@ -1834,6 +1954,11 @@ def blockers(repo, number, token):
             for dep in found]
 
 
+def issue_ref(repo, number):
+    """An issue's identity: Gitea repository names are case-insensitive."""
+    return repo.lower(), int(number)
+
+
 def project_issue_health(repos, token):
     """Mirror controller stalls onto Gitea, where the owner sees the queue.
 
@@ -1845,7 +1970,8 @@ def project_issue_health(repos, token):
                and bead.get("status") != "closed"]
     by_issue = {(b["metadata"]["repo"], int(b["metadata"]["issue"])): b
                 for b in tracked if (b.get("metadata") or {}).get("issue")}
-    stuck = {ref for ref, bead in by_issue.items()
+    known = {issue_ref(*ref) for ref in by_issue}
+    stuck = {issue_ref(*ref) for ref, bead in by_issue.items()
              if (bead.get("metadata") or {}).get("phase") in
              {PHASE_STUCK, PHASE_QUIESCENCE_BLOCKED}
              or STUCK_LABEL in (bead.get("labels") or [])}
@@ -1859,21 +1985,22 @@ def project_issue_health(repos, token):
             if issue.get("state") != "open":
                 continue
             current = {label["name"] for label in issue.get("labels") or []}
-            required = {STUCK_LABEL} if (repo, number) in stuck else set()
+            required = {STUCK_LABEL} if issue_ref(repo, number) in stuck else set()
             if not required:
                 # A dependency is blocked when any tracked upstream issue is
                 # stuck, even through another waiting prerequisite.
-                seen = {(repo, number)}
+                seen = {issue_ref(repo, number)}
                 pending = list(blockers(repo, number, token))
                 while pending:
                     upstream = pending.pop()
-                    if upstream in seen:
+                    ref = issue_ref(*upstream)
+                    if ref in seen:
                         continue
-                    seen.add(upstream)
-                    if upstream in stuck:
+                    seen.add(ref)
+                    if ref in stuck:
                         required.add("agent-blocked")
                         break
-                    if upstream in by_issue:
+                    if ref in known:
                         pending.extend(blockers(*upstream, token))
             for name in HEALTH_LABELS:
                 label_id = label_ids[repo].get(name)

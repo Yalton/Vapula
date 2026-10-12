@@ -71,6 +71,11 @@ export type FleetLimits = {
 };
 /** The settings document; its version rides inside and is also sent at the top level of a save. */
 export type FleetSettings = { version: number; agents: AgentSettings[]; fleet: FleetLimits; team: Team | null };
+/** What the server enforces on a team job (LIMITS in messenger/server.py), sent beside the settings. */
+export type TeamLimits = { repos: number; builders: number; max_parallel: number; instruction_length: number };
+/** Used until GET /api/settings answers, or when it carries no limits (a server from before they were sent). */
+export const DEFAULT_TEAM_LIMITS: TeamLimits = { repos: 5, builders: 8, max_parallel: 8, instruction_length: 20000 };
+type SettingsReply = { settings: FleetSettings; version: number; limits?: { team?: Partial<TeamLimits> } };
 export type ModelOption = { id: string; name: string };
 export type ModelsReply = { models: ModelOption[]; error: string };
 export type AvatarReply = { avatar: string; version: number };
@@ -116,7 +121,7 @@ export const api = {
   retry: (id: string) => call(`/api/threads/${id}/retry`, { method: "POST", body: "{}" }),
   stop: (id: string) => call<Thread>(`/api/threads/${id}/stop`, { method: "POST", body: "{}" }),
   deleteThread: (id: string) => call<{ ok: true }>(`/api/threads/${id}`, { method: "DELETE" }),
-  settings: () => call<{ settings: FleetSettings; version: number }>("/api/settings").then((reply) => reply.settings),
+  settings: () => settingsReply().then((reply) => reply.settings),
   // warnings: models the credential broker would refuse; the save went through regardless.
   saveSettings: (settings: FleetSettings) =>
     call<{ settings: FleetSettings; version: number; warnings?: { field: string; message: string }[] }>("/api/settings",
@@ -128,6 +133,20 @@ export const api = {
   uploadAvatar: (id: string, image: string) =>
     call<AvatarReply>(`/api/agents/${id}/avatar`, { method: "POST", body: JSON.stringify({ image }) }),
 };
+
+// The limits are fixed by the server's code, so the first reply's serve the page for its lifetime.
+let knownLimits: Promise<TeamLimits> | null = null;
+function settingsReply() {
+  const reply = call<SettingsReply>("/api/settings");
+  knownLimits = reply.then((r) => ({ ...DEFAULT_TEAM_LIMITS, ...r.limits?.team }),
+    () => { knownLimits = null; return DEFAULT_TEAM_LIMITS; });
+  return reply;
+}
+/** The server's team limits, from the last settings read or a fresh one; today's defaults if it fails. */
+export function teamLimits(): Promise<TeamLimits> {
+  if (!knownLimits) settingsReply().catch(() => undefined);
+  return knownLimits!;
+}
 
 // A null team asks the server for the saved default team.
 export const createTeamJob = (instruction: string, repos: string[], team: Team | null, standingTeamId = "main") =>

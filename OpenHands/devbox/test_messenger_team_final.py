@@ -394,6 +394,33 @@ class FinalTests(TeamCase):
         self.assertEqual((self.git.pull.call_count, self.git.close_pull.call_count), (calls, 1))
         self.assertEqual(self.thread()["state"], "failed")
 
+    def test_a_worker_that_fails_to_stop_still_lets_the_wind_down_close_pull_requests(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2")]})
+        self.finish("builder", "p2")
+        self.tick()
+        self.review("p2", "approve")
+        self.git.pull.return_value = {"state": "open", "merged": False}
+        live = self.live("builder", "p1")
+        self.store.set_state(self.job, "failed", "gave up")
+        stop, calls = self.eng._stop_attempt, []
+
+        def first_fails(attempt):
+            calls.append(attempt["id"])
+            if len(calls) == 1:
+                raise RuntimeError("docker stop failed")
+            stop(attempt)
+        with patch.object(self.eng, "_stop_attempt", side_effect=first_fails), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.eng.team.tick()
+            self.git.close_pull.assert_called_once()
+            self.assertEqual({p["state"] for p in self.store.pieces(self.job)}, {"cancelled"})
+            self.assertEqual([a["id"] for a in self.store.live_attempts(self.job)], calls[:1])
+            self.eng.team.tick()  # the sweep retries the worker that did not stop
+        self.assertEqual(self.store.live_attempts(self.job), [])
+        self.assertIsNotNone(self.store.attempt(live["id"])["finished_at"])
+        self.assertEqual(self.thread()["state"], "failed")
+
     def test_an_unavailable_final_reviewer_wakes_the_lead(self):
         self.merged_one()
         self.cap.decide.side_effect = lambda c: (None, "no capacity")

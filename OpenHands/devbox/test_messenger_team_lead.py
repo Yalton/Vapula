@@ -321,6 +321,38 @@ class MirrorTests(TeamCase):
         self.assertIn("p2", err.getvalue())
         self.assertEqual(self.eng.team._mirror_failed_until.get(self.job, 0), 0)
 
+    def test_a_failed_dependency_is_linked_on_a_later_tick(self):
+        links = []
+
+        def depend(bead, deps):
+            if bead == "vap-p2" and not links:
+                links.append("failed")
+                raise RuntimeError("bd dep add failed")
+            if deps:
+                links.append((bead, deps))
+        self.eng.mirror.depend.side_effect = depend
+        self.tick()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.lead_says({"add_pieces": [piece("p1"), piece("p2", deps=["p1"])]})
+        self.assertEqual(links, ["failed"])
+        self.eng.team._reconcile_mirrors(force=True)
+        self.assertEqual(links, ["failed", ("vap-p2", ["vap-p1"])])
+        self.eng.team._reconcile_mirrors(force=True)
+        self.assertEqual(len(links), 2)  # linked once, never again
+
+    def test_the_workspace_is_ensured_once_before_the_first_team_mirror_call(self):
+        self.eng.mirror.ensure.side_effect = [RuntimeError("bd init failed"), None]
+        self.tick()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.lead_says({"add_pieces": [piece("p1")]})
+        self.eng.mirror.create_parent.assert_not_called()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
+        self.eng.team._mirror_failed_until.clear()
+        self.eng.team._mirror_pieces(self.thread(), self.store.pieces(self.job))
+        self.eng.team._reconcile_mirrors(force=True)
+        self.assertEqual([c[0] for c in self.eng.mirror.mock_calls[:3]], ["ensure", "ensure", "create_parent"])
+        self.assertEqual(self.eng.mirror.ensure.call_count, 2)  # ready after the first success
+
     def test_a_mirror_failure_never_stops_the_job(self):
         self.eng.mirror.create_parent.side_effect = RuntimeError("bd down")
         self.tick()

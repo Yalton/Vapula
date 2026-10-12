@@ -167,7 +167,8 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual([b["bd_id"] for b in self.store.plan(self.tid, 0)], ["msg-1", "msg-2"])
         self.mirror.create_parent.assert_called_once_with("Make a calculator", self.tid)
         self.assertEqual(self.mirror.create_child.call_args_list[0].args[2:], ("msg-p", None))
-        self.assertEqual(self.mirror.create_child.call_args_list[1].args[3], "msg-1")  # chained
+        self.assertEqual(self.mirror.create_child.call_args_list[1].args[2:], ("msg-p", None))
+        self.assertEqual(self.mirror.depend.call_args.args, ("msg-2", ["msg-1"]))  # chained
         self.stop.assert_called_once_with(PLANNER.container)
         planning = self.store.attempt(1)
         self.assertEqual((planning["status"], planning["bead_seq"]), ("FINISHED", 0))
@@ -183,7 +184,17 @@ class PlanningTests(unittest.TestCase):
                          [f"Step {i}" for i in range(1, 12)])
         self.assertEqual(stored[-1]["bd_id"], "msg-11")
         self.assertEqual(self.mirror.create_child.call_count, 11)
-        self.assertEqual(self.mirror.create_child.call_args_list[-1].args[3], "msg-10")
+        self.assertEqual(self.mirror.depend.call_args.args, ("msg-11", ["msg-10"]))
+
+    def test_a_failed_dependency_keeps_every_bead_mirrored(self):
+        self.mirror.create_child.side_effect = ["msg-1", "msg-2", "msg-3"]
+        self.mirror.depend.side_effect = [RuntimeError("bd dep add failed"), None]
+        self.plan_until_finished({"beads": [B(1), B(2), B(3)]})
+        thread = self.store.thread(self.tid)
+        self.assertEqual([b["bd_id"] for b in self.store.plan(self.tid, 0)], ["msg-1", "msg-2", "msg-3"])
+        self.assertEqual(self.mirror.depend.call_args.args, ("msg-3", ["msg-2"]))
+        self.assertEqual((thread["state"], thread["bead_seq"]), ("queued", 1))
+        self.assertIn("bd dep add failed", thread["reason"])
 
     def test_invalid_plan_falls_back_to_one_bead_with_a_note(self):
         self.plan_until_finished("not json")

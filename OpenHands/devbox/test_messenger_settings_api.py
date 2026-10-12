@@ -75,7 +75,17 @@ class SettingsApiCase(unittest.TestCase):
 
 class ReadAndSaveTests(SettingsApiCase):
     def test_get_returns_the_settings(self):
-        self.assertEqual(self.call("GET", "/api/settings"), (200, {"settings": sample(), "version": 1}))
+        status, body = self.call("GET", "/api/settings")
+        self.assertEqual(status, 200)
+        self.assertEqual((body["settings"], body["version"]), (sample(), 1))
+
+    def test_get_carries_the_team_limits_the_server_enforces(self):
+        # The UI reads these instead of keeping its own copies.
+        limits = self.call("GET", "/api/settings")[1]["limits"]
+        self.assertEqual(limits, {"team": {"repos": server.TEAM_REPOS, "builders": fleet_settings.TEAM_BUILDERS,
+                                           "max_parallel": fleet_settings.TEAM_PARALLEL,
+                                           "instruction_length": server.TEAM_INSTRUCTION_LIMIT}})
+        self.assertEqual(limits["team"], {"repos": 5, "builders": 8, "max_parallel": 8, "instruction_length": 20000})
 
     def test_a_save_bumps_the_version_wakes_the_engine_and_shows_in_contacts(self):
         raw = self.settings()

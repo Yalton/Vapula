@@ -234,6 +234,7 @@ class DelivererTests(unittest.TestCase):
                 self.store.set_state(self.tid, "failed")
                 self.deliverer.cfg = cfg
                 self.alerts.clear()
+                self.clock.now = time.time() + 1  # on a slow host the callback may postdate setUp's clock
                 self.deliverer.run_once()
                 self.assertEqual(self.store.callbacks(self.tid)[-1]["status"], "failed")
                 self.assertEqual(len(self.alerts), 1)

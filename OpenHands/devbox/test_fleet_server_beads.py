@@ -260,7 +260,7 @@ class CommandTests(ServerBeadsTestCase):
         self.assertEqual(args[args.index("--actor") + 1], "fleet")
         self.assertIn("--claim", args)
         self.assertNotIn("--assignee", args)  # bd refuses --claim with --assignee
-        self.assertEqual(args[args.index("--exclude-label") + 1], "fleet:failed,human")
+        self.assertEqual(args[args.index("--exclude-label") + 1], "fleet:failed,human,fleet:waiting")
         self.assertEqual(args[-1], "--json")
 
     def test_claim_never_takes_an_epic(self):
@@ -360,6 +360,100 @@ class CommandTests(ServerBeadsTestCase):
         server_beads.remove_labels("vap", "vap-1", ["fleet:failed", "human"])
         self.assertEqual(fake.calls[-1][0][-6:], ["update", "vap-1", "--remove-label", "fleet:failed",
                                                   "--remove-label", "human"])
+
+
+class WaitingTests(ServerBeadsTestCase):
+    """Cross-database blockers (vap-y6j.14): fleet_blocked_by parks a bead with fleet:waiting."""
+
+    def test_waiting_beads_are_never_claimed(self):
+        self.assertIn(server_beads.WAITING_LABEL, server_beads.EXCLUDED_LABELS)
+        fake = self.bd(answers={"ready": "[]"})
+        server_beads.claim("vap")
+        args = fake.commands("ready")[0]
+        self.assertIn("fleet:waiting", args[args.index("--exclude-label") + 1].split(","))
+
+    def test_parse_blockers_reads_database_and_bead_pairs(self):
+        self.assertEqual(server_beads.parse_blockers({"fleet_blocked_by": "wel/wel-3, cat/cat-9.1"}),
+                         [("wel", "wel-3"), ("cat", "cat-9.1")])
+        for metadata in ({}, None, {"fleet_blocked_by": ""}, {"fleet_blocked_by": " "}):
+            with self.subTest(metadata=metadata):
+                self.assertEqual(server_beads.parse_blockers(metadata), [])
+
+    def test_parse_blockers_rejects_malformed_entries(self):
+        for value in ("wel-3", "wel/", "/wel-3", "a/b/c", "wel/wel-3,,cat/cat-9", 7):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                server_beads.parse_blockers({"fleet_blocked_by": value})
+
+    def statuses(self, rows):
+        """subprocess.run fake answering `show` per (database, bead id)."""
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append(command)
+            database = command[command.index("-C") + 1].rsplit("server-", 1)[1]
+            bead_id = command[command.index("show") + 1]
+            if (database, bead_id) not in rows:
+                raise subprocess.CalledProcessError(1, command, stderr="not found")
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(
+                [{"id": bead_id, "status": rows[database, bead_id]}]), stderr="")
+        for database in {database for database, _ in rows} | {"gone"}:
+            (server_beads.stub_path(database) / ".beads").mkdir(parents=True)
+            (server_beads.stub_path(database) / ".beads" / "metadata.json").write_text("{}")
+        patcher = patch.object(server_beads.subprocess, "run", side_effect=run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    def test_open_blockers_are_those_not_closed(self):
+        self.statuses({("wel", "wel-3"): "closed", ("cat", "cat-9"): "in_progress"})
+        self.assertEqual(server_beads.open_blockers([("wel", "wel-3"), ("cat", "cat-9")], {"wel", "cat"}),
+                         [("cat", "cat-9")])
+
+    def test_a_missing_blocker_bead_counts_as_open(self):
+        self.statuses({("wel", "wel-3"): "closed"})
+        self.assertEqual(server_beads.open_blockers([("gone", "gone-1")], {"gone"}), [("gone", "gone-1")])
+
+    def test_a_blocker_database_not_enrolled_is_never_queried(self):
+        calls = self.statuses({("wel", "wel-3"): "closed"})
+        self.assertEqual(server_beads.open_blockers([("new", "new-1"), ("wel", "wel-3")], {"wel"}),
+                         [("new", "new-1")])
+        self.assertFalse(server_beads.stub_path("new").exists())
+        self.assertEqual(len(calls), 1)
+
+    def test_show_returns_the_row_or_none(self):
+        self.statuses({("wel", "wel-3"): "open"})
+        self.assertEqual(server_beads.show("wel", "wel-3")["status"], "open")
+        self.assertIsNone(server_beads.show("wel", "wel-4"))
+
+    def test_park_notes_labels_then_releases(self):
+        fake = self.bd()
+        self.assertTrue(server_beads.park("vap", "vap-5", "waiting on wel/wel-3"))
+        verbs = [next(w for w in command if w in ("note", "label", "unclaim")) for command, _ in fake.calls
+                 if {"note", "label", "unclaim"} & set(command)]
+        self.assertEqual(verbs, ["note", "label", "unclaim"])
+        self.assertEqual(fake.commands("note")[0][-3:], ["note", "vap-5", "--stdin"])
+        self.assertEqual(fake.commands("label")[0][-4:], ["label", "add", "vap-5", "fleet:waiting"])
+        unclaim = fake.commands("unclaim")[0]
+        self.assertEqual(unclaim[unclaim.index("unclaim"):unclaim.index("unclaim") + 4],
+                         ["unclaim", "vap-5", "--if-assignee", "fleet"])
+
+    def test_park_reports_a_claim_the_fleet_no_longer_holds(self):
+        self.bd(fail=("unclaim",))
+        self.assertFalse(server_beads.park("vap", "vap-5", "waiting"))
+
+    def test_waiting_lists_open_waiting_beads(self):
+        fake = self.bd(answers={"list": json.dumps([{"id": "vap-5", "status": "open"},
+                                                    {"id": "vap-6", "status": "closed"},
+                                                    {"id": "vap-7", "status": "in_progress"}])})  # still claimed
+        self.assertEqual([row["id"] for row in server_beads.waiting("vap")], ["vap-5"])
+        args = fake.commands("list")[-1]
+        self.assertEqual(args[args.index("list"):],
+                         ["list", "--label", "fleet:waiting", "--limit", "0", "--json"])
+
+    def test_wake_removes_the_waiting_label(self):
+        fake = self.bd()
+        server_beads.wake("vap", "vap-5")
+        self.assertEqual(fake.calls[-1][0][-4:], ["update", "vap-5", "--remove-label", "fleet:waiting"])
 
 
 class ReachableTests(unittest.TestCase):
