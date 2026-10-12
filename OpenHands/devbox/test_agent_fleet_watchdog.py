@@ -76,9 +76,12 @@ class OpsIssueTests(unittest.TestCase):
              patch.object(watchdog.sys, "argv", ["watchdog"]), \
              patch.object(watchdog, "detect", return_value=["scanner stale"]), \
              patch.object(watchdog, "keep_claims", return_value=[]), \
-             patch.object(watchdog, "publish", side_effect=TimeoutError("unavailable")):
+             patch.object(watchdog, "publish", side_effect=TimeoutError("unavailable")) as publish, \
+             patch.object(watchdog.time, "sleep") as sleep:
             with self.assertRaises(TimeoutError):
                 watchdog.main()
+            self.assertEqual(publish.call_count, 3)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [20, 40])
             self.assertIn("1 problem(s)", watchdog.view_registry.alerts()[-1]["text"])
 
     def test_repeated_gitea_outage_collapses_into_one_counted_alert(self):
@@ -92,7 +95,8 @@ class OpsIssueTests(unittest.TestCase):
              patch.object(watchdog.sys, "argv", ["watchdog"]), \
              patch.object(watchdog, "detect", return_value=[]), \
              patch.object(watchdog, "keep_claims", return_value=["beads server unreachable"]), \
-             patch.object(watchdog, "publish", side_effect=unreachable):
+             patch.object(watchdog, "publish", side_effect=unreachable), \
+             patch.object(watchdog.time, "sleep"):
             for _ in range(3):
                 with self.assertRaises(watchdog.urllib.error.URLError):
                     watchdog.main()
@@ -109,6 +113,69 @@ class OpsIssueTests(unittest.TestCase):
         self.assertEqual(watchdog.failure_reason(TimeoutError("read timed out")), "TimeoutError: timed out")
         self.assertEqual(watchdog.failure_reason(ValueError("FLEET_OPS_REPO must be set")), "ValueError")
 
+    def test_dropped_or_truncated_connections_count_as_unreachable(self):
+        for exc in (ConnectionResetError(104, "Connection reset by peer"),
+                    watchdog.http.client.IncompleteRead(b"partial", 100),
+                    watchdog.http.client.RemoteDisconnected("closed"),
+                    OSError(101, "Network is unreachable"),
+                    watchdog.urllib.error.URLError(TimeoutError("timed out")),
+                    TimeoutError("read timed out")):
+            with self.subTest(exc=type(exc).__name__):
+                self.assertTrue(watchdog.unreachable(exc))
+
+    def test_an_http_status_or_a_bug_is_never_retried(self):
+        denied = watchdog.urllib.error.HTTPError("u", 502, "Bad Gateway", {}, None)
+        self.addCleanup(denied.close)
+        for exc in (denied, ValueError("FLEET_OPS_REPO must be set"), RuntimeError("pagination")):
+            with self.subTest(exc=type(exc).__name__):
+                self.assertFalse(watchdog.unreachable(exc))
+        sleep = MagicMock()
+        with patch.object(watchdog, "publish", side_effect=denied) as publish:
+            with self.assertRaises(watchdog.urllib.error.HTTPError):
+                watchdog.publish_with_retry("o/ops", "token", ["x"], sleep=sleep)
+        self.assertEqual(publish.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_a_reset_connection_is_retried(self):
+        sleep = MagicMock()
+        with patch.object(watchdog, "publish",
+                          side_effect=[ConnectionResetError(104, "reset"), "ok"]) as publish:
+            self.assertEqual(watchdog.publish_with_retry("o/ops", "token", ["x"], sleep=sleep), "ok")
+        self.assertEqual(publish.call_count, 2)
+
+    def test_publish_retries_an_unreachable_gitea_before_failing(self):
+        """vap-ww40: the first run after a reboot timed out before the network was up."""
+        timed_out = watchdog.urllib.error.URLError(TimeoutError("timed out"))
+        sleep = MagicMock()
+        with patch.object(watchdog, "publish", side_effect=[timed_out, timed_out, "ok"]) as publish:
+            self.assertEqual(watchdog.publish_with_retry("o/ops", "token", ["x"], sleep=sleep), "ok")
+        self.assertEqual(publish.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [20, 40])
+
+    def test_publish_retry_stops_at_the_first_success(self):
+        sleep = MagicMock()
+        with patch.object(watchdog, "publish", side_effect=[TimeoutError(), "ok"]) as publish:
+            self.assertEqual(watchdog.publish_with_retry("o/ops", "token", [], sleep=sleep), "ok")
+        self.assertEqual(publish.call_count, 2)
+        self.assertEqual(sleep.call_count, 1)
+
+    def test_publish_does_not_retry_an_answer_from_gitea(self):
+        denied = watchdog.urllib.error.HTTPError("u", 401, "Unauthorized", {}, None)
+        self.addCleanup(denied.close)
+        for failure in (denied, ValueError("FLEET_OPS_REPO must be set")):
+            with self.subTest(type(failure).__name__):
+                sleep = MagicMock()
+                with patch.object(watchdog, "publish", side_effect=failure) as publish:
+                    with self.assertRaises(type(failure)):
+                        watchdog.publish_with_retry("o/ops", "token", [], sleep=sleep)
+                self.assertEqual(publish.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_publish_retries_fit_inside_the_timer_interval(self):
+        # Three attempts that each time out on their first 20-second request.
+        attempts = len(watchdog.PUBLISH_RETRY_DELAYS) + 1
+        self.assertLess(sum(watchdog.PUBLISH_RETRY_DELAYS) + 20 * attempts, 5 * 60)
+
     def scan_age_problems(self, age, env=None):
         now = 2_000_000_000
         heartbeat = Path(self.tempdir.name) / "last-successful-scan"
@@ -120,23 +187,36 @@ class OpsIssueTests(unittest.TestCase):
             return [p for p in watchdog.detect(now=now) if "successful scanner run" in p]
 
     def test_scan_stale_limit_allows_the_longest_project_verify(self):
-        """vap-pybt: one scan may hold the scanner for a 3600 s project verify."""
-        longest = watchdog.project.VERIFY_TIMEOUT_RANGE[1]
-        self.assertEqual(longest, 3600)
+        """vap-pybt, vap-rufq: one scan may run its deadline, a 3600 s project
+        verify, and the margins the scanner adds around it."""
+        self.assertEqual(watchdog.project.VERIFY_TIMEOUT_RANGE[1], 3600)
+        longest = watchdog.longest_scan_seconds()
+        self.assertEqual(longest, 600 + 3600 + 2 * 300)
         limit = watchdog.scan_stale_seconds()
-        self.assertGreater(limit, longest + watchdog.SCAN_INTERVAL_SECONDS)
+        self.assertEqual(limit, longest + 2 * watchdog.SCAN_INTERVAL_SECONDS)
+        self.assertEqual(limit, 6600)
         self.assertGreater(limit, watchdog.DEFAULT_SCAN_STALE_SECONDS)
-        # Past the old fixed 45 minutes, inside a maximal verify plus a scan gap: no alert.
+        # Past the old fixed 45 minutes, inside a worst-case scan plus a scan gap: no alert.
         self.assertEqual(self.scan_age_problems(longest + watchdog.SCAN_INTERVAL_SECONDS), [])
         self.assertEqual(self.scan_age_problems(limit + 1),
                          [f"No successful scanner run for over {limit // 60} minutes"])
+
+    def test_scan_stale_limit_follows_the_scanner_deadline_setting(self):
+        with patch.dict(os.environ, {"FLEET_SCAN_DEADLINE": "800"}):
+            os.environ.pop("FLEET_SCAN_STALE_SECONDS", None)
+            self.assertEqual(watchdog.scan_deadline_seconds(), 800)
+            self.assertEqual(watchdog.longest_scan_seconds(), 800 + 3600 + 2 * 300)
+            self.assertEqual(watchdog.scan_stale_seconds(), 5000 + 2 * 900)
+        with patch.dict(os.environ, {}):
+            os.environ.pop("FLEET_SCAN_DEADLINE", None)
+            self.assertEqual(watchdog.scan_deadline_seconds(), 600)
 
     def test_scan_stale_setting_still_raises_the_limit(self):
         with patch.dict(os.environ, {"FLEET_SCAN_STALE_SECONDS": "9000"}):
             self.assertEqual(watchdog.scan_stale_seconds(), 9000)
         with patch.dict(os.environ, {"FLEET_SCAN_STALE_SECONDS": "60"}):
             self.assertEqual(watchdog.scan_stale_seconds(),
-                             watchdog.project.VERIFY_TIMEOUT_RANGE[1] + 2 * watchdog.SCAN_INTERVAL_SECONDS)
+                             watchdog.longest_scan_seconds() + 2 * watchdog.SCAN_INTERVAL_SECONDS)
 
     def test_detect_names_stalled_roots_and_blocked_descendants(self):
         now = 2_000_000_000

@@ -196,6 +196,39 @@ class IsolationTests(unittest.TestCase):
         self.assertIn("timed out after 7s", detail)
         self.assertFalse(state["exists"])
 
+    def test_a_deadline_inside_the_removal_still_removes_the_verifier(self):
+        """vap-rufq: the scanner's ScanTimeout is a BaseException that can land
+        in the finally's own removal; the verifier must not be stranded."""
+        class Deadline(BaseException):
+            pass
+
+        state = {"exists": False, "rms": 0}
+
+        def docker(args, **kwargs):
+            if args[1] == "create":
+                state["exists"] = True
+                return subprocess.CompletedProcess(args, 0, "id\n", "")
+            if args[1] == "start":
+                return subprocess.CompletedProcess(args, 0, "ok", "")
+            if args[1] == "rm":
+                state["rms"] += 1
+                if state["rms"] == 1:
+                    raise Deadline("scan deadline")
+                state["exists"] = False
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if args[1] == "inspect" and state["exists"]:
+                return subprocess.CompletedProcess(args, 0, "[{}]", "")
+            return subprocess.CompletedProcess(args, 1, "", "No such object")
+        with self.assertRaises(Deadline), \
+                patch("fleet.isolation.subprocess.run", side_effect=docker) as run, \
+                patch("fleet.isolation.time.sleep"), \
+                tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            source.mkdir()
+            isolation.verify(source, "true")
+        self.assertFalse(state["exists"])
+        self.assertEqual(run.call_args_list[-1].args[0][:2], ["sudo", "chown"])
+
     def test_a_create_that_times_out_waits_for_the_late_container_then_removes_it(self):
         state = {"exists": False, "inspects": 0}
 

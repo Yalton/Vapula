@@ -10,6 +10,7 @@ scanner runs every 15 minutes; this runs every 5.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import subprocess
@@ -38,17 +39,36 @@ BLOCKED_PHASES = {
 
 # A scan that runs a project's verifier holds the scanner for up to that
 # project's .fleet.json verify_timeout_seconds, which validation caps at the
-# top of project.VERIFY_TIMEOUT_RANGE. The watchdog does not read .fleet.json
-# (that needs Gitea, whose outage it must still report), so it allows the
-# longest verify any project may configure, plus two scan intervals.
+# top of project.VERIFY_TIMEOUT_RANGE. The scanner moves its deadline out for
+# one such verify per scan, so its worst case is its normal deadline, the
+# longest verify, and the margin it allows both around the verify (snapshot,
+# container create and cleanup, publish) and for the rest of the scan after it:
+#   600 + 3600 + 2 * 300 = 4800s.
+# The watchdog does not read .fleet.json (that needs Gitea, whose outage it
+# must still report), so it allows that worst-case scan plus two scan
+# intervals: 4800 + 2 * 900 = 6600s. The deadline comes from the scanner's own
+# FLEET_SCAN_DEADLINE; the margin copies agent-fleet-scan.py's, and
+# test_agent_fleet_scan checks they agree.
 SCAN_INTERVAL_SECONDS = 900  # agent-fleet-scan.timer OnUnitActiveSec
+VERIFY_DEADLINE_MARGIN_SECONDS = 300  # agent-fleet-scan.py, same name
 DEFAULT_SCAN_STALE_SECONDS = 2700
+
+
+def scan_deadline_seconds() -> int:
+    """The scanner's deadline, from the variable agent-fleet-scan.py reads."""
+    return int(os.environ.get("FLEET_SCAN_DEADLINE", "600"))
+
+
+def longest_scan_seconds() -> int:
+    """The longest a scan may run when it spends its one deadline extension."""
+    return (scan_deadline_seconds() + project.VERIFY_TIMEOUT_RANGE[1]
+            + 2 * VERIFY_DEADLINE_MARGIN_SECONDS)
 
 
 def scan_stale_seconds() -> int:
     """Heartbeat age past which no scanner run counts as successful."""
     floor = int(os.environ.get("FLEET_SCAN_STALE_SECONDS", str(DEFAULT_SCAN_STALE_SECONDS)))
-    return max(floor, project.VERIFY_TIMEOUT_RANGE[1] + 2 * SCAN_INTERVAL_SECONDS)
+    return max(floor, longest_scan_seconds() + 2 * SCAN_INTERVAL_SECONDS)
 
 
 def failure_reason(exc: BaseException) -> str:
@@ -61,6 +81,36 @@ def failure_reason(exc: BaseException) -> str:
     if isinstance(exc, TimeoutError):
         return f"{name}: timed out"
     return name
+
+
+# Waits before each retry of a publish that could not reach Gitea, so a
+# network blip or a just-booted network does not alert (vap-ww40). With the
+# 20-second request timeout, three failed attempts finish well inside the
+# timer's 5-minute interval.
+PUBLISH_RETRY_DELAYS = (20, 40)
+
+
+def unreachable(exc: BaseException) -> bool:
+    """True for a failure to reach Gitea at all; an HTTP status is an answer."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    # URLError and TimeoutError are OSErrors, as is a connection reset mid-read;
+    # a truncated or garbled response (IncompleteRead) is an HTTPException.
+    return isinstance(exc, (OSError, http.client.HTTPException))
+
+
+def publish_with_retry(repo: str, token: str, problems: list[str], sleep=None) -> str:
+    sleep = sleep or time.sleep
+    for delay in PUBLISH_RETRY_DELAYS:
+        try:
+            return publish(repo, token, problems)
+        except Exception as exc:
+            if not unreachable(exc):
+                raise
+            print(f"Gitea unreachable ({failure_reason(exc)}); retrying in {delay}s",
+                  file=sys.stderr)
+            sleep(delay)
+    return publish(repo, token, problems)
 
 
 def systemd_property(unit: str, name: str) -> str:
@@ -285,7 +335,7 @@ def main() -> int:
     token_file = Path(os.environ.get("FLEET_GITEA_TOKEN_FILE", str(Path.home() / ".config/agent-fleet/gitea-token")))
     try:
         token = token_file.read_text().strip()
-        result = publish(repo, token, problems)
+        result = publish_with_retry(repo, token, problems)
     except Exception as exc:
         # Gitea is also the normal alert sink. Keep a bounded local alert
         # visible in the alert log when that sink or its credential is unavailable.

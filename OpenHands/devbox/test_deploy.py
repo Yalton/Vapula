@@ -524,6 +524,17 @@ class DeployTests(unittest.TestCase):
         self.assertIn("%h/agent-fleet/beads", writable)  # contains FLEET_BEADS_DIR
         self.assertEqual(values["Environment"][0], "FLEET_STATE_DIR=%h/.local/state/agent-fleet")
 
+    def test_watchdog_waits_after_boot_and_does_not_order_on_a_system_target(self):
+        # vap-ww40: a user manager has no network-online.target, so only the
+        # boot delay (and the script's Gitea retry) keeps the first run off a
+        # network that is not up yet.
+        timer = self.unit_values("agent-fleet-watchdog.timer")
+        self.assertEqual(timer["OnBootSec"], ["3min"])
+        self.assertEqual(timer["OnUnitActiveSec"], ["5min"])
+        service = self.unit_values("agent-fleet-watchdog.service")
+        for key in ("After", "Wants", "Requires"):
+            self.assertNotIn("network-online.target", " ".join(service.get(key, [])))
+
     def test_watchdog_reaches_the_scanners_beads_server_stubs(self):
         # vap-ek2: the watchdog heartbeats fleet claims through the same
         # server-mode stubs the scanner made, inside its writable beads tree.

@@ -400,12 +400,26 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
                 output = ((exc.stdout or "") + (exc.stderr or ""))[-12000:]
                 return False, f"{output}\nverification timed out after {timeout}s".strip()
         finally:
-            stop_worker(name)
-            # The verifier may create mode-0600 bytecode or fixture state as
-            # UID 10001. Reclaim only this controller-created temporary tree
-            # before TemporaryDirectory removes it; -h/-P never follows a
-            # candidate-controlled symlink.
-            subprocess.run(["sudo", "chown", "-h", "-R", "-P",
-                            f"{os.getuid()}:{os.getgid()}", str(snapshot)],
-                           text=True, capture_output=True, check=False)
+            try:
+                try:
+                    stop_worker(name)
+                except Exception:
+                    raise
+                except BaseException:
+                    # The scanner's deadline (a one-shot SIGALRM) can land
+                    # inside the removal. It has fired, so one more bounded
+                    # attempt proves the verifier gone before it propagates.
+                    try:
+                        stop_worker(name)
+                    except Exception:
+                        pass  # reap_stale_verifiers is the backstop
+                    raise
+            finally:
+                # The verifier may create mode-0600 bytecode or fixture state as
+                # UID 10001. Reclaim only this controller-created temporary tree
+                # before TemporaryDirectory removes it; -h/-P never follows a
+                # candidate-controlled symlink.
+                subprocess.run(["sudo", "chown", "-h", "-R", "-P",
+                                f"{os.getuid()}:{os.getgid()}", str(snapshot)],
+                               text=True, capture_output=True, check=False)
         return process.returncode == 0, (process.stdout + process.stderr)[-12000:]
