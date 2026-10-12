@@ -119,6 +119,13 @@ ssh "$HOST" "docker network inspect fleet-workers >/dev/null 2>&1 \
 # it still isolates workers rather than trusting whoever created it.
 icc="$(ssh "$HOST" "docker network inspect -f '{{index .Options \"com.docker.network.bridge.enable_icc\"}}' fleet-workers")"
 [ "$icc" = false ] || { echo "fleet-workers allows inter-container traffic; remove it when no workers run" >&2; exit 1; }
+# Workers are kept off Messenger's main port 8800 (vap-ggvs.15) and reach only
+# its worker listener on 172.17.0.1:8801. The rule names the fleet-workers
+# bridge, so it is installed and applied once the network exists, before any
+# worker can be launched; fleet-messenger.service reapplies it on every start.
+scp "$SRC/messenger-firewall.sh" "$HOST:$remote_stage/"
+ssh "$HOST" "sudo install -m 0755 -o root -g root '$remote_stage/messenger-firewall.sh' /usr/local/sbin/messenger-firewall \
+  && sudo /usr/local/sbin/messenger-firewall"
 
 # Eyesol8, the MCP server that runs GUI programs in a headless display, is a
 # private repository that devhost's key cannot read, so it is fetched here at a
@@ -344,4 +351,32 @@ if [[ "$messenger_state" == *"messenger: enabled"* ]]; then
     echo "  once none run: ssh ${HOST} systemctl --user restart fleet-messenger.service" >&2
   fi
 fi
+
+# Prove the worker ports from a throwaway container on fleet-workers, as a
+# worker connects: 8800 must not answer on the host's docker0 or LAN address,
+# and 8801 must, once a Messenger restarted by this deploy has bound it (it
+# binds after recovery, so it is given a minute). A refused or absent 8801 is
+# only reported while the restart is still pending or Messenger is not set up.
+tries=1
+messenger_restarted=no
+if [[ "$messenger_state" == *"messenger: enabled"* ]] && [ -z "$direct_workers" ]; then
+  tries=30
+  messenger_restarted=yes
+fi
+ports="$(ssh "$HOST" "docker run --rm --network fleet-workers fleet-worker:latest bash -c '\
+  for a in 172.17.0.1 ${HOST#*@}; do curl -s -m 3 -o /dev/null http://\$a:8800/ && echo \$a:8800 open; done; \
+  for i in \$(seq ${tries}); do curl -s -m 3 -o /dev/null http://172.17.0.1:8801/ && { echo 8801 open; exit 0; }; \
+    sleep 2; done; echo 8801 closed'")" || ports="unchecked"
+if [[ "$ports" == unchecked || "$ports" == *":8800 open"* ]]; then
+  echo "fleet workers can reach Messenger's port 8800, or it could not be checked: ${ports}" >&2
+  exit 1
+fi
+if [[ "$ports" != *"8801 open"* ]]; then
+  if [ "$messenger_restarted" = yes ]; then
+    echo "fleet workers cannot reach Messenger's worker listener on 172.17.0.1:8801" >&2
+    exit 1
+  fi
+  echo "worker listener 172.17.0.1:8801 is not up yet; it starts with Messenger's next restart" >&2
+fi
+echo "worker ports: 8800 blocked; ${ports}"
 echo "deploy OK"

@@ -12,6 +12,10 @@ Environment=FLEET_BROKER_SOCKET=%h/agent-fleet/broker/admin.sock
 Environment=FLEET_BROKER_URL=http://172.17.0.1:8790
 Environment=FLEET_MESSENGER_UI=%h/agent-fleet/messenger-ui
 Environment=FLEET_MESSENGER_PORT=8800
+# Workers reach only this listener; messenger-firewall drops their traffic to 8800.
+Environment=FLEET_TEAM_MCP_HOST=172.17.0.1
+Environment=FLEET_TEAM_MCP_PORT=8801
+Environment=FLEET_TEAM_MCP_URL=http://172.17.0.1:8801/team-mcp
 Environment=FLEET_MESSENGER_BEADS_DIR=%h/agent-fleet/beads/messenger
 Environment=BD_BIN=%h/.local/bin/bd
 Environment=FLEET_GITEA_TOKEN_FILE=%h/.config/agent-fleet/messenger-gitea-token
@@ -20,6 +24,8 @@ EnvironmentFile=-%h/.config/agent-fleet/worker-image.env
 EnvironmentFile=-%h/.config/agent-fleet/search.env
 # Written by deploy.sh once the read-only Gitea catalog answers (fleet-catalog.service).
 EnvironmentFile=-%h/.config/agent-fleet/catalog.env
+# The firewall comes first: without it a fleet worker could reach port 8800.
+ExecStartPre=/usr/bin/sudo -n /usr/local/sbin/messenger-firewall
 ExecStart=%h/agent-fleet/messenger-venv/bin/python -u -m messenger
 # No ProtectSystem=/PrivateTmp= here (vap-djn): in a user unit they imply a
 # user namespace (PrivateUsers), where setuid sudo cannot gain root, and

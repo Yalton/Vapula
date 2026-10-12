@@ -56,6 +56,22 @@ def load_config(settings_path=None, messenger_config=None):
     return agents.LiveConfig(cfg, settings_path)
 
 
+def start_worker_listener(routes):
+    """Serve the worker-facing paths on FLEET_TEAM_MCP_HOST:FLEET_TEAM_MCP_PORT in a daemon thread.
+
+    Workers are firewalled off the main port (messenger-firewall.sh) and reach
+    only this listener. A bind failure stops Messenger, so the unit restarts it
+    rather than running without the workers' endpoint."""
+    host = os.environ.get("FLEET_TEAM_MCP_HOST", "172.17.0.1")
+    port = int(os.environ.get("FLEET_TEAM_MCP_PORT", "8801"))
+    try:
+        httpd = server.worker_server(host, port, routes)
+    except OSError as exc:
+        raise SystemExit(f"messenger: cannot listen for workers on {host}:{port} ({exc})") from None
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
 def main():
     cfg = load_config()
     token_file = Path(os.environ.get("FLEET_GITEA_TOKEN_FILE")
@@ -107,6 +123,7 @@ def main():
     app = server.App(cfg, store, eng, wake=wake, ui_dir=os.environ.get("FLEET_MESSENGER_UI"),
                      can_write=can_write_override(client), gitea_url=gitea_url,
                      model_list=models.ModelList())
+    start_worker_listener({})  # no worker paths yet: every request is 404
     try:
         server.serve(app, os.environ.get("FLEET_MESSENGER_HOST", "0.0.0.0"),
                      int(os.environ.get("FLEET_MESSENGER_PORT", "8800")))

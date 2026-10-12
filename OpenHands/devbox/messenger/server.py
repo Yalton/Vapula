@@ -1159,3 +1159,57 @@ def serve(app, host, port, on_ready=None):
     if on_ready:
         on_ready(httpd)  # lets a caller shut the server down
     httpd.serve_forever()
+
+
+def worker_server(host, port, routes):
+    """The worker-facing listener (FLEET_TEAM_MCP_HOST:FLEET_TEAM_MCP_PORT), bound but not yet serving.
+
+    Only `routes` answer, each an exact path mapped to handle(method, path,
+    headers, body) -> (status, headers, payload); every other path is 404. It
+    shares nothing with `serve`'s router, so a worker that reaches it never
+    reaches the UI, /api/, /api/v1/ or /mcp. The caller runs serve_forever.
+    """
+    class Handler(BaseHTTPRequestHandler):
+        def _respond(self, method):
+            try:
+                body = self.rfile.read(body_length(self.headers) or 0)
+            except RequestError as exc:
+                self.close_connection = True  # the unread body must not be parsed as a request
+                return self._error(exc.status, exc.message)
+            route = routes.get(urlsplit(self.path).path)
+            if route is None:
+                return self._error(404, "not found")
+            try:
+                status, headers, payload = route(method, self.path, dict(self.headers), body)
+            except Exception as exc:  # noqa: BLE001
+                print(f"messenger: worker request failed ({type(exc).__name__})", file=sys.stderr)
+                return self._error(500, "internal error")
+            self._send(status, headers, payload)
+
+        def _error(self, status, message):
+            self._send(status, {"Content-Type": "application/json"}, json.dumps({"error": message}).encode())
+
+        def _send(self, status, headers, payload):
+            self.send_response(status)
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):
+            self._respond("GET")
+
+        def do_POST(self):
+            self._respond("POST")
+
+        def do_PUT(self):
+            self._respond("PUT")
+
+        def do_DELETE(self):
+            self._respond("DELETE")
+
+        def log_message(self, fmt, *args):
+            pass  # requests carry worker tokens; keep them out of the journal
+
+    return ThreadingHTTPServer((host, port), Handler)
