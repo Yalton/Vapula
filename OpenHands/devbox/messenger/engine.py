@@ -212,6 +212,12 @@ class Verifications:
     candidate again. The old verifier container dies with its
     ``docker start --attach`` client or is reaped as stale.
     Without *background* (the tests) a run finishes before start() returns.
+
+    Stopping a chat abandons its run: one still waiting for a slot never
+    checks, the checkout no longer counts as busy, so the chat can be deleted,
+    and the result is dropped when it arrives. A verifier already running is
+    left to finish or time out; its snapshot is a private copy, so deleting
+    the checkout under it is safe.
     """
 
     RUNNING = object()
@@ -222,12 +228,20 @@ class Verifications:
         self.background, self._wake = background, wake
         self._lock = threading.Lock()
         self._slots = threading.BoundedSemaphore(self.PARALLEL)
-        self._runs = {}  # str(trusted checkout) -> {"owner", "payload", "done", "result", "error"}
+        # str(trusted checkout) -> {"owner", "payload", "done", "abandoned", "result", "error"}
+        self._runs = {}
 
     def busy(self, trusted):
         with self._lock:
             run = self._runs.get(str(trusted))
-            return bool(run and not run["done"])
+            return bool(run and not run["done"] and not run["abandoned"])
+
+    def abandon(self, trusted):
+        """Drop *trusted*'s run: it never checks if still queued, and its result is discarded."""
+        with self._lock:
+            run = self._runs.get(str(trusted))
+            if run is not None:
+                run["abandoned"] = True
 
     def poll(self, trusted, owner):
         """RUNNING while *trusted* is being verified; (payload, verification) once
@@ -239,7 +253,7 @@ class Verifications:
             if not run["done"]:
                 return self.RUNNING
             del self._runs[str(trusted)]
-        if run["owner"] != owner:
+        if run["owner"] != owner or run["abandoned"]:
             return None  # an earlier attempt's result, for a candidate that is gone
         if run["error"] is not None:
             raise run["error"]
@@ -247,7 +261,8 @@ class Verifications:
 
     def start(self, trusted, owner, payload, check):
         """Run *check* on *owner*'s candidate in *trusted*; *payload* comes back with its result."""
-        run = {"owner": owner, "payload": payload, "done": False, "result": None, "error": None}
+        run = {"owner": owner, "payload": payload, "done": False, "abandoned": False,
+               "result": None, "error": None}
         with self._lock:
             if str(trusted) in self._runs:
                 raise RuntimeError(f"{trusted} is already being verified")
@@ -256,7 +271,10 @@ class Verifications:
         def body():
             try:
                 with self._slots:
-                    run["result"] = check()
+                    with self._lock:
+                        abandoned = run["abandoned"]
+                    if not abandoned:  # a stopped chat's queued run never takes the verifier
+                        run["result"] = check()
             except BaseException as exc:  # noqa: BLE001 - raised again on the engine thread by poll()
                 run["error"] = exc
             with self._lock:
@@ -1521,6 +1539,7 @@ class Engine:
                     if not attempt["finished_at"] and attempt["runtime"] != "opencode":
                         self._cache_final_events(thread, attempt)
                 self._quiesce_attempt(attempt)
+                self.verifications.abandon(attempt["workspace"] + "-controller")
                 if attempt["finished_at"]:
                     continue
                 self.store.update_attempt(attempt["id"], status="stopped", finished_at=now())
@@ -1549,6 +1568,7 @@ class Engine:
                 if attempt["container"] and not attempt["finished_at"] and attempt["runtime"] != "opencode":
                     self._cache_final_events(job, attempt)
                 self._quiesce_attempt(attempt)
+                self.verifications.abandon(attempt["workspace"] + "-controller")
                 if not attempt["finished_at"]:
                     self.store.update_attempt(attempt["id"], status="cancelled", detail="Stopped by owner",
                                               finished_at=now())

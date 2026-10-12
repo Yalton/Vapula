@@ -77,7 +77,7 @@ def main():
     eng.reap_orphans()
 
     def poll():
-        live = tickets.sync(store)
+        live = tickets.sync(store, token)
         series_by_thread = {}
         for thread in store.open_direct():
             attempt = store.current_attempt(thread["id"])

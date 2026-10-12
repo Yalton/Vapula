@@ -103,6 +103,36 @@ class TicketTests(unittest.TestCase):
         self.assertEqual(events[0]["timestamp"], "2026-10-02T00:00:00+00:00")
         self.assertEqual(events[0]["text"], "Fix issue #3\nkey [redacted], grant [redacted]")
 
+    def test_a_failed_prompt_write_is_retried_by_a_later_sync(self):
+        entry = dict(ENTRY, prompt="Fix issue #3", prompt_at="2026-10-02T00:00:00+00:00")
+        with patch("fleet.view_registry.load", return_value={"fleet-worker-1": entry}):
+            with patch.object(self.store, "add_events", side_effect=OSError("database is locked")), \
+                    patch("builtins.print"):
+                tickets.sync(self.store)  # the ticket is created; its prompt is not
+            self.assertEqual(self.store.events("t-fleet-worker-1"), [])
+            tickets.sync(self.store)  # nothing about the ticket changed, but the prompt is written now
+            tickets.sync(self.store)
+        events = [item["event"] for item in self.store.events("t-fleet-worker-1")]
+        self.assertEqual([(e["id"], e["text"]) for e in events], [("prompt-fleet-worker-1", "Fix issue #3")])
+
+    def test_the_gitea_token_is_redacted_from_a_mirrored_prompt(self):
+        entry = dict(ENTRY, prompt="push with gitea-token-789 please")
+        with patch("fleet.view_registry.load", return_value={"fleet-worker-1": entry}):
+            tickets.sync(self.store, "gitea-token-789")
+        events = [item["event"] for item in self.store.events("t-fleet-worker-1")]
+        self.assertEqual(events[0]["text"], "push with [redacted] please")
+
+    def test_the_registry_redacts_the_gitea_token_and_never_stores_it(self):
+        registry = Path(self.dir.name) / "registry.json"
+        with patch.dict("os.environ", {"FLEET_VIEW_REGISTRY": str(registry)}):
+            from fleet import isolation, view_registry
+            worker = isolation.Worker("fleet-worker-1", "http://e", "worker-key-123", "c", isolation.OPENCODE)
+            view_registry.record(worker, tier="local", broker_token="", repo="o/r", issue=3, title="Fix it",
+                                 bead="b", attempt="normal", prompt="token gitea-token-789",
+                                 gitea_token="gitea-token-789")
+            self.assertNotIn("gitea-token-789", registry.read_text())
+            self.assertEqual(view_registry.load()["fleet-worker-1"]["prompt"], "token [redacted]")
+
     def test_an_entry_without_a_prompt_adds_no_message(self):
         with patch("fleet.view_registry.load", return_value={"fleet-worker-1": ENTRY}):
             tickets.sync(self.store)

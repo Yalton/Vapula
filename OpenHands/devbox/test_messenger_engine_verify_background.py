@@ -88,6 +88,39 @@ class VerificationsTests(unittest.TestCase):
         self.assertIsNone(runs.poll("/w-controller", 8))
         self.assertIsNone(runs.poll("/w-controller", 7))
 
+    def test_an_abandoned_run_waiting_for_a_slot_never_checks(self):
+        runs = engine.Verifications(background=True)
+        release, started, finished = threading.Event(), [], threading.Event()
+
+        def hold(i):
+            started.append(i)
+            release.wait(WAIT)
+            return Verification(True, "")
+
+        for i in range(engine.Verifications.PARALLEL):
+            runs.start(f"/w{i}-controller", i, None, lambda i=i: hold(i))
+        deadline = time.monotonic() + WAIT
+        while len(started) < engine.Verifications.PARALLEL and time.monotonic() < deadline:
+            time.sleep(0.01)
+        queued = []
+        runs.start("/q-controller", 9, "payload", lambda: queued.append(1) or Verification(True, ""))
+        self.assertTrue(runs.busy("/q-controller"))
+        runs.abandon("/q-controller")
+        self.assertFalse(runs.busy("/q-controller"))  # a stopped chat may be deleted now
+        self.assertIs(runs.poll("/q-controller", 9), engine.Verifications.RUNNING)  # never imported over
+        release.set()
+        while runs.poll("/q-controller", 9) is engine.Verifications.RUNNING:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        self.assertEqual(queued, [])  # it took a slot and gave it back without checking
+        self.assertIsNone(runs.poll("/q-controller", 9))
+
+    def test_an_abandoned_running_check_is_discarded(self):
+        runs = engine.Verifications()
+        runs.start("/w-controller", 7, "payload", lambda: Verification(True, ""))
+        runs.abandon("/w-controller")
+        self.assertIsNone(runs.poll("/w-controller", 7))
+
     def test_a_raising_check_raises_on_the_polling_thread(self):
         runs = engine.Verifications()
         runs.start("/w-controller", 7, None, lambda: (_ for _ in ()).throw(OSError("copy failed")))
@@ -204,17 +237,28 @@ class DirectBackgroundTests(unittest.TestCase):
         self.push.assert_called_once()
         self.git.open_pull.assert_called_once()
 
-    def test_a_stopped_chat_drops_its_verify_and_is_deleted_only_once_it_ends(self):
+    def test_a_stopped_chat_drops_its_verify_and_can_be_deleted_at_once(self):
         verifier = Gated()
         self.start_verifying(verifier)
         self.eng.stop(self.tid)
-        with self.assertRaisesRegex(ValueError, "verification is still running"):
-            self.eng.delete(self.tid)
-        self.assertTrue(self.trusted.is_dir())
+        self.assertFalse(self.eng.verifications.busy(self.trusted))
+        self.eng.delete(self.tid)  # the abandoned run no longer holds the chat
+        self.assertIsNone(self.store.thread(self.tid))
+        verifier.release.set()
+        self.assertTrue(self.wake.wait(WAIT))
+        self.eng.tick()
+        self.commit.assert_not_called()
+        self.push.assert_not_called()
+
+    def test_a_stopped_chat_keeps_its_verify_result_out_of_publication(self):
+        verifier = Gated()
+        self.start_verifying(verifier)
+        self.eng.stop(self.tid)
         verifier.release.set()
         self.assertTrue(self.wake.wait(WAIT))
         self.eng.tick()
         self.assertEqual(self.thread()["state"], "stopped")
+        self.assertIsNone(self.eng.verifications.poll(self.trusted, self.aid))  # the result was dropped
         self.commit.assert_not_called()
         self.eng.delete(self.tid)
         self.assertIsNone(self.store.thread(self.tid))

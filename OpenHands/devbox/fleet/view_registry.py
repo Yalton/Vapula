@@ -89,9 +89,12 @@ def redact_prompt(text: object, secrets=()) -> str:
 
 def record(worker, *, tier: str, broker_token: str, repo: str, issue, title: str,
            bead: str, attempt: str, source_bead: str = "", prompt: str = "",
-           prompt_at: str | None = None) -> None:
-    """Record a launched worker; *prompt* is what it was started on, sent at *prompt_at*."""
-    shown = redact_prompt(prompt, (broker_token, worker.key)) if prompt else ""
+           prompt_at: str | None = None, gitea_token: str = "") -> None:
+    """Record a launched worker; *prompt* is what it was started on, sent at *prompt_at*.
+
+    *gitea_token* is only redacted from the prompt; it is never recorded.
+    """
+    shown = redact_prompt(prompt, (broker_token, worker.key, gitea_token)) if prompt else ""
     with _update() as entries:
         entries[worker.container] = {
             "container": worker.container, "endpoint": worker.endpoint, "key": worker.key,

@@ -1073,6 +1073,10 @@ class Store:
             db.execute("UPDATE threads SET version = ? WHERE id = ?", (v, thread_id))
         return True
 
+    def has_event(self, thread_id, event_id):
+        return bool(self._rows("SELECT 1 FROM events WHERE thread_id = ? AND event_id = ?",
+                               (thread_id, event_id)))
+
     def events(self, thread_id, after=0, limit=500):
         return [{"seq": r["seq"], "event": json.loads(r["body"]),
                  "bead_seq": r["bead_seq"], "series": r["series"],

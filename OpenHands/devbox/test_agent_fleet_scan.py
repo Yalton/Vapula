@@ -2433,8 +2433,14 @@ class BrokerLaunchTests(unittest.TestCase):
         with worker_start(return_value=worker()), \
                 patch.object(scan.view_registry, "record") as record:
             scan.start_isolated("/w", "prompt", "local", self.SETTINGS, view=self.VIEW)
-        record.assert_called_once_with(worker(), tier="local", broker_token="", prompt="prompt",
+        record.assert_called_once_with(worker(), tier="local", broker_token="", gitea_token="", prompt="prompt",
                                        prompt_at=ANY, **self.VIEW)
+
+    def test_launch_gives_the_view_the_gitea_token_for_redaction(self):
+        with worker_start(return_value=worker()), \
+                patch.object(scan.view_registry, "record") as record:
+            scan.start_isolated("/w", "prompt", "local", self.SETTINGS, view=self.VIEW, gitea_token="gt")
+        self.assertEqual(record.call_args.kwargs["gitea_token"], "gt")
 
     def test_the_view_gets_the_prompt_stamped_before_the_launch(self):
         order = []
