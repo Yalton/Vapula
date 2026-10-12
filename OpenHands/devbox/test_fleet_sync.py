@@ -71,7 +71,10 @@ class LinkBlockersTests(unittest.TestCase):
         self.removed = []
         self.added = []
         self.unlabelled = []
+        self.metadata = []
         self.patches = [
+            patch("fleet.sync.beads.set_metadata",
+                  side_effect=lambda i, **f: self.metadata.append((i, f))),
             patch("fleet.sync.beads.dep_add", side_effect=lambda a, b: self.deps.append((a, b))),
             patch("fleet.sync.beads.dep_remove", side_effect=lambda a, b: self.removed.append((a, b))),
             patch("fleet.sync.beads.add_label", side_effect=lambda i, l: self.added.append((i, l))),
@@ -100,6 +103,15 @@ class LinkBlockersTests(unittest.TestCase):
 
         # Not o/b#1 or o/b#5: the blocker's own repository decides which bead.
         self.assertEqual(self.deps, [("b1", "a1")])
+        # Recorded, so a later scan may remove it once Gitea drops it.
+        self.assertEqual(self.metadata, [("b1", {sync.CROSS_REPO_KEY: "a1"})])
+
+    def test_a_same_repo_link_is_not_recorded(self):
+        ids = {"gitea-o/r#1": "b1", "gitea-o/r#2": "b2"}
+
+        sync.link_blockers(["o/r"], ids, {"gitea-o/r#2": [("o/r", 1, "open")]}, existing={})
+
+        self.assertEqual(self.metadata, [])
 
     def test_a_blocker_named_in_other_casing_links_the_enrolled_repositorys_bead(self):
         ids = {"gitea-o/a#1": "a1", "gitea-o/b#1": "b1"}
@@ -165,18 +177,59 @@ class LinkBlockersTests(unittest.TestCase):
 
     def test_a_cross_repo_dependency_deleted_in_gitea_is_removed_from_beads(self):
         existing = self._linked("bead-a")
+        existing["gitea-o/r#2"]["metadata"] = {sync.CROSS_REPO_KEY: "bead-a"}
 
         sync.link_blockers(["o/r", "o/a"], self._ids(existing), {}, existing=existing)
 
         self.assertEqual(self.removed, [("bead-2", "bead-a")])
+        self.assertEqual(self.metadata, [("bead-2", {sync.CROSS_REPO_KEY: ""})])
+
+    def test_a_hand_made_cross_repo_link_is_kept(self):
+        # bd dep add by hand: an enrolled repo's bead, but not recorded by sync.
+        existing = self._linked("bead-a")
+
+        sync.link_blockers(["o/r", "o/a"], self._ids(existing), {}, existing=existing)
+
+        self.assertEqual((self.removed, self.metadata), ([], []))
 
     def test_links_sync_did_not_make_are_left_alone(self):
-        # bead-x is in a repository this scan did not sync, so its link stays.
         existing = self._linked("bead-x", "bead-local", "bead-unknown")
 
         sync.link_blockers(["o/r", "o/a"], self._ids(existing), {}, existing=existing)
 
         self.assertEqual(self.removed, [])
+
+    def test_unreadable_blockers_leave_links_and_label_as_they_were(self):
+        existing = self._linked("bead-1", "bead-a")
+        existing["gitea-o/r#2"].update(labels=[sync.WAITING_LABEL],
+                                       metadata={sync.CROSS_REPO_KEY: "bead-a"})
+
+        sync.link_blockers(["o/r", "o/a"], self._ids(existing), {"gitea-o/r#2": None},
+                           existing=existing)
+
+        self.assertEqual((self.deps, self.removed, self.added, self.unlabelled, self.metadata),
+                         ([], [], [], [], []))
+
+    def test_a_new_bead_with_unreadable_blockers_is_held(self):
+        sync.link_blockers(["o/r"], {"gitea-o/r#2": "b2"}, {"gitea-o/r#2": None}, existing={})
+
+        self.assertEqual((self.deps, self.added), ([], [("b2", sync.WAITING_LABEL)]))
+
+    def test_one_failing_bead_does_not_skip_the_rest(self):
+        ids = {"gitea-o/r#1": "b1", "gitea-o/r#2": "b2"}
+        found = {"gitea-o/r#1": [("o/human", 3, "open")], "gitea-o/r#2": [("o/human", 4, "open")]}
+
+        def add_label(bead_id, label):
+            if bead_id == "b1":
+                raise RuntimeError("bd: locked")
+            self.added.append((bead_id, label))
+
+        with patch("fleet.sync.beads.add_label", side_effect=add_label), \
+                patch("builtins.print") as printed:
+            sync.link_blockers(["o/r"], ids, found, existing={})
+
+        self.assertEqual(self.added, [("b2", sync.WAITING_LABEL)])
+        self.assertIn("bd: locked", printed.call_args.args[0])
 
 
 class DescopeTests(unittest.TestCase):

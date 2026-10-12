@@ -570,6 +570,13 @@ def report_work(bead, body, token, *, give_up=False, bead_reason=None):
           {"body": body})
 
 
+def promote(bead, tier):
+    """Move *bead* to *tier*, keeping every other label: dropping
+    blocked:external here would let the next claim take work still held."""
+    kept = [label for label in bead.get("labels") or [] if not str(label).startswith("tier:")]
+    beads.set_labels(bead["id"], [*kept, f"tier:{tier}"])
+
+
 def escalate(bead, settings, token):
     """Move a repeatedly failing bead up its ladder, or stop and ask for a human.
 
@@ -598,7 +605,7 @@ def escalate(bead, settings, token):
                           f"ladder. Stopping and leaving this for a human.", token, give_up=True)
         print(f"  {work_name(metadata)}: stuck at the top of the ladder")
         return
-    beads.set_labels(bead["id"], [f"tier:{promoted}"])
+    promote(bead, promoted)
     report_work(bead, f"Failed {attempts} times at tier `{tier}`; escalating to `{promoted}`.", token)
     print(f"  {work_name(metadata)}: escalated {tier} -> {promoted}")
 
@@ -1208,8 +1215,13 @@ def sync_all(repos, token):
             default_tier=project_settings(repo, token)["tier"],
         ))
         for issue in issues:
-            blockers_by_ref[sync.external_ref(repo, issue["number"])] = \
-                blockers(repo, issue["number"], token)
+            ref = sync.external_ref(repo, issue["number"])
+            try:
+                blockers_by_ref[ref] = blockers(repo, issue["number"], token)
+            except Exception as exc:  # noqa: BLE001 - this issue only; never "no blockers"
+                print(f"  {repo}#{issue['number']}: blockers unreadable ({one_line(exc, token)}); "
+                      "links left as they were", file=sys.stderr)
+                blockers_by_ref[ref] = None
     # Linked only now: a blocker in a later repository has no bead until its
     # own repository has synced.
     sync.link_blockers(repos, ids, blockers_by_ref, existing)
@@ -2815,7 +2827,7 @@ def advance_retained_tier(bead, token):
     settings = project_settings(metadata["repo"], token)
     promoted = next_tier(tier, settings["ladder"])
     if promoted:
-        beads.set_labels(bead["id"], [f"tier:{promoted}"])
+        promote(bead, promoted)
         print(f"  {work_name(metadata)}: retained repair escalated {tier} -> {promoted}")
     else:
         reason = metadata.get("recovery_result") or "verification failed"

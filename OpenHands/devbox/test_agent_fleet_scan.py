@@ -489,6 +489,28 @@ class SyncAllTests(unittest.TestCase):
         self.assertEqual(linked["ids"], {"gitea-o/a#1": "o/a-bead", "gitea-o/b#1": "o/b-bead"})
         self.assertEqual(linked["blockers"], {"gitea-o/a#1": [], "gitea-o/b#1": cross})
 
+    def test_an_unreadable_blocker_list_is_unknown_not_empty(self):
+        linked = {}
+
+        def fake_blockers(repo, number, token):
+            if repo == "o/a":
+                raise RuntimeError("gitea: 502")
+            return [("o/a", 1, "open")]
+
+        with patch.object(scan, "open_issues", side_effect=lambda r, t: [{"number": 1}]), \
+                patch.object(scan, "blockers", side_effect=fake_blockers), \
+                patch.object(scan, "project_settings", return_value={"tier": "local"}), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.sync, "link_blockers",
+                             side_effect=lambda r, i, found, e: linked.update(found)), \
+                patch.object(scan.sync, "sync_repo", return_value={}), \
+                patch("builtins.print") as printed:
+            scan.sync_all(["o/a", "o/b"], "token")
+
+        # Only o/a#1 is unknown; o/b#1 is still linked this scan.
+        self.assertEqual(linked, {"gitea-o/a#1": None, "gitea-o/b#1": [("o/a", 1, "open")]})
+        self.assertIn("gitea: 502", " ".join(str(c.args[0]) for c in printed.call_args_list))
+
 
 @unittest.skipUnless(shutil.which("bd") and shutil.which("git"), "real bd and git required")
 class CrossRepoBlockerDispatchTests(unittest.TestCase):
@@ -543,6 +565,31 @@ class CrossRepoBlockerDispatchTests(unittest.TestCase):
         self.deps[("o/b", 1)] = [("o/human", 4, "closed")]
         self._sync()
         self.assertEqual(self._claim(), "gitea-o/b#1")
+
+    def test_escalating_a_waiting_bead_keeps_it_out_of_dispatch(self):
+        """escalate runs between sync and dispatch; a promotion that dropped
+        blocked:external would hand held work to this same scan's claim."""
+        self.deps[("o/b", 1)] = [("o/human", 4, "open")]
+        ids = self._sync()
+        scan.beads.set_metadata(ids["gitea-o/b#1"], attempts_local=scan.MAX_ATTEMPTS_PER_TIER)
+        held = scan.beads.index_by_external_ref()["gitea-o/b#1"]
+
+        with patch.object(scan, "report_work"), patch("builtins.print"):
+            scan.escalate(held, {"ladder": ["local", "frontier"]}, "token")
+
+        labels = scan.beads.index_by_external_ref()["gitea-o/b#1"]["labels"]
+        self.assertIn("tier:frontier", labels)
+        self.assertIn(scan.sync.WAITING_LABEL, labels)
+        self.assertEqual(self._claim(), "gitea-o/a#1")
+        self.assertIsNone(self._claim())
+
+    def test_a_promoted_retained_repair_keeps_every_other_label(self):
+        bead = {"id": "fleet-1", "labels": ["tier:local", scan.sync.WAITING_LABEL, "x"],
+                "metadata": {"repo": "o/r", "issue": 1, "attempts_local": scan.MAX_ATTEMPTS_PER_TIER}}
+        with patch.object(scan, "project_settings", return_value={"ladder": ["local", "frontier"]}), \
+                patch.object(scan.beads, "set_labels") as set_labels, patch("builtins.print"):
+            self.assertTrue(scan.advance_retained_tier(bead, "token"))
+        set_labels.assert_called_once_with("fleet-1", [scan.sync.WAITING_LABEL, "x", "tier:frontier"])
 
 
 class SyncIsObservationalTests(unittest.TestCase):
