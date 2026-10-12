@@ -28,12 +28,14 @@ import base64
 from contextlib import contextmanager
 import fcntl
 import json
+import math
 import hashlib
 import os
 import re
 import signal
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -174,6 +176,33 @@ def phase(name):
     print(f"[phase] {name}", flush=True)
 
 
+# A project's .fleet.json may give its verifier up to 3600s
+# (project.VERIFY_TIMEOUT_RANGE), far past the scan deadline, and the scanner
+# verifies inline. So a verify longer than the fleet default moves the alarm out
+# to its own timeout plus this margin, which also covers the commit, push and PR
+# that follow it. Only one such verify runs per scan; later ones wait for the
+# next scan. One scan therefore lasts at most
+#   SCAN_DEADLINE_SECONDS + VERIFY_TIMEOUT_RANGE[1] + 2 * margin
+#   = 600 + 3600 + 240 = 4440s,
+# and that plus one 900s scan interval stays under the 5400s scan-stale limit
+# in agent-fleet-watchdog.py (scan_stale_seconds). Raising either number here
+# means raising that limit too.
+VERIFY_DEADLINE_MARGIN_SECONDS = 120
+
+# The running scan's alarm: when it fires (monotonic), and whether this scan has
+# already spent its one extended verify.
+_deadline = {"at": None, "extended": False}
+
+
+def _set_alarm(seconds):
+    try:
+        signal.signal(signal.SIGALRM, _on_deadline)
+        signal.alarm(seconds)
+    except (AttributeError, ValueError):
+        return False  # not the main thread, or a platform without SIGALRM
+    return True
+
+
 def arm_watchdog(seconds=None):
     """Abandon the scan if it outlives its deadline.
 
@@ -181,11 +210,62 @@ def arm_watchdog(seconds=None):
     signal interrupts that where a cooperative check would never be reached.
     """
     seconds = SCAN_DEADLINE_SECONDS if seconds is None else seconds
+    _deadline.update(at=None, extended=False)
+    if _set_alarm(seconds):
+        _deadline["at"] = time.monotonic() + seconds
+
+
+def _long_verify(timeout_seconds):
+    """Whether a verify may run longer than the fleet default allows."""
+    return timeout_seconds is not None and timeout_seconds > recovery.VERIFY_TIMEOUT_SECONDS
+
+
+def verify_deferred(bead, token):
+    """Whether this bead's verify must wait because the scan spent its long one.
+
+    Called before any effect on the bead, so a deferred bead keeps its phase
+    and the next scan finalizes it from where it is.
+    """
+    if not _deadline["extended"]:
+        return False
+    long = True  # unreadable settings could name a long verify: wait for the next scan
     try:
-        signal.signal(signal.SIGALRM, _on_deadline)
-        signal.alarm(seconds)
-    except (AttributeError, ValueError):
-        pass  # not the main thread, or a platform without SIGALRM
+        long = _long_verify(project_settings(bead["metadata"]["repo"], token)
+                            .get("verify_timeout_seconds"))
+    except Exception:  # noqa: BLE001 - deferring is always safe
+        pass
+    if long:
+        print(f"  {work_name(bead['metadata'])}: verify deferred to the next scan; "
+              "this scan already ran a long verify")
+    return long
+
+
+def extend_deadline_for_verify(timeout_seconds):
+    """Let the scan outlive its deadline for one long verify and its publish."""
+    if _deadline["at"] is None or not _long_verify(timeout_seconds):
+        return
+    _deadline["extended"] = True
+    # Never shorter than what the scan already had left.
+    remaining = math.ceil(_deadline["at"] - time.monotonic())
+    _set_alarm(max(remaining, int(timeout_seconds) + VERIFY_DEADLINE_MARGIN_SECONDS))
+
+
+@contextmanager
+def scan_deadline_restored():
+    """Put the scan alarm back after a finalize that extended it.
+
+    The rest of the scan gets whatever was left of its original deadline, but
+    at least one margin, so a scan whose deadline passed during the verify can
+    still record its heartbeat. That keeps the total bounded (see above)
+    instead of granting a fresh full window.
+    """
+    extended_before = _deadline["extended"]
+    try:
+        yield
+    finally:
+        if _deadline["at"] is not None and _deadline["extended"] and not extended_before:
+            remaining = math.ceil(_deadline["at"] - time.monotonic())
+            _set_alarm(max(remaining, VERIFY_DEADLINE_MARGIN_SECONDS))
 
 
 def _request(url, token, method="GET", payload=None, header="Authorization"):
@@ -2850,6 +2930,11 @@ def finalize_terminal_candidate(bead, token):
     commit, push, or PR creation resumes from the recorded candidate rather than
     asking a model to repeat work or losing its result.
     """
+    with scan_deadline_restored():
+        return _finalize_terminal_candidate(bead, token)
+
+
+def _finalize_terminal_candidate(bead, token):
     metadata = bead.get("metadata") or {}
     if bead.get("status") != "in_progress" or metadata.get("phase") not in {
             PHASE_RUNNING, PHASE_CI_RUNNING, PHASE_VERIFYING, "worker-failed", "ci-failed"}:
@@ -2876,6 +2961,8 @@ def finalize_terminal_candidate(bead, token):
         return False
     status = worker_terminal_status(worker)
     if not status:
+        return True
+    if verify_deferred(bead, token):
         return True
     stop_and_revoke(bead, worker)
     isolation.reclaim_candidate(workspace)
@@ -2910,6 +2997,7 @@ def finalize_terminal_candidate(bead, token):
             return True
         set_phase(bead, PHASE_VERIFYING, candidate_head=candidate.head)
         settings = project_settings(metadata["repo"], token)
+        extend_deadline_for_verify(settings.get("verify_timeout_seconds"))
         verification = recovery.verify(candidate, settings["verify_command"],
                                        timeout_seconds=settings.get("verify_timeout_seconds"))
         if not verification.passed:
@@ -2950,6 +3038,11 @@ def finalize_terminal_candidate(bead, token):
 
 def finalize_conflict_candidate(bead, token):
     """Verify and non-force push a two-parent repair onto the same PR branch."""
+    with scan_deadline_restored():
+        return _finalize_conflict_candidate(bead, token)
+
+
+def _finalize_conflict_candidate(bead, token):
     metadata = bead.get("metadata") or {}
     if metadata.get("phase") not in {PHASE_CONFLICT_RUNNING, PHASE_CONFLICT_VERIFYING}:
         return False
@@ -2975,6 +3068,8 @@ def finalize_conflict_candidate(bead, token):
             if status != "FINISHED":
                 # An ERROR/PAUSED worker never authorizes importing its checkout.
                 return True
+            if verify_deferred(bead, token):
+                return True
             stop_and_revoke(bead, worker)
             isolation.reclaim_candidate(workspace)
             trusted = Path(workspace).with_name(Path(workspace).name + "-controller")
@@ -2984,6 +3079,7 @@ def finalize_conflict_candidate(bead, token):
                 mark_repair_stuck(bead, token, "conflict worker left no valid resolution")
                 return True
             settings = project_settings(repo, token)
+            extend_deadline_for_verify(settings.get("verify_timeout_seconds"))
             verification = recovery.verify(candidate, settings["verify_command"],
                                            timeout_seconds=settings.get("verify_timeout_seconds"))
             if not verification.passed:

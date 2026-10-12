@@ -5480,5 +5480,167 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
                           fields["merge_commit_sha"]), ("", "", ""))
 
 
+class ScannerVerifyDeadlineTests(unittest.TestCase):
+    """A project verify may run up to 3600s, past the 600s scan deadline. The
+    scanner used to be abandoned mid-verify, leave the bead verifying, and
+    retry it forever (vap-rufq)."""
+
+    SETTINGS = {"verify_command": "python -m pytest -q", "integration_branch": "integration",
+                "beads": {"database": "vap"}}
+
+    def setUp(self):
+        self.now = 0.0
+        self.fires_at = None
+        self.alarms = []
+
+        def alarm(seconds):
+            self.alarms.append(seconds)
+            self.fires_at = self.now + seconds if seconds else None
+
+        for target in (patch.object(scan.signal, "alarm", side_effect=alarm),
+                       patch.object(scan.signal, "signal"),
+                       patch.object(scan.time, "monotonic", side_effect=lambda: self.now)):
+            target.start()
+            self.addCleanup(target.stop)
+        self.addCleanup(scan._deadline.update, at=None, extended=False)
+
+    def advance(self, seconds):
+        """Let time pass inside a verify, raising as the real alarm would."""
+        self.now += seconds
+        if self.fires_at is not None and self.now >= self.fires_at:
+            raise scan.ScanTimeout("deadline")
+
+    def bead(self, number=1):
+        return mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal",
+                      candidate_workspace=f"/projects/c{number}", candidate_branch=f"bead/vap-{number}",
+                      starting_sha="base", **worker_metadata())
+
+    def finalize(self, bead, timeout, verify_seconds):
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+
+        def verify(*args, **kwargs):
+            self.advance(verify_seconds)
+            return scan.recovery.Verification(True, "ok")
+
+        with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                patch.object(scan.server_beads, "held", return_value=True), \
+                patch.object(scan, "stop_and_revoke") as stop, \
+                patch.object(scan.isolation, "reclaim_candidate"), \
+                patch.object(scan, "ingest_discoveries", return_value=[]), \
+                patch.object(scan.bead_work, "read_learned", return_value=[]), \
+                patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                patch.object(scan, "project_settings",
+                             return_value=dict(self.SETTINGS, verify_timeout_seconds=timeout)), \
+                patch.object(scan.recovery, "verify", side_effect=verify) as verified, \
+                patch.object(scan.tamper, "candidate_findings", return_value=[]), \
+                patch.object(scan.recovery, "commit", return_value="published-sha"), \
+                patch.object(scan.recovery, "push"), \
+                patch.object(scan, "gitea", return_value=[]), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch("builtins.print"):
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+        return stop, verified, [c.kwargs.get("phase") for c in set_metadata.call_args_list]
+
+    def test_a_verify_longer_than_the_deadline_completes_and_publishes(self):
+        scan.arm_watchdog()
+        self.advance(100)
+        _, verified, phases = self.finalize(self.bead(), 1800, 1500)
+        verified.assert_called_once()
+        self.assertEqual(phases[-1], scan.PHASE_AWAITING_CI)
+        self.assertEqual(self.alarms[1], 1800 + scan.VERIFY_DEADLINE_MARGIN_SECONDS)
+
+    def test_without_the_extension_the_same_verify_is_abandoned(self):
+        """The control: this is the loop the extension breaks."""
+        scan.arm_watchdog()
+        with patch.object(scan, "extend_deadline_for_verify"), self.assertRaises(scan.ScanTimeout):
+            self.finalize(self.bead(), 1800, 1500)
+
+    def test_the_alarm_returns_to_the_original_deadline_afterwards(self):
+        scan.arm_watchdog()
+        self.finalize(self.bead(), 1200, 400)
+        self.assertEqual(self.alarms[-1], scan.SCAN_DEADLINE_SECONDS - 400)
+        self.assertEqual(self.fires_at, scan.SCAN_DEADLINE_SECONDS)
+
+    def test_a_deadline_that_passed_during_the_verify_leaves_one_margin(self):
+        scan.arm_watchdog()
+        self.finalize(self.bead(), 3600, 3000)
+        self.assertEqual(self.alarms[-1], scan.VERIFY_DEADLINE_MARGIN_SECONDS)
+
+    def test_a_second_long_verify_in_the_same_scan_is_deferred_untouched(self):
+        scan.arm_watchdog()
+        self.finalize(self.bead(1), 1800, 1000)
+        alarms = list(self.alarms)
+        stop, verified, phases = self.finalize(self.bead(2), 1800, 1000)
+        stop.assert_not_called()
+        verified.assert_not_called()
+        self.assertEqual(phases, [])
+        self.assertEqual(self.alarms, alarms)
+
+    def test_the_next_scan_runs_a_deferred_long_verify(self):
+        scan.arm_watchdog()
+        self.finalize(self.bead(1), 1800, 1000)
+        scan.arm_watchdog()
+        _, verified, phases = self.finalize(self.bead(2), 1800, 1000)
+        verified.assert_called_once()
+        self.assertEqual(phases[-1], scan.PHASE_AWAITING_CI)
+
+    def test_short_verifies_keep_the_scan_deadline(self):
+        scan.arm_watchdog()
+        for number, timeout in enumerate((None, scan.recovery.VERIFY_TIMEOUT_SECONDS)):
+            with self.subTest(timeout=timeout):
+                _, verified, _ = self.finalize(self.bead(number), timeout, 10)
+                verified.assert_called_once()
+        self.assertEqual(self.alarms, [scan.SCAN_DEADLINE_SECONDS])
+
+    def test_a_short_verify_still_runs_after_the_long_one(self):
+        scan.arm_watchdog()
+        self.finalize(self.bead(1), 1800, 100)
+        alarms = list(self.alarms)
+        _, verified, phases = self.finalize(self.bead(2), None, 10)
+        verified.assert_called_once()
+        self.assertEqual(phases[-1], scan.PHASE_AWAITING_CI)
+        self.assertEqual(self.alarms, alarms)
+
+    def test_a_long_conflict_verify_extends_and_restores_the_alarm(self):
+        scan.arm_watchdog()
+        with tempfile.TemporaryDirectory() as tmp:
+            row = mirror(phase=scan.PHASE_CONFLICT_RUNNING, candidate_branch="bead/vap-1",
+                         conflict_head_sha="head", conflict_base_sha="base", conflict_pr=7,
+                         candidate_workspace=str(Path(tmp) / "worker"),
+                         **worker_metadata("conflict_conversation_id"))
+            candidate = scan.recovery.Candidate(Path(tmp) / "trusted", "head", True, "changes")
+
+            def verify(*args, **kwargs):
+                self.advance(1500)
+                return scan.recovery.Verification(False, "red")
+
+            with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                    patch.object(scan.server_beads, "held", return_value=True), \
+                    patch.object(scan, "stop_and_revoke") as stop, \
+                    patch.object(scan.isolation, "reclaim_candidate"), \
+                    patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                    patch.object(scan, "project_settings",
+                                 return_value={"verify_command": "true", "verify_timeout_seconds": 1800}), \
+                    patch.object(scan.recovery, "verify", side_effect=verify) as verified, \
+                    patch.object(scan, "mark_repair_stuck"), patch("builtins.print"):
+                self.assertTrue(scan.finalize_conflict_candidate(row, "token"))
+                self.assertEqual(self.alarms, [scan.SCAN_DEADLINE_SECONDS, 1800 + scan.VERIFY_DEADLINE_MARGIN_SECONDS,
+                                               scan.VERIFY_DEADLINE_MARGIN_SECONDS])
+                self.assertTrue(scan.finalize_conflict_candidate(row, "token"))
+            self.assertEqual(stop.call_count, 1)
+            verified.assert_called_once()
+
+    def test_the_longest_scan_fits_inside_the_watchdog_stale_limit(self):
+        spec = importlib.util.spec_from_file_location(
+            "agent_fleet_watchdog", Path(__file__).with_name("agent-fleet-watchdog.py"))
+        watchdog = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(watchdog)
+        longest = (scan.SCAN_DEADLINE_SECONDS + scan.project.VERIFY_TIMEOUT_RANGE[1]
+                   + 2 * scan.VERIFY_DEADLINE_MARGIN_SECONDS)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FLEET_SCAN_STALE_SECONDS", None)
+            self.assertLess(longest + watchdog.SCAN_INTERVAL_SECONDS, watchdog.scan_stale_seconds())
+
+
 if __name__ == "__main__":
     unittest.main()

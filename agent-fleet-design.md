@@ -106,6 +106,18 @@ default applies:
 }
 ```
 
+The scanner runs this verify inline, inside a scan that is otherwise stopped
+after `FLEET_SCAN_DEADLINE` seconds (default 600). When a project's limit is
+above the fleet default, the scanner moves the scan deadline out to that limit
+plus 120 seconds, enough for the verify and the commit, push and PR after it.
+Afterwards the scan gets whatever is left of its original deadline, or 120
+seconds if none is left. Each scan runs at most one of these long verifies. Any
+other bead that needs one in the same scan is skipped untouched, in its current
+phase, and the next scan finalizes it. A scan that runs a long verify holds the
+scanner lock for that whole time, up to about 74 minutes, and no other scan
+runs until it finishes. This is accepted. The watchdog's scan-stale limit
+(5400 seconds) is sized for it.
+
 The image includes pytest-xdist, so `pytest -n` can run a suite in parallel.
 When Messenger verifies a repository it created (in its gate and in its
 per-bead publish), it uses the fleet default limit. That repository's
