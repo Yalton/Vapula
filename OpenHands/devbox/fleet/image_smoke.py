@@ -91,6 +91,12 @@ SCRIPT = "; ".join([
     GODOT_XVFB,
     "cargo --version",
     "rustc --version",
+    "go version",
+    # An offline module test, the shape of ancilla-capabilities' check.sh.
+    'd=$(mktemp -d) && cd "$d" && printf "module smoke\\n\\ngo 1.26\\n" > go.mod'
+    ' && printf "package smoke\\n\\nimport \\"testing\\"\\n\\nfunc TestOK(t *testing.T) {}\\n" > smoke_test.go'
+    ' && test -z "$(gofmt -l .)" && go vet ./... && go test ./... && cd / && rm -rf "$d"',
+    'python -c "import httpx, yaml, PIL, jsonschema"',
     'test "$CARGO_HOME" = /workspace/.fleet-cache/cargo',
     "touch /workspace/.fleet-image-smoke && rm /workspace/.fleet-image-smoke",
     'touch "$HOME/.fleet-image-smoke"',

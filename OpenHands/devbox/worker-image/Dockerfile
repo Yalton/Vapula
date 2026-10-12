@@ -1,4 +1,4 @@
-# Fleet worker and verifier image: Python, Node, Rust, git, and the two agent CLIs the
+# Fleet worker and verifier image: Python, Node, Rust, Go, git, and the two agent CLIs the
 # fleet runs directly. OpenCode serves the local and codex tiers
 # (fleet/opencode_worker.py, messenger/opencode_runtime.py); the Claude Code CLI
 # serves the claude tier (fleet/claude_worker.py), with the Serena, Playwright
@@ -24,6 +24,9 @@ RUN apt-get update \
         procps ripgrep unzip wget xz-utils \
     && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir uv==0.12.23 pytest==9.1.1
+# Python packages project checks import in the offline verifier: Vapula's own
+# suite (messenger-requirements.txt) and ancilla-capabilities' manifest check.
+RUN pip install --no-cache-dir httpx==0.28.1 PyYAML==6.0.3 Pillow==12.3.0 jsonschema==4.26.0
 # Rust, so a Rust task neither downloads a toolchain per attempt nor fails in
 # the offline verifier. The toolchain is read-only under /usr/local; CARGO_HOME
 # (crates, the registry index, `cargo install`) is set below to the checkout's
@@ -40,6 +43,16 @@ RUN curl -fsSL -o /tmp/rustup-init \
         --default-toolchain 1.99.0 --component clippy,rustfmt \
     && rm /tmp/rustup-init \
     && chmod -R a+rX /usr/local/rustup /usr/local/cargo
+# Go, for ancilla-capabilities (scripts/check.sh: gofmt, go vet, go test).
+# GOTOOLCHAIN=local stops a go.mod `toolchain` line from downloading another
+# Go in the offline verifier; build and module caches live under $HOME.
+ENV PATH=/usr/local/go/bin:$PATH \
+    GOTOOLCHAIN=local
+RUN curl -fsSL -o /tmp/go.tgz https://go.dev/dl/go1.26.9.linux-amd64.tar.gz \
+    && echo "42d158b4d8f7b61ac0a830567c940a86098fb7aac52e467a5ebec03ef5cc2f8d  /tmp/go.tgz" \
+        | sha256sum -c - \
+    && tar -C /usr/local -xzf /tmp/go.tgz \
+    && rm /tmp/go.tgz
 # The opencode-ai package's postinstall fetches the platform binary, so
 # scripts must run.
 RUN npm install -g --no-audit --no-fund \
