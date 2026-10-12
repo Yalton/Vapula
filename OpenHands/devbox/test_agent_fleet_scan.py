@@ -356,12 +356,13 @@ class BlockersTests(unittest.TestCase):
         deps = [{"number": 1, "state": "open", "repository": {"full_name": "o/a"}},
                 {"number": 2, "state": "open"}]
         with patch.object(scan, "open_issues", return_value=[{"number": 1}]), \
+                trust_all(), \
                 patch.object(scan, "gitea", return_value=deps), \
                 patch.object(scan, "project_settings", return_value={"tier": "local"}), \
                 patch.object(scan.beads, "index_by_external_ref", return_value={}), \
                 patch.object(scan.sync, "sync_repo", return_value={}), \
                 patch.object(scan.sync, "link_blockers", side_effect=fake_link):
-            scan.sync_all(["o/b"], "token")
+            scan.sync_all(["o/b"], "token", "bot")
 
         self.assertEqual(linked, {"repos": ["o/b"], "blockers": {
             "gitea-o/b#1": [("o/a", 1, "open"), ("o/b", 2, "open")]}})
@@ -427,6 +428,11 @@ class IssueHealthTests(unittest.TestCase):
         self.assertIn(("/repos/o/b/issues/1/labels", {"labels": [11]}), posted)
 
 
+def trust_all():
+    """Every issue passes the labeler check: for tests about something else."""
+    return patch.object(scan, "trusted_new_issues", side_effect=lambda repo, issues, *rest: issues)
+
+
 class SyncAllTests(unittest.TestCase):
     def test_each_enrolled_repo_is_synced_with_its_own_issues(self):
         synced = []
@@ -436,12 +442,13 @@ class SyncAllTests(unittest.TestCase):
             return {}
 
         with patch.object(scan, "open_issues", side_effect=lambda r, t: [{"number": 1}]), \
+                trust_all(), \
                 patch.object(scan, "blockers", return_value=[]), \
                 patch.object(scan, "project_settings", return_value={"tier": "local"}), \
                 patch.object(scan.beads, "index_by_external_ref", return_value={}), \
                 patch.object(scan.sync, "link_blockers"), \
                 patch.object(scan.sync, "sync_repo", side_effect=fake_sync_repo):
-            scan.sync_all(["o/a", "o/b"], "token")
+            scan.sync_all(["o/a", "o/b"], "token", "bot")
 
         self.assertEqual(synced, [("o/a", [1]), ("o/b", [1])])
 
@@ -460,13 +467,14 @@ class SyncAllTests(unittest.TestCase):
 
         cross = [("o/a", 1, "open")]
         with patch.object(scan, "open_issues", side_effect=lambda r, t: [{"number": 1}]), \
+                trust_all(), \
                 patch.object(scan, "blockers",
                              side_effect=lambda r, n, t: cross if r == "o/b" else []), \
                 patch.object(scan, "project_settings", return_value={"tier": "local"}), \
                 patch.object(scan.beads, "index_by_external_ref", return_value={}), \
                 patch.object(scan.sync, "link_blockers", side_effect=fake_link), \
                 patch.object(scan.sync, "sync_repo", side_effect=fake_sync_repo):
-            scan.sync_all(["o/a", "o/b"], "token")
+            scan.sync_all(["o/a", "o/b"], "token", "bot")
 
         self.assertEqual(order, ["o/a", "o/b", "link"])
         self.assertEqual(linked["ids"], {"gitea-o/a#1": "o/a-bead", "gitea-o/b#1": "o/b-bead"})
@@ -481,6 +489,7 @@ class SyncAllTests(unittest.TestCase):
             return [("o/a", 1, "open")]
 
         with patch.object(scan, "open_issues", side_effect=lambda r, t: [{"number": 1}]), \
+                trust_all(), \
                 patch.object(scan, "blockers", side_effect=fake_blockers), \
                 patch.object(scan, "project_settings", return_value={"tier": "local"}), \
                 patch.object(scan.beads, "index_by_external_ref", return_value={}), \
@@ -488,11 +497,179 @@ class SyncAllTests(unittest.TestCase):
                              side_effect=lambda r, i, found, e: linked.update(found)), \
                 patch.object(scan.sync, "sync_repo", return_value={}), \
                 patch("builtins.print") as printed:
-            scan.sync_all(["o/a", "o/b"], "token")
+            scan.sync_all(["o/a", "o/b"], "token", "bot")
 
         # Only o/a#1 is unknown; o/b#1 is still linked this scan.
         self.assertEqual(linked, {"gitea-o/a#1": None, "gitea-o/b#1": [("o/a", 1, "open")]})
         self.assertIn("gitea: 502", " ".join(str(c.args[0]) for c in printed.call_args_list))
+
+
+def label_event(event_id, login, added=True, name="agent"):
+    """A Gitea 1.27 timeline label event: body "1" adds, "" removes."""
+    return {"id": event_id, "type": "label", "body": "1" if added else "",
+            "label": {"name": name}, "user": {"login": login}}
+
+
+class TrustedLabelerTests(unittest.TestCase):
+    """Only an agent label last added by a trusted user starts new work."""
+
+    REPO = "yalt/r"
+
+    def setUp(self):
+        self.timelines = {}
+        self.posted = []
+        self.reads = []
+        patcher = patch.object(scan, "FLEET_SETTINGS", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fake_gitea(self, path, token, method="GET", payload=None):
+        if method == "POST":
+            self.posted.append((path, payload))
+            return {"id": 900}
+        match = re.fullmatch(r"/repos/(.+)/issues/(\d+)/timeline\?limit=50&page=(\d+)", path)
+        if not match:
+            raise AssertionError(f"unexpected {method} {path}")
+        self.reads.append(path)
+        events = self.timelines[int(match.group(2))]
+        if isinstance(events, Exception):
+            raise events
+        page = int(match.group(3))
+        return events[(page - 1) * 50:page * 50]
+
+    def gate(self, numbers, existing=None, settings=None, repo=REPO):
+        issues = [{"number": number} for number in numbers]
+        with patch.object(scan, "gitea", side_effect=self.fake_gitea), \
+                patch("builtins.print") as printed:
+            kept = scan.trusted_new_issues(repo, issues, existing or {}, settings or {},
+                                           "openhands-bot", "token")
+        self.printed = " ".join(str(c.args[0]) for c in printed.call_args_list)
+        return [issue["number"] for issue in kept]
+
+    def test_the_owner_and_the_bot_are_trusted_by_default(self):
+        self.timelines = {1: [label_event(10, "yalt")],
+                          2: [label_event(11, "openhands-bot"), label_event(12, "openhands-bot", name="tier:local")],
+                          3: [label_event(13, "Yalt")]}
+        self.assertEqual(self.gate([1, 2, 3]), [1, 2, 3])
+        self.assertEqual(self.posted, [])
+
+    def test_an_issue_the_bot_filed_with_the_label_is_trusted(self):
+        """Discovery creates issues with labels set; Gitea records that as the poster's add."""
+        self.timelines = {57: [label_event(4158, "openhands-bot"),
+                               label_event(4159, "openhands-bot", name="tier:local")]}
+        self.assertEqual(self.gate([57], repo="someone/else"), [57])
+
+    def test_a_fleet_trusted_labeler_is_trusted_on_every_repo(self):
+        self.timelines = {1: [label_event(10, "purple-bot")]}
+        fleet = MagicMock()
+        fleet.fleet.trusted_labelers = ("Purple-Bot",)
+        with patch.object(scan, "FLEET_SETTINGS", fleet):
+            self.assertEqual(self.gate([1]), [1])
+            self.assertEqual(self.gate([1], repo="other/repo"), [1])
+        self.assertEqual(self.posted, [])
+
+    def test_a_fleet_json_labeler_is_trusted_only_on_its_repo(self):
+        self.timelines = {1: [label_event(10, "ancilla")]}
+        self.assertEqual(self.gate([1], settings={"trusted_labelers": ["ancilla"]}), [1])
+        self.assertEqual(self.posted, [])
+        self.assertEqual(self.gate([1], repo="other/repo"), [])
+
+    def test_an_untrusted_labeler_is_skipped_and_told_once(self):
+        self.timelines = {1: [label_event(10, "yalt", added=False), label_event(11, "mallory")]}
+        self.assertEqual(self.gate([1]), [])
+        self.assertIn("mallory, not a trusted labeler", self.printed)
+        self.assertEqual(len(self.posted), 1)
+        path, payload = self.posted[0]
+        self.assertEqual(path, "/repos/yalt/r/issues/1/comments")
+        body = payload["body"]
+        self.assertTrue(body.startswith("<!-- fleet-untrusted-labeler:11 -->"))
+        self.assertIn("applied by mallory", body)
+        self.assertIn("re-applies the `agent` label", body)
+        self.assertIn("fleet.trusted_labelers", body)
+
+        # The next scan sees its own marker comment and stays quiet.
+        self.timelines[1].append({"id": 12, "type": "comment", "body": body,
+                                  "user": {"login": "openhands-bot"}})
+        self.posted.clear()
+        self.assertEqual(self.gate([1]), [])
+        self.assertEqual(self.posted, [])
+
+    def test_a_marker_posted_by_someone_else_does_not_silence_the_notice(self):
+        self.timelines = {1: [label_event(11, "mallory"),
+                              {"id": 12, "type": "comment", "user": {"login": "mallory"},
+                               "body": "<!-- fleet-untrusted-labeler:11 -->"}]}
+        self.assertEqual(self.gate([1]), [])
+        self.assertEqual(len(self.posted), 1)
+
+    def test_relabelling_by_a_trusted_user_makes_it_eligible(self):
+        self.timelines = {1: [label_event(11, "mallory"),
+                              {"id": 12, "type": "comment", "user": {"login": "openhands-bot"},
+                               "body": "<!-- fleet-untrusted-labeler:11 -->"},
+                              label_event(13, "yalt", added=False), label_event(14, "yalt")]}
+        self.assertEqual(self.gate([1]), [1])
+        self.assertEqual(self.posted, [])
+
+    def test_an_untrusted_relabel_after_a_trusted_one_is_skipped(self):
+        self.timelines = {1: [label_event(10, "yalt"), label_event(11, "yalt", added=False),
+                              label_event(12, "mallory")]}
+        self.assertEqual(self.gate([1]), [])
+        self.assertIn("fleet-untrusted-labeler:12", self.posted[0][1]["body"])
+
+    def test_an_unreadable_timeline_fails_closed_without_a_comment(self):
+        self.timelines = {1: RuntimeError("GET timeline -> 502"), 2: [label_event(10, "yalt")]}
+        self.assertEqual(self.gate([1, 2]), [2])
+        self.assertIn("yalt/r#1: label timeline unreadable", self.printed)
+        self.assertEqual(self.posted, [])
+
+    def test_a_timeline_without_an_agent_label_event_fails_closed(self):
+        self.timelines = {1: [label_event(10, "yalt", name="tier:local")]}
+        self.assertEqual(self.gate([1]), [])
+        self.assertIn("no agent label event", self.printed)
+        self.assertEqual(self.posted, [])
+
+    def test_a_long_timeline_is_read_to_its_last_page(self):
+        filler = [{"id": n, "type": "comment", "body": "", "user": {"login": "x"}} for n in range(1, 61)]
+        self.timelines = {1: [label_event(0, "mallory"), *filler, label_event(70, "yalt")]}
+        self.assertEqual(self.gate([1]), [1])
+        self.assertEqual(len(self.reads), 2)
+
+    def test_a_notice_that_fails_to_post_still_skips_the_issue(self):
+        self.timelines = {1: [label_event(11, "mallory")]}
+        with patch.object(scan, "gitea", side_effect=lambda path, token, method="GET", payload=None:
+                          (_ for _ in ()).throw(RuntimeError("POST -> 500")) if method == "POST"
+                          else self.fake_gitea(path, token, method, payload)), \
+                patch("builtins.print"):
+            kept = scan.trusted_new_issues(self.REPO, [{"number": 1}], {}, {}, "openhands-bot", "token")
+        self.assertEqual(kept, [])
+
+    def test_an_issue_that_already_has_a_bead_is_not_regated(self):
+        """Claimed or in-progress work keeps going, without even a timeline read."""
+        self.timelines = {1: RuntimeError("must not be read"), 2: [label_event(10, "mallory")]}
+        existing = {"gitea-yalt/r#1": {"id": "fleet-1", "status": "in_progress"}}
+        self.assertEqual(self.gate([1, 2], existing=existing), [1])
+        self.assertTrue(all("/issues/1/" not in path for path in self.reads))
+
+    def test_sync_keeps_in_flight_beads_and_never_projects_untrusted_issues(self):
+        """Through the real projection: the gate must not make sync close a bead."""
+        self.timelines = {1: RuntimeError("must not be read"), 2: [label_event(10, "mallory")]}
+        existing = {"gitea-yalt/r#1": {"id": "fleet-1", "status": "in_progress",
+                                       "labels": ["tier:local"], "metadata": {"attempts_local": 1}}}
+        issues = [{"number": n, "title": f"t{n}", "labels": [{"name": "agent"}]} for n in (1, 2)]
+        with patch.object(scan, "open_issues", return_value=issues), \
+                patch.object(scan, "gitea", side_effect=self.fake_gitea), \
+                patch.object(scan, "blockers", return_value=[]), \
+                patch.object(scan, "project_settings", return_value={"tier": "local"}), \
+                patch.object(scan.beads, "index_by_external_ref", return_value=existing), \
+                patch.object(scan.beads, "close") as close, \
+                patch.object(scan.beads, "create") as create, \
+                patch.object(scan.beads, "set_labels"), \
+                patch.object(scan.sync, "link_blockers"), \
+                patch("builtins.print"):
+            ids = scan.sync_all([self.REPO], "token", "openhands-bot")
+        self.assertEqual(ids, {"gitea-yalt/r#1": "fleet-1"})
+        close.assert_not_called()
+        create.assert_not_called()
+        self.assertEqual(len(self.posted), 1)
 
 
 @unittest.skipUnless(shutil.which("bd") and shutil.which("git"), "real bd and git required")
@@ -519,10 +696,11 @@ class CrossRepoBlockerDispatchTests(unittest.TestCase):
         issues = {"o/a": [{"number": 1, "title": "api", "labels": [{"name": "agent"}]}],
                   "o/b": [{"number": 1, "title": "ui", "labels": [{"name": "agent"}]}]}
         with patch.object(scan, "open_issues", side_effect=lambda r, t: issues[r]), \
+                trust_all(), \
                 patch.object(scan, "blockers",
                              side_effect=lambda r, n, t: self.deps.get((r, n), [])), \
                 patch.object(scan, "project_settings", return_value={"tier": "local"}):
-            return scan.sync_all(["o/a", "o/b"], "token")
+            return scan.sync_all(["o/a", "o/b"], "token", "bot")
 
     def _claim(self):
         bead = scan.beads.ready_claim(actor="local-fleet",
@@ -581,7 +759,7 @@ class SyncIsObservationalTests(unittest.TestCase):
         unreachable must cost the projection, never the fleet's actual work."""
         with patch.object(scan.beads, "index_by_external_ref",
                           side_effect=RuntimeError("bd not installed")):
-            scan.sync_all_safely(["o/a"], "token")
+            scan.sync_all_safely(["o/a"], "token", "bot")
 
 
 class DispatchTests(unittest.TestCase):
@@ -922,7 +1100,7 @@ class QueueFailureTests(unittest.TestCase):
     def test_scan_timeout_is_not_converted_to_a_projection_warning(self):
         with patch.object(scan, "sync_all", side_effect=scan.ScanTimeout("deadline")):
             with self.assertRaises(scan.ScanTimeout):
-                scan.sync_all_safely(["o/r"], "token")
+                scan.sync_all_safely(["o/r"], "token", "bot")
 
 
 class IntegrationBranchTests(unittest.TestCase):

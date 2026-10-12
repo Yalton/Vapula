@@ -355,6 +355,51 @@ Claims must expire, or one crashed agent locks an issue forever.
   attempts the scanner applies an `agent-stuck` label and skips it. An agent
   retrying the same impossible task on a cron is a treadmill that burns a GPU.
 
+## Who may start work: trusted labelers
+
+Issue text is untrusted input to the worker. The title and body go into the
+prompt verbatim, and the worker has a shell, so whoever turns an issue into
+work is in effect choosing the instructions that shell runs. Write access to a
+tracked repository is not enough on its own: other bots (PurpleTeam, Ancilla)
+and collaborators can label issues too.
+
+So a new issue is picked up only if the user who **most recently added** the
+`agent` label is trusted. The scanner reads that from the issue timeline
+(`GET /repos/{owner}/{repo}/issues/{index}/timeline`, Gitea 1.27): the event
+with `type: "label"`, `label.name` = `agent` and `body` = `"1"` (an add; a
+removal has `body` = `""`), the highest `id` winning, and `user.login` as the
+labeler. Labels set when an issue is created are recorded the same way, as
+added by the poster, which is how issues the bot files itself (discoveries)
+stay eligible.
+
+Trusted, as logins compared without case:
+
+- the repository's owner name (for a user's repo, that user; an organisation
+  name never labels anything, so it adds nobody) and the bot itself;
+- `fleet.trusted_labelers` in `fleet-settings.json`, for every repository;
+- `trusted_labelers` in a repository's `.fleet.json`, for that repository only.
+  Both lists can only add users; nothing removes the owner or the bot.
+
+An untrusted issue is skipped before it is projected into Beads, so it is never
+queued, claimed or assigned. The scanner posts one comment saying who applied
+the label and how to fix it: a trusted user removes and re-applies the label,
+or the owner adds that user to `fleet.trusted_labelers`. The comment carries a
+hidden marker, `<!-- fleet-untrusted-labeler:<event id> -->`, and is not posted
+again while a comment by the bot with that marker exists; a later untrusted
+re-label is a new event and gets its own comment. A timeline that cannot be read,
+or has no add event for the label, fails closed for that scan, with a log line
+and no comment.
+
+Only new pickups are gated. An issue that already has a bead (queued, claimed,
+in progress or finished) is left to run, without a timeline read. Dropping such
+an issue from the projection would make sync close its bead mid-flight.
+
+What this does not cover: the label check says who accepted the issue, not who
+wrote it last. Anyone with write access can still edit the title or body of an
+issue a trusted user labelled, and the worker reads the issue text when it
+launches. A `.fleet.json` addition also lives in the repository, so anyone who
+can push to its default branch can add themselves for that repository.
+
 ## What the agents may do
 
 Agents open pull requests. They do not merge and they do not push to the default

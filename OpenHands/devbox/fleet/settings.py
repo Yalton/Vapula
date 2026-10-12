@@ -67,6 +67,12 @@ TEAM_PARALLEL = 8
 TIER_COST = {"local": 1, "codex": 2, "claude": 2, "frontier": 3}
 AGENT_KEYS = {"id", "name", "handle", "avatar", "engine", "modes", "archived"}
 FLEET_KEYS = {"max_direct_workers", "usage_threshold", "local_endpoint"}
+# Optional fleet keys: a settings file written before them stays valid.
+FLEET_OPTIONAL_KEYS = {"trusted_labelers"}
+# Gitea logins, beyond each repo's owner and the bot, whose `agent` label the
+# scanner accepts on any tracked repository (agent-fleet-scan.py).
+LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
+MAX_TRUSTED_LABELERS = 50
 
 
 class SettingsError(ValueError):
@@ -144,14 +150,18 @@ class Fleet:
     max_direct_workers: int
     usage_threshold: int
     local_endpoint: str
+    trusted_labelers: tuple[str, ...] = ()
 
     def endpoint(self, provider):
         """The fleet endpoint *provider* runs on: fleet.local_endpoint for local, "" for the others."""
         return self.local_endpoint if provider in LOCAL_PROVIDERS else ""
 
     def to_json(self):
-        return {"max_direct_workers": self.max_direct_workers, "usage_threshold": self.usage_threshold,
+        data = {"max_direct_workers": self.max_direct_workers, "usage_threshold": self.usage_threshold,
                 "local_endpoint": self.local_endpoint}
+        if self.trusted_labelers:
+            data["trusted_labelers"] = list(self.trusted_labelers)
+        return data
 
 
 @dataclass(frozen=True)
@@ -221,10 +231,10 @@ class Settings:
         return document
 
 
-def _object(raw, keys, field):
+def _object(raw, keys, field, optional=frozenset()):
     if not isinstance(raw, dict):
         raise SettingsError("must be an object", field)
-    unknown = sorted(str(key) for key in set(raw) - keys)
+    unknown = sorted(str(key) for key in set(raw) - keys - optional)
     if unknown:
         raise SettingsError(f"unknown key {unknown[0]!r}", field)
     missing = sorted(keys - set(raw))
@@ -265,6 +275,18 @@ def _engine(raw, field):
         raise SettingsError("fallback model must be a string", f"{field}.fallback_model")
     return Engine(runtime, provider, "", tuple(
         (name, _text(models[name], f"{field}.models.{name}", MODEL_LIMIT, "model")) for name in AUTO_PROVIDERS), fallback)
+
+
+def _labelers(value, field):
+    if not isinstance(value, list) or len(value) > MAX_TRUSTED_LABELERS:
+        raise SettingsError(f"must be a list of at most {MAX_TRUSTED_LABELERS} Gitea logins", field)
+    for index, name in enumerate(value):
+        if not isinstance(name, str) or not LOGIN.fullmatch(name):
+            raise SettingsError("must be a Gitea login", f"{field}.{index}")
+    unique = {}
+    for name in value:
+        unique.setdefault(name.lower(), name)
+    return tuple(unique.values())
 
 
 def _endpoint(value, field):
@@ -354,10 +376,11 @@ def validate(raw) -> Settings:
         index = next((i for i, a in enumerate(agents) if "direct" in a.modes), None)
         raise SettingsError("at least one active agent must take direct tasks",
                             f"agents.{index}.archived" if index is not None else "agents.0.modes")
-    fleet_raw = _object(raw["fleet"], FLEET_KEYS, "fleet")
+    fleet_raw = _object(raw["fleet"], FLEET_KEYS, "fleet", FLEET_OPTIONAL_KEYS)
     fleet = Fleet(_int(fleet_raw["max_direct_workers"], 1, 16, "fleet.max_direct_workers"),
                   _int(fleet_raw["usage_threshold"], 1, 100, "fleet.usage_threshold"),
-                  _endpoint(fleet_raw["local_endpoint"], "fleet.local_endpoint"))
+                  _endpoint(fleet_raw["local_endpoint"], "fleet.local_endpoint"),
+                  _labelers(fleet_raw.get("trusted_labelers", []), "fleet.trusted_labelers"))
     # Archived agents stay valid team names so archiving never makes a save fail; use-time checks are elsewhere.
     team = _team(raw["team"], ids)
     return Settings(version, tuple(agents), fleet, team)

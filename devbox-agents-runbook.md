@@ -660,6 +660,32 @@ drift apart. Removing the collaborator stops the tracking.
 Issues are only picked up when labelled `agent`, so a repository being tracked
 does not mean every issue in it gets worked.
 
+**Issue text is untrusted input to the worker**, which has a shell, so the
+label only counts when a trusted user added it. The scanner reads the issue
+timeline and takes the user who most recently added `agent`. Trusted users are
+the repository owner, `openhands-bot` (which labels its own discoveries), anyone
+in `fleet.trusted_labelers` in `~/.config/agent-fleet/fleet-settings.json`, and
+for one repository, anyone in that repository's `.fleet.json`
+`trusted_labelers`. Neither list can remove the defaults. The settings page does
+not edit the list yet; edit the file, and a later save from the page keeps it:
+
+```json
+"fleet": {"max_direct_workers": 2, "usage_threshold": 70,
+          "local_endpoint": "http://192.168.1.174:8080/v1",
+          "trusted_labelers": ["purpleteam-bot"]}
+```
+
+An issue labelled by anyone else is skipped, never queued or claimed, and gets
+one comment from the bot naming the labeler and the fix (the comment starts
+with a hidden `<!-- fleet-untrusted-labeler:<event id> -->` marker, which is
+what stops it repeating). To accept it, a trusted user removes and re-applies
+`agent`, or the owner adds the labeler to `fleet.trusted_labelers`. The scan log
+shows `agent label applied by <user>, not a trusted labeler; skipped`. A timeline
+the scanner cannot read logs `label timeline unreadable` and the issue waits
+for a later scan. Issues that already had a bead before the check existed, or
+were accepted earlier, are not re-checked. Design and limits:
+[agent-fleet-design.md](agent-fleet-design.md#who-may-start-work-trusted-labelers).
+
 The claim is the Gitea assignment. A second scan while agents are running skips
 everything already assigned, which was verified by running the scan twice back to
 back. Assigned issues with no pull request and no movement for 45 minutes are
