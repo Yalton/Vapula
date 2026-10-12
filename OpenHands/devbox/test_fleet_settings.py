@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -23,6 +24,21 @@ def field_of(raw):
     except fleet_settings.SettingsError as exc:
         return exc.field
     return None
+
+
+def chmod_with_new_ctime(path, mode):
+    """chmod *path*, repeating until its ctime moves, so current() sees the change.
+
+    A kernel without multigrain timestamps (before Linux 6.13) stamps ctime
+    from a clock that ticks every few milliseconds, so a chmod in the same
+    tick as the last stat leaves the (mtime, size, ctime) stamp that current()
+    caches on unchanged, and the change goes unseen.
+    """
+    before = path.stat().st_ctime_ns
+    path.chmod(mode)
+    while path.stat().st_ctime_ns == before:
+        time.sleep(0.001)
+        path.chmod(mode)  # chmod sets ctime even when the mode is unchanged
 
 
 class ValidationTests(unittest.TestCase):
@@ -574,12 +590,12 @@ class FileTests(FileCase):
     @unittest.skipIf(os.geteuid() == 0, "root reads a chmod 000 file")
     def test_a_file_that_becomes_readable_again_is_re_read(self):
         good = fleet_settings.current()
-        self.path.chmod(0o000)
         self.addCleanup(self.path.chmod, 0o644)
+        chmod_with_new_ctime(self.path, 0o000)
         with patch("sys.stderr"):
             self.assertEqual(fleet_settings.current(), good)
         self.assertIn("denied", fleet_settings.last_error())
-        self.path.chmod(0o644)  # changes neither mtime nor size
+        chmod_with_new_ctime(self.path, 0o644)  # changes neither mtime nor size
         self.assertEqual(fleet_settings.current(), good)
         self.assertEqual(fleet_settings.last_error(), "")
 
