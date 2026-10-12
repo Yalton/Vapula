@@ -77,6 +77,34 @@ def failure_reason(exc: BaseException) -> str:
     return name
 
 
+# Waits before each retry of a publish that could not reach Gitea, so a
+# network blip or a just-booted network does not alert (vap-ww40). With the
+# 20-second request timeout, three failed attempts finish well inside the
+# timer's 5-minute interval.
+PUBLISH_RETRY_DELAYS = (20, 40)
+
+
+def unreachable(exc: BaseException) -> bool:
+    """True for a failure to reach Gitea at all; an HTTP status is an answer."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    return isinstance(exc, (urllib.error.URLError, TimeoutError))
+
+
+def publish_with_retry(repo: str, token: str, problems: list[str], sleep=None) -> str:
+    sleep = sleep or time.sleep
+    for delay in PUBLISH_RETRY_DELAYS:
+        try:
+            return publish(repo, token, problems)
+        except Exception as exc:
+            if not unreachable(exc):
+                raise
+            print(f"Gitea unreachable ({failure_reason(exc)}); retrying in {delay}s",
+                  file=sys.stderr)
+            sleep(delay)
+    return publish(repo, token, problems)
+
+
 def systemd_property(unit: str, name: str) -> str:
     result = subprocess.run(
         ["systemctl", "--user", "show", unit, "--property", name, "--value"],
@@ -299,7 +327,7 @@ def main() -> int:
     token_file = Path(os.environ.get("FLEET_GITEA_TOKEN_FILE", str(Path.home() / ".config/agent-fleet/gitea-token")))
     try:
         token = token_file.read_text().strip()
-        result = publish(repo, token, problems)
+        result = publish_with_retry(repo, token, problems)
     except Exception as exc:
         # Gitea is also the normal alert sink. Keep a bounded local alert
         # visible in the alert log when that sink or its credential is unavailable.

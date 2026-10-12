@@ -76,9 +76,12 @@ class OpsIssueTests(unittest.TestCase):
              patch.object(watchdog.sys, "argv", ["watchdog"]), \
              patch.object(watchdog, "detect", return_value=["scanner stale"]), \
              patch.object(watchdog, "keep_claims", return_value=[]), \
-             patch.object(watchdog, "publish", side_effect=TimeoutError("unavailable")):
+             patch.object(watchdog, "publish", side_effect=TimeoutError("unavailable")) as publish, \
+             patch.object(watchdog.time, "sleep") as sleep:
             with self.assertRaises(TimeoutError):
                 watchdog.main()
+            self.assertEqual(publish.call_count, 3)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [20, 40])
             self.assertIn("1 problem(s)", watchdog.view_registry.alerts()[-1]["text"])
 
     def test_repeated_gitea_outage_collapses_into_one_counted_alert(self):
@@ -92,7 +95,8 @@ class OpsIssueTests(unittest.TestCase):
              patch.object(watchdog.sys, "argv", ["watchdog"]), \
              patch.object(watchdog, "detect", return_value=[]), \
              patch.object(watchdog, "keep_claims", return_value=["beads server unreachable"]), \
-             patch.object(watchdog, "publish", side_effect=unreachable):
+             patch.object(watchdog, "publish", side_effect=unreachable), \
+             patch.object(watchdog.time, "sleep"):
             for _ in range(3):
                 with self.assertRaises(watchdog.urllib.error.URLError):
                     watchdog.main()
@@ -108,6 +112,39 @@ class OpsIssueTests(unittest.TestCase):
         self.assertEqual(watchdog.failure_reason(denied), "HTTPError 401")
         self.assertEqual(watchdog.failure_reason(TimeoutError("read timed out")), "TimeoutError: timed out")
         self.assertEqual(watchdog.failure_reason(ValueError("FLEET_OPS_REPO must be set")), "ValueError")
+
+    def test_publish_retries_an_unreachable_gitea_before_failing(self):
+        """vap-ww40: the first run after a reboot timed out before the network was up."""
+        timed_out = watchdog.urllib.error.URLError(TimeoutError("timed out"))
+        sleep = MagicMock()
+        with patch.object(watchdog, "publish", side_effect=[timed_out, timed_out, "ok"]) as publish:
+            self.assertEqual(watchdog.publish_with_retry("o/ops", "token", ["x"], sleep=sleep), "ok")
+        self.assertEqual(publish.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [20, 40])
+
+    def test_publish_retry_stops_at_the_first_success(self):
+        sleep = MagicMock()
+        with patch.object(watchdog, "publish", side_effect=[TimeoutError(), "ok"]) as publish:
+            self.assertEqual(watchdog.publish_with_retry("o/ops", "token", [], sleep=sleep), "ok")
+        self.assertEqual(publish.call_count, 2)
+        self.assertEqual(sleep.call_count, 1)
+
+    def test_publish_does_not_retry_an_answer_from_gitea(self):
+        denied = watchdog.urllib.error.HTTPError("u", 401, "Unauthorized", {}, None)
+        self.addCleanup(denied.close)
+        for failure in (denied, ValueError("FLEET_OPS_REPO must be set")):
+            with self.subTest(type(failure).__name__):
+                sleep = MagicMock()
+                with patch.object(watchdog, "publish", side_effect=failure) as publish:
+                    with self.assertRaises(type(failure)):
+                        watchdog.publish_with_retry("o/ops", "token", [], sleep=sleep)
+                self.assertEqual(publish.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_publish_retries_fit_inside_the_timer_interval(self):
+        # Three attempts that each time out on their first 20-second request.
+        attempts = len(watchdog.PUBLISH_RETRY_DELAYS) + 1
+        self.assertLess(sum(watchdog.PUBLISH_RETRY_DELAYS) + 20 * attempts, 5 * 60)
 
     def scan_age_problems(self, age, env=None):
         now = 2_000_000_000
