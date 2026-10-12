@@ -5555,16 +5555,47 @@ class ScannerVerifyDeadlineTests(unittest.TestCase):
         with patch.object(scan, "extend_deadline_for_verify"), self.assertRaises(scan.ScanTimeout):
             self.finalize(self.bead(), 1800, 1500)
 
-    def test_the_alarm_returns_to_the_original_deadline_afterwards(self):
+    def test_a_verify_that_fits_runs_as_is_whatever_its_timeout(self):
+        """Fitting, not the size of the timeout, decides whether to extend."""
+        scan.arm_watchdog(1200)
+        _, verified, phases = self.finalize(self.bead(), 600, 500)
+        verified.assert_called_once()
+        self.assertEqual(phases[-1], scan.PHASE_AWAITING_CI)
+        self.assertEqual(self.alarms, [1200])
+        self.assertFalse(scan._deadline["extended"])
+
+    def test_a_short_verify_late_in_the_scan_is_extended(self):
         scan.arm_watchdog()
-        self.finalize(self.bead(), 1200, 400)
-        self.assertEqual(self.alarms[-1], scan.SCAN_DEADLINE_SECONDS - 400)
-        self.assertEqual(self.fires_at, scan.SCAN_DEADLINE_SECONDS)
+        self.advance(400)
+        _, verified, phases = self.finalize(self.bead(), None, 250)
+        verified.assert_called_once()
+        self.assertEqual(phases[-1], scan.PHASE_AWAITING_CI)
+        self.assertEqual(self.alarms[1],
+                         scan.recovery.VERIFY_TIMEOUT_SECONDS + scan.VERIFY_DEADLINE_MARGIN_SECONDS)
+
+    def test_a_short_extension_uses_up_the_scan_budget(self):
+        scan.arm_watchdog()
+        self.advance(400)
+        self.finalize(self.bead(1), None, 250)
+        alarms = list(self.alarms)
+        stop, verified, phases = self.finalize(self.bead(2), None, 10)
+        stop.assert_not_called()
+        verified.assert_not_called()
+        self.assertEqual(phases, [])
+        self.assertEqual(self.alarms, alarms)
+
+    def test_the_extension_itself_refuses_a_second_one(self):
+        """verify_deferred looked earlier; by the verify, time has passed."""
+        scan.arm_watchdog()
+        scan._deadline["extended"] = True
+        scan.extend_deadline_for_verify(1800)
+        self.assertEqual(self.alarms, [scan.SCAN_DEADLINE_SECONDS])
 
     def test_a_deadline_that_passed_during_the_verify_leaves_one_margin(self):
         scan.arm_watchdog()
         self.finalize(self.bead(), 3600, 3000)
         self.assertEqual(self.alarms[-1], scan.VERIFY_DEADLINE_MARGIN_SECONDS)
+        self.assertEqual(self.fires_at, self.now + scan.VERIFY_DEADLINE_MARGIN_SECONDS)
 
     def test_a_second_long_verify_in_the_same_scan_is_deferred_untouched(self):
         scan.arm_watchdog()
@@ -5584,22 +5615,13 @@ class ScannerVerifyDeadlineTests(unittest.TestCase):
         verified.assert_called_once()
         self.assertEqual(phases[-1], scan.PHASE_AWAITING_CI)
 
-    def test_short_verifies_keep_the_scan_deadline(self):
+    def test_verifies_that_fit_keep_the_scan_deadline(self):
         scan.arm_watchdog()
-        for number, timeout in enumerate((None, scan.recovery.VERIFY_TIMEOUT_SECONDS)):
+        for number, timeout in enumerate((None, scan.recovery.VERIFY_TIMEOUT_SECONDS, 60)):
             with self.subTest(timeout=timeout):
-                _, verified, _ = self.finalize(self.bead(number), timeout, 10)
+                _, verified, _ = self.finalize(self.bead(number), timeout, 0)
                 verified.assert_called_once()
         self.assertEqual(self.alarms, [scan.SCAN_DEADLINE_SECONDS])
-
-    def test_a_short_verify_still_runs_after_the_long_one(self):
-        scan.arm_watchdog()
-        self.finalize(self.bead(1), 1800, 100)
-        alarms = list(self.alarms)
-        _, verified, phases = self.finalize(self.bead(2), None, 10)
-        verified.assert_called_once()
-        self.assertEqual(phases[-1], scan.PHASE_AWAITING_CI)
-        self.assertEqual(self.alarms, alarms)
 
     def test_a_long_conflict_verify_extends_and_restores_the_alarm(self):
         scan.arm_watchdog()
@@ -5637,10 +5659,13 @@ class ScannerVerifyDeadlineTests(unittest.TestCase):
         spec.loader.exec_module(watchdog)
         longest = (scan.SCAN_DEADLINE_SECONDS + scan.project.VERIFY_TIMEOUT_RANGE[1]
                    + 2 * scan.VERIFY_DEADLINE_MARGIN_SECONDS)
-        # The watchdog mirrors the scanner's numbers rather than importing it.
-        self.assertEqual(watchdog.SCAN_DEADLINE_SECONDS, scan.SCAN_DEADLINE_SECONDS)
+        # The watchdog reads the scanner's deadline setting and copies its
+        # margin rather than importing it.
+        self.assertEqual(watchdog.scan_deadline_seconds(), scan.SCAN_DEADLINE_SECONDS)
         self.assertEqual(watchdog.VERIFY_DEADLINE_MARGIN_SECONDS, scan.VERIFY_DEADLINE_MARGIN_SECONDS)
         self.assertEqual(watchdog.longest_scan_seconds(), longest)
+        if "FLEET_SCAN_DEADLINE" not in os.environ:
+            self.assertEqual(longest, 600 + 3600 + 2 * 300)
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("FLEET_SCAN_STALE_SECONDS", None)
             # A worst-case scan, then one full interval before the next scan
@@ -5666,15 +5691,13 @@ class ScannerVerifyDeadlineTests(unittest.TestCase):
                     patch.object(scan.beads, "set_metadata"):
                 scan.finalize_terminal_candidate(self.bead(), "token")
         extend.assert_called_once_with(1800)
-        self.assertIn("1920s", str(raised.exception))
+        self.assertIn(f"{1800 + scan.VERIFY_DEADLINE_MARGIN_SECONDS}s", str(raised.exception))
         self.assertIn("1800s project verify", str(raised.exception))
         self.assertNotIn(f"{scan.SCAN_DEADLINE_SECONDS}s and", str(raised.exception))
 
     def test_the_alarm_message_follows_the_restored_limit(self):
         scan.arm_watchdog()
-        self.finalize(self.bead(1), 1200, 400)
         self.assertIn(f"exceeded {scan.SCAN_DEADLINE_SECONDS}s and", self.expiry())
-        scan.arm_watchdog()
         self.finalize(self.bead(2), 3600, 3000)
         message = self.expiry()
         self.assertIn(f"{scan.VERIFY_DEADLINE_MARGIN_SECONDS}s it had left", message)
