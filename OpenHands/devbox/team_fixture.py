@@ -54,7 +54,7 @@ class TeamCase(unittest.TestCase):
                                                              "html_url": f"https://g/{repo}/pulls/{n}"}
         self.cap = MagicMock()
         # A pinned contact keeps its provider: engine_for("codex", "claude") would raise.
-        self.cap.decide.side_effect = lambda c: (("local", "") if c.tier in ("local", "local-small")
+        self.cap.decide.side_effect = lambda c: (("local", "") if c.tier == "local"
                                                  else (c.provider or "claude", ""))
         self.mirror = None
         self.eng = engine.Engine(self.store, self.cfg, self.git, self.cap, workspace_root=self.root / "ws",

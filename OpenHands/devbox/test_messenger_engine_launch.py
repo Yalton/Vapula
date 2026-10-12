@@ -25,7 +25,6 @@ SETTINGS = {"integration_branch": "integration", "verify_command": "make test",
             "broker_budget": 10, "broker_deadline_seconds": 60}
 
 LOCAL_ENGINE = ResolvedEngine("opencode", "local", "qwen3-coder:30b", "http://mlbox:11434/v1")
-SMALL_ENGINE = ResolvedEngine("opencode", "local-small", "nemotron-lightning:128k", "http://172.17.0.1:8787/v1")
 CLAUDE_ENGINE = ResolvedEngine("claude-code", "claude", "sonnet")
 
 
@@ -33,13 +32,10 @@ class SettingsCfg(Config):
     """CFG with fleet settings engines, as messenger.agents.LiveConfig answers them."""
 
     def engine_for(self, contact_id, provider):
-        return {("local", "local"): LOCAL_ENGINE, ("claude", "claude"): CLAUDE_ENGINE,
-                ("pip", "local-small"): SMALL_ENGINE}.get((contact_id, provider))
+        return {("local", "local"): LOCAL_ENGINE, ("claude", "claude"): CLAUDE_ENGINE}.get((contact_id, provider))
 
 
 SETTINGS_CFG = SettingsCfg(CFG.contacts, CFG.repos, CFG.password_scrypt, CFG.max_direct_workers)
-SMALL_CFG = SettingsCfg(CFG.contacts + (Contact("pip", "Pip", "local-small", None, ("direct",)),),
-                        CFG.repos, CFG.password_scrypt, CFG.max_direct_workers)
 
 
 class LaunchTests(unittest.TestCase):
@@ -654,26 +650,10 @@ class SettingsEngineTests(unittest.TestCase):
         self.assertEqual(runtime.launch.call_args.kwargs, {})
         self.assertEqual(self.store.current_attempt(tid)["model"], "runtime-default")
 
-    def test_a_small_agents_direct_task_runs_on_the_service_runtime_at_the_small_endpoint(self):
-        runtime = MagicMock(model="runtime-default")
-        runtime.launch.return_value = RuntimeWorker(self.NAME, "http://e", "k", "ses_1")
-        tid, start = self.step(self.engine(SMALL_CFG, runtime), "pip", "local-small")
-        self.assertEqual(runtime.launch.call_args.kwargs,
-                         {"model": "nemotron-lightning:128k", "base_url": "http://172.17.0.1:8787/v1"})
-        start.assert_not_called()
-        attempt = self.store.current_attempt(tid)
-        self.assertEqual((attempt["provider"], attempt["runtime"], attempt["model"]),
-                         ("local-small", "opencode", "nemotron-lightning:128k"))
-
-    def test_without_the_service_runtime_a_small_task_launches_on_its_own_tier(self):
-        tid, start = self.step(self.engine(SMALL_CFG), "pip", "local-small")
-        self.assertEqual(start.call_args.args[2], "local-small")
-        self.assertEqual(start.call_args.kwargs["engine"], SMALL_ENGINE)
-
     def test_every_direct_contact_plans_into_beads(self):
-        eng = engine.Engine(self.store, SMALL_CFG, self.git, self.cap, workspace_root=self.root, token="T",
+        eng = engine.Engine(self.store, SETTINGS_CFG, self.git, self.cap, workspace_root=self.root, token="T",
                             beads=True)
-        for contact, beaded in (("pip", True), ("local", True), ("claude", True)):
+        for contact, beaded in (("local", True), ("claude", True)):
             with self.subTest(contact=contact):
                 self.assertEqual(eng.beaded(self.store.thread(self.store.create_direct(contact, "o/r", "x"))), beaded)
 

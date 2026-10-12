@@ -163,7 +163,8 @@ MIGRATIONS = {
                  "cleanup_done": "INTEGER NOT NULL DEFAULT 0", "review_scope_hash": "TEXT NOT NULL DEFAULT ''"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''"},
-    # The planner's tier for the bead: 'local-small', or '' for the thread's own agent.
+    # The planner's tier for the bead. Unused since the local-small tier was retired: older
+    # rows may say 'local-small', and every bead runs on the thread's own agent.
     "beads": {"tier": "TEXT NOT NULL DEFAULT ''"},
     # When the piece last changed state (its creation until then); '' for pieces from before the column.
     "pieces": {"state_changed_at": "TEXT NOT NULL DEFAULT ''", "epic_id": "TEXT NOT NULL DEFAULT ''",
@@ -912,12 +913,6 @@ class Store:
         """How many attempts the thread has made at *bead_seq*, in any series."""
         return self._rows("SELECT COUNT(*) AS n FROM attempts WHERE thread_id = ? AND bead_seq = ?",
                           (thread_id, bead_seq))[0]["n"]
-
-    def bead_providers(self, thread_id, series, bead_seq):
-        """The providers the thread's attempts at bead *bead_seq* of *series* ran on."""
-        return {r["provider"] for r in self._rows(
-            "SELECT DISTINCT provider FROM attempts WHERE thread_id = ? AND series = ? AND bead_seq = ?",
-            (thread_id, series, bead_seq))}
 
     def attempt(self, attempt_id):
         rows = self._rows("SELECT * FROM attempts WHERE id = ?", (attempt_id,))

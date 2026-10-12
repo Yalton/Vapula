@@ -96,25 +96,21 @@ test("switching the engine prefills that provider's model", async ({ page }) => 
   await expect(page.getByLabel("Codex model")).toHaveValue("gpt-5.6-terra");
 });
 
-test("the small engine fills in the small model and lists its own server's models", async ({ page }) => {
+test("the local engine fills in the local model and lists the local server's models", async ({ page }) => {
   const asked: string[] = [];
   await page.route((url) => url.pathname === "/api/models", (route) => {
-    const provider = new URL(route.request().url()).searchParams.get("provider") ?? "";
-    asked.push(provider);
-    return route.fulfill({ json: provider === "local-small"
-      ? { models: [{ id: "nemotron-lightning:128k", name: "nemotron-lightning:128k" }, { id: "tiny:1b", name: "tiny:1b" }], error: "" }
-      : { models: [{ id: "qwen3.6-35b-a3b", name: "qwen3.6-35b-a3b" }], error: "" } });
+    asked.push(new URL(route.request().url()).searchParams.get("provider") ?? "");
+    return route.fulfill({ json: { models: [{ id: "qwen3.6-35b-a3b", name: "qwen3.6-35b-a3b" }], error: "" } });
   });
   await editAnvil(page);
-  await page.getByLabel("Engine").selectOption("opencode/local-small");
-  await expect(page.getByLabel("Engine").locator("option:checked")).toHaveText("OpenCode · local (small)");
-  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("nemotron-lightning:128k");
-  await expect(page.locator("#agent-model option[value='tiny:1b']")).toHaveCount(1);
-  expect(asked).toContain("local-small");
+  // The local-small tier is retired: there is one local engine.
+  await expect(page.getByLabel("Engine").locator("option[value='opencode/local-small']")).toHaveCount(0);
+  await page.getByLabel("Engine").selectOption("claude-code/claude");
   await page.getByLabel("Engine").selectOption("opencode/local");
   await expect(page.getByLabel("Model", { exact: true })).toHaveValue("qwen3.6-35b-a3b");
   await expect(page.locator("#agent-model option[value='qwen3.6-35b-a3b']")).toHaveCount(1);
-  await expect(page.locator("#agent-model option[value='tiny:1b']")).toHaveCount(0);
+  expect(asked).toContain("local");
+  expect(asked).not.toContain("local-small");
 });
 
 test("pick a Claude model from the list, with the alias spelled out, and save it", async ({ page }) => {
@@ -230,21 +226,20 @@ test("the auto engine saves each of its two models to its own provider", async (
   await expect(page.getByLabel("Custom model ID (local fallback)")).toHaveValue("qwen3.6-35b-a3b");
 });
 
-test("the fleet tab edits both local endpoints, each with its own error", async ({ page }) => {
+test("the fleet tab edits the one local endpoint and shows its error", async ({ page }) => {
   await openSettings(page);
   await page.getByRole("tab", { name: "Fleet" }).click();
   await expect(page.getByLabel("Local endpoint", { exact: true })).toHaveValue("http://192.168.1.174:8080/v1");
-  await expect(page.getByLabel("Small local endpoint")).toHaveValue("http://172.17.0.1:8787/v1");
-  await page.getByLabel("Small local endpoint").fill("ftp://mlbox/v1");
+  await expect(page.getByLabel("Small local endpoint")).toHaveCount(0);
+  await page.getByLabel("Local endpoint", { exact: true }).fill("ftp://llmhost/v1");
   await page.getByRole("button", { name: "Save fleet settings" }).click();
-  await expect(page.getByTestId("error-local_small_endpoint")).toHaveText("must be an http(s) URL with a host");
-  await expect(page.getByTestId("error-local_endpoint")).toHaveCount(0);
+  await expect(page.getByTestId("error-local_endpoint")).toHaveText("must be an http(s) URL with a host");
 });
 
-test("the ticket hint names all three tiers", async ({ page }) => {
+test("the ticket hint names both ticket tiers", async ({ page }) => {
   await editAnvil(page);
   await page.getByLabel("Engine").selectOption("claude-code/claude");
-  await expect(page.getByText("only the local (small), local and frontier ticket tiers exist today")).toBeVisible();
+  await expect(page.getByText("only the local and frontier ticket tiers exist today")).toBeVisible();
 });
 
 test("upload a picture, cropped to a 256 pixel square", async ({ page }) => {

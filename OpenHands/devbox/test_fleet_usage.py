@@ -10,8 +10,8 @@ from fleet import usage
 def window(five, seven): return {"five_hour": five, "seven_day": seven}
 
 class UsageTests(unittest.TestCase):
-    def test_both_local_tiers_need_no_usage(self):
-        self.assertEqual(usage.LOCAL_TIERS, ("local", "local-small"))
+    def test_the_local_tier_needs_no_usage(self):
+        self.assertEqual(usage.LOCAL_TIERS, ("local",))
     def test_set_threshold_moves_the_gate(self):
         with patch.object(usage, "THRESHOLD", usage.THRESHOLD):
             usage.set_threshold(40)

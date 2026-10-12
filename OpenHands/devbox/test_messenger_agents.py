@@ -76,12 +76,8 @@ class ContactTests(unittest.TestCase):
         self.assertEqual(agents.contact(settings.agent("claude"), lambda p, m: None).engine,
                          "Claude Code · claude · opus")
 
-    def test_a_small_engine_agent_is_its_own_local_tier(self):
-        settings = fleet_settings.validate(with_pip())
-        pip = agents.contact(settings.agent("pip"))
-        self.assertEqual((pip.tier, pip.provider, pip.modes), ("local-small", None, ("tickets",)))
-        self.assertEqual(pip.engine, "OpenCode · local-small · nemotron-lightning:128k")
-        self.assertEqual(tickets.ticket_tiers(pip), {"local-small"})
+    def test_the_local_agent_takes_local_tickets(self):
+        settings = fleet_settings.validate(sample())
         self.assertEqual(tickets.ticket_tiers(agents.contact(settings.agent("local"))), {"local"})
 
 
@@ -99,11 +95,18 @@ class LiveConfigTests(LiveSettingsCase):
         self.assertEqual(self.cfg.repos, ("o/r",))
         self.assertTrue(config.check_password(self.cfg.password_scrypt, "pw"))
 
-    def test_a_small_agent_runs_on_the_small_endpoint(self):
-        self.write(with_pip)
-        self.assertEqual(self.cfg.engine_for("pip", "local-small"), ResolvedEngine(
-            "opencode", "local-small", "nemotron-lightning:128k", "http://mlbox:8787/v1"))
-        self.assertEqual(self.cfg.contact("pip").tier, "local-small")
+    def test_a_file_still_naming_pip_is_served_without_him_and_saved_once(self):
+        old = with_pip(json.loads(self.path.read_text()))  # as the live file was before the retirement
+        self.path.write_text(json.dumps(old))
+        with patch("sys.stderr"):
+            contacts = [c.id for c in self.cfg.contacts]
+        self.assertEqual(contacts, ["local", "claude", "codex", "frontier"])
+        self.assertIsNone(self.cfg.contact("pip"))
+        self.assertEqual(self.alerts, [])
+        saved = json.loads(self.path.read_text())
+        self.assertEqual(saved["version"], old["version"] + 1)
+        self.assertNotIn("local_small_endpoint", saved["fleet"])
+        self.assertEqual(json.loads(fleet_settings.last_good_path(self.path).read_text()), saved)
 
     def test_a_saved_change_is_seen_on_the_next_read(self):
         self.write(lambda raw: (raw["agents"][0].update(name="Smith"),

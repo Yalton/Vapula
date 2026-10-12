@@ -639,13 +639,13 @@ class App:
                      "X-Content-Type-Options": "nosniff"}, png
 
     def _models(self, payload=None, query=None):
-        """The models for ?provider=local (the default), local-small, claude or codex.
+        """The models for ?provider=local (the default), claude or codex.
 
         Always {"models": [{"id", "name"}], "error": str}.
         """
         values = (query or {}).get("provider") or ["local"]
         if len(values) != 1 or values[0] not in (*fleet_settings.LOCAL_PROVIDERS, "claude", "codex"):
-            return self._json(400, {"error": "provider must be local, local-small, claude or codex",
+            return self._json(400, {"error": "provider must be local, claude or codex",
                                     "field": "provider"})
         if values[0] == "claude":
             return self._json(200, self.frontier_models.claude())

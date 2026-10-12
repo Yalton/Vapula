@@ -137,11 +137,10 @@ class ReadPlanTests(unittest.TestCase):
         self.assertIsNone(beads)
         self.assertIn("not an object", note)
 
-    def test_tier_keeps_local_small_and_drops_anything_else(self):
-        self.write({"beads": [bead(1, tier="local-small"), bead(2, tier="frontier"), bead(3, tier="LOCAL-SMALL"),
-                              bead(4, tier=["local-small"]), bead(5, tier=" local-small "), bead(6)]})
+    def test_a_planned_tier_is_dropped_now_that_local_small_is_retired(self):
+        self.write({"beads": [bead(1, tier="local-small"), bead(2, tier="frontier"), bead(3)]})
         beads, note = plan.read_plan(self.root)
-        self.assertEqual([b["tier"] for b in beads], ["local-small", "", "", "", "", ""])
+        self.assertEqual([b.get("tier", "") for b in beads], ["", "", ""])
         self.assertEqual(note, "")
 
     def test_bead_note(self):
@@ -181,19 +180,14 @@ class PromptTests(unittest.TestCase):
             self.assertIn(needle, text)
         self.assertNotIn("1 to 8", text)
 
-    def test_planning_prompt_offers_local_small_for_trivial_beads(self):
-        text = prompts.planning_prompt(repo="fleet/x", instruction="Make a calculator", follow_ups=[],
-                                       existing_work=False)
-        for needle in ('"tier": "local-small"', "trivial, mechanical, single-file edit",
-                       "no design judgment"):
-            self.assertIn(needle, text)
-
-    def test_frontier_planning_prompt_offers_no_tier(self):
+    def test_no_planning_prompt_offers_a_tier(self):
         local = prompts.planning_prompt(repo="fleet/x", instruction="Make a calculator", follow_ups=[],
                                         existing_work=False)
         frontier = prompts.planning_prompt(repo="fleet/x", instruction="Make a calculator", follow_ups=[],
                                            existing_work=False, local=False)
         self.assertNotIn("local-small", frontier)
+        self.assertNotIn("local-small", local)
+        self.assertNotIn('"tier"', local)
         self.assertNotIn("small coding model", frontier)
         self.assertIn("small coding model", local)
         for needle in (plan.PLAN_FILE, "as many small", "acceptance", "Never ask", "cannot edit project files"):

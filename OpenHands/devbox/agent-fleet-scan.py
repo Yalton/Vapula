@@ -364,12 +364,12 @@ def ingest_discoveries(workspace, repo, token, source=None):
             raise RuntimeError(f"invalid {DISCOVERIES_FILE}: invalid entry")
         title, body = row["title"].strip(), row.get("body", "")
         tier = row.get("tier", "frontier")
+        if tier == project.RETIRED_TIER:
+            # A worker prompted before the local-small tier was retired may
+            # still name it; its work runs on local, like a tier:local-small label.
+            tier = "local"
         if not title or len(title) > 120 or not isinstance(body, str) or len(body) > 4000 or tier not in project.TIERS:
             raise RuntimeError(f"invalid {DISCOVERIES_FILE}: invalid entry")
-        if tier == "local-small" and FLEET_SETTINGS is not None and FLEET_SETTINGS.ticket_agent("local-small") is None:
-            # No agent claims local-small tickets and escalation needs failed
-            # attempts, so the issue would be parked and block the review PR.
-            tier = "local"
         normalized.append({"title": title, "body": body.strip(), "tier": tier})
     if source:
         created = []
@@ -647,8 +647,9 @@ def current_tier(bead):
     for label in bead.get("labels") or []:
         if label.startswith("tier:"):
             tier = label.split(":", 1)[1]
-            return {"local-small": "local-small", "local": "local", "frontier": "frontier",
-                    "claude": "frontier", "codex": "frontier", "local-coder": "local"}.get(tier, "local")
+            # local-small, local-coder: retired tiers whose work runs on local.
+            return {"local": "local", "frontier": "frontier",
+                    "claude": "frontier", "codex": "frontier"}.get(tier, "local")
     return "local"
 
 
@@ -1285,7 +1286,8 @@ def ensure_integration_branch(repo, branch, token):
     print(f"  {repo}: created {branch} from {default}")
 
 
-TIER_LABELS = {"tier:local-small": "8bc34a", "tier:local": "2da44e", "tier:frontier": "7c3aed"}
+# tier:local-small is retired: never created, but left on repositories that have it.
+TIER_LABELS = {"tier:local": "2da44e", "tier:frontier": "7c3aed"}
 HEALTH_LABELS = {"agent-stuck": "d73a49", "agent-blocked": "d29922"}
 
 
@@ -1348,9 +1350,7 @@ def record_view(worker, tier, broker_token, view, prompt="", prompt_at=None, git
     redacted from the prompt, never recorded."""
     if view is not None:
         try:
-            # Each local tier keeps its own name, so Messenger shows Pip's tickets under Pip.
-            public_tier = ("frontier" if tier in usage.PROVIDERS
-                           else tier if tier in usage.LOCAL_TIERS else "local")
+            public_tier = "frontier" if tier in usage.PROVIDERS else "local"
             started = {"prompt": prompt, "prompt_at": prompt_at} if prompt else {}
             view_registry.record(worker, tier=public_tier, broker_token=broker_token,
                                  gitea_token=gitea_token, **started, **view)
@@ -1371,9 +1371,8 @@ def note_view_stopped(container, usage):
 # loaded them (tests, tools); _main refuses to dispatch without them.
 FLEET_SETTINGS = None
 # A resolved launch tier and the ticket provider whose agent it runs: frontier
-# tickets resolve to claude or codex before launch, local-small runs its own
-# agent (Pip). Every other tier is local.
-TICKET_PROVIDERS = {"claude": "frontier", "codex": "frontier", "local-small": "local-small"}
+# tickets resolve to claude or codex before launch. Every other tier is local.
+TICKET_PROVIDERS = {"claude": "frontier", "codex": "frontier"}
 
 
 def load_fleet_settings():
@@ -2033,6 +2032,8 @@ def intake_repo_beads(repos, token, budget, used):
                           "it stays claimed by fleet", file=sys.stderr)
                 break
             tier = bead_work.choose_tier(claimed.get("labels"), ladder, start=settings.get("tier"))
+            if f"tier:{project.RETIRED_TIER}" in (claimed.get("labels") or []):
+                print(f"  {repo} {claimed['id']}: tier:{project.RETIRED_TIER} is retired; running on {tier}")
             if f"tier:{tier}" in blocked:
                 if server_beads.release(database, claimed["id"], f"no fleet capacity for tier {tier}"):
                     print(f"  {repo} {claimed['id']}: no capacity for {tier}; claim handed back")
@@ -3378,7 +3379,7 @@ the exact blocker and finish instead of consuming the iteration budget.
    All tests must pass. Fix and re-run until they do.
 7. Do not commit, push, open a PR, or use credentials. Report the exact test command/result and your changes; the controller handles publication.
 8. For an out-of-scope finding, write `.fleet-discoveries.json` in `{workdir}` as a JSON list with `title`, `body`, and optional `tier`. The controller creates the remote issue.
-   `tier` is `local-small` for a trivial, mechanical, single-file edit that needs no design judgment (a config value, a typo, a doc line), `local` for ordinary work, or `frontier` (the default) for hard or cross-cutting work.
+   `tier` is `local` for ordinary work, or `frontier` (the default) for hard or cross-cutting work.
 9. Finish.
 
 Write only inside {workdir}. Do not modify anything else.
