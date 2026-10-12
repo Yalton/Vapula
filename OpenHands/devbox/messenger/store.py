@@ -319,11 +319,12 @@ class Store:
 
     def upsert_ticket(self, thread_id, *, contact_tier, repo, title, issue, container,
                       started_at, stopped_at):
+        """Mirror one scanner worker; True when the thread was created or changed state."""
         state = "finished" if stopped_at else "running"
         with closing(self._connect()) as db, db:
             current = db.execute("SELECT state FROM threads WHERE id = ?", (thread_id,)).fetchone()
             if current and current["state"] == state:
-                return
+                return False
             v = self._bump(db)
             db.execute("INSERT INTO threads (id, kind, tier, repo, title, issue, container, state,"
                        " created_at, updated_at, version) VALUES (?, 'ticket', ?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -331,6 +332,7 @@ class Store:
                        " updated_at = excluded.updated_at, version = excluded.version",
                        (thread_id, contact_tier, repo, title, issue, container, state,
                         started_at, stopped_at or started_at, v))
+        return True
 
     def thread(self, thread_id):
         rows = self._rows("SELECT * FROM threads WHERE id = ?", (thread_id,))
@@ -1126,6 +1128,26 @@ class Store:
             args += [piece_id or "", role or ""]
         rows = self._rows(sql, tuple(args))
         return rows[0]["t"] if rows else None
+
+    def activity(self, thread_id):
+        """What a working indicator shows: the newest event time and the tool still running, if any.
+
+        Every runtime re-sends a tool call as it progresses, under one callId,
+        so the newest row of each call says whether it is still running.
+        """
+        rows = self._rows(
+            "SELECT json_extract(body, '$.callId') AS call, json_extract(body, '$.status') AS status,"
+            " json_extract(body, '$.tool') AS tool FROM events WHERE thread_id = ?"
+            " AND json_extract(body, '$.type') = 'tool_call' ORDER BY seq DESC LIMIT 100", (thread_id,))
+        seen, tool = set(), None
+        for row in rows:
+            if row["call"] in seen:
+                continue
+            seen.add(row["call"])
+            if row["status"] in ("running", "pending") and row["tool"]:
+                tool = row["tool"]
+                break
+        return {"last_event_at": self.last_event_timestamp(thread_id), "tool": tool}
 
     def changes_since(self, seq):
         return self._rows("SELECT * FROM threads WHERE version > ? ORDER BY version", (seq,))

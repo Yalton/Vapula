@@ -11,9 +11,17 @@ from __future__ import annotations
 
 import sys
 
-from fleet import isolation
+from fleet import isolation, view_registry
 
 REQUEST_TIMEOUT = 4
+# The prompt a worker was started on, shown as the first message of its attempt.
+PROMPT_TYPE = "fleet.prompt"
+
+
+def prompt_event(event_id, prompt, at, secrets=()):
+    """The kickoff prompt as a cached event: one per attempt (its id), credentials removed."""
+    return {"id": event_id, "type": PROMPT_TYPE, "timestamp": at,
+            "text": view_registry.redact_prompt(prompt, secrets)}
 
 
 def fetch_events(worker, since):

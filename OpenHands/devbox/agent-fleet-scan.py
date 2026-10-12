@@ -1234,15 +1234,16 @@ TERMINAL_STATUSES = {"FINISHED", "STOPPED", "PAUSED", "ERROR", "FAILED"}
 ISOLATED_WORKDIR = "/workspace"
 
 
-def record_view(worker, tier, broker_token, view):
-    """Record a launched worker in the view registry Fleet Messenger reads;
-    never fails a launch."""
+def record_view(worker, tier, broker_token, view, prompt="", prompt_at=None):
+    """Record a launched worker, and the prompt it was started on, in the view
+    registry Fleet Messenger reads; never fails a launch."""
     if view is not None:
         try:
             # Each local tier keeps its own name, so Messenger shows Pip's tickets under Pip.
             public_tier = ("frontier" if tier in usage.PROVIDERS
                            else tier if tier in usage.LOCAL_TIERS else "local")
-            view_registry.record(worker, tier=public_tier, broker_token=broker_token, **view)
+            started = {"prompt": prompt, "prompt_at": prompt_at} if prompt else {}
+            view_registry.record(worker, tier=public_tier, broker_token=broker_token, **started, **view)
         except Exception as exc:  # noqa: BLE001 - visibility must not block a scan
             print(f"  fleet view: could not record {worker.container} ({exc})", file=sys.stderr)
     return worker
@@ -1321,9 +1322,11 @@ def start_isolated(workdir, prompt, tier, settings, on_launch=None, on_worker=No
     name = isolation.new_worker_name()
     engine = ticket_engine(tier)
     extra = {"engine": engine} if engine is not None else {}
+    # Taken before the launch, so the prompt sorts ahead of the worker's first event.
+    prompt_at = view_registry.now()
     worker, token = launch.start(workdir, prompt, tier, settings=settings,
                                  name=name, on_worker=on_worker, on_launch=on_launch, **extra)
-    return record_view(worker, tier, token, view)
+    return record_view(worker, tier, token, view, prompt, prompt_at)
 
 
 def one_line(exc, token):

@@ -703,6 +703,42 @@ class LiveUsageTests(unittest.TestCase):
         self.assertEqual(usage.get("fleet-direct-1")["budget"], 500000)
 
 
+class ActivityTests(unittest.TestCase):
+    """A busy thread carries its liveness: the newest event time and the tool still running."""
+
+    setUp, app, running_direct = LiveUsageTests.setUp, LiveUsageTests.app, LiveUsageTests.running_direct
+
+    def event(self, tid, eid, at, **fields):
+        self.store.add_events(tid, [{"id": eid, "timestamp": at, **fields}])
+
+    def test_a_running_thread_reports_its_last_event_and_running_tool(self):
+        tid, _ = self.running_direct(container="fleet-direct-local")
+        self.assertEqual(self.app()(tid)[1]["activity"], {"last_event_at": None, "tool": None})
+        self.event(tid, "p", "2026-10-12T10:00:00+00:00", type="fleet.prompt", text="go")
+        self.event(tid, "c1", "2026-10-12T10:00:05+00:00", type="tool_call", tool="read", callId="1", status="running")
+        self.event(tid, "c1b", "2026-10-12T10:00:05+00:00", type="tool_call", tool="read", callId="1", status="completed")
+        self.event(tid, "c2", "2026-10-12T10:01:00+00:00", type="tool_call", tool="bash", callId="2", status="running")
+        self.assertEqual(self.app()(tid)[1]["activity"],
+                         {"last_event_at": "2026-10-12T10:01:00+00:00", "tool": "bash"})
+        # Claude Code's result names no tool, but closes the call all the same.
+        self.event(tid, "c2b", "2026-10-12T10:02:00+00:00", type="tool_call", tool="", callId="2", status="completed")
+        self.assertEqual(self.app()(tid)[1]["activity"],
+                         {"last_event_at": "2026-10-12T10:02:00+00:00", "tool": None})
+
+    def test_finished_stalled_or_waiting_threads_report_no_activity(self):
+        tid, _ = self.running_direct(container="fleet-direct-local")
+        self.event(tid, "c1", "2026-10-12T10:00:05+00:00", type="tool_call", tool="bash", callId="1", status="running")
+        get = self.app()
+        for state in ("stalled", "needs-you", "merged", "publishing"):
+            with self.subTest(state=state):
+                self.store.set_state(tid, state)
+                self.assertIsNone(get(tid)[1]["activity"])
+        self.store.upsert_ticket("t-done", contact_tier="local", repo="o/r", title="T", issue=1,
+                                 container="fleet-ticket-1", started_at="2026-10-01T09:00:00Z",
+                                 stopped_at="2026-10-01T09:30:00Z")
+        self.assertIsNone(get("t-done")[1]["activity"])
+
+
 class StreamTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
