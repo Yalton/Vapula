@@ -524,6 +524,7 @@ class AlertTests(unittest.TestCase):
         self.assertEqual([a["time"] for a in body],
                          ["2026-10-01T10:10:00+00:00", "2026-10-01T10:05:00+00:00", "2026-10-01T10:00:00+00:00"])
         self.assertEqual(body[0], {"text": "Watchdog could not publish to Gitea", "time": "2026-10-01T10:10:00+00:00",
+                                   "first": "2026-10-01T10:10:00+00:00", "count": 1,
                                    "repo": None, "issue": None, "thread": None, "contact": None})
         self.assertEqual((body[1]["repo"], body[1]["issue"], body[1]["thread"]), ("o/other", 3, None))
         self.assertEqual((body[2]["repo"], body[2]["issue"], body[2]["thread"], body[2]["contact"]),
@@ -540,6 +541,37 @@ class AlertTests(unittest.TestCase):
                                    {"text": "second", "time": "2026-10-01T10:01:00+00:00"})[0], 404)
         self.assertEqual(self.json("POST", "/api/alerts/dismiss", {"all": True})[0], 200)
         self.assertEqual(self.json("GET", "/api/alerts"), (200, []))
+
+    def test_repeated_alert_is_one_entry_with_a_count_and_last_seen_time(self):
+        view_registry.record_alert("Watchdog could not publish to Gitea (URLError)", at="2026-10-09T12:18:00+00:00")
+        view_registry.record_alert("Could not publish o/r#12: push rejected", at="2026-10-09T12:20:00+00:00")
+        view_registry.record_alert("Watchdog could not publish to Gitea (URLError)", at="2026-10-09T12:24:00+00:00")
+        view_registry.record_alert("Watchdog could not publish to Gitea (URLError)", at="2026-10-09T12:29:00+00:00")
+        body = self.json("GET", "/api/alerts")[1]
+        self.assertEqual([(a["text"], a["time"], a["first"], a["count"]) for a in body], [
+            ("Watchdog could not publish to Gitea (URLError)", "2026-10-09T12:29:00+00:00",
+             "2026-10-09T12:18:00+00:00", 3),
+            ("Could not publish o/r#12: push rejected", "2026-10-09T12:20:00+00:00",
+             "2026-10-09T12:20:00+00:00", 1),
+        ])
+        # The UI dismisses by first-seen time, which a later repeat does not move.
+        status, _ = self.json("POST", "/api/alerts/dismiss",
+                              {"text": "Watchdog could not publish to Gitea (URLError)", "time": "2026-10-09T12:18:00+00:00"})
+        self.assertEqual(status, 200)
+        self.assertEqual([a["text"] for a in self.json("GET", "/api/alerts")[1]],
+                         ["Could not publish o/r#12: push rejected"])
+
+    def test_alert_written_before_counts_reads_as_seen_once(self):
+        view_registry.alert_path().parent.mkdir(parents=True, exist_ok=True)
+        view_registry.alert_path().write_text(json.dumps([
+            {"text": "old", "time": "2026-10-01T10:00:00+00:00"},
+            {"text": "odd", "time": "2026-10-01T10:01:00+00:00", "first": 5, "count": True}]))
+        self.assertEqual([(a["first"], a["count"]) for a in view_registry.alerts()],
+                         [("2026-10-01T10:00:00+00:00", 1), ("2026-10-01T10:01:00+00:00", 1)])
+        view_registry.record_alert("old", at="2026-10-01T11:00:00+00:00")
+        view_registry.record_alert("odd", at="2026-10-01T11:01:00+00:00")
+        self.assertEqual([(a["text"], a["first"], a["count"]) for a in view_registry.alerts()],
+                         [("old", "2026-10-01T10:00:00+00:00", 2), ("odd", "2026-10-01T10:01:00+00:00", 2)])
 
     def test_dismiss_validates_its_body(self):
         for body in ({}, {"text": 1, "time": "x"}, {"text": "x"}, ["all"], {"all": "yes"}):

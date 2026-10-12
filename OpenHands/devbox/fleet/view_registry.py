@@ -130,6 +130,11 @@ def _load_alerts() -> list[dict]:
     return data[:ALERT_LIMIT] if isinstance(data, list) else []
 
 
+def _count(item: dict) -> int:
+    count = item.get("count")
+    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 1
+
+
 def record_alert(message: object, *, at: str | None = None) -> None:
     """Record one short controller alert, retaining no structured context."""
     text = " ".join(str(message).split())
@@ -138,8 +143,19 @@ def record_alert(message: object, *, at: str | None = None) -> None:
     text = text[:ALERT_TEXT_LIMIT]
     if not text:
         return
+    at = at or now()
     with _update_alerts() as alerts:
-        alerts.append({"text": text, "time": at or now()})
+        # A repeat of an alert already listed (a watchdog failing every five
+        # minutes through an outage) moves that one entry to the end with a
+        # count and its last-seen time instead of stacking copies of it.
+        first, count = at, 1
+        for item in [item for item in alerts if isinstance(item, dict) and item.get("text") == text]:
+            alerts.remove(item)
+            prior = item.get("first") if isinstance(item.get("first"), str) else item.get("time")
+            if isinstance(prior, str):
+                first = min(first, prior)
+            count += _count(item)
+        alerts.append({"text": text, "time": at, "first": first, "count": count})
 
 
 @contextmanager
@@ -159,12 +175,17 @@ def _update_alerts():
 
 
 def dismiss_alert(text: str, time: str) -> bool:
-    """Drop the alerts matching *text* and *time*; True when one was removed."""
+    """Drop the alerts matching *text* and *time*; True when one was removed.
+
+    *time* may be the first-seen time, which a repeat never moves, so a reader
+    dismissing a repeated alert still finds it after a newer repeat.
+    """
     if not alert_path().exists():
         return False
     with _update_alerts() as alerts:
         kept = [item for item in alerts
-                if not (isinstance(item, dict) and item.get("text") == text and item.get("time") == time)]
+                if not (isinstance(item, dict) and item.get("text") == text
+                        and time in (item.get("time"), item.get("first")))]
         removed = len(kept) != len(alerts)
         alerts[:] = kept
     return removed
@@ -177,12 +198,20 @@ def clear_alerts() -> None:
 
 
 def alerts() -> list[dict]:
-    """Return only bounded text/time fields; malformed alerts are ignored."""
+    """Return only bounded text/time/first/count fields; malformed alerts are ignored.
+
+    *time* is when the alert was last seen, *first* when it was first seen and
+    *count* how many times it was recorded; alerts written before repeats
+    collapsed read as seen once.
+    """
     result = []
     for item in _load_alerts():
         if not isinstance(item, dict):
             continue
         text, timestamp = item.get("text"), item.get("time")
         if isinstance(text, str) and isinstance(timestamp, str):
-            result.append({"text": text[:ALERT_TEXT_LIMIT], "time": timestamp})
+            first = item.get("first")
+            result.append({"text": text[:ALERT_TEXT_LIMIT], "time": timestamp,
+                           "first": first if isinstance(first, str) else timestamp,
+                           "count": _count(item)})
     return result[-ALERT_LIMIT:]

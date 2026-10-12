@@ -70,10 +70,11 @@ export function Alerts({ onOpenThread, onAuthLost }:
       </div>
       {error && <p className="px-5 py-2 text-xs text-rose-300" role="alert">Could not load alerts: {error}</p>}
       <ul className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
-        {alerts.map((alert) => <li key={`${alert.time}|${alert.text}`} data-testid="alert" className="group rounded-2xl border border-rose-300/15 bg-rose-300/[.06] px-4 py-3">
+        {alerts.map((alert) => <li key={`${alert.first}|${alert.text}`} data-testid="alert" className="group rounded-2xl border border-rose-300/15 bg-rose-300/[.06] px-4 py-3">
           <div className="flex items-start gap-3">
             <div className="min-w-0 flex-1">
-              <div className="text-[11px] text-slate-400">{when(alert.time)}</div>
+              <div className="text-[11px] text-slate-400">{when(alert.time)}
+                {alert.count > 1 && <span data-testid="alert-repeats"> · {alert.count} times since {when(alert.first)}</span>}</div>
               <p className="mt-1 break-words text-sm leading-5 text-slate-100">{alert.text}</p>
               {alert.thread && alert.contact ? <button onClick={() => { setOpen(false); onOpenThread(alert.contact!, alert.thread!); }}
                 className="mt-2 inline-flex items-center gap-1 rounded-lg text-xs font-medium text-violet-200 hover:text-violet-100"><span>Open {alert.repo}#{alert.issue}</span><ArrowUpRight size={13} /></button>

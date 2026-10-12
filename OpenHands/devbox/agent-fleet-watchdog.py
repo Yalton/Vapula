@@ -21,7 +21,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fleet import server_beads, view_registry
+from fleet import project, server_beads, view_registry
 
 
 MARKER = "<!-- agent-fleet-watchdog -->"
@@ -34,6 +34,33 @@ BLOCKED_PHASES = {
     "stuck", "quiescence-pending", "quiescence-blocked",
     "worker-failed", "ci-failed",
 }
+
+
+# A scan that runs a project's verifier holds the scanner for up to that
+# project's .fleet.json verify_timeout_seconds, which validation caps at the
+# top of project.VERIFY_TIMEOUT_RANGE. The watchdog does not read .fleet.json
+# (that needs Gitea, whose outage it must still report), so it allows the
+# longest verify any project may configure, plus two scan intervals.
+SCAN_INTERVAL_SECONDS = 900  # agent-fleet-scan.timer OnUnitActiveSec
+DEFAULT_SCAN_STALE_SECONDS = 2700
+
+
+def scan_stale_seconds() -> int:
+    """Heartbeat age past which no scanner run counts as successful."""
+    floor = int(os.environ.get("FLEET_SCAN_STALE_SECONDS", str(DEFAULT_SCAN_STALE_SECONDS)))
+    return max(floor, project.VERIFY_TIMEOUT_RANGE[1] + 2 * SCAN_INTERVAL_SECONDS)
+
+
+def failure_reason(exc: BaseException) -> str:
+    """Name a publish failure briefly; only network errors add their reason."""
+    name = type(exc).__name__
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"{name} {exc.code}"
+    if isinstance(exc, urllib.error.URLError):
+        return f"{name}: {exc.reason}"
+    if isinstance(exc, TimeoutError):
+        return f"{name}: timed out"
+    return name
 
 
 def systemd_property(unit: str, name: str) -> str:
@@ -70,7 +97,7 @@ def detect(now: float | None = None) -> list[str]:
 
     state = Path(os.environ.get("FLEET_STATE_DIR", str(Path.home() / ".local/state/agent-fleet")))
     heartbeat = state / "last-successful-scan"
-    max_scan_age = int(os.environ.get("FLEET_SCAN_STALE_SECONDS", "2700"))
+    max_scan_age = scan_stale_seconds()
     try:
         age = max(0, int(now - heartbeat.stat().st_mtime))
         if age > max_scan_age:
@@ -263,7 +290,7 @@ def main() -> int:
         # Gitea is also the normal alert sink. Keep a bounded local alert
         # visible in the alert log when that sink or its credential is unavailable.
         view_registry.record_alert(
-            f"Watchdog could not publish to Gitea ({type(exc).__name__}); "
+            f"Watchdog could not publish to Gitea ({failure_reason(exc)}); "
             f"{len(problems)} problem(s) detected"
         )
         raise
