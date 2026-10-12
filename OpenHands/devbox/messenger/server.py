@@ -3,9 +3,10 @@
 `App.handle` is a pure function of the request so it is tested without
 sockets; `serve` adapts it to http.server and adds the streaming route.
 
-Browser routes take only the session cookie. /api/v1/ (the job API) takes
-only a client's bearer token, and no bearer token reaches any other route.
-A bearer token is never sent by a browser on its own, so CSRF does not apply.
+Browser routes take only the session cookie. /api/v1/ (the job API) and
+/mcp (the same API as an MCP server, messenger.mcp) take only a client's
+bearer token, and no bearer token reaches any other route. A bearer token is
+never sent by a browser on its own, so CSRF does not apply.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
 from fleet import view_registry
-from messenger import avatars, capacity, config, jobs, models, team, tickets
+from messenger import avatars, capacity, config, jobs, mcp, models, team, tickets
 from messenger.gitea import GiteaError
 from messenger.store import TEAM_FINISHED, JobLimit, Store
 
@@ -37,6 +38,7 @@ DRAIN_TIMEOUT = 2  # seconds a refused request may take to hand over its unread 
 MAX_BODY = 65536
 KEEPALIVE_SECONDS = 5
 JOB_LIMIT_RETRY_SECONDS = 60  # a job takes minutes; sooner would only be refused again
+JOB_LIST_LIMIT = 100
 LIVE_STATES = {"starting", "planning", "running"}
 # States in which some worker is busy on the thread, team states included.
 ACTIVE_STATES = LIVE_STATES | {"leading", "final-review"}
@@ -167,6 +169,7 @@ class App:
         self.sessions = set()
         self.verify_commands = {}  # attempt id -> its verify command, for the publishing status line
         self.login_lock = threading.Lock()  # one scrypt check at a time
+        self.mcp = mcp.Server(self)
 
     # -- helpers
     def _json(self, status, body, headers=None):
@@ -182,8 +185,10 @@ class App:
     def handle(self, method, path, headers, body):
         url = urlsplit(path)
         query = parse_qs(url.query)
+        if url.path == mcp.PATH:
+            return self.mcp.handle(method, headers, body)
         if url.path.startswith("/api/v1/"):
-            return self._job_api(method, url.path, headers, body)
+            return self._job_api(method, url.path, query, headers, body)
         if method in ("POST", "PUT", "DELETE"):
             denied = self._csrf(headers, login=url.path == "/login")
             if denied:
@@ -639,13 +644,13 @@ class App:
                      "X-Content-Type-Options": "nosniff"}, png
 
     def _models(self, payload=None, query=None):
-        """The models for ?provider=local (the default), local-small, claude or codex.
+        """The models for ?provider=local (the default), claude or codex.
 
         Always {"models": [{"id", "name"}], "error": str}.
         """
         values = (query or {}).get("provider") or ["local"]
         if len(values) != 1 or values[0] not in (*fleet_settings.LOCAL_PROVIDERS, "claude", "codex"):
-            return self._json(400, {"error": "provider must be local, local-small, claude or codex",
+            return self._json(400, {"error": "provider must be local, claude or codex",
                                     "field": "provider"})
         if values[0] == "claude":
             return self._json(200, self.frontier_models.claude())
@@ -851,13 +856,20 @@ class App:
         return self._json(200, {"ok": True})
 
     # -- job API (bearer token)
-    def _job_api(self, method, path, headers, body):
+    def bearer_client(self, headers):
+        """The ApiClient whose token *headers* (lowercased names) carry, or None."""
+        scheme, _, token = (headers.get("authorization") or "").partition(" ")
+        return self.cfg.api_client(token.strip()) if scheme.lower() == "bearer" else None
+
+    def unauthorized(self):
+        return self._json(401, {"error": "a valid bearer token is required"},
+                          {"WWW-Authenticate": 'Bearer realm="vapula"'})
+
+    def _job_api(self, method, path, query, headers, body):
         h = {k.lower(): v for k, v in headers.items()}
-        scheme, _, token = (h.get("authorization") or "").partition(" ")
-        client = self.cfg.api_client(token.strip()) if scheme.lower() == "bearer" else None
+        client = self.bearer_client(h)
         if client is None:
-            return self._json(401, {"error": "a valid bearer token is required"},
-                              {"WWW-Authenticate": 'Bearer realm="vapula"'})
+            return self.unauthorized()
         if method == "POST" and not (h.get("content-type") or "").lower().startswith("application/json"):
             return self._json(415, {"error": "Content-Type must be application/json"})
         try:
@@ -865,6 +877,7 @@ class App:
         except ValueError:
             return self._json(400, {"error": "invalid JSON"})
         routes = [
+            ("GET", r"/api/v1/jobs", self._job_list),
             ("POST", r"/api/v1/jobs", self._job_create),
             ("GET", r"/api/v1/jobs/([A-Za-z0-9_.-]+)", self._job_get),
             ("POST", r"/api/v1/jobs/([A-Za-z0-9_.-]+)/messages", self._job_message),
@@ -874,14 +887,17 @@ class App:
             match = re.fullmatch(pattern, path)
             if match and verb == method:
                 try:
-                    return handler(client, *match.groups(), payload=payload)
+                    return handler(client, *match.groups(), payload=payload, query=query)
                 except BadInput as exc:
                     return self._json(400, {"error": exc.message, "field": exc.field})
         return self._json(404, {"error": "not found"})
 
     def _job(self, row):
-        row = {**row, "prs": self.store.pulls(row["id"])}
-        return jobs.view(row, gitea_url=self.gitea_url, public_url=self.cfg.public_url)
+        return self._jobs([row])[0]
+
+    def _jobs(self, rows):
+        return [jobs.view(row, gitea_url=self.gitea_url, public_url=self.cfg.public_url)
+                for row in self.store.job_details(rows)]
 
     def _owned(self, client, job_id):
         """The client's own job thread, or None: another client's job reads as missing."""
@@ -890,7 +906,7 @@ class App:
             return None
         return row
 
-    def _job_create(self, client, payload=None):
+    def _job_create(self, client, payload=None, query=None):
         if not isinstance(payload, dict):
             return self._json(400, {"error": "body must be a JSON object"})
         contact_id, ref = payload.get("contact"), payload.get("client_ref", "")
@@ -953,19 +969,31 @@ class App:
                                          f" (max_open_jobs {exc.limit}); retry once one finishes"},
                           {"Retry-After": str(JOB_LIMIT_RETRY_SECONDS)})
 
-    def _job_get(self, client, job_id, payload=None):
+    def _job_list(self, client, payload=None, query=None):
+        """The client's own jobs, newest first: ?done=true|false filters, ?limit= caps (1-100, default 20)."""
+        query = query or {}
+        done, limit = (query.get("done") or [""])[0], (query.get("limit") or ["20"])[0]
+        if done not in ("", "true", "false"):
+            return self._json(400, {"error": "done must be true or false"})
+        if not limit.isdigit() or not 1 <= int(limit) <= JOB_LIST_LIMIT:
+            return self._json(400, {"error": f"limit must be 1-{JOB_LIST_LIMIT}"})
+        rows = self.store.client_jobs(client.name, done={"": None, "true": True, "false": False}[done],
+                                      limit=int(limit))
+        return self._json(200, {"jobs": self._jobs(rows)})
+
+    def _job_get(self, client, job_id, payload=None, query=None):
         row = self._owned(client, job_id)
         if row is None:
             return self._json(404, {"error": "no such job"})
         return self._json(200, self._job(row))
 
-    def _job_message(self, client, job_id, payload=None):
+    def _job_message(self, client, job_id, payload=None, query=None):
         """Steer the client's own job, exactly as the owner's message box does."""
         if self._owned(client, job_id) is None:
             return self._json(404, {"error": "no such job"})
         return self._message(job_id, payload=payload)
 
-    def _job_stop(self, client, job_id, payload=None):
+    def _job_stop(self, client, job_id, payload=None, query=None):
         if self._owned(client, job_id) is None:
             return self._json(404, {"error": "no such job"})
         result = self._stop(job_id, payload=payload)

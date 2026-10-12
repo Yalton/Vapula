@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from fleet import bead_work
 
-LADDER = ["local-small", "local", "frontier"]
+LADDER = ["local", "frontier"]
 
 
 class NamingTests(unittest.TestCase):
@@ -44,27 +44,31 @@ class TierTests(unittest.TestCase):
         self.assertEqual(bead_work.choose_tier(["size:l", "tier:local"], LADDER), "local")
 
     def test_a_tier_label_outside_the_ladder_is_ignored(self):
-        self.assertEqual(bead_work.choose_tier(["tier:local-small"], ["local", "frontier"]), "local")
+        self.assertEqual(bead_work.choose_tier(["tier:local-coder"], ["local", "frontier"]), "local")
         self.assertEqual(bead_work.choose_tier(["tier:claude", "size:l"], LADDER), "frontier")
 
     def test_size_l_starts_at_the_top(self):
         self.assertEqual(bead_work.choose_tier(["size:l"], LADDER), "frontier")
 
     def test_otherwise_the_bottom(self):
-        self.assertEqual(bead_work.choose_tier(None, LADDER), "local-small")
+        self.assertEqual(bead_work.choose_tier(None, ["frontier", "local"]), "frontier")
         self.assertEqual(bead_work.choose_tier(["area:ui"], ["local", "frontier"]), "local")
 
     def test_unlabelled_beads_start_at_the_project_tier_like_issues(self):
-        # local-small is opt-in: the default ladder lists it, the project tier skips it.
         self.assertEqual(bead_work.choose_tier(None, LADDER, start="local"), "local")
         self.assertEqual(bead_work.choose_tier(["area:ui"], LADDER, start="local"), "local")
 
     def test_a_label_still_beats_the_project_tier(self):
-        self.assertEqual(bead_work.choose_tier(["tier:local-small"], LADDER, start="local"), "local-small")
+        self.assertEqual(bead_work.choose_tier(["tier:frontier"], LADDER, start="local"), "frontier")
         self.assertEqual(bead_work.choose_tier(["size:l"], LADDER, start="local"), "frontier")
 
     def test_a_project_tier_outside_the_ladder_falls_back_to_the_bottom(self):
         self.assertEqual(bead_work.choose_tier(None, ["local", "frontier"], start="local-small"), "local")
+
+    def test_the_retired_small_label_runs_on_local_whatever_the_project_tier(self):
+        # Without the mapping a frontier project would start such a bead at frontier.
+        self.assertEqual(bead_work.choose_tier(["tier:local-small"], LADDER, start="frontier"), "local")
+        self.assertEqual(bead_work.choose_tier(["tier:local-small"], ["frontier"], start="frontier"), "frontier")
 
 
 class TaskTextTests(unittest.TestCase):

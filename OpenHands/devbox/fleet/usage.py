@@ -5,7 +5,7 @@ import os
 
 PROVIDERS = ("claude", "codex")
 # Ticket tiers (and settings providers) that run OpenCode on a fleet endpoint: never usage-gated.
-LOCAL_TIERS = ("local", "local-small")
+LOCAL_TIERS = ("local",)
 THRESHOLD = float(os.environ.get("FLEET_USAGE_THRESHOLD", "70"))
 
 

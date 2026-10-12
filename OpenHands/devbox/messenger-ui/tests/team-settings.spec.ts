@@ -3,7 +3,7 @@ import type { Contact } from "../src/api";
 import { defaultTeam } from "../src/TeamForm";
 
 // Cheapest first, as TIER_COST in fleet/settings.py ranks them; codex and claude tie there.
-const TIER_COST: Record<string, number> = { "local-small": 0, local: 1, codex: 2, claude: 2, frontier: 3 };
+const TIER_COST: Record<string, number> = { local: 1, codex: 2, claude: 2, frontier: 3 };
 
 async function openTeam(page: Page) {
   await page.goto("/");
@@ -51,6 +51,15 @@ test("a server field error shows under its role", async ({ page }) => {
 
 test("a tickets-only agent is offered for no role", async ({ page }) => {
   await openTeam(page);
+  // Add Pip, tickets only, through the settings API.
+  const settings = await page.evaluate(async () => (await (await fetch("/api/settings")).json()).settings);
+  expect(await page.evaluate(async (body) => (await fetch("/api/settings",
+    { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })).status,
+    { settings: { ...settings, agents: [...settings.agents, { id: "", name: "Pip", handle: "pip", avatar: "",
+      engine: { runtime: "opencode", provider: "codex", model: "gpt-5.6-terra" }, modes: ["tickets"], archived: false }] },
+      version: settings.version })).toBe(200);
+  await page.reload();
+  await page.getByRole("tab", { name: "Default team" }).click();
   for (const role of ["Lead", "Piece reviewer", "Final reviewer"]) {
     await expect(page.getByLabel(role).locator("option", { hasText: "Pip" })).toHaveCount(0);
   }
@@ -95,7 +104,7 @@ const contact = (id: string, tier: string, provider: string | null, model: strin
 test("defaultTeam puts frontier in charge and local agents to work, as fleet/settings.py does", () => {
   const agents = [
     contact("forge", "local", null, "qwen"),
-    contact("pip", "local-small", null, "nemo", ["direct", "tickets"]),
+    contact("pip", "local", null, "nemo", ["direct"]),
     contact("vector", "local", null, "gpt-oss"),
     contact("nova", "frontier", null, "c / x"),
     contact("old", "local", null, "qwen", ["direct"], true),

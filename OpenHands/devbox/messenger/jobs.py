@@ -43,9 +43,14 @@ def view(row, *, gitea_url="", public_url=""):
     becomes not-done again if it gets one. held: queued and waiting for room
     (usage gate, worker limit). repos and team: a team job's only.
     pr_number/pr_url: the current series' PR, null again once a follow-up
-    starts; prs: every PR the job has opened, from row["prs"] (Store.pulls).
+    starts; pr_state: that PR's open, merged or closed; prs: every PR the job
+    has opened, from row["prs"] (Store.pulls). branch: where the current
+    series pushes, from row["branch"] (Store.job_details); null for a team job
+    and before the first launch. summary: a team job's closing summary.
     """
     state, repo = row["state"], row.get("repo") or ""
+    pulls = prs(row)
+    current = next((p for p in reversed(pulls) if p["pr_number"] == row.get("pr_number")), None)
     body = {
         "id": row["id"],
         "state": state,
@@ -56,7 +61,10 @@ def view(row, *, gitea_url="", public_url=""):
         "repo_url": f"{gitea_url.rstrip('/')}/{repo}" if repo and gitea_url else None,
         "pr_number": row.get("pr_number"),
         "pr_url": row.get("pr_url"),
-        "prs": prs(row),
+        "pr_state": current["state"] if current else None,
+        "prs": pulls,
+        "branch": row.get("branch") or None,
+        "summary": row.get("completion_summary") or None,
         "client_ref": row.get("client_ref") or None,
         "created_at": row.get("created_at"),
         "updated_at": row.get("updated_at"),

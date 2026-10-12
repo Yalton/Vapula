@@ -297,7 +297,7 @@ class TeamRunner:
         models.extend(model for pair in self.e.cfg.review_models for model in pair)
         choices = [fleet_settings.ResolvedEngine("opencode", "local", model, settings_doc.fleet.local_endpoint)
                    for model in models if model]
-        # Fleet local and local-small agents carry their own endpoints.
+        # Fleet local agents carry their own endpoints.
         for agent in settings_doc.agents:
             if agent.archived or "direct" not in agent.modes \
                     or agent.engine.provider not in fleet_settings.LOCAL_PROVIDERS:

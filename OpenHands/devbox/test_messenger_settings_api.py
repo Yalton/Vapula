@@ -209,15 +209,22 @@ class ReadAndSaveTests(SettingsApiCase):
 class UpgradeThroughTheApiTests(SettingsApiCase):
     def test_a_tab_opened_before_the_upgrade_gets_a_conflict(self):
         old = sample()
-        del old["fleet"]["local_small_endpoint"]
+        old["fleet"]["local_small_endpoint"] = "http://mlbox:8787/v1"  # as before the retirement
         self.path.write_text(json.dumps(old))
         fleet_settings._cache.pop(self.path, None)
         with patch("sys.stderr"):  # load() announces the upgrade
             status, body = self.put(old, 1)
         self.assertEqual((status, body), (409, {"error": server.CONFLICT, "version": 2}))
         saved = json.loads(self.path.read_text())
-        self.assertEqual((saved["version"], saved["fleet"]["local_small_endpoint"]),
-                         (2, "http://172.17.0.1:8787/v1"))
+        self.assertEqual(saved["version"], 2)
+        self.assertNotIn("local_small_endpoint", saved["fleet"])
+
+    def test_a_stale_page_saving_the_small_endpoint_is_told_which_field(self):
+        current = json.loads(self.path.read_text())
+        stale = dict(current, fleet=dict(current["fleet"], local_small_endpoint="http://mlbox:8787/v1"))
+        status, body = self.put(stale, current["version"])
+        self.assertEqual(status, 400)
+        self.assertEqual(body["field"], "fleet")
 
 
 class DeleteTests(SettingsApiCase):
@@ -285,34 +292,17 @@ class ModelsAndContactsTests(SettingsApiCase):
         self.assertEqual((status, body), (200, {"models": self.entries(), "error": ""}))
         self.assertEqual(self.fetches, ["http://172.17.0.1:8787/v1"])
 
-    def test_models_come_from_each_local_providers_own_endpoint(self):
+    def test_the_local_endpoint_listing_is_cached(self):
         self.assertEqual(self.call("GET", "/api/models?provider=local")[0], 200)
-        status, body = self.call("GET", "/api/models?provider=local-small")
-        self.assertEqual((status, body["error"]), (200, ""))
-        self.assertEqual(self.fetches, ["http://172.17.0.1:8787/v1", "http://mlbox:8787/v1"])
-        self.call("GET", "/api/models?provider=local-small")
         self.call("GET", "/api/models")
-        self.assertEqual(len(self.fetches), 2)  # each endpoint cached on its own
-
-    def test_a_down_small_server_reports_only_under_the_small_engine(self):
-        def fetch(endpoint):
-            self.fetches.append(endpoint)
-            if "mlbox" in endpoint:
-                raise OSError("connection refused")
-            return list(self.listing)
-        self.app.model_list = models.ModelList(fetch=fetch)
-        small = self.call("GET", "/api/models?provider=local-small")[1]
-        self.assertEqual(small["models"], [])
-        self.assertIn("connection refused", small["error"])
-        self.assertEqual(self.call("GET", "/api/models?provider=local")[1],
-                         {"models": self.entries(), "error": ""})
+        self.assertEqual(self.fetches, ["http://172.17.0.1:8787/v1"])
 
     def test_any_other_provider_is_refused(self):
-        for query in ("provider=frontier", "provider=local-big", "provider=LOCAL",
-                      "provider=local&provider=local-small"):
+        for query in ("provider=frontier", "provider=local-big", "provider=LOCAL", "provider=local-small",
+                      "provider=local&provider=codex"):
             with self.subTest(query=query):
                 self.assertEqual(self.call("GET", f"/api/models?{query}"),
-                                 (400, {"error": "provider must be local, local-small, claude or codex", "field": "provider"}))
+                                 (400, {"error": "provider must be local, claude or codex", "field": "provider"}))
         self.assertEqual(self.fetches, [])
 
     def test_claude_models_come_from_the_broker_with_aliases_first_and_are_cached(self):
@@ -403,7 +393,7 @@ class ModelsAndContactsTests(SettingsApiCase):
     def test_contacts_carry_handle_avatar_url_and_engine(self):
         forge = self.call("GET", "/api/contacts")[1][0]
         self.assertEqual((forge["handle"], forge["avatar"], forge["engine"]),
-                         ("forge", "/avatars/local-3f9a1c0b2d4e.webp", "OpenCode · local · nemotron-lightning:128k"))
+                         ("forge", "/avatars/local-3f9a1c0b2d4e.webp", "OpenCode · local · ornith-1.5-q4"))
         clio = self.call("GET", "/api/contacts")[1][1]
         self.assertEqual(clio["avatar"], "")
 

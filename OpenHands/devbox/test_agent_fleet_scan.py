@@ -131,34 +131,17 @@ class DiscoveryIntakeTests(unittest.TestCase):
             self.assertFalse(path.exists())
             self.assertEqual(gitea.call_args_list[2].args[:3], ("/repos/acme/game/issues", "token", "POST"))
 
-    def test_local_small_discovery_is_labelled_local_small(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, scan.DISCOVERIES_FILE).write_text(json.dumps(
-                [{"title": "Fix a typo in the README", "body": "One word", "tier": "local-small"}]))
-            labels = [{"name": "agent", "id": 1}, {"name": "tier:local-small", "id": 3}]
-            with patch.object(scan, "gitea", side_effect=[labels, [], {"number": 42}]) as gitea:
-                self.assertEqual(scan.ingest_discoveries(tmp, "acme/game", "token"), [{"number": 42}])
-            self.assertEqual(gitea.call_args_list[2].args[3]["labels"], [1, 3])
-
-    def _small_discovery(self, ticket_agent):
+    def test_a_retired_local_small_discovery_is_filed_as_local(self):
+        # A worker prompted before the retirement may still name the tier;
+        # the repository may still have the old label, which is never used.
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, scan.DISCOVERIES_FILE).write_text(json.dumps(
                 [{"title": "Fix a typo in the README", "body": "One word", "tier": "local-small"}]))
             labels = [{"name": "agent", "id": 1}, {"name": "tier:local", "id": 4},
                       {"name": "tier:local-small", "id": 3}]
-            settings = MagicMock()
-            settings.ticket_agent.return_value = ticket_agent
-            with patch.object(scan, "FLEET_SETTINGS", settings), \
-                    patch.object(scan, "gitea", side_effect=[labels, [], {"number": 42}]) as gitea:
-                scan.ingest_discoveries(tmp, "acme/game", "token")
-            return gitea.call_args_list[2].args[3]["labels"]
-
-    def test_local_small_discovery_is_filed_as_local_when_no_agent_takes_local_small(self):
-        # Nothing would ever claim it, and escalation needs failed attempts.
-        self.assertEqual(self._small_discovery(None), [1, 4])
-
-    def test_local_small_discovery_keeps_its_tier_when_an_agent_takes_it(self):
-        self.assertEqual(self._small_discovery(MagicMock(id="pip")), [1, 3])
+            with patch.object(scan, "gitea", side_effect=[labels, [], {"number": 42}]) as gitea:
+                self.assertEqual(scan.ingest_discoveries(tmp, "acme/game", "token"), [{"number": 42}])
+            self.assertEqual(gitea.call_args_list[2].args[3]["labels"], [1, 4])
 
     def test_discovery_tier_outside_the_ladder_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1276,10 +1259,9 @@ class WorkerBaseTests(unittest.TestCase):
 class EscalationTests(unittest.TestCase):
     LADDER = ["local", "frontier"]
 
-    def test_small_fails_twice_to_local_then_twice_to_frontier_then_stuck(self):
+    def test_local_fails_twice_to_frontier_then_stuck(self):
         ladder = scan.project.DEFAULTS["ladder"]
-        steps = [("local-small", "attempts_local_small", ["tier:local"]),
-                 ("local", "attempts_local", ["tier:frontier"]),
+        steps = [("local", "attempts_local", ["tier:frontier"]),
                  ("frontier", "attempts_frontier", ["tier:frontier", scan.STUCK_LABEL])]
         for tier, key, labels in steps:
             bead = {"id": "fleet-1", "labels": [f"tier:{tier}"],
@@ -1292,18 +1274,24 @@ class EscalationTests(unittest.TestCase):
                 set_labels.assert_called_once_with("fleet-1", labels)
                 self.assertIn(f"tier `{tier}`", gitea.call_args.args[3]["body"])
 
-    def test_one_small_failure_does_not_escalate(self):
+    def test_a_bead_still_labelled_local_small_counts_fresh_local_attempts(self):
+        # Its old attempts_local_small count belongs to the retired tier, not to local.
         bead = {"id": "fleet-1", "labels": ["tier:local-small"],
-                "metadata": {"repo": "o/r", "issue": 1, "attempts_local_small": 1}}
+                "metadata": {"repo": "o/r", "issue": 1, "attempts_local_small": 2, "attempts_local": 1}}
         with patch.object(scan.beads, "set_labels") as set_labels, patch.object(scan, "gitea"):
             scan.escalate(bead, {"ladder": scan.project.DEFAULTS["ladder"]}, "token")
         set_labels.assert_not_called()
+        bead["metadata"]["attempts_local"] = 2
+        with patch.object(scan.beads, "set_labels") as set_labels, \
+                patch.object(scan.beads, "set_metadata"), patch.object(scan, "gitea"), patch("builtins.print"):
+            scan.escalate(bead, {"ladder": scan.project.DEFAULTS["ladder"]}, "token")
+        set_labels.assert_called_once_with("fleet-1", ["tier:frontier"])
 
-    def test_a_small_ticket_in_a_two_tier_project_escalates_to_local(self):
+    def test_a_retired_tier_outside_the_ladder_starts_at_the_bottom(self):
         self.assertEqual(scan.next_tier("local-small", self.LADDER), "local")
 
-    def test_the_small_label_is_its_own_tier_and_local_coder_is_still_local(self):
-        self.assertEqual(scan.current_tier({"labels": ["tier:local-small"]}), "local-small")
+    def test_the_retired_small_label_and_local_coder_are_both_local(self):
+        self.assertEqual(scan.current_tier({"labels": ["tier:local-small"]}), "local")
         self.assertEqual(scan.current_tier({"labels": ["tier:local-coder"]}), "local")
 
     def test_next_tier_moves_up_the_ladder(self):
@@ -1637,8 +1625,8 @@ class KnownReposTests(unittest.TestCase):
 
 
 class LocalTierModelTests(unittest.TestCase):
-    def test_the_default_ladder_is_small_then_local_then_frontier(self):
-        self.assertEqual(scan.project.DEFAULTS["ladder"], ["local-small", "local", "frontier"])
+    def test_the_default_ladder_is_local_then_frontier(self):
+        self.assertEqual(scan.project.DEFAULTS["ladder"], ["local", "frontier"])
 
     def test_a_local_tier_needs_no_broker_grant(self):
         with patch.object(scan.broker_client, "register") as register, \
@@ -1671,7 +1659,7 @@ class AttemptsKeyTests(unittest.TestCase):
     def test_a_plain_tier_is_unchanged(self):
         self.assertEqual(scan.attempts_key("local"), "attempts_local")
 
-    def test_the_small_tier_counts_under_attempts_local_small(self):
+    def test_the_retired_small_tier_still_counts_under_attempts_local_small(self):
         self.assertEqual(scan.attempts_key("local-small"), "attempts_local_small")
 
     def test_every_configured_tier_produces_a_key_bd_accepts(self):
@@ -3443,8 +3431,7 @@ class FleetSettingsTests(unittest.TestCase):
                                       "FLEET_AVATARS_DIR": str(self.avatars)})
         env.start()
         self.addCleanup(env.stop)
-        for name in ("FLEET_OPENCODE_MODEL", "FLEET_OPENCODE_BASE_URL", "FLEET_CLAUDE_MODEL",
-                     "FLEET_OPENCODE_SMALL_MODEL", "FLEET_OPENCODE_SMALL_BASE_URL"):
+        for name in ("FLEET_OPENCODE_MODEL", "FLEET_OPENCODE_BASE_URL", "FLEET_CLAUDE_MODEL"):
             os.environ.pop(name, None)  # patch.dict restores them
         for target, value in ((scan, "FLEET_SETTINGS"), (scan.usage, "THRESHOLD")):
             patcher = patch.object(target, value, getattr(target, value))
@@ -3468,9 +3455,9 @@ class FleetSettingsTests(unittest.TestCase):
         self.assertFalse(self.avatars.exists())
         with worker_start(return_value=worker()) as start:
             scan.start_isolated("/w", "prompt", "local", BrokerLaunchTests.SETTINGS)
-        self.assertEqual(start.call_args.kwargs["model"], "qwen3.6-35b-a3b")
+        self.assertEqual(start.call_args.kwargs["model"], "ornith-1.5-q4")
         self.assertEqual(start.call_args.kwargs["base_url"], "http://192.168.1.174:8080/v1")
-        self.assertEqual(settings.ticket_agent("local-small").id, "pip")
+        self.assertIsNone(settings.agent("pip"))
         self.assertFalse(self.path.exists())
         self.assertFalse(self.avatars.exists())
 
@@ -3496,51 +3483,37 @@ class FleetSettingsTests(unittest.TestCase):
         scan.load_fleet_settings()
         self.assertEqual(scan.usage.THRESHOLD, 55.0)
 
-    def test_small_tickets_run_pips_engine_on_the_small_endpoint(self):
+    def test_a_settings_file_with_pip_loads_in_memory_and_small_tickets_run_on_local(self):
         from settings_fixture import with_pip
-        self.write(with_pip)
-        scan.load_fleet_settings()
-        self.assertEqual(scan.ticket_engine("local-small"), scan.fleet_settings.ResolvedEngine(
-            "opencode", "local-small", "nemotron-lightning:128k", "http://mlbox:8787/v1"))
+        self.write(lambda raw: raw)
+        raw = with_pip(json.loads(self.path.read_text()))
+        self.path.write_text(json.dumps(raw))  # as the live file was before the retirement
+        before = self.path.read_bytes()
+        with patch("sys.stderr"):
+            settings = scan.load_fleet_settings()
+        self.assertIsNone(settings.agent("pip"))
+        self.assertEqual(self.path.read_bytes(), before)  # the scanner never writes
         self.assertEqual(scan.tiers_without_agent(), [])
+        self.assertEqual(scan.ticket_engine("local-small"), scan.ticket_engine("local"))
         with patch.object(scan.broker_client, "register") as register, \
                 worker_start(return_value=worker()) as start, \
                 patch.object(scan.view_registry, "record") as record:
             scan.start_isolated("/w", "prompt", "local-small", BrokerLaunchTests.SETTINGS,
                                 view=BrokerLaunchTests.VIEW)
         register.assert_not_called()
-        self.assertEqual((start.call_args.kwargs["model"], start.call_args.kwargs["base_url"]),
-                         ("nemotron-lightning:128k", "http://mlbox:8787/v1"))
-        self.assertEqual(record.call_args.kwargs["tier"], "local-small")
+        self.assertEqual(start.call_args.kwargs["base_url"], "http://172.17.0.1:8787/v1")
+        self.assertEqual(record.call_args.kwargs["tier"], "local")
 
-    def test_small_tickets_stay_unclaimed_without_pip(self):
+    def test_dispatch_no_longer_excludes_the_retired_small_label(self):
         self.write()
         scan.load_fleet_settings()
-        self.assertEqual(scan.tiers_without_agent(), ["tier:local-small"])
         with patch.object(scan.beads, "ready_claim", return_value=None) as claim, \
-                patch.object(scan, "refuse_unmergeable_work"), patch("builtins.print") as printed:
+                patch.object(scan, "refuse_unmergeable_work"), patch("builtins.print"):
             scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used=LOW_USAGE)
-        excluded = claim.call_args.kwargs["exclude_labels"]
-        self.assertIn("tier:local-small", excluded)
-        self.assertNotIn("tier:local", excluded)
-        self.assertIn("no settings agent takes local-small tickets",
-                      " ".join(str(c) for c in printed.call_args_list))
-
-    def test_a_claimed_small_ticket_without_pip_still_launches_on_the_runtime_defaults(self):
-        self.write()
-        scan.load_fleet_settings()
-        with patch("builtins.print") as printed:
-            self.assertIsNone(scan.ticket_engine("local-small"))
-        self.assertIn("local-small", " ".join(str(c) for c in printed.call_args_list))
-        with patch.object(scan.broker_client, "register") as register, \
-                worker_start(return_value=worker()) as start, patch("builtins.print"):
-            scan.start_isolated("/w", "prompt", "local-small", BrokerLaunchTests.SETTINGS)
-        register.assert_not_called()
-        self.assertEqual(start.call_args.kwargs, {"name": start.call_args.kwargs["name"]})
+        self.assertNotIn("tier:local-small", claim.call_args.kwargs["exclude_labels"])
 
     def test_a_tier_with_no_ticket_agent_is_left_unclaimed(self):
-        from settings_fixture import with_pip
-        self.write(lambda raw: (with_pip(raw), raw["agents"][3].update(modes=["direct"])))
+        self.write(lambda raw: raw["agents"][3].update(modes=["direct"]))
         scan.load_fleet_settings()
         self.assertEqual(scan.tiers_without_agent(), ["tier:frontier"])
         with patch("builtins.print") as logged:
@@ -3658,7 +3631,7 @@ class FleetSettingsTests(unittest.TestCase):
 
 
 class BeadIntakeTests(unittest.TestCase):
-    SETTINGS = {"ladder": ["local-small", "local", "frontier"], "integration_branch": "integration",
+    SETTINGS = {"ladder": ["local", "frontier"], "integration_branch": "integration",
                 "beads": {"database": "vap"}}
     CLAIMED = {"id": "vap-1", "title": "Add X", "description": "Do X.", "labels": ["size:l"],
                "assignee": "fleet"}
@@ -3726,12 +3699,18 @@ class BeadIntakeTests(unittest.TestCase):
 
     def test_tiers_no_agent_takes_are_skipped_when_choosing(self):
         plain = {**self.CLAIMED, "labels": []}
-        _, _, _, create, _ = self.intake([plain, None], missing=["tier:local-small"])
+        _, _, _, create, _ = self.intake([plain, None], missing=["tier:local"])
+        self.assertEqual(create.call_args.kwargs["labels"], ["tier:frontier"])
+
+    def test_a_bead_labelled_local_small_runs_on_local_with_a_note(self):
+        small = {**self.CLAIMED, "labels": ["tier:local-small"]}
+        _, _, _, create, said = self.intake([small, None], settings={**self.SETTINGS, "tier": "frontier"})
         self.assertEqual(create.call_args.kwargs["labels"], ["tier:local"])
+        self.assertIn("tier:local-small is retired; running on local",
+                      " ".join(str(c) for c in said.call_args_list))
 
     def test_an_unlabelled_bead_starts_at_the_project_tier(self):
-        # local-small is opt-in; the default ladder lists it but issues start
-        # at the project tier, and so must beads.
+        # Issues start at the project tier, and so must beads.
         plain = {**self.CLAIMED, "labels": []}
         _, _, _, create, _ = self.intake([plain, None], settings={**self.SETTINGS, "tier": "local"})
         self.assertEqual(create.call_args.kwargs["labels"], ["tier:local"])
@@ -5254,8 +5233,8 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
     later scans reopened, escalated and respawned work already merged.
     """
 
-    SETTINGS = {"integration_branch": "integration", "ladder": ["local-small", "local", "frontier"],
-                "verify_command": "true", "tier": "local-small"}
+    SETTINGS = {"integration_branch": "integration", "ladder": ["local", "frontier"],
+                "verify_command": "true", "tier": "local"}
 
     def bead_mirror(self, **metadata):
         fields = {"phase": scan.PHASE_AWAITING_CI, "candidate_commit": "c1",
@@ -5263,12 +5242,12 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
                   "candidate_branch": "bead/vap-1", "candidate_workspace": "/nonexistent/vap-1",
                   "bead_intake_at": "2026-10-06T10:00:00+00:00", **worker_metadata()}
         row = mirror(**{**fields, **metadata})
-        row.update(external_ref="bead-o/r#vap-1", labels=["tier:local-small"])
+        row.update(external_ref="bead-o/r#vap-1", labels=["tier:local"])
         return row
 
     def issue_mirror(self, **metadata):
         return {"id": "fleet-4", "title": "Fix 1", "status": "in_progress",
-                "external_ref": "gitea-o/r#1", "labels": ["tier:local-small"],
+                "external_ref": "gitea-o/r#1", "labels": ["tier:local"],
                 "metadata": {"repo": "o/r", "issue": 1, "phase": scan.PHASE_AWAITING_CI,
                              "candidate_commit": "c1", "attempt_kind": "normal",
                              "publication_state": "pr-created", **worker_metadata(), **metadata}}
@@ -5339,7 +5318,7 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
     def assert_never_requeued(self, queue, mirror_id, offered):
         self.assertEqual(queue.reopened, [], "merged work must never be reopened")
         self.assertEqual(offered, [], "merged work must never be offered to dispatch again")
-        self.assertEqual(queue.rows[mirror_id]["labels"], ["tier:local-small"],
+        self.assertEqual(queue.rows[mirror_id]["labels"], ["tier:local"],
                          "merged work must never escalate")
 
     def test_a_failed_close_after_the_merge_is_retried_never_requeued(self):
@@ -5456,7 +5435,7 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
 
     def test_no_requeue_path_touches_a_merged_mirror(self):
         merged = self.bead_mirror(publication_state="merged", completion_pr="64",
-                                  phase=scan.PHASE_RETRY_PENDING, attempts_local_small="2")
+                                  phase=scan.PHASE_RETRY_PENDING, attempts_local="2")
         with patch.object(scan.beads, "reopen") as reopen, \
                 patch.object(scan.beads, "set_labels") as set_labels, \
                 patch.object(scan.beads, "set_metadata") as set_metadata, \

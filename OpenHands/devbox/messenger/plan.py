@@ -13,9 +13,6 @@ BEAD_FILE = ".fleet-bead.json"
 PLAN_LIMIT = 1024 * 1024
 BEAD_LIMIT = 16384
 FIELDS = {"title": 80, "description": 2000, "acceptance": 1000}
-# The one tier a planner may give a bead: a local thread runs it on the local-small agent.
-# Any other value, or none, leaves the bead on the thread's own agent.
-SMALL_TIER = "local-small"
 
 
 def _take(path, limit):
@@ -89,7 +86,6 @@ def read_plan(workspace):
             if not value or len(value) > limit:
                 return None, f"bead {i} needs a {field} of 1-{limit} characters"
             entry[field] = value
-        entry["tier"] = SMALL_TIER if item.get("tier") == SMALL_TIER else ""
         cleaned.append(entry)
     return cleaned, note
 

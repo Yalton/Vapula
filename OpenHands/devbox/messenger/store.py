@@ -12,6 +12,7 @@ import hashlib
 import os
 import secrets
 import sqlite3
+import threading
 import time
 from collections import Counter
 from contextlib import closing
@@ -163,7 +164,8 @@ MIGRATIONS = {
                  "cleanup_done": "INTEGER NOT NULL DEFAULT 0", "review_scope_hash": "TEXT NOT NULL DEFAULT ''"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''"},
-    # The planner's tier for the bead: 'local-small', or '' for the thread's own agent.
+    # The planner's tier for the bead. Unused since the local-small tier was retired: older
+    # rows may say 'local-small', and every bead runs on the thread's own agent.
     "beads": {"tier": "TEXT NOT NULL DEFAULT ''"},
     # When the piece last changed state (its creation until then); '' for pieces from before the column.
     "pieces": {"state_changed_at": "TEXT NOT NULL DEFAULT ''", "epic_id": "TEXT NOT NULL DEFAULT ''",
@@ -193,6 +195,29 @@ class JobLimit(Exception):
         self.open_jobs, self.limit = open_jobs, limit
 
 
+# How often Store.wait looks again with no write seen: a write from another
+# process (another Store on the same file) wakes nobody here.
+WAIT_RECHECK_SECONDS = 5
+
+
+class _Connection(sqlite3.Connection):
+    """Calls on_write when a `with db:` block that changed a thread ends, after
+    its commit, so a waiter that wakes reads the change instead of the state
+    before it. Store._bump marks the change: every thread write bumps the
+    version, and writes that touch no thread (callbacks, attempts) wake nobody."""
+
+    on_write = None
+    bumped = False
+
+    def __exit__(self, *exc):
+        try:
+            return super().__exit__(*exc)
+        finally:
+            if self.bumped and self.on_write is not None:
+                self.on_write()
+            self.bumped = False
+
+
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -204,6 +229,7 @@ class Store:
 
     def __init__(self, path: Path):
         self.path = Path(path)
+        self.writes, self.written = 0, threading.Condition()  # Store.wait sleeps on these
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path.parent.chmod(0o700)
         if not self.path.exists():
@@ -253,12 +279,39 @@ class Store:
         return "/".join(parts[-4:-2])
 
     def _connect(self):
-        db = sqlite3.connect(self.path, timeout=30)
+        db = sqlite3.connect(self.path, timeout=30, factory=_Connection)
+        db.on_write = self._wrote
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA journal_mode=WAL")
         return db
 
+    def _wrote(self):
+        with self.written:
+            self.writes += 1
+            self.written.notify_all()
+
+    def wait(self, check, timeout, recheck=WAIT_RECHECK_SECONDS):
+        """check()'s first truthy result, calling it now and after each write
+        transaction until *timeout* seconds pass; then its last result.
+
+        The caller's thread sleeps between writes (an HTTP request's, never the
+        engine's). The write count is read before each check, so a write that
+        lands during one is never slept through.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            with self.written:
+                seen = self.writes
+            result = check()
+            left = deadline - time.monotonic()
+            if result or left <= 0:
+                return result
+            with self.written:
+                if self.writes == seen:
+                    self.written.wait(min(left, recheck))
+
     def _bump(self, db) -> int:
+        db.bumped = True  # a thread changed: wake Store.wait once this commits
         db.execute("UPDATE meta SET v = v + 1 WHERE k = 'version'")
         return db.execute("SELECT v FROM meta WHERE k = 'version'").fetchone()[0]
 
@@ -311,6 +364,15 @@ class Store:
             if open_jobs >= max_open:
                 raise JobLimit(open_jobs, max_open)
         return None
+
+    def client_jobs(self, api_client, *, done=None, limit=20):
+        """The client's direct and team jobs, newest first; *done* True or False
+        keeps only those that are (or are not) in JOB_DONE."""
+        marks = ",".join("?" for _ in JOB_DONE)
+        where = "" if done is None else f" AND state {'' if done else 'NOT '}IN ({marks})"
+        return self._rows(f"SELECT * FROM threads WHERE kind IN ('direct', 'team') AND api_client = ?{where}"
+                          f" ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                          (api_client, *(() if done is None else sorted(JOB_DONE)), limit))
 
     def job_for(self, api_client, client_ref):
         rows = self._rows("SELECT * FROM threads WHERE api_client = ? AND client_ref = ?",
@@ -392,6 +454,7 @@ class Store:
             if before["callback_url"] and state in CALLBACK_EVENTS and before["state"] != state:
                 row = dict(db.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone())
                 row["prs"] = self._pulls(db, thread_id)
+                row["branch"] = self._job_branch(db, thread_id)
                 at = time.time()
                 db.execute("INSERT INTO callbacks (event_id, thread_id, client, url, event, snapshot,"
                            " next_at, first_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -419,6 +482,22 @@ class Store:
     def _pulls(db, thread_id):
         return [dict(r) for r in db.execute("SELECT series, pr_number, pr_url, state FROM pulls"
                                             " WHERE thread_id = ? ORDER BY series, pr_number, repo", (thread_id,))]
+
+    @staticmethod
+    def _job_branch(db, thread_id):
+        """The branch a direct thread's current series pushes to, from its latest
+        attempt in that series; "" before one launches. A team job has none of its
+        own: each piece has a branch (Store.pieces)."""
+        row = db.execute("SELECT a.branch FROM attempts a JOIN threads t ON t.id = a.thread_id"
+                         " WHERE a.thread_id = ? AND t.kind = 'direct' AND a.series = t.followups"
+                         " ORDER BY a.id DESC LIMIT 1", (thread_id,)).fetchone()
+        return row["branch"] if row else ""
+
+    def job_details(self, rows):
+        """*rows* (threads) with the "prs" and "branch" jobs.view reads, over one connection for all of them."""
+        with closing(self._connect()) as db:
+            return [{**row, "prs": self._pulls(db, row["id"]), "branch": self._job_branch(db, row["id"])}
+                    for row in rows]
 
     def pulls(self, thread_id):
         """Every pull request the thread has opened, oldest series first."""
@@ -912,12 +991,6 @@ class Store:
         """How many attempts the thread has made at *bead_seq*, in any series."""
         return self._rows("SELECT COUNT(*) AS n FROM attempts WHERE thread_id = ? AND bead_seq = ?",
                           (thread_id, bead_seq))[0]["n"]
-
-    def bead_providers(self, thread_id, series, bead_seq):
-        """The providers the thread's attempts at bead *bead_seq* of *series* ran on."""
-        return {r["provider"] for r in self._rows(
-            "SELECT DISTINCT provider FROM attempts WHERE thread_id = ? AND series = ? AND bead_seq = ?",
-            (thread_id, series, bead_seq))}
 
     def attempt(self, attempt_id):
         rows = self._rows("SELECT * FROM attempts WHERE id = ?", (attempt_id,))

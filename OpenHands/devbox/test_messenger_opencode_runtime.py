@@ -466,13 +466,13 @@ class RuntimeModelTests(unittest.TestCase):
         self.runtime = OpenCodeRuntime(self.store, model="default-model", base_url="http://127.0.0.1:1/v1")
         self.addCleanup(self.runtime.close)
 
-    def test_without_env_the_runtime_uses_the_new_local_server_and_qwen(self):
+    def test_without_env_the_runtime_uses_the_new_local_server_and_ornith(self):
         with patch.dict(os.environ):
             os.environ.pop("FLEET_OPENCODE_MODEL", None)
             os.environ.pop("FLEET_OPENCODE_BASE_URL", None)
             runtime = OpenCodeRuntime(self.store)
         self.addCleanup(runtime.close)
-        self.assertEqual((runtime.model, runtime.base_url), ("qwen3.6-35b-a3b", "http://192.168.1.174:8080/v1"))
+        self.assertEqual((runtime.model, runtime.base_url), ("ornith-1.5-q4", "http://192.168.1.174:8080/v1"))
 
     def test_launch_uses_the_given_model_and_endpoint(self):
         worker = MagicMock(container="c", endpoint="http://e", password="pw")

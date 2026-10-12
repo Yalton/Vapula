@@ -13,9 +13,11 @@ import tomllib
 
 CONFIG_PATH = ".fleet.json"
 
-# Every ticket tier, cheapest first. local-small is opt-in (a tier:local-small
-# label or a project "tier"); unlabelled tickets start at "tier".
-TIERS = ("local-small", "local", "frontier")
+# Every ticket tier, cheapest first; unlabelled tickets start at "tier".
+TIERS = ("local", "frontier")
+# The retired Nemotron tier. A .fleet.json "tier" or "ladder" that still names
+# it is read as local, with a note, rather than discarded for the defaults.
+RETIRED_TIER = "local-small"
 
 DEFAULTS = {
     "integration_branch": "integration",
@@ -143,6 +145,13 @@ def config(repo, fetch):
     else:
         merged["verify_repos"] = list(dict.fromkeys(repos))
     allowed_tiers = set(TIERS)
+    if merged["tier"] == RETIRED_TIER:
+        print(f"{repo}: {CONFIG_PATH} tier {RETIRED_TIER} is retired; using local")
+        merged["tier"] = "local"
+    if isinstance(merged["ladder"], list) and RETIRED_TIER in merged["ladder"]:
+        print(f"{repo}: {CONFIG_PATH} ladder tier {RETIRED_TIER} is retired; using local")
+        merged["ladder"] = list(dict.fromkeys("local" if tier == RETIRED_TIER else tier
+                                              for tier in merged["ladder"]))
     if not isinstance(merged["tier"], str) or merged["tier"] not in allowed_tiers:
         merged["tier"] = DEFAULTS["tier"]
     if (not isinstance(merged["ladder"], list)

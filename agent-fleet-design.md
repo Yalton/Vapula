@@ -1,6 +1,7 @@
 # Agent fleet design — many repos, many agents, no double work
 
-Status: built. The local-small, local, codex and claude tiers all run on devhost. This began
+Status: built. The local, codex and claude tiers all run on devhost (the opt-in
+`local-small` Nemotron tier was retired on 2026-10-12). This began
 as a design written around OpenHands Agent Canvas; Canvas was retired on
 2026-10-04 (PRs #8, #9 and #19), and the sections below say where the design
 changed. The running deployment is in `devhost-agents-runbook.md`.
@@ -163,29 +164,33 @@ worth paying for.
 
 ## Backends
 
-A bead carries a tier label: `tier:local-small`, `tier:local` or
-`tier:frontier`. Frontier resolves at launch to whichever subscription has more
-room (`fleet/usage.py`). `local-small` is opt-in. A ticket gets it only when
-the owner labels it `tier:local-small`, when its repository's `.fleet.json`
-says `"tier": "local-small"`, or when a worker files a trivial, single-file
-discovery with `"tier": "local-small"` (discoveries default to `frontier`).
-Messenger's planner sets no tier. Unlabelled tickets start at the repository's
-`.fleet.json` tier, which defaults to `local`. If no active agent takes
-`local-small` tickets, a `local-small` discovery is filed as `local`, since
-nothing would claim it and escalation needs failed attempts.
+A bead carries a tier label: `tier:local` or `tier:frontier`. Frontier
+resolves at launch to whichever subscription has more room (`fleet/usage.py`).
+Workers file discoveries as `local` or `frontier` (the default). Messenger's
+planner sets no tier. Unlabelled tickets start at the repository's
+`.fleet.json` tier, which defaults to `local`.
+
+The `local-small` tier (Nemotron on mlbox through Headroom, ticket agent Pip)
+was retired on 2026-10-12. Anything still naming it runs on `local`: an issue
+labelled `tier:local-small` gets a `tier:local` bead (the Gitea label is left
+alone but no longer created), a bead or discovery carrying it runs on `local`,
+a `.fleet.json` `tier` or `ladder` entry reads as `local`, and a settings file
+loses its `local_small_endpoint` and its local-small agents with a warning
+(`upgrade()` in `fleet/settings.py`).
 A tier label added after the scanner first synced the ticket is adopted only
 while the bead has no `attempts_*` counters; after any attempt escalation owns
 the tier and the label is ignored.
 With two tier labels on one issue, the first one Gitea lists wins, and removing
 a tier label does not revert the bead.
 
-- **local-small**: OpenCode in a detached worker container, pointed at the
-  Headroom proxy on devhost (`fleet.local_small_endpoint`) and Nemotron on mlbox.
-  Pip, its own ticket agent, runs it. This is for the simplest tasks. Zero cost
-  per token.
-- **local**: the same OpenCode runtime pointed at the llama.cpp server
-  (`fleet.local_endpoint`, `http://192.168.1.174:8080/v1`, `qwen3.6-35b-a3b`).
-  It takes everything else that is not worth paying for. Zero cost per token.
+- **local**: OpenCode in a detached worker container, pointed at the llama.cpp
+  server on llmhost (`fleet.local_endpoint`, `http://192.168.1.174:8080/v1`).
+  It takes everything that is not worth paying for. Zero cost per token. The
+  default local model is `ornith-1.5-q4` (35B-A3B, 12 slots of 128K context
+  each). The server also serves `qwen3.8-27b-q4` (slower, kept for computer
+  use) and `openjev-q4`, and answers HTTP 400 for any other model id. Sending
+  `chat_template_kwargs: {"enable_thinking": false}` in a chat request turns
+  thinking off for fast turns; the fleet does not send it yet.
 - **codex**: the same OpenCode runtime, reaching the ChatGPT subscription
   through the credential broker.
 - **claude**: the Claude Code CLI run headless (`claude -p`) in the worker
@@ -197,16 +202,15 @@ ladder failures climb:
 
 ```json
 {
-  "tier": "local-small",
-  "ladder": ["local-small", "local", "frontier"]
+  "tier": "local",
+  "ladder": ["local", "frontier"]
 }
 ```
 
-The default is `"tier": "local"` with that three-step ladder. A two-step
-`["local", "frontier"]` ladder written before `local-small` existed still
-validates; a `tier:local-small` ticket in such a project escalates to `local`.
+That is also the default. A ladder that still lists `local-small` reads it as
+`local`, so `["local-small", "local", "frontier"]` becomes `["local", "frontier"]`.
 
-All four use one image, `fleet-worker:latest`, built from
+All three use one image, `fleet-worker:latest`, built from
 `OpenHands/devhost/worker-image/Dockerfile` (`python:3.13-slim-trixie`, Node 22,
 `opencode-ai`, `@anthropic-ai/claude-code`).
 
@@ -245,6 +249,13 @@ which a self-hosted instance is not part of.
 Polling costs latency measured in minutes, which for issue triage is nothing.
 (This investigation was of the OpenHands Automation Server, retired with
 Canvas.)
+
+Agents on other machines skip the issue and the timer altogether. Messenger's
+job API (`OpenHands/devhost/docs/job-api.md`) takes a job straight away under a
+per-client token, and the same API is an MCP server at `POST /mcp` on port
+8800, so a Claude Code session can submit a job, wait for it, and read back
+the branch, PR URL and merge state. Neither path claims issues, so they cannot
+collide with the scanner.
 
 ## Where the scanner runs
 
@@ -302,8 +313,11 @@ What survives is escalation across **cost tiers**, which was always the valuable
 half:
 
 ```
-Nemotron (local-small, opt-in)  --fails twice-->  qwen3.6 (local)  --fails twice-->  Claude / Codex (frontier)
+ornith-1.5 (local)  --fails twice-->  Claude / Codex (frontier)
 ```
+
+Nemotron, the pick measured above, ran below `local` as the opt-in
+`local-small` rung until it was retired on 2026-10-12.
 
 A 30B model quantised to 4 bits will not solve everything, and when it fails the
 next attempt should be made by a stronger model rather than by the same one

@@ -2,7 +2,9 @@
 
 Fleet Messenger takes coding jobs from other services over HTTP and reports back when they finish. A job is an ordinary direct thread. It shows in the Messenger UI under its contact, marked "via <client>", and the owner can steer or retry it like any other thread.
 
-Code: `messenger/server.py` (routes), `messenger/jobs.py` (the job body), `messenger/callbacks.py` (signed delivery), `messenger/apitoken.py` (tokens). Tests: `test_messenger_jobapi.py`, `test_messenger_callbacks.py`.
+The same API is also an MCP server at `POST /mcp`, so a Claude Code session on another machine can submit and follow jobs as tools. See [MCP server](#mcp-server).
+
+Code: `messenger/server.py` (routes), `messenger/mcp.py` (the MCP endpoint), `messenger/jobs.py` (the job body), `messenger/callbacks.py` (signed delivery), `messenger/apitoken.py` (tokens). Tests: `test_messenger_jobapi.py`, `test_messenger_mcp.py`, `test_messenger_callbacks.py`.
 
 ## Clients and tokens
 
@@ -36,7 +38,8 @@ Each client is an entry in `~/.config/agent-fleet/messenger.json` under `api_cli
 | `may_create_repo` | Whether `new_repo: true` is allowed. Default false. |
 | `callback_hosts` | Required for callbacks. A callback URL's host must be one of these: either a bare `host` (any port) or `host:port`. When empty, the client cannot use `callback_url`; this allowlist is the SSRF control. |
 | `max_open_jobs` | Optional positive integer, default 10. How many of the client's jobs may be not done (any state but `merged`, `stalled` or `failed`) at once. A POST past the cap gets 429. This bounds what a leaked or looping token can queue. |
-| `public_url` | Top-level and optional. The Messenger address used to build each job's `url`. Without it, `url` is a relative path. |
+| `public_url` | Top-level and optional. The Messenger address used to build each job's `url`. Without it, `url` is a relative path. Its origin is also the one browser origin `/mcp` accepts by default. |
+| `mcp_origins` | Top-level and optional. Further browser origins (`scheme://host[:port]`) that `/mcp` accepts, such as `http://localhost:6274` for the MCP Inspector. Requests without an `Origin` header, which is what Claude Code sends, always pass. |
 
 Mint, rotate and revoke tokens with the CLI. Run it on the controller host from the controller directory:
 
@@ -62,7 +65,7 @@ The CLI prints the token once, and also the callback secret when it mints one, w
 
 Send `Authorization: Bearer <token>` on every request.
 
-- The bearer token works only on `/api/v1/` routes. The browser routes (`/api/contacts`, `/api/threads/...`) ignore it and still require the owner's session cookie. `/api/v1/` in turn ignores the cookie.
+- The bearer token works only on `/api/v1/` routes and `/mcp`. The browser routes (`/api/contacts`, `/api/threads/...`) ignore it and still require the owner's session cookie. `/api/v1/` in turn ignores the cookie.
 - Bearer requests skip the browser cross-site checks, because a browser never sends a bearer token on its own. POST bodies must still be `Content-Type: application/json`.
 - Each token is compared in constant time against every client. Neither the token nor its hash is ever logged.
 - A client sees and steers only its own jobs. Any other thread id, including the owner's threads, reads as 404.
@@ -132,10 +135,13 @@ curl -sS http://devhost:8800/api/v1/jobs/d-3f2a9c1b7e04 -H "Authorization: Beare
   "repo_url": "https://gitea.example/yalt/agent-integration-lab",
   "pr_number": 12,
   "pr_url": "https://gitea.example/yalt/agent-integration-lab/pulls/12",
+  "pr_state": "open",
   "prs": [
     {"series": 0, "pr_number": 11, "pr_url": "https://gitea.example/yalt/agent-integration-lab/pulls/11", "state": "merged"},
     {"series": 1, "pr_number": 12, "pr_url": "https://gitea.example/yalt/agent-integration-lab/pulls/12", "state": "open"}
   ],
+  "branch": "direct/d-3f2a9c1b7e04-2",
+  "summary": null,
   "client_ref": "ancilla-task-42",
   "created_at": "2026-10-04T10:00:00+00:00",
   "updated_at": "2026-10-04T10:21:13+00:00",
@@ -155,8 +161,15 @@ Each run of a job is a series: the first is series 0, and every follow-up messag
   - `merged`: merged into the integration branch.
   - `closed`: closed unmerged, either on Gitea or because a retry replaced it with a new series. Messenger closes the replaced PR on Gitea on a best-effort basis.
 - A job on a repository it created itself pushes straight to main and opens no pull requests, so its `prs` stays empty.
+- `pr_state` is the current PR's `state` from `prs` (`open`, `merged` or `closed`), or null when `pr_number` is.
+- `branch` is the branch the current series pushes to, taken from its latest attempt: `direct/<id>` for series 0, `direct/<id>-<n+1>` for series n, or `main` for a created repository. It is null before the series' first launch and for team jobs, whose pieces each have a branch.
+- `summary` is a team job's closing summary, else null.
 
 Jobs from before PR history was kept list only the PR they had at upgrade time.
+
+### GET /api/v1/jobs
+
+Lists this client's own jobs, newest first, as `{"jobs": [<job body>, ...]}`. `?done=true` keeps only jobs that are done, `?done=false` only those that are not, and `?limit=` caps the count (1-100, default 20).
 
 ### POST /api/v1/jobs/{id}/messages
 
@@ -192,6 +205,68 @@ Stops a job owned by this client. A team job first records a durable `stopping` 
 | `failed` | true | `failed` | Cannot run at all, for example because the contact no longer takes direct tasks or the repository was deleted |
 
 Direct jobs and team jobs can enter `stopped` after Stop. Team jobs may temporarily show `stopping` while cleanup is retried; neither state accepts further work.
+
+## MCP server
+
+`POST /mcp` on Messenger's own port (8800) speaks the [Model Context Protocol](https://modelcontextprotocol.io/specification/2025-11-25) over the Streamable HTTP transport. There is no new service or port.
+
+- **Transport.** Stateless and JSON only. Each POST carries one JSON-RPC 2.0 message and gets one `application/json` reply, or `202 Accepted` with no body for a notification. There are no sessions (`Mcp-Session-Id`) and no SSE stream, so `GET` and `DELETE` get 405. Batches are refused, as the spec has dropped them. Supported protocol versions are `2025-11-25`, `2025-06-18` and `2025-03-26`. `initialize` echoes the client's version when it is one of these, and otherwise answers with the newest. A request whose `MCP-Protocol-Version` header names another version gets 400.
+- **Auth.** The same bearer token and scopes as `/api/v1/`. A missing or wrong token gets 401 with `WWW-Authenticate: Bearer`, before the body is read as JSON-RPC.
+- **Origin.** A request with an `Origin` header must come from `public_url`'s origin or one of `mcp_origins`. Anything else gets 403, which blocks DNS rebinding from a browser. A request without the header passes; Claude Code sends none.
+- **Errors.** A refusal by the job API (scope, validation, `max_open_jobs`, a job that is not yours) is a tool result with `isError: true` whose text is the route's error and HTTP status, for example `this client may not work in other/repo (HTTP 403)`. An unknown tool or method is a JSON-RPC error.
+
+Every tool calls the same code as the matching route, so its checks and results are the route's own. A successful result carries the data as `structuredContent` and as JSON text, and a job-shaped result starts with a one-line summary.
+
+| Tool | Route | Arguments | Returns |
+| --- | --- | --- | --- |
+| `submit_job` | POST /api/v1/jobs | `task`; `repo` or `new_repo: true`; `contact`, or `tier` (`local`, `frontier`, or an agent id), which picks the first of the token's `contacts` that takes direct tasks; optional `title`, `client_ref`, `callback_url` | `{"created": bool, "job": <job body>}`. `created` is false when `client_ref` named an existing job. |
+| `job_status` | GET /api/v1/jobs/{id} | `job_id` | The job body: `state`, `done`, `reason`, `summary`, `url` (the thread link), `branch`, `pr_url`, `pr_state`, `prs` |
+| `wait_for_job` | GET /api/v1/jobs/{id} | `job_id`, `timeout_seconds` (default 60, at most 300) | The job body plus `timed_out` |
+| `send_message` | POST /api/v1/jobs/{id}/messages | `job_id`, `text` | `{"job_id", "result": "delivered" or "queued"}` |
+| `stop_job` | POST /api/v1/jobs/{id}/stop | `job_id` | The job body |
+| `list_my_jobs` | GET /api/v1/jobs | optional `done`, `limit` | `{"jobs": [...]}`, this token's jobs only |
+
+A `title` becomes the first line of the instruction, and the engine titles the PR with that line.
+
+`wait_for_job` is a long poll. It returns as soon as the job is done (`merged`, `failed`, `stopped`) or needs input (`stalled`, or `needs-you` for a team job), or when the timeout passes. Either way it returns the current status, so call it again to keep waiting. The request's own server thread sleeps until the store commits a write that changes some thread, then checks the job again. It also rechecks every 5 seconds. The engine thread is never involved. Each client may have 4 waits running at once.
+
+### Client setup
+
+1. On devhost, mint a token for the client (see [Clients and tokens](#clients-and-tokens)) and restart Messenger:
+
+   ```bash
+   cd ~/agent-fleet/controller
+   python3 -m messenger.apitoken ancilla --contact local --contact claude --repo 'yalt/*'
+   systemctl --user restart fleet-messenger.service
+   ```
+
+   The last line printed is the token. Store it on the client machine, for example in `~/.config/vapula/token` with mode 0600, and export it as `VAPULA_TOKEN` in the shell that starts Claude Code.
+
+2. Add the server to the client's `.mcp.json` (project scope), or run `claude mcp add --transport http vapula http://192.168.1.154:8800/mcp --header "Authorization: Bearer $VAPULA_TOKEN"`:
+
+   ```json
+   {
+     "mcpServers": {
+       "vapula": {
+         "type": "http",
+         "url": "http://192.168.1.154:8800/mcp",
+         "headers": {"Authorization": "Bearer ${VAPULA_TOKEN}"}
+       }
+     }
+   }
+   ```
+
+   Claude Code expands `${VAPULA_TOKEN}` from its environment, so the token stays out of the file. Inside the session, `/mcp` should list `vapula` as connected with six tools.
+
+3. Check the endpoint by hand:
+
+   ```bash
+   curl -sS http://192.168.1.154:8800/mcp -H "Authorization: Bearer $VAPULA_TOKEN" \
+     -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+   ```
+
+The token travels in clear text over plain HTTP on the LAN, as it does for `/api/v1/`.
 
 ## Callbacks
 
@@ -257,4 +332,4 @@ To watch deliveries on the controller: `sqlite3 ~/.local/state/fleet-messenger/m
 1. Deploy as usual. On first start, the store adds the new thread columns and the `callbacks` and `pulls` tables, and copies each thread's current PR into `pulls`. No manual migration is needed.
 2. Optionally set `public_url` in `messenger.json` so job links are absolute.
 3. Mint a client with `python3 -m messenger.apitoken` (see above) and hand its token and callback secret to the client's operator.
-4. Restart `fleet-messenger.service` after editing `messenger.json`. Agents, models, the direct worker limit, the usage threshold and the two local endpoints (`local_endpoint` for the llama.cpp server, `local_small_endpoint` for Nemotron through Headroom) live in `fleet-settings.json` and change from the Settings page without a restart. `contacts` and `max_direct_workers` in `messenger.json` are read only once, to write the first `fleet-settings.json`, and are ignored after that. A settings file written before the second local engine is upgraded once when Messenger starts: its old endpoint becomes `local_small_endpoint`, agents on `nemotron-lightning:128k` move to `qwen3.6-35b-a3b`, and Pip (the `local-small` ticket agent) is added. Tickets run on `local-small` only when labelled `tier:local-small`.
+4. Restart `fleet-messenger.service` after editing `messenger.json`. Agents, models, the direct worker limit, the usage threshold and the local endpoint (`local_endpoint`, the llama.cpp server) live in `fleet-settings.json` and change from the Settings page without a restart. `contacts` and `max_direct_workers` in `messenger.json` are read only once, to write the first `fleet-settings.json`, and are ignored after that. A settings file written before the second local engine is upgraded once when Messenger starts: its old endpoint is replaced by the default `local_endpoint` and agents on `nemotron-lightning:128k` move to `ornith-1.5-q4`, the default local model; a local agent on `nemotron-lightning:128k` in a newer file moves too. The `local-small` tier is retired: a settings file that still has `local_small_endpoint` or a `local-small` agent (Pip) is upgraded once with both removed and a warning, and `tier:local-small` tickets run on `local`.

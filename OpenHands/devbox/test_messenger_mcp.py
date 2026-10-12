@@ -1,0 +1,426 @@
+"""The MCP endpoint (/mcp): transport, auth, Origin, and each tool against a test Messenger."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fleet import broker_client
+from messenger import config, mcp, server
+from messenger.config import Config, Contact
+from messenger.store import Store
+from test_messenger_jobapi import OTHER_TOKEN, TOKEN, client
+
+
+class McpTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        no_broker = patch.object(broker_client, "SOCKET", Path(self.dir.name) / "no-broker.sock")
+        no_broker.start()
+        self.addCleanup(no_broker.stop)
+        self.store = Store(Path(self.dir.name) / "m.db")
+        self.cfg = Config((Contact("local", "Local", "local", None, ("tickets", "direct")),
+                           Contact("claude", "Claude", "frontier", "claude", ("direct",)),
+                           Contact("frontier", "Frontier", "frontier", None, ("tickets",))),
+                          (), config.hash_password("pw"), 2,
+                          api_clients=(client(contacts=("local", "claude", "frontier"),
+                                              callback_hosts=("ancilla.lan",)),
+                                       client("other", OTHER_TOKEN, contacts=("local",))),
+                          public_url="http://devhost:8800", mcp_origins=("http://localhost:6274",))
+        self.engine = MagicMock()
+        self.engine.post_message.return_value = "delivered"
+        self.wake = threading.Event()
+        self.app = server.App(self.cfg, self.store, self.engine, wake=self.wake, ui_dir=None,
+                              gitea_url="https://repo.example/")
+        self.ids = iter(range(1, 10_000))
+
+    def post(self, message, token=TOKEN, headers=None, method="POST"):
+        h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+             **(headers or {})}
+        if token is not None:
+            h["Authorization"] = f"Bearer {token}"
+        raw = message if isinstance(message, bytes) else json.dumps(message).encode()
+        status, out_headers, payload = self.app.handle(method, "/mcp", h, raw)
+        return status, json.loads(payload) if payload else None, out_headers
+
+    def rpc(self, method, params=None, **kwargs):
+        message = {"jsonrpc": "2.0", "id": next(self.ids), "method": method}
+        if params is not None:
+            message["params"] = params
+        status, body, _ = self.post(message, **kwargs)
+        self.assertEqual(status, 200)
+        self.assertEqual((body["jsonrpc"], body["id"]), ("2.0", message["id"]))
+        return body
+
+    def tool(self, name, token=TOKEN, **arguments):
+        result = self.rpc("tools/call", {"name": name, "arguments": arguments}, token=token)["result"]
+        if not result["isError"]:  # structured content is mirrored as JSON text
+            self.assertEqual(json.loads(result["content"][-1]["text"]), result["structuredContent"])
+        return result
+
+    def submit(self, token=TOKEN, **arguments):
+        result = self.tool("submit_job", token=token, **{"contact": "local", "repo": "yalt/lab",
+                                                          "task": "add a test", **arguments})
+        self.assertFalse(result["isError"], result)
+        return result["structuredContent"]
+
+    def refused(self, name, token=TOKEN, **arguments):
+        result = self.tool(name, token=token, **arguments)
+        self.assertTrue(result["isError"], result)
+        self.assertNotIn("structuredContent", result)
+        return result["content"][0]["text"]
+
+    # -- transport
+    def test_initialize_negotiates_the_protocol_version(self):
+        result = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                         "clientInfo": {"name": "claude-code", "version": "2"}})["result"]
+        self.assertEqual(result["protocolVersion"], "2025-06-18")
+        self.assertEqual(result["capabilities"], {"tools": {"listChanged": False}})
+        self.assertEqual(result["serverInfo"]["name"], "vapula-jobs")
+        self.assertIn("submit_job", result["instructions"])
+        unknown = self.rpc("initialize", {"protocolVersion": "1999-01-01", "capabilities": {}})["result"]
+        self.assertEqual(unknown["protocolVersion"], mcp.PROTOCOL_VERSIONS[0])
+
+    def test_notifications_and_responses_get_202_and_ping_answers(self):
+        for message in ({"jsonrpc": "2.0", "method": "notifications/initialized"},
+                        {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}},
+                        {"jsonrpc": "2.0", "id": 7, "result": {}}):
+            status, body, _ = self.post(message)
+            self.assertEqual((status, body), (202, None))
+        self.assertEqual(self.rpc("ping")["result"], {})
+
+    def test_tools_list_describes_every_tool_with_an_object_schema(self):
+        tools = self.rpc("tools/list")["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["submit_job", "job_status", "wait_for_job", "send_message",
+                                                      "stop_job", "list_my_jobs"])
+        for tool in tools:
+            self.assertEqual(tool["inputSchema"]["type"], "object")
+            self.assertTrue(tool["description"])
+            self.assertTrue(set(tool["inputSchema"].get("required", [])) <= set(tool["inputSchema"]["properties"]))
+
+    def test_protocol_errors(self):
+        self.assertEqual(self.rpc("resources/list")["error"]["code"], mcp.METHOD_NOT_FOUND)
+        self.assertEqual(self.rpc("tools/call", {"name": "rm_rf"})["error"]["code"], mcp.INVALID_PARAMS)
+        self.assertEqual(self.rpc("tools/call", {"name": "job_status", "arguments": []})["error"]["code"],
+                         mcp.INVALID_PARAMS)
+        status, body, _ = self.post(b"{not json")
+        self.assertEqual((status, body["error"]["code"], body["id"]), (400, mcp.PARSE_ERROR, None))
+        for bad in ([{"jsonrpc": "2.0", "id": 1, "method": "ping"}], {"id": 1, "method": "ping"},
+                    {"jsonrpc": "2.0", "id": None, "method": "ping"}, {"jsonrpc": "2.0", "id": True, "method": "ping"}):
+            with self.subTest(bad=bad):
+                status, body, _ = self.post(bad)
+                self.assertEqual((status, body["error"]["code"]), (400, mcp.INVALID_REQUEST))
+        status, _, _ = self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers={"Content-Type": "text/plain"})
+        self.assertEqual(status, 415)
+        status, _, _ = self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers={"Accept": "text/html"})
+        self.assertEqual(status, 406)
+        status, _, _ = self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                                 headers={"MCP-Protocol-Version": "2024-01-01"})
+        self.assertEqual(status, 400)
+        self.rpc("ping", headers={"MCP-Protocol-Version": "2025-06-18"})
+
+    def test_a_tool_name_that_is_not_a_string_is_invalid_params(self):
+        for name in (["job_status"], {"a": 1}, 5, None):
+            with self.subTest(name=name):
+                self.assertEqual(self.rpc("tools/call", {"name": name})["error"]["code"], mcp.INVALID_PARAMS)
+
+    def test_a_failing_tool_is_a_json_rpc_internal_error(self):
+        with patch.object(mcp.Server, "_job_status", side_effect=RuntimeError("boom")), \
+                patch("sys.stderr"):
+            error = self.rpc("tools/call", {"name": "job_status", "arguments": {"job_id": "d-1"}})["error"]
+        self.assertEqual(error, {"code": mcp.INTERNAL_ERROR, "message": "internal error"})
+
+    def test_get_and_delete_get_405(self):
+        for method in ("GET", "DELETE"):
+            status, _, headers = self.post(b"", method=method)
+            self.assertEqual((status, headers["Allow"]), (405, "POST"))
+
+    # -- auth and Origin
+    def test_a_valid_bearer_token_is_required(self):
+        for token in (None, "", "vap_wrong", TOKEN.upper()):
+            with self.subTest(token=token):
+                status, body, headers = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, token=token)
+                self.assertEqual(status, 401)
+                self.assertIn("Bearer", headers["WWW-Authenticate"])
+        status, _, _ = self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, token=None,
+                                 headers={"Authorization": f"Basic {TOKEN}"})
+        self.assertEqual(status, 401)
+        login = self.app.handle("POST", "/login", {"Content-Type": "application/json"},
+                                json.dumps({"password": "pw"}).encode())
+        cookie = login[1]["Set-Cookie"].split(";")[0]
+        status, _, _ = self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, token=None, headers={"Cookie": cookie})
+        self.assertEqual(status, 401)  # the owner's session is not a client
+
+    def test_origin_must_be_absent_or_allowed(self):
+        for origin in ("http://evil.example", "http://devhost:8800.evil.example", "null", "http://localhost:6275"):
+            with self.subTest(origin=origin):
+                status, _, _ = self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers={"Origin": origin})
+                self.assertEqual(status, 403)
+        status, _, _ = self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, token=None,
+                                 headers={"Origin": "http://evil.example"})
+        self.assertEqual(status, 403)  # refused before the token is even looked at
+        for origin in ("http://devhost:8800", "http://devhost:8800", "http://localhost:6274"):
+            with self.subTest(origin=origin):
+                self.rpc("ping", headers={"Origin": origin})
+
+    def test_an_empty_or_opaque_origin_never_passes(self):
+        for cfg in (self.cfg, Config(self.cfg.contacts, (), "x:y", 2, api_clients=self.cfg.api_clients),
+                    Config(self.cfg.contacts, (), "x:y", 2, api_clients=self.cfg.api_clients, public_url="nonsense")):
+            self.app.cfg = cfg
+            for origin in ("", "null", " ", "http://"):
+                with self.subTest(public_url=cfg.public_url, origin=origin):
+                    status, _, _ = self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers={"Origin": origin})
+                    self.assertEqual(status, 403)
+        self.app.cfg = self.cfg
+        self.rpc("ping")  # no Origin at all still passes
+
+    def test_mcp_origins_config(self):
+        path = Path(self.dir.name) / "messenger.json"
+        base = {"contacts": [{"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["direct"]}],
+                "password_scrypt": config.hash_password("pw")}
+        path.write_text(json.dumps({**base, "mcp_origins": ["http://LocalHost:6274/"]}))
+        self.assertEqual(config.load(path).mcp_origins, ("http://localhost:6274",))
+        for bad in (["localhost:6274"], ["http://x/path"], ["ftp://x"], "http://x", [1]):
+            with self.subTest(bad=bad):
+                path.write_text(json.dumps({**base, "mcp_origins": bad}))
+                with self.assertRaises(config.ConfigError):
+                    config.load(path)
+
+    # -- tools
+    def test_submit_job_creates_the_same_thread_as_the_rest_api(self):
+        result = self.tool("submit_job", contact="local", repo="yalt/lab", task="  add a test ",
+                           client_ref="t-1", callback_url="https://ancilla.lan/hook")
+        self.assertFalse(result["isError"])
+        data = result["structuredContent"]
+        self.assertTrue(data["created"])
+        self.assertTrue(self.wake.is_set())
+        row = self.store.thread(data["job"]["id"])
+        self.assertEqual((row["kind"], row["contact"], row["repo"], row["instruction"], row["api_client"],
+                          row["client_ref"], row["callback_url"]),
+                         ("direct", "local", "yalt/lab", "add a test", "ancilla", "t-1", "https://ancilla.lan/hook"))
+        rest = json.loads(self.app.handle("GET", f"/api/v1/jobs/{row['id']}", {"Authorization": f"Bearer {TOKEN}"},
+                                          b"")[2])
+        self.assertEqual(data["job"], rest)
+        self.assertIn(f"Job {row['id']} is queued.", result["content"][0]["text"])
+
+    def test_a_title_becomes_the_first_line(self):
+        job = self.submit(title="Add a version flag", task="Print the version and exit.")["job"]
+        self.assertEqual(self.store.thread(job["id"])["instruction"], "Add a version flag\n\nPrint the version and exit.")
+        for bad in ("", "two\nlines", "x" * 81):
+            self.assertIn("title", self.refused("submit_job", contact="local", repo="yalt/lab", task="x", title=bad))
+
+    def test_a_tier_picks_the_first_direct_contact_in_it(self):
+        job = self.submit(contact=None, tier="frontier")["job"]
+        self.assertEqual(job["contact"], "claude")  # "frontier" itself only works tickets
+        self.assertEqual(self.submit(contact=None, tier="local")["job"]["contact"], "local")
+        self.assertIn("no agent of tier", self.refused("submit_job", tier="frontier", repo="yalt/lab", task="x",
+                                                        token=OTHER_TOKEN))
+        self.assertIn("exactly one", self.refused("submit_job", contact="local", tier="local", repo="yalt/lab",
+                                                  task="x"))
+        self.assertIn("exactly one", self.refused("submit_job", repo="yalt/lab", task="x"))
+
+    def test_client_ref_makes_submit_idempotent(self):
+        first = self.submit(client_ref="ref-1")
+        self.wake.clear()
+        again = self.submit(client_ref="ref-1", task="something else")
+        self.assertEqual((first["created"], again["created"]), (True, False))
+        self.assertEqual(again["job"]["id"], first["job"]["id"])
+        self.assertFalse(self.wake.is_set())
+        other = self.submit(token=OTHER_TOKEN, client_ref="ref-1")
+        self.assertNotEqual(other["job"]["id"], first["job"]["id"])  # refs are per client
+
+    def test_scope_violations_are_tool_errors(self):
+        cases = [({"repo": "elsewhere/lab"}, "may not work in elsewhere/lab (HTTP 403)"),
+                 ({"contact": "nobody"}, "no such contact (HTTP 404)"),
+                 ({"contact": "claude", "token": OTHER_TOKEN}, "no such contact (HTTP 404)"),
+                 ({"repo": None, "new_repo": True}, "may not create repositories (HTTP 403)"),
+                 ({"callback_url": "https://evil.lan/hook"}, "allowed host (HTTP 400)"),
+                 ({"repo": 5}, "exactly one of repo or new_repo"),
+                 ({"task": ""}, "task must be")]
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides):
+                arguments = {"contact": "local", "repo": "yalt/lab", "task": "x", **overrides}
+                token = arguments.pop("token", TOKEN)
+                arguments = {k: v for k, v in arguments.items() if v is not None}
+                self.assertIn(expected, self.refused("submit_job", token=token, **arguments))
+        self.assertEqual(self.store.client_jobs("ancilla") + self.store.client_jobs("other"), [])
+
+    def test_the_open_job_cap_reads_as_a_retryable_error(self):
+        self.app.cfg = Config(self.cfg.contacts, (), "x:y", 2, api_clients=(client(max_open_jobs=1),))
+        self.submit()
+        self.assertIn("retry after 60 s", self.refused("submit_job", contact="local", repo="yalt/lab", task="x"))
+
+    def test_job_status_says_where_the_code_went(self):
+        job = self.submit()["job"]
+        tid = job["id"]
+        self.store.new_attempt(tid, f"direct/{tid}", "/w", "local")
+        self.store.set_state(tid, "awaiting-ci", pr_number=12, pr_url="https://repo.example/yalt/lab/pulls/12")
+        result = self.tool("job_status", job_id=tid)
+        status = result["structuredContent"]
+        self.assertEqual((status["state"], status["branch"], status["pr_url"], status["pr_state"], status["done"]),
+                         ("awaiting-ci", f"direct/{tid}", "https://repo.example/yalt/lab/pulls/12", "open", False))
+        self.assertEqual(status["url"], f"http://devhost:8800/?contact=local&thread={tid}")
+        self.assertIn("PR #12 https://repo.example/yalt/lab/pulls/12 is open. Branch direct/", result["content"][0]["text"])
+        self.assertIn("no such job (HTTP 404)", self.refused("job_status", job_id=tid, token=OTHER_TOKEN))
+        owners = self.store.create_direct("local", "yalt/lab", "the owner's own")
+        self.assertIn("no such job", self.refused("job_status", job_id=owners))
+        self.assertIn("job_id must be a string", self.refused("job_status"))
+
+    def test_wait_for_job_returns_once_the_job_finishes(self):
+        tid = self.submit()["job"]["id"]
+        self.store.new_attempt(tid, f"direct/{tid}", "/w", "local")
+
+        def finish():
+            time.sleep(0.3)
+            self.store.set_state(tid, "awaiting-ci", pr_number=3, pr_url="https://repo.example/yalt/lab/pulls/3")
+            time.sleep(0.2)
+            self.store.set_state(tid, "merged")
+        worker = threading.Thread(target=finish)
+        started = time.monotonic()
+        worker.start()
+        self.addCleanup(worker.join)
+        # The recheck is far away, so only the write's wake-up can end the wait this soon.
+        with patch.object(Store.wait, "__defaults__", (60,)):
+            result = self.tool("wait_for_job", job_id=tid, timeout_seconds=30)["structuredContent"]
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual((result["state"], result["pr_state"], result["branch"], result["timed_out"]),
+                         ("merged", "merged", f"direct/{tid}", False))
+
+    def test_only_a_thread_write_wakes_waiters(self):
+        tid = self.submit()["job"]["id"]
+        attempt = self.store.new_attempt(tid, f"direct/{tid}", "/w", "local")
+        before = self.store.writes
+        self.store.update_attempt(attempt, container="c-1")  # an attempt write, no thread change
+        self.assertEqual(self.store.writes, before)
+        self.store.set_state(tid, "running")
+        self.assertEqual(self.store.writes, before + 1)
+        self.store.update_attempt(attempt, stage="pushed")  # bumps the thread's version
+        self.assertEqual(self.store.writes, before + 2)
+
+    def test_listing_jobs_opens_one_connection_for_their_details(self):
+        for _ in range(5):
+            self.submit()
+        opened = []
+        connect = Store._connect
+        with patch.object(Store, "_connect", lambda store: opened.append(1) or connect(store)):
+            jobs = self.tool("list_my_jobs", limit=100)["structuredContent"]["jobs"]
+        self.assertEqual((len(jobs), len(opened)), (5, 2))  # the list, then every job's PRs and branch
+
+    def test_wait_for_job_returns_when_the_job_needs_input(self):
+        tid = self.submit()["job"]["id"]
+        threading.Timer(0.2, self.store.set_state, (tid, "stalled", "the agent made no changes")).start()
+        result = self.tool("wait_for_job", job_id=tid, timeout_seconds=30)["structuredContent"]
+        self.assertEqual((result["state"], result["reason"], result["timed_out"]),
+                         ("stalled", "the agent made no changes", False))
+
+    def test_wait_for_job_times_out_with_the_current_status(self):
+        tid = self.submit()["job"]["id"]
+        started = time.monotonic()
+        result = self.tool("wait_for_job", job_id=tid, timeout_seconds=1)["structuredContent"]
+        self.assertGreaterEqual(time.monotonic() - started, 1)
+        self.assertEqual((result["state"], result["timed_out"]), ("queued", True))
+        now = self.tool("wait_for_job", job_id=tid, timeout_seconds=0)["structuredContent"]
+        self.assertTrue(now["timed_out"])
+        for bad in (-1, "10", True, float("nan"), float("inf"), float("-inf")):  # json.loads reads NaN, Infinity
+            self.assertIn("timeout_seconds", self.refused("wait_for_job", job_id=tid, timeout_seconds=bad))
+        self.assertIn("no such job", self.refused("wait_for_job", job_id=tid, token=OTHER_TOKEN))
+
+    def test_wait_for_job_caps_the_timeout_and_concurrent_waits(self):
+        tid = self.submit()["job"]["id"]
+        seen = []
+        with patch.object(Store, "wait", lambda store, check, timeout: seen.append(timeout)):
+            self.tool("wait_for_job", job_id=tid, timeout_seconds=10_000)
+            self.tool("wait_for_job", job_id=tid)
+        self.assertEqual(seen, [mcp.WAIT_LIMIT, mcp.WAIT_DEFAULT])
+        self.app.mcp.waits["ancilla"] = mcp.WAITS_PER_CLIENT
+        self.assertIn("waits running", self.refused("wait_for_job", job_id=tid))
+        self.tool("wait_for_job", job_id=self.submit(token=OTHER_TOKEN)["job"]["id"], token=OTHER_TOKEN,
+                  timeout_seconds=0)  # per client
+
+    def test_send_message_steers_only_the_clients_own_job(self):
+        tid = self.submit()["job"]["id"]
+        result = self.tool("send_message", job_id=tid, text="also update the README")["structuredContent"]
+        self.assertEqual(result, {"job_id": tid, "result": "delivered"})
+        self.engine.post_message.assert_called_once_with(tid, "also update the README")
+        self.assertIn("no such job", self.refused("send_message", job_id=tid, text="x", token=OTHER_TOKEN))
+        self.engine.post_message.side_effect = ValueError("message must be 1-8000 characters")
+        self.assertIn("1-8000 characters (HTTP 400)", self.refused("send_message", job_id=tid, text=""))
+        self.assertEqual(self.engine.post_message.call_count, 2)
+
+    def test_stop_job(self):
+        tid = self.submit()["job"]["id"]
+        self.assertIn("no such job", self.refused("stop_job", job_id=tid, token=OTHER_TOKEN))
+        self.engine.stop.assert_not_called()
+        self.engine.stop.side_effect = lambda thread_id: self.store.set_state(thread_id, "stopped", "Stopped")
+        stopped = self.tool("stop_job", job_id=tid)["structuredContent"]
+        self.assertEqual((stopped["state"], stopped["done"]), ("stopped", True))
+        self.engine.stop.assert_called_once_with(tid)
+
+    def test_list_my_jobs_shows_only_this_tokens_jobs(self):
+        first, second = self.submit()["job"]["id"], self.submit()["job"]["id"]
+        self.submit(token=OTHER_TOKEN)
+        self.store.create_direct("local", "yalt/lab", "the owner's own")
+        self.store.set_state(first, "merged")
+        listed = self.tool("list_my_jobs")["structuredContent"]["jobs"]
+        self.assertEqual([j["id"] for j in listed], [second, first])
+        self.assertEqual([j["id"] for j in self.tool("list_my_jobs", done=False)["structuredContent"]["jobs"]],
+                         [second])
+        self.assertEqual([j["id"] for j in self.tool("list_my_jobs", done=True, limit=5)["structuredContent"]["jobs"]],
+                         [first])
+        self.assertIn("limit must be 1-100", self.refused("list_my_jobs", limit=0))
+        self.assertIn("done must be", self.refused("list_my_jobs", done="yes"))
+
+
+class McpOverHttpTests(unittest.TestCase):
+    """The endpoint through serve(), the way Claude Code reaches it."""
+
+    def test_initialize_and_call_over_a_socket(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "m.db")
+            cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), (), "x:y", 2,
+                         api_clients=(client(),))
+            app = server.App(cfg, store, MagicMock(), wake=threading.Event(), ui_dir=None)
+            ready = []
+            thread = threading.Thread(target=server.serve, args=(app, "127.0.0.1", 0, ready.append), daemon=True)
+            thread.start()
+            while not ready:
+                time.sleep(0.01)
+            httpd = ready[0]
+            self.addCleanup(httpd.server_close)
+            self.addCleanup(httpd.shutdown)
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/mcp"
+
+            def post(message, token=TOKEN):
+                request = urllib.request.Request(url, data=json.dumps(message).encode(), method="POST", headers={
+                    "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                    "Authorization": f"Bearer {token}"})
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    return response.status, response.headers["Content-Type"], response.read()
+
+            status, kind, body = post({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                       "params": {"protocolVersion": "2025-11-25", "capabilities": {}}})
+            self.assertEqual((status, kind, json.loads(body)["result"]["protocolVersion"]),
+                             (200, "application/json", "2025-11-25"))
+            self.assertEqual(post({"jsonrpc": "2.0", "method": "notifications/initialized"})[::2], (202, b""))
+            _, _, body = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                               "params": {"name": "submit_job", "arguments": {"contact": "local", "repo": "yalt/lab",
+                                                                              "task": "x"}}})
+            self.assertTrue(json.loads(body)["result"]["structuredContent"]["created"])
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                post({"jsonrpc": "2.0", "id": 3, "method": "ping"}, token="vap_wrong")
+            self.assertEqual(caught.exception.code, 401)
+            caught.exception.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
