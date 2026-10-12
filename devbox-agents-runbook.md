@@ -190,6 +190,34 @@ Workers see only their own checkout and cannot reach each other.
 The proxy and broker are not LAN-exposed; they listen on docker0 (and the proxy
 on loopback) only.
 
+Workers cannot reach Messenger's port 8800 at any host address; they get their
+own listener on `172.17.0.1:8801`, which only the `fleet-workers` bridge may
+reach. `messenger-firewall` (`/usr/local/sbin`, from
+`OpenHands/devhost/messenger-firewall.sh`) puts the rules in an `iptables` chain
+`FLEET-MESSENGER-A` or `-B`, jumped to from one `INPUT` rule commented
+`fleet-messenger`. Check them with
+`sudo iptables -S INPUT | grep fleet-messenger` and
+`sudo iptables -S FLEET-MESSENGER-A` (or `-B`).
+
+- The rules are not saved across reboots. `fleet-messenger.service` reapplies
+  them in `ExecStartPre=/usr/bin/sudo -n /usr/local/sbin/messenger-firewall`,
+  which works because yalt has `NOPASSWD: ALL` sudo on devhost
+  (`/etc/sudoers.d/99-yalt-nopasswd`). No sudoers entry is installed for it.
+  If that sudo rule ever narrows, it must keep allowing that command.
+- At boot Messenger starts with the other user units (linger). The scan timer
+  fires 5 minutes after boot (`OnBootSec=5min`), and `agent-fleet-scan.service`
+  is ordered `After=fleet-messenger.service`, so a scan that fires while
+  Messenger is still starting waits for it. That is ordering only: if
+  Messenger fails to start (its `ExecStartPre` included), scans still run and
+  their workers can reach 8800 until Messenger starts. Messenger launches its
+  own workers only after `ExecStartPre` has run.
+- A missing `fleet-workers` network is created by the script with the same
+  flags `deploy.sh` uses (the script is where they live), so a reboot that
+  loses it does not stop Messenger.
+- `deploy.sh` reapplies the rules only together with a Messenger restart, so a
+  deploy that defers the restart for running workers does not change what
+  they can reach mid-job.
+
 ## Persistence
 
 `loginctl enable-linger yalt` is set, so the user units start at boot without a

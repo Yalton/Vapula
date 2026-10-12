@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sys
@@ -818,6 +819,111 @@ class StreamTests(unittest.TestCase):
         ticks = iter([0, server.KEEPALIVE_SECONDS + 1, server.KEEPALIVE_SECONDS + 1])
         self.assertEqual([f for f in self.run_stream(1, clock=lambda: next(ticks)) if f is None], [None, None])
         self.assertLess(server.KEEPALIVE_SECONDS, 10)
+
+
+class WorkerServerTests(unittest.TestCase):
+    def serve(self, routes):
+        httpd = server.worker_server("127.0.0.1", 0, routes)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return httpd.server_address
+
+    def request(self, address, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection(*address, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request(method, path, body=body, headers=headers or {})
+        response = conn.getresponse()
+        result = response.status, response.getheader("Content-Type"), response.read()
+        conn.close()  # frees the server's connection slot
+        return result
+
+    def test_only_registered_paths_answer(self):
+        seen = []
+
+        def team(method, path, headers, body):
+            seen.append((method, path, headers.get("Authorization"), body))
+            return 200, {"Content-Type": "application/json"}, b'{"ok": true}'
+
+        address = self.serve({"/team-mcp": team})
+        self.assertEqual(self.request(address, "POST", "/team-mcp?x=1", b"hi", {"Authorization": "Bearer w"}),
+                         (200, "application/json", b'{"ok": true}'))
+        self.assertEqual(seen, [("POST", "/team-mcp?x=1", "Bearer w", b"hi")])
+        for method, path in (("GET", "/"), ("GET", "/assets/index.js"), ("POST", "/api/login"),
+                             ("GET", "/api/threads"), ("POST", "/api/v1/jobs"), ("POST", "/mcp"),
+                             ("POST", "/team-mcp/"), ("GET", "/api/threads/t/stream")):
+            with self.subTest(method=method, path=path):
+                status, kind, payload = self.request(address, method, path, b"{}" if method == "POST" else None)
+                self.assertEqual((status, kind), (404, "application/json"))
+                self.assertEqual(json.loads(payload), {"error": "not found"})
+        self.assertEqual(len(seen), 1)
+
+    def test_with_no_routes_everything_is_404(self):
+        address = self.serve({})
+        self.assertEqual(self.request(address, "POST", "/team-mcp", b"{}")[0], 404)
+
+    def test_an_oversized_body_is_refused_unread(self):
+        called = []
+        address = self.serve({"/team-mcp": lambda *args: called.append(args)})
+        status, _, payload = self.request(address, "POST", "/team-mcp", None,
+                                          {"Content-Length": str(server.MAX_BODY + 1)})
+        self.assertEqual((status, json.loads(payload)), (413, {"error": "request body too large"}))
+        self.assertEqual(called, [])
+
+    def test_a_chunked_body_is_refused_with_411_unread(self):
+        called = []
+        address = self.serve({"/team-mcp": lambda *args: called.append(args)})
+        conn = http.client.HTTPConnection(*address, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("POST", "/team-mcp", body=iter([b"{}"]), encode_chunked=True,
+                     headers={"Transfer-Encoding": "chunked"})
+        response = conn.getresponse()
+        self.assertEqual((response.status, json.loads(response.read())),
+                         (411, {"error": "Content-Length required"}))
+        self.assertEqual(called, [])
+
+    def test_idle_worker_connections_time_out(self):
+        httpd = server.worker_server("127.0.0.1", 0, {})
+        self.addCleanup(httpd.server_close)
+        self.assertEqual(httpd.RequestHandlerClass.timeout, server.WORKER_TIMEOUT)
+        self.assertLessEqual(server.WORKER_TIMEOUT, 60)
+
+    def test_connections_past_the_cap_are_answered_503(self):
+        gate, entered = threading.Event(), threading.Event()
+
+        def slow(*_):
+            entered.set()
+            gate.wait(5)
+            return 200, {"Content-Type": "application/json"}, b"{}"
+
+        httpd = server.worker_server("127.0.0.1", 0, {"/team-mcp": slow}, connections=1)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(gate.set)
+        first = threading.Thread(target=self.request, args=(httpd.server_address, "POST", "/team-mcp", b"{}"))
+        first.start()
+        self.assertTrue(entered.wait(5))
+        status, _, payload = self.request(httpd.server_address, "POST", "/team-mcp", b"{}")
+        self.assertEqual((status, json.loads(payload)), (503, {"error": "too many connections"}))
+        gate.set()
+        first.join(5)
+        # The slot is free again once the first connection closes.
+        for _ in range(50):
+            status = self.request(httpd.server_address, "POST", "/team-mcp", b"{}")[0]
+            if status == 200:
+                break
+            time.sleep(0.05)
+        self.assertEqual(status, 200)
+
+    def test_a_failing_route_answers_500_without_details(self):
+        def broken(*_):
+            raise RuntimeError("secret detail")
+
+        address = self.serve({"/team-mcp": broken})
+        with patch("sys.stderr"):
+            status, _, payload = self.request(address, "POST", "/team-mcp", b"{}")
+        self.assertEqual((status, json.loads(payload)), (500, {"error": "internal error"}))
 
 
 if __name__ == "__main__":

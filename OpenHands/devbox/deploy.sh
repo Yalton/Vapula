@@ -113,8 +113,13 @@ ssh "$HOST" "sudo python3 -m py_compile ${remote_files}"
 # Workers get their own bridge with inter-container traffic disabled, so one
 # worker can never reach another's server. Created idempotently before
 # the image build, and so before the scan timer can launch a worker on it.
-ssh "$HOST" "docker network inspect fleet-workers >/dev/null 2>&1 \
-  || docker network create --driver bridge -o com.docker.network.bridge.enable_icc=false fleet-workers"
+# messenger-firewall (vap-ggvs.15) is the one place its flags are written:
+# Messenger's unit runs it before every start, and it creates a missing
+# network the same way. `network` only creates it; the port rules that keep
+# workers off Messenger's port 8800 are applied when Messenger restarts below.
+scp "$SRC/messenger-firewall.sh" "$HOST:$remote_stage/"
+ssh "$HOST" "sudo install -m 0755 -o root -g root '$remote_stage/messenger-firewall.sh' /usr/local/sbin/messenger-firewall \
+  && sudo /usr/local/sbin/messenger-firewall network"
 # An existing network is never recreated (workers may be attached), so prove
 # it still isolates workers rather than trusting whoever created it.
 icc="$(ssh "$HOST" "docker network inspect -f '{{index .Options \"com.docker.network.bridge.enable_icc\"}}' fleet-workers")"
@@ -314,12 +319,17 @@ messenger_state="$(ssh "$HOST" "install -d -m 0755 \$HOME/agent-fleet/avatars \
        && echo 'messenger: enabled'; \
      else echo 'messenger: no ~/.config/agent-fleet/messenger.json; not started'; fi")"
 echo "$messenger_state"
+messenger_restarted=no
 if [[ "$messenger_state" == *"messenger: enabled"* ]]; then
   if ! direct_workers="$(ssh "$HOST" "docker ps --format '{{.Names}}' --filter name=^fleet-direct-")"; then
     direct_workers="unknown"
   fi
   if [ -z "$direct_workers" ]; then
-    ssh "$HOST" "systemctl --user restart fleet-messenger.service"
+    # The port rules change what workers can reach, so they are applied with
+    # the restart and never under a running job; the unit's ExecStartPre
+    # applies them again before Messenger can launch a worker.
+    ssh "$HOST" "sudo /usr/local/sbin/messenger-firewall && systemctl --user restart fleet-messenger.service"
+    messenger_restarted=yes
     echo "messenger restarted"
   else
     echo "messenger restart pending: direct workers are running and would be interrupted." >&2
@@ -344,4 +354,42 @@ if [[ "$messenger_state" == *"messenger: enabled"* ]]; then
     echo "  once none run: ssh ${HOST} systemctl --user restart fleet-messenger.service" >&2
   fi
 fi
+
+# Prove the worker ports from a throwaway container on fleet-workers, as a
+# worker connects. 8800 must not answer on docker0, the fleet-workers gateway
+# or devhost's LAN address (each is resolved on devhost), and a probe that cannot
+# run or reports less than all three fails the deploy. 8801 must answer once
+# a Messenger restarted by this deploy has bound it. While the restart is
+# pending the rules may not be applied yet, so both are only reported then.
+tries=1
+[ "$messenger_restarted" = yes ] && tries=30
+ports="$(ssh "$HOST" "lan=\$(ip -4 route get 1.1.1.1 | grep -o 'src [0-9.]*' | cut -d' ' -f2); \
+  gateway=\$(docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}' fleet-workers); \
+  docker run --rm --network fleet-workers fleet-worker:latest bash -c '\
+    for a in \"\$@\"; do curl -s -m 3 -o /dev/null http://\$a:8800/; rc=\$?; \
+      case \$rc in 0) echo \$a:8800 open ;; 7|28) echo \$a:8800 blocked ;; *) echo \$a:8800 error \$rc ;; esac; \
+    done; \
+    for i in \$(seq ${tries}); do curl -s -m 3 -o /dev/null http://172.17.0.1:8801/ && { echo 8801 open; exit 0; }; \
+      sleep 2; done; echo 8801 closed' probe 172.17.0.1 \"\$gateway\" \"\$lan\"")" || ports=""
+blocked="$(grep -cE '^[0-9.]+:8800 blocked$' <<<"$ports" || true)"
+open="$(grep -cE '^[0-9.]+:8800 open$' <<<"$ports" || true)"
+if [ "$((blocked + open))" -ne 3 ]; then
+  echo "could not check whether fleet workers reach Messenger's port 8800: ${ports:-no output}" >&2
+  exit 1
+fi
+if [ "$open" -gt 0 ]; then
+  if [ "$messenger_restarted" = yes ]; then
+    echo "fleet workers can reach Messenger's port 8800: $(tr '\n' ' ' <<<"$ports")" >&2
+    exit 1
+  fi
+  echo "fleet workers still reach Messenger's port 8800; messenger-firewall applies at Messenger's next start" >&2
+fi
+if [[ "$ports" != *"8801 open"* ]]; then
+  if [ "$messenger_restarted" = yes ]; then
+    echo "fleet workers cannot reach Messenger's worker listener on 172.17.0.1:8801" >&2
+    exit 1
+  fi
+  echo "worker listener 172.17.0.1:8801 is not up yet; it starts with Messenger's next restart" >&2
+fi
+echo "worker ports: $(tr '\n' ' ' <<<"$ports")"
 echo "deploy OK"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -69,6 +70,8 @@ FAKE_SSH = textwrap.dedent("""\
         env = {**os.environ, "PYTHONPATH": os.environ["FAKE_SRC"]}
         sys.exit(subprocess.run([sys.executable, "-m", "messenger.direct_containers", *names],
                                 env=env).returncode)
+    elif "--network fleet-workers" in command:
+        print(os.environ["FAKE_PORTS"])
     elif "docker ps" in command and "fleet-worker-" not in command:
         print(os.environ.get("FAKE_DIRECT", ""))
     elif "docker ps" in command:
@@ -97,6 +100,50 @@ FAKE_SUDO = "#!/bin/sh\necho \"sudo $*\" >> \"$FAKE_STATE/log\"\n"
 FAKE_SCP = "#!/bin/sh\necho \"scp $*\" >> \"$FAKE_STATE/log\"\n"
 
 
+FAKE_IPTABLES = textwrap.dedent("""\
+    #!/usr/bin/env python3
+    # Just enough of iptables for messenger-firewall.sh: chains of rules kept
+    # as the argument strings they were added with.
+    import json, os, sys
+    path = os.environ["FAKE_RULES"]
+    with open(path) as f:
+        chains = json.load(f)
+    with open(os.environ["FAKE_LOG"], "a") as log:
+        log.write(" ".join(sys.argv[1:]) + "\\n")
+    op, chain, rule = sys.argv[1], sys.argv[2], " ".join(sys.argv[3:])
+    if op == "-S":
+        if chain not in chains:
+            sys.exit(1)
+        print(f"-P {chain} ACCEPT" if chain == "INPUT" else f"-N {chain}")
+        for r in chains[chain]:
+            print(f"-A {chain} {r}")
+        sys.exit(0)
+    if op == "-N" and chain in chains or op != "-N" and chain not in chains:
+        sys.exit(1)
+    if op == "-C":
+        sys.exit(0 if rule in chains[chain] else 1)
+    if op == "-D":
+        if rule not in chains[chain]:
+            sys.exit(1)
+        chains[chain].remove(rule)
+    elif op == "-I":
+        chains[chain].insert(0, rule)
+    elif op == "-A":
+        chains[chain].append(rule)
+    elif op == "-N":
+        chains[chain] = []
+    elif op == "-F":
+        chains[chain] = []
+    elif op == "-X":
+        if chains[chain] or any(r.endswith(f"-j {chain}") for rs in chains.values() for r in rs):
+            sys.exit(1)
+        del chains[chain]
+    with open(path, "w") as f:
+        json.dump(chains, f)
+""")
+PORTS_BLOCKED = "172.17.0.1:8800 blocked\n172.20.0.1:8800 blocked\n192.168.1.154:8800 blocked\n8801 open"
+
+
 def eyesol8_repo(root: Path) -> tuple[str, str]:
     """A local stand-in for the Eyesol8 repository: its URL and one commit."""
     repo = root / "eyesol8"
@@ -114,7 +161,7 @@ class DeployTests(unittest.TestCase):
     def deploy(self, *, active="yes", before="a", after="b", workers="", direct="", icc="false",
                ok=True, script=None, timer="enabled active", docker_fails=False, scanning="no",
                restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)", eyesol8_rev=None,
-               pin_fails=False, beads=None):
+               pin_fails=False, beads=None, ports=PORTS_BLOCKED):
         with tempfile.TemporaryDirectory() as tmp:
             eyesol8_url, rev = eyesol8_repo(Path(tmp))
             bin_dir = Path(tmp) / "bin"
@@ -143,7 +190,7 @@ class DeployTests(unittest.TestCase):
                    "FAKE_ICC": icc, "FAKE_TIMER": timer,
                    "FAKE_DOCKER_FAIL": "1" if docker_fails else "", "FAKE_SCANNING": scanning,
                    "FAKE_RESTART_RC": str(restart_rc), "FAKE_BD_VERSION": bd_version,
-                   "FAKE_PIN_FAIL": "yes" if pin_fails else "no",
+                   "FAKE_PIN_FAIL": "yes" if pin_fails else "no", "FAKE_PORTS": ports,
                    "FLEET_EYESOL8_REPO": eyesol8_url, "FLEET_EYESOL8_REV": eyesol8_rev or rev,
                    **beads_env}
             result = subprocess.run(["bash", str(script or SRC / "deploy.sh")], env=env, text=True,
@@ -237,6 +284,208 @@ class DeployTests(unittest.TestCase):
             subprocess.run(["sh", str(SRC / "beads-firewall.sh")], env=env, check=True)
             return log.read_text().splitlines()
 
+    NETWORK_ID = "5f7a67ecd1267bf1fdea5cc3e419abfe092e4d0af5301217b6f4bae33d38f6fb"
+    BRIDGE = "br-5f7a67ecd126"
+
+    def run_messenger_firewall(self, *args, network_id=NETWORK_ID, bridge_option="", network=True,
+                               interfaces=(BRIDGE,), rules=None):
+        """messenger-firewall.sh against a stateful fake iptables and a fake docker.
+
+        Returns the result, the rules afterwards as `iptables -S` prints them
+        (INPUT first), the mutating iptables calls, and the docker calls."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            state = tmp / "rules.json"
+            state.write_text(json.dumps(rules if rules is not None else {"INPUT": []}))
+            (tmp / "iptables").write_text(FAKE_IPTABLES)
+            (tmp / "docker").write_text(textwrap.dedent(f"""\
+                #!/bin/sh
+                echo "$*" >> {tmp}/docker.log
+                case "$*" in
+                  "network inspect fleet-workers") [ -f {tmp}/network ] ;;
+                  "network create "*) touch {tmp}/network ;;
+                  "network inspect -f "*) [ -f {tmp}/network ] && echo "{network_id} {bridge_option}" ;;
+                  *) exit 1 ;;
+                esac
+            """))
+            for name in ("iptables", "docker"):
+                (tmp / name).chmod(0o755)
+            if network:
+                (tmp / "network").touch()
+            for name in interfaces:
+                (tmp / "net" / name).mkdir(parents=True)
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "FAKE_RULES": str(state),
+                   "FAKE_LOG": str(tmp / "iptables.log"), "FLEET_SYS_NET": str(tmp / "net")}
+            result = subprocess.run(["sh", str(SRC / "messenger-firewall.sh"), *args], env=env,
+                                    capture_output=True, text=True)
+            chains = json.loads(state.read_text())
+            log = (tmp / "iptables.log").read_text().splitlines() if (tmp / "iptables.log").exists() else []
+            docker = (tmp / "docker.log").read_text().splitlines()
+        return result, chains, log, docker
+
+    def expected_chain(self, bridge=BRIDGE):
+        return [f"-i {bridge} -p tcp --dport 8800 -j DROP", f"-i {bridge} -p tcp --dport 8801 -j RETURN",
+                "-i docker0 -p tcp --dport 8801 -j DROP", "-i br-+ -p tcp --dport 8801 -j DROP"]
+
+    @staticmethod
+    def jump(chain):
+        return f"-p tcp -m multiport --dports 8800,8801 -m comment --comment fleet-messenger -j {chain}"
+
+    def test_messenger_firewall_drops_only_the_worker_bridge_to_8800_and_others_to_8801(self):
+        beads = "-i br-+ -p tcp -m multiport --dports 3307,50051 -j DROP"
+        result, chains, _, _ = self.run_messenger_firewall(rules={"INPUT": [beads]})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(chains, {"INPUT": [self.jump("FLEET-MESSENGER-A"), beads],
+                                  "FLEET-MESSENGER-A": self.expected_chain()})
+
+    def test_messenger_firewall_is_idempotent(self):
+        _, chains, _, _ = self.run_messenger_firewall()
+        result, again, log, _ = self.run_messenger_firewall(rules=chains)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(again, chains)
+        self.assertFalse([call for call in log if not call.startswith(("-C ", "-S "))])
+
+    def test_a_recreated_network_moves_the_rules_without_a_gap_and_drops_stale_ones(self):
+        _, chains, _, _ = self.run_messenger_firewall()
+        stray = "-i br-0123456789ab -p tcp --dport 8800 -m comment --comment fleet-messenger -j DROP"
+        chains["INPUT"].append(stray)
+        new_id = "0123456789ab" + self.NETWORK_ID[12:]
+        result, moved, log, _ = self.run_messenger_firewall(network_id=new_id, interfaces=("br-0123456789ab",),
+                                                            rules=chains)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(moved, {"INPUT": [self.jump("FLEET-MESSENGER-B")],
+                                 "FLEET-MESSENGER-B": self.expected_chain("br-0123456789ab")})
+        writes = [call for call in log if not call.startswith(("-C ", "-S "))]
+        # The new jump is in before the old one goes, so 8800 is never open.
+        self.assertLess(writes.index(f"-I INPUT {self.jump('FLEET-MESSENGER-B')}"),
+                        writes.index(f"-D INPUT {self.jump('FLEET-MESSENGER-A')}"))
+        self.assertIn(f"-D INPUT {stray}", writes)
+
+    def test_messenger_firewall_uses_the_networks_bridge_name_option(self):
+        result, chains, _, _ = self.run_messenger_firewall(bridge_option="fleetwk0", interfaces=("fleetwk0",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(chains["FLEET-MESSENGER-A"], self.expected_chain("fleetwk0"))
+
+    def test_messenger_firewall_fails_without_a_usable_bridge(self):
+        cases = {"empty id": {"network_id": ""}, "bad id": {"network_id": "not-a-network-id"},
+                 "short id": {"network_id": "5f7a67ecd126"}, "no interface": {"interfaces": ()},
+                 "odd name": {"bridge_option": "br;x", "interfaces": ("br;x",)}}
+        for case, kwargs in cases.items():
+            with self.subTest(case):
+                result, chains, log, _ = self.run_messenger_firewall(**kwargs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(chains, {"INPUT": []})
+                self.assertEqual(log, [])
+
+    def test_messenger_firewall_creates_a_missing_network_as_deploy_did(self):
+        result, chains, _, docker = self.run_messenger_firewall(network=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("network create --driver bridge -o com.docker.network.bridge.enable_icc=false fleet-workers",
+                      docker)
+        self.assertEqual(chains["FLEET-MESSENGER-A"], self.expected_chain())
+        self.assertNotIn("network create", (SRC / "deploy.sh").read_text())
+
+    def test_messenger_firewall_network_only_creates_the_network(self):
+        result, chains, log, docker = self.run_messenger_firewall("network", network=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((chains, log), ({"INPUT": []}, []))
+        self.assertEqual(len([call for call in docker if call.startswith("network create ")]), 1)
+
+    def test_messenger_firewall_creates_the_network_before_the_image_and_rules_wait_for_the_restart(self):
+        _, log = self.deploy()
+        install = self.index(log, "/usr/local/sbin/messenger-firewall")
+        line = log[install]
+        self.assertIn("sudo install -m 0755 -o root -g root '/tmp/fleet-deploy.ABCDEFGHIJ/messenger-firewall.sh'", line)
+        self.assertTrue(line.endswith("&& sudo /usr/local/sbin/messenger-firewall network"), line)
+        self.assertTrue(any(l.startswith("scp ") and "messenger-firewall.sh" in l for l in log[:install]))
+        self.assertLess(install, self.index(log, "enable_icc"))
+        self.assertLess(install, self.index(log, "docker build"))
+        restart = log[self.index(log, "systemctl --user restart fleet-messenger.service")]
+        self.assertTrue(restart.startswith("sudo /usr/local/sbin/messenger-firewall && systemctl"), restart)
+        self.assertEqual(self.firewall_runs(log), [restart])
+
+    @staticmethod
+    def firewall_runs(log):
+        """Each deploy step that applies the port rules (not only `network`)."""
+        return [l for l in log if "sudo /usr/local/sbin/messenger-firewall" in l
+                and "messenger-firewall network" not in l]
+
+    def test_a_deferred_messenger_restart_leaves_the_port_rules_alone(self):
+        _, log = self.deploy(direct="abc123", ports=self.PORTS_OPEN_8800)
+        self.assertEqual(self.firewall_runs(log), [])
+
+    def test_the_messenger_unit_runs_the_firewall_first_and_names_the_worker_listener(self):
+        values = self.unit_values("fleet-messenger.service")
+        self.assertEqual(values["ExecStartPre"], ["/usr/bin/sudo -n /usr/local/sbin/messenger-firewall"])
+        env = values["Environment"]
+        for setting in ("FLEET_TEAM_MCP_HOST=172.17.0.1", "FLEET_TEAM_MCP_PORT=8801",
+                        "FLEET_TEAM_MCP_URL=http://172.17.0.1:8801/team-mcp", "FLEET_MESSENGER_PORT=8800"):
+            self.assertIn(setting, env)
+
+    def test_scans_wait_for_messenger_and_its_firewall_at_boot(self):
+        self.assertIn("fleet-messenger.service", " ".join(self.unit_values("agent-fleet-scan.service")["After"]))
+
+    PORTS_OPEN_8800 = "172.17.0.1:8800 blocked\n172.20.0.1:8800 open\n192.168.1.154:8800 blocked\n8801 closed"
+
+    def test_deploy_checks_worker_ports_from_a_container_on_the_worker_network(self):
+        result, log = self.deploy()
+        check = log[self.index(log, "--network fleet-workers")]
+        self.assertIn("docker run --rm --network fleet-workers fleet-worker:latest", check)
+        self.assertIn("ip -4 route get 1.1.1.1", check)
+        self.assertIn("{{range .IPAM.Config}}{{.Gateway}}{{end}}", check)
+        self.assertIn("probe 172.17.0.1 \"$gateway\" \"$lan\"", check)
+        for url in ("http://$a:8800/", "http://172.17.0.1:8801/"):
+            self.assertIn(url, check)
+        self.assertIn("$(seq 30);", check)
+        self.assertLess(self.index(log, "systemctl --user restart fleet-messenger.service"),
+                        self.index(log, "--network fleet-workers"))
+        self.assertIn("worker ports: 172.17.0.1:8800 blocked", result.stdout)
+
+    def test_the_port_probe_script_reports_each_address(self):
+        # The probe as deploy.sh sends it, with docker run and curl faked on this machine.
+        _, log = self.deploy()
+        check = log[self.index(log, "--network fleet-workers")].replace("seq 30", "seq 1")
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, body in (("ip", "#!/bin/sh\necho '1.1.1.1 via 192.168.1.1 dev ens18 src 192.168.1.154 uid 1000'\n"),
+                               ("docker", '#!/bin/sh\ncase "$1" in network) echo 172.20.0.1 ;; '
+                                          'run) shift 5; exec "$@" ;; esac\n'),
+                               ("curl", '#!/bin/sh\nfor u; do :; done\ncase "$u" in *:8801/) exit 0 ;; '
+                                        '*172.20.0.1*) exit 0 ;; *) exit 28 ;; esac\n'),
+                               ("sleep", "#!/bin/sh\n")):
+                (Path(tmp) / name).write_text(body)
+                (Path(tmp) / name).chmod(0o755)
+            out = subprocess.run(["sh", "-c", check], env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"},
+                                 capture_output=True, text=True, check=True).stdout
+        self.assertEqual(out.splitlines(), ["172.17.0.1:8800 blocked", "172.20.0.1:8800 open",
+                                            "192.168.1.154:8800 blocked", "8801 open"])
+
+    def test_a_worker_that_reaches_8800_fails_the_deploy(self):
+        result, _ = self.deploy(ports=self.PORTS_OPEN_8800, ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("fleet workers can reach Messenger's port 8800", result.stderr)
+        self.assertNotIn("deploy OK", result.stdout)
+
+    def test_a_probe_that_cannot_run_or_misses_an_address_fails_the_deploy(self):
+        for ports in ("", "8801 open", "172.17.0.1:8800 blocked\n:8800 error 3\n192.168.1.154:8800 blocked\n8801 open"):
+            with self.subTest(ports=ports):
+                for direct in ("", "abc123"):
+                    result, _ = self.deploy(ports=ports, direct=direct, ok=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("could not check whether fleet workers reach Messenger's port 8800",
+                                  result.stderr)
+
+    def test_a_restarted_messenger_without_the_worker_listener_fails_the_deploy(self):
+        result, _ = self.deploy(ports=PORTS_BLOCKED.replace("8801 open", "8801 closed"), ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot reach Messenger's worker listener on 172.17.0.1:8801", result.stderr)
+
+    def test_a_pending_messenger_restart_only_reports_the_ports(self):
+        result, log = self.deploy(direct="abc123", ports=self.PORTS_OPEN_8800)
+        self.assertIn("$(seq 1);", log[self.index(log, "--network fleet-workers")])
+        self.assertIn("applies at Messenger's next start", result.stderr)
+        self.assertIn("8801 is not up yet", result.stderr)
+        self.assertIn("deploy OK", result.stdout)
+
     def test_firewall_drops_container_traffic_to_both_ports_on_input(self):
         inserted = [line for line in self.run_firewall(1) if line.startswith("-I ")]
         self.assertEqual(len(inserted), 2)
@@ -291,9 +540,8 @@ class DeployTests(unittest.TestCase):
 
     def test_isolated_worker_network_is_created_before_the_image_and_scan_timer(self):
         _, log = self.deploy()
-        network = self.index(log, "docker network create --driver bridge "
-                                  "-o com.docker.network.bridge.enable_icc=false fleet-workers")
-        self.assertIn("docker network inspect fleet-workers", log[network])
+        # messenger-firewall creates it (test_messenger_firewall_creates_a_missing_network_as_deploy_did).
+        network = self.index(log, "sudo /usr/local/sbin/messenger-firewall network")
         self.assertLess(network, self.index(log, "docker build"))
         self.assertLess(network, self.index(log, "enable --now agent-fleet-scan.timer"))
 
