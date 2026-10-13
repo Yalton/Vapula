@@ -397,7 +397,7 @@ class ReviewTests(Planned):
     def test_changing_primary_reviewer_recovers_without_reusing_failed_fallback(self):
         self.built()
         self.finish("piece-review", "p1", status="ERROR")
-        self.tick()  # no independent replacement; parked
+        self.tick()  # no other reviewer to replace it; parked
         raw = json.loads((self.root / "fleet.json").read_text())
         raw["team"]["piece_reviewer"] = "codex"
         (self.root / "fleet.json").write_text(json.dumps(raw))
@@ -406,12 +406,12 @@ class ReviewTests(Planned):
         self.eng.team.tick()
         self.assertEqual(self.live("piece-review", "p1")["agent"], "codex")
 
-    def test_no_independent_reviewer_parks_after_first_failure(self):
+    def test_no_replacement_reviewer_parks_after_first_failure(self):
         self.built()  # the default final reviewer resolves to the same Claude model
         self.finish("piece-review", "p1", status="ERROR")
         self.tick()
         self.assertEqual(self.thread()["state"], "needs-you")
-        self.assertIn("no independent replacement", self.thread()["reason"])
+        self.assertIn("no other reviewer is available", self.thread()["reason"])
         self.git.open_pull.assert_not_called()
 
     def test_fallback_never_uses_the_builders_agent(self):
@@ -472,6 +472,55 @@ class ReviewTests(Planned):
         self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
         self.built()
         self.assertEqual(self.live("piece-review", "p1")["model"], "alternate-model")
+
+    def local_reviewer(self, agents=(), final_reviewer=None):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["piece_reviewer"] = "local"
+        raw["team"]["final_reviewer"] = final_reviewer or raw["team"]["final_reviewer"]
+        for agent_id, model in agents:
+            extra = dict(raw["agents"][0])
+            extra.update(id=agent_id, name=agent_id, handle=agent_id)
+            extra["engine"] = dict(extra["engine"], model=model)
+            extra["modes"] = ["direct"]
+            raw["agents"].append(extra)
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        return self.cfg.engine_for("local", "local").model
+
+    def test_with_no_other_model_the_builders_model_reviews_and_says_so(self):
+        model = self.local_reviewer()
+        self.built()
+        reviewer = self.live("piece-review", "p1")
+        self.assertEqual((reviewer["provider"], reviewer["model"]), ("local", model))
+        p = self.store.piece(self.job, "p1")
+        self.assertEqual(p["state"], "reviewing")
+        self.assertIn(f"reviewed by {model}, the builder's own model", p["note"])
+        self.assertIn("the builder's own model", self.store.attempt(reviewer["id"])["detail"])
+        said = [row for row in self.store.events(self.job) if row["event"].get("id", "").startswith("same-model")]
+        self.assertEqual([(row["piece_id"], row["role"]) for row in said], [("p1", "piece-review")])
+        self.assertIn(model, said[0]["event"]["text"])
+        self.review("p1", "approve")
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "awaiting-ci")
+
+    def test_review_models_pairing_wins_over_alternate_fleet_model_and_same_model(self):
+        model = self.local_reviewer(agents=[("alternate", "alternate-model")])
+        self.cfg._cfg = dataclasses.replace(self.cfg._cfg, review_models=((model, "paired-model"),))
+        self.built()
+        reviewer = self.live("piece-review", "p1")
+        self.assertEqual(reviewer["model"], "paired-model")
+        self.assertEqual(self.store.attempt(reviewer["id"])["detail"], "")
+        self.assertNotIn("builder's own model", self.store.piece(self.job, "p1")["note"])
+
+    def test_a_retry_after_a_failed_reviewer_may_use_the_builders_model(self):
+        model = self.local_reviewer(final_reviewer="local")  # an all-local team, like devhost's
+        self.built()
+        self.store.update_attempt(self.live("piece-review", "p1")["id"], model="opus")  # it failed on another model
+        self.finish("piece-review", "p1", status="ERROR")
+        self.cfg._cfg = dataclasses.replace(self.cfg._cfg, review_models=(("opus", model),))
+        self.tick()
+        retry = self.live("piece-review", "p1")
+        self.assertEqual((retry["provider"], retry["model"]), ("local", model))
+        self.assertIn("the builder's own model", self.store.attempt(retry["id"])["detail"])
 
 
 

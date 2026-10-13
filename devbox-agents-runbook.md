@@ -760,8 +760,13 @@ only this job, can add or remove repositories, and wakes a job that needs you.
 Every agent in a team must be unarchived and take direct tasks, or the job (or
 the change) is refused. The lead is shown the team's builders cheapest tier first and picks a builder for each piece. If the piece
 reviewer would run the same model that built the piece, the Messenger reviews
-with a different local model instead (`review_models` in `messenger.json`) and
-says so in the piece's note.
+with a different local model instead (`review_models` in `messenger.json`
+first, then another local fleet agent's model) and says so in the piece's
+note. A different model is preferred, not required: when no other model is
+available, the builder's own model reviews the piece, and the piece's note,
+the review attempt's detail and the job's timeline say it was a same-model
+review. Map each local builder model to a reviewer model in `review_models`
+(for example `{"ornith-1.5-q4": "qwen3.8-27b-q4"}`) to avoid that.
 
 ### States
 

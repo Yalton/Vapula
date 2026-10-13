@@ -84,8 +84,10 @@ Single-agent chats and Gitea-issue tickets are unchanged.
   `messenger.json` `"review_models"` (builder model to reviewer model, for
   example `{"qwen3.6-35b-a3b": "gpt-oss-120b", "gpt-oss-120b":
   "qwen3.6-35b-a3b"}`), on the Local endpoint. The thread notes the
-  substitution. The final reviewer is not substituted: it reviews the whole
-  job, not one builder's work.
+  substitution. Another model is preferred, not required: with none
+  available, the builder's model reviews the piece and the thread says it was
+  a same-model review. The final reviewer is not substituted: it reviews the
+  whole job, not one builder's work.
 - **Unavailable agent.** When `capacity.decide` returns no provider for a
   role's agent (frontier usage gate closed, local endpoint down), the job waits
   with the reason, as a direct chat waits today.
