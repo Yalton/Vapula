@@ -514,7 +514,7 @@ class TeamServer(Transport):
         if not isinstance(urgent, bool):
             raise ToolError("urgent must be true or false")
         result = team_messages.send(self.store, self.cfg, member.thread_id, member.attempt["id"],
-                                    arguments.get("to"), text, urgent=urgent)
+                                    arguments.get("to"), text, urgent=urgent, tool=True)
         if not result["ok"]:
             reason = result["error"]
             if result.get("retry_after") is not None:

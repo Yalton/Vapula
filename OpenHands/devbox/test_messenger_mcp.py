@@ -581,6 +581,20 @@ class TeamMcpTests(unittest.TestCase):
         self.ok(self.a_p1, "send_to_agent", to="p2", text="once")
         self.assertEqual(self.refused(self.a_p1, "send_to_agent", to="p2", text="once")["refused"], "repeat")
 
+    def test_the_lead_tool_sends_stop_at_lead_tool_messages(self):
+        # Pieces p1 and p2 share the eight sends; the pair limit allows six each way.
+        for n in range(8):
+            self.ok(self.a_lead, "send_to_agent", to=f"p{n % 2 + 1}", text=f"note {n}")
+        result = self.tool(self.a_lead, "send_to_agent", to="p1", text="ninth")
+        self.assertTrue(result["isError"])
+        self.assertEqual((result["structuredContent"]["refused"], result["structuredContent"]["count"]),
+                         ("lead_tool_messages", 8))
+        # The endpoint's refusal, as a runtime's tool result joins its content, is what the count reads.
+        joined = "\n".join(part["text"] for part in result["content"])
+        self.assertTrue(store_module._team_refusal(joined))
+        self.assertTrue(store_module._team_refusal(result["content"]))
+        self.assertTrue(store_module._team_refusal(result["structuredContent"]))
+
     def test_a_rate_refusal_says_when_to_retry(self):
         team = mcp.TeamServer(self.store, Config((), (), "x:y", 1))  # the default 10 s spacing
         self.team = team

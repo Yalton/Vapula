@@ -277,7 +277,10 @@ class TeamToolRefusalTests(LongJobCase):
                                           "callId": "toolu_bash", "status": "error", "output": "exit 1"}],
                               piece_id="p1", role="builder")
         self.assertEqual(self.store.refused_team_tool_calls(attempt), 20)
-        self.assertEqual(self.store.refused_team_tool_calls(self.live("builder", "p2")), 0)
+        p2 = self.live("builder", "p2")
+        self.assertIsNotNone(p2)
+        self.assertEqual(self.store.refused_team_tool_calls(p2), 0)
+        self.assertEqual(self.store.refused_team_tool_calls(None), 0)
         self.tick()
         self.assertEqual(self.store.attempt(attempt["id"])["status"], "ERROR")
         retry = self.live("builder", "p1")  # the retry's prompt says why the first one ended
@@ -297,6 +300,65 @@ class TeamToolRefusalTests(LongJobCase):
         self.assertEqual(self.store.attempt(attempt["id"])["status"], "ERROR")
         self.assertEqual(self.thread()["state"], "needs-you")
         self.assertIn("repeated refused team messages while parked", self.thread()["reason"])
+
+    def test_a_claude_code_lead_ends_after_twenty_refused_team_calls(self):
+        self.tick()
+        attempt = self.live("lead")
+        self.assertNotEqual(attempt["runtime"], "opencode-worker")
+        for n in range(20):
+            use = {"id": f"use-{n}", "type": "tool_call", "tool": "mcp__team__send_to_agent",
+                   "args": {"to": "p1", "text": ("ping", "bye", "ok", "stop", "end", "now")[n % 6]},
+                   "callId": f"toolu_{n}", "status": "running", "output": ""}
+            result = {"id": f"result-{n}", "type": "tool_call", "tool": "", "args": {}, "callId": f"toolu_{n}",
+                      "status": "error", "output": REFUSAL}
+            # Fetched in separate polls, the result may be stored before its tool_use.
+            for event in ((result, use) if n % 2 else (use, result)):
+                self.store.add_events(self.job, [event], role="lead")
+        self.tick()
+        self.assertEqual(self.store.attempt(attempt["id"])["status"], "ERROR")
+        self.assertIn("the lead ended ERROR: repeated refused team messages", self.thread()["reason"])
+
+    def test_only_the_endpoints_refusals_count(self):
+        self.tick()
+        attempt = self.live("lead")
+        outputs = [
+            "MCP error -32000: Connection closed",              # transport
+            '{"error": "a valid team token is required"}',      # the endpoint's 401: no unread
+            "",                                                 # an error with no output
+            '{"messages": [], "more": false, "unread": 2}',     # an answer, not a refusal
+        ]
+        for n, output in enumerate(outputs):
+            self.store.add_events(self.job, [{"id": f"t-{n}", "type": "tool_call", "tool": "team_read_inbox",
+                                              "args": {}, "callId": f"t-{n}", "status": "error",
+                                              "output": output}], role="lead")
+        self.assertEqual(self.store.refused_team_tool_calls(attempt), 0)
+        # A refusal given as a dict or as content parts counts; so does one reported as completed.
+        refusal = {"error": "you already have a read_inbox wait running", "unread": 0}
+        for n, (status, output) in enumerate((("error", refusal), ("completed", [{"type": "text", "text": REFUSAL}]),
+                                              ("completed", REFUSAL))):
+            self.store.add_events(self.job, [{"id": f"r-{n}", "type": "tool_call", "tool": "team_read_inbox",
+                                              "args": {}, "callId": f"r-{n}", "status": status,
+                                              "output": output}], role="lead")
+        self.assertEqual(self.store.refused_team_tool_calls(attempt), 3)
+        # Another tool's output quoting a refusal is not one.
+        self.store.add_events(self.job, [{"id": "bash", "type": "tool_call", "tool": "bash", "args": {},
+                                          "callId": "bash", "status": "completed", "output": REFUSAL}], role="lead")
+        self.assertEqual(self.store.refused_team_tool_calls(attempt), 3)
+
+    def test_the_batch_sends_more_messages_than_the_tool_cap(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2"), piece("p3")]})
+        self.store.add_checkpoint(self.job, "owner-message")
+        self.wake_lead()
+        messages = [{"message": {"to": f"p{n % 3 + 1}", "text": f"step {n}", "urgent": False}} for n in range(10)]
+        self.assertGreater(len(messages), self.cfg.limit("lead_tool_messages"))
+        lead_run = self.live("lead")
+        self.lead_says(*messages)  # finish_worker, then _lead_finished applies the batch
+        self.assertIsNotNone(self.store.attempt(lead_run["id"])["finished_at"])
+        sent = [m["text"] for m in self.store.agent_messages(self.job) if m["from_role"] == "lead"]
+        self.assertEqual(sent, [f"step {n}" for n in range(10)])
+        self.assertEqual(self.store.lead_message_refusals(self.job, lead_run["id"]), [])
+        self.assertEqual(self.thread()["invalid_batches"], 0)
 
 
 if __name__ == "__main__":

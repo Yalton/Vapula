@@ -539,20 +539,31 @@ CREATE INDEX IF NOT EXISTS agent_messages_to ON agent_messages (thread_id, to_ro
 spacing, which the batch needs, but a lead that loops on `send_to_agent` while
 it runs is not (vap-7szr: one lead run sent 16 messages such as "ping", "bye"
 and "stop" to one builder and made 456 refused calls). The store tells the two
-apart by the run: the controller applies a batch only after finishing the run,
-so every message from a lead run that has not finished is a tool send. Those
-are capped at `lead_tool_messages` per run, a `builders` broadcast counting
-once; the batch's `message` actions keep the rules above.
+apart by the send path: `/team-mcp` sends with `tool` set, the batch (applied
+after the run finishes) without. A tool send is stored only while its sender
+still holds its team token, checked in the sending transaction, so a call
+authorized before the run finished but stored after is refused as a finished
+sender rather than slipping past the cap. Each tool send stores its first
+message id on its rows (`agent_messages.tool_send`); the cap counts distinct
+ids, so a `builders` broadcast is one send and identical texts in one second
+each count. The batch's `message` actions keep the rules above.
 
 **Refused team tool calls.** A turn that keeps calling the team tools after
 they refuse it is stuck, even when its calls differ, so the repeated-tool check
-(eight identical calls and results) never fires. `TeamRunner._worker_status`
-counts the attempt's team tool calls (`send_to_agent`, `read_inbox`,
-`list_team`) whose result was an error, from the attempt's `tool_call` events
-(OpenCode `team_<tool>`, Claude Code `mcp__team__<tool>`, joined to their
-results by call ID). At `team_tool_refusals` it ends the turn, lead or worker,
-with an error event, "repeated refused team messages", which the failure reason
-names as the repeated-tool check's does.
+(eight identical calls and results) never fires. As the attempt's `tool_call`
+events are stored, `Store.add_events` records each team tool call
+(`send_to_agent`, `read_inbox`, `list_team`; OpenCode `team_<tool>`, Claude Code
+`mcp__team__<tool>`) in `team_tool_calls`, joined to its result by call ID in
+either order, so `TeamRunner._worker_status` reads one indexed count per tick.
+Only the endpoint's own refusal counts: a result carrying the JSON
+`TeamServer.call` returns for a refused call (`{"error": ..., "unread": n}`),
+as text, a dict or content parts, whatever status the runtime gave it. A
+transport error, the endpoint's 401 (which has no `unread`) or a runtime's own
+error text does not, so MCP trouble cannot end a healthy worker; a malformed
+call the endpoint refuses (missing text, a bad `urgent`) does count, being the
+model's own loop. At `team_tool_refusals` it ends the turn, lead or worker,
+with an error event, "repeated refused team messages", which the failure
+reason names as the repeated-tool check's does.
 
 **Ping-pong.** Two agents answering each other forever is the failure to stop.
 Messenger counts messages between each unordered pair of addresses since the
