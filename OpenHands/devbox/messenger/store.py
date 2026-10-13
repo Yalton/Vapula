@@ -1390,6 +1390,13 @@ class Store:
         return {"messages": messages, "more": len(messages) < len(rows),
                 "earlier": [self._agent_message(row) for row in reversed(old)]}
 
+    def unread_agent_messages(self, thread_id, to_role, to_piece):
+        """How many messages for an address no attempt has had yet: what inbox() would return,
+        uncapped."""
+        return self._rows("SELECT COUNT(*) AS n FROM agent_messages WHERE thread_id = ? AND to_role = ?"
+                          " AND to_piece = ? AND delivered_attempt IS NULL",
+                          (thread_id, to_role, to_piece))[0]["n"]
+
     def mark_agent_delivered(self, ids, attempt_id, how):
         """Record that *attempt_id* had the messages *ids* (*how*: steered, prompt, inbox or
         lead-state). Only messages to the attempt's own address that no attempt has had yet are

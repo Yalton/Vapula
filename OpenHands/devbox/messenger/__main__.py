@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from fleet import settings as fleet_settings
-from messenger import agents, callbacks, capacity, config, engine, gitea, models, server, tickets, worker_events
+from messenger import agents, callbacks, capacity, config, engine, gitea, mcp, models, server, tickets, worker_events
 from messenger.bd_mirror import BeadsMirror
 from messenger.opencode_runtime import OpenCodeRuntime
 from messenger.store import Store
@@ -95,8 +95,9 @@ def main():
     opencode_runtime = OpenCodeRuntime(store, wake=wake)
     workers = None
     try:
-        # Bound before recovery, so a busy port costs only this listener.
-        workers = start_worker_listener({})  # no worker paths yet: every request is 404
+        # Bound before recovery, so a busy port costs only this listener. A token is accepted only
+        # while its attempt is live, so serving /team-mcp before recovery settles attempts is safe.
+        workers = start_worker_listener({mcp.TEAM_PATH: mcp.TeamServer(store, cfg).route})
         run(cfg, token, store, gitea_url, client, wake, opencode_runtime)
     finally:
         stop_worker_listener(workers)

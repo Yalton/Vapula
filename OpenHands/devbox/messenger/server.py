@@ -1173,7 +1173,9 @@ def worker_server(host, port, routes, connections=WORKER_CONNECTIONS):
 
     Workers are untrusted, so an idle connection is dropped after
     WORKER_TIMEOUT seconds and at most `connections` are served at once;
-    one more is answered 503 and closed.
+    one more is answered 503 and closed. The timeout bounds each read and
+    write on the socket, not a route's run, so a long poll (/team-mcp's
+    read_inbox, up to 300 s) is answered whenever it returns.
     """
     class Handler(BaseHTTPRequestHandler):
         timeout = WORKER_TIMEOUT
