@@ -394,10 +394,17 @@ class ReviewTests(Planned):
         self.assertEqual(self.live("piece-review", "p1")["id"], fallback["id"])
         self.assertEqual(self.store.piece(self.job, "p1")["failures"], 1)
 
+    def build_on_codex(self):
+        # A frontier builder: a failed reviewer has no builder's local model to fall back to.
+        self.plan(piece("p1", builder="codex"))
+        self.finish("builder", "p1")
+        self.tick()
+
     def test_changing_primary_reviewer_recovers_without_reusing_failed_fallback(self):
-        self.built()
+        self.build_on_codex()
         self.finish("piece-review", "p1", status="ERROR")
-        self.tick()  # no independent replacement; parked
+        self.tick()  # no other reviewer to replace it; parked
+        self.assertEqual(self.thread()["state"], "needs-you")
         raw = json.loads((self.root / "fleet.json").read_text())
         raw["team"]["piece_reviewer"] = "codex"
         (self.root / "fleet.json").write_text(json.dumps(raw))
@@ -406,12 +413,12 @@ class ReviewTests(Planned):
         self.eng.team.tick()
         self.assertEqual(self.live("piece-review", "p1")["agent"], "codex")
 
-    def test_no_independent_reviewer_parks_after_first_failure(self):
-        self.built()  # the default final reviewer resolves to the same Claude model
+    def test_no_replacement_reviewer_parks_after_first_failure(self):
+        self.build_on_codex()  # the default final reviewer resolves to the same Claude model
         self.finish("piece-review", "p1", status="ERROR")
         self.tick()
         self.assertEqual(self.thread()["state"], "needs-you")
-        self.assertIn("no independent replacement", self.thread()["reason"])
+        self.assertIn("no other reviewer is available", self.thread()["reason"])
         self.git.open_pull.assert_not_called()
 
     def test_fallback_never_uses_the_builders_agent(self):
@@ -472,6 +479,105 @@ class ReviewTests(Planned):
         self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
         self.built()
         self.assertEqual(self.live("piece-review", "p1")["model"], "alternate-model")
+
+    def local_reviewer(self, agents=(), final_reviewer=None):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["piece_reviewer"] = "local"
+        raw["team"]["final_reviewer"] = final_reviewer or raw["team"]["final_reviewer"]
+        for agent_id, model in agents:
+            extra = dict(raw["agents"][0])
+            extra.update(id=agent_id, name=agent_id, handle=agent_id)
+            extra["engine"] = dict(extra["engine"], model=model)
+            extra["modes"] = ["direct"]
+            raw["agents"].append(extra)
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        return self.cfg.engine_for("local", "local").model
+
+    def test_with_no_other_model_the_builders_model_reviews_and_says_so(self):
+        model = self.local_reviewer()
+        self.built()
+        reviewer = self.live("piece-review", "p1")
+        self.assertEqual((reviewer["provider"], reviewer["model"]), ("local", model))
+        p = self.store.piece(self.job, "p1")
+        self.assertEqual(p["state"], "reviewing")
+        self.assertIn(f"reviewed by {model}, the builder's own model", p["note"])
+        self.assertIn("the builder's own model", self.store.attempt(reviewer["id"])["detail"])
+        said = [row for row in self.store.events(self.job) if row["event"].get("id", "").startswith("same-model")]
+        self.assertEqual([(row["piece_id"], row["role"]) for row in said], [("p1", "piece-review")])
+        self.assertEqual((said[0]["event"]["type"], said[0]["event"]["status"]), ("tool_call", "noted"))
+        self.assertIn(model, said[0]["event"]["output"])
+        self.assertFalse(self.store.repeated_tool_result(reviewer, threshold=1))
+        self.review("p1", "approve")
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "awaiting-ci")
+
+    def test_review_models_pairing_wins_over_alternate_fleet_model_and_same_model(self):
+        model = self.local_reviewer(agents=[("alternate", "alternate-model")])
+        self.cfg._cfg = dataclasses.replace(self.cfg._cfg, review_models=((model, "paired-model"),))
+        self.built()
+        reviewer = self.live("piece-review", "p1")
+        self.assertEqual(reviewer["model"], "paired-model")
+        self.assertEqual(self.store.attempt(reviewer["id"])["detail"], "")
+        self.assertNotIn("builder's own model", self.store.piece(self.job, "p1")["note"])
+
+    def test_a_retry_after_a_failed_reviewer_may_use_the_builders_model(self):
+        model = self.local_reviewer(final_reviewer="local")  # an all-local team, like devhost's
+        self.built()
+        self.store.update_attempt(self.live("piece-review", "p1")["id"], model="opus")  # it failed on another model
+        self.finish("piece-review", "p1", status="ERROR")
+        self.cfg._cfg = dataclasses.replace(self.cfg._cfg, review_models=(("opus", model),))
+        self.tick()
+        retry = self.live("piece-review", "p1")
+        self.assertEqual((retry["provider"], retry["model"]), ("local", model))
+        self.assertIn("the builder's own model", self.store.attempt(retry["id"])["detail"])
+
+    def test_a_failed_only_reviewer_retries_once_on_the_builders_local_model(self):
+        model = self.local_reviewer(agents=[("alternate", "alternate-model")])
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"].update(piece_reviewer="alternate", final_reviewer="alternate")
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        self.built()
+        first = self.live("piece-review", "p1")
+        self.assertEqual(first["model"], "alternate-model")
+        self.finish("piece-review", "p1", status="ERROR")
+        self.tick()
+        retry = self.live("piece-review", "p1")
+        self.assertEqual((retry["agent"], retry["provider"], retry["model"]), ("alternate", "local", model))
+        self.assertIn("the builder's own model", self.store.attempt(retry["id"])["detail"])
+        self.finish("piece-review", "p1", status="ERROR")
+        self.tick()
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("review failed twice", self.thread()["reason"])
+
+    def test_a_failed_same_model_reviewer_with_no_other_parks(self):
+        self.local_reviewer(final_reviewer="local")
+        self.built()
+        self.finish("piece-review", "p1", status="ERROR")
+        self.tick()
+        self.assertIsNone(self.live("piece-review", "p1"))
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("no other reviewer is available", self.thread()["reason"])
+
+    def test_same_model_review_is_recorded_before_the_worker_spawns(self):
+        model = self.local_reviewer()
+        seen = {}
+
+        def spawn(attempt_id, *args, **kwargs):
+            if self.store.attempt(attempt_id)["role"] != "piece-review" or seen:
+                return MagicMock()
+            seen["detail"] = self.store.attempt(attempt_id)["detail"]
+            seen["note"] = self.store.piece(self.job, "p1")["note"]
+            seen["events"] = [r for r in self.store.events(self.job)
+                              if r["event"].get("id", "").startswith("same-model")]
+            raise RuntimeError("docker timed out")
+
+        self.plan(piece("p1"))
+        self.finish("builder", "p1")
+        with patch.object(self.eng, "spawn", side_effect=spawn):
+            self.tick()
+        self.assertIn(model, seen["detail"])
+        self.assertIn("the builder's own model", seen["note"])
+        self.assertEqual(len(seen["events"]), 1)
 
 
 

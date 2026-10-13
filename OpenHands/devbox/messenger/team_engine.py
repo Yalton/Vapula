@@ -19,6 +19,9 @@ from messenger import lead, pieces, plan, review, team as team_rules, team_messa
 from messenger.store import FINAL, Store, agent_address, hash_team_token, now
 
 SAY_TYPE = "fleet.say"
+# The UI has no neutral notice event; a controller notice is a tool_call row in the role's activity (no callId,
+# status "noted", so the tool-loop and working-indicator checks skip it). fleet.say is the lead speaking.
+NOTICE_TOOL = "fleet: same-model review"
 BUILDER_GONE = "its builder left the team; waiting for the lead"
 FRONTIER = {"claude", "codex"}
 EXHAUSTED = "budget exhausted"  # the credential broker's refusal once a worker's budget is spent
@@ -26,6 +29,10 @@ EXHAUSTED = "budget exhausted"  # the credential broker's refusal once a worker'
 
 def repo_dir(repo):
     return f".fleet-repos/{repo.replace('/', '__')}"
+
+
+def same_model_note(model):
+    return f"reviewed by {model}, the builder's own model: no other reviewer model is available"
 
 
 def piece_pr_body(job, p, assumptions):
@@ -295,7 +302,10 @@ class TeamRunner:
         return models
 
     def _independent_review_engine(self, reviewer_model, builder_models, settings_doc):
-        """Pick an eligible local model outside every author model."""
+        """Pick an eligible local model outside every author model, or None when there is none.
+
+        A review on another model is preferred, not required: callers then review on the builder's model.
+        """
         models = [dict(self.e.cfg.review_models).get(reviewer_model)]
         models.extend(model for pair in self.e.cfg.review_models for model in pair)
         choices = [fleet_settings.ResolvedEngine("opencode", "local", model, settings_doc.fleet.local_endpoint)
@@ -373,8 +383,11 @@ class TeamRunner:
         return why
 
     def _start(self, job, *, role, agent, provider, workdir, clone, source, branch, prompt, settings,
-               piece_id="", resolved=None, read_only=False, writable=(), extra_repos=(), optional=(), files=None):
+               piece_id="", resolved=None, read_only=False, writable=(), extra_repos=(), optional=(), files=None,
+               detail=""):
         """Prepare a checkout (plus read-only *extra_repos* inside it) and start one worker.
+
+        A *detail* is stored on the new attempt before anything can fail.
 
         Returns (attempt id, "") or (None, why it could not start). *extra_repos* are
         (repo, source) pairs, checked out under .fleet-repos/; their starting shas
@@ -405,6 +418,8 @@ class TeamRunner:
                                                 runtime="opencode" if use_opencode else "openhands", model=model,
                                                 piece_id=piece_id, role=role, agent=agent,
                                                 continuation_of=quota_prior["id"] if quota_prior else 0)
+            if detail:
+                self.store.update_attempt(attempt_id, detail=detail)
             # The worker's bearer token for /team-mcp: only its hash is stored; finishing the attempt clears it.
             team_token = secrets.token_urlsafe(32)
             self.store.set_team_token(attempt_id, hash_team_token(team_token))
@@ -945,39 +960,53 @@ class TeamRunner:
             return
         reviewer = team["piece_reviewer"]
         builder_models = self._builder_models(job, p["id"])
+        same_model = ""  # set when the review runs on the builder's own model
         quota_prior = self._quota_prior(job, "piece-review", p["id"])
         if quota_prior is not None:
             reviewer = quota_prior["agent"] or reviewer
             provider = "local"
             chosen = self.e.cfg.engine_for(reviewer, provider)
             if chosen is not None and chosen.model in builder_models:
-                chosen = self._independent_review_engine(chosen.model, builder_models, settings_doc)
-                if chosen is None:
-                    return self._stuck(job, p, "no independent reviewer model is available")
-                provider = chosen.provider
+                swapped = self._independent_review_engine(chosen.model, builder_models, settings_doc)
+                if swapped is None:
+                    same_model = chosen.model
+                else:
+                    provider, chosen = swapped.provider, swapped
             note = f"continuing review on local model {chosen.model if chosen else 'local'}"
         elif p["failures"]:
             previous = self._attempts(job, "piece-review", p["id"])[-1]
             replacement = team["final_reviewer"]
-            provider = None
-            chosen = None
+            candidates = []  # (agent, provider, engine, model): reviewers other than the one that failed
             if replacement not in (reviewer, p["builder"]):
                 other_provider, _ = self.e.capacity.decide(self.e.cfg.contact(replacement))
                 if other_provider is not None:
                     other_engine = self.e.cfg.engine_for(replacement, other_provider)
                     other_model = other_engine.model if other_engine else launch.launched_model(other_provider)
-                    if (other_provider, other_model) != (previous["provider"], previous["model"]) \
-                            and other_model not in builder_models:
-                        reviewer, provider, chosen = replacement, other_provider, other_engine
-            if provider is None:
-                mapped = dict(self.e.cfg.review_models).get(previous["model"])
-                if mapped and mapped != previous["model"] and mapped not in builder_models:
-                    chosen = team_rules.reviewer_engine(previous["model"], previous["model"],
-                                                        self.e.cfg.review_models,
+                    if (other_provider, other_model) != (previous["provider"], previous["model"]):
+                        candidates.append((replacement, other_provider, other_engine, other_model))
+            mapped = dict(self.e.cfg.review_models).get(previous["model"])
+            if mapped and mapped != previous["model"]:
+                mapped_engine = team_rules.reviewer_engine(previous["model"], previous["model"],
+                                                           self.e.cfg.review_models,
+                                                           settings_doc.fleet.local_endpoint)
+                if mapped_engine is not None:
+                    candidates.append((reviewer, "local", mapped_engine, mapped_engine.model))
+            if not candidates and previous["model"] not in builder_models:
+                # The failed reviewer was the only one: once, review on the builder's local model.
+                built = self._attempts(job, "builder", p["id"])[-1]
+                if built["model"] and built["provider"] in fleet_settings.LOCAL_PROVIDERS:
+                    own = fleet_settings.ResolvedEngine("opencode", "local", built["model"],
                                                         settings_doc.fleet.local_endpoint)
-                    provider = "local" if chosen else None
+                    candidates.append((reviewer, "local", own, own.model))
+            # Prefer a model outside the builder's; the builder's own model reviews when it is all there is.
+            pick = next((c for c in candidates if c[3] not in builder_models), candidates[0] if candidates else None)
+            provider = chosen = None
+            if pick is not None:
+                reviewer, provider, chosen, picked_model = pick
+                if picked_model in builder_models:
+                    same_model = picked_model
             if provider is None:
-                reason = f"piece {p['id']} reviewer failed; no independent replacement is available"
+                reason = f"piece {p['id']} reviewer failed; no other reviewer is available to replace it"
                 self.store.update_piece(job["id"], p["id"], note=reason)
                 return self._needs_you(job, reason)
             note = f"retrying review with {chosen.model if chosen else provider} after reviewer failure"
@@ -992,14 +1021,25 @@ class TeamRunner:
             if chosen_model in builder_models:
                 swapped = self._independent_review_engine(chosen_model, builder_models, settings_doc)
                 if swapped is None:
-                    return self._stuck(job, p, "no independent reviewer model is available")
-                # The owner sees the substitution on the piece until its next state change.
-                note = f"reviewed by {swapped.model} instead of {chosen_model}: same model as the builder"
-                provider, chosen = swapped.provider, swapped
+                    same_model = chosen_model
+                else:
+                    # The owner sees the substitution on the piece until its next state change.
+                    note = f"reviewed by {swapped.model} instead of {chosen_model}: same model as the builder"
+                    provider, chosen = swapped.provider, swapped
         settings = self._repo_settings(p["repo"])
         n = len(self._attempts(job, "piece-review", p["id"])) + 1
+        detail = ""
+        if same_model:
+            # Recorded before the worker spawns, so a later failure cannot leave the review unrecorded.
+            detail = same_model_note(same_model)
+            note = f"{note}; {detail}" if note else detail
+            self.store.update_piece(job["id"], p["id"], note=note)
+            self.store.add_events(job["id"], [{
+                "id": f"same-model-review-{p['id']}-{n}", "timestamp": now(), "type": "tool_call",
+                "tool": NOTICE_TOOL, "status": "noted", "args": {"model": same_model},
+                "output": f"Piece {p['id']} is {detail}."}], piece_id=p["id"], role="piece-review")
         attempt_id, problem = self._start(
-            job, role="piece-review", piece_id=p["id"], agent=reviewer, provider=provider,
+            job, role="piece-review", piece_id=p["id"], agent=reviewer, provider=provider, detail=detail,
             resolved=chosen, workdir=self.e.workspace_root / f"{job['id']}-{p['id']}-review{n}",
             clone=p["checkout"], source=p["commit_sha"], branch=p["branch"],
             settings=self._budget(settings, provider), read_only=True, writable=(review.PIECE_FILE,),
@@ -1008,7 +1048,7 @@ class TeamRunner:
         if attempt_id is None:
             return self._reviewer_failed(job, p, team, settings_doc, f"the reviewer could not start: {problem}",
                                          chosen.model if chosen else "")
-        if p["note"] != note:
+        if p["note"] != note and not same_model:
             self.store.update_piece(job["id"], p["id"], note=note)
 
     def _reviewing(self, job, p, team, settings_doc):
@@ -1044,7 +1084,7 @@ class TeamRunner:
         self._start_build(job, self.store.piece(job["id"], p["id"]), team)
 
     def _reviewer_failed(self, job, p, team, settings_doc, problem, model):
-        """Retry with an independent reviewer once; never publish an unreviewed piece."""
+        """Retry once with a reviewer other than the one that failed; never publish an unreviewed piece."""
         if p["failures"] < 1:
             self.store.update_piece(job["id"], p["id"], failures=p["failures"] + 1)
             return self._start_review(job, self.store.piece(job["id"], p["id"]), team, settings_doc)
