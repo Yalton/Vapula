@@ -11,8 +11,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -121,6 +123,48 @@ def _run(args: list[str], *, env: dict[str, str] | None = None,
     """Run docker; *env* adds the values that `env_args` names on its argv."""
     return subprocess.run([DOCKER, *args], text=True, capture_output=True, check=True,
                           env={**os.environ, **env} if env else None, **kwargs)
+
+
+# Messenger stores the last 500 characters of a launch error as the attempt
+# detail (engine._clean), after a "docker run exited N: " prefix.
+LAUNCH_DIAGNOSTIC_LIMIT = 400
+_DOCKER_HELP = re.compile(r"^(Run|See) 'docker \w+ --help'.*$", re.MULTILINE)
+
+
+def launch_diagnostic(stderr: str | None, values: dict[str, str] | None) -> str:
+    """Docker's reason for a failed launch, safe to store in an attempt's detail.
+
+    Removes every value the launch forwarded through the environment (and
+    strings inside an OpenCode config) plus credential-shaped pairs, drops
+    Docker's help hint, and keeps the end: the daemon's reason follows any
+    pull output.
+    """
+    detail = _DOCKER_HELP.sub("", stderr or "").strip()
+    if values:
+        # Flags such as CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 are not secrets, and
+        # replacing every "1" would destroy the reason; credentials are long.
+        secrets_to_hide = [value for value in values.values() if len(value) >= 8]
+        config = values.get("OPENCODE_CONFIG_CONTENT")
+        if config:
+            try:
+                def strings(value):
+                    if isinstance(value, dict):
+                        for nested in value.values():
+                            yield from strings(nested)
+                    elif isinstance(value, list):
+                        for nested in value:
+                            yield from strings(nested)
+                    elif isinstance(value, str) and len(value) >= 8:
+                        yield value
+                secrets_to_hide.extend(strings(json.loads(config)))
+            except ValueError:
+                pass
+        for value in sorted(set(secrets_to_hide), key=len, reverse=True):
+            detail = detail.replace(value, "[redacted]")
+    detail = re.sub(r"(?i)(authorization|api[_-]?key|token|password)\s*[:=]\s*\S+",
+                    r"\1=[redacted]", detail)
+    detail = re.sub(r"\n\s*\n+", "\n", detail)
+    return detail[-LAUNCH_DIAGNOSTIC_LIMIT:] or "Docker returned no stderr"
 
 
 def env_args(values: dict[str, str]) -> list[str]:
