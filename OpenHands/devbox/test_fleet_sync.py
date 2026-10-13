@@ -104,6 +104,61 @@ class IssueSnapshotTests(unittest.TestCase):
         ])
 
 
+def use_temp_bd(test):
+    """Point fleet.beads at a fresh bd workspace for the length of *test*."""
+    temp = tempfile.TemporaryDirectory()
+    test.addCleanup(temp.cleanup)
+    db = Path(temp.name)
+    subprocess.run(["git", "init", "-q", str(db)], check=True)
+    subprocess.run([shutil.which("bd"), "init", "--prefix", "t", "--non-interactive",
+                    "--init-if-missing", "--stealth"], cwd=db, check=True,
+                   capture_output=True, text=True)
+    for name, value in (("BD_BIN", shutil.which("bd")), ("DB_DIR", db)):
+        patcher = patch.object(sync.beads, name, value)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
+@unittest.skipUnless(shutil.which("bd") and shutil.which("git"), "real bd and git required")
+class RealLinkBlockersTests(unittest.TestCase):
+    """The skip in _link_one reads bd list's own row shape, so check it on bd."""
+
+    def setUp(self):
+        use_temp_bd(self)
+        self.ids = sync.sync_repo("o/r", [issue(1), issue(2), issue(3)], existing={})
+        self.found = {sync.external_ref("o/r", 2): [("o/r", 1, "open"), ("o/r", 3, "open")]}
+
+    def link(self):
+        """Run link_blockers on a fresh listing; return the dep adds it made."""
+        existing = sync.beads.index_by_external_ref()
+        with patch.object(sync.beads, "dep_add", wraps=sync.beads.dep_add) as dep_add:
+            sync.link_blockers(["o/r"], self.ids, self.found, existing)
+        return [c.args for c in dep_add.call_args_list]
+
+    def blockers_of(self, ref):
+        row = sync.beads.index_by_external_ref()[ref]
+        return sorted(d["depends_on_id"] for d in row.get("dependencies") or []
+                      if d["type"] == "blocks")
+
+    def test_links_are_added_once_and_then_left_alone(self):
+        ref = sync.external_ref("o/r", 2)
+        first, third = self.ids[sync.external_ref("o/r", 1)], self.ids[sync.external_ref("o/r", 3)]
+
+        self.assertEqual(sorted(self.link()), sorted([(self.ids[ref], first),
+                                                      (self.ids[ref], third)]))
+        self.assertEqual(self.link(), [])
+        self.assertEqual(self.blockers_of(ref), sorted([first, third]))
+
+    def test_a_link_removed_outside_the_sync_is_added_back(self):
+        ref = sync.external_ref("o/r", 2)
+        first = self.ids[sync.external_ref("o/r", 1)]
+        self.link()
+        sync.beads.dep_remove(self.ids[ref], first)
+
+        self.assertEqual(self.link(), [(self.ids[ref], first)])
+        self.assertIn(first, self.blockers_of(ref))
+
+
 @unittest.skipUnless(shutil.which("bd") and shutil.which("git"), "real bd and git required")
 class SnapshotRoundTripTests(unittest.TestCase):
     """The digest is taken over Gitea's text and checked against what bd gives
@@ -119,17 +174,7 @@ class SnapshotRoundTripTests(unittest.TestCase):
     ]
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        db = Path(self.temp.name)
-        subprocess.run(["git", "init", "-q", str(db)], check=True)
-        subprocess.run([shutil.which("bd"), "init", "--prefix", "t", "--non-interactive",
-                        "--init-if-missing", "--stealth"], cwd=db, check=True,
-                       capture_output=True, text=True)
-        for name, value in (("BD_BIN", shutil.which("bd")), ("DB_DIR", db)):
-            patcher = patch.object(sync.beads, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        use_temp_bd(self)
 
     def test_projected_text_reads_back_with_the_digest_it_was_given(self):
         issues = [{"number": n, "title": title, "body": body}
@@ -264,6 +309,48 @@ class LinkBlockersTests(unittest.TestCase):
 
     def _ids(self, existing):
         return {ref: bead["id"] for ref, bead in existing.items() if ref.startswith("gitea-o/")}
+
+    def test_an_existing_link_is_not_added_again(self):
+        # Every dep add is a Dolt write, and any write makes the scanner list
+        # the fleet again (vap-nbzp), so a link already there is left alone.
+        existing = self._linked("bead-1")
+
+        sync.link_blockers(["o/r", "o/a"], self._ids(existing),
+                           {"gitea-o/r#2": [("o/r", 1, "open"), ("o/r", 3, "open")]},
+                           existing=existing)
+
+        self.assertEqual((self.deps, self.removed), ([("bead-2", "bead-3")], []))
+
+    def test_a_link_of_another_type_does_not_count_as_the_blocking_link(self):
+        existing = self._linked()
+        existing["gitea-o/r#2"]["dependencies"] = [
+            {"issue_id": "bead-2", "depends_on_id": "bead-1", "type": "related"}]
+
+        sync.link_blockers(["o/r", "o/a"], self._ids(existing),
+                           {"gitea-o/r#2": [("o/r", 1, "open")]}, existing=existing)
+
+        self.assertEqual(self.deps, [("bead-2", "bead-1")])
+
+    def test_a_row_without_dependencies_still_gets_its_link(self):
+        # bd list leaves the key out for a bead with no dependencies.
+        existing = self._linked()
+        del existing["gitea-o/r#2"]["dependencies"]
+
+        sync.link_blockers(["o/r", "o/a"], self._ids(existing),
+                           {"gitea-o/r#2": [("o/r", 1, "open")]}, existing=existing)
+
+        self.assertEqual(self.deps, [("bead-2", "bead-1")])
+
+    def test_a_row_for_another_bead_does_not_suppress_the_link(self):
+        # Only the known row's own links say what bead_id already has.
+        existing = self._linked("bead-1")
+        ids = self._ids(existing)
+        ids["gitea-o/r#2"] = "bead-2-new"
+
+        sync.link_blockers(["o/r", "o/a"], ids,
+                           {"gitea-o/r#2": [("o/r", 1, "open")]}, existing=existing)
+
+        self.assertIn(("bead-2-new", "bead-1"), self.deps)
 
     def test_a_dependency_deleted_in_gitea_is_removed_from_beads(self):
         existing = self._linked("bead-1", "bead-3")
