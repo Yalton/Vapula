@@ -487,6 +487,22 @@ class RuntimeModelTests(unittest.TestCase):
         self.assertIn("qwen3-coder:30b", fleet["models"])
         self.assertEqual(make.call_args.kwargs["model"], "qwen3-coder:30b")
 
+    def test_launch_gives_a_team_worker_the_team_endpoint(self):
+        worker = MagicMock(container="c", endpoint="http://e", password="pw")
+        worker.client.return_value.aclose = AsyncMock()
+        harness = MagicMock(session_id="ses_1")
+        harness.create_session = AsyncMock()
+        url = "http://172.17.0.1:8801/team-mcp"
+        with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": url}), \
+             patch("messenger.opencode_runtime.start_opencode_worker", AsyncMock(return_value=worker)) as start, \
+             patch("messenger.opencode_runtime.OpenCodeHarness", return_value=harness):
+            self.runtime.launch("/w", "c", team_token="team-token-0123456789")
+            self.runtime.launch("/w", "c")
+        team, plain = (json.loads(call.args[1])["mcp"] for call in start.call_args_list)
+        self.assertEqual(team["team"], {"type": "remote", "url": url, "oauth": False, "enabled": True,
+                                        "headers": {"Authorization": "Bearer team-token-0123456789"}})
+        self.assertNotIn("team", plain)
+
     def test_a_turn_runs_the_model_its_attempt_recorded(self):
         harness = MagicMock()
         harness.resume_session = AsyncMock(return_value=False)

@@ -18,6 +18,8 @@ from messenger import worker_events
 WORKER = isolation.Worker("fleet-worker-0123456789abcdef", claude_worker.ENDPOINT, claude_worker.KEY,
                           "3f1c2c55-0000-4000-8000-000000000000", isolation.CLAUDE_CODE)
 STAMP = "2026-10-04T16:00:00.123456789Z"
+TEAM_URL = "http://172.17.0.1:8801/team-mcp"
+TEAM_TOKEN = "team-token-0123456789"
 
 
 def logs(*messages):
@@ -179,6 +181,54 @@ class LaunchTests(unittest.TestCase):
                                                read_only=True, writable=(".fleet-plan.json",))
         self.assertNotIn("--mcp-config", args[-1])
         self.assertNotIn("FLEET_MCP_CONFIG", envs)
+
+    def team_launch(self, url=TEAM_URL, team_token=TEAM_TOKEN, **kwargs):
+        with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": url}):
+            return claude_worker.launch_args(WORKER.container, Path("/w"), "p", "tok", "sess",
+                                             team_token=team_token, **kwargs)
+
+    def test_a_team_worker_gets_the_team_endpoint_beside_its_servers(self):
+        args, envs = self.team_launch()
+        servers = json.loads(envs["FLEET_MCP_CONFIG"])["mcpServers"]
+        self.assertEqual(set(servers), {"serena", "playwright", "eyesol8", "team"})
+        self.assertEqual(servers["team"], {"type": "http", "url": TEAM_URL,
+                                           "headers": {"Authorization": f"Bearer {TEAM_TOKEN}"}})
+        self.assertEqual(args[-1], claude_worker.COMMAND + claude_worker.MCP_FLAG)
+        # Without the image servers the team entry still brings --mcp-config.
+        with patch.object(claude_worker, "MCP", ()):
+            args, envs = self.team_launch()
+        self.assertEqual(set(json.loads(envs["FLEET_MCP_CONFIG"])["mcpServers"]), {"team"})
+        self.assertEqual(args[-1], claude_worker.COMMAND + claude_worker.MCP_FLAG)
+
+    def test_the_team_token_is_never_on_the_docker_argv(self):
+        for read_only in (False, True):
+            args, envs = self.team_launch(read_only=read_only)
+            self.assertIn(TEAM_TOKEN, envs["FLEET_MCP_CONFIG"])
+            self.assertFalse([arg for arg in args if TEAM_TOKEN in arg])
+        with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": TEAM_URL}), patch.object(isolation, "_run") as run:
+            claude_worker.start(".", "p", name=WORKER.container, token="tok", team_token=TEAM_TOKEN)
+        self.assertFalse([arg for arg in run.call_args.args[0] if TEAM_TOKEN in arg])
+        self.assertIn(TEAM_TOKEN, run.call_args.kwargs["env"]["FLEET_MCP_CONFIG"])
+
+    def test_a_read_only_team_worker_gets_only_the_team_endpoint_and_its_tools(self):
+        args, envs = self.team_launch(read_only=True, writable=(".fleet-plan.json",))
+        self.assertEqual(set(json.loads(envs["FLEET_MCP_CONFIG"])["mcpServers"]), {"team"})
+        command = args[-1]
+        self.assertTrue(command.endswith(claude_worker.MCP_FLAG))
+        # --tools lists built-in tools only; MCP tools stay visible and need approval.
+        self.assertIn("--tools Read,Glob,Grep,Write --allowedTools 'Read' 'Glob' 'Grep' "
+                      "'Edit(//workspace/.fleet-plan.json)' 'mcp__team__send_to_agent' "
+                      "'mcp__team__read_inbox' 'mcp__team__list_team' --model", command)
+        self.assertNotIn("--dangerously-skip-permissions", command)
+
+    def test_no_team_url_or_no_team_token_changes_nothing(self):
+        for read_only in (False, True):
+            with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": ""}):
+                plain = claude_worker.launch_args(WORKER.container, Path("/w"), "p", "tok", "sess",
+                                                  read_only=read_only)
+            for url, team_token in (("", TEAM_TOKEN), (TEAM_URL, None), (TEAM_URL, ""),
+                                    ("172.17.0.1:8801/team-mcp", TEAM_TOKEN)):
+                self.assertEqual(self.team_launch(url, team_token, read_only=read_only), plain)
 
     def test_read_only_start_passes_the_limits_to_docker(self):
         with patch.object(isolation, "_run") as run:

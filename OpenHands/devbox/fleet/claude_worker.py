@@ -22,6 +22,7 @@ import uuid
 
 from fleet import broker_client, isolation
 from fleet.harness_contract import stable_event_id
+from fleet.opencode_config import TEAM_MCP_NAME, TEAM_TOOLS, team_mcp_url
 from fleet.opencode_event_size import truncate_tool_call
 
 # This alias resolves to the current Opus model.
@@ -56,7 +57,8 @@ WORKSPACE = "/workspace"
 # MCP servers a writing worker's Claude Code starts, by name. worker-image/
 # installs their commands (and a headless Chromium and Xvfb); fleet/image_smoke.py starts
 # each exactly as written here. A read-only worker gets none: dontAsk would
-# deny their tools anyway.
+# deny their tools anyway. A team worker, read-only or not, also gets the team
+# endpoint (team_server).
 MCP_SERVERS = {
     # One fixed project, the checkout, in the context written for Claude Code
     # (it drops Serena's tools that duplicate Claude Code's own). The image's
@@ -88,20 +90,41 @@ def mcp_names(value: str) -> tuple[str, ...]:
 MCP = mcp_names(os.environ.get("FLEET_CLAUDE_MCP", "serena,playwright,eyesol8"))
 
 
-def mcp_config(names: tuple[str, ...]) -> str:
-    """The --mcp-config JSON for the named MCP_SERVERS."""
+def mcp_config(names: tuple[str, ...], extra: dict | None = None) -> str:
+    """The --mcp-config JSON for the named MCP_SERVERS, plus *extra* entries."""
     unknown = [name for name in names if name not in MCP_SERVERS]
     if unknown:
         raise ValueError(f"unknown MCP servers in FLEET_CLAUDE_MCP: {', '.join(unknown)}")
-    return json.dumps({"mcpServers": {name: MCP_SERVERS[name] for name in names}})
+    return json.dumps({"mcpServers": {**{name: MCP_SERVERS[name] for name in names}, **(extra or {})}})
 
 
-def read_only_flags(writable: tuple[str, ...] = ()) -> str:
-    """Claude Code flags replacing --dangerously-skip-permissions for a read-only worker."""
+def team_server(team_token: str | None) -> dict:
+    """The team endpoint's --mcp-config entry for a team worker; none otherwise.
+
+    Checked against Claude Code 2.1.289 with a fake API and a fake MCP server:
+    an http entry's headers go with every MCP request, and the token never
+    appears in the stream-json output (the container log).
+    """
+    url = team_mcp_url(team_token)
+    if not url:
+        return {}
+    return {TEAM_MCP_NAME: {"type": "http", "url": url,
+                            "headers": {"Authorization": f"Bearer {team_token}"}}}
+
+
+def read_only_flags(writable: tuple[str, ...] = (), *, team: bool = False) -> str:
+    """Claude Code flags replacing --dangerously-skip-permissions for a read-only worker.
+
+    *team* approves the team endpoint's tools. --tools lists built-in tools
+    only: in Claude Code 2.1.289 MCP tools stay visible beside it, and
+    dontAsk refuses them unless --allowedTools names each as mcp__team__<tool>.
+    """
     from fleet import launch
     names = launch.writable_names(writable)
     tools = READ_TOOLS + (("Write",) if names else ())
     allowed = READ_TOOLS + tuple(f"Edit(/{WORKSPACE}/{name})" for name in names)
+    if team:
+        allowed += tuple(f"mcp__{TEAM_MCP_NAME}__{tool}" for tool in TEAM_TOOLS)
     return ("--permission-mode dontAsk --tools " + ",".join(tools) +
             " --allowedTools " + " ".join(f"'{rule}'" for rule in allowed))
 # Where a worker with a controller-owned state directory keeps CLAUDE_CONFIG_DIR.
@@ -131,11 +154,13 @@ def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str
     """The docker argv and the environment values it forwards (`isolation.env_args`).
 
     *model* is the agent's model from the settings; MODEL (the env default) otherwise.
-    *team_token* is a team worker's /team-mcp token, accepted and not yet used.
+    *team_token* is a team worker's /team-mcp token: it adds the team entry,
+    which travels in FLEET_MCP_CONFIG like every MCP entry, never on the argv.
     """
+    team = team_server(team_token)
     command = RESUME_COMMAND if resume else COMMAND
     if read_only:
-        command = command.replace("--dangerously-skip-permissions", read_only_flags(writable))
+        command = command.replace("--dangerously-skip-permissions", read_only_flags(writable, team=bool(team)))
     env = {
         **broker_client.worker_env("claude", token),
         "FLEET_PROMPT": prompt, "FLEET_CLAUDE_MODEL": model or MODEL, "FLEET_SESSION": session,
@@ -143,8 +168,9 @@ def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
         **isolation.catalog_env(),
     }
-    if MCP and not read_only:
-        env["FLEET_MCP_CONFIG"] = mcp_config(MCP)
+    servers = () if read_only else MCP
+    if servers or team:
+        env["FLEET_MCP_CONFIG"] = mcp_config(servers, team)
         command += MCP_FLAG
     mount = []
     if state is not None:

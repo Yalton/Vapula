@@ -67,11 +67,11 @@ class OpenCodeRuntime:
             raise
 
     def _config(self, model=None, base_url=None, team_token=None) -> str:
-        """*team_token* is a team worker's /team-mcp token, accepted and not yet used."""
+        """*team_token* is a team worker's /team-mcp token; it adds the team MCP entry."""
         url = base_url or self.base_url
         return local_model_config(
             model or self.model, url, context_tokens=131072, output_tokens=16384,
-            api_key="headroom-local" if "8787" in url else None,
+            api_key="headroom-local" if "8787" in url else None, team_token=team_token,
         )
 
     def launch(self, workspace: str, name: str, *, model=None, base_url=None, team_token=None) -> RuntimeWorker:
