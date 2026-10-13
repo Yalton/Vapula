@@ -6378,5 +6378,100 @@ class ScannerVerifyDeadlineTests(unittest.TestCase):
         return str(raised.exception)
 
 
+class ScanPassListingTests(unittest.TestCase):
+    """vap-nbzp: each `bd list --all` opens the whole embedded Dolt store on
+    devhost's slow disk, and nearly every phase of a pass starts by listing the
+    fleet. A pass lists once, and again only after it has written."""
+
+    ROWS = [
+        {"id": "fleet-1", "external_ref": "gitea-o/r#1", "status": "open", "title": "t",
+         "labels": ["tier:local"], "metadata": {"repo": "o/r", "issue": 1}},
+        {"id": "fleet-2", "external_ref": "gitea-o/r#2", "status": "closed", "title": "u",
+         "labels": ["tier:local"], "metadata": {"repo": "o/r", "issue": 2}},
+    ]
+
+    def scan_once(self, problem=None):
+        """Run one whole pass against a fake bd; return the bd subcommands it ran."""
+        ran = []
+
+        def bd(command, **kwargs):
+            args = command[command.index("-C") + 2:]
+            if args[0] == "--actor":
+                args = args[2:]
+            ran.append(args)
+            out = json.dumps(self.ROWS) if args[0] == "list" else "[]"
+            return subprocess.CompletedProcess(command, 0, out, "")
+
+        state = tempfile.mkdtemp(prefix="fleet-state-test-")
+        self.addCleanup(shutil.rmtree, state, True)
+        server = MagicMock()
+        server.reachable.return_value = False
+        self.stderr = io.StringIO()
+        patches = [
+            patch.object(scan.beads.subprocess, "run", side_effect=bd),
+            patch("sys.argv", ["agent-fleet-scan.py"]),
+            patch.dict(os.environ, {"GITEA_TOKEN": "token"}),
+            patch.object(scan, "STATE_DIR", Path(state)),
+            patch.object(scan, "arm_watchdog"), patch.object(scan, "phase"),
+            patch.object(scan, "load_fleet_settings"),
+            patch.object(scan, "bot_login", return_value="bot"),
+            patch.object(scan, "tracked_repos", return_value=["o/r"]),
+            patch.object(scan, "project_settings", return_value={
+                "tier": "local", "integration_branch": "integration",
+                "ladder": ["local", "frontier"]}),
+            patch.object(scan, "open_issues", return_value=[
+                {"number": 1, "title": "t", "labels": [{"name": "agent"}]}]),
+            patch.object(scan, "blockers", return_value=[]),
+            patch.object(scan, "preflight_problem", return_value=problem),
+            patch.object(scan, "ensure_tier_labels"),
+            patch.object(scan, "ensure_integration_branch"),
+            patch.object(scan, "gitea", return_value=[]),
+            patch.object(scan, "server_beads", server),
+            patch.object(scan.isolation, "running_workers", return_value=set()),
+            patch.object(scan.isolation, "reap_stale_verifiers", return_value=[]),
+            patch.object(scan, "provider_usage", return_value={}),
+            patch.object(scan, "open_review_pull"),
+            patch("builtins.print"), patch("sys.stderr", self.stderr),
+        ]
+        for active in patches:
+            active.start()
+        try:
+            scan.main()
+        finally:
+            for active in reversed(patches):
+                active.stop()
+        return ran
+
+    def test_an_idle_pass_lists_the_fleet_once_before_dispatch(self):
+        # Before vap-nbzp this pass listed 19 times. Dispatch's claim attempt is
+        # its only write; the review phase after it lists once more.
+        ran = self.scan_once()
+        names = [args[0] for args in ran]
+        self.assertEqual(names.count("list"), 2, (ran, self.stderr.getvalue()))
+        claim = next(i for i, args in enumerate(ran) if "--claim" in args)
+        self.assertEqual(names[:claim].count("list"), 1)
+        self.assertNotIn("update", names)
+
+    def test_a_pass_never_lists_twice_without_a_write_between(self):
+        for problem in (None, "no verify command"):
+            ran = self.scan_once(problem)
+            self.assertGreater(len(ran), 1)
+            last = None
+            for args in ran:
+                if args[0] == "list":
+                    self.assertNotEqual(last, "list", (problem, ran))
+                    last = "list"
+                elif args[0] not in {"ready", "show"} or "--claim" in args:
+                    last = "write"
+
+    def test_a_write_mid_pass_costs_one_more_listing(self):
+        quiet = [args[0] for args in self.scan_once()].count("list")
+        held = self.scan_once("no verify command")
+        self.assertIn(["update", "fleet-1", "--set-metadata", "phase=stuck",
+                       "--set-metadata", "preflight_blocked=no verify command",
+                       "--set-metadata", "stuck_reason=no verify command", "--json"], held)
+        self.assertEqual([args[0] for args in held].count("list"), quiet + 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4219,7 +4219,9 @@ def _main():
 
 def main():
     try:
-        with scan_lock():
+        # The lock makes this pass the fleet database's only writer, so one
+        # listing serves every phase until the pass itself writes (vap-nbzp).
+        with scan_lock(), beads.scan_snapshot():
             return _main()
     except RuntimeError as exc:
         if "controller lock" not in str(exc):

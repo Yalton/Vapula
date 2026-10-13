@@ -8,6 +8,7 @@ wherever it is convenient.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -54,17 +55,88 @@ class BdError(subprocess.CalledProcessError):
         return f"{super().__str__()}: {reason}" if reason else super().__str__()
 
 
+class _Snapshot:
+    """What one scan pass has read from the fleet database (vap-nbzp).
+
+    Every bd call opens the whole embedded Dolt store, which on devhost's disk
+    is the slowest thing a scan does, and nearly every phase starts by listing
+    every bead. The scanner is the database's only writer and holds the
+    controller lock for the whole pass, and every write it makes goes through
+    run() below, so a listing stays exact until this process writes.
+    """
+
+    def __init__(self):
+        # The last `list --all` result, serialised, while no write has followed it.
+        self.listing = None
+        # Rows of that listing for the beads no write has touched since, keyed
+        # by id. Only their metadata and labels are compared (set_metadata,
+        # set_labels), which no write to another bead can change.
+        self.rows = {}
+        self.writes = 0
+
+    def wrote(self, args):
+        self.writes += 1
+        self.listing = None
+        touched = _touched(args)
+        if touched is None:
+            self.rows.clear()
+        for bead_id in touched or ():
+            self.rows.pop(bead_id, None)
+
+
+_snapshot = None
+
+
+@contextlib.contextmanager
+def scan_snapshot():
+    """List the fleet at most once between writes for the duration of the block.
+
+    Only for a caller that is the database's sole writer for the whole block --
+    the scanner under its controller lock. Outside it every read runs bd.
+    """
+    global _snapshot
+    previous, _snapshot = _snapshot, _Snapshot()
+    try:
+        yield
+    finally:
+        _snapshot = previous
+
+
+# bd subcommands that never change the database. `ready --claim` does.
+_READS = {"list", "show", "ready", "count"}
+
+
+def _is_read(args):
+    return bool(args) and args[0] in _READS and "--claim" not in args
+
+
+def _touched(args):
+    """The bead ids a write can change, or None when it could be any."""
+    if args[0] in {"update", "close", "reopen", "unclaim", "assign"} and len(args) > 1:
+        return {args[1]}
+    if args[0] == "dep" and len(args) > 3:
+        return {args[2], args[3]}
+    if args[0] == "create":
+        return set()  # a new bead, which no listed row is
+    return None
+
+
 def run(args, *, actor=None):
     """Invoke bd and return stdout. Global flags precede the subcommand."""
     command = [BD_BIN, "-C", str(DB_DIR)]
     if actor:
         command += ["--actor", actor]
     command += args
+    snapshot = _snapshot
     try:
         result = subprocess.run(command, capture_output=True, text=True, check=True,
                                 timeout=TIMEOUT_SECONDS)
     except subprocess.CalledProcessError as exc:
         raise BdError(exc.returncode, exc.cmd, exc.output, exc.stderr) from None
+    finally:
+        # A failed or timed-out write may still have landed.
+        if snapshot is not None and not _is_read(args):
+            snapshot.wrote(args)
     return result.stdout
 
 
@@ -82,8 +154,21 @@ def list_all():
     `bd list` hides closed issues by default. The sync needs them: a bead closed
     because its work merged must not be recreated from the still-open Gitea issue
     on the next scan.
+
+    Inside scan_snapshot() the listing is reused until the next write. Each
+    call still returns its own rows, so a caller editing one cannot change
+    what the next caller reads.
     """
-    return run_json(["list", "--all"])
+    snapshot = _snapshot
+    if snapshot is not None and snapshot.listing is not None:
+        return json.loads(snapshot.listing)
+    writes = snapshot.writes if snapshot is not None else 0
+    rows = run_json(["list", "--all"])
+    if snapshot is not None and snapshot.writes == writes:
+        snapshot.listing = json.dumps(rows)
+        snapshot.rows = {row["id"]: row for row in json.loads(snapshot.listing)
+                         if isinstance(row, dict) and row.get("id")}
+    return rows
 
 
 def index_by_external_ref():
@@ -114,7 +199,42 @@ def create(title, *, body, external_ref, metadata, labels=None):
     return _first(run_json(args))["id"]
 
 
+def _listed_row(bead_id):
+    """The bead's row as last listed in this scan pass, if no write has touched it since."""
+    return _snapshot.rows.get(bead_id) if _snapshot is not None else None
+
+
+def _metadata_unchanged(metadata, key, value):
+    """True only when `--set-metadata key=value` would leave *metadata* as it is.
+
+    bd types a value it can read as a JSON number or boolean ("2" is stored as
+    2, "true" as true) and keeps anything else as the string it was given,
+    including JSON object text (checked against bd 1.3.0, RealBdNoOpWriteTests).
+    Anything less certain than that counts as a change and is written.
+    """
+    if not isinstance(metadata, dict) or key not in metadata:
+        return False
+    stored, text = metadata[key], f"{value}"
+    if isinstance(stored, str):
+        if stored != text:
+            return False
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return True
+        return isinstance(parsed, dict)
+    if isinstance(stored, (bool, int, float)):
+        return text == json.dumps(stored)
+    return False
+
+
 def set_metadata(bead_id, **fields):
+    """Set metadata fields. A write that would store exactly what the bead
+    already holds is skipped: each one rewrites the Dolt journal."""
+    row = _listed_row(bead_id)
+    if fields and row is not None and all(
+            _metadata_unchanged(row.get("metadata"), key, value) for key, value in fields.items()):
+        return
     args = ["update", bead_id]
     for key, value in sorted(fields.items()):
         args += ["--set-metadata", f"{key}={value}"]
@@ -209,7 +329,14 @@ def ready_claim(*, actor, labels=None, exclude_labels=None):
 
 def set_labels(bead_id, labels):
     """Replace a bead's labels. Used by escalation, which moves a tier rather
-    than accumulating one."""
+    than accumulating one. Setting the set the bead already has is skipped."""
+    labels = list(labels)
+    row = _listed_row(bead_id)
+    plain = all(isinstance(label, str) and label and label == label.strip() and "," not in label
+                for label in labels)
+    if row is not None and labels and plain and len(set(labels)) == len(labels) \
+            and sorted(labels) == sorted(row.get("labels") or [], key=str):
+        return
     run_json(["update", bead_id, "--set-labels", ",".join(labels)])
 
 
