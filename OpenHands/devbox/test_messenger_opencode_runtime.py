@@ -412,7 +412,8 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                 else:
                     self.fail("initial OpenCode prompt was not submitted before steering")
                 status, _, result = call("POST", f"/api/threads/{thread_id}/messages",
-                                          {"text": "Now reply exactly STEERED."}, cookie)
+                                          {"text": "Stop the earlier task and change no files. "
+                                           "Reply with only the word STEERED."}, cookie)
                 self.assertEqual(status, 202)
                 eng.step(store.thread(thread_id))
                 delivered = store.messages(thread_id)

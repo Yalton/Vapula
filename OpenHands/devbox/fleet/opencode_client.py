@@ -51,6 +51,15 @@ class OpenCodeClient:
         response = await self.http.post(f"{self.base_url}/session/{session_id}/abort")
         response.raise_for_status()
 
+    async def dispose_instance(self) -> None:
+        """Drop the server's in-memory state for its directory; stored sessions remain.
+
+        OpenCode rebuilds the instance on the next request. Open event streams
+        go silent, so subscribe again afterwards.
+        """
+        response = await self.http.post(f"{self.base_url}/instance/dispose")
+        response.raise_for_status()
+
     async def reject_permission(self, request_id: str, message: str) -> None:
         """Refuse a pending permission request; *message* reaches the model."""
         response = await self.http.post(f"{self.base_url}/permission/{request_id}/reply",
