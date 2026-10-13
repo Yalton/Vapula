@@ -222,13 +222,23 @@ class ValidateTests(unittest.TestCase):
 
     def test_a_batch_may_not_pass_the_jobs_remaining_messages(self):
         existing = [dict(piece(f"p{i}"), state="building") for i in (1, 2, 3)] + [dict(piece("p4"), state="merged")]
-        batch = [self.message("p1"), self.message("builders")]  # one, then one per unfinished piece
+        batch = [self.message("p1"), self.message("builders", "all")]  # one, then one per unfinished piece
         self.assertEqual(lead.validate(batch, pieces=existing, **self.KW, messages_left=4), [])
         self.assertEqual(lead.validate(batch, pieces=existing, **self.KW), [])  # not counted
         problems = lead.validate(batch, pieces=existing, **self.KW, messages_left=3)
         self.assertEqual(problems, ["the batch sends 4 messages and the job may send 3 more"])
         self.assertTrue(lead.validate([self.message("p1")], pieces=existing, **self.KW, messages_left=0))
         self.assertEqual(lead.validate([{"say": "no messages"}], pieces=existing, **self.KW, messages_left=0), [])
+
+    def test_messages_the_store_refuses_or_skips_as_repeats_are_not_counted(self):
+        existing = [dict(piece(f"p{i}"), state="building") for i in (1, 2, 3)]
+        recent = {("p1", "rebase"), ("p2", "rebase"), ("reviewer:p1", "look")}
+        batch = [self.message("builders", "rebase"), self.message("reviewer:p1", "look"),
+                 self.message("p3", "twice"), self.message("p3", "twice")]
+        # Only p3's first message stores a row: the broadcast skips p1 and p2, the others are repeats.
+        self.assertEqual(lead.validate(batch, pieces=existing, **self.KW, messages_left=2, lead_sent=recent), [])
+        self.assertTrue(lead.validate(batch, pieces=existing, **self.KW, messages_left=1))
+        self.assertEqual(lead.validate(batch[:1], pieces=existing, **self.KW, messages_left=1, lead_sent=recent), [])
 
 
 class StateTests(unittest.TestCase):
@@ -242,8 +252,9 @@ class StateTests(unittest.TestCase):
         self.assertEqual(state["request"], "Add co-op")
         self.assertEqual(state["pieces"][0]["review_notes"], ["fine"])
         self.assertEqual(set(state), {"request", "messages", "repos", "builders", "pieces", "final_reviews",
-                                      "checkpoint", "limits", "older_merged_by_repo", "agent_messages"})
-        self.assertEqual(state["agent_messages"], [])
+                                      "checkpoint", "limits", "older_merged_by_repo", "agent_messages",
+                                      "message_refusals"})
+        self.assertEqual((state["agent_messages"], state["message_refusals"]), ([], []))
 
     def test_agent_messages_list_earlier_ones_first_marked_earlier(self):
         def message(text, sender="p2"):
@@ -252,12 +263,15 @@ class StateTests(unittest.TestCase):
 
         state = lead.lead_state(request="r", messages=[], repos=["o/r"], builders=[], pieces=[], final_reviews=[],
                                 checkpoint="agent-message:p2", limits={"agent_wakes_left": 3},
+                                message_refusals=[{"id": "x", "type": "fleet.message-refused", "to": "p3",
+                                                   "text": "hi", "refused": "repeat", "error": "already sent"}],
                                 agent_messages={"messages": [dict(message("new"), urgent=True)], "more": True,
                                                 "earlier": [message("old", "p1")]})
         self.assertEqual(state["agent_messages"], [
-            {"from": "p1", "piece": "p1", "text": "old", "urgent": False, "at": "2026-10-12T10:00:00+00:00",
-             "earlier": True},
-            {"from": "p2", "piece": "p2", "text": "new", "urgent": True, "at": "2026-10-12T10:00:00+00:00",
-             "earlier": False}])
+            {"id": 1, "from": "p1", "piece": "p1", "text": "old", "urgent": False,
+             "at": "2026-10-12T10:00:00+00:00", "earlier": True},
+            {"id": 1, "from": "p2", "piece": "p2", "text": "new", "urgent": True,
+             "at": "2026-10-12T10:00:00+00:00", "earlier": False}])
+        self.assertEqual(state["message_refusals"], [{"to": "p3", "text": "hi", "error": "already sent"}])
         self.assertTrue(state["agent_messages_more"])
         self.assertEqual(state["limits"], {"agent_wakes_left": 3})

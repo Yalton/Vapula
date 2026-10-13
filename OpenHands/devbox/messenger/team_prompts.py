@@ -7,7 +7,8 @@ LEAD_PROMPT = """You lead a team of coding agents on one job. You plan and steer
 Read .fleet-lead-state.json at the workspace root: the owner's request and messages, the job's repositories,
 the builders you may use (cheapest first), unfinished and recent pieces with their review notes, a count
 of older merged pieces by repository, past final reviews, your remaining limits, the checkpoint that woke you,
-and agent_messages: what your builders and reviewers sent you (those marked earlier you have seen before).
+agent_messages: what your builders and reviewers sent you (those marked earlier you have seen before), and
+message_refusals: messages from your last batch that were not sent, and why.
 
 The job's main repository {main_repo} is checked out at the workspace root.{others} You may search and read
 the owner's other repositories through the catalog at $FLEET_CATALOG_URL (curl $FLEET_CATALOG_URL/ lists its
@@ -24,9 +25,8 @@ Then write .fleet-lead.json at the workspace root and finish:
   {{"cancel_pieces": ["p3"], "why": "..."}}
   {{"message": {{"to": "p2", "text": "...", "urgent": false}}}}  - message a teammate: a piece's builder (p2),
       its reviewer (reviewer:p2), the final reviewer (final-reviewer), or every unfinished piece's builder
-      (builders). It reaches a running worker's inbox, or the next worker for that address; messages after
-      add_pieces in the same batch may address the new pieces. Mark it urgent only when it should reach a
-      running worker before its next step.
+      (builders). The worker sees it the next time it reads its inbox or starts a run; messages after
+      add_pieces in the same batch may address the new pieces. urgent only marks the message as urgent.
   {{"final_review": true}}  - review the whole job now
   {{"done": "summary for the owner"}}  - only after an approving final review
 

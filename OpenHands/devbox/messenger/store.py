@@ -1413,16 +1413,23 @@ class Store:
         """Record that *attempt_id* had the messages *ids* (*how*: steered, prompt, inbox or
         lead-state). Only messages to the attempt's own address that no attempt has had yet are
         marked, so a second call changes nothing; returns the ids this call marked, in order.
-        KeyError for an unknown or finished attempt: only a live one takes delivery."""
+        KeyError for an unknown or finished attempt: only a live one takes delivery, except that a
+        lead run takes its state's messages ("lead-state") once it has finished, when the controller
+        reads its batch, and only while it is the job's newest lead run."""
         if how not in {"steered", "prompt", "inbox", "lead-state"}:
             raise ValueError(f"unknown delivery: {how}")
         ids = sorted({int(i) for i in ids})
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            attempt = db.execute("SELECT thread_id, role, piece_id FROM attempts WHERE id = ? AND finished_at IS NULL",
+            attempt = db.execute("SELECT thread_id, role, piece_id, finished_at FROM attempts WHERE id = ?",
                                  (attempt_id,)).fetchone()
             if attempt is None:
                 raise KeyError(attempt_id)
+            if attempt["finished_at"] is not None:
+                newest = db.execute("SELECT MAX(id) FROM attempts WHERE thread_id = ? AND role = 'lead'",
+                                    (attempt["thread_id"],)).fetchone()[0]
+                if how != "lead-state" or attempt["role"] != "lead" or newest != attempt_id:
+                    raise KeyError(attempt_id)
             if not ids:
                 return []
             where = (f"id IN ({','.join('?' * len(ids))}) AND thread_id = ? AND to_role = ? AND to_piece = ?"
@@ -1432,6 +1439,14 @@ class Store:
             db.execute(f"UPDATE agent_messages SET delivered_attempt = ?, delivered_at = ?, delivered_by = ?"
                        f" WHERE {where}", (attempt_id, now(), how, *args))
         return marked
+
+    def lead_message_refusals(self, thread_id, attempt_id):
+        """The fleet.message-refused events of lead run *attempt_id*: its message actions the store
+        refused when its batch was applied, oldest first."""
+        return [json.loads(r["body"]) for r in self._rows(
+            "SELECT body FROM events WHERE thread_id = ? AND role = 'lead'"
+            " AND json_extract(body, '$.type') = 'fleet.message-refused' AND json_extract(body, '$.attempt') = ?"
+            " ORDER BY seq", (thread_id, attempt_id))]
 
     def agent_messages(self, thread_id):
         """Every agent message of the job, in the order stored, with its delivery."""

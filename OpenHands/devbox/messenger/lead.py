@@ -173,11 +173,14 @@ def _message_problem(to, states):
 
 
 def validate(actions, *, pieces, repos, builders, readable, piece_limit, approved,
-             epic_mode=False, epics=(), messages_left=None):
+             epic_mode=False, epics=(), messages_left=None, lead_sent=()):
     """Reasons to reject the whole batch (spec: Lead actions); [] when it may be applied.
-    *messages_left* is how many more agent messages the job may store; None does not count them."""
+    *messages_left* is how many more agent messages the job may store; None does not count them.
+    *lead_sent* holds the (address, text) pairs the lead sent within the repeat window: the store
+    refuses those as repeats (a broadcast skips them), so they are not counted."""
     problems = []
     sending = 0  # messages the batch's message actions store, a broadcast one per unfinished piece
+    sent = set(lead_sent)
     states = {p["id"]: p["state"] for p in pieces}
     piece_epics = {p["id"]: p.get("epic_id", "") for p in pieces}
     edges = {p["id"]: list(p["depends_on"]) for p in pieces}
@@ -249,14 +252,16 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
                     states[pid] = "cancelled"
         elif "message" in action:
             # Checked against the states so far, so a piece added earlier in the batch may be messaged.
-            to = action["message"]["to"]
+            to, text = action["message"]["to"], action["message"]["text"]
             problem = _message_problem(to, states)
             if problem:
                 problems.append(problem)
-            elif to == "builders":
-                sending += sum(1 for state in states.values() if state not in ("merged", "cancelled"))
             else:
-                sending += 1
+                targets = ([pid for pid, state in states.items() if state not in ("merged", "cancelled")]
+                           if to == "builders" else [to])
+                new = {(target, text) for target in targets} - sent
+                sending += len(new)
+                sent |= new
         elif "read_repos" in action:
             problems += [f"{r} cannot be read" for r in action["read_repos"] if not readable(r)]
         elif "final_review" in action:
@@ -280,14 +285,16 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
 
 
 def _agent_message(message, earlier):
-    return {"from": message["from"], "piece": message["from_piece"], "text": message["text"],
+    # The id is what marks the message delivered once the run's batch is taken (TeamRunner._lead_finished).
+    return {"id": message["id"], "from": message["from"], "piece": message["from_piece"], "text": message["text"],
             "urgent": message["urgent"], "at": message["at"], "earlier": earlier}
 
 
 def lead_state(*, request, messages, repos, builders, pieces, final_reviews, checkpoint, limits,
-               epics=(), context=(), epic_mode=False, agent_messages=None):
+               epics=(), context=(), epic_mode=False, agent_messages=None, message_refusals=()):
     """The lead's state file. *agent_messages* is Store.lead_inbox's result: the team's messages to
-    the lead no run has had yet, and the newest an earlier run had, listed first and marked earlier."""
+    the lead no run has had yet, and the newest an earlier run had, listed first and marked earlier.
+    *message_refusals* are the previous run's message actions that the store refused when applied."""
     keep = ("id", "epic_id", "repo", "title", "description", "acceptance", "builder", "depends_on", "state",
             "pr_url", "review_notes", "note")
     # The controller still validates actions against every stored piece. The
@@ -311,6 +318,7 @@ def lead_state(*, request, messages, repos, builders, pieces, final_reviews, che
                                + [_agent_message(m, False) for m in inbox.get("messages", ())])
     if inbox.get("more"):
         state["agent_messages_more"] = True  # the rest wait for the next run
+    state["message_refusals"] = [{"to": r["to"], "text": r["text"], "error": r["error"]} for r in message_refusals]
     if epic_mode:
         state["epics"] = list(epics)
     if epic_mode or context:

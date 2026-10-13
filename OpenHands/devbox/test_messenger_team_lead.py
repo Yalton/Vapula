@@ -350,7 +350,44 @@ class LeadMessageTests(TeamCase):
         self.assertEqual(self.says(), ["after the messages"])
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
         self.assertTrue(self.woke("message-refused:p1: you sent this message to this address already"))
+        self.assertEqual(self.thread()["invalid_batches"], 1)  # counted as a refused batch would be
+        self.tick()
+        self.assertEqual(self.lead_state()["message_refusals"],
+                         [{"to": "p1", "text": "same", "error": "you sent this message to this address already"}])
+        self.lead_says({"say": "fine"})  # a clean batch clears the count
         self.assertEqual(self.thread()["invalid_batches"], 0)
+
+    def test_the_same_refused_message_again_wakes_nobody_and_refusals_stop_at_the_batch_limit(self):
+        self.limits(invalid_batches=3)
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]}, {"message": {"to": "p1", "text": "same"}})
+        self.store.add_checkpoint(self.job, "owner-message")
+        self.tick()
+        self.lead_says({"message": {"to": "p1", "text": "same"}})
+        self.assertEqual(self.thread()["invalid_batches"], 1)
+        self.assertTrue(self.woke("message-refused:p1: you sent this message to this address already"))
+        self.tick()
+        self.lead_says({"message": {"to": "p1", "text": "same"}})  # the previous batch had it refused too
+        self.assertEqual(self.thread()["invalid_batches"], 2)
+        self.assertEqual(self.store.checkpoints(self.job), [])
+        self.assertIsNone(self.live("lead"))
+        self.eng.post_message(self.job, "status?")
+        self.tick()
+        self.assertEqual([r["to"] for r in self.lead_state()["message_refusals"]], ["p1"])
+        self.lead_says({"message": {"to": "p1", "text": "same"}})
+        job = self.thread()
+        self.assertEqual(job["state"], "needs-you")
+        self.assertIn("refused 3 times: message to p1 refused", job["reason"])
+
+    def test_actions_after_read_repos_are_named_in_the_next_run(self):
+        self.git.repo_exists.return_value = True
+        self.tick()
+        self.lead_says({"read_repos": ["o/lib"]}, {"add_pieces": [piece("p1")]}, {"say": "x"})
+        self.assertEqual(self.store.pieces(self.job), [])
+        self.tick()
+        self.assertTrue(self.woke("read-repos-ready"))
+        self.assertTrue(self.woke("read-repos-dropped: not applied after read_repos, send again if still wanted:"
+                                  " add_pieces, say"))
 
     def test_teammates_messages_reach_the_lead_state_once_then_as_earlier(self):
         self.tick()
@@ -366,14 +403,41 @@ class LeadMessageTests(TeamCase):
         self.assertEqual([(m["from"], m["piece"], m["text"], m["urgent"], m["earlier"])
                           for m in state["agent_messages"]], [("p1", "p1", "which API?", False, False)])
         self.assertEqual(state["limits"]["agent_wakes_left"], self.cfg.limit("agent_wakes"))
-        row, = self.store.agent_messages(self.job)
-        self.assertEqual((row["delivered_attempt"], row["delivered_by"]), (lead_id, "lead-state"))
+        self.assertIsNone(self.store.agent_messages(self.job)[0]["delivered_attempt"])  # not until its batch
         self.lead_says({"message": {"to": "p1", "text": "the REST one"}})
+        row = self.store.agent_messages(self.job)[0]
+        self.assertEqual((row["delivered_attempt"], row["delivered_by"]), (lead_id, "lead-state"))
         self.assertEqual(self.sent()[-1][:5], ("lead", lead_id, "builder", "p1", "the REST one"))
         self.eng.post_message(self.job, "and now?")
         self.tick()
         self.assertEqual([(m["text"], m["earlier"]) for m in self.lead_state()["agent_messages"]],
                          [("which API?", True)])
+
+    def test_a_lead_run_that_ends_without_a_batch_leaves_its_messages_new(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        builder = self.live("builder", "p1")
+        team_messages.send(self.store, self.cfg, self.job, builder["id"], "lead", "which API?", urgent=True)
+        for status in ("ERROR", "TIMED_OUT"):
+            with self.subTest(status=status):
+                self.tick()
+                self.assertEqual([(m["text"], m["earlier"]) for m in self.lead_state()["agent_messages"]],
+                                 [("which API?", False)])
+                self.finish("lead", status=status)
+                self.tick()
+                self.assertIsNone(self.store.agent_messages(self.job)[0]["delivered_attempt"])
+                self.store.add_checkpoint(self.job, "owner-message")
+
+    def test_a_rejected_batch_leaves_its_messages_new(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        builder = self.live("builder", "p1")
+        team_messages.send(self.store, self.cfg, self.job, builder["id"], "lead", "which API?", urgent=True)
+        self.tick()
+        self.lead_says({"message": {"to": "lead", "text": "hi"}})
+        self.assertIsNone(self.store.agent_messages(self.job)[0]["delivered_attempt"])
+        self.tick()
+        self.assertEqual([m["earlier"] for m in self.lead_state()["agent_messages"]], [False])
 
     def test_an_urgent_teammate_message_wakes_the_lead_within_the_budget(self):
         self.tick()
