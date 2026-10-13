@@ -1629,6 +1629,29 @@ class Store:
                        f" WHERE {where}", (attempt_id, now(), how, *args))
         return marked
 
+    def release_agent_messages(self, attempt_id, how):
+        """Undo mark_agent_delivered(*how*) for a finished attempt that never had them: its messages
+        are unread again, for the address's next attempt. Returns how many."""
+        with closing(self._connect()) as db, db:
+            return db.execute("UPDATE agent_messages SET delivered_attempt = NULL, delivered_at = NULL,"
+                              " delivered_by = NULL WHERE delivered_attempt = ? AND delivered_by = ?",
+                              (attempt_id, how)).rowcount
+
+    def attempt_has_event(self, attempt, types, *, except_status=""):
+        """Whether a team attempt's own events hold one of *types* (whose status, if any, is not
+        *except_status*). Its events are those of its piece and role after its event_seq, up to the
+        next attempt's in that role. Stops at the first match."""
+        types = sorted(types)
+        row = self._rows(
+            "SELECT 1 FROM events WHERE thread_id = ? AND piece_id = ? AND role = ? AND seq > ?"
+            " AND seq <= COALESCE((SELECT MIN(event_seq) FROM attempts WHERE thread_id = ? AND piece_id = ?"
+            " AND role = ? AND id > ?), 9223372036854775807)"
+            f" AND json_extract(body, '$.type') IN ({','.join('?' * len(types))})"
+            " AND COALESCE(json_extract(body, '$.status'), '') != ? LIMIT 1",
+            (attempt["thread_id"], attempt["piece_id"], attempt["role"], attempt["event_seq"],
+             attempt["thread_id"], attempt["piece_id"], attempt["role"], attempt["id"], *types, except_status))
+        return bool(row)
+
     def lead_message_refusals(self, thread_id, attempt_id):
         """The fleet.message-refused events of lead run *attempt_id*: its message actions the store
         refused when its batch was applied, oldest first."""

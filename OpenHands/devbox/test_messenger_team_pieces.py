@@ -1,4 +1,6 @@
 import json
+import os
+import sqlite3
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -183,6 +185,200 @@ class BuildTests(Planned):
         self.assertEqual(states.count("building"), 2)
         waiting = next(p for p in self.store.pieces(self.job) if p["state"] == "pending")
         self.assertIn("fleet limit 2", waiting["note"])
+
+
+class TeamMessageTests(Planned):
+    """Messages waiting for a worker's address go into its prompt (spec: Delivery, case 1)."""
+
+    def waiting_piece(self, pid="p2"):
+        """Plan *pid* while no local builder is free, so it has not started."""
+        self.tick()
+        decide = self.cap.decide.side_effect
+        self.cap.decide.side_effect = lambda c: (None, "busy") if c.tier == "local" else decide(c)
+        self.lead_says({"add_pieces": [piece(pid)]})
+        self.assertIsNone(self.live("builder", pid))
+        return decide
+
+    def row(self, message_id):
+        return next(m for m in self.store.agent_messages(self.job) if m["id"] == message_id)
+
+    def worked(self, attempt):
+        """Give *attempt* an event of its worker's own: it had a turn."""
+        self.store.add_events(self.job, [{"id": f"work-{attempt['id']}", "type": "token", "timestamp": now(),
+                                          "content": "working on it"}],
+                              piece_id=attempt["piece_id"], role=attempt["role"])
+
+    def next_builder(self, pid, after):
+        for _ in range(4):
+            attempt = self.live("builder", pid)
+            if attempt is not None and attempt["id"] != after["id"]:
+                return attempt
+            self.tick()
+        self.fail(f"no new builder for {pid}")
+
+    def test_a_builder_that_dies_without_a_turn_hands_its_messages_on_as_unread(self):
+        decide = self.waiting_piece()
+        sent = self.store.add_agent_message(self.job, 0, "builder", "p2", "You can proceed")["id"]
+        self.cap.decide.side_effect = decide
+        self.tick()
+        dead = self.live("builder", "p2")
+        self.assertEqual(self.row(sent)["delivered_attempt"], dead["id"])
+        # It started, then ended with nothing but an error: it never read its prompt.
+        self.store.add_events(self.job, [{"id": f"err-{dead['id']}", "type": "error", "timestamp": now(),
+                                          "text": "container exited"}], piece_id="p2", role="builder")
+        self.finish("builder", "p2", status="ERROR")
+        self.tick()
+        retry = self.next_builder("p2", dead)
+        prompt = self.launch.call_args.args[1]
+        self.assertIn(f'- from the owner (message {sent}): "You can proceed"', prompt)
+        self.assertNotIn("earlier, already seen", prompt)
+        self.assertEqual((self.row(sent)["delivered_attempt"], self.row(sent)["delivered_by"]),
+                         (retry["id"], "prompt"))
+
+    def test_a_claude_code_builder_failing_at_start_hands_its_messages_on(self):
+        # What fleet.claude_worker maps an is_error result to: an error, then a step_finish. A controller
+        # notice (a "noted" tool_call) is not the worker's either.
+        decide = self.waiting_piece()
+        sent = self.store.add_agent_message(self.job, 0, "builder", "p2", "You can proceed")["id"]
+        self.cap.decide.side_effect = decide
+        self.tick()
+        dead = self.live("builder", "p2")
+        self.store.add_events(self.job, [
+            {"id": f"note-{dead['id']}", "type": "tool_call", "tool": "fleet: note", "status": "noted",
+             "timestamp": now()},
+            {"id": f"err-{dead['id']}", "type": "error", "error": "budget exhausted", "timestamp": now()},
+            {"id": f"fin-{dead['id']}", "type": "step_finish", "stepId": "result", "tokens": {}, "cost": 0,
+             "timestamp": now()},
+            {"id": f"start-{dead['id']}", "type": "step_start", "stepId": "s", "timestamp": now()},
+        ], piece_id="p2", role="builder")
+        self.assertFalse(self.eng.team._had_turn(self.store.attempt(dead["id"])))
+        self.finish("builder", "p2", status="ERROR")
+        self.tick()
+        retry = self.next_builder("p2", dead)
+        self.assertIn(f'- from the owner (message {sent}): "You can proceed"', self.launch.call_args.args[1])
+        self.assertEqual(self.row(sent)["delivered_attempt"], retry["id"])
+
+    def test_only_an_attempts_own_events_count_as_its_turn(self):
+        decide = self.waiting_piece()
+        self.cap.decide.side_effect = decide
+        self.tick()
+        first = self.live("builder", "p2")
+        self.finish("builder", "p2", status="ERROR")
+        self.tick()
+        second = self.next_builder("p2", first)
+        self.store.add_events(self.job, [{"id": "tok", "type": "token", "content": "hi", "timestamp": now()}],
+                              piece_id="p2", role="builder")  # after the second started: the second's
+        self.assertFalse(self.eng.team._had_turn(self.store.attempt(first["id"])))
+        self.assertTrue(self.eng.team._had_turn(self.store.attempt(second["id"])))
+
+    def test_a_builder_that_had_a_turn_keeps_its_messages(self):
+        decide = self.waiting_piece()
+        sent = self.store.add_agent_message(self.job, 0, "builder", "p2", "You can proceed")["id"]
+        self.cap.decide.side_effect = decide
+        self.tick()
+        ran = self.live("builder", "p2")
+        self.worked(ran)
+        self.finish("builder", "p2", status="ERROR")
+        self.tick()
+        self.next_builder("p2", ran)
+        self.assertIn(f"earlier, already seen by a previous attempt: from the owner (message {sent})",
+                      self.launch.call_args.args[1])
+        self.assertEqual(self.row(sent)["delivered_attempt"], ran["id"])
+
+    def test_a_failure_to_mark_delivery_still_records_the_started_worker(self):
+        decide = self.waiting_piece()
+        sent = self.store.add_agent_message(self.job, 0, "builder", "p2", "You can proceed")["id"]
+        self.cap.decide.side_effect = decide
+        with patch.object(self.store, "mark_agent_delivered",
+                          side_effect=sqlite3.OperationalError("database is locked")):
+            self.tick()
+        attempt = self.live("builder", "p2")
+        self.assertIsNotNone(attempt)
+        self.assertEqual((attempt["stage"], attempt["endpoint"]), ("launched", "http://e"))  # record_worker ran
+        self.assertEqual(self.store.piece(self.job, "p2")["state"], "building")
+        self.assertIsNone(self.row(sent)["delivered_attempt"])
+        self.tick()
+        self.assertEqual(len(self.eng.team._attempts(self.thread(), "builder", "p2")), 1)  # no second builder
+
+    def test_an_owner_message_to_a_builder_not_started_is_in_its_first_prompt_and_delivered(self):
+        decide = self.waiting_piece()
+        sent = self.store.add_agent_message(self.job, 0, "builder", "p2", "You can proceed")["id"]
+        self.cap.decide.side_effect = decide
+        self.tick()
+        attempt = self.live("builder", "p2")
+        prompt = self.launch.call_args.args[1]
+        self.assertIn("Messages from your team", prompt)
+        self.assertIn(f'from the owner (message {sent}): "You can proceed"', prompt)
+        self.assertIn("The owner's messages may change your direction", prompt)
+        row = self.row(sent)
+        self.assertEqual((row["delivered_attempt"], row["delivered_by"]), (attempt["id"], "prompt"))
+
+    def test_a_launch_failure_leaves_the_message_unread_for_the_next_attempt(self):
+        decide = self.waiting_piece()
+        sent = self.store.add_agent_message(self.job, 0, "builder", "p2", "You can proceed")["id"]
+        self.cap.decide.side_effect = decide
+        started = self.launch.side_effect
+        self.launch.side_effect = RuntimeError("docker run failed")
+        self.tick()
+        self.assertIsNone(self.live("builder", "p2"))
+        self.assertIsNone(self.row(sent)["delivered_attempt"])
+        self.launch.side_effect = started
+        for _ in range(3):
+            if self.live("builder", "p2"):
+                break
+            self.tick()
+        attempt = self.live("builder", "p2")
+        self.assertIsNotNone(attempt)
+        self.assertIn('"You can proceed"', self.launch.call_args.args[1])
+        self.assertEqual(self.row(sent)["delivered_attempt"], attempt["id"])
+
+    def test_a_rebuild_sees_the_earlier_attempts_messages_marked_earlier(self):
+        decide = self.waiting_piece("p1")
+        first = self.store.add_agent_message(self.job, 0, "builder", "p1", "use the lobby API")["id"]
+        self.cap.decide.side_effect = decide
+        self.tick()
+        self.worked(self.live("builder", "p1"))
+        built = self.finish("builder", "p1")
+        self.tick()
+        later = self.store.add_agent_message(self.job, 0, "builder", "p1", "and keep it small")["id"]
+        self.review("p1", "changes", ["add a test"])
+        rebuild = self.live("builder", "p1")
+        self.assertNotEqual(rebuild["id"], built["id"])
+        prompt = self.launch.call_args.args[1]
+        self.assertIn(f'earlier, already seen by a previous attempt: from the owner (message {first}): '
+                      '"use the lobby API"', prompt)
+        self.assertIn(f'- from the owner (message {later}): "and keep it small"', prompt)
+        self.assertEqual(self.row(first)["delivered_attempt"], built["id"])  # not taken again
+        self.assertEqual(self.row(later)["delivered_attempt"], rebuild["id"])
+
+    def test_team_tools_are_described_only_when_the_team_endpoint_is_configured(self):
+        with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": ""}):
+            self.plan(piece("p1"))
+            self.assertNotIn("send_to_agent", self.launch.call_args.args[1])
+            self.finish("builder", "p1")
+            self.tick()
+        self.assertNotIn("send_to_agent", self.launch.call_args.args[1])  # the reviewer's
+        with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": "http://172.17.0.1:8801/team-mcp"}):
+            self.review("p1", "changes", ["add a test"])
+        self.assertIsNotNone(self.live("builder", "p1"))
+        prompt = self.launch.call_args.args[1]
+        for needle in ("send_to_agent", "read_inbox", "list_team", "never a\nreviewer", "whenever you are blocked"):
+            self.assertIn(needle, prompt)
+
+    def test_a_message_for_the_piece_reviewer_is_in_its_prompt(self):
+        self.plan(piece("p1"))
+        sent = self.store.add_agent_message(self.job, 0, "piece-review", "p1", "check the lobby")["id"]
+        self.finish("builder", "p1")
+        with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": "http://172.17.0.1:8801/team-mcp"}):
+            self.tick()
+        review = self.live("piece-review", "p1")
+        prompt = self.launch.call_args.args[1]
+        self.assertIn(f'from the owner (message {sent}): "check the lobby"', prompt)
+        self.assertIn("You may message only the lead", prompt)
+        self.assertIn("cannot run commands", prompt)
+        self.assertIn(".fleet-review.json", prompt)
+        self.assertEqual((self.row(sent)["delivered_attempt"], self.row(sent)["delivered_by"]),
+                         (review["id"], "prompt"))
 
 
 class ReviewTests(Planned):
