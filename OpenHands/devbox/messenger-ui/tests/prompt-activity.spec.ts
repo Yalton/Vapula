@@ -82,10 +82,15 @@ test("a running thread shows a working indicator with the current tool", async (
   await page.screenshot({ path: "test-results/working-indicator.png" });
 
   // Time passes with no new event: past the threshold it stops spinning and says so.
+  // The jump also fires the view's 10 s thread poll. Nothing below waits on its answer, so wait for it
+  // at the end: a test that ends while the poll is still in the route above closes the context under it,
+  // which throws "Response has been disposed" from route.fetch().
+  const polled = page.waitForResponse((response) => response.url().endsWith("/api/threads/t-fleet-worker-live"));
   await page.clock.fastForward("10:00");
   await expect(indicator).toHaveAttribute("data-stale", "true");
   await expect(indicator).toContainText("No activity for 12m · last tool bash");
   await expect(indicator.locator(".animate-spin")).toHaveCount(0);
+  await polled;
 });
 
 test("a quiet worker is shown as stale, not spinning", async ({ page }) => {
