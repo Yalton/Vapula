@@ -941,3 +941,92 @@ class AgentMessageStoreTests(unittest.TestCase):
                                     "builder": "local", "depends_on": []}])
         store.add_agent_message("j-old", 0, "builder", "p1", "migrated")
         self.assertEqual([m["text"] for m in store.agent_messages("j-old")], ["migrated"])
+
+
+class ConnectionPoolTests(unittest.TestCase):
+    """Store reuses its sqlite connections (see store._Pool) instead of opening one per call."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = Path(self.dir.name) / "m.db"
+        self.store = Store(self.path)
+        self.addCleanup(self.store.close)
+
+    def test_wal_file_outlives_each_call(self):
+        # Closing the last connection deletes the -wal file; recreating it per call was the devhost write churn.
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.assertTrue(Path(f"{self.path}-wal").exists())
+        self.store.thread(tid)
+        self.assertTrue(Path(f"{self.path}-wal").exists())
+
+    def test_pooled_connection_uses_synchronous_normal(self):
+        for _ in range(2):  # a new connection, then the same one back from the pool
+            with closing(self.store._connect()) as db:
+                self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 1)
+
+    def test_nested_call_gets_its_own_connection_outside_the_outer_transaction(self):
+        self.store.create_direct("local", "o/r", "x")  # leaves one idle connection in the pool
+        with closing(self.store._connect()) as outer, outer:
+            outer.execute("BEGIN IMMEDIATE")
+            outer.execute("INSERT INTO meta VALUES ('outer-only', 1)")
+            with closing(self.store._connect()) as inner:
+                self.assertIsNot(inner, outer)
+                self.assertFalse(inner.in_transaction)
+                self.assertIsNone(inner.execute("SELECT v FROM meta WHERE k = 'outer-only'").fetchone())
+            self.assertTrue(outer.in_transaction)
+        self.assertEqual(self.store._rows("SELECT v FROM meta WHERE k = 'outer-only'"), [{"v": 1}])
+
+    def test_open_transaction_is_rolled_back_when_handed_back(self):
+        db = self.store._connect()
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("INSERT INTO meta VALUES ('leftover', 1)")
+        db.bumped = True
+        db.close()
+        again = self.store._connect()
+        try:
+            self.assertIs(again, db)
+            self.assertFalse(again.in_transaction)
+            self.assertFalse(again.bumped)
+            self.assertIsNone(again.execute("SELECT v FROM meta WHERE k = 'leftover'").fetchone())
+        finally:
+            again.close()
+        # The write lock went with the rollback: another connection can take it at once.
+        with closing(sqlite3.connect(self.path, timeout=0)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
+
+    def test_concurrent_writes_from_many_threads_all_land(self):
+        errors, threads = [], []
+
+        def write():
+            try:
+                for i in range(20):
+                    self.store.create_direct("local", "o/r", f"x{i}")
+            except Exception as exc:  # reported below
+                errors.append(exc)
+
+        for _ in range(6):
+            threads.append(threading.Thread(target=write))
+            threads[-1].start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(self.store._rows("SELECT COUNT(*) AS n FROM threads WHERE kind = 'direct'"), [{"n": 120}])
+        self.assertLessEqual(len(self.store._pool.idle), store_module._Pool.KEEP)
+
+    def test_close_closes_idle_connections_and_later_returns(self):
+        busy = self.store._connect()
+        idle = self.store._connect()
+        idle.close()  # back to the pool
+        self.store.close()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            idle.execute("SELECT 1")
+        busy.execute("SELECT 1")  # still the caller's until handed back
+        busy.close()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            busy.execute("SELECT 1")
+        self.assertFalse(Path(f"{self.path}-wal").exists())  # the last connection closed
+        with closing(self.store._connect()) as db:  # a closed Store still answers, one connection per call
+            db.execute("SELECT 1")
+        self.assertFalse(Path(f"{self.path}-wal").exists())
