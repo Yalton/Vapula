@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import sys
@@ -20,6 +21,7 @@ from messenger.config import Config
 from messenger.store import JobLimit, Store
 from settings_fixture import SAMPLE, write_settings
 from team_fixture import TEAM, piece
+from test_messenger_jobapi import TOKEN, client
 
 
 class ServerCase(unittest.TestCase):
@@ -328,6 +330,154 @@ class TeamApiTests(ServerCase):
         with self.assertRaises(JobLimit):
             self.store.create_job("ci", "d", "local", "o/r", "y", "", 2)
         self.store.create_team("o/r", "w", dict(TEAM), ["o/r"], api_client="other", max_open=2)
+
+
+class OwnerAgentMessageTests(ServerCase):
+    """POST /api/threads/<id>/agent-messages (spec 2026-10-12-team-agent-messaging-design:
+    Owner messages to one agent)."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = agents.LiveConfig(Config((), ("o/r",), config.hash_password("pw"), 2,
+                                            api_clients=(client(repos=("o/*",)),),
+                                            team_limits=(("messages_per_job", 4),)), self.settings_path)
+        self.app.cfg = self.cfg
+        self.job = self.store.create_team("o/r", "x", dict(TEAM), ["o/r"], api_client="ancilla", client_ref="r1")
+        self.store.add_pieces(self.job, [piece("p1"), piece("p2")])
+        self.path = f"/api/threads/{self.job}/agent-messages"
+
+    def send(self, **body):
+        return self.json("POST", self.path, {"to": "p1", "text": "use v2", **body})
+
+    def rows(self):
+        return [(m["from_role"], m["to_role"], m["to_piece"], m["text"]) for m in self.store.agent_messages(self.job)]
+
+    def test_the_owner_messages_one_builder_without_waking_the_lead(self):
+        status, body = self.send(urgent=True)
+        self.assertEqual(status, 202)
+        self.assertEqual((body["ok"], [m["to"] for m in body["messages"]], body["left"], body["woke"]),
+                         (True, ["p1"], None, False))
+        self.assertEqual(self.rows(), [("owner", "builder", "p1", "use v2")])
+        self.assertTrue(self.store.agent_messages(self.job)[0]["urgent"])
+        self.assertEqual(self.store.checkpoints(self.job), [])  # the lead has nothing to wake for
+        self.assertTrue(self.wake.is_set())  # the engine; the live push of an urgent one lands with vap-ggvs.12
+        self.engine.post_message.assert_not_called()
+
+    def test_builders_and_reviewers_are_addressable(self):
+        status, body = self.send(to="builders", text="all of you")
+        self.assertEqual((status, [m["to"] for m in body["messages"]]), (202, ["p1", "p2"]))
+        self.assertEqual(self.send(to="reviewer:p2")[0], 202)
+        self.assertEqual(self.send(to="final-reviewer")[0], 202)
+
+    def test_the_lead_is_refused(self):
+        self.wake.clear()
+        status, body = self.send(to="lead")
+        self.assertEqual((status, body["refused"]), (403, "not-allowed"))
+        self.assertEqual((self.rows(), self.wake.is_set()), ([], False))
+
+    def test_a_bad_address_or_text_is_400(self):
+        for body in ({"to": "p9"}, {"to": "owner"}, {"text": "  "}, {"text": "x" * 5000}):
+            with self.subTest(body=body):
+                self.assertEqual(self.send(**body)[0], 400)
+        for field, value in (("to", None), ("text", 3), ("urgent", "yes")):
+            with self.subTest(field=field):
+                status, body = self.send(**{field: value})
+                self.assertEqual((status, body["field"]), (400, field))
+        self.assertEqual(self.rows(), [])
+
+    def test_a_finished_job_is_refused(self):
+        for final in ("stopping", "merged", "failed"):
+            with self.subTest(final=final):
+                self.store.set_state(self.job, final)
+                status, body = self.send()
+                self.assertEqual((status, body["refused"]), (409, "finished"))
+        self.assertEqual(self.rows(), [])
+
+    def test_a_repeat_is_409(self):
+        self.assertEqual(self.send()[0], 202)
+        status, headers, payload = self.app.handle("POST", self.path, {"Content-Type": "application/json",
+                                                                       "Cookie": self.cookie},
+                                                   json.dumps({"to": "p1", "text": "use v2"}).encode())
+        body = json.loads(payload)
+        self.assertEqual((status, body["refused"], body["error"]),
+                         (409, "repeat", "you sent this message to that address in the last 10 minutes"))
+        self.assertNotIn("Retry-After", headers)
+        self.assertEqual(self.send(to="p2")[0], 202)  # the same text to another address is no repeat
+        self.assertEqual(len(self.rows()), 2)
+
+    def test_a_limit_is_429(self):
+        for n in range(4):
+            self.assertEqual(self.send(text=f"note {n}")[0], 202)
+        status, _, payload = self.app.handle("POST", self.path, {"Content-Type": "application/json",
+                                                                 "Cookie": self.cookie},
+                                             json.dumps({"to": "p2", "text": "one more"}).encode())
+        self.assertEqual((status, json.loads(payload)["refused"]), (429, "messages_per_job"))
+        refused = {"ok": False, "refused": "message_interval_seconds", "error": "wait", "retry_after": 7}
+        with patch("messenger.server.team_messages.send", return_value=refused):
+            status, headers, _ = self.app.handle("POST", self.path, {"Content-Type": "application/json",
+                                                                     "Cookie": self.cookie},
+                                                 json.dumps({"to": "p2", "text": "x"}).encode())
+        self.assertEqual((status, headers["Retry-After"]), (429, "7"))
+
+    def test_only_a_team_job_takes_them(self):
+        chat = self.store.create_direct("local", "o/r", "chat")
+        self.assertEqual(self.json("POST", f"/api/threads/{chat}/agent-messages", {"to": "p1", "text": "x"})[0], 404)
+        self.assertEqual(self.json("POST", "/api/threads/nope/agent-messages", {"to": "p1", "text": "x"})[0], 404)
+
+    def test_it_needs_the_owners_session(self):
+        raw = json.dumps({"to": "p1", "text": "x"}).encode()
+        for headers, expected in (({"Content-Type": "application/json"}, 401),
+                                  ({"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"}, 401),
+                                  ({"Content-Type": "application/json", "Cookie": "fm_session=forged"}, 401),
+                                  ({"Content-Type": "application/json", "Cookie": self.cookie,
+                                    "Origin": "http://evil.example", "Host": "devhost:8800"}, 403),
+                                  ({"Content-Type": "text/plain", "Cookie": self.cookie}, 415)):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.app.handle("POST", self.path, headers, raw)[0], expected)
+        self.assertEqual(self.rows(), [])
+
+    def test_the_job_api_does_not_offer_it(self):
+        raw = json.dumps({"to": "p1", "text": "x"}).encode()
+        for path in (f"/api/v1/jobs/{self.job}/agent-messages", f"/api/v1/threads/{self.job}/agent-messages"):
+            for auth in ({"Authorization": f"Bearer {TOKEN}"}, {"Cookie": self.cookie}):
+                with self.subTest(path=path, auth=auth):
+                    status = self.app.handle("POST", path, {"Content-Type": "application/json", **auth}, raw)[0]
+                    self.assertIn(status, (401, 404))
+        self.assertEqual(self.rows(), [])
+
+    def test_mcp_does_not_offer_it(self):
+        headers = {"Content-Type": "application/json", "Accept": "application/json",
+                   "Authorization": f"Bearer {TOKEN}"}
+
+        def rpc(method, params):
+            raw = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+            status, _, payload = self.app.handle("POST", "/mcp", headers, raw)
+            self.assertEqual(status, 200)
+            return json.loads(payload)
+
+        for tool in rpc("tools/list", {})["result"]["tools"]:
+            with self.subTest(tool=tool["name"]):
+                self.assertNotIn("to", tool["inputSchema"].get("properties", {}))
+        rpc("tools/call", {"name": "send_message", "arguments": {"job_id": self.job, "to": "p1", "text": "x"}})
+        self.assertEqual(self.rows(), [])
+        status = self.app.handle("POST", f"/mcp/threads/{self.job}/agent-messages",
+                                 {**headers, "Cookie": self.cookie}, b"{}")[0]
+        self.assertEqual(self.rows(), [])
+        self.assertNotEqual(status, 202)
+
+    def test_the_worker_listener_does_not_offer_it(self):
+        reached = []
+        httpd = server.worker_server("127.0.0.1", 0, {"/team-mcp": lambda *args: reached.append(args)})
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        conn = http.client.HTTPConnection(*httpd.server_address, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("POST", self.path, body=json.dumps({"to": "p1", "text": "x"}),
+                     headers={"Content-Type": "application/json", "Cookie": self.cookie})
+        response = conn.getresponse()
+        response.read()
+        self.assertEqual((response.status, reached, self.rows()), (404, [], []))
 
 
 if __name__ == "__main__":
