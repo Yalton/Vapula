@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -376,12 +377,45 @@ class ScanSnapshotTests(unittest.TestCase):
             beads.set_metadata("fleet-2", phase="queued")  # untouched row: still known
         self.assertEqual(len(self.updates()), 2)
 
-    def test_a_write_not_tied_to_one_bead_distrusts_every_row(self):
+    def test_any_write_but_a_plain_update_distrusts_every_row(self):
+        writes = {"ready_claim": lambda: beads.ready_claim(actor="local-fleet"),
+                  "close": lambda: beads.close("fleet-1"),
+                  "reopen": lambda: beads.reopen("fleet-1"),
+                  "dep_add": lambda: beads.dep_add("fleet-1", "fleet-3"),
+                  "dep_remove": lambda: beads.dep_remove("fleet-1", "fleet-3")}
+        for name, write in writes.items():
+            self.bd.calls.clear()
+            with beads.scan_snapshot():
+                beads.list_all()
+                write()
+                beads.set_metadata("fleet-2", phase="queued")
+            self.assertEqual(len([a for a in self.updates() if a[1] == "fleet-2"]), 1, name)
+
+    def test_create_distrusts_every_row(self):
         with beads.scan_snapshot():
             beads.list_all()
-            beads.ready_claim(actor="local-fleet")
+            with self.assertRaises(TypeError):  # the fake's empty reply carries no id
+                beads.create("t", body="b", external_ref="gitea-o/r#3", metadata={})
             beads.set_metadata("fleet-2", phase="queued")
         self.assertEqual(len(self.updates()), 1)
+
+    def test_a_claim_spelled_with_equals_is_a_write(self):
+        with beads.scan_snapshot():
+            beads.list_all()
+            beads.run(["ready", "--claim=true", "--json"])
+            beads.list_all()
+        self.assertEqual(self.bd.count("list"), 2)
+
+    def test_a_nested_snapshot_shares_the_outer_one(self):
+        with beads.scan_snapshot():
+            beads.list_all()
+            with beads.scan_snapshot():
+                beads.list_all()
+                beads.set_metadata("fleet-2", phase="queued")  # skipped: row known
+            beads.list_all()  # leaving the inner block kept the outer snapshot
+        beads.list_all()
+        self.assertEqual(self.bd.count("list"), 2)
+        self.assertEqual(self.updates(), [])
 
     def test_set_labels_to_the_stored_set_writes_nothing(self):
         with beads.scan_snapshot():
@@ -520,6 +554,23 @@ class RealBdNoOpWriteTests(unittest.TestCase):
         self.assertEqual(sorted(beads.list_all()[0]["labels"]), ["b", "tier:local"])
         for key in ("phase", "count", "rate", "on", "empty", "digits", "sha", "neg", "text"):
             self.assertIn(key, skipped)
+
+    def test_bd_never_moved_updated_at_for_a_write_that_changes_nothing(self):
+        """Skipping identical writes leaves every updated_at reader as it was
+        (the CI-wait and conflict deadlines' bead_age_seconds, the watchdog's
+        ready-but-unclaimed alarm) only because bd itself does not move
+        updated_at for them. If a bd upgrade starts to, those deadlines used
+        to be reset by every scan and the skip would change when they fire."""
+        bead_id = beads.create("Work", body="b", external_ref="gitea-o/r#1", metadata={},
+                               labels=["tier:local", "b"])
+        beads.set_metadata(bead_id, phase="queued", attempts_local=1)
+        stamp = beads.list_all()[0]["updated_at"]
+        time.sleep(1.2)  # updated_at has one-second resolution
+        beads.set_metadata(bead_id, phase="queued", attempts_local=1)
+        beads.set_labels(bead_id, ["b", "tier:local"])
+        self.assertEqual(beads.list_all()[0]["updated_at"], stamp)
+        beads.set_metadata(bead_id, phase="running")
+        self.assertGreater(beads.list_all()[0]["updated_at"], stamp)
 
 
 if __name__ == "__main__":

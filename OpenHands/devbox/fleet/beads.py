@@ -69,19 +69,20 @@ class _Snapshot:
         # The last `list --all` result, serialised, while no write has followed it.
         self.listing = None
         # Rows of that listing for the beads no write has touched since, keyed
-        # by id. Only their metadata and labels are compared (set_metadata,
-        # set_labels), which no write to another bead can change.
+        # by id, whose metadata and labels set_metadata and set_labels compare
+        # against. A plain `update <id>` touches only that bead's row; any other
+        # write (create, close, reopen, dep, claim, ...) forgets every row
+        # rather than rely on what bd does or does not cascade.
         self.rows = {}
         self.writes = 0
 
     def wrote(self, args):
         self.writes += 1
         self.listing = None
-        touched = _touched(args)
-        if touched is None:
+        if args[0] == "update" and len(args) > 1:
+            self.rows.pop(args[1], None)
+        else:
             self.rows.clear()
-        for bead_id in touched or ():
-            self.rows.pop(bead_id, None)
 
 
 _snapshot = None
@@ -92,33 +93,30 @@ def scan_snapshot():
     """List the fleet at most once between writes for the duration of the block.
 
     Only for a caller that is the database's sole writer for the whole block --
-    the scanner under its controller lock. Outside it every read runs bd.
+    the scanner under its controller lock. Outside it every read runs bd. A
+    nested block shares the outer one's snapshot and leaves it in place.
     """
     global _snapshot
-    previous, _snapshot = _snapshot, _Snapshot()
+    if _snapshot is not None:
+        yield
+        return
+    _snapshot = _Snapshot()
     try:
         yield
     finally:
-        _snapshot = previous
+        _snapshot = None
 
 
-# bd subcommands that never change the database. `ready --claim` does.
+# bd subcommands that never change what bd reports. Each still rewrites Dolt's
+# manifest and journal index as it opens the store (bd 1.3.0), but leaves the
+# rows and the journal's size as they were (checked 2026-10-13). `ready --claim`
+# is a write.
 _READS = {"list", "show", "ready", "count"}
 
 
 def _is_read(args):
-    return bool(args) and args[0] in _READS and "--claim" not in args
-
-
-def _touched(args):
-    """The bead ids a write can change, or None when it could be any."""
-    if args[0] in {"update", "close", "reopen", "unclaim", "assign"} and len(args) > 1:
-        return {args[1]}
-    if args[0] == "dep" and len(args) > 3:
-        return {args[2], args[3]}
-    if args[0] == "create":
-        return set()  # a new bead, which no listed row is
-    return None
+    return bool(args) and args[0] in _READS and not any(
+        arg == "--claim" or str(arg).startswith("--claim=") for arg in args)
 
 
 def run(args, *, actor=None):
