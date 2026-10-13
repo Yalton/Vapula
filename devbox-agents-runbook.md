@@ -765,7 +765,9 @@ first, then another local fleet agent's model) and says so in the piece's
 note. A different model is preferred, not required: when no other model is
 available, the builder's own model reviews the piece, and the piece's note,
 the review attempt's detail and the job's timeline say it was a same-model
-review. Map each local builder model to a reviewer model in `review_models`
+review. If a piece's reviewer fails and no other reviewer can replace it, the
+retry also falls back once to the builder's local model, unless the failed
+review already ran on it; a second failure waits for you. Map each local builder model to a reviewer model in `review_models`
 (for example `{"ornith-1.5-q4": "qwen3.8-27b-q4"}`) to avoid that.
 
 ### States
