@@ -93,6 +93,32 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(secret[:10], detail)
         self.assertIn("[redacted]", detail)
 
+    async def test_failed_run_keeps_the_daemon_reason_within_the_stored_detail(self):
+        # Messenger stores the last 500 characters of a launch error (Engine._clean).
+        # Docker's reason sits after any pull chatter and before its help line, so a
+        # long stderr must still leave "exited 125" and the reason inside that tail.
+        chatter = "".join(f"layer{i:02d}: Waiting\n" for i in range(60))
+        stderr = ("Unable to find image 'sha256:abc' locally\n" + chatter
+                  + "docker: Error response from daemon: No such image: sha256:abc\n\n"
+                  "Run 'docker run --help' for more information\n")
+        with tempfile.TemporaryDirectory() as temp:
+            fake_docker = Path(temp) / "docker"
+            fake_docker.write_text(f"#!/bin/sh\ncat >&2 <<'EOF'\n{stderr}EOF\nexit 125\n")
+            fake_docker.chmod(0o755)
+            with patch.object(isolation, "DOCKER", str(fake_docker)):
+                with self.assertRaises(RuntimeError) as caught:
+                    await asyncio.to_thread(_docker_command, ["run"], 2)
+        stored = str(caught.exception)[-500:]
+        self.assertIn("docker run exited 125", stored)
+        self.assertIn("No such image: sha256:abc", stored)
+        self.assertNotIn("docker run --help", stored)
+
+    def test_launch_diagnostic_drops_docker_help_boilerplate(self):
+        detail = opencode_docker._launch_diagnostic(
+            "docker: Error response from daemon: Conflict. The container name is already in use.\n"
+            "See 'docker run --help'.\n", None)
+        self.assertEqual(detail, "docker: Error response from daemon: Conflict. The container name is already in use.")
+
     async def test_stalled_docker_cli_has_a_real_process_deadline(self):
         with tempfile.TemporaryDirectory() as temp:
             fake_docker = Path(temp) / "docker"

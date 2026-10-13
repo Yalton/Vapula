@@ -300,6 +300,26 @@ class LaunchTests(unittest.TestCase):
         stop.assert_called_once_with(WORKER.container)
         self.assertNotIn("tok", str(caught.exception))
 
+    def test_a_failed_docker_run_keeps_the_exit_code_and_redacted_reason(self):
+        # The attempt detail is the only record of why a launch failed (exit 125:
+        # name clash, missing image, containerd shim). Keep Docker's reason, with
+        # the exit code, but never a value the worker's environment carried.
+        error = subprocess.CalledProcessError(
+            125, ["docker", "run"],
+            stderr="docker: Error response from daemon: failed to create task for container c0ffee1: "
+                   "invalid env ANTHROPIC_AUTH_TOKEN=grant-secret-123\n\n"
+                   "Run 'docker run --help' for more information\n")
+        with patch.object(isolation, "_run", side_effect=error), \
+             patch.object(isolation, "stop_worker"):
+            with self.assertRaises(RuntimeError) as caught:
+                claude_worker.start(".", "p", name=WORKER.container, token="grant-secret-123")
+        text = str(caught.exception)
+        self.assertIn("docker run exited 125", text)
+        # Short forwarded values (CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1) must not mangle the reason.
+        self.assertIn("failed to create task for container c0ffee1", text)
+        self.assertNotIn("grant-secret-123", text)
+        self.assertNotIn("docker run --help", text)
+
     def test_launch_runs_claude_on_claude_code(self):
         settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
         with patch("fleet.broker_client.register", return_value="tok") as register, \

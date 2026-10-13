@@ -213,15 +213,18 @@ def start(workspace: str | Path, prompt: str, *, name: str, token: str,
     if resume and state is None:
         raise ValueError("resuming a Claude Code session needs its state directory")
     session = resume or str(uuid.uuid4())
+    values = None
     try:
         args, values = launch_args(name, checkout, prompt, token, session, state=state, resume=bool(resume),
                                    read_only=read_only, writable=writable, model=model,
                                    team_token=team_token)
         isolation._run(args, env=values, timeout=60)
     except subprocess.CalledProcessError as exc:
-        # Keep docker's reply short; the grant is in the environment, not the argv.
+        # Keep docker's reason (exit 125 is otherwise undiagnosable) without the
+        # environment values it may echo: the grant travels there, not on the argv.
         isolation.stop_worker(name)
-        raise RuntimeError(f"claude worker {name} failed to start: {(exc.stderr or '')[:200]}") from None
+        raise RuntimeError(f"claude worker {name} failed to start: docker run exited {exc.returncode}: "
+                           f"{isolation.launch_diagnostic(exc.stderr, values)}") from None
     except BaseException:
         isolation.stop_worker(name)
         raise
