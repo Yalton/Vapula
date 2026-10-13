@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import shutil
+import json
 import subprocess
 import base64
 import os
@@ -380,6 +381,30 @@ def commit_conflict(candidate: Candidate, head_sha: str, base_sha: str,
     if parents != [commit_sha, head_sha, base_sha]:
         raise RuntimeError("conflict repair merge ancestry was not preserved")
     return commit_sha
+
+
+def changed_files(workspace: str | Path, base_sha: str, head_sha: str, *, limit: int = 60) -> list[str]:
+    """The paths a commit range changed, as `git diff --name-status` lines.
+
+    A read-only reviewer cannot run git, so its prompt carries this list.
+    Returns an empty list when git cannot answer (a missing commit, no repository).
+    Each path is JSON-quoted and capped: the builder chose the names, and the
+    reviewer must read them as file names, not as instructions.
+    """
+    if not workspace or not base_sha or not head_sha:
+        return []
+    try:
+        result = _git(Path(workspace), "diff", "--name-status", "--no-renames", "-z", base_sha, head_sha, check=False)
+    except OSError:
+        return []
+    if result.returncode != 0:
+        return []
+    # -z: NUL-separated status and path pairs, with no git quoting of odd names.
+    fields = result.stdout.split("\0")
+    lines = [f"{status} {json.dumps(path[:200])}" for status, path in zip(fields[::2], fields[1::2]) if path]
+    if len(lines) > limit:
+        lines = lines[:limit] + [f"... and {len(lines) - limit} more"]
+    return lines
 
 
 def is_ancestor(clean_url: str, ancestor: str, descendant_ref: str, *, token: str) -> bool:

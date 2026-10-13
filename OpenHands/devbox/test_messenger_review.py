@@ -91,8 +91,19 @@ class PromptTests(unittest.TestCase):
             request="r", piece=self.PIECE, starting_sha="abc", lead_note=""))
         final = team_prompts.final_review_prompt(request="r", messages=[], pieces=[dict(self.PIECE, pr_url="u")],
                                                  bases={"o/r": "abc", "o/kit": "def"})
-        for needle in (".fleet-final-review.json", "git diff abc", ".fleet-repos/o__kit", "git diff def"):
+        for needle in (".fleet-final-review.json", "after commit abc", ".fleet-repos/o__kit", "after commit def",
+                       "cannot run commands"):
             self.assertIn(needle, final)
+        # Review workers have no shell, so neither prompt tells them to run git or the tests.
+        piece_prompt = team_prompts.piece_review_prompt(request="r", piece=self.PIECE, starting_sha="abc",
+                                                        lead_note="", changed=["M app.py", "A tests/test_app.py"])
+        for prompt in (piece_prompt, final):
+            self.assertNotIn("git diff", prompt)
+            self.assertNotIn("run the tests", prompt)
+            self.assertNotIn("run tests", prompt)
+        self.assertIn("since commit abc:\n- M app.py\n- A tests/test_app.py\nYou can read files", piece_prompt)
+        self.assertIn("the list is unavailable", team_prompts.piece_review_prompt(
+            request="r", piece=self.PIECE, starting_sha="abc", lead_note=""))
 
     def test_lead_and_piece_review_prompt_guidance(self):
         lead = team_prompts.lead_prompt(main_repo="o/r", other_repos=[])
