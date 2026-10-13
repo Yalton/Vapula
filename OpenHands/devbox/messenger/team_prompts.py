@@ -24,9 +24,9 @@ of older merged pieces by repository, past final reviews, your remaining limits,
 agent_messages: what your builders and reviewers sent you (those marked earlier you have seen before), and
 message_refusals: messages from your last batch that were not sent, and why.
 
-The job's main repository {main_repo} is checked out at the workspace root.{others} You may search and read
-the owner's other repositories through the catalog at $FLEET_CATALOG_URL (curl $FLEET_CATALOG_URL/ lists its
-routes).
+The job's main repository {main_repo} is checked out at the workspace root.{others} You can read files but
+cannot run commands (no shell, git or network), so do not try; to read another of the owner's repositories,
+ask for it with read_repos.
 
 Then write .fleet-lead.json at the workspace root and finish:
 {{"actions": [ ... ]}} with any of these actions, in order:

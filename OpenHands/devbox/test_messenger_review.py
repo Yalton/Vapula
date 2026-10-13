@@ -76,8 +76,11 @@ class PromptTests(unittest.TestCase):
     def test_lead_prompt_names_its_files_and_rules(self):
         text = team_prompts.lead_prompt(main_repo="o/r", other_repos=["o/kit"])
         for needle in (".fleet-lead-state.json", ".fleet-lead.json", ".fleet-repos/o__kit", "cheapest",
-                       "FLEET_CATALOG_URL", "add_pieces", "done"):
+                       "read_repos", "cannot run commands", "add_pieces", "done"):
             self.assertIn(needle, text)
+        # The lead is read-only (no shell in OpenCode or Claude Code), so nothing tells it to run curl or git.
+        for needle in ("curl", "FLEET_CATALOG_URL", "git diff"):
+            self.assertNotIn(needle, text)
 
     def test_builder_prompt_carries_the_piece_and_review_notes(self):
         text = team_prompts.builder_prompt(request="Add co-op", piece=self.PIECE,
