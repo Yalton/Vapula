@@ -108,6 +108,14 @@ class PromptTests(unittest.TestCase):
         self.assertIn("the list is unavailable", team_prompts.piece_review_prompt(
             request="r", piece=self.PIECE, starting_sha="abc", lead_note=""))
 
+    def test_the_final_review_prompt_lists_each_repositorys_changed_files(self):
+        final = team_prompts.final_review_prompt(request="r", messages=[], pieces=[],
+                                                 bases={"o/r": "abc", "o/kit": "def"},
+                                                 changed={"o/r": ['M "app.py"', 'A "tests/test_app.py"']})
+        self.assertIn('everything after commit abc:\n  - M "app.py"\n  - A "tests/test_app.py"\n- o/kit', final)
+        self.assertIn("after commit def:\n  - (the list is unavailable", final)
+        self.assertIn("read the changed files", final)
+
     INBOX = {"messages": [{"id": 14, "from": "owner", "text": "You can proceed", "urgent": True},
                           {"id": 15, "from": "p3", "text": "I renamed lobby()", "urgent": False}],
              "earlier": [{"id": 9, "from": "lead", "text": "start with the model", "urgent": False}], "more": False}

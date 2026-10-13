@@ -34,6 +34,25 @@ class FinalTests(TeamCase):
         self.assertIn(f"after commit {bases['o/r']}", prompt)
         self.assertTrue((Path(attempt["workspace"]) / ".fleet-repos" / "o__kit" / ".git").is_dir())
 
+    def test_the_final_review_prompt_lists_changed_files_from_the_reviewers_clones(self):
+        self.merged_one()
+        calls = []
+
+        def changed_files(workspace, base, head):
+            # Called after _start clones each integration branch into the reviewer's workspace.
+            self.assertTrue((Path(workspace) / ".git").is_dir())
+            calls.append((Path(workspace), base, head))
+            return ['A "kit/save.py"'] if Path(workspace).name == "o__kit" else ['M "game.py"']
+        with patch("fleet.recovery.changed_files", side_effect=changed_files):
+            self.lead_says({"final_review": True})
+        workspace = Path(self.live("final-review")["workspace"])
+        bases = json.loads(self.thread()["bases_json"])
+        self.assertEqual(calls, [(workspace, bases["o/r"], "HEAD"),
+                                 (workspace / ".fleet-repos" / "o__kit", bases["o/kit"], "HEAD")])
+        prompt = self.launch.call_args.args[1]
+        self.assertIn(f'after commit {bases["o/r"]}:\n  - M "game.py"\n', prompt)
+        self.assertIn(f'after commit {bases["o/kit"]}:\n  - A "kit/save.py"\n', prompt)
+
     def test_a_message_for_the_final_reviewer_is_in_its_prompt_and_delivered(self):
         self.merged_one()
         sent = self.store.add_agent_message(self.job, 0, "final-review", "", "check the save files")["id"]
