@@ -1044,7 +1044,9 @@ class TeamRunner:
             clone=p["checkout"], source=p["commit_sha"], branch=p["branch"],
             settings=self._budget(settings, provider), read_only=True, writable=(review.PIECE_FILE,),
             prompt=team_prompts.piece_review_prompt(request=job["instruction"], piece=p,
-                                                    starting_sha=p["starting_sha"], lead_note=""))
+                                                    starting_sha=p["starting_sha"], lead_note="",
+                                                    changed=recovery.changed_files(
+                                                        p["checkout"], p["starting_sha"], p["commit_sha"])))
         if attempt_id is None:
             return self._reviewer_failed(job, p, team, settings_doc, f"the reviewer could not start: {problem}",
                                          chosen.model if chosen else "")

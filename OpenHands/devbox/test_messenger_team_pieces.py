@@ -77,13 +77,17 @@ class BuildTests(Planned):
     def test_a_verified_build_is_committed_and_reviewed_read_only(self):
         self.plan(piece("p1"))
         self.finish("builder", "p1")
-        self.tick()
+        with patch("messenger.team_engine.recovery.changed_files", return_value=["M app.py"]) as changed:
+            self.tick()
         p = self.store.piece(self.job, "p1")
         self.assertEqual(p["state"], "reviewing")
         self.assertTrue(p["commit_sha"].startswith("commit-"))
         kwargs = self.launch.call_args.kwargs
         self.assertEqual((kwargs["read_only"], kwargs["writable"]), (True, (".fleet-review.json",)))
         self.assertEqual(self.live("piece-review", "p1")["provider"], "claude")
+        # The reviewer cannot run git, so the prompt names the piece's files, read from the trusted checkout.
+        changed.assert_called_once_with(p["checkout"], p["starting_sha"], p["commit_sha"])
+        self.assertIn("\n- M app.py\n", self.launch.call_args.args[1])
 
     def test_finished_builder_survives_transient_repo_settings_failure(self):
         self.plan(piece("p1"))
