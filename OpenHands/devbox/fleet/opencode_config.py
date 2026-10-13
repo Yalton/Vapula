@@ -60,6 +60,34 @@ def search_mcp() -> dict:
     return {SEARCH_MCP_NAME: {"type": "remote", "url": url, "oauth": False, "enabled": True}}
 
 
+# Messenger's /team-mcp endpoint, which carries a team job's messages between
+# its workers. fleet-messenger.service sets the URL; unset, or for a worker
+# without a team token, there is no team entry at all.
+TEAM_MCP_ENV = "FLEET_TEAM_MCP_URL"
+TEAM_MCP_NAME = "team"  # OpenCode names its tools team_<tool>; Claude Code mcp__team__<tool>
+TEAM_TOOLS = ("send_to_agent", "read_inbox", "list_team")
+
+
+def team_mcp_url(team_token: str | None) -> str:
+    """The team endpoint's URL for a worker holding *team_token*; "" for none."""
+    url = os.environ.get(TEAM_MCP_ENV, "")
+    return url if team_token and url.startswith(("http://", "https://")) else ""
+
+
+def team_mcp(team_token: str | None) -> dict:
+    """OpenCode `mcp` entries for the team endpoint, or none (see team_mcp_url).
+
+    Checked against OpenCode 1.18.29: a remote entry's `headers` go with every
+    MCP request. The token is in the configuration, which travels only in
+    OPENCODE_CONFIG_CONTENT, never on the docker argv.
+    """
+    url = team_mcp_url(team_token)
+    if not url:
+        return {}
+    return {TEAM_MCP_NAME: {"type": "remote", "url": url, "oauth": False, "enabled": True,
+                            "headers": {"Authorization": f"Bearer {team_token}"}}}
+
+
 def local_mcp(*command: str) -> dict:
     """One OpenCode `mcp` entry for a server the worker starts over stdio."""
     return {"type": "local", "command": list(command), "enabled": True}
@@ -97,9 +125,12 @@ def mcp_servers() -> dict:
 
 def local_model_config(
     model_id: str, base_url: str, *, context_tokens: int, output_tokens: int,
-    api_key: str | None = None,
+    api_key: str | None = None, team_token: str | None = None,
 ) -> str:
-    """Return OPENCODE_CONFIG_CONTENT for a model behind Ollama or Headroom."""
+    """Return OPENCODE_CONFIG_CONTENT for a model behind Ollama or Headroom.
+
+    *team_token* adds the team entry (team_mcp) for a team job's worker.
+    """
     if not model_id or not base_url.startswith(("http://", "https://")):
         raise ValueError("model ID and HTTP model endpoint are required")
     if context_tokens <= 0 or output_tokens <= 0 or output_tokens >= context_tokens:
@@ -120,5 +151,5 @@ def local_model_config(
             }
         },
         "permission": headless_permission(),
-        "mcp": {**mcp_servers(), **search_mcp()},
+        "mcp": {**mcp_servers(), **search_mcp(), **team_mcp(team_token)},
     })

@@ -149,6 +149,29 @@ class StartTests(unittest.TestCase):
         self.assertEqual(planner["permission"], opencode_worker.read_only_permission((".fleet-plan.json",), local=True))
         self.assertEqual(worker["permission"], opencode_config.headless_permission())
 
+    def test_the_team_token_reaches_docker_only_through_its_environment(self):
+        runs = []
+
+        def command(args, _timeout, env=None):
+            if args[0] == "run":
+                runs.append((args, env))
+                raise subprocess.CalledProcessError(125, args, stderr="")
+            if args[0] == "inspect":
+                raise subprocess.CalledProcessError(1, args, stderr="No such container")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        token = "team-token-0123456789"
+        for read_only in (False, True):
+            with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": "http://172.17.0.1:8801/team-mcp"}), \
+                 patch("fleet.opencode_docker._docker_command", side_effect=command), \
+                 self.assertRaises(subprocess.CalledProcessError):
+                opencode_worker.start(".", "fix it", name=WORKER.container, read_only=read_only,
+                                      team_token=token)
+            args, env = runs[-1]
+            self.assertEqual(json.loads(env["OPENCODE_CONFIG_CONTENT"])["mcp"]["team"]["headers"],
+                             {"Authorization": f"Bearer {token}"})
+            self.assertFalse([arg for arg in args if token in arg])
+
     def test_a_failed_prompt_removes_the_worker(self):
         client = MagicMock()
         client.create_session = AsyncMock(return_value="ses_9")

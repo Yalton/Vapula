@@ -26,8 +26,8 @@ import urllib.request
 from fleet import broker_client, isolation, launch, usage
 from fleet import settings as fleet_settings
 from fleet.harness_contract import stable_event_id
-from fleet.opencode_config import (REJECT_MESSAGE, SEARCH_MCP_NAME, headless_permission,
-                                   local_model_config, mcp_servers)
+from fleet.opencode_config import (REJECT_MESSAGE, SEARCH_MCP_NAME, TEAM_MCP_NAME, TEAM_TOOLS, headless_permission,
+                                   local_model_config, mcp_servers, team_mcp)
 from fleet.opencode_docker import start_opencode_worker
 from fleet.opencode_attribution import created_epoch_ms
 from fleet.opencode_harness import child_part_activity, error_message, part_activity, task_child_session
@@ -43,7 +43,8 @@ START_GRACE_SECONDS = 180
 REQUEST_TIMEOUT = 15
 
 
-def read_only_permission(writable: tuple[str, ...] = (), *, local: bool = False) -> dict:
+def read_only_permission(writable: tuple[str, ...] = (), *, local: bool = False,
+                         team: bool = False) -> dict:
     """OpenCode permission rules for a worker that may only read the checkout.
 
     `edit` covers OpenCode's write, edit and patch tools; its patterns match
@@ -59,6 +60,9 @@ def read_only_permission(writable: tuple[str, ...] = (), *, local: bool = False)
     answer, and a denial reaches the model as a tool error it can act on. The
     headless_permission() rules (doom_loop and external_directory denied,
     reads allowed) still apply.
+
+    *team* allows the team endpoint's three tools by name (team_send_to_agent,
+    team_read_inbox, team_list_team): they carry messages and cannot touch files.
     """
     edit = {"*": "deny"}
     for name in launch.writable_names(writable):
@@ -69,6 +73,8 @@ def read_only_permission(writable: tuple[str, ...] = (), *, local: bool = False)
     # of returning a verdict. They need repository reads, not the skill tool.
     if local:
         rules["skill"] = "deny"
+    if team:
+        rules.update({f"{TEAM_MCP_NAME}_{tool}": "allow" for tool in TEAM_TOOLS})
     return rules
 
 
@@ -86,7 +92,8 @@ def config(provider: str = "local", token: str | None = None, *, read_only: bool
 
     *model* and *base_url* (local only) come from the agent's settings; the
     env defaults serve when they are not given. *team_token* is a team
-    worker's /team-mcp token, accepted and not yet used.
+    worker's /team-mcp token; it adds the team entry (opencode_config.team_mcp),
+    which a read-only worker keeps too.
     """
     if provider == "codex":
         if not token:
@@ -97,7 +104,7 @@ def config(provider: str = "local", token: str | None = None, *, read_only: bool
             "provider": {"openai": {"options": {"baseURL": f"{broker_client.BROKER_URL}/v1",
                                                 "apiKey": token}}},
             "permission": headless_permission(),
-            "mcp": mcp_servers(),
+            "mcp": {**mcp_servers(), **team_mcp(team_token)},
         })
         return _limited(content, read_only, writable), prompt_model(provider, model)
     if provider in usage.PROVIDERS:
@@ -105,7 +112,7 @@ def config(provider: str = "local", token: str | None = None, *, read_only: bool
     url = base_url or BASE_URL
     content = local_model_config(
         model or MODEL, url, context_tokens=131072, output_tokens=16384,
-        api_key="headroom-local" if "8787" in url else None,
+        api_key="headroom-local" if "8787" in url else None, team_token=team_token,
     )
     return _limited(content, read_only, writable, local=True), prompt_model(provider, model)
 
@@ -113,9 +120,13 @@ def config(provider: str = "local", token: str | None = None, *, read_only: bool
 def _limited(content: str, read_only: bool, writable: tuple[str, ...], *, local: bool = False) -> str:
     if not read_only:
         return content
-    # The permission rules do not cover MCP tools, and Serena's can edit.
-    parsed = {key: value for key, value in json.loads(content).items() if key != "mcp"}
-    return json.dumps({**parsed, "permission": read_only_permission(writable, local=local)})
+    # The permission rules do not cover MCP tools, and Serena's can edit. The
+    # team entry stays: its tools only carry messages.
+    parsed = json.loads(content)
+    team = {name: entry for name, entry in (parsed.pop("mcp", None) or {}).items() if name == TEAM_MCP_NAME}
+    if team:
+        parsed["mcp"] = team
+    return json.dumps({**parsed, "permission": read_only_permission(writable, local=local, team=bool(team))})
 
 
 def prompt_model(provider: str = "local", model: str | None = None) -> dict:
