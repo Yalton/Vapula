@@ -60,6 +60,10 @@ export type CachedEvent = { seq: number; series: number; bead_seq: number; piece
 /** time is when the alert was last seen; a repeat raises count and keeps first. */
 export type Alert = { text: string; time: string; first: string; count: number; repo: string | null; issue: number | null; thread: string | null; contact: string | null };
 export type MessageResult = { ok: true; result: "delivered" | "queued" };
+/** One entry per recipient of an owner's message to an agent (team_messages.send): "inbox" while a
+ * worker holds the address, "next-run" for its next worker's prompt, "held" for a stuck piece. */
+export type AgentMessageResult = { ok: true; messages: { id: number; to: string; delivery: "inbox" | "next-run" | "held" }[];
+  skipped: { to: string; reason: string }[] };
 
 /** The local engine: the llama.cpp server at fleet.local_endpoint. */
 export type LocalProvider = "local";
@@ -126,6 +130,9 @@ export const api = {
     call<Thread>(`/api/contacts/${contact}/threads`, { method: "POST", body: JSON.stringify({ repo, instruction }) }),
   message: (id: string, text: string) =>
     call<MessageResult>(`/api/threads/${id}/messages`, { method: "POST", body: JSON.stringify({ text }) }),
+  // A team job's agent by address (p2, reviewer:p2, final-reviewer, builders); the lead takes message().
+  agentMessage: (id: string, to: string, text: string, urgent: boolean) =>
+    call<AgentMessageResult>(`/api/threads/${id}/agent-messages`, { method: "POST", body: JSON.stringify({ to, text, urgent }) }),
   retry: (id: string) => call(`/api/threads/${id}/retry`, { method: "POST", body: "{}" }),
   stop: (id: string) => call<Thread>(`/api/threads/${id}/stop`, { method: "POST", body: "{}" }),
   deleteThread: (id: string) => call<{ ok: true }>(`/api/threads/${id}`, { method: "DELETE" }),

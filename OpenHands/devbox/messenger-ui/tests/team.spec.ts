@@ -581,3 +581,206 @@ test("the owner can stop a team job without resuming it", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Change team" })).toHaveCount(0);
   await expect(page.getByRole("textbox", { name: /Message/ })).toHaveCount(0);
 });
+
+// Team messages (spec 2026-10-12-team-agent-messaging-design: Visibility, Owner messages to one agent).
+async function jobId(page: Page, instruction: string): Promise<string> {
+  return page.evaluate(async (start) => {
+    const { threads } = await (await fetch("/api/threads?kind=team")).json();
+    return threads.find((thread: { instruction: string }) => thread.instruction.startsWith(start)).id;
+  }, instruction);
+}
+
+/** Opens the co-op job with fleet.agent-message events, as Store._insert_agent_message tags them, on its first page. */
+async function openWithAgentMessages(page: Page) {
+  await openTeamJobs(page);
+  const id = await jobId(page, "Add co-op mode");
+  const message = (seq: number, piece_id: string, role: string, event: Record<string, unknown>) => ({
+    seq, series: 0, bead_seq: 0, piece_id, role,
+    event: { id: `agent-message-${seq}`, type: "fleet.agent-message", message_id: seq, ...event } });
+  await page.route(`**/api/threads/${id}/events?after=0`, async (route) => {
+    const first = await (await route.fetch()).json();
+    first.items.push(
+      message(900001, "p2", "builder", { from: "p2", to: "lead", text: "Is the netcode API final?", urgent: true,
+                                          timestamp: "2026-10-07T10:06:00" }),
+      message(900002, "", "", { from: "owner", to: "p2", text: "Use the new lobby art", urgent: false,
+                                timestamp: "2026-10-07T10:07:00" }),
+      message(900003, "", "lead", { from: "lead", to: "p1", text: "Keep the packet format", urgent: false,
+                                    timestamp: "2026-10-07T10:08:00" }));
+    await route.fulfill({ json: first });
+  });
+  await page.getByRole("button", { name: /Add co-op mode/ }).click();
+}
+
+test("each piece card shows its id", async ({ page }) => {
+  await openJob(page);
+  await expect(page.getByRole("button", { name: "Netcode, merged" }).getByTestId("piece-id")).toHaveText("p1");
+  await expect(page.getByRole("button", { name: "Lobby, building" }).getByTestId("piece-id")).toHaveText("p2");
+});
+
+test("agent messages show as compact rows, under the sender's piece and the recipient's", async ({ page }) => {
+  await openWithAgentMessages(page);
+  const name = await agentNames(page);
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
+  const rows = page.getByTestId("agent-message");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(0).getByTestId("agent-message-route")).toHaveText(`${name.codex} · p2 → Lead`);
+  await expect(rows.nth(0)).toContainText("Is the netcode API final?");
+  await expect(rows.nth(0).getByTestId("agent-message-urgent")).toBeVisible();
+  await expect(rows.nth(1).getByTestId("agent-message-route")).toHaveText(`You → ${name.codex} · p2`);
+  await expect(rows.nth(1).getByTestId("agent-message-urgent")).toHaveCount(0);
+  await expect(rows.nth(2).getByTestId("agent-message-route")).toHaveText(`Lead → ${name.local} · p1`);
+  // Lobby (p2) sent the first and got the second; the lead's note to p1 is not about it.
+  await page.getByRole("button", { name: "Task map" }).click();
+  await page.getByRole("button", { name: "Lobby, building" }).click();
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
+  await expect(rows).toHaveCount(2);
+  await expect(page.getByText("Keep the packet format")).toBeHidden();
+  await page.getByRole("button", { name: "Task map" }).click();
+  await page.getByRole("button", { name: "Netcode, merged" }).click();
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText("Keep the packet format");
+});
+
+test("the To picker sends to one agent and shows a refusal", async ({ page }) => {
+  await openJob(page);
+  const name = await agentNames(page);
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
+  const picker = page.getByRole("combobox", { name: "To" });
+  await expect(picker).toHaveValue("lead");
+  // Netcode (p1) has merged, so only Lobby's builder and reviewer are offered.
+  expect(await picker.locator("option").allTextContents()).toEqual(["Lead", `${name.codex} · p2 — Lobby`,
+    `${name.claude} · p2 reviewer — Lobby`, `${name.frontier} · final reviewer`, "All builders"]);
+  const urgent = page.getByRole("checkbox", { name: "Urgent" });
+  await expect(urgent).toHaveCount(0);
+  // The lead is today's route, unchanged; answered here so the seeded job is not woken.
+  const toLead: unknown[] = [];
+  await page.route("**/api/threads/*/messages", async (route) => {
+    toLead.push(route.request().postDataJSON());
+    await route.fulfill({ status: 202, json: { ok: true, result: "queued" } });
+  });
+  const box = page.getByRole("textbox", { name: "Message" });
+  await box.fill("Plan the lobby first");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect.poll(() => toLead).toEqual([{ text: "Plan the lobby first" }]);
+
+  const sent: unknown[] = [];
+  let refuse = false;
+  await page.route("**/api/threads/*/agent-messages", async (route) => {
+    sent.push(route.request().postDataJSON());
+    await route.fulfill(refuse
+      ? { status: 429, json: { ok: false, refused: "pair_exchanges", error: "too many messages between these two addresses" } }
+      : { status: 202, json: { ok: true, messages: [{ id: 1, to: "p2", delivery: "inbox" }], skipped: [] } });
+  });
+  await picker.selectOption("p2");
+  await urgent.check();
+  await expect(box).toHaveAttribute("placeholder", `Message ${name.codex} · p2…`);
+  await box.fill("Use the new lobby art");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect.poll(() => sent).toEqual([{ to: "p2", text: "Use the new lobby art", urgent: true }]);
+  await expect(box).toHaveValue("");
+  await expect(urgent).not.toBeChecked();
+  refuse = true;
+  await picker.selectOption("builders");
+  await box.fill("Rebase on main");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(page.getByText("too many messages between these two addresses")).toBeVisible();
+  expect(sent.at(-1)).toEqual({ to: "builders", text: "Rebase on main", urgent: false });
+  await expect(box).toHaveValue("Rebase on main");
+});
+
+test("Message builder on a piece's menu opens the chat addressed to its builder", async ({ page }) => {
+  await openJob(page);
+  // A merged piece takes no messages.
+  await expect(page.getByRole("button", { name: "p1 Netcode menu" })).toHaveCount(0);
+  await page.getByRole("button", { name: "p2 Lobby menu" }).click();
+  await page.getByRole("menuitem", { name: "Message builder" }).click();
+  await expect(page.getByTestId("task-map")).toHaveCount(0);
+  await expect(page.getByRole("combobox", { name: "To" })).toHaveValue("p2");
+  await expect(page.getByRole("textbox", { name: "Message" })).toBeFocused();
+  await expect(page.getByTestId("piece-filter")).toHaveText(/Showing Lobby only/);
+});
+
+test("a finished team job offers only the lead's message box", async ({ page }) => {
+  await openTeamJobs(page);
+  const id = await jobId(page, "Add co-op mode");
+  const job = await page.evaluate(async (id) => ({ ...(await (await fetch(`/api/threads/${id}`)).json()), state: "merged" }), id);
+  await page.route(`**/api/threads/${id}`, (route) =>
+    route.request().method() === "GET" ? route.fulfill({ json: job }) : route.fallback());
+  await page.route(`**/api/threads/${id}/stream?*`, (route) => route.abort());
+  await page.getByRole("button", { name: /Add co-op mode/ }).click();
+  await expect(page.getByTestId("state")).toHaveText("merged");
+  await expect(page.getByRole("button", { name: "p2 Lobby menu" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
+  await expect(page.getByRole("textbox", { name: "Message" })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "To" })).toHaveCount(0);
+});
+
+test("a draft typed while a message sends stays, and skipped builders are named", async ({ page }) => {
+  let answer!: () => void;
+  const answered = new Promise<void>((resolve) => { answer = resolve; });
+  await page.route("**/api/threads/*/agent-messages", async (route) => {
+    await answered;
+    await route.fulfill({ status: 202, json: { ok: true, messages: [{ id: 2, to: "p3", delivery: "inbox" }],
+      skipped: [{ to: "p2", reason: "repeat" }] } });
+  });
+  await openJob(page);
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
+  await page.getByRole("combobox", { name: "To" }).selectOption("builders");
+  const box = page.getByRole("textbox", { name: "Message" });
+  await box.fill("Rebase on main");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await box.fill("And run the tests");
+  answer();
+  await expect(page.getByText("p2 skipped: already sent")).toBeVisible();
+  await expect(box).toHaveValue("And run the tests");
+});
+
+test("a draft for a piece that merged meanwhile waits for the owner to choose again", async ({ page }) => {
+  await openTeamJobs(page);
+  const id = await jobId(page, "Add co-op mode");
+  const pieces = await page.evaluate(async (id) => (await (await fetch(`/api/threads/${id}`)).json()).pieces, id);
+  let merge!: () => void;
+  const merged = new Promise<void>((resolve) => { merge = resolve; });
+  // The stream's next thread frame says Lobby (p2) merged.
+  await page.route(`**/api/threads/${id}/stream?*`, async (route) => {
+    await merged;
+    const thread = { pieces: pieces.map((p: { id: string }) => p.id === "p2" ? { ...p, state: "merged" } : p) };
+    await route.fulfill({ status: 200, contentType: "text/event-stream",
+      body: `data: ${JSON.stringify({ type: "thread", thread })}\n\n` });
+  });
+  await page.getByRole("button", { name: /Add co-op mode/ }).click();
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
+  const picker = page.getByRole("combobox", { name: "To" });
+  await picker.selectOption("p2");
+  const box = page.getByRole("textbox", { name: "Message" });
+  await box.fill("Use the new lobby art");
+  merge();
+  await expect(page.getByTestId("recipient-gone")).toContainText("p2 can no longer get messages");
+  await expect(picker).toHaveValue("p2");
+  await expect(page.getByRole("button", { name: "Send message" })).toBeDisabled();
+  await expect(page.getByRole("checkbox", { name: "Urgent" })).toHaveCount(0);
+  await picker.selectOption("final-reviewer");
+  await expect(page.getByTestId("recipient-gone")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Send message" })).toBeEnabled();
+  await expect(box).toHaveValue("Use the new lobby art");
+});
+
+test("a piece's menu gives the focus back on Escape and closes when the focus leaves it", async ({ page }) => {
+  await openJob(page);
+  const trigger = page.getByRole("button", { name: "p2 Lobby menu" });
+  const item = page.getByRole("menuitem", { name: "Message builder" });
+  await trigger.click();
+  await expect(item).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(item).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  await expect(page.getByRole("button", { name: "Lobby, building" })).toHaveAttribute("aria-pressed", "false");
+  await page.keyboard.press("Enter");
+  await expect(item).toBeFocused();
+  await page.keyboard.press("Shift+Tab");  // to the trigger, still inside
+  await expect(item).toBeVisible();
+  await page.keyboard.press("Shift+Tab");  // to the piece's card, outside
+  await expect(page.getByRole("button", { name: "Lobby, building" })).toBeFocused();
+  await expect(item).toHaveCount(0);
+});

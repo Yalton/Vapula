@@ -1,6 +1,6 @@
-import { FormEvent, ReactNode, useEffect, useId, useMemo, useState } from "react";
+import { FormEvent, ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import { EventMessage, shouldRenderEvent } from "#/components/conversation-events/chat";
-import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, CircleAlert, ExternalLink, Gauge, LoaderCircle, RotateCcw, Square, Trash2 } from "lucide-react";
+import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, CircleAlert, ExternalLink, Gauge, LoaderCircle, MessagesSquare, RotateCcw, Square, Trash2 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Activity, api, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, stream, Thread } from "./api";
@@ -8,7 +8,7 @@ import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 import { PieceGraph } from "./PieceGraph";
 import { ImagePreview } from "#/components/features/images/image-preview";
 import { ChangeTeam, stateLabel } from "./TeamJobs";
-import { type Actor, contactFor, eventActor, latestSnapshots, nestChildren, toolSummary } from "./timeline";
+import { type Actor, AGENT_MESSAGE, addressLabel, contactFor, eventActor, latestSnapshots, messageTouches, nestChildren, pieceOpen, toolSummary } from "./timeline";
 import { clockTime, duration, fullTime, shortDuration, when } from "./time";
 
 
@@ -85,7 +85,7 @@ function agentText(event: CachedEvent["event"]): string {
 }
 
 function isConversationEvent(event: CachedEvent["event"]) {
-  return event.type === "fleet.screenshot" || event.type === PROMPT || event.kind === "MessageEvent" || event.kind === "StreamingDeltaEvent" || Boolean(agentText(event));
+  return event.type === "fleet.screenshot" || event.type === PROMPT || event.type === AGENT_MESSAGE || event.kind === "MessageEvent" || event.kind === "StreamingDeltaEvent" || Boolean(agentText(event));
 }
 
 function screenshotId(event: CachedEvent["event"]): number | null {
@@ -189,6 +189,21 @@ function ActivityBlock({ events, all, visibleLength, subagents, actor }: { event
   </details>;
 }
 
+/** A message between the team's agents, or the owner's to one of them: "Clio · p2 → Lead" over its text.
+ * Delivery is not shown: there are no read receipts yet. */
+function AgentMessageRow({ event, at, label }: { event: CachedEvent["event"]; at: number; label: (address: string) => string }) {
+  const from = label(String(event.from ?? "")), to = label(String(event.to ?? ""));
+  return <div data-testid="agent-message" className="rounded-xl border border-white/8 bg-white/[.025] px-4 py-2 text-xs text-slate-400">
+    <div className="flex min-w-0 items-center gap-2">
+      <MessagesSquare size={14} aria-hidden="true" className="shrink-0 text-violet-300" />
+      <span data-testid="agent-message-route" className="min-w-0 truncate font-medium text-slate-200">{from} → {to}</span>
+      {event.urgent === true && <span data-testid="agent-message-urgent" className="shrink-0 rounded bg-rose-400/15 px-1.5 py-0.5 text-[11px] font-semibold text-rose-200">urgent</span>}
+      <Stamp at={at} className="ml-auto text-[11px] text-slate-500" />
+    </div>
+    <div className="mt-1 whitespace-pre-wrap break-words pl-[22px] text-sm leading-6 text-slate-300">{contentText(event.text)}</div>
+  </div>;
+}
+
 /** The prompt the worker was started on: its attempt's first message, folded when long. */
 function KickoffPrompt({ text, at }: { text: string; at: number }) {
   const long = text.length > PROMPT_FOLD_CHARS || text.split("\n").length > PROMPT_FOLD_LINES;
@@ -281,7 +296,14 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   const [piece, setPiece] = useState<string | null>(null);
   const [epic, setEpic] = useState<string | null>(null);
   const [teamView, setTeamView] = useState<"map" | "chat">("map");
-  useEffect(() => { setTeamView("map"); setEpic(null); setPiece(null); }, [threadId]);
+  // A team job's message box: who it goes to ("lead" is the job's own message route) and whether it is urgent.
+  const [to, setTo] = useState("lead");
+  const [urgent, setUrgent] = useState(false);
+  const composer = useRef<HTMLInputElement>(null);
+  // Bumped by a piece's "Message builder": the composer takes the focus once the chat shows.
+  const [compose, setCompose] = useState(0);
+  useEffect(() => { if (compose) composer.current?.focus(); }, [compose]);
+  useEffect(() => { setTeamView("map"); setEpic(null); setPiece(null); setTo("lead"); setUrgent(false); }, [threadId]);
   // Esc shows the whole job again, unless a dialog (Change team) has the key.
   useEffect(() => {
     if (piece === null) return;
@@ -338,6 +360,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   const { top: shown, children: subagents } = useMemo(() => nestChildren(latestSnapshots(displayEvents)), [displayEvents]);
   const visible = useMemo(() => {
     return shown.filter(({ event, origin, piece_id }) => {
+      // A team message shows under its sender's piece and its recipient's.
+      if (event.type === AGENT_MESSAGE) return piece === null || messageTouches(event, piece_id, piece);
       if (piece !== null && piece_id !== piece) return false;
       // The owner's message already has its own bubble; its echo would show it twice.
       if (origin === "owner" && isUserMessage(event)) return false;
@@ -361,8 +385,25 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
 
   const send = (e: FormEvent) => {
     e.preventDefault();
-    if (!text.trim()) return;
+    if (!text.trim() || recipient === null) return;
     setSending(true);
+    if (recipient !== "lead") {
+      // Its fleet.agent-message event arrives on the stream; the refusal (a limit, a finished piece) shows as the notice.
+      const sent = text;
+      api.agentMessage(threadId, recipient, sent, urgent)
+        .then((r) => {
+          // What the owner typed while it was sending stays.
+          setText((current) => current === sent ? "" : current);
+          setUrgent(false);
+          const delivery = r.messages.length === 1 ? r.messages[0].delivery : "";
+          const skipped = r.skipped.map((s) => `${s.to} skipped: ${s.reason === "repeat" ? "already sent" : s.reason}`);
+          setNotice([delivery === "next-run" ? "sent — waits for its next run"
+            : delivery === "held" ? "sent — kept for the piece's next builder" : "", ...skipped].filter(Boolean).join(" · "));
+        })
+        .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setNotice(err.message); })
+        .finally(() => setSending(false));
+      return;
+    }
     api.message(threadId, text)
       .then((r) => {
         setText("");
@@ -408,6 +449,31 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   const agent = contacts.find((c) => c.id === thread.contact) ?? thread.contact ?? "agent";
   const identity = agentIdentity(agent);
   const contactOf = (id: string) => contactFor(contacts, id);
+  const nameOf = (id: string) => agentIdentity(contactOf(id)).name;
+  const label = (address: string) => addressLabel(address, thread.team, thread.pieces ?? [], thread.reviews ?? [], nameOf);
+  // An open team job's message box can write to one agent (TEAM_FINISHED in messenger/store.py refuses the rest).
+  const openTeam = thread.kind === "team" && Boolean(thread.team) && !["merged", "failed", "stopping", "stopped"].includes(thread.state);
+  const openPieces = (thread.pieces ?? []).filter(pieceOpen);
+  const recipients = openTeam ? [
+    { address: "lead", text: "Lead" },
+    ...openPieces.flatMap((p) => [{ address: p.id, text: `${label(p.id)} — ${p.title}` },
+      { address: `reviewer:${p.id}`, text: `${label(`reviewer:${p.id}`)} — ${p.title}` }]),
+    { address: "final-reviewer", text: label("final-reviewer") },
+    ...(openPieces.length ? [{ address: "builders", text: "All builders" }] : []),
+  ] : [];
+  // A recipient that went away (its piece merged, the job finished): with no draft the box goes back to the
+  // lead; with one, nothing is sent (null) until the owner chooses again, so the draft never reaches the lead unasked.
+  const gone = to !== "lead" && !recipients.some((r) => r.address === to);
+  const recipient = !gone ? to : text.trim() ? null : "lead";
+  const choices = recipient === null
+    ? [...(recipients.length ? recipients : [{ address: "lead", text: "Lead" }]), { address: to, text: `${label(to)} — can no longer get messages` }]
+    : recipients;
+  const messageBuilder = (pieceId: string) => {
+    setTo(pieceId);
+    setPiece(pieceId);
+    setTeamView("chat");
+    setCompose((n) => n + 1);
+  };
   const showMap = thread.kind === "team" && Boolean(thread.team) && teamView === "map";
   const epics = [...(thread.epics ?? [])].sort((a, b) => a.ordinal - b.ordinal);
   const selectedEpic = epics.find((item) => item.epic_id === epic)
@@ -510,11 +576,13 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
             </div>
             <PieceGraph pieces={epicPieces} reviews={epicGraphReviews}
               team={thread.team} jobState={selectedEpic.state === "active" && thread.state === "final-review"
-                ? "final-review" : selectedEpic.state} agent={contactOf} selected={piece} onSelect={setPiece} />
+                ? "final-review" : selectedEpic.state} agent={contactOf} selected={piece} onSelect={setPiece}
+              onMessage={openTeam ? messageBuilder : undefined} />
           </section>}
         </section>
       </div> : <PieceGraph pieces={thread.pieces ?? []} reviews={thread.reviews ?? []}
-        team={thread.team} jobState={thread.state} agent={contactOf} selected={piece} onSelect={setPiece} /> : <>
+        team={thread.team} jobState={thread.state} agent={contactOf} selected={piece} onSelect={setPiece}
+        onMessage={openTeam ? messageBuilder : undefined} /> : <>
       {piece !== null && <div data-testid="piece-filter" role="status"
         className="flex items-center gap-3 border-b border-violet-300/15 bg-violet-300/8 px-5 py-1.5 text-xs text-violet-100">
         <span className="min-w-0 truncate">Showing <strong className="font-semibold">{thread.pieces?.find((p) => p.id === piece)?.title ?? piece}</strong> only</span>
@@ -560,6 +628,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
               <div className="mt-1 text-right text-[11px] text-slate-400"><Stamp at={entry.at} />
                 {!entry.message.delivered && <span className="ml-2 rounded bg-amber-400/15 px-1.5 py-0.5 text-amber-200">queued</span>}</div>
             </div> : entry.kind === "event" && entry.event.type === PROMPT ? <KickoffPrompt text={contentText(entry.event.text)} at={entry.at} />
+            : entry.kind === "event" && entry.event.type === AGENT_MESSAGE ? <AgentMessageRow event={entry.event} at={entry.at} label={label} />
             : entry.kind === "activity" ? <ActivityBlock events={entry.events} all={all} visibleLength={visible.length} subagents={subagents} actor={entry.actor} /> : entry.kind === "event" && isUserMessage(entry.event) && entry.origin === "controller" ?
               <details data-testid="controller-prompt" className="group rounded-xl border border-white/8 bg-white/[.025] text-xs text-slate-400">
                 <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5"><ChevronDown size={15} className="transition group-open:rotate-180" />Instructions sent to agent</summary>
@@ -591,10 +660,24 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
         <form onSubmit={send} className="border-t border-white/8 bg-(--surface-panel) px-4 py-4 sm:px-7">
           <div className="mx-auto max-w-4xl">
             {notice && <p className="mb-2 text-sm text-amber-200" role="status">{notice}</p>}
+            {recipient === null && <p data-testid="recipient-gone" className="mb-2 text-sm text-amber-200" role="alert">
+              {label(to)} can no longer get messages. Choose who this draft is for.</p>}
+            {choices.length > 0 && <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-slate-400">
+              <label className="flex min-w-0 items-center gap-2">To
+                <select aria-label="To" value={recipient ?? to} onChange={(e) => { setTo(e.target.value); setNotice(""); }}
+                  className="min-w-0 max-w-72 truncate rounded-lg border border-white/10 bg-(--surface-input) px-2 py-1 text-xs text-slate-200 outline-none focus-visible:border-violet-300/50">
+                  {choices.map((r) => <option key={r.address} value={r.address} disabled={r.address === to && recipient === null}>{r.text}</option>)}
+                </select></label>
+              {recipient !== "lead" && recipient !== null && <label className="flex items-center gap-1.5">
+                <input type="checkbox" checked={urgent} onChange={(e) => setUrgent(e.target.checked)} className="accent-rose-400" />
+                Urgent</label>}
+            </div>}
             <div className="flex items-center gap-2 rounded-2xl border border-white/10 bg-(--surface-composer) p-1.5 focus-within:border-violet-300/50">
-              <input aria-label="Message" value={text} onChange={(e) => setText(e.target.value)} maxLength={8000}
-                className="h-10 min-w-0 flex-1 bg-transparent px-3 text-sm text-white outline-none placeholder:text-slate-400" placeholder="Steer or follow up…" />
-              <button disabled={sending || !text.trim()} aria-label="Send message" className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-400 text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-40"><ArrowUp size={18} /></button>
+              <input ref={composer} aria-label="Message" value={text} maxLength={8000}
+                onChange={(e) => { if (gone && !text.trim()) setTo("lead"); setText(e.target.value); }}
+                className="h-10 min-w-0 flex-1 bg-transparent px-3 text-sm text-white outline-none placeholder:text-slate-400"
+                placeholder={recipient === "lead" || recipient === null ? "Steer or follow up…" : `Message ${label(recipient)}…`} />
+              <button disabled={sending || !text.trim() || recipient === null} aria-label="Send message" className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-400 text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-40"><ArrowUp size={18} /></button>
             </div>
           </div>
         </form>
