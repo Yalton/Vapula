@@ -940,6 +940,7 @@ class SettingsPlanningTests(unittest.TestCase):
         self.assertEqual(self.calls, [("claude", "local")])
         self.assertEqual(self.start.call_args.kwargs["engine"].model, "sonnet")
         self.assertEqual(self.store.current_attempt(self.tid)["model"], "sonnet")
+        self.assertEqual(self.store.current_attempt(self.tid)["agent"], "local")
 
     def test_a_local_planner_runs_the_threads_local_engine(self):
         self.cap.decide.side_effect = lambda c: (None, "busy") if c.tier == "frontier" else ("local", "")
@@ -947,6 +948,27 @@ class SettingsPlanningTests(unittest.TestCase):
         self.assertEqual(self.calls, [("local", "local")])
         self.assertEqual(self.start.call_args.args[2], "local")
         self.assertEqual(self.store.current_attempt(self.tid)["model"], "qwen3-coder:30b")
+        self.assertEqual(self.store.current_attempt(self.tid)["agent"], "local")
+
+    def test_live_settings_with_no_planner_agent_keep_thread_queued(self):
+        class Settings:
+            def agent(self, _agent_id):
+                return None
+
+            def active(self):
+                return ()
+
+        class LiveCfg(Config):
+            def settings(self):
+                return Settings()
+
+        self.eng.cfg = LiveCfg(CFG.contacts, CFG.repos, CFG.password_scrypt, CFG.max_direct_workers)
+        self.cap.decide.return_value = ("local", "")
+        self.eng.step(self.store.thread(self.tid))
+        self.assertEqual(self.store.thread(self.tid)["state"], "queued")
+        self.assertIn("no active agent resolves for local", self.store.thread(self.tid)["reason"])
+        self.assertIsNone(self.store.current_attempt(self.tid))
+        self.start.assert_not_called()
 
 
 class QuotaHandoffTests(BeadFixture, unittest.TestCase):

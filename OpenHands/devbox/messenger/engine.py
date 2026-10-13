@@ -502,6 +502,38 @@ class Engine:
         n = thread["followups"]
         return f"direct/{thread['id']}" if n == 0 else f"direct/{thread['id']}-{n + 1}"
 
+    def _live_agent(self, agent_id):
+        """Return an active fleet agent when this config is backed by fleet settings."""
+        settings = getattr(self.cfg, "settings", None)
+        if not callable(settings):
+            return None, False
+        document = settings()
+        agent = document.agent(agent_id)
+        return (agent if agent is not None and not agent.archived else None), True
+
+    def _planner_agent(self, provider, contact_id, resolved):
+        """Identify the fleet agent selected by planner_engine's precedence."""
+        settings_method = getattr(self.cfg, "settings", None)
+        if not callable(settings_method):
+            return contact_id
+        settings = settings_method()
+        own = settings.agent(contact_id) if contact_id else None
+
+        def runs(agent):
+            if agent.engine.runtime == "auto":
+                from fleet import settings as fleet_settings
+                return (provider in fleet_settings.AUTO_PROVIDERS
+                        or (provider == "local" and bool(agent.engine.fallback_model)))
+            return agent.engine.provider == provider
+
+        candidates = ([own] if own is not None else [])
+        candidates.extend(a for a in settings.active() if a.engine.runtime == "auto")
+        candidates.extend(a for a in settings.active() if a.engine.provider == provider)
+        for agent in candidates:
+            if not agent.archived and runs(agent) and settings.engine_for(agent, provider) == resolved:
+                return agent.id
+        return ""
+
     def _target(self, thread):
         """(settings, base, branch) for a launch, or None once a vanished repository failed the thread."""
         repo = thread["repo"]
@@ -552,9 +584,20 @@ class Engine:
                 previous_failure = ""  # another bead's (or the planner's) outcome
         use_opencode = provider in usage.LOCAL_TIERS and self.opencode_runtime is not None
         # The agent's engine from the fleet settings (None: the runtime defaults).
-        resolved = self.cfg.engine_for(agent, provider)
-        if quota_source is not None and quota_source["provider"] == "local" and resolved is not None:
-            resolved = type(resolved)(resolved.runtime, resolved.provider, quota_source["model"], resolved.endpoint)
+        live_agent, live_settings = self._live_agent(agent)
+        if live_settings and live_agent is None:
+            self.store.set_state(thread["id"], "queued", f"no active agent {agent} is available to launch this task")
+            return
+        try:
+            resolved = self.cfg.engine_for(agent, provider)
+        except ValueError as exc:
+            if live_settings:
+                self.store.set_state(thread["id"], "queued", f"agent {agent} cannot run {provider}: {exc}")
+                return
+            raise
+        if live_settings and resolved is None:
+            self.store.set_state(thread["id"], "queued", f"no active agent {agent} resolves for {provider}")
+            return
         if resolved is not None:
             model = resolved.model
         elif use_opencode:
@@ -563,7 +606,8 @@ class Engine:
             model = launch.launched_model(provider)
         attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), provider,
                                             bead_seq=n, runtime="opencode" if use_opencode else "openhands",
-                                            model=model, continuation_of=quota_source["id"] if quota_source else 0)
+                                            model=model, agent=agent,
+                                            continuation_of=quota_source["id"] if quota_source else 0)
         self.store.set_state(thread["id"], "starting")
         name = isolation.new_direct_name()
         # Recorded before Docker can run it: the reaper stops only containers this store knows.
@@ -747,13 +791,17 @@ class Engine:
         provider, _ = ("local", "") if quota_source else self.capacity.decide(PLANNER_CONTACT)
         planner = provider or "local"
         resolved = self.cfg.planner_engine(planner, thread["contact"])
-        if quota_source is not None and quota_source["provider"] == "local" and resolved is not None:
-            resolved = type(resolved)(resolved.runtime, resolved.provider, quota_source["model"], resolved.endpoint)
+        planner_agent = self._planner_agent(planner, thread["contact"], resolved)
+        if callable(getattr(self.cfg, "settings", None)) and not planner_agent:
+            self.store.set_state(thread["id"], "queued",
+                                 f"planner could not start: no active agent resolves for {planner}")
+            return
         workdir = self.workspace_root / f"{thread['id']}-{thread['followups'] + 1}-plan"
         if quota_source is not None:
             workdir = self.workspace_root / f"{thread['id']}-{thread['followups'] + 1}-plan-local-{self.store.attempt_count(thread['id'], 0) + 1}"
         attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), planner, bead_seq=0,
                                             model=launch.launched_model(planner, resolved),
+                                            agent=planner_agent,
                                             continuation_of=quota_source["id"] if quota_source else 0)
         self.store.set_state(thread["id"], "planning")
         name = isolation.new_direct_name()

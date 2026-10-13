@@ -21,6 +21,43 @@ class Planned(TeamCase):
 
 
 class BuildTests(Planned):
+    def test_builder_without_configured_engine_parks_job_before_launch(self):
+        self.plan(piece("p1"))
+        first = self.live("builder", "p1")
+        self.store.update_attempt(first["id"], status="ERROR", finished_at=now())
+        self.launch.reset_mock()
+        with patch.object(self.eng.cfg, "engine_for", return_value=None):
+            self.tick()
+        self.assertIsNone(self.live("builder", "p1"))
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("agent local has no engine", self.thread()["reason"])
+        self.launch.assert_not_called()
+
+    def test_quota_handoff_without_local_engine_returns_reason_before_attempt(self):
+        self.plan(piece("p1"))
+        prior = {"id": 99, "provider": "claude", "model": "opus"}
+        before = len(self.eng.team._attempts(self.thread(), "builder", "p1"))
+        with patch.object(self.eng.team, "_quota_prior", return_value=prior), \
+                patch.object(self.eng.cfg, "engine_for", side_effect=ValueError("no local fallback")):
+            attempt, problem = self.eng.team._start(
+                self.thread(), role="builder", piece_id="p1", agent="frontier", provider="claude",
+                workdir=self.root / "ws/no-local", clone="https://g/o/r.git", source="integration",
+                branch="team/test", prompt="build", settings=SETTINGS)
+        self.assertIsNone(attempt)
+        self.assertIn("agent frontier has no local engine", problem)
+        self.assertEqual(len(self.eng.team._attempts(self.thread(), "builder", "p1")), before)
+
+    def test_codex_builder_quota_handoff_parks_job_without_starting_local_worker(self):
+        self.plan(piece("p1", builder="codex"))
+        first = self.live("builder", "p1")
+        self.store.update_attempt(first["id"], status="quota-resume", finished_at=now())
+        self.launch.reset_mock()
+        self.tick()
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("agent codex has no local engine", self.thread()["reason"])
+        self.assertEqual(len(self.eng.team._attempts(self.thread(), "builder", "p1")), 1)
+        self.launch.assert_not_called()
+
     def test_a_builder_works_on_its_own_branch_from_integration(self):
         self.plan(piece("p1"))
         attempt = self.live("builder", "p1")

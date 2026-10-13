@@ -47,6 +47,8 @@ def _engine_args(tier, engine):
 
 def launched_model(tier, engine=None):
     """The model a launch on *tier* runs: the engine's, else the runtime's env default."""
+    if tier == "frontier":
+        raise RuntimeError("tier:frontier must be resolved to a provider before launch")
     if engine is not None:
         return engine.model
     from fleet import claude_worker, opencode_worker

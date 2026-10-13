@@ -1277,11 +1277,11 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
             tier = current_tier(bead)
             resolved = usage.choose_provider(used) if tier == "frontier" else tier
             if resolved is None:
-                # A conflict-only local fallback is explicitly allowed. Keep
-                # the issue's frontier label; this one repair attempt is local.
-                resolved = "local"
                 print(f"  {work_name(metadata)}: frontier capacity unavailable; "
-                      "using local model for bounded conflict repair")
+                      "bounded conflict repair remains queued")
+                continue
+            if wait_for_ticket_agent(bead, resolved):
+                continue
             workspace = str(WORKSPACE_ROOT / f"{repo.replace('/', '-')}-pr-{pr['number']}-conflict-{attempts + 1}")
             try:
                 recovery.prepare_conflict(workspace, repo_url(repo), branch, head, base, token=token)
@@ -1716,8 +1716,15 @@ def record_view(worker, tier, broker_token, view, prompt="", prompt_at=None, git
         try:
             public_tier = "frontier" if tier in usage.PROVIDERS else "local"
             started = {"prompt": prompt, "prompt_at": prompt_at} if prompt else {}
+            agent = ticket_agent_for_tier(tier)
+            if FLEET_SETTINGS is not None and agent is None:
+                raise RuntimeError(f"no active settings agent takes {ticket_provider(tier)} tickets")
+            identity = ({"agent_id": agent.id,
+                         "model": FLEET_SETTINGS.engine_for(
+                             agent, tier if ticket_provider(tier) == "frontier" else "local").model}
+                        if agent is not None else {})
             view_registry.record(worker, tier=public_tier, broker_token=broker_token,
-                                 gitea_token=gitea_token, **started, **view)
+                                 gitea_token=gitea_token, **started, **identity, **view)
         except Exception as exc:  # noqa: BLE001 - visibility must not block a scan
             print(f"  fleet view: could not record {worker.container} ({exc})", file=sys.stderr)
     return worker
@@ -1739,6 +1746,56 @@ FLEET_SETTINGS = None
 TICKET_PROVIDERS = {"claude": "frontier", "codex": "frontier"}
 
 
+def ticket_provider(tier):
+    return TICKET_PROVIDERS.get(tier, "local")
+
+
+def ticket_agent_for_tier(tier):
+    if FLEET_SETTINGS is None:
+        return None
+    return FLEET_SETTINGS.ticket_agent(ticket_provider(tier))
+
+
+def wait_for_ticket_agent(bead, tier, *, dry_run=False):
+    """Keep an already-claimed ticket visibly waiting until its agent returns.
+
+    Retaining the claim prevents another scanner from taking the same bead;
+    the note and mirror metadata make the reason durable, while each scan
+    rechecks current settings so restoring an agent resumes the work.
+    """
+    # The controller always loads settings before scanning. A missing value is
+    # used by isolated unit callers and must not trigger durable queue writes.
+    if FLEET_SETTINGS is None:
+        return False
+    provider = ticket_provider(tier)
+    if ticket_agent_for_tier(tier) is not None:
+        if not dry_run and (bead.get("metadata") or {}).get("agent_wait_reason"):
+            beads.set_metadata(bead["id"], agent_wait_reason="")
+            bead.setdefault("metadata", {})["agent_wait_reason"] = ""
+        return False
+    reason = f"Waiting: no active settings agent takes {provider} tickets."
+    if dry_run:
+        print(f"  {work_name(bead.get('metadata') or {})}: {reason} (dry run)")
+        return True
+    if (bead.get("metadata") or {}).get("agent_wait_reason") == reason:
+        return True
+    beads.set_metadata(bead["id"], agent_wait_reason=reason)
+    bead.setdefault("metadata", {})["agent_wait_reason"] = reason
+    source = bead_source(bead.get("metadata") or {})
+    if source:
+        try:
+            server_beads.note(source[0], source[1], reason + " Add or reactivate a ticket agent; the fleet will retry.")
+        except Exception as exc:  # noqa: BLE001 - keep the queue claim, report the visibility failure
+            print(f"  {work_name(bead.get('metadata') or {})}: could not record agent wait on source bead ({exc})",
+                  file=sys.stderr)
+    try:
+        view_registry.record_alert(f"{work_name(bead.get('metadata') or {})}: {reason}")
+    except Exception:  # noqa: BLE001 - queue metadata remains durable
+        pass
+    print(f"  {work_name(bead.get('metadata') or {})}: {reason} claim retained")
+    return True
+
+
 def load_fleet_settings():
     """Read the fleet settings once for this run; never writes them.
 
@@ -1755,17 +1812,15 @@ def load_fleet_settings():
 def ticket_engine(tier):
     """The ticket agent's engine for a launch on *tier*; None for runtime defaults.
 
-    None also when no ticket agent takes the provider: repair, CI-fix and
-    conflict launches of already-claimed beads must not fail. New tickets
-    for such tiers are kept unclaimed by tiers_without_agent().
+    A missing agent is an explicit dispatch failure. Falling through to a
+    runtime default would launch work without an agent that owns it.
     """
     if FLEET_SETTINGS is None or tier == "frontier":
         return None
-    provider = TICKET_PROVIDERS.get(tier, "local")
-    agent = FLEET_SETTINGS.ticket_agent(provider)
+    provider = ticket_provider(tier)
+    agent = ticket_agent_for_tier(tier)
     if agent is None:
-        print(f"  no settings agent takes {provider} tickets; launching on the runtime defaults")
-        return None
+        raise RuntimeError(f"no active settings agent takes {provider} tickets")
     return FLEET_SETTINGS.engine_for(agent, tier if provider == "frontier" else provider)
 
 
@@ -3683,6 +3738,8 @@ Report the result. The controller will verify and publish the existing candidate
         if tier is None:
             print(f"  {work_name(metadata)}: retained repair blocked; frontier usage unavailable")
             return None
+    if wait_for_ticket_agent(bead, tier):
+        return None
     launched, names = [], []
 
     def preparing():
@@ -4012,11 +4069,16 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
                 continue
             tier = current_tier(bead)
             if tier == "frontier":
-                if usage.choose_provider(used) is None:
+                resolved = usage.choose_provider(used)
+                if resolved is None:
                     print(f"  {work_name(bead.get('metadata') or {})}: CI repair blocked; frontier usage unavailable")
+                    continue
+                if wait_for_ticket_agent(bead, resolved, dry_run=dry_run):
                     continue
             elif tier in usage.PROVIDERS and not usage.available(tier, used.get(tier)):
                 print(f"  {work_name(bead.get('metadata') or {})}: CI repair blocked; {tier} usage unavailable")
+                continue
+            elif wait_for_ticket_agent(bead, tier, dry_run=dry_run):
                 continue
             # The attempt marker is posted once the launch is certain (after any
             # broker grant), so a refused launch does not consume a CI attempt.
