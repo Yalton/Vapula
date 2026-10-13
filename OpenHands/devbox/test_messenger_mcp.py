@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import sys
 import tempfile
 import threading
@@ -11,8 +12,10 @@ import unittest
 import urllib.error
 import urllib.request
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import broker_client
@@ -526,6 +529,13 @@ class TeamMcpTests(unittest.TestCase):
         self.store.set_state(self.b, "stopping")  # a finished job's tokens stop working
         self.assertEqual(self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, self.b_p1)[0], 401)
         self.assertEqual(self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, self.a_p1)[0], 200)
+        # The session ended before the attempt finished, and the token's clear was missed (update_attempt
+        # clears it, so the status is written behind its back).
+        for status in (*sorted(store_module.SESSION_ENDED), "RUNNING"):
+            with self.subTest(status=status), closing(self.store._connect()) as db, db:
+                db.execute("UPDATE attempts SET status = ? WHERE id = ?", (status, self.tokens[self.a_p1]))
+            self.assertEqual(self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, self.a_p1)[0],
+                             200 if status == "RUNNING" else 401)
 
     def test_a_browser_origin_and_other_methods_are_refused(self):
         status, _, _ = self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, self.a_p1,
@@ -619,7 +629,7 @@ class TeamMcpTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 10)
         self.assertEqual([m["text"] for m in results[0]["messages"]], ["Your answer: 8080."])
         self.assertEqual((results[0]["timed_out"], results[0]["unread"]), (False, 0))
-        self.assertEqual(+self.team.waits, Counter())  # every wait let go of its places
+        self.assertEqual(self.team.waits, Counter())  # every wait let go of its places, and no key is left at 0
 
     def test_read_inbox_with_mail_waiting_returns_at_once_and_a_wait_times_out_empty(self):
         with patch.object(self.store, "wait", wraps=self.store.wait) as wait:
@@ -649,9 +659,32 @@ class TeamMcpTests(unittest.TestCase):
         self.assertIn("this job already has 8 read_inbox waits running", refused["error"])
         self.ok(self.b_p1, "read_inbox", wait_seconds=0.1)  # another job's places are its own
         self.team.waits[("job", self.a)] = 1
+        self.assertLess(mcp.INBOX_WAITS, server.WORKER_CONNECTIONS)  # sends always find a connection
+        self.team.waits[("all",)] = mcp.INBOX_WAITS  # every job's waits together
+        refused = self.refused(self.b_p1, "read_inbox", wait_seconds=30)
+        self.assertIn("Messenger already has 16 read_inbox waits running", refused["error"])
+        self.team.waits[("all",)] = 1
         self.ok(self.a_lead, "send_to_agent", to="p1", text="done")
         reader.join(10)
         self.assertFalse(reader.is_alive())
+
+    def test_mail_a_concurrent_read_took_is_not_a_timeout(self):
+        self.ok(self.a_lead, "send_to_agent", to="p1", text="here")
+        with patch.object(self.store, "mark_agent_delivered", return_value=[]):  # the other read marked it
+            inbox = self.ok(self.a_p1, "read_inbox", wait_seconds=5)
+        self.assertEqual((inbox["messages"], inbox["timed_out"]), ([], False))
+
+    def test_a_worker_that_hung_up_leaves_its_messages_unread(self):
+        self.ok(self.a_lead, "send_to_agent", to="p1", text="keep me")
+        message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "read_inbox", "arguments": {}}}
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.a_p1}"}
+        _, _, payload = self.team.route("POST", mcp.TEAM_PATH, headers, json.dumps(message).encode(), lambda: False)
+        result = json.loads(payload)["result"]
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["structuredContent"]["unread"], 1)
+        self.assertEqual([m["delivered_attempt"] for m in self.store.agent_messages(self.a)], [None])
+        self.assertEqual([m["text"] for m in self.ok(self.a_p1, "read_inbox")["messages"]], ["keep me"])
 
     def test_a_job_stopped_during_a_wait_ends_it(self):
         results = []
@@ -698,7 +731,8 @@ class TeamMcpListenerTests(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.store = Store(Path(self.dir.name) / "m.db")
-        team = mcp.TeamServer(self.store, Config((), (), "x:y", 1, team_limits=(("message_interval_seconds", 0),)))
+        self.team = team = mcp.TeamServer(self.store, Config((), (), "x:y", 1,
+                                                             team_limits=(("message_interval_seconds", 0),)))
         self.tid = self.store.create_team("yalt/lab", "Job", TEAM, ["yalt/lab"])
         self.store.add_pieces(self.tid, [dict(PIECE, id="p1", title="t")])
         self.lead = self.store.new_attempt(self.tid, "b", "/w", "local", role="lead")
@@ -738,6 +772,41 @@ class TeamMcpListenerTests(unittest.TestCase):
         inbox = self.read_inbox(1)
         self.assertGreaterEqual(time.monotonic() - started, 1)
         self.assertEqual((inbox["messages"], inbox["timed_out"], inbox["unread"]), ([], True, 0))
+
+    def hang_up_during_a_wait(self):
+        """Start a read_inbox wait over a raw socket, then close the socket once it is waiting."""
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "read_inbox", "arguments": {"wait_seconds": 30}}}).encode()
+        conn = socket.create_connection(urlsplit(self.base).netloc.split(":"), timeout=5)
+        conn.sendall(b"POST /team-mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                     b"Authorization: Bearer p1-token\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+        deadline = time.monotonic() + 5
+        while not self.team.waits:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        conn.close()
+
+    def wait_until_released(self):
+        deadline = time.monotonic() + 5
+        while self.team.waits:
+            self.assertLess(time.monotonic(), deadline, "the wait kept its place")
+            time.sleep(0.01)
+
+    def test_a_hang_up_ends_the_wait_and_frees_its_place(self):
+        with patch.object(mcp, "INBOX_POLL_SECONDS", 0.1):
+            self.hang_up_during_a_wait()
+            self.wait_until_released()  # no message came: the poll noticed the hang-up
+        self.store.add_agent_message(self.tid, self.lead, "builder", "p1", "later")
+        self.assertEqual([m["delivered_attempt"] for m in self.store.agent_messages(self.tid)], [None])
+
+    def test_mail_that_arrives_after_a_hang_up_stays_unread(self):
+        with patch.object(mcp, "INBOX_POLL_SECONDS", 60):  # only the send wakes the wait
+            self.hang_up_during_a_wait()
+            time.sleep(0.2)  # the close reaches the server
+            self.store.add_agent_message(self.tid, self.lead, "builder", "p1", "keep me")
+            self.wait_until_released()
+        self.assertEqual([m["delivered_attempt"] for m in self.store.agent_messages(self.tid)], [None])
+        self.assertEqual([m["text"] for m in self.read_inbox(0)["messages"]], ["keep me"])
 
     def test_the_listener_serves_nothing_but_team_mcp(self):
         ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}

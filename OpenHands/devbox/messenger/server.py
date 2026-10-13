@@ -1167,9 +1167,13 @@ def worker_server(host, port, routes, connections=WORKER_CONNECTIONS):
     """The worker-facing listener (FLEET_TEAM_MCP_HOST:FLEET_TEAM_MCP_PORT), bound but not yet serving.
 
     Only `routes` answer, each an exact path mapped to handle(method, path,
-    headers, body) -> (status, headers, payload); every other path is 404. It
-    shares nothing with `serve`'s router, so a worker that reaches it never
-    reaches the UI, /api/, /api/v1/ or /mcp. The caller runs serve_forever.
+    headers, body, connected) -> (status, headers, payload); every other path
+    is 404. *connected*() says whether the client still holds the connection
+    open, so a long poll can stop, and keep what it would have sent, once
+    nobody is left to answer. A request with more than one Authorization
+    header reaches its route with none. The listener shares nothing with
+    `serve`'s router, so a worker that reaches it never reaches the UI,
+    /api/, /api/v1/ or /mcp. The caller runs serve_forever.
 
     Workers are untrusted, so an idle connection is dropped after
     WORKER_TIMEOUT seconds and at most `connections` are served at once;
@@ -1177,8 +1181,25 @@ def worker_server(host, port, routes, connections=WORKER_CONNECTIONS):
     write on the socket, not a route's run, so a long poll (/team-mcp's
     read_inbox, up to 300 s) is answered whenever it returns.
     """
+    import select
+    import socket
+
     class Handler(BaseHTTPRequestHandler):
         timeout = WORKER_TIMEOUT
+
+        def _connected(self):
+            """False once the client has closed the connection (readable, with nothing to read)."""
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                return not readable or self.connection.recv(1, socket.MSG_PEEK) != b""
+            except (OSError, ValueError):
+                return False
+
+        def _headers(self):
+            headers = dict(self.headers)
+            if len(self.headers.get_all("Authorization") or ()) > 1:  # which one counts would be a guess
+                headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+            return headers
 
         def _respond(self, method):
             if "Transfer-Encoding" in self.headers:
@@ -1193,7 +1214,7 @@ def worker_server(host, port, routes, connections=WORKER_CONNECTIONS):
             if route is None:
                 return self._error(404, "not found")
             try:
-                status, headers, payload = route(method, self.path, dict(self.headers), body)
+                status, headers, payload = route(method, self.path, self._headers(), body, self._connected)
             except Exception as exc:  # noqa: BLE001
                 print(f"messenger: worker request failed ({type(exc).__name__})", file=sys.stderr)
                 return self._error(500, "internal error")
@@ -1203,12 +1224,15 @@ def worker_server(host, port, routes, connections=WORKER_CONNECTIONS):
             self._send(status, {"Content-Type": "application/json"}, json.dumps({"error": message}).encode())
 
         def _send(self, status, headers, payload):
-            self.send_response(status)
-            for key, value in headers.items():
-                self.send_header(key, value)
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            try:
+                self.send_response(status)
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            except OSError:  # the worker hung up first, as it may during a long poll
+                self.close_connection = True
 
         def do_GET(self):
             self._respond("GET")

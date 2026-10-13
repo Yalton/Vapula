@@ -841,14 +841,14 @@ class WorkerServerTests(unittest.TestCase):
     def test_only_registered_paths_answer(self):
         seen = []
 
-        def team(method, path, headers, body):
-            seen.append((method, path, headers.get("Authorization"), body))
+        def team(method, path, headers, body, connected):
+            seen.append((method, path, headers.get("Authorization"), body, connected()))
             return 200, {"Content-Type": "application/json"}, b'{"ok": true}'
 
         address = self.serve({"/team-mcp": team})
         self.assertEqual(self.request(address, "POST", "/team-mcp?x=1", b"hi", {"Authorization": "Bearer w"}),
                          (200, "application/json", b'{"ok": true}'))
-        self.assertEqual(seen, [("POST", "/team-mcp?x=1", "Bearer w", b"hi")])
+        self.assertEqual(seen, [("POST", "/team-mcp?x=1", "Bearer w", b"hi", True)])
         for method, path in (("GET", "/"), ("GET", "/assets/index.js"), ("POST", "/api/login"),
                              ("GET", "/api/threads"), ("POST", "/api/v1/jobs"), ("POST", "/mcp"),
                              ("POST", "/team-mcp/"), ("GET", "/api/threads/t/stream")):
@@ -857,6 +857,23 @@ class WorkerServerTests(unittest.TestCase):
                 self.assertEqual((status, kind), (404, "application/json"))
                 self.assertEqual(json.loads(payload), {"error": "not found"})
         self.assertEqual(len(seen), 1)
+
+    def test_a_request_with_two_authorization_headers_reaches_its_route_with_none(self):
+        seen = []
+        address = self.serve({"/team-mcp": lambda method, path, headers, body, connected: seen.append(
+            {k.lower(): v for k, v in headers.items()}) or (200, {}, b"")})
+        conn = http.client.HTTPConnection(*address, timeout=5)
+        self.addCleanup(conn.close)
+        conn.putrequest("POST", "/team-mcp")
+        for value in ("Bearer good", "Bearer other"):
+            conn.putheader("Authorization", value)
+        conn.putheader("Content-Length", "0")
+        conn.endheaders()
+        self.assertEqual(conn.getresponse().status, 200)
+        conn.close()
+        self.assertNotIn("authorization", seen[0])
+        self.assertEqual(self.request(address, "POST", "/team-mcp", b"", {"Authorization": "Bearer one"})[0], 200)
+        self.assertEqual(seen[1]["authorization"], "Bearer one")
 
     def test_with_no_routes_everything_is_404(self):
         address = self.serve({})

@@ -159,14 +159,14 @@ class Transport:
     def __init__(self):
         self.tool_names = {tool["name"] for tool in self.TOOLS}
 
-    def handle(self, method, headers, body):
+    def handle(self, method, headers, body, connected=None):
         h = {k.lower(): v for k, v in headers.items()}
         if not self._origin_allowed(h.get("origin")):
             return _http_error(403, "origin not allowed")
         if method != "POST":
             return _http_error(405, "POST JSON-RPC messages to this endpoint; it opens no SSE stream",
                                {"Allow": "POST"})
-        caller = self.authenticate(h)
+        caller = self.authenticate(h, connected)
         if caller is None:
             return self.unauthorized()
         if not (h.get("content-type") or "").lower().startswith("application/json"):
@@ -195,7 +195,7 @@ class Transport:
             return _rpc(200, message_id, error={"code": INVALID_REQUEST, "message": "invalid request"})
         return self._request(caller, message_id, message["method"], params)
 
-    def authenticate(self, headers):
+    def authenticate(self, headers, connected=None):
         """The caller *headers* (lowercased names) authenticate, or None."""
         raise NotImplementedError
 
@@ -257,7 +257,7 @@ class Server(Transport):
         self.app = app
         self.waits, self.waits_lock = Counter(), threading.Lock()  # client name -> wait_for_job calls running
 
-    def authenticate(self, headers):
+    def authenticate(self, headers, connected=None):
         return self.app.bearer_client(headers)
 
     def unauthorized(self):
@@ -381,7 +381,10 @@ class Server(Transport):
 TEAM_PATH = "/team-mcp"
 TEAM_SERVER_INFO = {"name": "vapula-team", "title": "Vapula team messages", "version": "1.0.0"}
 INBOX_WAIT_LIMIT = 300  # seconds
-INBOX_WAITS_PER_ATTEMPT, INBOX_WAITS_PER_JOB = 1, 8  # concurrent read_inbox waits, each holding a request thread
+# Concurrent read_inbox waits, each holding a request thread. All of them together stay well under the worker
+# listener's 32 connections (server.WORKER_CONNECTIONS), so sends always find one.
+INBOX_WAITS_PER_ATTEMPT, INBOX_WAITS_PER_JOB, INBOX_WAITS = 1, 8, 16
+INBOX_POLL_SECONDS = 2  # how often a wait checks that its worker is still connected
 
 TEAM_INSTRUCTIONS = (
     "Message the other agents of your team job. Addresses: lead, a piece id such as p3 (its builder), "
@@ -427,8 +430,9 @@ TEAM_TOOLS = [
 class _Member:
     """A /team-mcp caller: the live attempt its token holds."""
 
-    def __init__(self, attempt, token_hash):
+    def __init__(self, attempt, token_hash, connected=None):
         self.attempt, self.token_hash = attempt, token_hash
+        self.connected = connected or (lambda: True)  # the worker listener's check on the request's socket
         self.thread_id, self.role, self.piece = attempt["thread_id"], attempt["role"], attempt["piece_id"]
         self.address = agent_address(self.role, self.piece)
 
@@ -444,9 +448,12 @@ class TeamServer(Transport):
     as the limits.
 
     read_inbox's wait is a long poll, as wait_for_job's: the request's thread sleeps in
-    Store.wait, which wakes on each committed write. The worker listener's socket timeout bounds
-    each read and write on the connection, not the time a handler takes, so it never cuts a
-    wait off.
+    Store.wait, which wakes on each committed write and every INBOX_POLL_SECONDS. The worker
+    listener's socket timeout bounds each read and write on the connection, not the time a
+    handler takes, so it never cuts a wait off. A read marks its messages delivered before the
+    reply is written, so it first checks that the worker is still connected: one that hung up
+    during a wait leaves its messages unread for its next read, and its wait ends within
+    INBOX_POLL_SECONDS of the hang-up.
     """
 
     PATH = TEAM_PATH
@@ -457,21 +464,21 @@ class TeamServer(Transport):
     def __init__(self, store, cfg):
         super().__init__()
         self.store, self.cfg = store, cfg
-        # ("attempt", id) and ("job", thread id) -> read_inbox waits running
+        # ("attempt", id), ("job", thread id) and ("all",) -> read_inbox waits running; none is kept at 0
         self.waits, self.waits_lock = Counter(), threading.Lock()
 
-    def route(self, method, path, headers, body):
+    def route(self, method, path, headers, body, connected=None):
         """The worker listener's handler for TEAM_PATH."""
-        return self.handle(method, headers, body)
+        return self.handle(method, headers, body, connected)
 
-    def authenticate(self, headers):
+    def authenticate(self, headers, connected=None):
         scheme, _, token = (headers.get("authorization") or "").partition(" ")
         token = token.strip()
         if scheme.lower() != "bearer" or not token:
             return None
         token_hash = hash_team_token(token)
         attempt = self.store.attempt_for_team_token(token_hash)
-        return _Member(attempt, token_hash) if attempt is not None else None
+        return _Member(attempt, token_hash, connected) if attempt is not None else None
 
     def unauthorized(self):
         return (401, {"Content-Type": "application/json", "WWW-Authenticate": 'Bearer realm="vapula-team"'},
@@ -519,25 +526,10 @@ class TeamServer(Transport):
     def _read_inbox(self, member, arguments):
         wait = self._seconds(arguments, "wait_seconds", 0, INBOX_WAIT_LIMIT)
         if wait > 0 and not self._unread(member):
-            keys = (("attempt", member.attempt["id"]), ("job", member.thread_id))
-            with self.waits_lock:
-                if self.waits[keys[0]] >= INBOX_WAITS_PER_ATTEMPT:
-                    raise ToolError("you already have a read_inbox wait running; let it return, or call "
-                                    "read_inbox without wait_seconds")
-                if self.waits[keys[1]] >= INBOX_WAITS_PER_JOB:
-                    raise ToolError(f"this job already has {INBOX_WAITS_PER_JOB} read_inbox waits running; "
-                                    f"call read_inbox without wait_seconds, or wait later")
-                for key in keys:
-                    self.waits[key] += 1
-            try:  # a run that ends, or a job that finishes, ends the wait too
-                self.store.wait(lambda: self._unread(member) > 0 or not self._live(member), wait)
-            finally:
-                with self.waits_lock:
-                    for key in keys:
-                        self.waits[key] -= 1
-            if not self._live(member):
-                raise ToolError("your run has finished")
+            self._wait_for_mail(member, wait)
         inbox = self.store.inbox(member.thread_id, member.role, member.piece, member.attempt["id"])
+        if inbox["messages"] and not member.connected():
+            raise ToolError("the connection closed; the messages stay unread")  # nobody is left to answer
         try:
             marked = set(self.store.mark_agent_delivered([m["id"] for m in inbox["messages"]],
                                                          member.attempt["id"], "inbox"))
@@ -546,7 +538,34 @@ class TeamServer(Transport):
         # A message a concurrent read marked first is that read's to return.
         messages = [{key: m[key] for key in ("id", "from", "text", "urgent", "at")}
                     for m in inbox["messages"] if m["id"] in marked]
-        return {"messages": messages, "more": inbox["more"], "timed_out": wait > 0 and not messages}
+        return {"messages": messages, "more": inbox["more"], "timed_out": wait > 0 and not inbox["messages"]}
+
+    def _wait_for_mail(self, member, wait):
+        """Sleep until *member* has mail, its run or job ends, it hangs up, or *wait* seconds pass."""
+        keys = (("attempt", member.attempt["id"]), ("job", member.thread_id), ("all",))
+        with self.waits_lock:
+            if self.waits[keys[0]] >= INBOX_WAITS_PER_ATTEMPT:
+                raise ToolError("you already have a read_inbox wait running; let it return, or call "
+                                "read_inbox without wait_seconds")
+            if self.waits[keys[1]] >= INBOX_WAITS_PER_JOB:
+                raise ToolError(f"this job already has {INBOX_WAITS_PER_JOB} read_inbox waits running; "
+                                f"call read_inbox without wait_seconds, or wait later")
+            if self.waits[keys[2]] >= INBOX_WAITS:
+                raise ToolError(f"Messenger already has {INBOX_WAITS} read_inbox waits running; "
+                                f"call read_inbox without wait_seconds, or wait later")
+            for key in keys:
+                self.waits[key] += 1
+        try:
+            self.store.wait(lambda: self._unread(member) > 0 or not self._live(member) or not member.connected(),
+                            wait, recheck=INBOX_POLL_SECONDS)
+        finally:
+            with self.waits_lock:
+                for key in keys:
+                    self.waits[key] -= 1
+                    if not self.waits[key]:
+                        del self.waits[key]
+        if not self._live(member):
+            raise ToolError("your run has finished")
 
     def _list_team(self, member, arguments):
         team = self.store.team(self.store.thread(member.thread_id))

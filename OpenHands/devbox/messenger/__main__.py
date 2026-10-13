@@ -96,7 +96,8 @@ def main():
     workers = None
     try:
         # Bound before recovery, so a busy port costs only this listener. A token is accepted only
-        # while its attempt is live, so serving /team-mcp before recovery settles attempts is safe.
+        # while its attempt is unfinished, its worker's session has not ended and its job is open,
+        # so serving /team-mcp before recovery settles attempts is safe.
         workers = start_worker_listener({mcp.TEAM_PATH: mcp.TeamServer(store, cfg).route})
         run(cfg, token, store, gitea_url, client, wake, opencode_runtime)
     finally:
