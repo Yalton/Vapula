@@ -60,6 +60,24 @@ class OpsIssueTests(unittest.TestCase):
         self.assertEqual((self.creates, self.updates, self.comments), (1, 1, 1))
         self.assertIn("HEALTHY", self.issue["body"])
 
+    def test_a_state_change_comment_lost_after_the_patch_is_posted_on_retry(self):
+        """vap-csl3: the PATCH landed, the comment POST timed out, and the
+        retry saw the new body, called the issue unchanged, and never posted."""
+        failures = [TimeoutError("timed out")]
+
+        def flaky(method, path, token, payload=None):
+            if method == "POST" and path.endswith("/comments") and failures:
+                raise failures.pop()
+            return self.api(method, path, token, payload)
+
+        with patch.object(watchdog, "gitea", side_effect=flaky):
+            watchdog.publish("o/ops", "token", ["scanner stale"])
+            self.assertIn("updated", watchdog.publish_with_retry(
+                "o/ops", "token", [], sleep=MagicMock()))
+            self.assertIn("unchanged", watchdog.publish("o/ops", "token", []))
+        self.assertEqual((self.updates, self.comments), (1, 1))
+        self.assertIn("HEALTHY", self.issue["body"])
+
     def test_incomplete_issue_search_fails_closed_instead_of_duplicating_alert(self):
         row = {"number": 1, "body": "unrelated"}
         with patch.object(watchdog, "gitea", return_value=[row] * 50) as api:
