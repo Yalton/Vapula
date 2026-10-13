@@ -277,13 +277,20 @@ export function PieceGraph({ pieces, reviews, team, jobState, agent, selected, o
               {p.pr_number != null && p.pr_url && <a href={p.pr_url} target="_blank" rel="noreferrer"
                 className="piece-pr absolute right-2 inline-flex items-center gap-0.5 text-[11px] leading-4" style={{ bottom: 22 }}>
                 PR #{p.pr_number}<ExternalLink size={10} aria-hidden="true" /></a>}
-              {onMessage && pieceOpen(p) && <div data-piece-menu className="absolute right-1.5 top-1.5">
+              {onMessage && pieceOpen(p) && <div data-piece-menu className="absolute right-1.5 top-1.5"
+                   // Tabbing out closes it. A null relatedTarget (a click that focuses nothing) is left to the mousedown check.
+                   onBlur={(e) => { if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setMenu(null); }}>
                 <button type="button" aria-label={`${p.id} ${p.title} menu`} aria-haspopup="menu" aria-expanded={menu === p.id}
                         onClick={() => setMenu(menu === p.id ? null : p.id)}
                         className="piece-meta flex h-6 w-6 items-center justify-center rounded-md hover:bg-white/10">
                   <Ellipsis size={14} aria-hidden="true" /></button>
                 {menu === p.id && <div role="menu" aria-label={`${p.id} ${p.title}`}
-                     onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); setMenu(null); } }}
+                     onKeyDown={(e) => {
+                       if (e.key !== "Escape") return;
+                       e.preventDefault();
+                       setMenu(null);
+                       e.currentTarget.parentElement?.querySelector<HTMLButtonElement>("button[aria-haspopup]")?.focus();
+                     }}
                      className="absolute right-0 top-7 z-10 min-w-40 rounded-lg border border-white/10 bg-(--surface-dialog) p-1 shadow-lg">
                   <button type="button" role="menuitem" autoFocus
                           onClick={() => { setMenu(null); onMessage(p.id); }}

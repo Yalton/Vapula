@@ -385,17 +385,20 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
 
   const send = (e: FormEvent) => {
     e.preventDefault();
-    if (!text.trim()) return;
+    if (!text.trim() || recipient === null) return;
     setSending(true);
     if (recipient !== "lead") {
       // Its fleet.agent-message event arrives on the stream; the refusal (a limit, a finished piece) shows as the notice.
-      api.agentMessage(threadId, recipient, text, urgent)
+      const sent = text;
+      api.agentMessage(threadId, recipient, sent, urgent)
         .then((r) => {
-          setText("");
+          // What the owner typed while it was sending stays.
+          setText((current) => current === sent ? "" : current);
           setUrgent(false);
           const delivery = r.messages.length === 1 ? r.messages[0].delivery : "";
-          setNotice(delivery === "next-run" ? "sent — waits for its next run"
-            : delivery === "held" ? "sent — kept for the piece's next builder" : "");
+          const skipped = r.skipped.map((s) => `${s.to} skipped: ${s.reason === "repeat" ? "already sent" : s.reason}`);
+          setNotice([delivery === "next-run" ? "sent — waits for its next run"
+            : delivery === "held" ? "sent — kept for the piece's next builder" : "", ...skipped].filter(Boolean).join(" · "));
         })
         .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setNotice(err.message); })
         .finally(() => setSending(false));
@@ -458,8 +461,13 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
     { address: "final-reviewer", text: label("final-reviewer") },
     ...(openPieces.length ? [{ address: "builders", text: "All builders" }] : []),
   ] : [];
-  // A recipient that went away (its piece merged, the job finished) falls back to the lead.
-  const recipient = recipients.some((r) => r.address === to) ? to : "lead";
+  // A recipient that went away (its piece merged, the job finished): with no draft the box goes back to the
+  // lead; with one, nothing is sent (null) until the owner chooses again, so the draft never reaches the lead unasked.
+  const gone = to !== "lead" && !recipients.some((r) => r.address === to);
+  const recipient = !gone ? to : text.trim() ? null : "lead";
+  const choices = recipient === null
+    ? [...(recipients.length ? recipients : [{ address: "lead", text: "Lead" }]), { address: to, text: `${label(to)} — can no longer get messages` }]
+    : recipients;
   const messageBuilder = (pieceId: string) => {
     setTo(pieceId);
     setPiece(pieceId);
@@ -652,21 +660,24 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
         <form onSubmit={send} className="border-t border-white/8 bg-(--surface-panel) px-4 py-4 sm:px-7">
           <div className="mx-auto max-w-4xl">
             {notice && <p className="mb-2 text-sm text-amber-200" role="status">{notice}</p>}
-            {recipients.length > 0 && <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-slate-400">
+            {recipient === null && <p data-testid="recipient-gone" className="mb-2 text-sm text-amber-200" role="alert">
+              {label(to)} can no longer get messages. Choose who this draft is for.</p>}
+            {choices.length > 0 && <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-slate-400">
               <label className="flex min-w-0 items-center gap-2">To
-                <select aria-label="To" value={recipient} onChange={(e) => { setTo(e.target.value); setNotice(""); }}
+                <select aria-label="To" value={recipient ?? to} onChange={(e) => { setTo(e.target.value); setNotice(""); }}
                   className="min-w-0 max-w-72 truncate rounded-lg border border-white/10 bg-(--surface-input) px-2 py-1 text-xs text-slate-200 outline-none focus-visible:border-violet-300/50">
-                  {recipients.map((r) => <option key={r.address} value={r.address}>{r.text}</option>)}
+                  {choices.map((r) => <option key={r.address} value={r.address} disabled={r.address === to && recipient === null}>{r.text}</option>)}
                 </select></label>
-              {recipient !== "lead" && <label className="flex items-center gap-1.5">
+              {recipient !== "lead" && recipient !== null && <label className="flex items-center gap-1.5">
                 <input type="checkbox" checked={urgent} onChange={(e) => setUrgent(e.target.checked)} className="accent-rose-400" />
                 Urgent</label>}
             </div>}
             <div className="flex items-center gap-2 rounded-2xl border border-white/10 bg-(--surface-composer) p-1.5 focus-within:border-violet-300/50">
-              <input ref={composer} aria-label="Message" value={text} onChange={(e) => setText(e.target.value)} maxLength={8000}
+              <input ref={composer} aria-label="Message" value={text} maxLength={8000}
+                onChange={(e) => { if (gone && !text.trim()) setTo("lead"); setText(e.target.value); }}
                 className="h-10 min-w-0 flex-1 bg-transparent px-3 text-sm text-white outline-none placeholder:text-slate-400"
-                placeholder={recipient === "lead" ? "Steer or follow up…" : `Message ${label(recipient)}…`} />
-              <button disabled={sending || !text.trim()} aria-label="Send message" className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-400 text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-40"><ArrowUp size={18} /></button>
+                placeholder={recipient === "lead" || recipient === null ? "Steer or follow up…" : `Message ${label(recipient)}…`} />
+              <button disabled={sending || !text.trim() || recipient === null} aria-label="Send message" className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-400 text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-40"><ArrowUp size={18} /></button>
             </div>
           </div>
         </form>

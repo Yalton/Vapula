@@ -715,3 +715,72 @@ test("a finished team job offers only the lead's message box", async ({ page }) 
   await expect(page.getByRole("textbox", { name: "Message" })).toBeVisible();
   await expect(page.getByRole("combobox", { name: "To" })).toHaveCount(0);
 });
+
+test("a draft typed while a message sends stays, and skipped builders are named", async ({ page }) => {
+  let answer!: () => void;
+  const answered = new Promise<void>((resolve) => { answer = resolve; });
+  await page.route("**/api/threads/*/agent-messages", async (route) => {
+    await answered;
+    await route.fulfill({ status: 202, json: { ok: true, messages: [{ id: 2, to: "p3", delivery: "inbox" }],
+      skipped: [{ to: "p2", reason: "repeat" }] } });
+  });
+  await openJob(page);
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
+  await page.getByRole("combobox", { name: "To" }).selectOption("builders");
+  const box = page.getByRole("textbox", { name: "Message" });
+  await box.fill("Rebase on main");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await box.fill("And run the tests");
+  answer();
+  await expect(page.getByText("p2 skipped: already sent")).toBeVisible();
+  await expect(box).toHaveValue("And run the tests");
+});
+
+test("a draft for a piece that merged meanwhile waits for the owner to choose again", async ({ page }) => {
+  await openTeamJobs(page);
+  const id = await jobId(page, "Add co-op mode");
+  const pieces = await page.evaluate(async (id) => (await (await fetch(`/api/threads/${id}`)).json()).pieces, id);
+  let merge!: () => void;
+  const merged = new Promise<void>((resolve) => { merge = resolve; });
+  // The stream's next thread frame says Lobby (p2) merged.
+  await page.route(`**/api/threads/${id}/stream?*`, async (route) => {
+    await merged;
+    const thread = { pieces: pieces.map((p: { id: string }) => p.id === "p2" ? { ...p, state: "merged" } : p) };
+    await route.fulfill({ status: 200, contentType: "text/event-stream",
+      body: `data: ${JSON.stringify({ type: "thread", thread })}\n\n` });
+  });
+  await page.getByRole("button", { name: /Add co-op mode/ }).click();
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
+  const picker = page.getByRole("combobox", { name: "To" });
+  await picker.selectOption("p2");
+  const box = page.getByRole("textbox", { name: "Message" });
+  await box.fill("Use the new lobby art");
+  merge();
+  await expect(page.getByTestId("recipient-gone")).toContainText("p2 can no longer get messages");
+  await expect(picker).toHaveValue("p2");
+  await expect(page.getByRole("button", { name: "Send message" })).toBeDisabled();
+  await expect(page.getByRole("checkbox", { name: "Urgent" })).toHaveCount(0);
+  await picker.selectOption("final-reviewer");
+  await expect(page.getByTestId("recipient-gone")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Send message" })).toBeEnabled();
+  await expect(box).toHaveValue("Use the new lobby art");
+});
+
+test("a piece's menu gives the focus back on Escape and closes when the focus leaves it", async ({ page }) => {
+  await openJob(page);
+  const trigger = page.getByRole("button", { name: "p2 Lobby menu" });
+  const item = page.getByRole("menuitem", { name: "Message builder" });
+  await trigger.click();
+  await expect(item).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(item).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  await expect(page.getByRole("button", { name: "Lobby, building" })).toHaveAttribute("aria-pressed", "false");
+  await page.keyboard.press("Enter");
+  await expect(item).toBeFocused();
+  await page.keyboard.press("Shift+Tab");  // to the trigger, still inside
+  await expect(item).toBeVisible();
+  await page.keyboard.press("Shift+Tab");  // to the piece's card, outside
+  await expect(page.getByRole("button", { name: "Lobby, building" })).toBeFocused();
+  await expect(item).toHaveCount(0);
+});
