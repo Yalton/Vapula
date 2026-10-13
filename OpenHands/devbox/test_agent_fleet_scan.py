@@ -4844,6 +4844,49 @@ class BeadWorkerTests(unittest.TestCase):
         self.assertEqual(phases[-1], scan.PHASE_AWAITING_CI)
         self.assertNotIn("recovery_result", set_metadata.call_args_list[-1].kwargs)
 
+    def test_finalize_never_commits_a_core_dump_the_worker_left(self):
+        # A crashing browser in the worker wrote /workspace/core beside the real change.
+        elf_core = b"\x7fELF\x02\x01\x01" + bytes(9) + (4).to_bytes(2, "little") + bytes(46)
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = Path(tmp, "remote.git")
+            seed = Path(tmp, "seed")
+            for args in (["init", "-q", "--bare", str(bare)], ["init", "-q", str(seed)]):
+                subprocess.run(["git", *args], check=True, capture_output=True)
+            Path(seed, "work.txt").write_text("base\n")
+            for args in (("add", "-A"), ("-c", "user.email=t@example.invalid", "-c", "user.name=t",
+                                         "commit", "-q", "-m", "base"), ("push", "-q", str(bare), "HEAD:main")):
+                subprocess.run(["git", "-C", str(seed), *args], check=True, capture_output=True)
+            worker, start = scan.recovery.prepare(Path(tmp, "worker"), str(bare), "bead/vap-1",
+                                                  token="", source="origin/main")
+            Path(worker, "work.txt").write_text("changed\n")
+            Path(worker, "core").write_bytes(elf_core)
+            bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace=str(worker),
+                          candidate_branch="bead/vap-1", starting_sha=start, **worker_metadata())
+            committed = []
+
+            def commit(candidate, _message):
+                committed.extend(scan.recovery._git(candidate.workspace, "diff", "--cached", "--name-only",
+                                                    start).stdout.split())
+                return "published-sha"
+
+            with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                    patch.object(scan.server_beads, "held", return_value=True), \
+                    patch.object(scan, "stop_and_revoke"), \
+                    patch.object(scan.isolation, "reclaim_candidate"), \
+                    patch.object(scan, "ingest_discoveries", return_value=[]), \
+                    patch.object(scan.bead_work, "read_learned", return_value=[]), \
+                    patch.object(scan, "repo_url", return_value=str(bare)), \
+                    patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                    patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
+                    patch.object(scan.tamper, "candidate_findings", return_value=[]), \
+                    patch.object(scan.recovery, "commit", side_effect=commit), \
+                    patch.object(scan.recovery, "push"), \
+                    patch.object(scan, "gitea", return_value=[]), \
+                    patch.object(scan.beads, "set_metadata"), \
+                    patch("builtins.print"):
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+        self.assertEqual(committed, ["work.txt"])
+
     def test_finalize_verifies_within_the_project_verify_timeout(self):
         candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
         bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace="/projects/c",

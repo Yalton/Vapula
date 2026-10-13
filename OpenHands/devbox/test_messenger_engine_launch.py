@@ -365,7 +365,6 @@ class LaunchTests(unittest.TestCase):
         candidate = MagicMock(changed=True, detail="", workspace=root / "w-controller")
         order = []
         with patch("fleet.recovery.import_candidate", return_value=candidate), \
-             patch("fleet.core_dumps.drop", return_value=[]), \
              patch("fleet.recovery.publication_rejected", return_value=False), \
              patch.object(engine, "_no_change", return_value=False), \
              patch("fleet.recovery.verify", side_effect=lambda *a, **_k: order.append("verify") or MagicMock(passed=True)):
@@ -380,7 +379,6 @@ class LaunchTests(unittest.TestCase):
         for settings, expected in ((dict(SETTINGS, verify_timeout_seconds=1200), 1200), (SETTINGS, None)):
             with self.subTest(expected=expected), \
                  patch("fleet.recovery.import_candidate", return_value=candidate), \
-                 patch("fleet.core_dumps.drop", return_value=[]), \
                  patch("fleet.recovery.publication_rejected", return_value=False), \
                  patch.object(engine, "_no_change", return_value=False), \
                  patch("fleet.recovery.verify", return_value=MagicMock(passed=True)) as verify:
@@ -406,7 +404,6 @@ class LaunchTests(unittest.TestCase):
             return MagicMock(passed=True)
 
         with patch("fleet.recovery.import_candidate", return_value=candidate), \
-             patch("fleet.core_dumps.drop", return_value=[]), \
              patch("fleet.recovery.publication_rejected", return_value=False), \
              patch.object(engine, "_no_change", return_value=False), \
              patch("fleet.recovery.prepare", side_effect=prepare), \
@@ -426,7 +423,6 @@ class LaunchTests(unittest.TestCase):
         candidate = MagicMock(changed=True, detail="", workspace=trusted)
         attempt = {"workspace": str(root / "worker"), "branch": "b", "starting_sha": "s0"}
         with patch("fleet.recovery.import_candidate", return_value=candidate), \
-             patch("fleet.core_dumps.drop", return_value=[]), \
              patch("fleet.recovery.publication_rejected", return_value=False), \
              patch.object(engine, "_no_change", return_value=False), \
              patch("fleet.recovery.prepare") as prepare, \
