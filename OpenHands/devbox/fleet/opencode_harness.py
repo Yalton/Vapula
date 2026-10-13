@@ -38,6 +38,7 @@ CONTEXT_OVERFLOW_ERROR = "ContextOverflowError"
 # text always follows when the part completes.
 SNAPSHOT_INTERVAL_SECONDS = 1.0
 SNAPSHOT_GROWTH = 0.25
+TOOL_ERROR_CHARS = 4000  # a failed tool call's error text kept on its event
 
 
 def is_context_overflow(error: object) -> bool:
@@ -85,6 +86,10 @@ def part_activity(part: dict[str, Any], message_id: str,
             "callId": part.get("callID", ""), "status": state.get("status", ""),
             "output": state.get("output", ""), "messageId": message_id,
         }
+        # A failed call has no output: OpenCode puts the tool's error text, an MCP error result's
+        # content included, in state.error. Kept bounded, so the store can tell a /team-mcp refusal.
+        if state.get("status") == "error" and isinstance(state.get("error"), str) and state["error"]:
+            activity["error"] = state["error"][:TOOL_ERROR_CHARS]
         activity = truncate_tool_call(activity)
     elif kind == "step-start":
         activity = {"type": "step_start", "messageId": message_id, "stepId": part_id}

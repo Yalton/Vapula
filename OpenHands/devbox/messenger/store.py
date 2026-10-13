@@ -1696,7 +1696,9 @@ class Store:
         if not isinstance(call_id, str) or not call_id or event.get("childSessionId"):
             return
         team = event.get("tool") in TEAM_TOOL_NAMES
-        refused = event.get("status") in {"completed", "error"} and _team_refusal(event.get("output"))
+        # OpenCode gives a failed call's text as error, with output empty; Claude Code as output.
+        refused = event.get("status") in {"completed", "error"} and (
+            _team_refusal(event.get("output")) or _team_refusal(event.get("error")))
         if not team and not refused:
             return
         attempt = db.execute("SELECT MAX(id) FROM attempts WHERE thread_id = ? AND piece_id = ? AND role = ?",
@@ -1786,24 +1788,30 @@ class Store:
         Each OpenCode tool call sends running and completed updates. Count its
         call ID once, across a bounded window of this attempt's own events.
         This also catches alternating calls that OpenCode's consecutive-call
-        doom-loop guard misses.
+        doom-loop guard misses. A Claude Code tool_result names neither the tool
+        nor its arguments, so it takes them from its tool_use, by call ID; a
+        result whose tool_use fell outside the window is not counted.
         """
         rows = self._rows(
             "SELECT body FROM events WHERE thread_id = ? AND piece_id = ? AND role = ? AND seq > ?"
             " ORDER BY seq DESC LIMIT ?",
             (attempt["thread_id"], attempt["piece_id"], attempt["role"], attempt["event_seq"], window))
+        events = [json.loads(row["body"]) for row in rows]
+        named = {e.get("callId"): (e["tool"], e.get("args")) for e in events
+                 if e.get("type") == "tool_call" and e.get("tool") and e.get("callId")}
         calls, results = set(), Counter()
-        for row in rows:
-            event = json.loads(row["body"])
+        for event in events:
             if (event.get("type") != "tool_call" or event.get("status") not in {"completed", "error"}
                     or event.get("childSessionId")):
                 continue
             call_id = event.get("callId")
             if not call_id or call_id in calls:
                 continue
+            tool, args = (event["tool"], event.get("args")) if event.get("tool") else named.get(call_id, ("", None))
+            if not tool:
+                continue
             calls.add(call_id)
-            key = json.dumps((event.get("tool"), event.get("args"), event.get("output")),
-                             sort_keys=True, default=str)
+            key = json.dumps((tool, args, event.get("output")), sort_keys=True, default=str)
             results[key] += 1
             if results[key] >= threshold:
                 return True

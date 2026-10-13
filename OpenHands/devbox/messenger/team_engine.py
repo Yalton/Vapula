@@ -348,7 +348,7 @@ class TeamRunner:
         status = self.e.worker_status(attempt)
         if status:
             return status
-        if (attempt["role"] == "lead" and attempt["runtime"] == "opencode-worker"
+        if (attempt["role"] == "lead" and attempt["runtime"] in {"opencode-worker", "claude-code"}
                 and self.store.repeated_tool_result(attempt)):
             self.store.add_events(attempt["thread_id"], [{"id": f"lead-tool-loop-{attempt['id']}",
                                   "timestamp": now(), "type": "error",

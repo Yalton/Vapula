@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from messenger import engine, lead, team_messages
+from fleet.opencode_harness import OpenCodeEventTranslator
 from messenger.config import TEAM_LIMITS
 from team_fixture import TeamCase, piece
 
@@ -317,6 +318,48 @@ class TeamToolRefusalTests(LongJobCase):
         self.tick()
         self.assertEqual(self.store.attempt(attempt["id"])["status"], "ERROR")
         self.assertIn("the lead ended ERROR: repeated refused team messages", self.thread()["reason"])
+
+    def test_an_opencode_refusal_in_the_error_field_counts(self):
+        # j-6ee53bf73819's 501 refused calls: status error, output empty, the text in state.error.
+        self.tick()
+        attempt = self.live("lead")
+        translator = OpenCodeEventTranslator("ses_1", "msg_user", "local_1")
+        translator.feed({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "msg_assistant", "role": "assistant", "parentID": "msg_user"}}})
+        for n, state in enumerate(({"status": "running", "input": {"to": "p2", "text": "now"}},
+                                   {"status": "error", "input": {"to": "p2", "text": "now"}, "error": REFUSAL,
+                                    "time": {"start": 1, "end": 2}})):
+            part = {"id": "prt_send", "type": "tool", "sessionID": "ses_1", "messageID": "msg_assistant",
+                    "tool": "team_send_to_agent", "callID": "call_send", "state": state}
+            (source, event), = translator.feed({"type": "message.part.updated", "properties": {
+                "sessionID": "ses_1", "part": part}})[0]
+            self.store.add_events(self.job, [{**event, "id": source}], role="lead")
+        self.assertEqual(event["output"], "")
+        self.assertEqual(self.store.refused_team_tool_calls(attempt), 1)
+
+    def test_a_claude_code_lead_looping_on_successful_reads_ends(self):
+        self.tick()
+        attempt = self.live("lead")
+        self.store.update_attempt(attempt["id"], runtime="claude-code")
+        empty = '{"messages": [], "more": false, "timed_out": false, "unread": 0}'
+
+        def calls(prefix, count, tool, args):
+            for n in range(count):
+                self.store.add_events(self.job, [
+                    {"id": f"{prefix}-use-{n}", "type": "tool_call", "tool": tool, "args": args(n),
+                     "callId": f"{prefix}-{n}", "status": "running", "output": ""},
+                    {"id": f"{prefix}-result-{n}", "type": "tool_call", "tool": "", "args": {},
+                     "callId": f"{prefix}-{n}", "status": "completed", "output": empty}], role="lead")
+
+        # Different calls with the same output are not a loop: the result takes its tool_use's arguments.
+        calls("grep", 8, "Grep", lambda n: {"pattern": f"p{n}"})
+        self.assertFalse(self.store.repeated_tool_result(attempt))
+        self.tick()
+        self.assertIsNone(self.store.attempt(attempt["id"])["finished_at"])
+        calls("inbox", 8, "mcp__team__read_inbox", lambda n: {})
+        self.tick()
+        self.assertEqual(self.store.attempt(attempt["id"])["status"], "ERROR")
+        self.assertIn("repeated identical tool results", self.thread()["reason"])
 
     def test_only_the_endpoints_refusals_count(self):
         self.tick()

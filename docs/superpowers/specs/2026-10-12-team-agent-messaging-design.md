@@ -557,13 +557,19 @@ events are stored, `Store.add_events` records each team tool call
 either order, so `TeamRunner._worker_status` reads one indexed count per tick.
 Only the endpoint's own refusal counts: a result carrying the JSON
 `TeamServer.call` returns for a refused call (`{"error": ..., "unread": n}`),
-as text, a dict or content parts, whatever status the runtime gave it. A
+as text, a dict or content parts, whatever status the runtime gave it, in the
+event's `output` or, for OpenCode, its `error`: OpenCode gives a failed call no
+output and its result text in `state.error`, which the harness keeps (bounded)
+on the event. A
 transport error, the endpoint's 401 (which has no `unread`) or a runtime's own
 error text does not, so MCP trouble cannot end a healthy worker; a malformed
 call the endpoint refuses (missing text, a bad `urgent`) does count, being the
 model's own loop. At `team_tool_refusals` it ends the turn, lead or worker,
 with an error event, "repeated refused team messages", which the failure
-reason names as the repeated-tool check's does.
+reason names as the repeated-tool check's does. The repeated-tool check itself
+covers OpenCode and Claude Code leads; a Claude Code result takes its tool and
+arguments from its tool_use, so a lead looping on successful `read_inbox` or
+`list_team` calls is stopped there.
 
 **Ping-pong.** Two agents answering each other forever is the failure to stop.
 Messenger counts messages between each unordered pair of addresses since the
