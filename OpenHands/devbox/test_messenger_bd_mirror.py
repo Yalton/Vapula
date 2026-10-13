@@ -154,6 +154,28 @@ class MirrorTests(unittest.TestCase):
             self.assertEqual(inherited, [])
 
 
+    def test_missing_links_lists_once_and_refreshes_the_cache(self):
+        self.m.ensure()
+        parent = self.m.create_parent("Team job", "d-1")
+        a = self.m.create_piece("a", "d", parent, [], external_ref="messenger-d-1-a")
+        b = self.m.create_piece("b", "d", parent, [], external_ref="messenger-d-1-b")
+        before = self.lists()
+        self.assertEqual(self.m.missing_links({b: [a, "msg-gone"], "msg-gone": [a]}), {b: [a]})
+        self.assertEqual(self.m.create_parent("Team job", "d-1"), parent)
+        self.assertEqual(self.lists(), before + 1)
+
+    @unittest.skipUnless(shutil.which("bd") and shutil.which("git"), "real bd and git required")
+    def test_real_bd_list_carries_the_links_missing_links_reads(self):
+        with tempfile.TemporaryDirectory() as temp:
+            mirror = BeadsMirror(Path(temp) / "ws")
+            mirror.ensure()
+            parent = mirror.create_parent("Team job", "d-real")
+            a = mirror.create_piece("a", "d", parent, [], external_ref="messenger-d-real-a")
+            b = mirror.create_piece("b", "d", parent, [a], external_ref="messenger-d-real-b")
+            c = mirror.create_piece("c", "d", parent, [], external_ref="messenger-d-real-c")
+            mirror.close(a, "done")
+            self.assertEqual(mirror.missing_links({b: [a], c: [a, b]}), {c: [a, b]})
+
     def test_a_piece_depends_on_every_bead_it_waits_for(self):
         self.m.ensure()
         parent = self.m.create_parent("Team job", "d-abc")

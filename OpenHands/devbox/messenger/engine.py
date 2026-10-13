@@ -39,6 +39,7 @@ ASSUMPTION_LIMIT = 4000
 MAX_STEP_FAILURES = 5  # consecutive raising steps before a thread is given up...
 GIVE_UP_AFTER_SECONDS = 1800  # ...and only once this long has passed since the first of them
 MERGEABILITY_CONFIRM_SECONDS = 120
+MIRROR_LINKS_PER_PASS = 5  # beads whose missing bd dependency links one reconcile pass adds
 REPO_REQUEST = ".fleet-repo-request.json"  # pre-upgrade location, inside the checkout
 PR_BODY = ".fleet-pr-body.md"  # pre-upgrade location, inside the checkout
 NAME_ATTEMPTS = 3
@@ -327,6 +328,8 @@ class Engine:
         self._failures = {}  # thread id -> (consecutive raising steps, first failure time)
         self._launch_failures = {}  # thread id -> (consecutive failed launches, first failure time)
         self._unmergeable = {}  # thread id -> (head sha, first seen unmergeable)
+        self._mirror_linked = set()  # (bead, bead it depends on) seen in bd or linked by this controller
+        self._mirror_links_at = 0  # when the next bd dependency link reconcile may run
         # container -> broker token of a live Claude Code attempt, for its resumed
         # turns. Memory only: after a restart queued messages become a follow-up task.
         self._grants = {}
@@ -879,7 +882,7 @@ class Engine:
                         try:
                             self.mirror.depend(bd_id, [previous])
                         except Exception as exc:  # noqa: BLE001 - a missing link must not stop the rest of the plan
-                            notes.append(f"beads mirror link {seq} failed: {self._clean(exc, 200)}")
+                            notes.append(f"beads mirror link {seq} failed, retried later: {self._clean(exc, 200)}")
                     previous = bd_id
             except Exception as exc:  # noqa: BLE001 - the store is the source of truth; bd is a mirror
                 notes.append(f"beads mirror failed: {self._clean(exc, 200)}")
@@ -1378,6 +1381,41 @@ class Engine:
         if thread["reason"] != VERIFYING:
             self.store.set_state(thread["id"], thread["state"], VERIFYING)
 
+    def _plan_links(self):
+        """(bead, [bead before it]) for each mirrored bead of an open direct plan that is not done yet."""
+        for thread in self.store.open_direct():
+            previous = None
+            for bead in self.store.plan(thread["id"], thread["followups"]):
+                if previous and bead["bd_id"] and bead["state"] != "done":
+                    yield bead["bd_id"], [previous]
+                previous = bead["bd_id"]
+
+    def _reconcile_mirror_links(self, force=False):
+        """Add the bd dependency links of plan and team beads that a failed bd dep add left out.
+
+        The links are derived from the store, so a restart loses none. At most once a minute; a link seen in
+        bd or added here is not checked again by this controller, so once all are in place it costs no bd
+        call. Otherwise one bd list finds the gaps, and up to MIRROR_LINKS_PER_PASS beads are linked."""
+        if self.mirror is None or not force and self.clock() < self._mirror_links_at:
+            return
+        self._mirror_links_at = self.clock() + 60
+        wanted = {}
+        for bead, deps in [*self._plan_links(), *self.team.mirror_links()]:
+            unseen = [d for d in deps if (bead, d) not in self._mirror_linked]
+            if unseen:
+                wanted.setdefault(bead, []).extend(d for d in unseen if d not in wanted.get(bead, ()))
+        if not wanted:
+            return
+        try:
+            missing = self.mirror.missing_links(wanted)
+            for bead, deps in wanted.items():
+                self._mirror_linked.update((bead, d) for d in deps if d not in missing.get(bead, ()))
+            for bead, deps in list(missing.items())[:MIRROR_LINKS_PER_PASS]:
+                self.mirror.depend(bead, deps)
+                self._mirror_linked.update((bead, d) for d in deps)
+        except Exception as exc:  # noqa: BLE001 - the mirror is a view; the next pass tries again
+            print(f"messenger: beads mirror link reconcile failed: {self._clean(exc)}", file=sys.stderr)
+
     def _close_mirrored(self, bead, reason):
         """Close the bead's bd mirror; return a note on failure, which never blocks the thread."""
         if self.mirror is None or not bead["bd_id"]:
@@ -1684,6 +1722,7 @@ class Engine:
             self._start_follow_ups()
             for thread in self.store.open_direct():
                 self.step(thread)
+            self._reconcile_mirror_links()  # first, so the team mirror's creates reuse its bd listing
             self.team.tick()
 
     def recover(self):
@@ -1694,6 +1733,7 @@ class Engine:
                     self._resume_starting(thread, self.store.current_attempt(thread["id"]))
                 elif thread["state"] == "planning":
                     self._on_planning(thread)
+            self._reconcile_mirror_links(force=True)
             self.team.recover()
 
     def reap_orphans(self):
