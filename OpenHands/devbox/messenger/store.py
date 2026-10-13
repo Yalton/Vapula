@@ -1551,6 +1551,14 @@ class Store:
                        f" WHERE {where}", (attempt_id, now(), how, *args))
         return marked
 
+    def release_agent_messages(self, attempt_id, how):
+        """Undo mark_agent_delivered(*how*) for a finished attempt that never had them: its messages
+        are unread again, for the address's next attempt. Returns how many."""
+        with closing(self._connect()) as db, db:
+            return db.execute("UPDATE agent_messages SET delivered_attempt = NULL, delivered_at = NULL,"
+                              " delivered_by = NULL WHERE delivered_attempt = ? AND delivered_by = ?",
+                              (attempt_id, how)).rowcount
+
     def lead_message_refusals(self, thread_id, attempt_id):
         """The fleet.message-refused events of lead run *attempt_id*: its message actions the store
         refused when its batch was applied, oldest first."""

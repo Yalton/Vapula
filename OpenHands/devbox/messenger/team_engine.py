@@ -16,7 +16,7 @@ from pathlib import Path
 from fleet import isolation, launch, project, recovery, settings as fleet_settings, usage
 from fleet.opencode_config import team_mcp_url
 from messenger import engine as base
-from messenger import lead, pieces, plan, review, team as team_rules, team_messages, team_prompts
+from messenger import lead, pieces, plan, review, team as team_rules, team_messages, team_prompts, worker_events
 from messenger.store import FINAL, Store, agent_address, hash_team_token, now
 
 SAY_TYPE = "fleet.say"
@@ -26,6 +26,9 @@ NOTICE_TOOL = "fleet: same-model review"
 BUILDER_GONE = "its builder left the team; waiting for the lead"
 FRONTIER = {"claude", "codex"}
 REVIEW_ROLES = {"piece-review", "final-review"}  # never run on a runtime default model
+# Events of a worker's attempt that its worker did not produce, or that show no turn (_had_turn).
+CONTROLLER_EVENTS = {worker_events.PROMPT_TYPE, SAY_TYPE, "error"}
+EARLIER_LOOKBACK = 10_000  # earlier messages read for a prompt: all of them, to count those not shown
 EXHAUSTED = "budget exhausted"  # the credential broker's refusal once a worker's budget is spent
 
 
@@ -428,8 +431,10 @@ class TeamRunner:
         A worker other than the lead (whose messages travel in its state file) finds in self.inbox
         the messages waiting for its address (Store.inbox, with the newest EARLIER_MESSAGES its
         earlier attempts had) and in self.team_tools whether its team MCP entry is configured, both
-        for a callable *prompt*. The waiting ones are marked delivered ("prompt") only once the
-        worker has started, so a failed launch leaves them for the next attempt.
+        for a callable *prompt* (team_prompts.fit_inbox cuts it to what the prompt shows). The
+        unread ones shown are marked delivered ("prompt") only once the worker has started, so a
+        failed launch leaves them for the next attempt, and the previous attempt's go back to
+        unread if it never had a turn (_release_unrun).
         """
         use_opencode = (not read_only and provider in usage.LOCAL_TIERS and self.e.opencode_runtime is not None)
         quota_prior = self._quota_prior(job, role, piece_id)
@@ -448,6 +453,8 @@ class TeamRunner:
         attempt_id = name = team_token = None
         self.prepared, self.dropped = {}, {}
         self.inbox, self.team_tools = None, False
+        if role != "lead":
+            self._release_unrun(job, role, piece_id)
         try:
             resolved = resolved or self.e.cfg.engine_for(agent, provider)
             if resolved is None and role in REVIEW_ROLES:
@@ -468,8 +475,9 @@ class TeamRunner:
             self.store.set_team_token(attempt_id, hash_team_token(team_token))
             self.team_tools = bool(team_mcp_url(team_token))
             if role != "lead":
-                self.inbox = self.store.inbox(job["id"], role, piece_id, attempt_id,
-                                              earlier=team_prompts.EARLIER_MESSAGES)
+                # Every earlier message, so the prompt can say how many older ones it leaves out.
+                self.inbox = team_prompts.fit_inbox(self.store.inbox(job["id"], role, piece_id, attempt_id,
+                                                                     earlier=EARLIER_LOOKBACK))
             name = isolation.new_direct_name()
             self.store.update_attempt(attempt_id, container=name)  # before Docker can run it
             if quota_prior is not None:
@@ -518,8 +526,10 @@ class TeamRunner:
         if waiting:
             try:
                 self.store.mark_agent_delivered(waiting, attempt_id, "prompt")
-            except KeyError:  # the worker already ended; its messages stay for the next attempt
-                pass
+            except Exception as exc:  # noqa: BLE001 - the worker runs: record it; its messages stay unread
+                print(f"messenger: attempt {attempt_id} took {len(waiting)} message(s) in its prompt but they"
+                      f" could not be marked delivered ({type(exc).__name__}: {self.e._clean(exc, 200)})",
+                      file=sys.stderr)
         if not use_opencode:
             self.e.record_worker(attempt_id, worker)
         if quota_prior is not None:
@@ -530,6 +540,31 @@ class TeamRunner:
                                                 "text": f"Frontier usage exhausted; {role} continues on local model {model}."}],
                                   piece_id=piece_id, role=role)
         return attempt_id, ""
+
+    def _release_unrun(self, job, role, piece_id):
+        """The address's previous attempt took messages in its prompt; if it finished without a turn
+        (it died at start, or only errored), they were never read: make them unread again, so this
+        attempt gets them as new rather than as earlier. Each start checks the attempt before it, so
+        no dead attempt keeps its messages. Never fails the start."""
+        try:
+            previous = self._attempts(job, role, piece_id)
+            if not previous or previous[-1]["finished_at"] is None or self._had_turn(previous[-1]):
+                return
+            self.store.release_agent_messages(previous[-1]["id"], "prompt")
+        except Exception as exc:  # noqa: BLE001 - at worst the messages show as earlier
+            print(f"messenger: could not check {job['id']} {role} {piece_id} for unread messages"
+                  f" ({type(exc).__name__})", file=sys.stderr)
+
+    def _had_turn(self, attempt):
+        """Whether *attempt*'s own events hold anything its worker did: not only its prompt, the
+        controller's notices and errors. The previous attempt's events are its own until the next
+        one starts (Store.attempt_events_saying)."""
+        for event in self.store.attempt_events_saying(attempt, ""):
+            kind = event.get("type")
+            if kind in CONTROLLER_EVENTS or (kind == "tool_call" and event.get("status") == "noted"):
+                continue
+            return True
+        return False
 
     def _say(self, job, text, attempt_id):
         stamp = now()
