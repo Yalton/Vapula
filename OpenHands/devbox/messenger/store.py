@@ -737,7 +737,7 @@ class Store:
                           (thread_id,)).fetchone():
                 raise ValueError("a worker is still running; stop this chat first")
             for table in ("attempts", "messages", "events", "beads", "callbacks", "pulls", "pieces", "reviews",
-                          "agent_messages", "team_tool_calls"):
+                          "agent_messages", "team_tool_calls", "screenshots", "epics"):
                 db.execute(f"DELETE FROM {table} WHERE thread_id = ?", (thread_id,))
             db.execute("DELETE FROM threads WHERE id = ?", (thread_id,))
             self._bump(db)
