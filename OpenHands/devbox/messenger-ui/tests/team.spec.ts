@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, fetchFromNode, test, type Page } from "./fixtures";
 
 // A known default team of live direct agents, whatever earlier specs saved.
 const TEAM = { lead: "frontier", builders: ["local"], piece_reviewer: "local", final_reviewer: "frontier", max_parallel: 1 };
@@ -25,6 +25,7 @@ async function openTeamJobs(page: Page) {
 test.afterAll(async ({ browser }) => {
   if (!original) return;
   const page = await browser.newPage();
+  await fetchFromNode(page.context());
   await page.goto("/");
   await page.getByLabel("Password").fill("pw");
   await page.getByRole("button", { name: "Sign in" }).click();

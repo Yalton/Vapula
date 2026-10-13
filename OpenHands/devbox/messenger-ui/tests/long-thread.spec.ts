@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page } from "./fixtures";
 
 // A real-shaped OpenCode run (see fleet/opencode_harness.py part_activity): every text
 // part and tool part is re-sent as it grows, so one run is thousands of snapshots.

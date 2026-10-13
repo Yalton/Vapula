@@ -96,6 +96,20 @@ class PublishTests(unittest.TestCase):
         self.assertEqual((attempt["stage"], attempt["commit_sha"]), ("pr", "c0ffee"))
         self.assertIsNotNone(attempt["finished_at"])
 
+    def test_owner_messages_given_to_the_run_are_in_the_pr_body(self):
+        # vap-dxu8: a steering message changed what was built, but the body
+        # quoted only the original task.
+        attempt = self.store.current_attempt(self.tid)
+        steer = self.store.add_message(self.tid, "also raise ValueError, see #4 @bob")
+        self.store.mark_delivered(steer, attempt["id"])
+        self.store.add_message(self.tid, "not yet delivered")
+        self.stage()
+        self.finish()
+        body = self.git.open_pull.call_args.kwargs["body"]
+        self.assertIn("**Messages from the owner during the run**", body)
+        self.assertIn("> also raise ValueError, see #\u200b4 @\u200bbob", body)
+        self.assertNotIn("not yet delivered", body)
+
     def test_failed_verification_retries_once_then_stalls(self):
         self.finish(verified=False)
         thread = self.store.thread(self.tid)
