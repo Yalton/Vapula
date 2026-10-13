@@ -168,6 +168,20 @@ class OpenCodeRecoveryTests(unittest.TestCase):
                 runtime.close()
 
 
+def _give_back_workspace(workspace):
+    """Chown a worker-written checkout back to the test UID through Docker.
+
+    The dev host running these live tests has Docker but not the service sudo
+    rule that isolation.reclaim_candidate uses, so settlement and cleanup would
+    fail on any file the worker wrote. A root container can do the chown.
+    """
+    subprocess.run(["docker", "run", "--rm", "--user", "0:0", "--mount",
+                    f"type=bind,src={workspace},dst=/w", "--entrypoint", "chown",
+                    os.environ["FLEET_TEST_OPENCODE_IMAGE"], "-R",
+                    f"{os.getuid()}:{os.getgid()}", "/w"], check=True,
+                   capture_output=True, text=True)
+
+
 @unittest.skipUnless(os.environ.get("FLEET_TEST_OPENCODE_IMAGE") and os.environ.get("FLEET_TEST_OLLAMA_URL"),
                      "requires a built worker image and local model endpoint")
 class OpenCodeRuntimeTests(unittest.TestCase):
@@ -245,13 +259,7 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                     time.sleep(0.2)
                 self.assertEqual(runtime.status(successor), "FINISHED")
                 self.assertIn("a + b", Path(successor["workspace"], "calc.py").read_text())
-                # The controller host for this isolated test has Docker but no service sudo rule.
-                # Give its temporary checkout back to the test UID before controller settlement.
-                subprocess.run(["docker", "run", "--rm", "--user", "0:0", "--mount",
-                                f"type=bind,src={successor['workspace']},dst=/w", "--entrypoint", "chown",
-                                os.environ["FLEET_TEST_OPENCODE_IMAGE"], "-R",
-                                f"{os.getuid()}:{os.getgid()}", "/w"], check=True,
-                               capture_output=True, text=True)
+                _give_back_workspace(successor["workspace"])
                 resumed.step(store.thread(tid))
                 self.assertEqual(store.thread(tid)["state"], "publishing")
                 self.assertTrue(any("local model" in r["event"].get("text", "")
@@ -444,6 +452,9 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                 last = events[-1]["seq"]
                 status, _, page = call("GET", f"/api/threads/{thread_id}/events?after={last}", cookie=cookie)
                 self.assertEqual(page["items"], [])
+                # Settlement reclaims the checkout with sudo, which this host lacks.
+                # If the worker wrote files anyway, hand them back first.
+                _give_back_workspace(attempt["workspace"])
                 eng.step(store.thread(thread_id))
                 self.assertEqual(store.thread(thread_id)["state"], "publishing")
                 self.assertEqual(isolation.container_state(attempt["container"]), "")
@@ -454,6 +465,7 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                     if attempt and attempt["container"] and isolation.container_state(attempt["container"]):
                         runtime.stop(attempt)
                     if attempt and attempt["workspace"] and Path(attempt["workspace"]).exists():
+                        _give_back_workspace(attempt["workspace"])
                         isolation.reclaim_candidate(attempt["workspace"])
                 finally:
                     runtime.close()
