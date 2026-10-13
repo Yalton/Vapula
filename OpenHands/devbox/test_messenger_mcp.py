@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import sys
 import tempfile
 import threading
@@ -10,12 +11,16 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from collections import Counter
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import broker_client
 from messenger import config, mcp, server
+from messenger import store as store_module
 from messenger.config import Config, Contact
 from messenger.store import Store
 from test_messenger_jobapi import OTHER_TOKEN, TOKEN, client
@@ -420,6 +425,401 @@ class McpOverHttpTests(unittest.TestCase):
                 post({"jsonrpc": "2.0", "id": 3, "method": "ping"}, token="vap_wrong")
             self.assertEqual(caught.exception.code, 401)
             caught.exception.close()
+
+
+TEAM = {"lead": "frontier", "builders": ["local"], "piece_reviewer": "local",
+        "final_reviewer": "frontier", "max_parallel": 3}
+PIECE = {"repo": "yalt/lab", "description": "d", "acceptance": "a", "builder": "local", "depends_on": []}
+
+
+class TeamMcpTests(unittest.TestCase):
+    """/team-mcp (TeamServer): its tools, team tokens, and isolation between jobs and from port 8800."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.store = Store(Path(self.dir.name) / "m.db")
+        self.cfg = Config((Contact("local", "Local", "local", None, ("direct",)),), (), config.hash_password("pw"),
+                          2, api_clients=(client(contacts=("local",)),),
+                          team_limits=(("message_interval_seconds", 0),))
+        self.team = mcp.TeamServer(self.store, self.cfg)
+        self.ids = iter(range(1, 10_000))
+        self.tokens = {}
+        self.a = self.job("Job A", ("p1", "p2"))
+        self.b = self.job("Job B", ("p1", "p2", "p3", "p4"))
+        self.a_lead, self.a_p1, self.a_p2 = (self.member(self.a, *who) for who in
+                                             (("lead",), ("builder", "p1"), ("builder", "p2")))
+        self.a_review = self.member(self.a, "piece-review", "p1")
+        self.b_lead, self.b_p1 = self.member(self.b, "lead"), self.member(self.b, "builder", "p1")
+
+    def job(self, title, pieces):
+        tid = self.store.create_team("yalt/lab", title, TEAM, ["yalt/lab"])
+        self.store.add_pieces(tid, [dict(PIECE, id=p, title=f"{title} {p}") for p in pieces])
+        return tid
+
+    def member(self, tid, role, piece=""):
+        """A live attempt of *tid* holding a team token; returns the token."""
+        attempt = self.store.new_attempt(tid, "b", "/w", "local", piece_id=piece, role=role)
+        token = f"team-token-{attempt}"
+        self.store.set_team_token(attempt, store_module.hash_team_token(token))
+        self.tokens[token] = attempt
+        return token
+
+    def post(self, message, token, headers=None, method="POST"):
+        h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **(headers or {})}
+        if token is not None:
+            h["Authorization"] = f"Bearer {token}"
+        status, out_headers, payload = self.team.route(method, mcp.TEAM_PATH, h, json.dumps(message).encode())
+        return status, json.loads(payload) if payload else None, out_headers
+
+    def rpc(self, method, params=None, token=None):
+        message = {"jsonrpc": "2.0", "id": next(self.ids), "method": method, "params": params or {}}
+        status, body, _ = self.post(message, token)
+        self.assertEqual(status, 200, body)
+        return body
+
+    def tool(self, token, name, **arguments):
+        result = self.rpc("tools/call", {"name": name, "arguments": arguments}, token)["result"]
+        self.assertEqual(json.loads(result["content"][-1]["text"]), result["structuredContent"])
+        self.assertIn("unread", result["structuredContent"])  # every result, refusals too
+        return result
+
+    def ok(self, token, name, **arguments):
+        result = self.tool(token, name, **arguments)
+        self.assertFalse(result["isError"], result)
+        return result["structuredContent"]
+
+    def refused(self, token, name, **arguments):
+        result = self.tool(token, name, **arguments)
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(result["content"][0]["text"], result["structuredContent"]["error"])
+        return result["structuredContent"]
+
+    def wait_for(self, check):
+        deadline = time.monotonic() + 5
+        while not check():
+            self.assertLess(time.monotonic(), deadline, "timed out")
+            time.sleep(0.01)
+
+    # -- transport and auth
+    def test_initialize_and_tools_list(self):
+        result = self.rpc("initialize", {"protocolVersion": "2025-06-18"}, self.a_p1)["result"]
+        self.assertEqual(result["protocolVersion"], "2025-06-18")
+        self.assertEqual(result["serverInfo"]["name"], "vapula-team")
+        self.assertIn("read_inbox", result["instructions"])
+        tools = self.rpc("tools/list", token=self.a_p1)["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["send_to_agent", "read_inbox", "list_team"])
+        self.assertEqual(self.rpc("tools/call", {"name": "submit_job", "arguments": {}}, self.a_p1)["error"]["code"],
+                         mcp.INVALID_PARAMS)  # the job API's tools are not here
+
+    def test_only_a_live_team_token_opens_it_and_every_refusal_is_the_same_401(self):
+        self.store.update_attempt(self.tokens[self.a_p2], finished_at="2026-10-12T10:00:00+00:00")
+        self.store.set_team_token(self.tokens[self.a_review], "")  # revoked
+        refusals = set()
+        for token in (None, "", "nope", TOKEN, self.a_p2, self.a_review,
+                      store_module.hash_team_token(self.a_p1)):  # the stored hash is no token
+            with self.subTest(token=token):
+                status, body, headers = self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, token)
+                self.assertEqual(status, 401)
+                refusals.add((json.dumps(body), headers["WWW-Authenticate"]))
+        self.assertEqual(len(refusals), 1)
+        status, _, _ = self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, None,
+                                 headers={"Authorization": f"Basic {self.a_p1}"})
+        self.assertEqual(status, 401)
+        self.store.set_state(self.b, "stopping")  # a finished job's tokens stop working
+        self.assertEqual(self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, self.b_p1)[0], 401)
+        self.assertEqual(self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, self.a_p1)[0], 200)
+        # The session ended before the attempt finished, and the token's clear was missed (update_attempt
+        # clears it, so the status is written behind its back).
+        for status in (*sorted(store_module.SESSION_ENDED), "RUNNING"):
+            with self.subTest(status=status), closing(self.store._connect()) as db, db:
+                db.execute("UPDATE attempts SET status = ? WHERE id = ?", (status, self.tokens[self.a_p1]))
+            self.assertEqual(self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, self.a_p1)[0],
+                             200 if status == "RUNNING" else 401)
+
+    def test_a_browser_origin_and_other_methods_are_refused(self):
+        status, _, _ = self.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, self.a_p1,
+                                 headers={"Origin": "http://devhost:8800"})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.post({}, self.a_p1, method="GET")[0], 405)
+
+    def test_team_tokens_open_nothing_on_the_main_listener(self):
+        app = server.App(self.cfg, self.store, MagicMock(), wake=threading.Event(), ui_dir=None)
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.a_p1}"}
+        ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+        self.assertEqual(app.handle("POST", "/mcp", headers, ping)[0], 401)
+        for method, path in (("GET", "/api/v1/jobs"), ("GET", f"/api/v1/jobs/{self.a}"), ("GET", "/api/threads"),
+                             ("GET", f"/api/threads/{self.a}"), ("GET", "/api/contacts")):
+            with self.subTest(path=path):
+                self.assertEqual(app.handle(method, path, headers, b"")[0], 401)
+        # 8800 has no /team-mcp: neither a team token nor a job-API token reaches the team tools there.
+        for token in (self.a_p1, TOKEN):
+            status, _, payload = app.handle("POST", mcp.TEAM_PATH, {**headers, "Authorization": f"Bearer {token}"},
+                                            ping)
+            self.assertNotEqual(status, 200)
+            self.assertNotIn(b"jsonrpc", payload)
+
+    # -- send_to_agent
+    def test_send_to_agent_stores_the_message_and_says_how_it_goes(self):
+        sent = self.ok(self.a_p1, "send_to_agent", to="lead", text="Is the port 8080?", urgent=True)
+        self.assertEqual(sent["messages"], [{"id": sent["messages"][0]["id"], "to": "lead", "delivery": "next-run"}])
+        self.assertEqual((sent["left"], sent["woke"], sent["unread"]), (11, True, 0))
+        sent = self.ok(self.a_lead, "send_to_agent", to="p1", text="Yes, 8080.")
+        self.assertEqual(sent["messages"][0]["delivery"], "inbox")
+        self.assertEqual([(m["from_role"], m["to_role"], m["to_piece"], m["text"])
+                          for m in self.store.agent_messages(self.a)],
+                         [("builder", "lead", "", "Is the port 8080?"), ("lead", "builder", "p1", "Yes, 8080.")])
+
+    def test_send_to_agent_refusals_say_why(self):
+        refused = self.refused(self.a_p1, "send_to_agent", to="reviewer:p1", text="hi")
+        self.assertEqual(refused["refused"], "not-allowed")
+        self.assertIn("ask the lead", refused["error"])
+        self.assertIn("a message needs text", self.refused(self.a_p1, "send_to_agent", to="p2", text=" ")["error"])
+        self.assertIn("text must be a string", self.refused(self.a_p1, "send_to_agent", to="p2", text=3)["error"])
+        self.assertIn("urgent must be", self.refused(self.a_p1, "send_to_agent", to="p2", text="x",
+                                                     urgent="yes")["error"])
+        self.ok(self.a_p1, "send_to_agent", to="p2", text="once")
+        self.assertEqual(self.refused(self.a_p1, "send_to_agent", to="p2", text="once")["refused"], "repeat")
+
+    def test_a_rate_refusal_says_when_to_retry(self):
+        team = mcp.TeamServer(self.store, Config((), (), "x:y", 1))  # the default 10 s spacing
+        self.team = team
+        self.ok(self.a_p1, "send_to_agent", to="lead", text="one")
+        refused = self.refused(self.a_p1, "send_to_agent", to="lead", text="two")
+        self.assertEqual(refused["refused"], "message_interval_seconds")
+        self.assertIn("retry after", refused["error"])
+        self.assertGreater(refused["retry_after"], 0)
+
+    def test_a_bad_address_always_reads_no_such_address(self):
+        self.store.update_piece(self.a, "p2", state="merged")
+        for sender, to in ((self.a_p1, "p3"), (self.a_p1, "p4"), (self.a_p1, "p99"), (self.a_p1, "p2"),
+                           (self.a_p1, "owner"), (self.a_p1, ""), (self.a_p1, self.b), (self.a_p1, f"{self.b}/p3"),
+                           (self.a_p1, 3), (self.a_p1, None), (self.a_lead, "p3"), (self.a_lead, "reviewer:p3"),
+                           (self.a_lead, "reviewer:p2"), (self.a_lead, "Lead")):
+            with self.subTest(to=to):
+                arguments = {"text": "hello"} if to is None else {"to": to, "text": "hello"}
+                refused = self.refused(sender, "send_to_agent", **arguments)
+                self.assertEqual((refused["error"], refused["refused"]), ("no such address", "address"))
+        self.assertEqual(self.store.agent_messages(self.a), [])
+        self.assertEqual(self.store.agent_messages(self.b), [])
+
+    # -- read_inbox
+    def test_read_inbox_returns_and_marks_the_messages_once(self):
+        self.ok(self.a_lead, "send_to_agent", to="p1", text="first", urgent=True)
+        self.ok(self.a_p2, "send_to_agent", to="p1", text="second")
+        self.assertEqual(self.ok(self.a_p1, "list_team")["unread"], 2)
+        inbox = self.ok(self.a_p1, "read_inbox")
+        self.assertEqual([(m["from"], m["text"], m["urgent"]) for m in inbox["messages"]],
+                         [("lead", "first", True), ("p2", "second", False)])
+        self.assertEqual(set(inbox["messages"][0]), {"id", "from", "text", "urgent", "at"})
+        self.assertEqual((inbox["more"], inbox["timed_out"], inbox["unread"]), (False, False, 0))
+        self.assertEqual({(m["delivered_attempt"], m["delivered_by"]) for m in self.store.agent_messages(self.a)},
+                         {(self.tokens[self.a_p1], "inbox")})
+        self.assertEqual(self.ok(self.a_p1, "read_inbox")["messages"], [])
+
+    def test_read_inbox_long_poll_is_woken_by_a_send(self):
+        results = []
+        reader = threading.Thread(target=lambda: results.append(self.ok(self.a_p1, "read_inbox", wait_seconds=30)))
+        started = time.monotonic()
+        reader.start()
+        self.wait_for(lambda: self.team.waits[("attempt", self.tokens[self.a_p1])] == 1)
+        self.assertEqual(self.team.waits[("job", self.a)], 1)
+        self.ok(self.a_lead, "send_to_agent", to="p1", text="Your answer: 8080.")
+        reader.join(10)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual([m["text"] for m in results[0]["messages"]], ["Your answer: 8080."])
+        self.assertEqual((results[0]["timed_out"], results[0]["unread"]), (False, 0))
+        self.assertEqual(self.team.waits, Counter())  # every wait let go of its places, and no key is left at 0
+
+    def test_read_inbox_with_mail_waiting_returns_at_once_and_a_wait_times_out_empty(self):
+        with patch.object(self.store, "wait", wraps=self.store.wait) as wait:
+            self.ok(self.a_lead, "send_to_agent", to="p1", text="here")
+            self.assertEqual(len(self.ok(self.a_p1, "read_inbox", wait_seconds=300)["messages"]), 1)
+            wait.assert_not_called()
+            inbox = self.ok(self.a_p1, "read_inbox", wait_seconds=0.2)
+        self.assertEqual((inbox["messages"], inbox["timed_out"]), ([], True))
+
+    def test_read_inbox_waits_at_most_300_seconds(self):
+        with patch.object(self.store, "wait") as wait:
+            self.ok(self.a_p1, "read_inbox", wait_seconds=10_000)
+        self.assertEqual(wait.call_args.args[1], 300)
+        for bad in ("10", -1, True, None):
+            with self.subTest(wait=bad):
+                self.assertIn("wait_seconds must be", self.refused(self.a_p1, "read_inbox", wait_seconds=bad)["error"])
+
+    def test_one_wait_per_attempt_and_eight_per_job(self):
+        reader = threading.Thread(target=lambda: self.ok(self.a_p1, "read_inbox", wait_seconds=30))
+        reader.start()
+        self.wait_for(lambda: self.team.waits[("attempt", self.tokens[self.a_p1])] == 1)
+        refused = self.refused(self.a_p1, "read_inbox", wait_seconds=30)
+        self.assertIn("already have a read_inbox wait running", refused["error"])
+        self.assertEqual(self.ok(self.a_p1, "read_inbox")["messages"], [])  # reading without a wait still works
+        self.team.waits[("job", self.a)] = mcp.INBOX_WAITS_PER_JOB  # the job's other waits
+        refused = self.refused(self.a_p2, "read_inbox", wait_seconds=30)
+        self.assertIn("this job already has 8 read_inbox waits running", refused["error"])
+        self.ok(self.b_p1, "read_inbox", wait_seconds=0.1)  # another job's places are its own
+        self.team.waits[("job", self.a)] = 1
+        self.assertLess(mcp.INBOX_WAITS, server.WORKER_CONNECTIONS)  # sends always find a connection
+        self.team.waits[("all",)] = mcp.INBOX_WAITS  # every job's waits together
+        refused = self.refused(self.b_p1, "read_inbox", wait_seconds=30)
+        self.assertIn("Messenger already has 16 read_inbox waits running", refused["error"])
+        self.team.waits[("all",)] = 1
+        self.ok(self.a_lead, "send_to_agent", to="p1", text="done")
+        reader.join(10)
+        self.assertFalse(reader.is_alive())
+
+    def test_mail_a_concurrent_read_took_is_not_a_timeout(self):
+        self.ok(self.a_lead, "send_to_agent", to="p1", text="here")
+        with patch.object(self.store, "mark_agent_delivered", return_value=[]):  # the other read marked it
+            inbox = self.ok(self.a_p1, "read_inbox", wait_seconds=5)
+        self.assertEqual((inbox["messages"], inbox["timed_out"]), ([], False))
+
+    def test_a_worker_that_hung_up_leaves_its_messages_unread(self):
+        self.ok(self.a_lead, "send_to_agent", to="p1", text="keep me")
+        message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "read_inbox", "arguments": {}}}
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.a_p1}"}
+        _, _, payload = self.team.route("POST", mcp.TEAM_PATH, headers, json.dumps(message).encode(), lambda: False)
+        result = json.loads(payload)["result"]
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["structuredContent"]["unread"], 1)
+        self.assertEqual([m["delivered_attempt"] for m in self.store.agent_messages(self.a)], [None])
+        self.assertEqual([m["text"] for m in self.ok(self.a_p1, "read_inbox")["messages"]], ["keep me"])
+
+    def test_a_job_stopped_during_a_wait_ends_it(self):
+        results = []
+        reader = threading.Thread(target=lambda: results.append(
+            self.tool(self.a_p1, "read_inbox", wait_seconds=30)))
+        reader.start()
+        self.wait_for(lambda: self.team.waits[("attempt", self.tokens[self.a_p1])] == 1)
+        self.store.set_state(self.a, "stopping")
+        reader.join(10)
+        self.assertTrue(results[0]["isError"])
+        self.assertEqual(results[0]["structuredContent"]["error"], "your run has finished")
+
+    # -- list_team and isolation
+    def test_list_team_shows_only_this_job(self):
+        team = self.ok(self.a_p1, "list_team")
+        self.assertEqual(team["you"], "p1")
+        self.assertEqual(team["lead"], {"address": "lead", "agent": "frontier", "state": "running"})
+        self.assertEqual([(p["id"], p["title"], p["repo"], p["builder"], p["live"], p["addressable"])
+                          for p in team["pieces"]],
+                         [("p1", "Job A p1", "yalt/lab", "local", True, True),
+                          ("p2", "Job A p2", "yalt/lab", "local", True, True)])
+        self.assertEqual(team["piece_reviewer"], {"address": "reviewer:<piece>", "agent": "local", "live": ["p1"]})
+        self.assertEqual(team["final_reviewer"], {"address": "final-reviewer", "agent": "frontier", "live": False})
+        self.assertNotIn("Job B", json.dumps(team))
+        self.assertEqual(self.ok(self.a_review, "list_team")["you"], "reviewer:p1")
+        self.assertEqual(len(self.ok(self.b_lead, "list_team")["pieces"]), 4)
+
+    def test_job_a_cannot_see_or_reach_job_b(self):
+        self.ok(self.b_lead, "send_to_agent", to="p1", text="for B's p1 only")
+        self.ok(self.b_lead, "send_to_agent", to="p3", text="for B's p3")
+        self.assertEqual(self.ok(self.a_p1, "list_team")["unread"], 0)
+        self.assertEqual(self.ok(self.a_p1, "read_inbox")["messages"], [])
+        self.assertEqual(self.refused(self.a_lead, "send_to_agent", to="p3", text="x")["error"], "no such address")
+        self.ok(self.a_lead, "send_to_agent", to="p1", text="for A's p1")
+        self.assertEqual([m["text"] for m in self.ok(self.b_p1, "read_inbox")["messages"]], ["for B's p1 only"])
+        self.assertEqual([m["text"] for m in self.ok(self.a_p1, "read_inbox")["messages"]], ["for A's p1"])
+        self.assertEqual([m["text"] for m in self.store.agent_messages(self.b)], ["for B's p1 only", "for B's p3"])
+
+
+class TeamMcpListenerTests(unittest.TestCase):
+    """/team-mcp on the worker listener, over a socket: a long poll outlasts the socket timeout."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.store = Store(Path(self.dir.name) / "m.db")
+        self.team = team = mcp.TeamServer(self.store, Config((), (), "x:y", 1,
+                                                             team_limits=(("message_interval_seconds", 0),)))
+        self.tid = self.store.create_team("yalt/lab", "Job", TEAM, ["yalt/lab"])
+        self.store.add_pieces(self.tid, [dict(PIECE, id="p1", title="t")])
+        self.lead = self.store.new_attempt(self.tid, "b", "/w", "local", role="lead")
+        self.p1 = self.store.new_attempt(self.tid, "b", "/w", "local", piece_id="p1", role="builder")
+        self.store.set_team_token(self.p1, store_module.hash_team_token("p1-token"))
+        with patch.object(server, "WORKER_TIMEOUT", 0.3):  # read when the listener is made
+            httpd = server.worker_server("127.0.0.1", 0, {mcp.TEAM_PATH: team.route})
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    def post(self, path, message, token="p1-token"):
+        request = urllib.request.Request(self.base + path, data=json.dumps(message).encode(), method="POST",
+                                         headers={"Content-Type": "application/json",
+                                                  "Accept": "application/json, text/event-stream",
+                                                  "Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, json.loads(response.read())
+
+    def read_inbox(self, wait):
+        return self.post(mcp.TEAM_PATH, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "read_inbox", "arguments": {"wait_seconds": wait}}})[1]["result"]["structuredContent"]
+
+    def test_a_long_poll_outlasts_the_socket_timeout_and_is_woken_by_a_send(self):
+        def send():
+            time.sleep(1)
+            self.store.add_agent_message(self.tid, self.lead, "builder", "p1", "answer")
+        threading.Thread(target=send, daemon=True).start()
+        started = time.monotonic()
+        inbox = self.read_inbox(5)
+        self.assertGreater(time.monotonic() - started, 0.9)  # three socket timeouts passed meanwhile
+        self.assertEqual(([m["text"] for m in inbox["messages"]], inbox["timed_out"]), (["answer"], False))
+
+    def test_a_long_poll_that_times_out_still_answers(self):
+        started = time.monotonic()
+        inbox = self.read_inbox(1)
+        self.assertGreaterEqual(time.monotonic() - started, 1)
+        self.assertEqual((inbox["messages"], inbox["timed_out"], inbox["unread"]), ([], True, 0))
+
+    def hang_up_during_a_wait(self):
+        """Start a read_inbox wait over a raw socket, then close the socket once it is waiting."""
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "read_inbox", "arguments": {"wait_seconds": 30}}}).encode()
+        conn = socket.create_connection(urlsplit(self.base).netloc.split(":"), timeout=5)
+        conn.sendall(b"POST /team-mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                     b"Authorization: Bearer p1-token\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+        deadline = time.monotonic() + 5
+        while not self.team.waits:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        conn.close()
+
+    def wait_until_released(self):
+        deadline = time.monotonic() + 5
+        while self.team.waits:
+            self.assertLess(time.monotonic(), deadline, "the wait kept its place")
+            time.sleep(0.01)
+
+    def test_a_hang_up_ends_the_wait_and_frees_its_place(self):
+        with patch.object(mcp, "INBOX_POLL_SECONDS", 0.1):
+            self.hang_up_during_a_wait()
+            self.wait_until_released()  # no message came: the poll noticed the hang-up
+        self.store.add_agent_message(self.tid, self.lead, "builder", "p1", "later")
+        self.assertEqual([m["delivered_attempt"] for m in self.store.agent_messages(self.tid)], [None])
+
+    def test_mail_that_arrives_after_a_hang_up_stays_unread(self):
+        with patch.object(mcp, "INBOX_POLL_SECONDS", 60):  # only the send wakes the wait
+            self.hang_up_during_a_wait()
+            time.sleep(0.2)  # the close reaches the server
+            self.store.add_agent_message(self.tid, self.lead, "builder", "p1", "keep me")
+            self.wait_until_released()
+        self.assertEqual([m["delivered_attempt"] for m in self.store.agent_messages(self.tid)], [None])
+        self.assertEqual([m["text"] for m in self.read_inbox(0)["messages"]], ["keep me"])
+
+    def test_the_listener_serves_nothing_but_team_mcp(self):
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        self.assertEqual(self.post(mcp.TEAM_PATH, ping), (200, {"jsonrpc": "2.0", "id": 1, "result": {}}))
+        for path in ("/mcp", "/api/v1/jobs", "/api/threads", "/", "/team-mcp/", "/team-mcpx"):
+            with self.subTest(path=path), self.assertRaises(urllib.error.HTTPError) as caught:
+                self.post(path, ping)
+            self.assertEqual(caught.exception.code, 404)
+            caught.exception.close()
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post(mcp.TEAM_PATH, ping, token=TOKEN)  # a job-API token
+        self.assertEqual(caught.exception.code, 401)
+        caught.exception.close()
 
 
 if __name__ == "__main__":

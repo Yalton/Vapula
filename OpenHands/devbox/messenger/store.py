@@ -1409,6 +1409,13 @@ class Store:
         return {"messages": messages, "more": len(messages) < len(rows),
                 "earlier": [self._agent_message(row) for row in reversed(old)]}
 
+    def unread_agent_messages(self, thread_id, to_role, to_piece):
+        """How many messages for an address no attempt has had yet: what inbox() would return,
+        uncapped."""
+        return self._rows("SELECT COUNT(*) AS n FROM agent_messages WHERE thread_id = ? AND to_role = ?"
+                          " AND to_piece = ? AND delivered_attempt IS NULL",
+                          (thread_id, to_role, to_piece))[0]["n"]
+
     def mark_agent_delivered(self, ids, attempt_id, how):
         """Record that *attempt_id* had the messages *ids* (*how*: steered, prompt, inbox or
         lead-state). Only messages to the attempt's own address that no attempt has had yet are
@@ -1464,15 +1471,17 @@ class Store:
 
     def attempt_for_team_token(self, token_hash):
         """The attempt holding the token with *token_hash*, or None. Only while the attempt has not
-        finished, holds a team role, and its thread is a team job not yet finished (the Stop
-        fence's rule), so a token whose clear was missed still stops working."""
+        finished and its worker's session has not ended (SESSION_ENDED), it holds a team role, and
+        its thread is a team job not yet finished (the Stop fence's rule), so a token whose clear
+        was missed still stops working."""
         if not isinstance(token_hash, str) or not TOKEN_HASH.fullmatch(token_hash):
             return None
         marks, roles = ",".join("?" * len(TEAM_FINISHED)), ",".join("?" * len(AGENT_ROLES))
+        ended = ",".join("?" * len(SESSION_ENDED))
         rows = self._rows(f"SELECT a.* FROM attempts a JOIN threads t ON t.id = a.thread_id"
-                          f" WHERE a.team_token_hash = ? AND a.finished_at IS NULL AND t.kind = 'team'"
-                          f" AND t.state NOT IN ({marks}) AND a.role IN ({roles})",
-                          (token_hash, *sorted(TEAM_FINISHED), *sorted(AGENT_ROLES)))
+                          f" WHERE a.team_token_hash = ? AND a.finished_at IS NULL AND a.status NOT IN ({ended})"
+                          f" AND t.kind = 'team' AND t.state NOT IN ({marks}) AND a.role IN ({roles})",
+                          (token_hash, *sorted(SESSION_ENDED), *sorted(TEAM_FINISHED), *sorted(AGENT_ROLES)))
         return rows[0] if len(rows) == 1 else None
 
     def add_events(self, thread_id, events, bead_seq=0, series=0, piece_id="", role=""):

@@ -76,7 +76,7 @@ class WorkerListenerTests(unittest.TestCase):
         entry.stop_worker_listener(None)  # nothing to stop
 
     def run_main(self, listener, run_effect=None):
-        order = []
+        order, self.routes = [], []
         runtime = MagicMock()
         runtime.close.side_effect = lambda: order.append("close runtime")
         with tempfile.TemporaryDirectory() as tmp:
@@ -89,7 +89,8 @@ class WorkerListenerTests(unittest.TestCase):
                     patch.object(entry.gitea, "Client"), \
                     patch.object(entry, "OpenCodeRuntime", return_value=runtime), \
                     patch.object(entry, "start_worker_listener",
-                                 side_effect=lambda routes: order.append("listen") or listener), \
+                                 side_effect=lambda routes: order.append("listen") or self.routes.append(routes)
+                                 or listener), \
                     patch.object(entry, "stop_worker_listener",
                                  side_effect=lambda httpd: order.append(("stop", httpd))), \
                     patch.object(entry, "run", side_effect=lambda *a: order.append("run") or (
@@ -108,6 +109,14 @@ class WorkerListenerTests(unittest.TestCase):
             raise RuntimeError("serve failed")
 
         self.assertEqual(self.run_main(bound, crash), ["listen", "run", ("stop", bound), "close runtime", "raised"])
+
+    def test_main_serves_team_mcp_and_nothing_else_on_the_worker_listener(self):
+        self.run_main(object())
+        [routes] = self.routes
+        self.assertEqual(list(routes), ["/team-mcp"])
+        route = routes["/team-mcp"]
+        self.assertIsInstance(route.__self__, entry.mcp.TeamServer)
+        self.assertEqual(route.__func__, entry.mcp.TeamServer.route)
 
     def test_main_runs_without_a_worker_listener_that_could_not_bind(self):
         self.assertEqual(self.run_main(None), ["listen", "run", ("stop", None), "close runtime"])
