@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
 from fleet import view_registry
-from messenger import avatars, capacity, config, jobs, mcp, models, team, tickets
+from messenger import avatars, capacity, config, jobs, mcp, models, team, team_messages, tickets
 from messenger.gitea import GiteaError
 from messenger.store import TEAM_FINISHED, JobLimit, Store
 
@@ -228,6 +228,7 @@ class App:
             ("PUT", r"/api/threads/([A-Za-z0-9_.-]+)/team", self._change_team),
             ("GET", r"/api/threads/([A-Za-z0-9_.-]+)/events", self._events),
             ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/messages", self._message),
+            ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/agent-messages", self._agent_message),
             ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/retry", self._retry),
             ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/stop", self._stop),
             ("DELETE", r"/api/threads/([A-Za-z0-9_.-]+)", self._delete_thread),
@@ -817,6 +818,35 @@ class App:
             return self._json(400, {"error": str(exc)})
         self.wake.set()
         return self._json(202, {"ok": True, "result": result})
+
+    def _agent_message(self, thread_id, payload=None, query=None):
+        """The owner's message to one agent of a team job, or to all its builders
+        (spec 2026-10-12-team-agent-messaging-design: Owner messages to one agent).
+
+        team_messages.send checks the address, the permission matrix (never the
+        lead: that is this job's own message box) and the limits, and stores it
+        with sender owner. It never adds a lead checkpoint; the wake lets the
+        engine push an urgent one into a running worker."""
+        row = self.store.thread(thread_id)
+        if row is None or row["kind"] != "team":
+            return self._json(404, {"error": "no such team job"})
+        body = payload if isinstance(payload, dict) else {}
+        to, text, urgent = body.get("to"), body.get("text"), body.get("urgent", False)
+        if not isinstance(to, str):
+            raise BadInput("to", "Choose who the message is for.")
+        if not isinstance(text, str):
+            raise BadInput("text", "Write the message.")
+        if not isinstance(urgent, bool):
+            raise BadInput("urgent", "urgent must be true or false.")
+        result = team_messages.send(self.store, self.cfg, thread_id, None, to, text, urgent=urgent)
+        if not result["ok"]:
+            # A bad address or text, the permission matrix, a finished job; anything else is a limit.
+            status = {"address": 400, "text": 400, "message_chars": 400, "message_bytes": 400,
+                      "not-allowed": 403, "finished": 409, "sender": 404}.get(result["refused"], 429)
+            retry = result.get("retry_after")
+            return self._json(status, result, {"Retry-After": str(retry)} if status == 429 and retry else None)
+        self.wake.set()
+        return self._json(202, result)
 
     def _retry(self, thread_id, payload=None, query=None):
         row = self.store.thread(thread_id)
