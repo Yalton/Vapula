@@ -82,6 +82,7 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(envs["ANTHROPIC_BASE_URL"], "http://172.17.0.1:8790")
         self.assertEqual((envs["FLEET_PROMPT"], envs["FLEET_SESSION"]), ("fix it", "sess"))
         self.assertIn("--cap-drop", args)
+        self.assertEqual(args[args.index("--ulimit") + 1], "core=0")
         self.assertIn("claude -p \"$FLEET_PROMPT\"", args[-1])
         self.assertIn("--output-format stream-json", args[-1])
 

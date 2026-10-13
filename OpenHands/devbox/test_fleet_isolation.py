@@ -29,6 +29,15 @@ class IsolationTests(unittest.TestCase):
         self.assertNotIn(".claude", " ".join(args))
         self.assertNotIn(".codex", " ".join(args))
 
+    def test_every_container_launch_forbids_core_dumps(self):
+        # A crashing browser once dumped a 167 MB core into /workspace and the
+        # fleet published it as the bead's change; workers must not dump core.
+        with tempfile.TemporaryDirectory() as directory:
+            for options in ({"detached": True}, {"detached": False}, {"detached": True, "create": True}):
+                args = isolation._hardening_args("fleet-worker-test", Path(directory), network="none", **options)
+                with self.subTest(**options):
+                    self.assertEqual(args[args.index("--ulimit") + 1], "core=0")
+
     def test_worker_metadata_round_trips_each_attempt_conversation_key(self):
         worker = isolation.Worker("fleet-worker-1", "http://127.0.0.1:1234", "key", "conversation-1")
         values = isolation.metadata(worker, "ci_conversation_id")

@@ -138,6 +138,7 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(env["OPENCODE_SERVER_PASSWORD"], " ".join(args))
         self.assertNotIn('{"model": "m"}', args)
         self.assertEqual(args[args.index("OPENCODE_SERVER_PASSWORD") - 1], "--env")
+        self.assertEqual(args[args.index("--ulimit") + 1], "core=0")
 
     async def test_the_gitea_catalog_url_reaches_the_worker(self):
         runs = []
