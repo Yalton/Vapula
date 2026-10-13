@@ -825,8 +825,9 @@ class App:
 
         team_messages.send checks the address, the permission matrix (never the
         lead: that is this job's own message box) and the limits, and stores it
-        with sender owner. It never adds a lead checkpoint; the wake lets the
-        engine push an urgent one into a running worker."""
+        with sender owner. It never adds a lead checkpoint. *urgent* is stored
+        with the message; pushing it into a running worker lands with vap-ggvs.12,
+        so until then it waits for read_inbox or the next run like any other."""
         row = self.store.thread(thread_id)
         if row is None or row["kind"] != "team":
             return self._json(404, {"error": "no such team job"})
@@ -840,9 +841,13 @@ class App:
             raise BadInput("urgent", "urgent must be true or false.")
         result = team_messages.send(self.store, self.cfg, thread_id, None, to, text, urgent=urgent)
         if not result["ok"]:
-            # A bad address or text, the permission matrix, a finished job; anything else is a limit.
+            # A bad address or text, the permission matrix, a finished job or a repeat; anything else is a limit.
             status = {"address": 400, "text": 400, "message_chars": 400, "message_bytes": 400,
-                      "not-allowed": 403, "finished": 409, "sender": 404}.get(result["refused"], 429)
+                      "not-allowed": 403, "finished": 409, "repeat": 409, "sender": 404}.get(result["refused"], 429)
+            if result["refused"] == "repeat":
+                minutes = max(1, round((result.get("cap") or 600) / 60))
+                result["error"] = (f"you sent this message to that address in the last {minutes} minutes"
+                                   if minutes > 1 else "you sent this message to that address in the last minute")
             retry = result.get("retry_after")
             return self._json(status, result, {"Retry-After": str(retry)} if status == 429 and retry else None)
         self.wake.set()

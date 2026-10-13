@@ -360,7 +360,7 @@ class OwnerAgentMessageTests(ServerCase):
         self.assertEqual(self.rows(), [("owner", "builder", "p1", "use v2")])
         self.assertTrue(self.store.agent_messages(self.job)[0]["urgent"])
         self.assertEqual(self.store.checkpoints(self.job), [])  # the lead has nothing to wake for
-        self.assertTrue(self.wake.is_set())  # the engine, which pushes an urgent one into a running worker
+        self.assertTrue(self.wake.is_set())  # the engine; the live push of an urgent one lands with vap-ggvs.12
         self.engine.post_message.assert_not_called()
 
     def test_builders_and_reviewers_are_addressable(self):
@@ -392,6 +392,18 @@ class OwnerAgentMessageTests(ServerCase):
                 status, body = self.send()
                 self.assertEqual((status, body["refused"]), (409, "finished"))
         self.assertEqual(self.rows(), [])
+
+    def test_a_repeat_is_409(self):
+        self.assertEqual(self.send()[0], 202)
+        status, headers, payload = self.app.handle("POST", self.path, {"Content-Type": "application/json",
+                                                                       "Cookie": self.cookie},
+                                                   json.dumps({"to": "p1", "text": "use v2"}).encode())
+        body = json.loads(payload)
+        self.assertEqual((status, body["refused"], body["error"]),
+                         (409, "repeat", "you sent this message to that address in the last 10 minutes"))
+        self.assertNotIn("Retry-After", headers)
+        self.assertEqual(self.send(to="p2")[0], 202)  # the same text to another address is no repeat
+        self.assertEqual(len(self.rows()), 2)
 
     def test_a_limit_is_429(self):
         for n in range(4):
