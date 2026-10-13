@@ -153,6 +153,9 @@ def _hardening_args(name: str, workspace: Path, *, network: str, detached: bool,
         "--user", "10001:1000",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--pids-limit", "256", "--memory", "8g", "--cpus", "4",
+        # No core dumps: a crashing process (Playwright's Chromium) would
+        # otherwise write a large core file into /workspace, the candidate.
+        "--ulimit", "core=0",
         # The agent CLIs write caches and state under $HOME and /tmp, so the
         # root filesystem stays writable. Its writable layer is disposable; no
         # host path besides /workspace is mounted, and /home is an empty tmpfs

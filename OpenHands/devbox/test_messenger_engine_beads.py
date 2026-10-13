@@ -396,6 +396,8 @@ TEST_CALC = ("import unittest\n\nfrom calc import add\n\n\nclass CalcTest(unitte
 CLI_PY = "from calc import add\n\n\ndef main(argv):\n    return add(int(argv[0]), int(argv[1]))\n"
 TEST_CLI = ("import unittest\n\nimport cli\n\n\nclass CliTest(unittest.TestCase):\n"
             "    def test_main(self):\n        self.assertTrue(callable(cli.main))\n")
+# A little-endian 64-bit ELF header with e_type ET_CORE (4).
+ELF_CORE = b"\x7fELF\x02\x01\x01" + bytes(9) + (4).to_bytes(2, "little") + bytes(46) + b"dump" * 64
 BEAD_WORKER = Worker("fleet-direct-00000000000000bb", "http://b", "k", "conv-b")
 
 
@@ -481,7 +483,10 @@ class BeadFixture:
         workspace = Path(self.store.current_attempt(self.tid)["workspace"])
         for name, text in files.items():
             (workspace / name).parent.mkdir(parents=True, exist_ok=True)
-            (workspace / name).write_text(text)
+            if isinstance(text, bytes):
+                (workspace / name).write_bytes(text)
+            else:
+                (workspace / name).write_text(text)
         self.step()  # running -> publishing
         self.assertEqual(self.thread()["state"], "publishing", self.thread()["reason"])
         self.step()  # publishing: the bead is verified and committed, or refused
@@ -566,6 +571,26 @@ class BeadTests(BeadFixture, unittest.TestCase):
         self.assertEqual((thread["state"], thread["bead_seq"]), ("stalled", 1))
         self.assertEqual(thread["reason"], "bead 1/2: the agent finished with no change")
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.initial)
+
+    def test_a_core_dump_alone_is_no_change(self):
+        self.run_bead({"core": ELF_CORE})
+        thread = self.thread()
+        self.assertEqual(thread["reason"], "retrying: bead 1/2: the agent finished with no change")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.initial)
+
+    def test_done_already_with_a_core_dump_closes_the_bead_without_a_commit(self):
+        # The live case: the agent found nothing to do, then a crashing browser dumped core.
+        self.run_bead({".fleet-bead.json": json.dumps({"done_already": True, "why": "already there"}),
+                       "core": ELF_CORE, "shots/core.991": b"dump"})
+        self.assertEqual(self.store.plan(self.tid, 0)[0]["state"], "done")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.initial)
+
+    def test_core_dumps_beside_a_real_change_are_not_committed(self):
+        self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC, "core": ELF_CORE,
+                       "build/crash.bin": ELF_CORE})
+        self.assertEqual(self.thread()["bead_seq"], 2, self.thread()["reason"])
+        self.assertEqual(sorted(git(self.repo, "show", "--name-only", "--format=", "HEAD").splitlines()),
+                         ["calc.py", "tests/test_calc.py"])
 
     def test_bead_prompt_lists_done_beads_and_steering(self):
         self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})

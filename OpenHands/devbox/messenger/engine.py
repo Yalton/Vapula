@@ -21,7 +21,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from fleet import isolation, launch, project, recovery, usage
+from fleet import core_dumps, isolation, launch, project, recovery, usage
 from messenger import naming, plan, tidy, worker_events
 from messenger.config import Contact
 from messenger.gitea import GiteaError
@@ -185,6 +185,17 @@ def _remove_tree(path):
     elif path.is_dir():
         recovery.make_writable(path)
         shutil.rmtree(path)
+
+
+def _without_core_dumps(candidate):
+    """*candidate* inspected again once any core dump is dropped from it.
+
+    A crashing process in the worker can leave a core file in the checkout;
+    it is never published, and a candidate that held nothing else has no change.
+    """
+    if candidate and candidate.changed and core_dumps.drop(candidate.workspace):
+        return recovery.inspect_trusted(candidate.workspace)
+    return candidate
 
 
 def _no_change(workspace, starting_sha):
@@ -1032,6 +1043,7 @@ class Engine:
         try:
             candidate = recovery.import_candidate(attempt["workspace"], trusted, clone, attempt["branch"],
                                                   token=self.token, starting_sha=start)
+            candidate = _without_core_dumps(candidate)
             if candidate and candidate.changed and candidate.detail.startswith(tidy.CHECK_PREFIX):
                 # Whitespace the agent left behind is fixed here, not held against it.
                 tidy.strip_whitespace(candidate.workspace, start)
@@ -1329,6 +1341,7 @@ class Engine:
         try:
             candidate = recovery.import_candidate(attempt["workspace"], trusted, str(thread_repo),
                                                   attempt["branch"], token=self.token, starting_sha=start)
+            candidate = _without_core_dumps(candidate)
             if candidate and candidate.changed and candidate.detail.startswith(tidy.CHECK_PREFIX):
                 tidy.strip_whitespace(candidate.workspace, start)
                 candidate = recovery.inspect_trusted(candidate.workspace)
