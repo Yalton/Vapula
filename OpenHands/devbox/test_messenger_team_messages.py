@@ -263,29 +263,51 @@ class SendTests(unittest.TestCase):
         self.assertEqual(self.send(stranger, "p2", "hi")["refused"], "sender")
         self.assertEqual(self.rows(), [])
 
+    def tool_send(self, sender, to, text, **options):
+        """A send_to_agent call. Its sender holds a team token, as /team-mcp's callers do, until its run ends."""
+        row = self.store.attempt(sender["id"])
+        if not row["team_token_hash"] and not row["finished_at"]:
+            self.store.set_team_token(sender["id"], store_module.hash_team_token(f"token-{sender['id']}"))
+        return self.send(sender, to, text, tool=True, **options)
+
     def test_a_running_lead_sends_at_most_lead_tool_messages_with_the_tool(self):
         # vap-7szr: a live lead looped on send_to_agent with 'ping', 'bye', 'ok', 'stop', ...
         cfg = config(lead_tool_messages=3, pair_exchanges=50)
-        self.assertTrue(self.send(self.lead, "builders", "the plan changed", limits=cfg)["ok"])  # counts once
-        self.assertTrue(self.send(self.lead, "p2", "ping", limits=cfg)["ok"])
+        self.assertTrue(self.tool_send(self.lead, "builders", "the plan changed", limits=cfg)["ok"])  # counts once
+        self.assertTrue(self.tool_send(self.lead, "p2", "ping", limits=cfg)["ok"])
         self.clock -= timedelta(seconds=11)  # no spacing for the lead: same second as the last send
-        self.assertTrue(self.send(self.lead, "p2", "bye", limits=cfg)["ok"])
-        spent = self.send(self.lead, "p2", "stop", limits=cfg)
+        self.assertTrue(self.tool_send(self.lead, "p2", "bye", limits=cfg)["ok"])
+        spent = self.tool_send(self.lead, "p2", "stop", limits=cfg)
         self.assertEqual((spent["ok"], spent["refused"], spent["count"], spent["cap"]),
                          (False, "lead_tool_messages", 3, 3))
-        self.assertEqual(self.send(self.lead, "builders", "end", limits=cfg)["refused"], "lead_tool_messages")
+        self.assertEqual(self.tool_send(self.lead, "builders", "end", limits=cfg)["refused"], "lead_tool_messages")
         self.assertEqual(len(self.rows()), 5)
-        # The batch's message actions are sent after the run has finished, and are not capped.
+
+    def test_identical_tool_sends_in_one_second_each_count(self):
+        cfg = config(lead_tool_messages=3, pair_exchanges=50)
+        for to in ("p1", "p2", "p3"):
+            self.assertTrue(self.tool_send(self.lead, to, "ok", limits=cfg)["ok"])
+            self.clock -= timedelta(seconds=11)  # every send in the same second
+        self.assertEqual(self.tool_send(self.lead, "reviewer:p1", "ok", limits=cfg)["refused"], "lead_tool_messages")
+        self.assertEqual(len(self.rows()), 3)
+
+    def test_the_batch_is_not_capped_and_a_finished_run_cannot_use_the_tool(self):
+        cfg = config(lead_tool_messages=1, pair_exchanges=50)
+        self.assertTrue(self.tool_send(self.lead, "p1", "one", limits=cfg)["ok"])
+        # A call authorized while the run was live, stored after finish_worker revoked its token.
         self.store.update_attempt(self.lead["id"], finished_at=self.clock.isoformat())
-        self.assertTrue(self.send(self.lead, "p2", "stop", limits=cfg)["ok"])
+        self.assertEqual(self.tool_send(self.lead, "p2", "late", limits=cfg)["refused"], "sender")
+        # The batch's message actions are sent after the run has finished, and are not capped.
+        for n in range(4):
+            self.assertTrue(self.send(self.lead, "p2", f"batch {n}", limits=cfg)["ok"])
         self.assertTrue(self.send(self.lead, "builders", "end", limits=cfg)["ok"])
 
     def test_the_lead_tool_cap_defaults_to_eight_sends(self):
         for n in range(8):
-            self.assertTrue(self.send(self.lead, f"p{n % 3 + 1}", f"note {n}")["ok"])
-        self.assertEqual(self.send(self.lead, "p1", "ninth")["refused"], "lead_tool_messages")
+            self.assertTrue(self.tool_send(self.lead, f"p{n % 3 + 1}", f"note {n}")["ok"])
+        self.assertEqual(self.tool_send(self.lead, "p1", "ninth")["refused"], "lead_tool_messages")
         # Builders keep their own per-attempt limit.
-        self.assertTrue(self.send(self.p1, "lead", "still mine")["ok"])
+        self.assertTrue(self.tool_send(self.p1, "lead", "still mine")["ok"])
 
 
 if __name__ == "__main__":
