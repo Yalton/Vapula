@@ -230,6 +230,68 @@ class RecoveryTests(TeamCase):
         self.assertEqual(self.store.attempt(attempt_id)["status"], "interrupted")
         self.assertIn("final-review-failed: interrupted by a restart", self.store.checkpoints(self.job))
 
+    def test_a_fleet_worker_kept_across_a_restart_keeps_its_team_token(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        builder = self.live("builder", "p1")
+        token_hash = builder["team_token_hash"]
+        self.assertRegex(token_hash, r"^[0-9a-f]{64}$")
+        self.restart()
+        self.assertEqual(self.store.attempt(builder["id"])["team_token_hash"], token_hash)
+        self.assertEqual(self.store.attempt_for_team_token(token_hash)["id"], builder["id"])
+
+    def test_workers_finished_by_a_restart_lose_their_team_tokens(self):
+        self.tick()
+        lead = self.live("lead")
+        self.store.update_attempt(lead["id"], endpoint="", conversation="")  # interrupted before launch
+        self.restart()
+        self.assertEqual(self.store.attempt(lead["id"])["team_token_hash"], "")
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        builder = self.live("builder", "p1")
+        self.store.update_attempt(builder["id"], runtime="opencode")  # its session died with the process
+        with patch.object(engine.Engine, "_stop_attempt"):
+            self.restart()
+        self.assertEqual(self.store.attempt(builder["id"])["status"], "interrupted")
+        self.assertEqual(self.store.attempt(builder["id"])["team_token_hash"], "")
+
+    def test_a_worker_recovery_ends_loses_its_token_even_if_its_stop_fails(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        builder = self.live("builder", "p1")
+        self.store.update_attempt(builder["id"], runtime="opencode")
+        with patch.object(engine.Engine, "_stop_attempt", side_effect=RuntimeError("docker down")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.restart()
+        live = self.store.attempt(builder["id"])
+        self.assertIsNone(live["finished_at"])  # the live attempt still owns its checkout
+        self.assertEqual(live["team_token_hash"], "")
+
+    def test_a_settled_opencode_turn_kept_by_recovery_holds_no_token(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        builder = self.live("builder", "p1")
+        self.store.update_attempt(builder["id"], runtime="opencode")
+        self.store.settle_opencode_attempt(builder["id"], self.job, {"id": "turn-end", "type": "message"},
+                                           "FINISHED", piece_id="p1", role="builder")
+        self.assertEqual(self.store.attempt(builder["id"])["team_token_hash"], "")
+        # A row settled before settling revoked tokens is cleared by the restart.
+        self.store.set_team_token(builder["id"], "b" * 64)
+        self.restart()
+        settled = self.store.attempt(builder["id"])
+        self.assertIsNone(settled["finished_at"])  # its role handler still finishes it
+        self.assertEqual(settled["team_token_hash"], "")
+
+    def test_a_restart_clears_tokens_left_on_finished_attempts(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        lead = self.store.attempts(self.job)[0]
+        # A crash between finishing an attempt and clearing its token, or a row from before revocation.
+        self.store.set_team_token(lead["id"], "a" * 64)
+        self.restart()
+        self.assertEqual(self.store.attempt(lead["id"])["team_token_hash"], "")
+        self.assertNotEqual(self.live("builder", "p1")["team_token_hash"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,7 @@ from pathlib import Path
 from fleet import isolation, launch, project, recovery, settings as fleet_settings, usage
 from messenger import engine as base
 from messenger import lead, pieces, plan, review, team as team_rules, team_prompts
-from messenger.store import FINAL, Store, now
+from messenger.store import FINAL, Store, hash_team_token, now
 
 SAY_TYPE = "fleet.say"
 BUILDER_GONE = "its builder left the team; waiting for the lead"
@@ -70,8 +70,10 @@ class TeamRunner:
 
     def recover(self):
         """After a restart: unlaunched or OpenCode workers are finished (their pieces restart);
-        an unfinished lead run is run again. Fleet workers keep running and are watched again."""
+        an unfinished lead run is run again. Fleet workers keep running and are watched again,
+        so their team tokens keep working; every finished attempt's token is revoked."""
         self._retry_stopping()
+        self.store.revoke_finished_team_tokens()
         self.store.reconcile_team_outcomes()
         self._reconcile_mirrors(force=True)
         for job in self.store.open_team():
@@ -80,7 +82,8 @@ class TeamRunner:
                 if launched and attempt["runtime"] != "opencode":
                     continue
                 if attempt["runtime"] == "opencode" and attempt["status"] in {"FINISHED", "ERROR"}:
-                    continue  # a settled turn still needs its normal role handler
+                    continue  # a settled turn still needs its normal role handler; settling revoked its token
+                self.store.set_team_token(attempt["id"], "")  # it is being ended, even if its stop fails
                 if attempt["container"]:
                     try:
                         self.e._stop_attempt(attempt)
@@ -392,7 +395,7 @@ class TeamRunner:
                        "do not repeat completed pieces or reviews.")
         else:
             handoff = ""
-        attempt_id = name = None
+        attempt_id = name = team_token = None
         self.prepared, self.dropped = {}, {}
         try:
             resolved = resolved or self.e.cfg.engine_for(agent, provider)
@@ -402,6 +405,9 @@ class TeamRunner:
                                                 runtime="opencode" if use_opencode else "openhands", model=model,
                                                 piece_id=piece_id, role=role, agent=agent,
                                                 continuation_of=quota_prior["id"] if quota_prior else 0)
+            # The worker's bearer token for /team-mcp: only its hash is stored; finishing the attempt clears it.
+            team_token = secrets.token_urlsafe(32)
+            self.store.set_team_token(attempt_id, hash_team_token(team_token))
             name = isolation.new_direct_name()
             self.store.update_attempt(attempt_id, container=name)  # before Docker can run it
             if quota_prior is not None:
@@ -436,8 +442,10 @@ class TeamRunner:
             # Team workers are one turn each: never resumed, so no Claude session is kept.
             worker = self.e.spawn(attempt_id, workdir, name, prompt, provider, resolved, settings,
                                   use_opencode=use_opencode, resumable=False, read_only=read_only,
-                                  writable=writable)
+                                  writable=writable, team_token=team_token)
         except Exception as exc:  # noqa: BLE001 - the caller decides what a failed start means
+            if team_token and team_token in str(exc):  # the reason is stored and shown
+                exc = RuntimeError(str(exc).replace(team_token, "[redacted]"))
             if name is None:  # no container was named, so there is nothing to stop
                 if attempt_id is not None:
                     self.store.update_attempt(attempt_id, status="launch-failed", detail=self.e._clean(exc),
@@ -1079,6 +1087,7 @@ class TeamRunner:
     def _stop_live(self, job, which, why):
         for attempt in self.store.live_attempts(job["id"]):
             if which(attempt):
+                self.store.set_team_token(attempt["id"], "")  # before the stop, which may fail
                 if attempt["container"]:  # an attempt that never named a container has nothing to stop
                     self.e._stop_attempt(attempt)
                 self.store.update_attempt(attempt["id"], status="cancelled", detail=why[:1000], finished_at=now())

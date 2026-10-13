@@ -126,10 +126,12 @@ def ensure_state_dir(path: Path) -> Path:
 
 def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str, *,
                 state: Path | None = None, resume: bool = False, read_only: bool = False,
-                writable: tuple[str, ...] = (), model: str | None = None) -> tuple[list[str], dict[str, str]]:
+                writable: tuple[str, ...] = (), model: str | None = None,
+                team_token: str | None = None) -> tuple[list[str], dict[str, str]]:
     """The docker argv and the environment values it forwards (`isolation.env_args`).
 
     *model* is the agent's model from the settings; MODEL (the env default) otherwise.
+    *team_token* is a team worker's /team-mcp token, accepted and not yet used.
     """
     command = RESUME_COMMAND if resume else COMMAND
     if read_only:
@@ -158,7 +160,8 @@ def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str
 
 def start(workspace: str | Path, prompt: str, *, name: str, token: str,
           state: Path | None = None, resume: str | None = None, read_only: bool = False,
-          writable: tuple[str, ...] = (), model: str | None = None) -> isolation.Worker:
+          writable: tuple[str, ...] = (), model: str | None = None,
+          team_token: str | None = None) -> isolation.Worker:
     """Start Claude Code on *prompt*; return once its container is running.
 
     *state* keeps Claude Code's session files in a controller-owned directory,
@@ -172,7 +175,8 @@ def start(workspace: str | Path, prompt: str, *, name: str, token: str,
     session = resume or str(uuid.uuid4())
     try:
         args, values = launch_args(name, checkout, prompt, token, session, state=state, resume=bool(resume),
-                                   read_only=read_only, writable=writable, model=model)
+                                   read_only=read_only, writable=writable, model=model,
+                                   team_token=team_token)
         isolation._run(args, env=values, timeout=60)
     except subprocess.CalledProcessError as exc:
         # Keep docker's reply short; the grant is in the environment, not the argv.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import subprocess
 import unittest
@@ -79,6 +80,42 @@ class LaunchTests(unittest.TestCase):
                 launch.start("/w", "p", "codex", settings=settings, name="fleet-direct-0123456789abcdef")
         revoke.assert_called_once_with("fleet-direct-0123456789abcdef")
         self.assertNotIn("secret-tok", str(caught.exception))
+
+    def test_a_team_token_reaches_every_runtime_and_other_launches_get_none(self):
+        local = isolation.Worker("fleet-direct-0123456789abcdef", "http://e", "k", "c", isolation.OPENCODE)
+        settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
+        with patch("fleet.opencode_worker.start", return_value=local) as opencode, \
+             patch("fleet.claude_worker.start", return_value=local) as claude, \
+             patch("fleet.broker_client.register", return_value="tok"):
+            for tier in ("local", "codex", "claude"):
+                launch.start("/w", "p", tier, settings=settings, name=local.container, team_token="team-secret")
+            launch.start("/w", "p", "claude", settings=settings, name=local.container)
+        self.assertEqual([c.kwargs["team_token"] for c in opencode.call_args_list], ["team-secret"] * 2)
+        self.assertEqual(claude.call_args_list[0].kwargs["team_token"], "team-secret")
+        self.assertNotIn("team_token", claude.call_args_list[1].kwargs)
+
+    def test_a_failed_start_redacts_the_team_token(self):
+        settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
+        for tier in ("local", "codex"):
+            with self.subTest(tier=tier), \
+                 patch("fleet.broker_client.register", return_value="grant-tok"), \
+                 patch("fleet.broker_client.revoke"), \
+                 patch("fleet.opencode_worker.start", side_effect=RuntimeError("argv team-secret grant-tok")):
+                with self.assertRaises(RuntimeError) as caught:
+                    launch.start("/w", "p", tier, settings=settings, name="fleet-direct-0123456789abcdef",
+                                 team_token="team-secret")
+            self.assertNotIn("team-secret", str(caught.exception))
+            if tier == "codex":  # a local worker has no grant to leak
+                self.assertNotIn("grant-tok", str(caught.exception))
+
+    def test_the_config_builders_accept_a_team_token(self):
+        from fleet import claude_worker, opencode_worker
+        with_token = opencode_worker.config("codex", "tok", team_token="team-secret")
+        self.assertEqual(with_token, opencode_worker.config("codex", "tok"))
+        self.assertNotIn("team-secret", with_token[0])
+        args, env = claude_worker.launch_args("fleet-direct-0123456789abcdef", Path("/w"), "p", "tok", "s",
+                                              team_token="team-secret")
+        self.assertNotIn("team-secret", " ".join(args) + json.dumps(env))
 
     def test_stop_and_revoke_revokes_even_when_stop_fails(self):
         with patch("fleet.isolation.stop_worker", side_effect=RuntimeError("stuck")), \

@@ -74,7 +74,7 @@ def read_only_permission(writable: tuple[str, ...] = (), *, local: bool = False)
 
 def config(provider: str = "local", token: str | None = None, *, read_only: bool = False,
            writable: tuple[str, ...] = (), model: str | None = None,
-           base_url: str | None = None) -> tuple[str, dict]:
+           base_url: str | None = None, team_token: str | None = None) -> tuple[str, dict]:
     """OPENCODE_CONFIG_CONTENT and the prompt's model for one tier.
 
     Every agent gets headless_permission(), so nothing waits on an answer;
@@ -85,7 +85,8 @@ def config(provider: str = "local", token: str | None = None, *, read_only: bool
     title model is pinned to the same model, which the broker allows.
 
     *model* and *base_url* (local only) come from the agent's settings; the
-    env defaults serve when they are not given.
+    env defaults serve when they are not given. *team_token* is a team
+    worker's /team-mcp token, accepted and not yet used.
     """
     if provider == "codex":
         if not token:
@@ -126,11 +127,12 @@ def prompt_model(provider: str = "local", model: str | None = None) -> dict:
 
 def start(workspace: str | Path, prompt: str, *, name: str, provider: str = "local",
           token: str | None = None, read_only: bool = False, writable: tuple[str, ...] = (),
-          model: str | None = None, base_url: str | None = None) -> isolation.Worker:
+          model: str | None = None, base_url: str | None = None,
+          team_token: str | None = None) -> isolation.Worker:
     """Start the worker and submit *prompt*; return once OpenCode has accepted it."""
     return asyncio.run(_start(workspace, prompt, name,
                               *config(provider, token, read_only=read_only, writable=writable,
-                                      model=model, base_url=base_url)))
+                                      model=model, base_url=base_url, team_token=team_token)))
 
 
 async def _start(workspace, prompt, name, content, model):
