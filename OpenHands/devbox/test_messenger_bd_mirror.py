@@ -23,6 +23,8 @@ previous = [json.loads(line) for line in open(log)] if os.path.exists(log) else 
 open(log, "a").write(json.dumps(sys.argv[1:]) + "\\n")
 if "--fail" in open(os.environ["FAKE_BD_MODE"]).read():
     sys.stderr.write("boom"); sys.exit(1)
+if "create" in sys.argv and "CREATE_LANDS_THEN_FAILS" in open(os.environ["FAKE_BD_MODE"]).read():
+    sys.stderr.write("timed out after landing"); sys.exit(1)  # the log line above already recorded it
 n = sum(1 for _ in open(log))
 if "where" in sys.argv:
     print(json.dumps({"path": os.path.join(sys.argv[sys.argv.index("-C") + 1], ".beads")}))
@@ -163,3 +165,58 @@ class MirrorTests(unittest.TestCase):
         self.m.ensure()
         self.m.depend("msg-3", ["msg-3", "msg-1"])
         self.assertEqual([c[2:] for c in self.calls() if "dep" in c], [["dep", "add", "msg-3", "msg-1"]])
+
+    def lists(self):
+        return sum(1 for c in self.calls() if "list" in c)
+
+    def test_a_batch_of_creates_lists_the_workspace_once(self):
+        # On devhost one bd list takes 2-5 s, so a batch must not list once per create (vap-7wp9).
+        self.m.ensure()
+        parent = self.m.create_parent("Team job", "d-1")
+        epic = self.m.create_epic("Epic", "d", parent, "d-1", "e1")
+        pieces = [self.m.create_piece(f"p{i}", "d", epic, [], external_ref=f"messenger-d-1-p{i}") for i in range(3)]
+        self.assertEqual(self.lists(), 1)
+        self.assertEqual(len(set(pieces + [parent, epic])), 5)
+        # Beads created in this batch are found again by ref, without another list or create.
+        creates = sum(1 for c in self.calls() if "create" in c)
+        self.assertEqual(self.m.create_piece("p0", "d", epic, [], external_ref="messenger-d-1-p0"), pieces[0])
+        self.assertEqual(self.m.create_epic("Epic", "d", parent, "d-1", "e1"), epic)
+        self.assertEqual(self.m.create_parent("Team job", "d-1"), parent)
+        self.assertEqual((self.lists(), sum(1 for c in self.calls() if "create" in c)), (1, creates))
+
+    def test_a_fresh_process_finds_pieces_by_ref(self):
+        self.m.ensure()
+        bead = self.m.create_piece("p", "d", "msg-0", [], external_ref="messenger-d-1-p1")
+        restarted = BeadsMirror(self.m.db_dir, self.m.bd_bin)
+        self.assertEqual(restarted.create_piece("p", "d", "msg-0", [], external_ref="messenger-d-1-p1"), bead)
+        self.assertEqual(sum(1 for c in self.calls() if "create" in c), 1)
+
+    def test_a_create_that_fails_after_landing_is_not_created_twice(self):
+        self.m.ensure()
+        self.m.create_piece("a", "d", "msg-0", [], external_ref="messenger-d-1-a")  # loads the cache
+        self.mode.write_text("CREATE_LANDS_THEN_FAILS")
+        with self.assertRaises(RuntimeError):
+            self.m.create_piece("b", "d", "msg-0", [], external_ref="messenger-d-1-b")
+        self.mode.write_text("")
+        landed = self.m.create_piece("b", "d", "msg-0", [], external_ref="messenger-d-1-b")
+        creates = [c for c in self.calls() if "create" in c and "messenger-d-1-b" in c]
+        self.assertEqual(len(creates), 1)
+        self.assertTrue(landed)
+
+    def test_ensure_starts_a_new_batch(self):
+        self.m.ensure()
+        self.m.create_parent("x", "d-1")
+        other = BeadsMirror(self.m.db_dir, self.m.bd_bin)
+        theirs = other.create_parent("y", "d-2")  # another writer, unseen by self.m's cache
+        self.m.ensure()
+        self.assertEqual(self.m.create_parent("y", "d-2"), theirs)
+
+    def test_the_cache_expires_so_outside_writes_are_seen(self):
+        now = [0.0]
+        m = BeadsMirror(self.m.db_dir, self.m.bd_bin, clock=lambda: now[0])
+        m.ensure()
+        m.create_parent("x", "d-1")
+        theirs = BeadsMirror(self.m.db_dir, self.m.bd_bin).create_parent("y", "d-2")
+        now[0] += m.cache_ttl + 1
+        self.assertEqual(m.create_parent("y", "d-2"), theirs)
+        self.assertEqual(sum(1 for c in self.calls() if "create" in c and "messenger-d-2" in c), 1)

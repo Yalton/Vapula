@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from pathlib import Path
 
 
@@ -14,9 +15,17 @@ class BeadsMirror:
     # truly stuck. Writes get the most room, because a killed create has often already landed, and a retry
     # then creates a duplicate bead (create_child has no external ref to find the first one by).
     # A first-time bd init builds the store, so it gets init_timeout; a repeat init on an existing store is a read.
-    def __init__(self, db_dir, bd_bin="bd", timeout=30, write_timeout=60, init_timeout=60):
+    #
+    # Finding a bead by external ref needs a full list (bd 1.2 has no list --external-ref), so the issues are
+    # cached for a batch of creates (vap-7wp9). A cached miss is trusted, so the cache must hold every bead with
+    # a ref: this mirror adds each bead it creates, drops the cache when a create fails (it may have landed
+    # anyway), and ensure() and cache_ttl bound how long a write from another process can go unseen.
+    def __init__(self, db_dir, bd_bin="bd", timeout=30, write_timeout=60, init_timeout=60, cache_ttl=60,
+                 clock=time.monotonic):
         self.db_dir, self.bd_bin = Path(db_dir), bd_bin
         self.timeout, self.write_timeout, self.init_timeout = timeout, write_timeout, init_timeout
+        self.cache_ttl, self.clock = cache_ttl, clock
+        self._cache, self._cached_at = None, 0.0
 
     def _write(self, *args):
         """Run a bd command that changes the workspace: create, dep add, close."""
@@ -40,6 +49,7 @@ class BeadsMirror:
         return data["id"]
 
     def ensure(self):
+        self._cache = None  # A new batch starts from what the workspace holds now.
         self.db_dir.mkdir(parents=True, exist_ok=True)
         # bd discovers workspaces through Git. An ancestor can have a different
         # workspace, so establish a boundary at the Messenger-owned directory.
@@ -60,15 +70,27 @@ class BeadsMirror:
         # recording the plan. Follow-up series reuse the same parent.
         # bd 1.2 does not support list --external-ref. Fetch all, then require
         # an exact match so similarly named threads never share an epic.
-        matches = self._issues()
-        for issue in matches:
+        for issue in self._issues():
             if issue.get("external_ref") == ref and issue.get("issue_type") == "epic":
                 return issue["id"]
-        return self._created(self._write("create", title[:120], "-t", "epic", "--external-ref",
-                                       ref, "--json"))
+        return self._create_with_ref(ref, "epic", title[:120], "-t", "epic")
 
     def _issues(self):
-        return json.loads(self._run("list", "--all", "--limit", "0", "--json") or "[]")
+        if self._cache is None or self.clock() - self._cached_at >= self.cache_ttl:
+            self._cache, self._cached_at = None, self.clock()
+            self._cache = json.loads(self._run("list", "--all", "--limit", "0", "--json") or "[]")
+        return self._cache
+
+    def _create_with_ref(self, ref, issue_type, *args):
+        """bd create with an external ref, recorded in the cache so the batch finds it without a list."""
+        try:
+            new = self._created(self._write("create", *args, "--external-ref", ref, "--json"))
+        except Exception:
+            self._cache = None  # The create may have landed; only a fresh list can tell.
+            raise
+        if self._cache is not None:
+            self._cache.append({"id": new, "external_ref": ref, "issue_type": issue_type})
+        return new
 
     def _by_ref(self, ref):
         return next((issue["id"] for issue in self._issues() if issue.get("external_ref") == ref), None)
@@ -76,8 +98,8 @@ class BeadsMirror:
     def create_epic(self, title, description, parent_id, thread_id, epic_id):
         ref = f"messenger-{thread_id}-{epic_id}"
         found = self._by_ref(ref)
-        return found or self._created(self._write("create", title[:120], "-t", "epic", "-d", description,
-                                          "--parent", parent_id, "--external-ref", ref, "--json"))
+        return found or self._create_with_ref(ref, "epic", title[:120], "-t", "epic", "-d", description,
+                                              "--parent", parent_id)
 
     def create_child(self, title, description, parent_id, after_id):
         new = self._created(self._write("create", title[:120], "-d", description, "--parent", parent_id,
@@ -91,8 +113,8 @@ class BeadsMirror:
         bead = self._by_ref(external_ref) if external_ref else None
         if bead is None:
             if external_ref:
-                bead = self._created(self._write("create", title[:120], "-d", description, "--parent", parent_id,
-                                               "--external-ref", external_ref, "--json"))
+                bead = self._create_with_ref(external_ref, "task", title[:120], "-d", description,
+                                             "--parent", parent_id)
             else:
                 bead = self.create_child(title, description, parent_id, None)
         self.depend(bead, depends_on_ids)
