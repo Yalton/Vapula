@@ -1,8 +1,9 @@
 """The messenger's own state: direct threads, attempts, messages, cached events.
 
 Kept out of Beads on purpose: Beads is embedded Dolt, and a second writer
-contends with the scanner. Every method opens its own short connection, so
-the engine, poller, and HTTP threads never share one.
+contends with the scanner. Every method checks a connection out of the
+Store's pool for its own use and returns it, so the engine, poller, and HTTP
+threads never use one at the same time.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import weakref
 from collections import Counter
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -254,16 +256,79 @@ class _Connection(sqlite3.Connection):
     before it. Store._bump marks the change: every thread write bumps the
     version, and writes that touch no thread (callbacks, attempts) wake nobody."""
 
-    on_write = None
+    on_write = None  # a WeakMethod: a pooled connection must not keep its Store alive
     bumped = False
+    pool = None  # the _Pool close() hands this connection back to, if any
 
     def __exit__(self, *exc):
         try:
             return super().__exit__(*exc)
         finally:
-            if self.bumped and self.on_write is not None:
-                self.on_write()
+            wrote = self.on_write() if self.bumped and self.on_write is not None else None
+            if wrote is not None:
+                wrote()
             self.bumped = False
+
+    def close(self):
+        """Back to the pool when it has room, else really closed. Callers keep
+        writing `with closing(store._connect()) as db, db:` as before."""
+        if self.pool is None or not self.pool.give_back(self):
+            super().close()
+
+
+class _Pool:
+    """Idle connections a Store reuses, so the WAL file stays open between calls.
+
+    Before this, each call opened a connection and closed it; the last close of
+    a WAL database checkpoints and deletes the -wal and -shm files, so every
+    call recreated, wrote, fsynced and deleted them again (~20 MB/min of
+    mostly-cancelled writes on devhost). Now a connection goes back to the pool
+    and the WAL persists for the Store's life.
+
+    A connection is checked out by one thread at a time and handed back only
+    after its `with db:` commit or rollback, so no two threads ever share a
+    transaction, and a call nested inside another's transaction on the same
+    thread gets a different connection, exactly as when each call opened its
+    own. check_same_thread=False is needed only because the thread that hands
+    a connection back is not always the one that takes it next; the pool lock
+    guards the idle list, not the connection. One locked shared connection
+    would have serialised every reader behind every writer's BEGIN IMMEDIATE
+    and broken nested calls; a threading.local connection would still open and
+    close one per ThreadingHTTPServer request thread.
+    """
+
+    KEEP = 8  # idle connections kept; more than that are closed on return
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.idle = []
+        self.closed = False
+
+    def take(self):
+        with self.lock:
+            return self.idle.pop() if self.idle else None
+
+    def give_back(self, db):
+        """Whether *db* went back to the idle list. A transaction the caller
+        left open is rolled back first, as closing the connection would have."""
+        try:
+            if db.in_transaction:
+                db.rollback()
+        except sqlite3.Error:
+            return False
+        db.bumped = False
+        with self.lock:
+            if self.closed or len(self.idle) >= self.KEEP:
+                return False
+            self.idle.append(db)
+            return True
+
+    def close(self):
+        with self.lock:
+            self.closed, idle, self.idle = True, self.idle, []
+        for db in idle:
+            db.pool = None
+            db.close()
 
 
 def now() -> str:
@@ -278,6 +343,9 @@ class Store:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.writes, self.written = 0, threading.Condition()  # Store.wait sleeps on these
+        self._pool = _Pool()
+        # Close the idle connections when the Store is dropped without close() (tests make many).
+        self._closer = weakref.finalize(self, self._pool.close)
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path.parent.chmod(0o700)
         if not self.path.exists():
@@ -327,11 +395,26 @@ class Store:
         return "/".join(parts[-4:-2])
 
     def _connect(self):
-        db = sqlite3.connect(self.path, timeout=30, factory=_Connection)
-        db.on_write = self._wrote
+        """A connection for this caller alone until it closes it: an idle one from
+        the pool, else a new one. Closing hands it back (see _Pool)."""
+        db = self._pool.take()
+        if db is not None:
+            return db
+        db = sqlite3.connect(self.path, timeout=30, factory=_Connection, check_same_thread=False)
+        db.on_write = weakref.WeakMethod(self._wrote)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA journal_mode=WAL")
+        # NORMAL in WAL mode: a commit survives the messenger crashing or being
+        # killed, and the database never corrupts; only the last transactions
+        # before a power loss or kernel crash may be lost. FULL would fsync the
+        # WAL on every commit, on a disk where each sync costs ~30-50 ms.
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.pool = self._pool
         return db
+
+    def close(self):
+        """Close the idle connections; one still checked out closes when handed back."""
+        self._closer()
 
     def _wrote(self):
         with self.written:
