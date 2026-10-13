@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -932,6 +933,45 @@ class WorkerServerTests(unittest.TestCase):
                 break
             time.sleep(0.05)
         self.assertEqual(status, 200)
+
+    def late_request(self, address, head, *late):
+        """Send *head*, then each of *late* after a pause, so it reaches a
+        server that has answered and closed its side, and read the reply.
+        Before vap-yr12 the close reset the connection: the next send broke
+        the pipe and the reply was lost."""
+        sock = socket.create_connection(address, timeout=5)
+        self.addCleanup(sock.close)
+        sock.sendall(head)
+        for data in late:
+            time.sleep(0.3)
+            sock.sendall(data)
+        reply = b""
+        while chunk := sock.recv(4096):
+            reply += chunk
+        return reply
+
+    def test_a_refused_client_still_sending_reads_its_503(self):
+        gate, entered = threading.Event(), threading.Event()
+        httpd = server.worker_server("127.0.0.1", 0, {"/team-mcp": lambda *_: (
+            entered.set(), gate.wait(5), (200, {}, b""))[-1]}, connections=1)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(gate.set)
+        threading.Thread(target=self.request, args=(httpd.server_address, "POST", "/team-mcp", b"{}"),
+                         daemon=True).start()
+        self.assertTrue(entered.wait(5))
+        reply = self.late_request(httpd.server_address, b"POST /team-mcp HTTP/1.1\r\nContent-Length: 2\r\n\r\n",
+                                  b"{}", b"\r\n")
+        self.assertTrue(reply.startswith(b"HTTP/1.1 503 "), reply)
+
+    def test_a_chunked_client_still_sending_reads_its_411(self):
+        # vap-8clb: the handler answers and closes while the client may still
+        # be sending the body it never reads.
+        address = self.serve({"/team-mcp": lambda *_: (200, {}, b"")})
+        reply = self.late_request(address, b"POST /team-mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                  b"2\r\n{}\r\n0\r\n\r\n", b"\r\n", b"\r\n")
+        self.assertTrue(reply.startswith(b"HTTP/1.0 411 ") or reply.startswith(b"HTTP/1.1 411 "), reply)
 
     def test_a_failing_route_answers_500_without_details(self):
         def broken(*_):

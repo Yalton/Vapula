@@ -39,6 +39,8 @@ MAX_BODY = 65536
 KEEPALIVE_SECONDS = 5
 WORKER_TIMEOUT = 30  # seconds an idle worker connection is kept
 WORKER_CONNECTIONS = 32  # worker connections served at once; more are answered 503
+WORKER_LINGER = 2  # seconds a closing worker connection's unread input is drained
+WORKER_REFUSALS = 16  # 503 refusals draining at once; more are closed outright
 JOB_LIMIT_RETRY_SECONDS = 60  # a job takes minutes; sooner would only be refused again
 JOB_LIST_LIMIT = 100
 LIVE_STATES = {"starting", "planning", "running"}
@@ -1284,31 +1286,68 @@ def worker_server(host, port, routes, connections=WORKER_CONNECTIONS):
         def log_message(self, fmt, *args):
             pass  # requests carry worker tokens; keep them out of the journal
 
+    def linger_close(request):
+        """Close without resetting the reply away.
+
+        The client may still be sending (a request after a refusal, or a body
+        the handler never read), and bytes that arrive after close() make the
+        kernel reset the connection, which the client sees as a broken pipe
+        instead of the answer. So the write side is shut, and what the client
+        still sends is read and dropped until it hangs up, for at most
+        WORKER_LINGER seconds."""
+        try:
+            request.shutdown(socket.SHUT_WR)
+            request.settimeout(WORKER_LINGER)
+            deadline = time.monotonic() + WORKER_LINGER
+            drained = 0
+            while drained < 65536 and time.monotonic() < deadline:
+                chunk = request.recv(4096)
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError:
+            pass
+        finally:
+            request.close()
+
+    def refuse(request):
+        payload = json.dumps({"error": "too many connections"}).encode()
+        try:
+            request.settimeout(1)
+            request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                            b"Connection: close\r\nContent-Length: %d\r\n\r\n%s" % (len(payload), payload))
+        except OSError:
+            pass
+        linger_close(request)
+
     class Server(ThreadingHTTPServer):
         slots = threading.BoundedSemaphore(connections)
+        # Refusals linger in their own threads, so the accept loop never
+        # waits on a slow client; past this many at once, close outright.
+        refusals = threading.BoundedSemaphore(WORKER_REFUSALS)
 
         def process_request(self, request, client_address):
             if not self.slots.acquire(blocking=False):
-                payload = json.dumps({"error": "too many connections"}).encode()
-                try:
-                    # Take what has already arrived, without waiting: unread
-                    # bytes would make close() reset the reply away.
-                    request.setblocking(False)
+                if not self.refusals.acquire(blocking=False):
+                    request.close()
+                    return None
+
+                def run():
                     try:
-                        request.recv(65536)
-                    except BlockingIOError:
-                        pass
-                    request.settimeout(1)  # never stall the accept loop on a slow client
-                    request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
-                                    b"Connection: close\r\nContent-Length: %d\r\n\r\n%s" % (len(payload), payload))
-                except OSError:
-                    pass
-                return self.shutdown_request(request)
+                        refuse(request)
+                    finally:
+                        self.refusals.release()
+
+                threading.Thread(target=run, daemon=True).start()
+                return None
             try:
                 super().process_request(request, client_address)
             except BaseException:
                 self.slots.release()
                 raise
+
+        def shutdown_request(self, request):
+            linger_close(request)
 
         def process_request_thread(self, request, client_address):
             try:
