@@ -13,6 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from fleet import isolation, recovery
+from test_core_dumps import ELF_CORE
 
 
 def _worker_image_present():
@@ -133,6 +134,32 @@ class RecoveryTests(unittest.TestCase):
         worker, start, remote = self._worker()
         self.assertIsNone(self._import(worker, start, remote))
         self.assertTrue((Path(self.tempdir.name) / "trusted" / ".git").is_dir())
+
+    def test_a_core_dump_the_worker_left_is_not_imported(self):
+        worker, start, remote = self._worker()
+        (worker / "work.txt").write_text("candidate\n")
+        (worker / "core").write_bytes(ELF_CORE)
+        (worker / "core.4242").write_bytes(b"not even ELF")
+        candidate = self._import(worker, start, remote)
+        self.assertTrue(candidate.changed)
+        staged = recovery._git(candidate.workspace, "diff", "--cached", "--name-only", start).stdout.split()
+        self.assertEqual(staged, ["work.txt"])
+        self.assertFalse((candidate.workspace / "core").exists())
+
+    def test_a_core_dump_alone_is_no_candidate(self):
+        worker, start, remote = self._worker()
+        (worker / "core").write_bytes(ELF_CORE)
+        self.assertIsNone(self._import(worker, start, remote))
+
+    def test_a_tracked_source_file_named_core_keeps_its_change(self):
+        (self.repo / "core").write_text("source\n")
+        self._git("add", "core")
+        self._git("commit", "-m", "a module named core")
+        worker, start, remote = self._worker()
+        (worker / "core").write_text("edited source\n")
+        candidate = self._import(worker, start, remote)
+        self.assertEqual((candidate.workspace / "core").read_text(), "edited source\n")
+        self.assertIn("core", recovery._git(candidate.workspace, "diff", "--cached", "--name-only").stdout.split())
 
     def test_missing_worker_workspace_is_not_a_candidate(self):
         self.assertIsNone(recovery.import_candidate(

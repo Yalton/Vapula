@@ -19,7 +19,7 @@ import tempfile
 from urllib.parse import urlsplit
 from pathlib import Path
 
-from fleet import isolation
+from fleet import core_dumps, isolation
 
 
 @dataclass(frozen=True)
@@ -192,7 +192,8 @@ def import_candidate(worker_workdir: str | Path, workdir: str | Path, clean_url:
     the controller read or write outside its checkout.  A link pointing
     outside the checkout is dropped when Git ignores it (a local virtualenv)
     and otherwise refused, so it can never be published.  Special files are
-    refused.
+    refused.  A core dump a crashing worker process left is dropped
+    (fleet.core_dumps), so a candidate holding nothing else is no candidate.
     """
     source = Path(worker_workdir)
     if not source.is_dir():
@@ -247,7 +248,10 @@ def import_candidate(worker_workdir: str | Path, workdir: str | Path, clean_url:
             target.symlink_to(links[relative])
         else:
             shutil.copy2(source / relative, target, follow_symlinks=False)
-    return inspect_trusted(trusted)
+    candidate = inspect_trusted(trusted)
+    if candidate and core_dumps.drop(trusted):
+        return inspect_trusted(trusted)
+    return candidate
 
 
 def prepare(workdir: str | Path, clean_url: str, branch: str, *, token: str,
