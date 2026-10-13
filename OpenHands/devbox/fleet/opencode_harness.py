@@ -398,6 +398,8 @@ class OpenCodeHarness:
         self.session_id: str | None = None
         self._submit_lock = asyncio.Lock()
         self._turn: _TurnState | None = None
+        # Set once this harness has asked OpenCode to abort; cleared by an instance dispose.
+        self._aborted = False
 
     async def resume_session(self, persisted_id: str) -> bool:
         if await self.client.session_exists(persisted_id):
@@ -435,6 +437,15 @@ class OpenCodeHarness:
             raise RuntimeError("create or resume an OpenCode session before prompting")
         if self._turn is not None:
             raise RuntimeError("an OpenCode prompt is already running")
+        if self._aborted:
+            # OpenCode 1.18 (anomalyco/opencode#30144): an abort that lands before
+            # the model streams its first part leaves the server instance aborted,
+            # so every later prompt, in any session, ends at once with
+            # MessageAbortedError. Disposing the instance clears it; the session
+            # is stored and survives. Done before this turn subscribes, because a
+            # dispose silences open event streams.
+            await self.client.dispose_instance()
+            self._aborted = False
         turn = _TurnState(self.session_id)
         self._turn = turn
         duration = min(prompt.max_duration_seconds or self.max_duration_seconds, self.max_duration_seconds)
@@ -515,6 +526,7 @@ class OpenCodeHarness:
 
     async def _abort_locked(self, turn: _TurnState) -> None:
         """Call while holding the submission lock; result belongs only to this turn."""
+        self._aborted = True
         try:
             await self.client.abort(turn.session_id)
         except BaseException as exc:

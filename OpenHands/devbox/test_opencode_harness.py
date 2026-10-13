@@ -82,8 +82,11 @@ class FakeClient:
         self.abort_gates = []
         self.abort_started = []
         self.abort_errors = {}
+        self.dispose_error = None
+        self.order = []
 
     async def events(self, **_kwargs):
+        self.order.append("subscribe")
         await self.open_gate.wait()
         yield {"type": "server.connected", "properties": {}}
         while True:
@@ -101,6 +104,12 @@ class FakeClient:
 
     async def reject_permission(self, request_id, message):
         self.calls.append(("reject", request_id, message))
+
+    async def dispose_instance(self):
+        self.calls.append("dispose")
+        self.order.append("dispose")
+        if self.dispose_error is not None:
+            raise self.dispose_error
 
     async def abort(self, _session):
         self.calls.append("abort")
@@ -276,6 +285,59 @@ class HarnessTimingTests(unittest.IsolatedAsyncioTestCase):
             await new_stop
         with self.assertRaises(RuntimeError):
             await asyncio.wait_for(new, 2)
+
+    async def _stopped_turn(self):
+        """Run one turn that is stopped after OpenCode received its prompt."""
+        self.client.open_gate.set()
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "prompt"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        self.assertTrue(await self.harness.stop_execution(2))
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        self.assertTrue((await asyncio.wait_for(running, 2)).cancelled)
+        self.client.posted.clear()
+
+    async def _finish_next(self):
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m2", "steer"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-2", "role": "assistant", "parentID": self.client.user_id}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        return await asyncio.wait_for(running, 2)
+
+    async def test_prompt_after_an_abort_disposes_the_instance_before_subscribing(self):
+        # OpenCode 1.18 keeps an early abort and ends every later prompt with
+        # MessageAbortedError until its instance is disposed.
+        await self._stopped_turn()
+        self.client.order.clear()
+        self.assertTrue((await self._finish_next()).success)
+        self.assertEqual(self.client.calls, ["post", "abort", "dispose", "post"])
+        self.assertEqual(self.client.order, ["dispose", "subscribe"])
+
+    async def test_only_the_first_prompt_after_an_abort_disposes(self):
+        await self._stopped_turn()
+        self.assertTrue((await self._finish_next()).success)
+        self.client.posted.clear()
+        self.assertTrue((await self._finish_next()).success)
+        self.assertEqual(self.client.calls.count("dispose"), 1)
+
+    async def test_stop_before_submission_needs_no_dispose(self):
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "prompt"), self._emit))
+        await asyncio.sleep(0)
+        self.assertTrue(await self.harness.stop_execution(2))
+        self.client.open_gate.set()
+        self.assertTrue((await asyncio.wait_for(running, 2)).cancelled)
+        self.assertTrue((await self._finish_next()).success)
+        self.assertEqual(self.client.calls, ["post"])
+
+    async def test_failed_dispose_submits_nothing_and_is_retried(self):
+        await self._stopped_turn()
+        self.client.dispose_error = RuntimeError("dispose failed")
+        with self.assertRaisesRegex(RuntimeError, "dispose failed"):
+            await asyncio.wait_for(self.harness.run_prompt(HarnessPrompt("m2", "steer"), self._emit), 2)
+        self.assertEqual(self.client.calls, ["post", "abort", "dispose"])
+        self.client.dispose_error = None
+        self.assertTrue((await self._finish_next()).success)
+        self.assertEqual(self.client.calls, ["post", "abort", "dispose", "dispose", "post"])
 
     async def _emit(self, _event):
         return None
