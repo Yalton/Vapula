@@ -1144,10 +1144,7 @@ class Store:
         *limits* is the Config (its limit() is read) or a mapping overriding TEAM_LIMITS by name.
         The Store holds no Config, so a caller that passes neither gets the defaults, not the
         owner's messenger.json values: callers pass their Config."""
-        if hasattr(limits, "limit"):
-            limit = {name: limits.limit(name) for name in AGENT_MESSAGE_LIMITS}
-        else:
-            limit = {name: TEAM_LIMITS[name] for name in AGENT_MESSAGE_LIMITS} | dict(limits or {})
+        limit = self._agent_limits(limits)
         if to_role not in AGENT_ROLES or bool(to_piece) != (to_role in {"builder", "piece-review"}):
             raise ValueError(f"not an agent address: {to_role!r} {to_piece!r}")
         if not isinstance(text, str) or not text.strip():
@@ -1156,52 +1153,98 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             stamp = now()  # after the write lock, so stored times follow id order
             self._check_open_team(db, thread_id)
-            sender = {"role": "owner", "piece_id": "", "bead_seq": 0, "series": 0}
-            if from_attempt:
-                row = db.execute("SELECT role, piece_id, bead_seq, series, finished_at FROM attempts"
-                                 " WHERE id = ? AND thread_id = ?", (from_attempt, thread_id)).fetchone()
-                if row is None or row["role"] not in AGENT_ROLES:
-                    raise KeyError(from_attempt)
-                if row["role"] == "lead":
-                    # The controller applies a lead run's batch after finishing the run, so the
-                    # lead may send from a finished attempt, but only from the job's newest run.
-                    newest = db.execute("SELECT MAX(id) FROM attempts WHERE thread_id = ? AND role = 'lead'",
-                                        (thread_id,)).fetchone()[0]
-                    if newest != from_attempt:
-                        raise KeyError(from_attempt)
-                elif row["finished_at"] is not None:
-                    raise KeyError(from_attempt)
-                sender = dict(row)
-            from_role, from_piece = sender["role"], sender["piece_id"]
-            if from_role == "owner" and to_role == "lead":
+            sender = self._agent_sender(db, thread_id, from_attempt)
+            return self._insert_agent_message(db, thread_id, from_attempt, sender, to_role, to_piece, text,
+                                              urgent, stamp, limit)
+
+    def add_agent_broadcast(self, thread_id, from_attempt, text, *, urgent=False, limits=None):
+        """The `builders` address: store the same message for the builder of every unfinished piece
+        (not merged or cancelled; pending and stuck ones included), each row checked and counted as
+        add_agent_message checks one. All or nothing: the pieces are read and every row is stored in
+        one transaction, so a limit reached at the third builder stores none, and a piece merging
+        meanwhile is either messaged or not addressed at all. Returns {"ids", "to", "woke",
+        "wakes_left", "left"}, *to* the pieces messaged, in the order of *ids*. Raises as
+        add_agent_message does, and AgentMessageRefused("address") when no piece is unfinished.
+
+        Only the lead and the owner may broadcast; messenger.team_messages checks that."""
+        limit = self._agent_limits(limits)
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("an agent message needs text")
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            stamp = now()
+            self._check_open_team(db, thread_id)
+            sender = self._agent_sender(db, thread_id, from_attempt)
+            pieces = [row[0] for row in db.execute(
+                "SELECT piece_id FROM pieces WHERE thread_id = ? AND state NOT IN ('merged', 'cancelled')"
+                " ORDER BY created_seq", (thread_id,))]
+            if not pieces:
                 raise AgentMessageRefused("address", "no such address")
-            sent = self._check_agent_message(db, thread_id, from_attempt, from_role, from_piece, to_role, to_piece,
-                                             text, stamp, limit)
-            # Urgent messages to the lead since the last merge; each woke it while the budget lasted.
-            merged_at = db.execute("SELECT COALESCE(MAX(state_changed_at), '') FROM pieces"
-                                   " WHERE thread_id = ? AND state = 'merged'", (thread_id,)).fetchone()[0]
-            wakes = db.execute("SELECT COUNT(*) FROM agent_messages WHERE thread_id = ? AND to_role = 'lead'"
-                               " AND urgent = 1 AND from_role != 'owner' AND created_at >= ?",
-                               (thread_id, merged_at)).fetchone()[0]
-            woke = bool(urgent) and to_role == "lead" and from_role != "owner" and wakes < limit["agent_wakes"]
-            cur = db.execute("INSERT INTO agent_messages (thread_id, from_role, from_piece, from_attempt, to_role,"
-                             " to_piece, text, urgent, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                             (thread_id, from_role, from_piece, from_attempt, to_role, to_piece, text,
-                              int(bool(urgent)), stamp))
-            message_id = cur.lastrowid
-            sender_address = agent_address(from_role, from_piece)
-            event = {"id": f"agent-message-{message_id}", "type": "fleet.agent-message", "message_id": message_id,
-                     "from": sender_address, "to": agent_address(to_role, to_piece), "text": text,
-                     "urgent": bool(urgent), "timestamp": stamp}
-            # Tagged with the sender's piece and role, so the piece filter finds it; the owner has neither.
-            db.execute("INSERT INTO events (thread_id, event_id, timestamp, body, bead_seq, series, piece_id, role)"
-                       " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                       (thread_id, event["id"], stamp, json.dumps(event), sender["bead_seq"], sender["series"],
-                        from_piece, "" if from_role == "owner" else from_role))
-            if woke:
-                self._append_checkpoint(db, thread_id, f"agent-message:{sender_address}")
-            else:
-                self._bump_thread(db, thread_id)
+            # A refusal part way through raises out of the transaction, which rolls back the rows before it.
+            stored = [self._insert_agent_message(db, thread_id, from_attempt, sender, "builder", piece, text,
+                                                 urgent, stamp, limit) for piece in pieces]
+        return {"ids": [r["id"] for r in stored], "to": pieces, "woke": False,
+                "left": stored[-1]["left"], "wakes_left": stored[-1]["wakes_left"]}
+
+    @staticmethod
+    def _agent_limits(limits):
+        if hasattr(limits, "limit"):
+            return {name: limits.limit(name) for name in AGENT_MESSAGE_LIMITS}
+        return {name: TEAM_LIMITS[name] for name in AGENT_MESSAGE_LIMITS} | dict(limits or {})
+
+    @staticmethod
+    def _agent_sender(db, thread_id, from_attempt):
+        """Inside the sending transaction: the sender's attempt row, or the owner's when it is 0."""
+        if not from_attempt:
+            return {"role": "owner", "piece_id": "", "bead_seq": 0, "series": 0}
+        row = db.execute("SELECT role, piece_id, bead_seq, series, finished_at FROM attempts"
+                         " WHERE id = ? AND thread_id = ?", (from_attempt, thread_id)).fetchone()
+        if row is None or row["role"] not in AGENT_ROLES:
+            raise KeyError(from_attempt)
+        if row["role"] == "lead":
+            # The controller applies a lead run's batch after finishing the run, so the
+            # lead may send from a finished attempt, but only from the job's newest run.
+            newest = db.execute("SELECT MAX(id) FROM attempts WHERE thread_id = ? AND role = 'lead'",
+                                (thread_id,)).fetchone()[0]
+            if newest != from_attempt:
+                raise KeyError(from_attempt)
+        elif row["finished_at"] is not None:
+            raise KeyError(from_attempt)
+        return dict(row)
+
+    def _insert_agent_message(self, db, thread_id, from_attempt, sender, to_role, to_piece, text, urgent, stamp,
+                              limit):
+        """Inside the sending transaction: check the limits, then store the row, its event and any wake."""
+        from_role, from_piece = sender["role"], sender["piece_id"]
+        if from_role == "owner" and to_role == "lead":
+            raise AgentMessageRefused("address", "no such address")
+        sent = self._check_agent_message(db, thread_id, from_attempt, from_role, from_piece, to_role, to_piece,
+                                         text, stamp, limit)
+        # Urgent messages to the lead since the last merge; each woke it while the budget lasted.
+        merged_at = db.execute("SELECT COALESCE(MAX(state_changed_at), '') FROM pieces"
+                               " WHERE thread_id = ? AND state = 'merged'", (thread_id,)).fetchone()[0]
+        wakes = db.execute("SELECT COUNT(*) FROM agent_messages WHERE thread_id = ? AND to_role = 'lead'"
+                           " AND urgent = 1 AND from_role != 'owner' AND created_at >= ?",
+                           (thread_id, merged_at)).fetchone()[0]
+        woke = bool(urgent) and to_role == "lead" and from_role != "owner" and wakes < limit["agent_wakes"]
+        cur = db.execute("INSERT INTO agent_messages (thread_id, from_role, from_piece, from_attempt, to_role,"
+                         " to_piece, text, urgent, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                         (thread_id, from_role, from_piece, from_attempt, to_role, to_piece, text,
+                          int(bool(urgent)), stamp))
+        message_id = cur.lastrowid
+        sender_address = agent_address(from_role, from_piece)
+        event = {"id": f"agent-message-{message_id}", "type": "fleet.agent-message", "message_id": message_id,
+                 "from": sender_address, "to": agent_address(to_role, to_piece), "text": text,
+                 "urgent": bool(urgent), "timestamp": stamp}
+        # Tagged with the sender's piece and role, so the piece filter finds it; the owner has neither.
+        db.execute("INSERT INTO events (thread_id, event_id, timestamp, body, bead_seq, series, piece_id, role)"
+                   " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                   (thread_id, event["id"], stamp, json.dumps(event), sender["bead_seq"], sender["series"],
+                    from_piece, "" if from_role == "owner" else from_role))
+        if woke:
+            self._append_checkpoint(db, thread_id, f"agent-message:{sender_address}")
+        else:
+            self._bump_thread(db, thread_id)
         left = None if sent is None else limit["messages_per_attempt"] - sent - 1
         return {"id": message_id, "woke": woke, "left": left,
                 "wakes_left": max(0, limit["agent_wakes"] - wakes - woke)}

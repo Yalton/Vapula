@@ -741,6 +741,49 @@ class AgentMessageStoreTests(unittest.TestCase):
         self.refused("repeat", 0, "builder", "p1", "owner says hi")  # the owner is held to it too
         self.assertEqual(len(self.store.agent_messages(self.tid)), 6)
 
+    def test_a_broadcast_stores_one_row_and_event_per_unfinished_piece(self):
+        self.store.update_piece(self.tid, "p2", state="merged")
+        self.store.update_piece(self.tid, "p3", state="stuck")
+        self.tick()
+        result = self.store.add_agent_broadcast(self.tid, self.lead, "use v2", urgent=True)
+        self.assertEqual((result["to"], result["woke"], result["left"]), (["p1", "p3"], False, None))
+        rows = self.store.agent_messages(self.tid)
+        self.assertEqual([(r["id"], r["to_role"], r["to_piece"], r["from_role"], r["urgent"]) for r in rows],
+                         [(result["ids"][0], "builder", "p1", "lead", 1), (result["ids"][1], "builder", "p3", "lead", 1)])
+        self.assertEqual([e["event"]["to"] for e in self.agent_events()], ["p1", "p3"])
+        self.assertEqual(self.store.checkpoints(self.tid), [])
+        self.store.update_piece(self.tid, "p1", state="cancelled")
+        self.store.update_piece(self.tid, "p3", state="merged")
+        with self.assertRaises(store_module.AgentMessageRefused) as caught:
+            self.store.add_agent_broadcast(self.tid, 0, "anyone?")
+        self.assertEqual(caught.exception.limit, "address")
+
+    def test_a_broadcast_is_all_or_nothing(self):
+        self.send(self.lead, "builder", "p3", "first")
+        with self.assertRaises(store_module.AgentMessageRefused) as caught:  # the third row would be the job's fourth
+            self.store.add_agent_broadcast(self.tid, self.lead, "all", limits={"messages_per_job": 3})
+        self.assertEqual(caught.exception.limit, "messages_per_job")
+        with self.assertRaises(store_module.AgentMessageRefused):  # p3 already has "first"
+            self.store.add_agent_broadcast(self.tid, self.lead, "first")
+        calls = []
+
+        def fail_on_the_second(db, thread_id):
+            calls.append(thread_id)
+            if len(calls) == 2:
+                raise sqlite3.OperationalError("disk")
+            return real(self.store, db, thread_id)
+
+        real = Store._bump_thread
+        with mock.patch.object(Store, "_bump_thread", autospec=True,
+                               side_effect=lambda s, db, tid: fail_on_the_second(db, tid)):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.store.add_agent_broadcast(self.tid, self.lead, "half")
+        self.assertEqual([m["text"] for m in self.store.agent_messages(self.tid)], ["first"])
+        self.assertEqual(len(self.agent_events()), 1)
+        self.store.set_state(self.tid, "stopping", "owner stopped it")
+        with self.assertRaises(PermissionError):
+            self.store.add_agent_broadcast(self.tid, self.lead, "stopped")
+
     def test_ping_pong_between_two_addresses_stops_until_a_piece_moves(self):
         for n in range(3):
             self.send(self.p1, "builder", "p2", f"p1 says {n}")
