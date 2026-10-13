@@ -290,6 +290,23 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
                 self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table} WHERE thread_id = ?", (tid,))
                                  .fetchone()[0], 0)
 
+    def test_delete_chat_removes_its_screenshots_and_epics(self):
+        tid = self.store.create_direct("local", "o/r", "task")
+        aid = self.store.new_attempt(tid, "b", "/w", "local")
+        self.store.add_screenshot(aid, b"\x89PNG", 1, 1)
+        self.store.add_epics(tid, [{"id": "e1", "title": "t", "description": "d", "acceptance": "a"}])
+        self.store.update_attempt(aid, finished_at="now")
+        self.store.set_state(tid, "stopped")
+        with sqlite3.connect(self.store.path) as db:
+            for table in ("screenshots", "epics"):
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table} WHERE thread_id = ?", (tid,))
+                                 .fetchone()[0], 1)
+        self.store.delete_direct(tid)
+        with sqlite3.connect(self.store.path) as db:
+            for table in ("screenshots", "epics"):
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table} WHERE thread_id = ?", (tid,))
+                                 .fetchone()[0], 0, table)
+
     def test_poller_fetch_started_before_delete_cannot_restore_events(self):
         from messenger import worker_events
         tid = self.store.create_direct("local", "o/r", "task")

@@ -1415,6 +1415,10 @@ class TeamRunner:
                   and (epic is None or p["epic_id"] == epic["epic_id"])]
         scope_hash = prior["review_scope_hash"] if prior else current_scope
         owner_messages = [m["text"] for m in self.store.messages(job["id"])]
+        # The reviewer cannot run git, so its prompt lists each repository's changed files. _start builds
+        # the prompt only after cloning every integration branch (full clones) into the workspace, so those
+        # clones answer it; the controller keeps no other checkout of the integration branches.
+        clones = {r: workdir / repo_dir(r) if r != repos[0] else workdir for r in repos}
         attempt_id, problem = self._start(
             job, role="final-review", agent=reviewer, provider=provider,
             workdir=workdir, clone=self.e.git.clone_url(repos[0]),
@@ -1426,6 +1430,7 @@ class TeamRunner:
                 request=(job["instruction"] + f"\n\nCurrent epic: {epic['title']}\n{epic['description']}\n"
                          f"Done when: {epic['acceptance']}") if epic else job["instruction"],
                 messages=owner_messages, pieces=merged, bases=ordered, epic=epic, inbox=self.inbox,
+                changed={r: recovery.changed_files(clones[r], ordered[r], "HEAD") for r in repos},
                 team_tools=self.team_tools))
         if attempt_id is None:
             if resuming:
