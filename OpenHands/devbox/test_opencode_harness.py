@@ -30,6 +30,22 @@ class TranslatorTests(unittest.TestCase):
         self.assertEqual(activity["args"]["path"], "/workspace/file")
         self.assertIn("output", activity["truncated"]["fields"])
 
+    def test_a_failed_tool_call_keeps_its_bounded_error_text(self):
+        # OpenCode's failed MCP call, as stored: no output, the result's text in state.error.
+        translator = OpenCodeEventTranslator("ses_1", "msg_user", "local_1")
+        translator.feed({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "msg_assistant", "role": "assistant", "parentID": "msg_user"}}})
+        for n, (error, kept) in enumerate((("### Error\nError: Ref f1e31 not found", None), ("E" * 9000, 4000))):
+            part = {"id": f"prt_{n}", "type": "tool", "sessionID": "ses_1", "messageID": "msg_assistant",
+                    "tool": "team_send_to_agent", "callID": f"call_{n}",
+                    "state": {"status": "error", "input": {"to": "p2", "text": "ok"}, "error": error,
+                              "time": {"start": 1, "end": 2}}}
+            activities, _ = translator.feed({"type": "message.part.updated", "properties": {
+                "sessionID": "ses_1", "part": part}})
+            activity = activities[0][1]
+            self.assertEqual((activity["status"], activity["output"]), ("error", ""))
+            self.assertEqual(activity["error"], error if kept is None else error[:kept])
+
     def test_filters_other_turns_and_deduplicates_replayed_parts(self):
         translator = OpenCodeEventTranslator("ses_1", "msg_user", "local_1")
         part = {"id": "prt_1", "type": "text", "text": "ready", "sessionID": "ses_1", "messageID": "msg_assistant"}

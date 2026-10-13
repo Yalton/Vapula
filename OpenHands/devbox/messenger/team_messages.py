@@ -96,11 +96,11 @@ def _refused(kind, reason, **details):
             **{k: v for k, v in details.items() if v is not None}}
 
 
-def send(store, limits, thread_id, sender, to, text, *, urgent=False):
+def send(store, limits, thread_id, sender, to, text, *, urgent=False, tool=False):
     """Send *text* from *sender* to the address *to* of the job *thread_id*, with *limits* the
     Config whose team limits apply. *sender* is the sending attempt's id, or its row, of which only
     the id is read: the store reads the role and piece that refusal() checks inside the sending
-    transaction. 0 or None is the owner.
+    transaction. 0 or None is the owner. *tool* marks a send_to_agent call (Store.add_agent_message).
 
     On success {"ok": True, "messages": [{"id", "to", "delivery"}], "skipped", "left", "woke",
     "wakes_left"}: one entry per recipient (`builders` gives one per builder of an unfinished
@@ -129,11 +129,11 @@ def send(store, limits, thread_id, sender, to, text, *, urgent=False):
     try:
         if to_role == BUILDERS:
             stored = store.add_agent_broadcast(thread_id, from_attempt, text, urgent=urgent, limits=limits,
-                                               permit=refusal)
+                                               permit=refusal, tool=tool)
             sent = [(i, ("builder", piece), piece in stored["held"]) for i, piece in zip(stored["ids"], stored["to"])]
         else:
             stored = store.add_agent_message(thread_id, from_attempt, to_role, to_piece, text, urgent=urgent,
-                                             limits=limits, permit=refusal)
+                                             limits=limits, permit=refusal, tool=tool)
             sent = [(stored["id"], (to_role, to_piece), stored["held"])]
     except AgentMessageRefused as error:
         return _refused(error.limit, str(error), count=error.count, cap=error.cap, retry_after=error.retry_after)

@@ -41,31 +41,8 @@ class OpenCodeCleanupUnconfirmed(RuntimeError):
         super().__init__(f"OpenCode container {container} cleanup unconfirmed: {reason}")
 
 
-def _launch_diagnostic(stderr: str, values: dict[str, str] | None) -> str:
-    """Keep Docker's reason while removing environment-only credentials."""
-    detail = stderr.strip()
-    if values:
-        secrets_to_hide = [value for value in values.values() if value]
-        config = values.get("OPENCODE_CONFIG_CONTENT")
-        if config:
-            try:
-                def strings(value):
-                    if isinstance(value, dict):
-                        for nested in value.values():
-                            yield from strings(nested)
-                    elif isinstance(value, list):
-                        for nested in value:
-                            yield from strings(nested)
-                    elif isinstance(value, str) and len(value) >= 8:
-                        yield value
-                secrets_to_hide.extend(strings(json.loads(config)))
-            except ValueError:
-                pass
-        for value in sorted(set(secrets_to_hide), key=len, reverse=True):
-            detail = detail.replace(value, "[redacted]")
-    detail = re.sub(r"(?i)(authorization|api[_-]?key|token|password)\s*[:=]\s*\S+",
-                    r"\1=[redacted]", detail)
-    return detail[:1200] or "Docker returned no stderr"
+# Shared with claude_worker; kept under this name for existing callers.
+_launch_diagnostic = isolation.launch_diagnostic
 
 
 def unconfirmed_path() -> Path:
