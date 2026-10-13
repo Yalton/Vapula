@@ -1,7 +1,5 @@
 [Unit]
 Description=Fleet catalog (read-only Gitea search for workers; catalog/server.py)
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=simple

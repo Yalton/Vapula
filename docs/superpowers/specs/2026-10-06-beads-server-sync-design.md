@@ -164,6 +164,11 @@ bd update vap-5 --set-metadata fleet_blocked_by=wel/wel-3,cat/cat-9
   Removing only the label gets the bead parked again on its next claim.
 - A blocker reopened after its dependent was woken does not stop work already
   running, as with native bd blocking.
+- The wake pass, like every other query, walks only enrolled databases. A
+  bead parked in a database that is later un-enrolled, or whose project's
+  `beads.database` changes, keeps `fleet:waiting` with no further note, and no
+  scan reports it. Before un-enrolling a database, list its parked beads with
+  `bd list --label fleet:waiting` and unpark them by hand.
 
 ### Coexistence with run-beads
 

@@ -41,14 +41,30 @@ DB_DIR = Path(os.environ.get("FLEET_BEADS_DIR") or "/home/openhands/.openhands/b
 TIMEOUT_SECONDS = int(os.environ.get("FLEET_BD_TIMEOUT", "60"))
 
 
+class BdError(subprocess.CalledProcessError):
+    """A failed bd call whose message carries bd's own reason.
+
+    CalledProcessError's message omits stderr, so fail-open reports such as
+    QUEUE UNAVAILABLE could not tell a missing database from Dolt being down.
+    """
+
+    def __str__(self):
+        reason = next((line.strip() for line in (self.stderr or "").splitlines()
+                       if line.strip()), "")
+        return f"{super().__str__()}: {reason}" if reason else super().__str__()
+
+
 def run(args, *, actor=None):
     """Invoke bd and return stdout. Global flags precede the subcommand."""
     command = [BD_BIN, "-C", str(DB_DIR)]
     if actor:
         command += ["--actor", actor]
     command += args
-    result = subprocess.run(command, capture_output=True, text=True, check=True,
-                            timeout=TIMEOUT_SECONDS)
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=True,
+                                timeout=TIMEOUT_SECONDS)
+    except subprocess.CalledProcessError as exc:
+        raise BdError(exc.returncode, exc.cmd, exc.output, exc.stderr) from None
     return result.stdout
 
 

@@ -263,6 +263,7 @@ def publish(repo: str, token: str, problems: list[str]) -> str:
         raise ValueError("FLEET_OPS_REPO must identify an accessible owner/repository")
     repo_path = "/repos/" + urllib.parse.quote(repo, safe="/")
     issue = None
+    pending_comment = None
     state_dir = Path(os.environ.get("FLEET_STATE_DIR", str(Path.home() / ".local/state/agent-fleet")))
     issue_file = Path(os.environ.get("FLEET_OPS_ISSUE_FILE", str(state_dir / "ops-issue.json")))
     try:
@@ -272,6 +273,7 @@ def publish(repo: str, token: str, problems: list[str]) -> str:
                 candidate = gitea("GET", f"{repo_path}/issues/{int(saved['number'])}", token)
                 if MARKER in (candidate.get("body") or ""):
                     issue = candidate
+                    pending_comment = saved.get("pending_comment")
             except urllib.error.HTTPError as exc:
                 if exc.code != 404:
                     raise
@@ -294,10 +296,13 @@ def publish(repo: str, token: str, problems: list[str]) -> str:
     else:
         raise RuntimeError("Gitea issue search incomplete; refusing duplicate alert")
 
-    def remember(number: int) -> None:
+    def remember(number: int, comment: str | None = None) -> None:
         issue_file.parent.mkdir(parents=True, exist_ok=True)
         temporary = issue_file.with_suffix(issue_file.suffix + ".tmp")
-        temporary.write_text(json.dumps({"repo": repo, "number": number}))
+        saved = {"repo": repo, "number": number}
+        if comment:
+            saved["pending_comment"] = comment
+        temporary.write_text(json.dumps(saved))
         os.replace(temporary, issue_file)
 
     status = "ALERT" if problems else "HEALTHY"
@@ -310,14 +315,20 @@ def publish(repo: str, token: str, problems: list[str]) -> str:
                       {"title": "Fleet controller health", "body": body})
         remember(issue["number"])
         return f"created ops issue #{issue['number']}: {status}"
-    remember(issue["number"])
-    if issue.get("body") == body and issue.get("state", "open") == "open":
-        return f"ops issue #{issue['number']} unchanged: {status}"
     number = issue["number"]
-    gitea("PATCH", f"{repo_path}/issues/{number}", token,
-          {"body": body, "state": "open"})
-    gitea("POST", f"{repo_path}/issues/{number}/comments", token,
-          {"body": f"Watchdog state changed to {status}.\n\n{details}"})
+    comment = f"Watchdog state changed to {status}.\n\n{details}"
+    if issue.get("body") == body and issue.get("state", "open") == "open":
+        # A run that landed the PATCH but not its comment left the comment
+        # pending; without this the change would read as unchanged forever.
+        if pending_comment != comment:
+            remember(number)
+            return f"ops issue #{number} unchanged: {status}"
+    else:
+        remember(number, comment)
+        gitea("PATCH", f"{repo_path}/issues/{number}", token,
+              {"body": body, "state": "open"})
+    gitea("POST", f"{repo_path}/issues/{number}/comments", token, {"body": comment})
+    remember(number)
     return f"updated ops issue #{number}: {status}"
 
 

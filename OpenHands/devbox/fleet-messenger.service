@@ -1,7 +1,6 @@
 [Unit]
 Description=Fleet Messenger: contacts, direct tasks, and live agent threads
-After=network-online.target fleet-broker.service
-Wants=network-online.target
+After=fleet-broker.service
 
 [Service]
 Type=simple
