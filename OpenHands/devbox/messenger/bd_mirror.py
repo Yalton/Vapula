@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -37,6 +38,14 @@ class BeadsMirror:
             cmd += ["-C", str(self.db_dir)]
         done = subprocess.run(cmd + list(args), capture_output=True,
                               text=True, timeout=_timeout or self.timeout, check=False, cwd=_cwd)
+        if done.returncode < 0:
+            # Killed from outside, e.g. by earlyoom under memory pressure; a create may have landed anyway.
+            try:
+                name = signal.Signals(-done.returncode).name
+            except ValueError:
+                name = f"signal {-done.returncode}"
+            raise RuntimeError(f"bd {args[0]} was killed by {name}: "
+                               f"{(done.stderr or done.stdout)[-300:]}")
         if done.returncode:
             raise RuntimeError(f"bd {args[0]} failed: {(done.stderr or done.stdout)[-300:]}")
         return done.stdout
