@@ -39,6 +39,21 @@ class RunJsonTests(unittest.TestCase):
         self.assertEqual(seen["timeout"], beads.TIMEOUT_SECONDS)
 
 
+    def test_a_failure_carries_bds_reason_and_stays_a_called_process_error(self):
+        # vap-pvm2: fail-open reports print str(exc); without stderr they
+        # cannot tell a missing database from Dolt being down.
+        def fake_run(args, **kwargs):
+            raise subprocess.CalledProcessError(
+                1, args, output="", stderr="\nError: no beads database found\nhint: bd init\n")
+
+        with patch.object(beads.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                beads.run(["ready"])
+
+        self.assertIn("returned non-zero exit status 1", str(caught.exception))
+        self.assertTrue(str(caught.exception).endswith(": Error: no beads database found"))
+        self.assertEqual(caught.exception.returncode, 1)
+
 class ListAllTests(unittest.TestCase):
     def test_list_all_passes_the_all_flag_so_closed_beads_are_included(self):
         captured = {}
