@@ -1,0 +1,268 @@
+"""Messages between a team job's agents: addresses, the permission matrix, resolution and send()
+(spec 2026-10-12-team-agent-messaging-design: Addressing, Limits, Owner messages to one agent)."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).parent))
+from messenger import store as store_module
+from messenger import team_messages as tm
+from messenger.config import Config
+from messenger.store import Store
+
+TEAM = {"lead": "frontier", "builders": ["local"], "piece_reviewer": "local",
+        "final_reviewer": "frontier", "max_parallel": 3}
+PIECE = {"repo": "o/r", "title": "t", "description": "d", "acceptance": "a", "builder": "local", "depends_on": []}
+
+
+def config(**limits):
+    return Config(contacts=(), repos=("o/r",), password_scrypt="", max_direct_workers=1,
+                  team_limits=tuple(limits.items()))
+
+
+class AddressTests(unittest.TestCase):
+    def test_every_address_parses_to_an_attempt_role_and_back(self):
+        for text, parsed in (("lead", ("lead", "")), ("p3", ("builder", "p3")), ("p0", ("builder", "p0")),
+                             ("reviewer:p3", ("piece-review", "p3")), ("final-reviewer", ("final-review", "")),
+                             ("builders", ("builders", ""))):
+            with self.subTest(text=text):
+                self.assertEqual(tm.parse_address(text), parsed)
+                self.assertEqual(tm.format_address(*parsed), text)
+
+    def test_anything_else_is_no_address(self):
+        for text in ("owner", "p01", "p1000", "P3", " p3", "p3 ", "reviewer:", "reviewer:lead", "reviewer:p01",
+                     "final-review", "builder", "piece-review", "Lead", "", None, 3, ["p1"]):
+            with self.subTest(text=text):
+                self.assertIsNone(tm.parse_address(text))
+
+
+class PermissionTests(unittest.TestCase):
+    """Addressing's table, and the owner's row from Owner messages to one agent."""
+
+    ADDRESSES = ("lead", "p1", "p2", "reviewer:p1", "reviewer:p2", "final-reviewer", "builders")
+    ALLOWED = {
+        ("lead", ""): {"p1", "p2", "reviewer:p1", "reviewer:p2", "final-reviewer", "builders"},
+        ("builder", "p1"): {"lead", "p2"},
+        ("piece-review", "p1"): {"lead"},
+        ("final-review", ""): {"lead"},
+        ("owner", ""): {"p1", "p2", "reviewer:p1", "reviewer:p2", "final-reviewer", "builders"},
+    }
+
+    def test_the_matrix(self):
+        for sender, allowed in self.ALLOWED.items():
+            for to in self.ADDRESSES:
+                with self.subTest(sender=sender, to=to):
+                    reason = tm.refusal(*sender, *tm.parse_address(to))
+                    if to in allowed:
+                        self.assertIsNone(reason)
+                    else:
+                        self.assertIsInstance(reason, str)
+
+    def test_refusals_say_why(self):
+        self.assertIn("ask the lead", tm.refusal("builder", "p1", "piece-review", "p1"))
+        self.assertIn("ask the lead", tm.refusal("builder", "p1", "final-review", ""))
+        self.assertIn("only the lead", tm.refusal("builder", "p1", "builders", ""))
+        self.assertIn("only the lead", tm.refusal("piece-review", "p1", "builder", "p2"))
+        self.assertIn("verdict", tm.refusal("piece-review", "p1", "builder", "p1"))
+        self.assertIn("message box", tm.refusal("owner", "", "lead", ""))
+        self.assertEqual(tm.refusal("builder", "p1", "builder", "p1"), "that is your own address")
+        self.assertEqual(tm.refusal("lead", "", "lead", ""), "that is your own address")
+        self.assertIsNotNone(tm.refusal("someone", "", "lead", ""))
+
+    def test_the_broadcast_reaches_every_piece_not_merged_or_cancelled(self):
+        pieces = [{"id": f"p{n}", "state": state} for n, state in
+                  enumerate(("pending", "building", "reviewing", "stuck", "merged", "cancelled"), 1)]
+        self.assertEqual(tm.broadcast_pieces(pieces), ["p1", "p2", "p3", "p4"])
+
+
+class SendTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = datetime(2026, 10, 12, 10, 0, 0, tzinfo=timezone.utc)
+        patcher = mock.patch.object(store_module, "now", side_effect=lambda: self.clock.isoformat(timespec="seconds"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.store = Store(Path(self.dir.name) / "m.db")
+        self.cfg = config()
+        self.tid = self.store.create_team("o/r", "Add co-op", TEAM, ["o/r"])
+        self.store.add_pieces(self.tid, [dict(PIECE, id=f"p{n}") for n in (1, 2, 3)])
+        self.lead = self.attempt("lead")
+        self.p1 = self.attempt("builder", "p1")
+        self.p2 = self.attempt("builder", "p2")
+
+    def attempt(self, role, piece=""):
+        return self.store.attempt(self.store.new_attempt(self.tid, "b", "/w", "local", piece_id=piece, role=role))
+
+    def send(self, sender, to, text, **options):
+        self.clock += timedelta(seconds=11)  # past the per-attempt spacing
+        options.setdefault("limits", self.cfg)
+        limits = options.pop("limits")
+        return tm.send(self.store, limits, self.tid, sender, to, text, **options)
+
+    def rows(self):
+        return [(m["from_role"], m["from_piece"], m["to_role"], m["to_piece"], m["text"])
+                for m in self.store.agent_messages(self.tid)]
+
+    def test_a_builder_asks_the_lead(self):
+        result = self.send(self.p2, "lead", "Is the port 8080?", urgent=True)
+        self.assertEqual(result, {"ok": True, "left": 11, "woke": True, "wakes_left": 3, "skipped": [],
+                                  "messages": [{"id": result["messages"][0]["id"], "to": "lead",
+                                                "delivery": "next-run"}]})
+        self.assertEqual(self.rows(), [("builder", "p2", "lead", "", "Is the port 8080?")])
+
+    def test_delivery_is_the_inbox_of_a_live_worker_or_the_next_run(self):
+        self.assertEqual(self.send(self.lead, "p1", "live")["messages"][0]["delivery"], "inbox")
+        self.assertEqual(self.send(self.lead, "p3", "not started")["messages"][0]["delivery"], "next-run")
+        self.assertEqual(self.send(self.lead, "reviewer:p1", "no reviewer yet")["messages"][0]["delivery"], "next-run")
+        reviewer = self.attempt("piece-review", "p1")
+        self.assertEqual(self.send(self.lead, "reviewer:p1", "now")["messages"][0]["delivery"], "inbox")
+        self.store.update_attempt(reviewer["id"], finished_at=self.clock.isoformat())
+        self.attempt("final-review")
+        self.assertEqual(self.send(self.lead, "final-reviewer", "hi")["messages"][0]["delivery"], "inbox")
+        # The lead reads its messages in the next run's state, even while a run is live.
+        self.assertEqual(self.send(self.p1, "lead", "q")["messages"][0]["delivery"], "next-run")
+
+    def test_resolve_names_the_newest_live_attempt_after_a_reassign(self):
+        self.store.update_attempt(self.p1["id"], finished_at=self.clock.isoformat())
+        self.assertEqual(tm.resolve(self.store, self.tid, "builder", "p1"),
+                         {"address": "p1", "attempt": None, "delivery": "next-run"})
+        self.store.update_piece(self.tid, "p1", state="stuck")
+        # Kept for whichever builder the lead reassigns p1 to, if it does.
+        self.assertEqual(self.send(self.lead, "p1", "for whoever builds p1 next")["messages"][0]["delivery"], "held")
+        self.assertEqual(tm.resolve(self.store, self.tid, "builder", "p1")["delivery"], "held")
+        self.assertEqual(self.send(self.lead, "reviewer:p1", "held too")["messages"][0]["delivery"], "held")
+        self.store.update_piece(self.tid, "p1", state="pending")  # the lead reassigned it
+        rebuilt = self.attempt("builder", "p1")
+        self.assertEqual(tm.resolve(self.store, self.tid, "builder", "p1"),
+                         {"address": "p1", "attempt": rebuilt["id"], "delivery": "inbox"})
+        # Addresses resolve on delivery: the rebuilt builder's inbox has the message sent before it started.
+        inbox = self.store.inbox(self.tid, "builder", "p1", rebuilt["id"])
+        self.assertEqual([m["text"] for m in inbox["messages"]], ["for whoever builds p1 next"])
+
+    def test_the_matrix_refuses_before_anything_is_stored(self):
+        reviewer = self.attempt("piece-review", "p1")
+        for sender, to in ((self.p1, "reviewer:p1"), (self.p1, "final-reviewer"), (self.p1, "builders"),
+                           (self.p1, "p1"), (reviewer, "p1"), (reviewer, "p2"), (self.lead, "lead"), (None, "lead")):
+            with self.subTest(sender=sender and sender["role"], to=to):
+                result = self.send(sender, to, "hello")
+                self.assertEqual((result["ok"], result["refused"]), (False, "not-allowed"))
+                self.assertTrue(result["error"])
+        self.assertEqual(self.rows(), [])
+        self.assertTrue(self.send(reviewer, "lead", "p1 looks fine so far")["ok"])
+        self.assertTrue(self.send(self.p1, "p2", "use v2 of the schema")["ok"])
+
+    def test_the_role_checked_is_the_one_stored_not_the_callers_row(self):
+        reviewer = self.attempt("piece-review", "p1")
+        # A stale or forged row claiming the lead's role: the store reads the reviewer's.
+        result = self.send(dict(reviewer, role="lead", piece_id=""), "p2", "do this")
+        self.assertEqual((result["ok"], result["refused"]), (False, "not-allowed"))
+        self.assertIn("reviewers message only the lead", result["error"])
+        result = self.send(dict(reviewer, role="lead", piece_id=""), "builders", "all of you")
+        self.assertEqual(result["refused"], "not-allowed")
+        # A row claiming a reviewer's role for a builder: the builder may message another builder.
+        self.assertTrue(self.send(dict(self.p1, role="piece-review"), "p2", "use v2")["ok"])
+        self.assertEqual(self.rows(), [("builder", "p1", "builder", "p2", "use v2")])
+        self.assertTrue(self.send(self.lead["id"], "p1", "by id")["ok"])  # the id alone will do
+
+    def test_a_bad_merged_or_cancelled_address_is_no_such_address(self):
+        self.store.update_piece(self.tid, "p2", state="merged")
+        self.store.update_piece(self.tid, "p3", state="cancelled")
+        for to in ("p2", "reviewer:p3", "p9", "owner", "p01", "everyone"):
+            with self.subTest(to=to):
+                self.assertEqual(self.send(self.lead, to, "hi"),
+                                 {"ok": False, "refused": "address", "error": "no such address"})
+        self.assertEqual(self.rows(), [])
+
+    def test_the_lead_broadcasts_to_every_unfinished_piece(self):
+        self.store.update_piece(self.tid, "p2", state="merged")
+        self.store.add_pieces(self.tid, [dict(PIECE, id="p4")])
+        self.store.update_piece(self.tid, "p4", state="stuck")
+        result = self.send(self.lead, "builders", "the plan changed: use the v2 API", urgent=True)
+        self.assertEqual([(m["to"], m["delivery"]) for m in result["messages"]],
+                         [("p1", "inbox"), ("p3", "next-run"), ("p4", "held")])
+        self.assertEqual((result["left"], result["woke"]), (None, False))
+        self.assertEqual([r[3] for r in self.rows()], ["p1", "p3", "p4"])
+        self.assertEqual(len({m["id"] for m in result["messages"]}), 3)
+
+    def test_the_owner_messages_one_builder_or_all(self):
+        result = self.send(None, "p1", "rename it", urgent=True)
+        self.assertEqual((result["ok"], result["left"], result["woke"]), (True, None, False))
+        self.assertEqual([m["to"] for m in self.send(None, "builders", "all of you")["messages"]], ["p1", "p2", "p3"])
+        self.assertEqual({r[0] for r in self.rows()}, {"owner"})
+        self.assertEqual(self.store.checkpoints(self.tid), [])
+
+    def test_a_broadcast_that_would_pass_a_limit_part_way_stores_nothing(self):
+        self.send(self.lead, "p1", "one")
+        result = self.send(self.lead, "builders", "to all three", limits=config(messages_per_job=3))
+        self.assertEqual({k: result[k] for k in ("ok", "refused", "count", "cap")},
+                         {"ok": False, "refused": "messages_per_job", "count": 3, "cap": 3})
+        self.assertEqual(self.rows(), [("lead", "", "builder", "p1", "one")])
+        # So does the pair counter between the lead and one builder.
+        for n in range(6):
+            self.send(self.lead, "p2", f"p2 {n}")
+        self.assertEqual(self.send(self.lead, "builders", "seventh to p2")["refused"], "pair_exchanges")
+        self.assertEqual(len(self.rows()), 7)
+        self.assertTrue(self.send(self.lead, "builders", "fits now", limits=config(pair_exchanges=7))["ok"])
+        self.assertEqual(len(self.rows()), 10)
+
+    def test_a_broadcast_skips_the_builders_that_already_have_it(self):
+        self.send(self.lead, "p2", "use v2")
+        result = self.send(self.lead, "builders", "use v2")
+        self.assertEqual(([m["to"] for m in result["messages"]], result["skipped"]),
+                         (["p1", "p3"], [{"to": "p2", "reason": "repeat"}]))
+        self.assertEqual([r[3] for r in self.rows()], ["p2", "p1", "p3"])
+        again = self.send(self.lead, "builders", "use v2")  # every builder has it now
+        self.assertEqual((again["ok"], again["refused"]), (False, "repeat"))
+        self.assertEqual(len(self.rows()), 3)
+
+    def test_a_broadcast_with_no_unfinished_piece_is_no_such_address(self):
+        for piece in ("p1", "p2", "p3"):
+            self.store.update_piece(self.tid, piece, state="merged")
+        self.assertEqual(self.send(self.lead, "builders", "anyone?")["refused"], "address")
+
+    def test_the_limits_are_the_configs_and_refusals_carry_their_details(self):
+        cfg = config(messages_per_attempt=2, message_chars=10)
+        self.assertEqual(self.send(self.p1, "lead", "x" * 11, limits=cfg)["refused"], "message_chars")
+        self.assertEqual(self.send(self.p1, "lead", "one", limits=cfg)["left"], 1)
+        self.clock -= timedelta(seconds=8)
+        early = self.send(self.p1, "p2", "two", limits=cfg)
+        self.assertEqual((early["refused"], early["retry_after"]), ("message_interval_seconds", 7))
+        self.assertEqual(self.send(self.p1, "p2", "two", limits=cfg)["left"], 0)
+        spent = self.send(self.p1, "lead", "three", limits=cfg)
+        self.assertEqual((spent["refused"], spent["count"], spent["cap"]), ("messages_per_attempt", 2, 2))
+        self.assertNotIn("retry_after", spent)
+
+    def test_owner_messages_skip_the_agents_limits_but_count_toward_the_job(self):
+        cfg = config(messages_per_attempt=1, pair_exchanges=1, messages_per_job=8)
+        for n in range(7):
+            self.clock -= timedelta(seconds=10)  # no spacing for the owner either
+            self.assertTrue(self.send(None, "p1", f"owner {n}", limits=cfg)["ok"])
+        self.assertTrue(self.send(self.p1, "lead", "mine", limits=cfg)["ok"])  # the owner's took no budget of p1's
+        self.assertEqual(self.send(None, "p2", "one more", limits=cfg)["refused"], "messages_per_job")
+
+    def test_a_finished_job_a_finished_sender_and_empty_text(self):
+        self.assertEqual(self.send(self.p1, "lead", "  ")["refused"], "text")
+        self.store.update_attempt(self.p2["id"], finished_at=self.clock.isoformat())
+        self.assertEqual(self.send(self.p2, "lead", "too late")["refused"], "sender")
+        self.store.set_state(self.tid, "stopping", "owner stopped it")
+        self.assertEqual(self.send(self.lead, "p1", "hi"),
+                         {"ok": False, "refused": "finished", "error": "this job has finished"})
+        self.assertEqual(self.send(None, "builders", "hi")["refused"], "finished")
+        self.assertEqual(self.rows(), [])
+
+    def test_a_sender_of_another_job_cannot_reach_this_one(self):
+        other = self.store.create_team("o/r", "Other", TEAM, ["o/r"])
+        stranger = self.store.attempt(self.store.new_attempt(other, "b", "/w", "local", piece_id="p1", role="builder"))
+        self.assertEqual(self.send(stranger, "p2", "hi")["refused"], "sender")
+        self.assertEqual(self.rows(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

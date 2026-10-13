@@ -582,7 +582,7 @@ class AgentMessageStoreTests(unittest.TestCase):
         self.store.take_checkpoints(self.tid)
         version = self.store.thread(self.tid)["version"]
         result = self.send(self.p2, "lead", "", "Is the port 8080?", urgent=True)
-        self.assertEqual(result, {"id": result["id"], "woke": True, "left": 11, "wakes_left": 3})
+        self.assertEqual(result, {"id": result["id"], "woke": True, "left": 11, "wakes_left": 3, "held": False})
         self.assertEqual(self.store.checkpoints(self.tid), ["agent-message:p2"])
         self.assertGreater(self.store.thread(self.tid)["version"], version)
         row, = self.store.agent_messages(self.tid)
@@ -740,6 +740,80 @@ class AgentMessageStoreTests(unittest.TestCase):
         self.send(0, "builder", "p1", "owner says hi")
         self.refused("repeat", 0, "builder", "p1", "owner says hi")  # the owner is held to it too
         self.assertEqual(len(self.store.agent_messages(self.tid)), 6)
+
+    def test_a_broadcast_stores_one_row_and_event_per_unfinished_piece(self):
+        self.store.update_piece(self.tid, "p2", state="merged")
+        self.store.update_piece(self.tid, "p3", state="stuck")
+        self.tick()
+        result = self.store.add_agent_broadcast(self.tid, self.lead, "use v2", urgent=True)
+        self.assertEqual((result["to"], result["held"], result["skipped"], result["woke"], result["left"]),
+                         (["p1", "p3"], ["p3"], [], False, None))
+        rows = self.store.agent_messages(self.tid)
+        self.assertEqual([(r["id"], r["to_role"], r["to_piece"], r["from_role"], r["urgent"]) for r in rows],
+                         [(result["ids"][0], "builder", "p1", "lead", 1), (result["ids"][1], "builder", "p3", "lead", 1)])
+        self.assertEqual([e["event"]["to"] for e in self.agent_events()], ["p1", "p3"])
+        self.assertEqual(self.store.checkpoints(self.tid), [])
+        self.store.update_piece(self.tid, "p1", state="cancelled")
+        self.store.update_piece(self.tid, "p3", state="merged")
+        with self.assertRaises(store_module.AgentMessageRefused) as caught:
+            self.store.add_agent_broadcast(self.tid, 0, "anyone?")
+        self.assertEqual(caught.exception.limit, "address")
+
+    def test_a_broadcast_is_all_or_nothing(self):
+        self.send(self.lead, "builder", "p3", "first")
+        with self.assertRaises(store_module.AgentMessageRefused) as caught:  # the third row would be the job's fourth
+            self.store.add_agent_broadcast(self.tid, self.lead, "all", limits={"messages_per_job": 3})
+        self.assertEqual(caught.exception.limit, "messages_per_job")
+        self.assertEqual(self.store.agent_messages(self.tid)[-1]["text"], "first")
+        calls = []
+
+        def fail_on_the_second(db, thread_id):
+            calls.append(thread_id)
+            if len(calls) == 2:
+                raise sqlite3.OperationalError("disk")
+            return real(self.store, db, thread_id)
+
+        real = Store._bump_thread
+        with mock.patch.object(Store, "_bump_thread", autospec=True,
+                               side_effect=lambda s, db, tid: fail_on_the_second(db, tid)):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.store.add_agent_broadcast(self.tid, self.lead, "half")
+        self.assertEqual([m["text"] for m in self.store.agent_messages(self.tid)], ["first"])
+        self.assertEqual(len(self.agent_events()), 1)
+        self.store.set_state(self.tid, "stopping", "owner stopped it")
+        with self.assertRaises(PermissionError):
+            self.store.add_agent_broadcast(self.tid, self.lead, "stopped")
+
+    def test_a_broadcast_skips_the_builders_it_would_repeat_to(self):
+        self.send(self.lead, "builder", "p2", "use v2")
+        result = self.store.add_agent_broadcast(self.tid, self.lead, "use v2")
+        self.assertEqual((result["to"], result["skipped"]), (["p1", "p3"], ["p2"]))
+        self.assertEqual([m["to_piece"] for m in self.store.agent_messages(self.tid)], ["p2", "p1", "p3"])
+        with self.assertRaises(store_module.AgentMessageRefused) as caught:  # every builder has it now
+            self.store.add_agent_broadcast(self.tid, self.lead, "use v2")
+        self.assertEqual(caught.exception.limit, "repeat")
+        self.assertEqual(len(self.store.agent_messages(self.tid)), 3)
+        # The owner's "use v2" is another sender's, so no repeat.
+        self.assertEqual(self.store.add_agent_broadcast(self.tid, 0, "use v2")["skipped"], [])
+
+    def test_permit_is_asked_about_the_sender_the_transaction_reads(self):
+        asked = []
+
+        def permit(*args):
+            asked.append(args)
+            return "no" if args[0] == "piece-review" else None
+
+        reviewer = self.store.new_attempt(self.tid, "b", "/w", "local", piece_id="p1", role="piece-review")
+        with self.assertRaises(store_module.AgentMessageRefused) as caught:
+            self.store.add_agent_message(self.tid, reviewer, "builder", "p1", "hi", permit=permit)
+        self.assertEqual((caught.exception.limit, str(caught.exception)), ("not-allowed", "no"))
+        self.store.add_agent_message(self.tid, self.p1, "builder", "p2", "hi", permit=permit)
+        with self.assertRaises(store_module.AgentMessageRefused):
+            self.store.add_agent_broadcast(self.tid, reviewer, "all", permit=permit)
+        self.store.add_agent_broadcast(self.tid, 0, "all", permit=permit)
+        self.assertEqual(asked, [("piece-review", "p1", "builder", "p1"), ("builder", "p1", "builder", "p2"),
+                                 ("piece-review", "p1", "builders", ""), ("owner", "", "builders", "")])
+        self.assertEqual(len(self.store.agent_messages(self.tid)), 4)
 
     def test_ping_pong_between_two_addresses_stops_until_a_piece_moves(self):
         for n in range(3):
