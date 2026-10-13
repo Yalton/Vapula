@@ -1,7 +1,6 @@
 [Unit]
 Description=Fleet credential broker (owns frontier OAuth; per-worker grants)
-After=network-online.target headroom-proxy.service
-Wants=network-online.target
+After=headroom-proxy.service
 
 [Service]
 Type=simple

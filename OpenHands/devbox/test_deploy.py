@@ -783,6 +783,13 @@ class DeployTests(unittest.TestCase):
         for key in ("After", "Wants", "Requires"):
             self.assertNotIn("network-online.target", " ".join(service.get(key, [])))
 
+    def test_no_user_unit_orders_on_network_online_target(self):
+        # vap-qkda: these are user units, and the devhost user manager has no
+        # network-online.target, so After=/Wants= on it would order nothing.
+        for unit in sorted(SRC.glob("*.service")):
+            settings = [line for line in unit.read_text().splitlines() if not line.startswith("#")]
+            self.assertNotIn("network-online.target", "\n".join(settings), unit.name)
+
     def test_watchdog_reaches_the_scanners_beads_server_stubs(self):
         # vap-ek2: the watchdog heartbeats fleet claims through the same
         # server-mode stubs the scanner made, inside its writable beads tree.
