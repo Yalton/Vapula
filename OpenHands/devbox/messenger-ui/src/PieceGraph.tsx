@@ -4,7 +4,7 @@ import { flowEnds, layoutPieces } from "./graph";
 import type { Contact, Piece, Review, Team } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 import { stateLabel } from "./TeamJobs";
-import { pieceBuilder, pieceOpen, pieceReviewer } from "./timeline";
+import { pieceBuilder, pieceOpen, pieceReviewer, REVIEWER_NOT_STARTED } from "./timeline";
 import { shortDuration, when } from "./time";
 
 /** Roomy cards and lanes for the graph's dedicated view. */
@@ -27,8 +27,8 @@ export function finalState(jobState: string, reviews: Review[]): FinalState {
 }
 
 /** Who a piece's box names: its reviewer while in review, else its builder. */
-function onPiece(p: Piece, team: Team, reviews: Review[]): { agent: string; role: "builder" | "reviewer" } {
-  if (p.state === "reviewing") return { role: "reviewer", agent: pieceReviewer(p.id, team, reviews) };
+function onPiece(p: Piece): { agent: string; role: "builder" | "reviewer" } {
+  if (p.state === "reviewing") return { role: "reviewer", agent: pieceReviewer(p) };
   return { role: "builder", agent: pieceBuilder(p) };
 }
 
@@ -241,7 +241,7 @@ export function PieceGraph({ pieces, reviews, team, jobState, agent, selected, o
         {pieces.map((p) => {
           const n = at.get(p.id)!;
           const on = selected === p.id;
-          const who = onPiece(p, team, reviews);
+          const who = onPiece(p);
           const since = shortDuration(now - when(p.state_changed_at));
           const after = p.depends_on.filter((d) => byId.has(d)).map((d) => byId.get(d)!.title);
           const order = after.length ? `after: ${after.join(", ")}`
@@ -253,7 +253,7 @@ export function PieceGraph({ pieces, reviews, team, jobState, agent, selected, o
                  style={{ left: pieceX(n.column), top: rowY(n.row), width: W, height: H }}
                  onMouseEnter={() => setHover(p.id)} onMouseLeave={() => setHover(null)}>
               <div role="button" tabIndex={0} aria-pressed={on}
-                   aria-label={`${p.title}, ${p.state}, ${who.agent ? `${name(who.agent)} ${who.role}` : "unassigned"}, ${order}`}
+                   aria-label={`${p.title}, ${p.state}, ${who.agent ? `${name(who.agent)} ${who.role}` : who.role === "reviewer" ? REVIEWER_NOT_STARTED : "unassigned"}, ${order}`}
                    title={[p.title, p.note || p.description].filter(Boolean).join("\n\n")}
                    className="absolute inset-0 flex cursor-pointer flex-col rounded-lg px-2.5 py-1.5"
                    onFocus={() => setFocus(p.id)} onBlur={() => setFocus(null)}
@@ -268,7 +268,8 @@ export function PieceGraph({ pieces, reviews, team, jobState, agent, selected, o
                     <span id={`${uid}-${p.id}-who`} className="flex min-w-0 items-center gap-1.5">
                       <span className="piece-agent truncate font-medium">{name(who.agent)}</span>
                       <span className="piece-meta shrink-0">{who.role}</span></span>
-                  </> : <span id={`${uid}-${p.id}-who`} className="piece-meta italic">unassigned</span>}
+                  </> : <span id={`${uid}-${p.id}-who`} className="piece-meta italic">
+                    {who.role === "reviewer" ? REVIEWER_NOT_STARTED : "unassigned"}</span>}
                 </div>
                 <div className="piece-meta truncate pr-14 text-[11px] leading-4" data-testid="piece-status">
                   {stateLabel(p.state)}{since ? ` · ${since}` : ""}</div>

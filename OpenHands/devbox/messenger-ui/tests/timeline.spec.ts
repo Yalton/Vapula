@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import type { Piece, Review } from "../src/api";
+import type { Piece } from "../src/api";
 import { addressLabel, eventActor, messageTouches } from "../src/timeline";
 
 const team = { lead: "lead", builders: ["b1"], piece_reviewer: "rev", final_reviewer: "fin", max_parallel: 2 };
@@ -8,7 +8,8 @@ const pieces = [{ id: "p1", title: "Lobby", builder: "b1" }] as Piece[];
 test("each team role names its agent", () => {
   expect(eventActor("lead", "", team, pieces)).toEqual({ label: "Lead", agent: "lead" });
   expect(eventActor("builder", "p1", team, pieces)).toEqual({ label: "Builder · Lobby", agent: "b1" });
-  expect(eventActor("piece-review", "p1", team, pieces)).toEqual({ label: "Reviewer · Lobby", agent: "rev" });
+  // No review attempt yet: the team's piece reviewer is no guess, since a same-model swap reviews as another agent.
+  expect(eventActor("piece-review", "p1", team, pieces)).toEqual({ label: "Reviewer · Lobby", agent: "" });
   expect(eventActor("final-review", "", team, pieces)).toEqual({ label: "Final review", agent: "fin" });
 });
 
@@ -16,14 +17,19 @@ test("an unknown role has no actor", () => {
   expect(eventActor("planner" as never, "", team, pieces)).toBeNull();
 });
 
-test("a piece review names the agent that wrote the piece's latest review", () => {
-  const reviews = [
-    { piece_id: "p1", kind: "piece", round: 1, agent: "old-rev", model: "m", verdict: "changes", notes: [] },
-    { piece_id: "p1", kind: "piece", round: 2, agent: "new-rev", model: "m", verdict: "approve", notes: [] },
-    { piece_id: "", kind: "final", round: 1, agent: "fin", model: "m", verdict: "approve", notes: [] },
-  ] as Review[];
-  expect(eventActor("piece-review", "p1", team, pieces, reviews)).toEqual({ label: "Reviewer · Lobby", agent: "new-rev" });
-  expect(eventActor("piece-review", "p2", team, pieces, reviews)).toEqual({ label: "Reviewer · p2", agent: "rev" });
+test("each piece review event names the agent of its own review attempt", () => {
+  const reviewed = [{ id: "p1", title: "Lobby", builder: "b1",
+    review_attempts: [{ event_seq: 10, agent: "first" }, { event_seq: 20, agent: "swap" }] }] as Piece[];
+  // Round one's events keep round one's agent after a swap runs round two.
+  expect(eventActor("piece-review", "p1", team, reviewed, 15)).toEqual({ label: "Reviewer · Lobby", agent: "first" });
+  expect(eventActor("piece-review", "p1", team, reviewed, 21)).toEqual({ label: "Reviewer · Lobby", agent: "swap" });
+  expect(eventActor("piece-review", "p1", team, reviewed, 5)).toEqual({ label: "Reviewer · Lobby", agent: "" });
+  // With no event, the live (latest) attempt's agent.
+  expect(eventActor("piece-review", "p1", team, reviewed)).toEqual({ label: "Reviewer · Lobby", agent: "swap" });
+  const name = (id: string) => id.toUpperCase();
+  expect(addressLabel("reviewer:p1", team, reviewed, name)).toBe("SWAP · p1 reviewer");
+  expect(addressLabel("reviewer:p1", team, reviewed, name, 15)).toBe("FIRST · p1 reviewer");
+  expect(addressLabel("reviewer:p1", team, pieces, name)).toBe("p1 reviewer (not started)");
 });
 
 test("events outside a team job have no actor", () => {
@@ -33,9 +39,9 @@ test("events outside a team job have no actor", () => {
 
 test("team message addresses name their agent and piece", () => {
   const name = (id: string) => id.toUpperCase();
-  const label = (address: string) => addressLabel(address, team, pieces, [], name);
+  const label = (address: string) => addressLabel(address, team, pieces, name);
   expect(["lead", "owner", "builders", "p1", "reviewer:p1", "final-reviewer", "p9"].map(label))
-    .toEqual(["Lead", "You", "All builders", "B1 · p1", "REV · p1 reviewer", "FIN · final reviewer", "p9"]);
+    .toEqual(["Lead", "You", "All builders", "B1 · p1", "p1 reviewer (not started)", "FIN · final reviewer", "p9"]);
 });
 
 test("a team message belongs to its sender's piece and its recipient's", () => {

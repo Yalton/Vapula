@@ -786,17 +786,21 @@ already running.
 To change one job's team, open the job and press **Change team**. That edits
 only this job, can add or remove repositories, and wakes a job that needs you.
 Every agent in a team must be unarchived and take direct tasks, or the job (or
-the change) is refused. The lead is shown the team's builders cheapest tier first and picks a builder for each piece. If the piece
-reviewer would run the same model that built the piece, the Messenger reviews
-with a different local model instead (`review_models` in `messenger.json`
-first, then another local fleet agent's model) and says so in the piece's
-note. A different model is preferred, not required: when no other model is
-available, the builder's own model reviews the piece, and the piece's note,
-the review attempt's detail and the job's timeline say it was a same-model
-review. If a piece's reviewer fails and no other reviewer can replace it, the
-retry also falls back once to the builder's local model, unless the failed
-review already ran on it; a second failure waits for you. Map each local builder model to a reviewer model in `review_models`
-(for example `{"ornith-1.5-q4": "qwen3.8-27b-q4"}`) to avoid that.
+the change) is refused. The lead is shown the team's builders cheapest tier first and picks a builder for each piece. Every model the fleet runs is an agent you can see in Fleet settings: nothing
+reviews on a model that no agent has. If the piece reviewer would run the
+same model that built the piece, another fleet agent reviews instead: the
+first unarchived local agent that takes direct tasks and runs a model none of
+the piece's builders used. That agent is the review's agent, so the piece's
+note ("reviewed by Qwen (@qwen) instead of Forge: same model as the builder"),
+the task map and the timeline name it. A different model is preferred, not
+required: when no such agent exists, the team's piece reviewer reviews on the
+builder's own model, and the piece's note, the review attempt's detail and the
+job's timeline say it was a same-model review. If a piece's reviewer fails and
+no other reviewer can replace it, the retry falls back once to the builder's
+own local agent, unless the failed review already ran on its model; a second
+failure waits for you. To avoid same-model reviews, add a local agent on
+another model in Fleet settings. A leftover `review_models` key in
+`messenger.json` is ignored.
 
 ### States
 

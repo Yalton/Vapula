@@ -435,12 +435,28 @@ test("each piece shows who is on it, how long it has been in its state, and its 
   await openJob(page, /Build the arcade/);
   const name = await agentNames(page);
   const scoreboard = page.getByRole("button", { name: "Scoreboard, reviewing" });
-  // The reviewer the piece's last review recorded, not the team's piece reviewer.
-  await expect(scoreboard).toContainText(name.codex);
+  // The agent its live review attempt runs as (a same-model swap): not round one's, not the team's piece
+  // reviewer, and not a later attempt that failed to launch.
+  await expect(scoreboard).toContainText(name.frontier);
+  await expect(scoreboard).not.toContainText(name.codex);
+  await expect(scoreboard).not.toContainText(name.claude);
+  await expect(scoreboard).toHaveAttribute("title", /instead of Claude: same model as the builder/);
   await expect(scoreboard).toContainText("reviewing · 4m");
   await expect(page.getByRole("link", { name: "PR #12", exact: true })).toHaveAttribute("href", "https://g/o/r/pulls/12");
   await page.clock.fastForward("02:00");
   await expect(scoreboard).toContainText("reviewing · 6m");
+});
+
+test("each review round's events name the agent that ran that round", async ({ page }) => {
+  await openJob(page, /Build the arcade/);
+  const name = await agentNames(page);
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
+  const row = (text: string) => page.locator("div.flex.items-start.gap-3", { hasText: text }).last();
+  // Round two ran as a same-model swap; round one's events keep round one's agent.
+  await expect(row("Round one: the font is wrong.")).toContainText(name.codex);
+  await expect(row("Round one: the font is wrong.")).not.toContainText(name.frontier);
+  await expect(row("Round two: checking the font fix.")).toContainText(name.frontier);
+  await expect(row("Round two: checking the font fix.")).not.toContainText(name.codex);
 });
 
 test("a building piece names its builder", async ({ page }) => {
@@ -649,9 +665,10 @@ test("the To picker sends to one agent and shows a refusal", async ({ page }) =>
   await page.getByRole("button", { name: "Chat", exact: true }).click();
   const picker = page.getByRole("combobox", { name: "To" });
   await expect(picker).toHaveValue("lead");
-  // Netcode (p1) has merged, so only Lobby's builder and reviewer are offered.
+  // Netcode (p1) has merged, so only Lobby's builder and reviewer are offered. Lobby's review has not
+  // started, and a same-model swap may give it to another agent than the team's, so it names no one yet.
   expect(await picker.locator("option").allTextContents()).toEqual(["Lead", `${name.codex} · p2 — Lobby`,
-    `${name.claude} · p2 reviewer — Lobby`, `${name.frontier} · final reviewer`, "All builders"]);
+    "p2 reviewer (not started) — Lobby", `${name.frontier} · final reviewer`, "All builders"]);
   const urgent = page.getByRole("checkbox", { name: "Urgent" });
   await expect(urgent).toHaveCount(0);
   // The lead is today's route, unchanged; answered here so the seeded job is not woken.

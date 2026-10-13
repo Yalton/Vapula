@@ -81,14 +81,3 @@ def builder_order(team, settings):
                       {"agent": agent.id, "name": agent.name, "tier": tier, "model": agent.engine.model_for()}))
     return [entry for _, _, entry in sorted(found, key=lambda item: item[:2])]
 
-
-def reviewer_engine(builder_model, reviewer_model, review_models, local_endpoint):
-    """A local engine to review with instead, when the reviewer would review its own model."""
-    if not builder_model or builder_model != reviewer_model:
-        return None
-    pairs = dict(review_models)
-    model = pairs.get(builder_model) or next(
-        (m for pair in review_models for m in pair if m != builder_model), "")
-    if not model or model == builder_model:
-        return None
-    return fleet_settings.ResolvedEngine("opencode", "local", model, local_endpoint)

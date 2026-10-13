@@ -13,7 +13,7 @@ import { clockTime, duration, fullTime, shortDuration, when } from "./time";
 
 
 type Entry =
-  | { kind: "event"; at: number; event: CachedEvent["event"]; series: number; bead_seq: number; origin?: CachedEvent["origin"]; index: number; actor: Actor | null; sectionStart?: boolean }
+  | { kind: "event"; at: number; event: CachedEvent["event"]; seq: number; series: number; bead_seq: number; origin?: CachedEvent["origin"]; index: number; actor: Actor | null; sectionStart?: boolean }
   | { kind: "message"; at: number; message: OwnerMessage; key: number };
 type EventEntry = Extract<Entry, { kind: "event" }>;
 type DisplayEntry = Entry
@@ -39,8 +39,8 @@ function displayEvent(event: CachedEvent["event"]): CachedEvent["event"] {
 
 /** Agent events and the owner's messages in one timeline, ordered by time; a team job's events carry who wrote them. */
 function timeline(visible: CachedEvent[], messages: OwnerMessage[], thread: Thread | null): Entry[] {
-  const entries: Entry[] = visible.map(({ event, series, bead_seq, origin, role, piece_id }, index) => ({ kind: "event", at: when(event.timestamp), event, series, bead_seq, origin, index,
-    actor: eventActor(role, piece_id, thread?.team, thread?.pieces, thread?.reviews) }));
+  const entries: Entry[] = visible.map(({ event, seq, series, bead_seq, origin, role, piece_id }, index) => ({ kind: "event", at: when(event.timestamp), event, seq, series, bead_seq, origin, index,
+    actor: eventActor(role, piece_id, thread?.team, thread?.pieces, seq) }));
   messages.forEach((message, key) => entries.push({ kind: "message", at: when(message.created_at), message, key }));
   // Stable: anything without a usable time keeps its place relative to its own kind.
   let previousSection: string | undefined;
@@ -191,8 +191,8 @@ function ActivityBlock({ events, all, visibleLength, subagents, actor }: { event
 
 /** A message between the team's agents, or the owner's to one of them: "Clio · p2 → Lead" over its text.
  * Delivery is not shown: there are no read receipts yet. */
-function AgentMessageRow({ event, at, label }: { event: CachedEvent["event"]; at: number; label: (address: string) => string }) {
-  const from = label(String(event.from ?? "")), to = label(String(event.to ?? ""));
+function AgentMessageRow({ event, at, seq, label }: { event: CachedEvent["event"]; at: number; seq: number; label: (address: string, seq?: number) => string }) {
+  const from = label(String(event.from ?? ""), seq), to = label(String(event.to ?? ""), seq);
   return <div data-testid="agent-message" className="rounded-xl border border-white/8 bg-white/[.025] px-4 py-2 text-xs text-slate-400">
     <div className="flex min-w-0 items-center gap-2">
       <MessagesSquare size={14} aria-hidden="true" className="shrink-0 text-violet-300" />
@@ -450,7 +450,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   const identity = agentIdentity(agent);
   const contactOf = (id: string) => contactFor(contacts, id);
   const nameOf = (id: string) => agentIdentity(contactOf(id)).name;
-  const label = (address: string) => addressLabel(address, thread.team, thread.pieces ?? [], thread.reviews ?? [], nameOf);
+  const label = (address: string, seq?: number) => addressLabel(address, thread.team, thread.pieces ?? [], nameOf, seq);
   // An open team job's message box can write to one agent (TEAM_FINISHED in messenger/store.py refuses the rest).
   const openTeam = thread.kind === "team" && Boolean(thread.team) && !["merged", "failed", "stopping", "stopped"].includes(thread.state);
   const openPieces = (thread.pieces ?? []).filter(pieceOpen);
@@ -628,7 +628,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
               <div className="mt-1 text-right text-[11px] text-slate-400"><Stamp at={entry.at} />
                 {!entry.message.delivered && <span className="ml-2 rounded bg-amber-400/15 px-1.5 py-0.5 text-amber-200">queued</span>}</div>
             </div> : entry.kind === "event" && entry.event.type === PROMPT ? <KickoffPrompt text={contentText(entry.event.text)} at={entry.at} />
-            : entry.kind === "event" && entry.event.type === AGENT_MESSAGE ? <AgentMessageRow event={entry.event} at={entry.at} label={label} />
+            : entry.kind === "event" && entry.event.type === AGENT_MESSAGE ? <AgentMessageRow event={entry.event} at={entry.at} seq={entry.seq} label={label} />
             : entry.kind === "activity" ? <ActivityBlock events={entry.events} all={all} visibleLength={visible.length} subagents={subagents} actor={entry.actor} /> : entry.kind === "event" && isUserMessage(entry.event) && entry.origin === "controller" ?
               <details data-testid="controller-prompt" className="group rounded-xl border border-white/8 bg-white/[.025] text-xs text-slate-400">
                 <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5"><ChevronDown size={15} className="transition group-open:rotate-180" />Instructions sent to agent</summary>

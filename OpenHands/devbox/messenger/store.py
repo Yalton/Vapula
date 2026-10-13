@@ -992,6 +992,19 @@ class Store:
             "SELECT piece_id, agent FROM attempts WHERE thread_id = ? AND role = 'builder' AND agent != ''"
             " ORDER BY id", (thread_id,))}
 
+    def review_attempts(self, thread_id):
+        """{piece_id: [{"event_seq", "agent"}, ...]}: each piece's review attempts that started, oldest first.
+
+        An attempt's own events come after its event_seq, so the UI names each review event's agent
+        from the attempt it belongs to. A launch-failed attempt never reviewed, so it is left out.
+        """
+        found = {}
+        for row in self._rows("SELECT piece_id, agent, event_seq FROM attempts WHERE thread_id = ?"
+                              " AND role = 'piece-review' AND agent != '' AND status != 'launch-failed'"
+                              " ORDER BY id", (thread_id,)):
+            found.setdefault(row["piece_id"], []).append({"event_seq": row["event_seq"], "agent": row["agent"]})
+        return found
+
     def pieces(self, thread_id):
         rows = self._rows("SELECT * FROM pieces WHERE thread_id = ? ORDER BY created_seq", (thread_id,))
         for row in rows:

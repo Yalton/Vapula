@@ -56,15 +56,6 @@ LABEL = "agent"
 MESSENGER_ORG = os.environ.get("FLEET_MESSENGER_ORG", "fleet")
 DISCOVERIES_FILE = ".fleet-discoveries.json"
 
-# The second local rung. A rung is only worth having if it fails differently, so
-# this is coder-tuned rather than another general model: Nemotron's failure on
-# agent-integration-lab#3 was misreading another module's load-before-mutate
-# contract, which is the kind of thing a coder model is likelier to check.
-# Costs GPU time, not money, so it belongs below any paid tier. `qwen3.8:27b` is
-# deliberately not used: its chat template rejects the mid-conversation system
-# messages OpenHands always sends, and ollama cannot override a template.
-CODER_MODEL = os.environ.get("FLEET_CODER_MODEL", "openai/qwen3-coder:30b")
-
 # One RTX 4090 runs one 30B model at a time; ollama serialises the rest. Spawning
 # more than this produces a queue, not throughput. API-backed fleets can raise it.
 MAX_SPAWN_PER_CYCLE = 2
