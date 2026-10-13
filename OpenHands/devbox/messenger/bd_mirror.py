@@ -8,10 +8,19 @@ from pathlib import Path
 
 
 class BeadsMirror:
-    # Routine calls take under a second, so a short timeout keeps a stuck bd from stalling a controller tick.
-    # Only a first-time bd init, which builds an embedded Dolt store, needs longer: about 3 s idle, 8 s under load.
-    def __init__(self, db_dir, bd_bin="bd", timeout=10, init_timeout=60):
-        self.db_dir, self.bd_bin, self.timeout, self.init_timeout = Path(db_dir), bd_bin, timeout, init_timeout
+    # Every bd call opens the embedded Dolt store and replays its journal, so it is bound by disk latency, not
+    # CPU. devhost's disk is a virtual HDD that is often busy with worker builds: there a list takes 2-5 s and a
+    # create 3-17 s (vap-eext), against about 0.7 s and 1.3 s on tmpfs. The timeouts only catch a bd that is
+    # truly stuck. Writes get the most room, because a killed create has often already landed, and a retry
+    # then creates a duplicate bead (create_child has no external ref to find the first one by).
+    # A first-time bd init builds the store, so it gets init_timeout; a repeat init on an existing store is a read.
+    def __init__(self, db_dir, bd_bin="bd", timeout=30, write_timeout=60, init_timeout=60):
+        self.db_dir, self.bd_bin = Path(db_dir), bd_bin
+        self.timeout, self.write_timeout, self.init_timeout = timeout, write_timeout, init_timeout
+
+    def _write(self, *args):
+        """Run a bd command that changes the workspace: create, dep add, close."""
+        return self._run(*args, _timeout=self.write_timeout)
 
     def _run(self, *args, _cwd=None, _timeout=None):
         cmd = [self.bd_bin]
@@ -55,7 +64,7 @@ class BeadsMirror:
         for issue in matches:
             if issue.get("external_ref") == ref and issue.get("issue_type") == "epic":
                 return issue["id"]
-        return self._created(self._run("create", title[:120], "-t", "epic", "--external-ref",
+        return self._created(self._write("create", title[:120], "-t", "epic", "--external-ref",
                                        ref, "--json"))
 
     def _issues(self):
@@ -67,14 +76,14 @@ class BeadsMirror:
     def create_epic(self, title, description, parent_id, thread_id, epic_id):
         ref = f"messenger-{thread_id}-{epic_id}"
         found = self._by_ref(ref)
-        return found or self._created(self._run("create", title[:120], "-t", "epic", "-d", description,
+        return found or self._created(self._write("create", title[:120], "-t", "epic", "-d", description,
                                           "--parent", parent_id, "--external-ref", ref, "--json"))
 
     def create_child(self, title, description, parent_id, after_id):
-        new = self._created(self._run("create", title[:120], "-d", description, "--parent", parent_id,
+        new = self._created(self._write("create", title[:120], "-d", description, "--parent", parent_id,
                                       "--json"))
         if after_id:
-            self._run("dep", "add", new, after_id)
+            self._write("dep", "add", new, after_id)
         return new
 
     def create_piece(self, title, description, parent_id, depends_on_ids, external_ref=None):
@@ -82,7 +91,7 @@ class BeadsMirror:
         bead = self._by_ref(external_ref) if external_ref else None
         if bead is None:
             if external_ref:
-                bead = self._created(self._run("create", title[:120], "-d", description, "--parent", parent_id,
+                bead = self._created(self._write("create", title[:120], "-d", description, "--parent", parent_id,
                                                "--external-ref", external_ref, "--json"))
             else:
                 bead = self.create_child(title, description, parent_id, None)
@@ -93,7 +102,7 @@ class BeadsMirror:
         for other in depends_on_ids:
             if bead != other:
                 try:
-                    self._run("dep", "add", bead, other)
+                    self._write("dep", "add", bead, other)
                 except RuntimeError:
                     existing = json.loads(self._run("dep", "list", bead, "--json") or "[]")
                     if not any(item.get("id") == other for item in existing):
@@ -104,4 +113,4 @@ class BeadsMirror:
         issue = data[0] if isinstance(data, list) and data else data
         if isinstance(issue, dict) and issue.get("status") == "closed":
             return
-        self._run("close", bead_id, "--reason", reason[:300])
+        self._write("close", bead_id, "--reason", reason[:300])

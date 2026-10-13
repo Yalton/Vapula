@@ -163,7 +163,8 @@ doctor report the proxy as down. Rather than move the proxy onto the LAN, a
 also lets any agent running directly on devhost use the ordinary
 `OPENAI_BASE_URL=http://127.0.0.1:8787/v1`.
 
-**Headroom refuses RFC1918 upstreams by default.** mlbox is a private address, so
+**Headroom refuses RFC1918 upstreams by default.** Its OpenAI upstream (llmhost
+llama-server since 2026-10-13, mlbox Ollama before) is a private address, so
 without `HEADROOM_ALLOWED_BASE_URLS` every request fails closed as SSRF. This is
 the single most important line in `proxy.env`.
 
@@ -714,6 +715,33 @@ adds the labeler to `fleet.trusted_labelers`. The scan log shows
 scanner cannot read in full logs `label timeline unreadable` and the issue waits
 for a later scan; an issue list it cannot read in full logs
 `issue list unreadable` and that repository's beads are left untouched.
+
+**An issue edited after its label is not worked.** The worker runs the issue
+text as it was when the scanner first saw the trusted label. That text is the
+bead's own title and description. If the issue's title or body has changed
+since then, dispatch does not launch it. The bead gets `hold:issue-edited`,
+metadata `issue_edit_hold` says why, and the issue gets one comment starting
+`<!-- fleet-issue-edited:<digest> -->`. The scan log shows `the issue was edited
+after the trusted agent label; not launched, held for a trusted re-label`. To
+have it worked as it now reads, a trusted user removes and re-applies `agent`.
+The next scan logs `re-snapshotted after <user> re-applied the agent label; hold
+released`. A label applied before the hold does not count.
+
+**Nothing may change between the trusted label and the scan.** Gitea moves an
+issue's `updated_at` on any edit, comment or label change, and a body edit
+leaves no other trace. So the scanner takes text only when `updated_at` is
+within 2 seconds of the trusted label event. This applies to a new pickup, a
+re-snapshot, and a bead from before snapshots existed. Otherwise:
+
+- a new issue is skipped with a comment starting
+  `<!-- fleet-changed-after-label:<event id> -->`, and the log shows
+  `changed after its agent label`;
+- a held bead stays held, and the log shows `still held; the issue changed
+  after <user> re-applied the agent label`.
+
+Either way, re-apply `agent` and leave the issue alone until the next scan.
+The fleet's own comments come before the re-label they ask for, so they never
+block it.
 
 **Known risk: grandfathered beads.** The check gates new pickups only. An issue
 that already had a bead before 2026-10-12, whoever labelled it, keeps running

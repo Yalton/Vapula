@@ -299,7 +299,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(parsed["permission"], {
             "edit": {"*": "deny", ".fleet-plan.json": "allow", "workspace/.fleet-plan.json": "allow"},
             "bash": "deny", "webfetch": "deny", "websearch": "deny", "searxng_*": "deny",
-            "external_directory": "deny", "doom_loop": "deny", "read": "allow", "skill": "deny"})
+            "task": "deny", "external_directory": "deny", "doom_loop": "deny", "read": "allow",
+            "skill": "deny"})
         self.assertEqual(list(parsed["permission"]["edit"])[0], "*")  # last match wins: deny first
         self.assertIn("fleet", parsed["provider"])
         self.assertEqual(model, opencode_worker.prompt_model("local"))
@@ -313,6 +314,13 @@ class ConfigTests(unittest.TestCase):
         builder = json.loads(opencode_worker.config("local")[0])
         self.assertEqual(reviewer["permission"]["skill"], "deny")
         self.assertNotIn("skill", builder["permission"])
+
+    def test_read_only_workers_cannot_delegate_to_a_task_subagent_but_builders_can(self):
+        # A reviewer that cannot run commands handed them to a subagent, which looped to the deadline.
+        for provider in ("local", "codex"):
+            reviewer = json.loads(opencode_worker.config(provider, "tok", read_only=True)[0])
+            self.assertEqual(reviewer["permission"]["task"], "deny")
+        self.assertNotIn("task", json.loads(opencode_worker.config("local")[0])["permission"])
 
     def test_worker_config_decides_every_default_ask_rule(self):
         # OpenCode 1.18.29 asks for doom_loop, *.env reads and external_directory.

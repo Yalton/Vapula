@@ -67,8 +67,11 @@ def read_only_permission(writable: tuple[str, ...] = (), *, local: bool = False,
     edit = {"*": "deny"}
     for name in launch.writable_names(writable):
         edit[name] = edit[f"workspace/{name}"] = "allow"
+    # task is denied too: a reviewer told it cannot run commands delegated them to
+    # a Task subagent, which had the same denials and looped until the deadline.
+    # Claude Code's read-only workers have no Task tool either.
     rules = {**headless_permission(), "edit": edit, "bash": "deny", "webfetch": "deny",
-             "websearch": "deny", f"{SEARCH_MCP_NAME}_*": "deny"}
+             "websearch": "deny", "task": "deny", f"{SEARCH_MCP_NAME}_*": "deny"}
     # Local read-only reviewers have repeatedly loaded unrelated skills instead
     # of returning a verdict. They need repository reads, not the skill tool.
     if local:

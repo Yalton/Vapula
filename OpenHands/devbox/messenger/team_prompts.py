@@ -86,8 +86,10 @@ The piece: {title}
 {description}
 Done when: {acceptance}
 {lead_note}
-See the change with: git diff {starting_sha} HEAD
-You may read files and run the tests. Your edits are thrown away; only your verdict counts.
+The piece's changes since commit {starting_sha}:
+{changed}
+You can read files but cannot run commands (no shell, git or tests), so do not try; read the changed files
+and the code they touch. Builders already ran the tests. Your edits are thrown away; only your verdict counts.
 
 Write .fleet-review.json at the workspace root as your last step, then finish:
 {{"verdict": "approve"}} when the piece meets its acceptance and nothing in it is wrong, or
@@ -105,7 +107,8 @@ The pieces that merged:
 
 The repositories, each at its integration branch:
 {repos}
-You may read files and run tests. Your edits are thrown away.
+You can read files but cannot run commands (no shell, git or tests), so do not try; read the files the
+pieces changed. Builders already ran the tests. Your edits are thrown away.
 
 Write .fleet-final-review.json at the workspace root and finish:
 {{"verdict": "approve"}} when {target} is met, or
@@ -135,8 +138,10 @@ def builder_prompt(*, request, piece, merged, verify_command, notes, previous_fa
         verify_command=verify_command)
 
 
-def piece_review_prompt(*, request, piece, starting_sha, lead_note):
+def piece_review_prompt(*, request, piece, starting_sha, lead_note, changed=()):
     return PIECE_REVIEW_PROMPT.format(request_line=_first_line(request), title=piece["title"],
+                                      changed="".join(f"- {line}\n" for line in changed).rstrip("\n")
+                                      or "- (the list is unavailable; read the files the piece's description names)",
                                       description=piece["description"], acceptance=piece["acceptance"],
                                       lead_note=f"The lead's latest note: {lead_note}\n" if lead_note else "",
                                       starting_sha=starting_sha)
@@ -147,7 +152,7 @@ def final_review_prompt(*, request, messages, pieces, bases, epic=None):
     repos = []
     for repo, sha in bases.items():
         where = "the workspace root" if repo == main else f".fleet-repos/{repo.replace('/', '__')}/"
-        repos.append(f"- {repo} at {where}: the job's changes are `git diff {sha} HEAD` there")
+        repos.append(f"- {repo} at {where}: the job's changes are everything after commit {sha}")
     return FINAL_REVIEW_PROMPT.format(
         scope=f"epic {epic['title']}" if epic else "the finished team job",
         target="this epic's acceptance" if epic else "the owner's whole request",

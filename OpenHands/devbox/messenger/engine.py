@@ -103,9 +103,18 @@ def pr_title(thread):
     return neutralize(thread["instruction"].splitlines()[0][:80])
 
 
-def pr_body(thread, assumptions):
+def _quote(text):
+    return "\n".join(f"> {line}" for line in neutralize(text).splitlines())
+
+
+def pr_body(thread, assumptions, messages=()):
+    """*messages*: the owner's messages given to the run, which may have
+    changed what it built, so a reviewer sees more than the original task."""
     parts = [f"Requested in Fleet Messenger thread `{thread['id']}`.", "", "**Task**", "",
-             "\n".join(f"> {line}" for line in neutralize(thread["instruction"]).splitlines()), ""]
+             _quote(thread["instruction"]), ""]
+    if messages:
+        parts += ["**Messages from the owner during the run**", "",
+                  "\n>\n".join(_quote(text) for text in messages), ""]
     if assumptions:
         parts += ["**Assumptions the agent made**", "", neutralize(assumptions), ""]
     parts.append("Verified by the fleet controller in an isolated, network-less container.")
@@ -640,6 +649,9 @@ class Engine:
     def _delivered(self, thread):
         """Messages already given to earlier attempts; a follow-up repeats them."""
         return [m for m in self.store.messages(thread["id"]) if m["attempt_id"] is not None]
+
+    def _steering(self, thread):
+        return [m["text"] for m in self._delivered(thread)]
 
     def worker(self, attempt):
         return isolation.Worker(attempt["container"], attempt["endpoint"], attempt["key"],
@@ -1210,7 +1222,7 @@ class Engine:
             candidate, (assumptions, request) = gated.candidate, gated.consumed
             subject = neutralize(thread["instruction"].splitlines()[0][:60])
             sha = recovery.commit(candidate, f"{subject} (fleet {thread['id']})")
-            _write_private(pr_body_path(trusted), pr_body(thread, assumptions))
+            _write_private(pr_body_path(trusted), pr_body(thread, assumptions, self._steering(thread)))
             if request is not None:
                 name, description, note = request
                 _write_private(repo_request_path(trusted), json.dumps(
@@ -1239,7 +1251,7 @@ class Engine:
         # "pr" with the state still publishing: the state write after open_pull
         # failed. open_pull returns the existing pull request.
         if attempt["stage"] in {"pushed", "pr"}:
-            body = read_bookkeeping(trusted, pr_body_path(trusted), PR_BODY) or pr_body(thread, "")
+            body = read_bookkeeping(trusted, pr_body_path(trusted), PR_BODY) or pr_body(thread, "", self._steering(thread))
             pull = self.git.open_pull(repo, head=branch, base=settings["integration_branch"],
                                       title=pr_title(thread), body=body)
             self.store.update_attempt(attempt["id"], stage="pr")
@@ -1311,7 +1323,7 @@ class Engine:
             return
         # The last bead: the thread repository is ready to land (Task 6 stages).
         collected = (_read_regular(assumptions_path(thread_repo)) or "").strip()
-        body = (pr_body(thread, collected) + "\n\n**Beads**\n\n" +
+        body = (pr_body(thread, collected, self._steering(thread)) + "\n\n**Beads**\n\n" +
                 "\n".join(f"{i}. {neutralize(b['title'])}" for i, b in enumerate(beads, 1)))
         _write_private(pr_body_path(thread_repo), body)
         self.store.update_attempt(attempt["id"], stage="committed", commit_sha=self._head(thread_repo))

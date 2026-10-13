@@ -30,7 +30,7 @@ class FinalTests(TeamCase):
         self.assertEqual(kwargs["writable"], (".fleet-final-review.json",))
         prompt = self.launch.call_args.args[1]
         bases = json.loads(self.thread()["bases_json"])
-        self.assertIn(f"git diff {bases['o/r']}", prompt)
+        self.assertIn(f"after commit {bases['o/r']}", prompt)
         self.assertTrue((Path(attempt["workspace"]) / ".fleet-repos" / "o__kit" / ".git").is_dir())
 
     def test_lead_cannot_start_final_review_while_a_builder_is_working(self):

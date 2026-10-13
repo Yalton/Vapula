@@ -91,20 +91,33 @@ class MirrorTests(unittest.TestCase):
         self.assertNotEqual(longer, exact)
         self.assertEqual(self.m.create_parent("Again", "d-abc"), exact)
 
-    def test_first_time_init_gets_a_longer_timeout_than_routine_calls(self):
-        # bd init builds an embedded Dolt store: ~3 s idle, 8 s under load, against <1 s for other calls.
+    def test_timeouts_allow_for_a_slow_disk_and_give_writes_the_most_room(self):
+        # On devhost's busy virtual disk a bd create took 3-17 s and a list 2-5 s, so a 10 s cap killed creates
+        # that had already landed (vap-eext). Reads get 30 s; writes and a first-time init get 60 s.
         real, timeouts = subprocess.run, []
         def run(cmd, *args, **kwargs):
-            timeouts.append(("init" if "init" in cmd else "other", kwargs["timeout"]))
+            verb = next(a for a in ("init", "create", "dep", "close", "list", "where", "show") if a in cmd)
+            if verb == "dep":
+                verb = "dep " + cmd[cmd.index("dep") + 1]
+            timeouts.append((verb, kwargs["timeout"]))
             return real(cmd, *args, **kwargs)
         with unittest.mock.patch("messenger.bd_mirror.subprocess.run", run):
             self.m.ensure()
-            self.m.create_parent("x", "d-1")
+            parent = self.m.create_parent("x", "d-1")
+            first = self.m.create_child("a", "d", parent, None)
+            self.m.create_child("b", "d", parent, first)
+            self.m.create_epic("e", "d", parent, "d-1", "e1")
+            self.m.create_piece("p", "d", parent, [first], external_ref="messenger-d-1-p1")
+            self.m.close(first, "done")
             (self.m.db_dir / ".beads").mkdir()
             self.m.ensure()
-        self.assertEqual(timeouts[:2], [("init", 60), ("init", 60)])  # git init, then bd init
-        self.assertEqual(sorted(set(timeouts[2:])), [("init", 10), ("other", 10)])
-        self.assertEqual(BeadsMirror(".").timeout, 10)
+        self.assertEqual(timeouts[:2], [("init", 60), ("init", 60)])  # git init, then a first bd init
+        by_verb = {}
+        for verb, timeout in timeouts[2:]:
+            by_verb.setdefault(verb, set()).add(timeout)
+        self.assertEqual(by_verb, {"where": {30}, "list": {30}, "show": {30}, "init": {30},
+                                   "create": {60}, "dep add": {60}, "close": {60}})
+        self.assertEqual((BeadsMirror(".").timeout, BeadsMirror(".").write_timeout), (30, 60))
 
     def test_failure_raises(self):
         self.mode.write_text("--fail")
