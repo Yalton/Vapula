@@ -9,12 +9,14 @@ from messenger.pieces import ACTIVE
 
 LEAD_FILE = ".fleet-lead.json"
 STATE_FILE = ".fleet-lead-state.json"
-ACTIONS = ("say", "read_repos", "ask_repo", "plan_epics", "add_pieces", "reassign", "cancel_pieces", "final_review", "done")
+ACTIONS = ("say", "read_repos", "ask_repo", "plan_epics", "add_pieces", "reassign", "cancel_pieces", "final_review", "done",
+           "message")
 PIECE_ID = re.compile(r"p(?:0|[1-9][0-9]{0,2})")  # no leading zeros, so p01 can never shadow p1
 EPIC_ID = re.compile(r"e(?:0|[1-9][0-9]{0,2})")
 AGENT_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 TEXT_LIMIT = 4000
+EARLIER_MESSAGES = 10  # agent messages an earlier lead run already had, repeated in the state as earlier
 
 
 def _text(value, limit, what):
@@ -97,6 +99,15 @@ def _action(raw):
                 not isinstance(p, str) or not PIECE_ID.fullmatch(p) for p in value):
             raise ValueError("cancel_pieces must list piece ids")
         return {kind: list(value), "why": _text(raw.get("why", "cancelled by the lead"), 500, "why")}
+    if kind == "message":
+        if not isinstance(value, dict) or set(value) - {"to", "text", "urgent"}:
+            raise ValueError("message must be {\"to\": address, \"text\": ..., \"urgent\": false}")
+        to, urgent = value.get("to"), value.get("urgent", False)
+        if not isinstance(to, str) or not 1 <= len(to) <= 40:
+            raise ValueError("message needs a to address like p1, reviewer:p1, final-reviewer or builders")
+        if not isinstance(urgent, bool):
+            raise ValueError("message urgent must be true or false")
+        return {kind: {"to": to, "text": _text(value.get("text"), TEXT_LIMIT, "message text"), "urgent": urgent}}
     if value is not True:
         raise ValueError("final_review must be true")
     return {kind: True}
@@ -143,10 +154,30 @@ def unfinished(states):
     return [state for state in states if state == "pending" or state in ACTIVE]
 
 
+def _message_problem(to, states):
+    """Why the lead's message to *to* cannot be sent, given the pieces' states so far in the batch, or
+    None. Who may message whom is team_messages.refusal's to say when the message is sent."""
+    from messenger import team_messages  # it imports PIECE_ID from here
+
+    address = team_messages.parse_address(to)
+    if address is None:
+        return f"message to {to}: no such address"
+    role, pid = address
+    if role == "lead":
+        return "message to lead: the lead does not message itself"
+    if pid and states.get(pid) in (None, *team_messages.CLOSED):
+        return f"message to {to}: piece {pid} is not an unfinished piece of this job"
+    if role == team_messages.BUILDERS and not any(s not in team_messages.CLOSED for s in states.values()):
+        return "message to builders: no piece is unfinished"
+    return None
+
+
 def validate(actions, *, pieces, repos, builders, readable, piece_limit, approved,
-             epic_mode=False, epics=()):
-    """Reasons to reject the whole batch (spec: Lead actions); [] when it may be applied."""
+             epic_mode=False, epics=(), messages_left=None):
+    """Reasons to reject the whole batch (spec: Lead actions); [] when it may be applied.
+    *messages_left* is how many more agent messages the job may store; None does not count them."""
     problems = []
+    sending = 0  # messages the batch's message actions store, a broadcast one per unfinished piece
     states = {p["id"]: p["state"] for p in pieces}
     piece_epics = {p["id"]: p.get("epic_id", "") for p in pieces}
     edges = {p["id"]: list(p["depends_on"]) for p in pieces}
@@ -216,6 +247,16 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
                     problems.append(f"piece {pid} cannot be cancelled")
                 else:
                     states[pid] = "cancelled"
+        elif "message" in action:
+            # Checked against the states so far, so a piece added earlier in the batch may be messaged.
+            to = action["message"]["to"]
+            problem = _message_problem(to, states)
+            if problem:
+                problems.append(problem)
+            elif to == "builders":
+                sending += sum(1 for state in states.values() if state not in ("merged", "cancelled"))
+            else:
+                sending += 1
         elif "read_repos" in action:
             problems += [f"{r} cannot be read" for r in action["read_repos"] if not readable(r)]
         elif "final_review" in action:
@@ -229,6 +270,8 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
             waiting = sorted(pid for pid, state in states.items() if state == "pending" or state in ACTIVE)
             if waiting:
                 problems.append(f"done needs every piece merged, stuck or cancelled: {', '.join(waiting)}")
+    if messages_left is not None and sending > messages_left:
+        problems.append(f"the batch sends {sending} messages and the job may send {max(0, messages_left)} more")
     if len(unfinished(states.values())) > piece_limit:
         problems.append(f"a job may have at most {piece_limit} unfinished pieces at once")
     elif _cycle(edges):
@@ -236,8 +279,15 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
     return problems
 
 
+def _agent_message(message, earlier):
+    return {"from": message["from"], "piece": message["from_piece"], "text": message["text"],
+            "urgent": message["urgent"], "at": message["at"], "earlier": earlier}
+
+
 def lead_state(*, request, messages, repos, builders, pieces, final_reviews, checkpoint, limits,
-               epics=(), context=(), epic_mode=False):
+               epics=(), context=(), epic_mode=False, agent_messages=None):
+    """The lead's state file. *agent_messages* is Store.lead_inbox's result: the team's messages to
+    the lead no run has had yet, and the newest an earlier run had, listed first and marked earlier."""
     keep = ("id", "epic_id", "repo", "title", "description", "acceptance", "builder", "depends_on", "state",
             "pr_url", "review_notes", "note")
     # The controller still validates actions against every stored piece. The
@@ -256,6 +306,11 @@ def lead_state(*, request, messages, repos, builders, pieces, final_reviews, che
     state = {"request": request, "messages": list(messages), "repos": list(repos), "builders": list(builders),
             "pieces": visible, "older_merged_by_repo": {repo: count for repo, count in older.items() if count},
             "final_reviews": list(final_reviews), "checkpoint": checkpoint, "limits": dict(limits)}
+    inbox = agent_messages or {}
+    state["agent_messages"] = ([_agent_message(m, True) for m in inbox.get("earlier", ())]
+                               + [_agent_message(m, False) for m in inbox.get("messages", ())])
+    if inbox.get("more"):
+        state["agent_messages_more"] = True  # the rest wait for the next run
     if epic_mode:
         state["epics"] = list(epics)
     if epic_mode or context:

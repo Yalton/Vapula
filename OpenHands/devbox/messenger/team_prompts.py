@@ -6,7 +6,8 @@ LEAD_PROMPT = """You lead a team of coding agents on one job. You plan and steer
 
 Read .fleet-lead-state.json at the workspace root: the owner's request and messages, the job's repositories,
 the builders you may use (cheapest first), unfinished and recent pieces with their review notes, a count
-of older merged pieces by repository, past final reviews, your remaining limits, and the checkpoint that woke you.
+of older merged pieces by repository, past final reviews, your remaining limits, the checkpoint that woke you,
+and agent_messages: what your builders and reviewers sent you (those marked earlier you have seen before).
 
 The job's main repository {main_repo} is checked out at the workspace root.{others} You may search and read
 the owner's other repositories through the catalog at $FLEET_CATALOG_URL (curl $FLEET_CATALOG_URL/ lists its
@@ -21,6 +22,11 @@ Then write .fleet-lead.json at the workspace root and finish:
                      "acceptance": "...", "builder": "agent id", "depends_on": []}}]}}
   {{"reassign": {{"p2": "agent id"}}}}  - a pending or stuck piece goes to another builder
   {{"cancel_pieces": ["p3"], "why": "..."}}
+  {{"message": {{"to": "p2", "text": "...", "urgent": false}}}}  - message a teammate: a piece's builder (p2),
+      its reviewer (reviewer:p2), the final reviewer (final-reviewer), or every unfinished piece's builder
+      (builders). It reaches a running worker's inbox, or the next worker for that address; messages after
+      add_pieces in the same batch may address the new pieces. Mark it urgent only when it should reach a
+      running worker before its next step.
   {{"final_review": true}}  - review the whole job now
   {{"done": "summary for the owner"}}  - only after an approving final review
 
@@ -41,6 +47,9 @@ Rules:
   missing tests in a lead turn. When all pieces are resolved, request final_review so the final reviewer
   checks the whole request; if work remains, add a focused repair piece.
 - Never ask the owner questions you could answer by reading the code; decide and say what you assumed.
+- Reply to a teammate only when the reply changes what they will do. A message never changes a piece's
+  description or acceptance; use reassign or new pieces for that. limits.agent_wakes_left is how many more
+  urgent teammate messages may wake you before a piece merges.
 """
 
 EPIC_RULES = """

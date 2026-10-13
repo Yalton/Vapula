@@ -15,7 +15,7 @@ from pathlib import Path
 
 from fleet import isolation, launch, project, recovery, settings as fleet_settings, usage
 from messenger import engine as base
-from messenger import lead, pieces, plan, review, team as team_rules, team_prompts
+from messenger import lead, pieces, plan, review, team as team_rules, team_messages, team_prompts
 from messenger.store import FINAL, Store, hash_team_token, now
 
 SAY_TYPE = "fleet.say"
@@ -532,6 +532,7 @@ class TeamRunner:
         # Reusing lead1 would trip the reserved .fleet-repos guard on its next run.
         workdir = self.e.workspace_root / f"{job['id']}-lead{len(self._attempts(job, 'lead')) + 1}"
         checkpoints = [] if resuming else self.store.take_checkpoints(job["id"])
+        inbox = self.store.lead_inbox(job["id"], earlier=lead.EARLIER_MESSAGES)
         try:
             state = lead.lead_state(
                 request=job["instruction"], messages=messages, repos=repos, builders=builders,
@@ -542,10 +543,11 @@ class TeamRunner:
                 epics=self.store.epics(job["id"]) if job["epic_mode"] else [],
                 context=json.loads(job["context_json"] or "[]"),
                 epic_mode=bool(job["epic_mode"]),
-                checkpoint="; ".join(checkpoints),
+                checkpoint="; ".join(checkpoints), agent_messages=inbox,
                 limits={"pieces_left": self.e.cfg.limit("pieces") - len(lead.unfinished(p["state"] for p in rows)),
                         "lead_runs_left": self.e.cfg.limit("lead_runs") - n,
-                        "final_reviews_left": self.e.cfg.limit("final_rounds") - job["final_rounds"]})
+                        "final_reviews_left": self.e.cfg.limit("final_rounds") - job["final_rounds"],
+                        "agent_wakes_left": self.store.agent_wakes_left(job["id"], self.e.cfg)})
             self.store.set_state(job["id"], "leading", "", lead_runs=n)
             attempt_id, problem = self._start(
                 job, role="lead", agent=team["lead"], provider=provider,
@@ -574,6 +576,8 @@ class TeamRunner:
                 self.store.add_checkpoint(job["id"], f"read-repos-failed:{repo}: {why}")
         for message in self.store.pending_messages(job["id"]):
             self.store.mark_delivered(message["id"], attempt_id)
+        # Only the messages this run's state holds: one sent since waits for the next run.
+        self.store.mark_agent_delivered([m["id"] for m in inbox["messages"]], attempt_id, "lead-state")
         if job["bases_json"] in ("", "{}"):
             bases = {main: self.store.attempt(attempt_id)["starting_sha"]}
             bases.update({r: self.prepared[r] for r in repos[1:]})
@@ -602,7 +606,9 @@ class TeamRunner:
             problems = lead.validate(actions, pieces=self.store.pieces(job["id"]), repos=Store.repos(job),
                                      builders=team["builders"], readable=self._readable(job),
                                      piece_limit=self.e.cfg.limit("pieces"), approved=self._approved(job),
-                                     epic_mode=bool(job["epic_mode"]), epics=self.store.epics(job["id"]))
+                                     epic_mode=bool(job["epic_mode"]), epics=self.store.epics(job["id"]),
+                                     messages_left=self.e.cfg.limit("messages_per_job")
+                                     - len(self.store.agent_messages(job["id"])))
         if problems:
             text = "; ".join(problems)
             self.store.update_attempt(attempt["id"], detail=text[:1000])
@@ -660,6 +666,8 @@ class TeamRunner:
             elif "cancel_pieces" in action:
                 for pid in action["cancel_pieces"]:
                     self._cancel_piece(job, pid, action["why"])
+            elif "message" in action:
+                self._lead_message(job, attempt, action["message"])
             elif "final_review" in action:
                 self._start_final(self.store.thread(job["id"]), team, settings_doc)
             elif "done" in action:
@@ -687,6 +695,16 @@ class TeamRunner:
         job = self.store.thread(job["id"])
         if job["state"] not in FINAL | {"needs-you"}:
             self._advance_pieces(job, team, settings_doc)
+
+    def _lead_message(self, job, attempt, message):
+        """Send the lead's message action as the run that wrote the batch, through the permission
+        matrix and the job's limits. A limit validation cannot see (the pair counter, a repeat, a
+        teammate taking the job's last messages meanwhile) refuses this message only: the rest of
+        the batch goes on, and the refusal reaches the lead's next run as a checkpoint."""
+        result = team_messages.send(self.store, self.e.cfg, job["id"], attempt["id"], message["to"],
+                                    message["text"], urgent=message["urgent"])
+        if not result["ok"] and result["refused"] != "finished":  # a finished job has no next run
+            self.store.add_checkpoint(job["id"], f"message-refused:{message['to']}: {result['error']}"[:500])
 
     # -- pieces: pending -> building -> reviewing -> publishing -> awaiting-ci -> merged | stuck | cancelled
     def _advance_pieces(self, job, team, settings_doc):

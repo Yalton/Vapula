@@ -67,6 +67,26 @@ class ReadTests(unittest.TestCase):
         self.write({"actions": [{"ask_repo": "o/kit", "why": "shared code"}, {"cancel_pieces": ["p1"], "why": "x"}]})
         self.assertEqual([a["why"] for a in lead.read_actions(self.ws)[0]], ["shared code", "x"])
 
+    def test_a_message_action_is_read_with_its_text_cleaned(self):
+        self.write({"actions": [{"message": {"to": "p2", "text": "use\x07 the kit"}},
+                                {"message": {"to": "builders", "text": "rebase", "urgent": True}}]})
+        actions, problems = lead.read_actions(self.ws)
+        self.assertEqual(problems, [])
+        self.assertEqual(actions, [{"message": {"to": "p2", "text": "use the kit", "urgent": False}},
+                                   {"message": {"to": "builders", "text": "rebase", "urgent": True}}])
+
+    def test_a_malformed_message_action_is_a_problem(self):
+        for bad in ({"message": "p2: hi"}, {"message": {"text": "hi"}}, {"message": {"to": 2, "text": "hi"}},
+                    {"message": {"to": "p2", "text": ""}}, {"message": {"to": "p2", "text": "x" * 4001}},
+                    {"message": {"to": "p2", "text": "hi", "urgent": "yes"}},
+                    {"message": {"to": "p2", "text": "hi", "from": "p1"}},
+                    {"message": {"to": "p2", "text": "hi"}, "why": "x"}):
+            with self.subTest(bad=bad):
+                self.write({"actions": [bad]})
+                actions, problems = lead.read_actions(self.ws)
+                self.assertIsNone(actions)
+                self.assertTrue(problems)
+
 
 class ValidateTests(unittest.TestCase):
     KW = dict(repos=["o/r", "o/kit"], builders=["forge", "clio"], readable=lambda repo: repo.startswith("o/"),
@@ -170,6 +190,46 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(self.check([{"cancel_pieces": ["p2"], "why": "x"}, {"final_review": True}],
                                     finished), [])
 
+    @staticmethod
+    def message(to, text="hi"):
+        return {"message": {"to": to, "text": text, "urgent": False}}
+
+    def test_messages_go_to_unfinished_pieces_reviewers_and_the_final_reviewer(self):
+        existing = [dict(piece("p1"), state="building"), dict(piece("p2"), state="stuck")]
+        batch = [self.message(to) for to in ("p1", "p2", "reviewer:p1", "final-reviewer", "builders")]
+        self.assertEqual(self.check(batch, existing), [])
+
+    def test_a_message_to_a_bad_closed_or_own_address_is_refused(self):
+        existing = [dict(piece("p1"), state="merged"), dict(piece("p2"), state="cancelled"),
+                    dict(piece("p3"), state="building")]
+        cases = {"lead": "the lead does not message itself", "owner": "no such address",
+                 "p01": "no such address", "reviewer:": "no such address", "p9": "not an unfinished piece",
+                 "p1": "not an unfinished piece", "reviewer:p2": "not an unfinished piece"}
+        for to, problem in cases.items():
+            with self.subTest(to=to):
+                problems = self.check([self.message(to)], existing)
+                self.assertEqual(len(problems), 1)
+                self.assertIn(problem, problems[0])
+        self.assertIn("no piece is unfinished", self.check([self.message("builders")], existing[:2])[0])
+
+    def test_a_piece_added_earlier_in_the_batch_may_be_messaged_and_one_cancelled_may_not(self):
+        self.assertEqual(self.check([{"add_pieces": [piece("p1")]}, self.message("p1"),
+                                     self.message("reviewer:p1")]), [])
+        self.assertTrue(self.check([self.message("p1"), {"add_pieces": [piece("p1")]}]))
+        existing = [dict(piece("p1"), state="pending")]
+        self.assertTrue(self.check([{"cancel_pieces": ["p1"], "why": "x"}, self.message("p1")], existing))
+        self.assertEqual(self.check([self.message("p1"), {"cancel_pieces": ["p1"], "why": "x"}], existing), [])
+
+    def test_a_batch_may_not_pass_the_jobs_remaining_messages(self):
+        existing = [dict(piece(f"p{i}"), state="building") for i in (1, 2, 3)] + [dict(piece("p4"), state="merged")]
+        batch = [self.message("p1"), self.message("builders")]  # one, then one per unfinished piece
+        self.assertEqual(lead.validate(batch, pieces=existing, **self.KW, messages_left=4), [])
+        self.assertEqual(lead.validate(batch, pieces=existing, **self.KW), [])  # not counted
+        problems = lead.validate(batch, pieces=existing, **self.KW, messages_left=3)
+        self.assertEqual(problems, ["the batch sends 4 messages and the job may send 3 more"])
+        self.assertTrue(lead.validate([self.message("p1")], pieces=existing, **self.KW, messages_left=0))
+        self.assertEqual(lead.validate([{"say": "no messages"}], pieces=existing, **self.KW, messages_left=0), [])
+
 
 class StateTests(unittest.TestCase):
     def test_state_lists_everything_the_lead_needs(self):
@@ -182,4 +242,22 @@ class StateTests(unittest.TestCase):
         self.assertEqual(state["request"], "Add co-op")
         self.assertEqual(state["pieces"][0]["review_notes"], ["fine"])
         self.assertEqual(set(state), {"request", "messages", "repos", "builders", "pieces", "final_reviews",
-                                      "checkpoint", "limits", "older_merged_by_repo"})
+                                      "checkpoint", "limits", "older_merged_by_repo", "agent_messages"})
+        self.assertEqual(state["agent_messages"], [])
+
+    def test_agent_messages_list_earlier_ones_first_marked_earlier(self):
+        def message(text, sender="p2"):
+            return {"id": 1, "from": sender, "from_role": "builder", "from_piece": sender, "to": "lead",
+                    "text": text, "urgent": False, "at": "2026-10-12T10:00:00+00:00"}
+
+        state = lead.lead_state(request="r", messages=[], repos=["o/r"], builders=[], pieces=[], final_reviews=[],
+                                checkpoint="agent-message:p2", limits={"agent_wakes_left": 3},
+                                agent_messages={"messages": [dict(message("new"), urgent=True)], "more": True,
+                                                "earlier": [message("old", "p1")]})
+        self.assertEqual(state["agent_messages"], [
+            {"from": "p1", "piece": "p1", "text": "old", "urgent": False, "at": "2026-10-12T10:00:00+00:00",
+             "earlier": True},
+            {"from": "p2", "piece": "p2", "text": "new", "urgent": True, "at": "2026-10-12T10:00:00+00:00",
+             "earlier": False}])
+        self.assertTrue(state["agent_messages_more"])
+        self.assertEqual(state["limits"], {"agent_wakes_left": 3})

@@ -3,10 +3,12 @@
 import dataclasses
 import json
 import unittest
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from messenger import engine, lead
+from messenger import engine, lead, team_messages
 from team_fixture import TeamCase, piece
 
 
@@ -104,6 +106,32 @@ class LeadRunLimitTests(LongJobCase):
         job = self.thread()
         self.assertEqual((job["state"], job["lead_runs"]), ("needs-you", self.cfg.limit("lead_runs")))
         self.assertIn("without a piece merging", job["reason"])
+
+
+class AgentWakeTests(LongJobCase):
+    def test_a_merge_gives_the_lead_its_urgent_wakes_back(self):
+        # The store counts urgent messages to the lead since the last merge, so nothing resets.
+        self.cfg._cfg = dataclasses.replace(self.cfg._cfg, team_limits=(("agent_wakes", 1),))
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2")]})
+        sent = [team_messages.send(self.store, self.cfg, self.job, self.live("builder", pid)["id"], "lead",
+                                   f"{pid} is blocked", urgent=True) for pid in ("p1", "p2")]
+        self.assertEqual([(r["woke"], r["wakes_left"]) for r in sent], [(True, 0), (False, 0)])
+        self.wake_lead()
+        state = self.lead_state()
+        self.assertEqual(state["limits"]["agent_wakes_left"], 0)
+        self.assertEqual(state["checkpoint"], "agent-message:p1")  # the second woke nothing
+        self.assertEqual([m["text"] for m in state["agent_messages"]], ["p1 is blocked", "p2 is blocked"])
+        self.lead_says({"say": "unblock yourselves"})
+        # Seconds are the stored resolution: date the messages before the merge that follows.
+        earlier = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="seconds")
+        with closing(self.store._connect()) as db, db:
+            db.execute("UPDATE agent_messages SET created_at = ?", (earlier,))
+        self.merge_all()
+        self.wake_lead()
+        self.assertEqual(self.lead_state()["limits"]["agent_wakes_left"], 1)
+        self.assertEqual([(m["text"], m["earlier"]) for m in self.lead_state()["agent_messages"]],
+                         [("p1 is blocked", True), ("p2 is blocked", True)])
 
 
 EXHAUSTED = "API Error: 429 {\"error\": \"budget exhausted\"}"
