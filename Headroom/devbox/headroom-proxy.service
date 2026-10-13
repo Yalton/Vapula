@@ -1,5 +1,5 @@
 [Unit]
-Description=Headroom compression proxy (OpenHands -> ollama on mlbox)
+Description=Headroom proxy on docker0 (frontier broker traffic; OpenAI passthrough to llmhost)
 Documentation=https://docs.headroomlabs.ai/docs
 After=network-online.target docker.service
 Wants=network-online.target

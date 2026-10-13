@@ -163,7 +163,8 @@ doctor report the proxy as down. Rather than move the proxy onto the LAN, a
 also lets any agent running directly on devhost use the ordinary
 `OPENAI_BASE_URL=http://127.0.0.1:8787/v1`.
 
-**Headroom refuses RFC1918 upstreams by default.** mlbox is a private address, so
+**Headroom refuses RFC1918 upstreams by default.** Its OpenAI upstream (llmhost
+llama-server since 2026-10-13, mlbox Ollama before) is a private address, so
 without `HEADROOM_ALLOWED_BASE_URLS` every request fails closed as SSRF. This is
 the single most important line in `proxy.env`.
 
