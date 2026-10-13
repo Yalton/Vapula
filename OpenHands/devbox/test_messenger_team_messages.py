@@ -6,6 +6,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -13,6 +14,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).parent))
 from messenger import store as store_module
 from messenger import team_messages as tm
+from messenger.team_engine import TeamRunner
 from messenger.config import Config
 from messenger.store import Store
 
@@ -308,6 +310,37 @@ class SendTests(unittest.TestCase):
         self.assertEqual(self.tool_send(self.lead, "p1", "ninth")["refused"], "lead_tool_messages")
         # Builders keep their own per-attempt limit.
         self.assertTrue(self.tool_send(self.p1, "lead", "still mine")["ok"])
+
+
+class UrgentPushTests(unittest.TestCase):
+    def test_only_urgent_lead_or_owner_messages_to_live_opencode_builders_are_pushed(self):
+        live = {"id": 8, "thread_id": "t", "role": "builder", "piece_id": "p1", "runtime": "opencode"}
+        messages = [
+            {"id": 1, "to_role": "builder", "to_piece": "p1", "delivered_attempt": None,
+             "from_role": "lead", "urgent": True, "text": "lead urgent"},
+            {"id": 2, "to_role": "builder", "to_piece": "p1", "delivered_attempt": None,
+             "from_role": "owner", "urgent": True, "text": "owner urgent"},
+            {"id": 3, "to_role": "builder", "to_piece": "p1", "delivered_attempt": None,
+             "from_role": "builder", "urgent": True, "text": "peer urgent"},
+            {"id": 4, "to_role": "builder", "to_piece": "p1", "delivered_attempt": None,
+             "from_role": "owner", "urgent": False, "text": "owner normal"},
+        ]
+        runtime = SimpleNamespace(push_urgent=mock.Mock(return_value=False))
+        store = SimpleNamespace(live_attempts=mock.Mock(return_value=[live]),
+                                agent_messages=mock.Mock(return_value=messages))
+        runner = TeamRunner(SimpleNamespace(store=store, opencode_runtime=runtime))
+        runner._push_urgent_messages({"id": "t"})
+        self.assertEqual(runtime.push_urgent.call_args_list,
+                         [mock.call(live, 1, "lead urgent"), mock.call(live, 2, "owner urgent")])
+
+    def test_claude_attempts_stay_pull_only(self):
+        live = {"id": 8, "thread_id": "t", "role": "builder", "piece_id": "p1", "runtime": "openhands"}
+        runtime = SimpleNamespace(push_urgent=mock.Mock())
+        store = SimpleNamespace(live_attempts=mock.Mock(return_value=[live]), agent_messages=mock.Mock())
+        runner = TeamRunner(SimpleNamespace(store=store, opencode_runtime=runtime))
+        runner._push_urgent_messages({"id": "t"})
+        runtime.push_urgent.assert_not_called()
+        store.agent_messages.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -163,6 +163,14 @@ class OpenCodeEventTranslator:
         self.attribution = MessageAttribution(prompt_user_id, prompt_started_epoch_ms)
         self.children = ChildActivityCorrelator()
         self.assistants: set[str] = set()
+        self.responded_user_ids: set[str] = set()
+        self.user_order: dict[str, int] = {}
+        self.compaction_users: set[str] = set()
+        self.compaction_continuations: set[str] = set()
+        self.replayed_users: set[str] = set()
+        self.input_texts: dict[str, str] = {}
+        self.completed_summaries: set[str] = set()
+        self.compacted_users: set[str] = set()
         self.pending: dict[str, list[dict[str, Any]]] = {}
         self.seen: set[str] = set()
         self.error: str | None = None
@@ -170,6 +178,9 @@ class OpenCodeEventTranslator:
         self.pending_overflow: str | None = None
         self.clock = clock
         self.streaming: dict[str, _StreamingText] = {}
+
+    def register_input(self, user_id: str, text: str) -> None:
+        self.input_texts[user_id] = text
 
     def feed(self, event: dict[str, Any], *, cancelled: bool = False) -> tuple[list[tuple[str, dict[str, Any]]], bool]:
         kind = event.get("type")
@@ -195,6 +206,7 @@ class OpenCodeEventTranslator:
                 return [], False
             message_id = info["id"]
             if info.get("role") == "user":
+                self.user_order.setdefault(message_id, len(self.user_order))
                 self.attribution.add_user_message(message_id, created_epoch_ms(info))
                 return [], False
             if info.get("role") != "assistant":
@@ -205,6 +217,10 @@ class OpenCodeEventTranslator:
             if disposition is AssistantMessageDisposition.REJECT:
                 return [], False
             self.assistants.add(message_id)
+            if info.get("summary") is True and info.get("finish") and not info.get("error"):
+                self.completed_summaries.add(info.get("parentID"))
+            elif isinstance(info.get("parentID"), str) and not info.get("error"):
+                self.responded_user_ids.add(info["parentID"])
             output: list[tuple[str, dict[str, Any]]] = []
             pending = self.pending.pop(message_id, [])
             if disposition is AssistantMessageDisposition.OUTPUT:
@@ -220,6 +236,17 @@ class OpenCodeEventTranslator:
             message_id = part.get("messageID")
             if not isinstance(message_id, str):
                 return [], False
+            if (part.get("type") == "text" and message_id not in self.input_texts
+                    and part.get("text") in self.input_texts.values()):
+                # Overflow recovery copies the prior user's parts into a new
+                # user message rather than marking a synthetic continuation.
+                self.replayed_users.add(message_id)
+            if part.get("type") == "compaction":
+                self.compaction_users.add(message_id)
+            if (part.get("type") == "text" and part.get("synthetic") is True
+                    and isinstance(part.get("metadata"), dict)
+                    and part["metadata"].get("compaction_continue") is True):
+                self.compaction_continuations.add(message_id)
             self._track_text(part, message_id)
             child = task_child_session(part)
             call_id = part.get("callID")
@@ -238,6 +265,7 @@ class OpenCodeEventTranslator:
             return output, False
         if kind == "session.compacted":
             self.attribution.mark_compacted()
+            self.compacted_users.update(self.compaction_users & self.completed_summaries)
             self.pending_overflow = None
             return self._unique("compacted:" + self.session_id, {"type": "compaction", "messageId": self.message_id}), False
         if kind == "session.error":
@@ -260,6 +288,33 @@ class OpenCodeEventTranslator:
                 output.extend(self._unrecovered_overflow())
             return output, done
         return [], False
+
+    def covers_pushes(self, accepted: list[str]) -> bool:
+        """Whether the completed answer's model input included the accepted users.
+
+        The pinned OpenCode run loop passes its complete un-compacted message
+        stream to the model. During auto-compaction, its synthetic continuation
+        is created after the summary and any retained tail, and that stream is
+        passed to the next ordinary assistant. SSE user creation order identifies
+        pushes admitted before that continuation; a later push cannot be covered
+        by the earlier chain.
+        """
+        if not accepted:
+            return True
+        latest = accepted[-1]
+        if latest in self.responded_user_ids:
+            return True
+        latest_order = self.user_order.get(latest)
+        if latest_order is None:
+            return False
+        for continuation in (self.compaction_continuations | self.replayed_users) & self.responded_user_ids:
+            continuation_order = self.user_order.get(continuation)
+            if continuation_order is None or continuation_order <= latest_order:
+                continue
+            if any(self.user_order.get(compaction, continuation_order) < continuation_order
+                   for compaction in self.compacted_users):
+                return True
+        return False
 
     def _child_event(self, kind: object, props: dict[str, Any], child: str) -> list[tuple[str, dict[str, Any]]]:
         if kind == "message.updated":
@@ -385,9 +440,16 @@ class _TurnState:
     stops_done: asyncio.Event = field(default_factory=asyncio.Event)
     stop_inflight: int = 0
     active: bool = True
+    translator: OpenCodeEventTranslator | None = None
+    pending_pushes: set[str] = field(default_factory=set)
+    accepted_pushes: set[str] = field(default_factory=set)
+    submitted_pushes: list[str] = field(default_factory=list)
+    pushes_done: asyncio.Event = field(default_factory=asyncio.Event)
+    uncertain_push: bool = False
 
     def __post_init__(self) -> None:
         self.stops_done.set()
+        self.pushes_done.set()
 
 
 class OpenCodeHarness:
@@ -437,6 +499,54 @@ class OpenCodeHarness:
             if turn.stop_inflight == 0:
                 turn.stops_done.set()
 
+    async def push_prompt(self, prompt: HarnessPrompt, *, user_id: str | None = None) -> bool:
+        """Queue a prompt behind the current step without aborting the active turn.
+
+        OpenCode's prompt_async endpoint accepts another user message while a
+        session is busy and runs it after the current assistant step. The
+        active translator adopts that user message so the existing turn owns
+        the queued response and does not settle before it completes.
+        """
+        turn = self._turn
+        if turn is None or not turn.active or not turn.may_have_submitted or turn.translator is None:
+            return False
+        user_id = user_id or OpenCodeIdentifier.ascending("message")
+        turn.pending_pushes.add(user_id)
+        turn.pushes_done.clear()
+        started = turn.translator.attribution.prompt_started_epoch_ms or 0
+        turn.translator.attribution.add_user_message(user_id, max(int(time.time() * 1000), started + 1))
+        turn.translator.register_input(user_id, prompt.text)
+        model = prompt.model or self.model
+        provider, model_id = model.split("/", 1) if "/" in model else (self.provider, model)
+        body = {"messageID": user_id, "parts": [{"type": "text", "text": prompt.text}],
+                "model": {"providerID": provider, "modelID": model_id}}
+        try:
+            async with self._submit_lock:
+                if self._turn is not turn or not turn.active or turn.abort_requested:
+                    return False
+                # OpenCode may answer several queued users in one model step.
+                # Record transport order; message IDs are not a safe ordering key.
+                turn.submitted_pushes.append(user_id)
+                await self.client.post_prompt(turn.session_id, body)
+            return True
+        except httpx.HTTPStatusError as exc:
+            if 400 <= exc.response.status_code < 500:
+                return False
+            raise
+
+    def finish_push(self, user_id: str, *, accepted: bool = False, uncertain: bool = False) -> None:
+        """Release a push's settlement gate after durable delivery is resolved."""
+        turn = self._turn
+        if turn is None or user_id not in turn.pending_pushes:
+            return
+        if accepted:
+            turn.accepted_pushes.add(user_id)
+        if uncertain:
+            turn.uncertain_push = True
+        turn.pending_pushes.remove(user_id)
+        if not turn.pending_pushes:
+            turn.pushes_done.set()
+
     async def run_prompt(self, prompt: HarnessPrompt, emit: EventSink) -> TurnOutcome:
         if not self.session_id:
             raise RuntimeError("create or resume an OpenCode session before prompting")
@@ -460,6 +570,8 @@ class OpenCodeHarness:
         # ones OpenCode created strictly after this instant.
         translator = OpenCodeEventTranslator(self.session_id, user_id, prompt.message_id,
                                              prompt_started_epoch_ms=int(time.time() * 1000))
+        turn.translator = translator
+        translator.register_input(user_id, prompt.text)
         model = prompt.model or self.model
         provider, model_id = model.split("/", 1) if "/" in model else (self.provider, model)
         body = {"messageID": user_id, "parts": [{"type": "text", "text": prompt.text}],
@@ -485,8 +597,20 @@ class OpenCodeHarness:
                             if turn.abort_error:
                                 raise RuntimeError("OpenCode abort was not acknowledged") from turn.abort_error
                             return TurnOutcome(success=False, cancelled=True)
+                        # An idle from the original step can arrive while the
+                        # urgent POST is pending or before its queued answer.
+                        await turn.pushes_done.wait()
                         if translator.error:
                             return TurnOutcome(success=False, error=translator.error)
+                        if turn.uncertain_push:
+                            return TurnOutcome(success=False, error="OpenCode push delivery is uncertain")
+                        accepted = [user for user in turn.submitted_pushes if user in turn.accepted_pushes]
+                        # The pinned OpenCode run loop feeds all un-compacted
+                        # user messages to one model request, while parenting
+                        # its assistant to the newest user. An answer to the
+                        # last accepted push therefore covers earlier pushes.
+                        if not translator.covers_pushes(accepted):
+                            continue
                         return TurnOutcome(success=True)
             if turn.may_have_submitted:
                 await self._abort_after_failure(turn)
@@ -500,8 +624,8 @@ class OpenCodeHarness:
                 await self._abort_after_failure(turn)
             raise
         finally:
-            await stream.aclose()
             turn.active = False
+            await stream.aclose()
             await turn.stops_done.wait()
             if self._turn is turn:
                 self._turn = None

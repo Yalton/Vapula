@@ -24,6 +24,7 @@ from messenger import store as store_module
 from messenger.config import Config, Contact
 from messenger.store import Store
 from test_messenger_jobapi import OTHER_TOKEN, TOKEN, client
+from settings_fixture import SAMPLE, write_settings
 
 
 class McpTests(unittest.TestCase):
@@ -217,6 +218,30 @@ class McpTests(unittest.TestCase):
                                           b"")[2])
         self.assertEqual(data["job"], rest)
         self.assertIn(f"Job {row['id']} is queued.", result["content"][0]["text"])
+
+    def test_submit_job_can_create_a_team_job_through_the_job_api(self):
+        self.app.settings_path = Path(self.dir.name) / "fleet.json"
+        write_settings(self.app.settings_path)
+        result = self.tool("submit_job", kind="team", repos=["yalt/lab", "yalt/kit"], task="add co-op",
+                           client_ref="team-1", epic_mode=True)
+        self.assertFalse(result["isError"], result)
+        submitted = result["structuredContent"]
+        job = submitted["job"]
+        row = self.store.thread(job["id"])
+        self.assertTrue(submitted["created"])
+        self.assertEqual((row["kind"], row["instruction"], row["api_client"], row["client_ref"]),
+                         ("team", "add co-op", "ancilla", "team-1"))
+        self.assertEqual((job["repos"], job["team"]), (["yalt/lab", "yalt/kit"], SAMPLE["team"]))
+        self.assertEqual(job["branches"], [])
+        again = self.tool("submit_job", kind="team", repos=["yalt/lab"], task="ignored",
+                          client_ref="team-1")["structuredContent"]
+        self.assertEqual((again["created"], again["job"]["id"]), (False, job["id"]))
+        self.store.add_pieces(job["id"], [{"id": "p1", "repo": "yalt/lab", "title": "API", "description": "",
+                                           "acceptance": "", "builder": "local", "depends_on": []}])
+        self.store.update_piece(job["id"], "p1", state="building", branch="team/p1")
+        status = self.tool("job_status", job_id=job["id"])["structuredContent"]
+        self.assertEqual(status["branches"], [{"name": "p1", "branch": "team/p1", "pr_url": None,
+                                                "state": "building"}])
 
     def test_a_title_becomes_the_first_line(self):
         job = self.submit(title="Add a version flag", task="Print the version and exit.")["job"]
