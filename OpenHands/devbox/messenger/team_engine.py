@@ -1397,8 +1397,8 @@ class TeamRunner:
     def _mirror_missing(self, job):
         epics = self.store.epics(job["id"])
         pieces = self.store.pieces(job["id"])
-        if not epics and not job["bd_parent"]:
-            return False  # Legacy jobs without a mirror have nothing to reconcile.
+        if not epics and not pieces and not job["bd_parent"]:
+            return False  # Nothing to mirror yet. mirror_pending_jobs leaves out jobs from before the mirror.
         try:
             mirror = self._ensured_mirror()
             if not job["bd_parent"]:
@@ -1413,8 +1413,8 @@ class TeamRunner:
                     self.store.update_epic(job["id"], epic["epic_id"], bd_id=bead)
                     return True
             ids = {p["id"]: p["bd_id"] for p in pieces}
-            for piece in pieces:
-                if piece["bd_id"] or not job["epic_mode"]:
+            for piece in pieces:  # a piece whose first mirror failed, in any job
+                if piece["bd_id"]:
                     continue
                 epic = next((e for e in epics if e["epic_id"] == piece["epic_id"]), None)
                 parent = epic["bd_id"] if epic else job["bd_parent"]
@@ -1492,9 +1492,9 @@ class TeamRunner:
                 epic = (next((e for e in self.store.epics(job["id"]) if e["epic_id"] == epic_id), None)
                         if job["epic_mode"] else None)
                 piece_parent = epic["bd_id"] if epic and epic["bd_id"] else parent
-                args = (p["title"], f"{p['description']}\n\nDone when: {p['acceptance']}", piece_parent, [])
-                bead = (mirror.create_piece(*args, external_ref=f"messenger-{job['id']}-{p['id']}")
-                        if job["epic_mode"] else mirror.create_piece(*args))
+                # The external ref lets a reconcile after a failed or timed-out create find the bead.
+                bead = mirror.create_piece(p["title"], f"{p['description']}\n\nDone when: {p['acceptance']}",
+                                           piece_parent, [], external_ref=f"messenger-{job['id']}-{p['id']}")
                 # Record the bead before linking it, so a failed dep add never orphans it.
                 self.store.update_piece(job["id"], p["id"], bd_id=bead or "")
                 ids[p["id"]] = bead

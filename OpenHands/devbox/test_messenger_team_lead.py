@@ -458,7 +458,7 @@ class MirrorTests(TeamCase):
         super().setUp()
         self.eng.mirror = MagicMock()
         self.eng.mirror.create_parent.return_value = "vap-10"
-        self.eng.mirror.create_piece.side_effect = lambda title, *a: f"vap-{title[-2:]}"
+        self.eng.mirror.create_piece.side_effect = lambda title, *a, **kw: f"vap-{title[-2:]}"
 
     def test_pieces_become_child_beads_with_their_dependencies(self):
         self.tick()
@@ -500,6 +500,28 @@ class MirrorTests(TeamCase):
         self.assertEqual(links, ["failed", ("vap-p2", ["vap-p1"])])
         self.eng.team._reconcile_mirrors(force=True)
         self.assertEqual(len(links), 2)  # linked once, never again
+
+    def test_a_failed_first_mirror_is_created_by_a_later_reconcile(self):
+        self.eng.mirror.create_parent.side_effect = [RuntimeError("bd down"), "vap-10"]
+        self.tick()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.lead_says({"add_pieces": [piece("p1"), piece("p2", deps=["p1"])]})
+        self.assertEqual((self.thread()["bd_parent"], self.store.piece(self.job, "p1")["bd_id"]), ("", ""))
+        self.eng.team._mirror_failed_until.clear()
+        for _ in range(3):  # one bd operation per pass: the parent, then each piece
+            self.eng.team._reconcile_mirrors(force=True)
+        self.assertEqual(self.thread()["bd_parent"], "vap-10")
+        self.assertEqual([self.store.piece(self.job, p)["bd_id"] for p in ("p1", "p2")], ["vap-p1", "vap-p2"])
+        p2 = self.eng.mirror.create_piece.call_args_list[-1]
+        self.assertEqual((p2.args[2:], p2.kwargs), (("vap-10", ["vap-p1"]), {"external_ref": f"messenger-{self.job}-p2"}))
+
+    def test_a_job_from_before_the_team_mirror_is_left_alone(self):
+        self.store.add_pieces(self.job, [piece("p1")])
+        with contextlib.closing(self.store._connect()) as db, db:
+            db.execute("UPDATE threads SET created_at = '2026-10-07T12:00:00+00:00' WHERE id = ?", (self.job,))
+        self.assertEqual(self.store.mirror_pending_jobs(), [])
+        self.eng.team._reconcile_mirrors(force=True)
+        self.eng.mirror.create_parent.assert_not_called()
 
     def test_the_workspace_is_ensured_once_before_the_first_team_mirror_call(self):
         self.eng.mirror.ensure.side_effect = [RuntimeError("bd init failed"), None]

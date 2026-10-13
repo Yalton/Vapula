@@ -883,11 +883,19 @@ class Store:
     def team_threads(self):
         return self._rows("SELECT * FROM threads WHERE kind = 'team' ORDER BY updated_at DESC, rowid DESC", ())
 
+    # Team pieces are mirrored from 78244f9 on; it shipped with team jobs themselves (#53). A team job
+    # created before it never had a mirror, so a missing bd_parent there is not a failed first mirror.
+    TEAM_MIRROR_SINCE = "2026-10-07T19:46:36+00:00"
+
     def mirror_pending_jobs(self):
+        """Team jobs whose beads mirror may lack something: those with a parent bead, epic jobs with epics,
+        and jobs from after TEAM_MIRROR_SINCE with pieces but no parent (their first mirror failed)."""
         return self._rows("SELECT * FROM threads WHERE kind = 'team' AND bd_closed = 0 "
                           "AND (bd_parent != '' OR (epic_mode = 1 AND EXISTS "
-                          "(SELECT 1 FROM epics WHERE epics.thread_id = threads.id))) "
-                          "ORDER BY updated_at DESC, rowid DESC", ())
+                          "(SELECT 1 FROM epics WHERE epics.thread_id = threads.id)) "
+                          "OR (created_at >= ? AND EXISTS "
+                          "(SELECT 1 FROM pieces WHERE pieces.thread_id = threads.id))) "
+                          "ORDER BY updated_at DESC, rowid DESC", (self.TEAM_MIRROR_SINCE,))
 
     def ended_team_holding_work(self):
         """Merged, failed or stalled team jobs that still have a live worker or an unfinished piece."""
