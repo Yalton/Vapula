@@ -212,6 +212,21 @@ class RealGitPublishTests(TeamCase):
         files = git("--git-dir", str(self.bare["o/r"]), "ls-tree", "--name-only", p["branch"]).split()
         self.assertEqual(files, ["README", "feature.py", "test_feature.py"])
 
+    def test_the_final_review_prompt_lists_the_files_merged_into_integration(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        self.build("feature.py", "x = 1\n")
+        self.review("p1", "approve")
+        p = self.store.piece(self.job, "p1")
+        git("--git-dir", str(self.bare["o/r"]), "update-ref", "refs/heads/integration", p["commit_sha"])  # Gitea merges
+        self.git.pull.return_value = {"state": "closed", "merged": True}
+        self.tick()
+        self.lead_says({"final_review": True})
+        prompt = self.launch.call_args.args[1]
+        self.assertIn('everything after commit', prompt)
+        self.assertIn(':\n  - A "feature.py"\n- o/kit at .fleet-repos/o__kit/', prompt)
+        self.assertIn("(the list is unavailable", prompt)  # o/kit changed nothing
+
 
 if __name__ == "__main__":
     unittest.main()

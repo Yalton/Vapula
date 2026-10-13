@@ -24,9 +24,9 @@ of older merged pieces by repository, past final reviews, your remaining limits,
 agent_messages: what your builders and reviewers sent you (those marked earlier you have seen before), and
 message_refusals: messages from your last batch that were not sent, and why.
 
-The job's main repository {main_repo} is checked out at the workspace root.{others} You may search and read
-the owner's other repositories through the catalog at $FLEET_CATALOG_URL (curl $FLEET_CATALOG_URL/ lists its
-routes).
+The job's main repository {main_repo} is checked out at the workspace root.{others} You can read files but
+cannot run commands (no shell, git or network), so do not try; to read another of the owner's repositories,
+ask for it with read_repos.
 
 Then write .fleet-lead.json at the workspace root and finish:
 {{"actions": [ ... ]}} with any of these actions, in order:
@@ -121,8 +121,8 @@ The pieces that merged:
 
 The repositories, each at its integration branch:
 {repos}
-You can read files but cannot run commands (no shell, git or tests), so do not try; read the files the
-pieces changed. Builders already ran the tests. Your edits are thrown away.
+You can read files but cannot run commands (no shell, git or tests), so do not try; read the changed files
+listed under each repository and the code they touch. Builders already ran the tests. Your edits are thrown away.
 {team}
 Write .fleet-final-review.json at the workspace root and finish:
 {{"verdict": "approve"}} when {target} is met, or
@@ -265,12 +265,15 @@ def piece_review_prompt(*, request, piece, starting_sha, lead_note, changed=(), 
                                       team=team_section(inbox, team_tools, builder=False))
 
 
-def final_review_prompt(*, request, messages, pieces, bases, epic=None, inbox=None, team_tools=False):
+def final_review_prompt(*, request, messages, pieces, bases, changed=None, epic=None, inbox=None, team_tools=False):
+    """*changed* maps a repository to recovery.changed_files' lines for its base..integration range."""
     main = next(iter(bases), "")
     repos = []
     for repo, sha in bases.items():
         where = "the workspace root" if repo == main else f".fleet-repos/{repo.replace('/', '__')}/"
-        repos.append(f"- {repo} at {where}: the job's changes are everything after commit {sha}")
+        files = "".join(f"\n  - {line}" for line in (changed or {}).get(repo, ())) or (
+            "\n  - (the list is unavailable; read the files the merged pieces name)")
+        repos.append(f"- {repo} at {where}: the job's changes are everything after commit {sha}:{files}")
     return FINAL_REVIEW_PROMPT.format(
         scope=f"epic {epic['title']}" if epic else "the finished team job",
         target="this epic's acceptance" if epic else "the owner's whole request",

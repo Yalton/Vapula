@@ -76,8 +76,11 @@ class PromptTests(unittest.TestCase):
     def test_lead_prompt_names_its_files_and_rules(self):
         text = team_prompts.lead_prompt(main_repo="o/r", other_repos=["o/kit"])
         for needle in (".fleet-lead-state.json", ".fleet-lead.json", ".fleet-repos/o__kit", "cheapest",
-                       "FLEET_CATALOG_URL", "add_pieces", "done"):
+                       "read_repos", "cannot run commands", "add_pieces", "done"):
             self.assertIn(needle, text)
+        # The lead is read-only (no shell in OpenCode or Claude Code), so nothing tells it to run curl or git.
+        for needle in ("curl", "FLEET_CATALOG_URL", "git diff"):
+            self.assertNotIn(needle, text)
 
     def test_builder_prompt_carries_the_piece_and_review_notes(self):
         text = team_prompts.builder_prompt(request="Add co-op", piece=self.PIECE,
@@ -104,6 +107,14 @@ class PromptTests(unittest.TestCase):
         self.assertIn("since commit abc:\n- M app.py\n- A tests/test_app.py\nYou can read files", piece_prompt)
         self.assertIn("the list is unavailable", team_prompts.piece_review_prompt(
             request="r", piece=self.PIECE, starting_sha="abc", lead_note=""))
+
+    def test_the_final_review_prompt_lists_each_repositorys_changed_files(self):
+        final = team_prompts.final_review_prompt(request="r", messages=[], pieces=[],
+                                                 bases={"o/r": "abc", "o/kit": "def"},
+                                                 changed={"o/r": ['M "app.py"', 'A "tests/test_app.py"']})
+        self.assertIn('everything after commit abc:\n  - M "app.py"\n  - A "tests/test_app.py"\n- o/kit', final)
+        self.assertIn("after commit def:\n  - (the list is unavailable", final)
+        self.assertIn("read the changed files", final)
 
     INBOX = {"messages": [{"id": 14, "from": "owner", "text": "You can proceed", "urgent": True},
                           {"id": 15, "from": "p3", "text": "I renamed lobby()", "urgent": False}],
