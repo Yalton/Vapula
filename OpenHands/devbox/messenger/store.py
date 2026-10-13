@@ -224,7 +224,7 @@ def hash_team_token(token):
 
 class AgentMessageRefused(Exception):
     """Store.add_agent_message stored nothing. *limit* names the check that refused: "address" (no
-    such recipient), "repeat" (the same text to the same address within repeat_window_seconds),
+    such recipient), "not-allowed" (the caller's permit refused the sender), "repeat" (the same text to the same address within repeat_window_seconds),
     "message_bytes" (more than one inbox read holds, INBOX_BYTES), or the TEAM_LIMITS key reached. *count* is how far the sender or job already got, *cap* the limit,
     and *retry_after* the seconds to wait (message_interval_seconds only)."""
 
@@ -1126,20 +1126,26 @@ class Store:
                           (thread_id,))[0]["id"]
 
     # -- messages between a team job's agents
-    def add_agent_message(self, thread_id, from_attempt, to_role, to_piece, text, *, urgent=False, limits=None):
+    def add_agent_message(self, thread_id, from_attempt, to_role, to_piece, text, *, urgent=False, limits=None,
+                          permit=None):
         """Store one message for the address (*to_role*, *to_piece*) of a team job, sent by the
         attempt *from_attempt* or, when it is 0, by the owner. Returns {"id", "woke", "wakes_left",
-        "left"}: whether it appended the agent-message:<sender> checkpoint (urgent, to the lead, from
-        an agent, wakes left), the urgent wakes left until the next merge, and the sending worker's
-        remaining messages (None for the lead and the owner, whom that limit does not cover).
+        "left", "held"}: whether it appended the agent-message:<sender> checkpoint (urgent, to the
+        lead, from an agent, wakes left), the urgent wakes left until the next merge, the sending
+        worker's remaining messages (None for the lead and the owner, whom that limit does not
+        cover), and whether the recipient's piece is stuck, so the message waits for whichever
+        builder the lead reassigns it to.
 
         One BEGIN IMMEDIATE transaction holds the Stop fence, every limit count, the row, its
         fleet.agent-message event and the checkpoint: a message exists with its event or not at all,
         and two senders cannot both take the last place under a limit. Raises AgentMessageRefused
         for a limit, PermissionError once the job has finished, KeyError for an unknown job or a
         sender of another job, a finished worker, or a lead run that is not the job's newest.
-        Who may address whom is the caller's to check (messenger.team_messages), apart from the
-        owner's messages to the lead, which the owner's message box carries instead.
+        Who may address whom is *permit*'s to say (messenger.team_messages.refusal): it is called
+        inside the transaction with the sender's role and piece as stored, then the recipient's,
+        and a reason it returns refuses the message as AgentMessageRefused("not-allowed"). The
+        owner's messages to the lead are refused whatever *permit* says: the owner's message box
+        carries them instead.
 
         *limits* is the Config (its limit() is read) or a mapping overriding TEAM_LIMITS by name.
         The Store holds no Config, so a caller that passes neither gets the defaults, not the
@@ -1154,19 +1160,24 @@ class Store:
             stamp = now()  # after the write lock, so stored times follow id order
             self._check_open_team(db, thread_id)
             sender = self._agent_sender(db, thread_id, from_attempt)
+            self._permit(permit, sender, to_role, to_piece)
             return self._insert_agent_message(db, thread_id, from_attempt, sender, to_role, to_piece, text,
                                               urgent, stamp, limit)
 
-    def add_agent_broadcast(self, thread_id, from_attempt, text, *, urgent=False, limits=None):
+    def add_agent_broadcast(self, thread_id, from_attempt, text, *, urgent=False, limits=None, permit=None):
         """The `builders` address: store the same message for the builder of every unfinished piece
         (not merged or cancelled; pending and stuck ones included), each row checked and counted as
-        add_agent_message checks one. All or nothing: the pieces are read and every row is stored in
-        one transaction, so a limit reached at the third builder stores none, and a piece merging
-        meanwhile is either messaged or not addressed at all. Returns {"ids", "to", "woke",
-        "wakes_left", "left"}, *to* the pieces messaged, in the order of *ids*. Raises as
-        add_agent_message does, and AgentMessageRefused("address") when no piece is unfinished.
+        add_agent_message checks one, in one transaction, so a piece merging meanwhile is either
+        messaged or not addressed at all. Returns {"ids", "to", "skipped", "held", "woke",
+        "wakes_left", "left"}: *to* the pieces messaged, in the order of *ids*; *skipped* the pieces
+        left out because they already had this text from this sender (a repeat); *held* the stuck
+        pieces among *to*.
 
-        Only the lead and the owner may broadcast; messenger.team_messages checks that."""
+        A repeat skips its piece only; when every piece is one, AgentMessageRefused("repeat"). Any
+        other limit reached part way through stores none: it raises out of the transaction, which
+        rolls back the rows before it. AgentMessageRefused("address") when no piece is unfinished;
+        otherwise raises as add_agent_message does. *permit* is called once, with "builders" as the
+        recipient: only the lead and the owner may broadcast (messenger.team_messages)."""
         limit = self._agent_limits(limits)
         if not isinstance(text, str) or not text.strip():
             raise ValueError("an agent message needs text")
@@ -1175,16 +1186,35 @@ class Store:
             stamp = now()
             self._check_open_team(db, thread_id)
             sender = self._agent_sender(db, thread_id, from_attempt)
+            self._permit(permit, sender, "builders", "")
             pieces = [row[0] for row in db.execute(
                 "SELECT piece_id FROM pieces WHERE thread_id = ? AND state NOT IN ('merged', 'cancelled')"
                 " ORDER BY created_seq", (thread_id,))]
             if not pieces:
                 raise AgentMessageRefused("address", "no such address")
-            # A refusal part way through raises out of the transaction, which rolls back the rows before it.
-            stored = [self._insert_agent_message(db, thread_id, from_attempt, sender, "builder", piece, text,
-                                                 urgent, stamp, limit) for piece in pieces]
-        return {"ids": [r["id"] for r in stored], "to": pieces, "woke": False,
-                "left": stored[-1]["left"], "wakes_left": stored[-1]["wakes_left"]}
+            stored, skipped = [], []
+            for piece in pieces:
+                try:
+                    stored.append((piece, self._insert_agent_message(db, thread_id, from_attempt, sender, "builder",
+                                                                     piece, text, urgent, stamp, limit)))
+                except AgentMessageRefused as error:
+                    if error.limit != "repeat":  # raised before that row's writes, so only a repeat goes on
+                        raise
+                    skipped.append(piece)
+            if not stored:
+                raise AgentMessageRefused("repeat", "you sent this message to every builder already",
+                                          cap=limit["repeat_window_seconds"])
+        last = stored[-1][1]
+        return {"ids": [r["id"] for _, r in stored], "to": [piece for piece, _ in stored], "skipped": skipped,
+                "held": [piece for piece, r in stored if r["held"]], "woke": False,
+                "left": last["left"], "wakes_left": last["wakes_left"]}
+
+    @staticmethod
+    def _permit(permit, sender, to_role, to_piece):
+        """Inside the sending transaction: refuse when *permit* gives a reason for the stored sender."""
+        reason = permit(sender["role"], sender["piece_id"], to_role, to_piece) if permit else None
+        if reason:
+            raise AgentMessageRefused("not-allowed", reason)
 
     @staticmethod
     def _agent_limits(limits):
@@ -1246,7 +1276,9 @@ class Store:
         else:
             self._bump_thread(db, thread_id)
         left = None if sent is None else limit["messages_per_attempt"] - sent - 1
-        return {"id": message_id, "woke": woke, "left": left,
+        held = bool(to_piece) and db.execute("SELECT state FROM pieces WHERE thread_id = ? AND piece_id = ?",
+                                             (thread_id, to_piece)).fetchone()[0] == "stuck"
+        return {"id": message_id, "woke": woke, "left": left, "held": held,
                 "wakes_left": max(0, limit["agent_wakes"] - wakes - woke)}
 
     @staticmethod

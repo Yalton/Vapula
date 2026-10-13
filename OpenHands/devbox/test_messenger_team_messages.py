@@ -41,10 +41,6 @@ class AddressTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIsNone(tm.parse_address(text))
 
-    def test_the_sender_of_an_attempt_row_or_the_owner(self):
-        self.assertEqual(tm.sender_of(None), ("owner", ""))
-        self.assertEqual(tm.sender_of({"role": "builder", "piece_id": "p2"}), ("builder", "p2"))
-
 
 class PermissionTests(unittest.TestCase):
     """Addressing's table, and the owner's row from Owner messages to one agent."""
@@ -116,7 +112,7 @@ class SendTests(unittest.TestCase):
 
     def test_a_builder_asks_the_lead(self):
         result = self.send(self.p2, "lead", "Is the port 8080?", urgent=True)
-        self.assertEqual(result, {"ok": True, "left": 11, "woke": True, "wakes_left": 3,
+        self.assertEqual(result, {"ok": True, "left": 11, "woke": True, "wakes_left": 3, "skipped": [],
                                   "messages": [{"id": result["messages"][0]["id"], "to": "lead",
                                                 "delivery": "next-run"}]})
         self.assertEqual(self.rows(), [("builder", "p2", "lead", "", "Is the port 8080?")])
@@ -138,8 +134,11 @@ class SendTests(unittest.TestCase):
         self.assertEqual(tm.resolve(self.store, self.tid, "builder", "p1"),
                          {"address": "p1", "attempt": None, "delivery": "next-run"})
         self.store.update_piece(self.tid, "p1", state="stuck")
-        self.assertEqual(self.send(self.lead, "p1", "for whoever builds p1 next")["messages"][0]["delivery"],
-                         "next-run")
+        # Kept for whichever builder the lead reassigns p1 to, if it does.
+        self.assertEqual(self.send(self.lead, "p1", "for whoever builds p1 next")["messages"][0]["delivery"], "held")
+        self.assertEqual(tm.resolve(self.store, self.tid, "builder", "p1")["delivery"], "held")
+        self.assertEqual(self.send(self.lead, "reviewer:p1", "held too")["messages"][0]["delivery"], "held")
+        self.store.update_piece(self.tid, "p1", state="pending")  # the lead reassigned it
         rebuilt = self.attempt("builder", "p1")
         self.assertEqual(tm.resolve(self.store, self.tid, "builder", "p1"),
                          {"address": "p1", "attempt": rebuilt["id"], "delivery": "inbox"})
@@ -159,6 +158,19 @@ class SendTests(unittest.TestCase):
         self.assertTrue(self.send(reviewer, "lead", "p1 looks fine so far")["ok"])
         self.assertTrue(self.send(self.p1, "p2", "use v2 of the schema")["ok"])
 
+    def test_the_role_checked_is_the_one_stored_not_the_callers_row(self):
+        reviewer = self.attempt("piece-review", "p1")
+        # A stale or forged row claiming the lead's role: the store reads the reviewer's.
+        result = self.send(dict(reviewer, role="lead", piece_id=""), "p2", "do this")
+        self.assertEqual((result["ok"], result["refused"]), (False, "not-allowed"))
+        self.assertIn("reviewers message only the lead", result["error"])
+        result = self.send(dict(reviewer, role="lead", piece_id=""), "builders", "all of you")
+        self.assertEqual(result["refused"], "not-allowed")
+        # A row claiming a reviewer's role for a builder: the builder may message another builder.
+        self.assertTrue(self.send(dict(self.p1, role="piece-review"), "p2", "use v2")["ok"])
+        self.assertEqual(self.rows(), [("builder", "p1", "builder", "p2", "use v2")])
+        self.assertTrue(self.send(self.lead["id"], "p1", "by id")["ok"])  # the id alone will do
+
     def test_a_bad_merged_or_cancelled_address_is_no_such_address(self):
         self.store.update_piece(self.tid, "p2", state="merged")
         self.store.update_piece(self.tid, "p3", state="cancelled")
@@ -174,7 +186,7 @@ class SendTests(unittest.TestCase):
         self.store.update_piece(self.tid, "p4", state="stuck")
         result = self.send(self.lead, "builders", "the plan changed: use the v2 API", urgent=True)
         self.assertEqual([(m["to"], m["delivery"]) for m in result["messages"]],
-                         [("p1", "inbox"), ("p3", "next-run"), ("p4", "next-run")])
+                         [("p1", "inbox"), ("p3", "next-run"), ("p4", "held")])
         self.assertEqual((result["left"], result["woke"]), (None, False))
         self.assertEqual([r[3] for r in self.rows()], ["p1", "p3", "p4"])
         self.assertEqual(len({m["id"] for m in result["messages"]}), 3)
@@ -192,9 +204,6 @@ class SendTests(unittest.TestCase):
         self.assertEqual({k: result[k] for k in ("ok", "refused", "count", "cap")},
                          {"ok": False, "refused": "messages_per_job", "count": 3, "cap": 3})
         self.assertEqual(self.rows(), [("lead", "", "builder", "p1", "one")])
-        # A repeat to one builder refuses the broadcast as a whole, too.
-        self.assertEqual(self.send(self.lead, "builders", "one")["refused"], "repeat")
-        self.assertEqual(len(self.rows()), 1)
         # So does the pair counter between the lead and one builder.
         for n in range(6):
             self.send(self.lead, "p2", f"p2 {n}")
@@ -202,6 +211,16 @@ class SendTests(unittest.TestCase):
         self.assertEqual(len(self.rows()), 7)
         self.assertTrue(self.send(self.lead, "builders", "fits now", limits=config(pair_exchanges=7))["ok"])
         self.assertEqual(len(self.rows()), 10)
+
+    def test_a_broadcast_skips_the_builders_that_already_have_it(self):
+        self.send(self.lead, "p2", "use v2")
+        result = self.send(self.lead, "builders", "use v2")
+        self.assertEqual(([m["to"] for m in result["messages"]], result["skipped"]),
+                         (["p1", "p3"], [{"to": "p2", "reason": "repeat"}]))
+        self.assertEqual([r[3] for r in self.rows()], ["p2", "p1", "p3"])
+        again = self.send(self.lead, "builders", "use v2")  # every builder has it now
+        self.assertEqual((again["ok"], again["refused"]), (False, "repeat"))
+        self.assertEqual(len(self.rows()), 3)
 
     def test_a_broadcast_with_no_unfinished_piece_is_no_such_address(self):
         for piece in ("p1", "p2", "p3"):
