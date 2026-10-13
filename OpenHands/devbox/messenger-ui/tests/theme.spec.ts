@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, fetchFromNode, test, type Page } from "./fixtures";
 
 // The app follows prefers-color-scheme: dark keeps its tokens, light swaps them (src/index.css).
 
@@ -52,6 +52,7 @@ async function look(page: Page) {
 test("light colour scheme swaps the shell, timeline and piece graph tokens, and stays readable", async ({ browser }) => {
   const dark = await browser.newPage({ colorScheme: "dark" });
   const light = await browser.newPage({ colorScheme: "light" });
+  for (const page of [dark, light]) await fetchFromNode(page.context());
   const [d, l] = [await look(dark), await look(light)];
   // Dark is the app as it always was.
   expect(d.body).toBe("rgb(11, 16, 32)");

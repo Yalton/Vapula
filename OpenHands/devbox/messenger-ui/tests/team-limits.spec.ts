@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page } from "./fixtures";
 
 // GET /api/settings carries the server's team limits; the forms read them rather than copies of their own.
 const SMALL = { team: { repos: 2, builders: 8, max_parallel: 3, instruction_length: 100 } };
