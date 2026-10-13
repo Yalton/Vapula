@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import sqlite3
 import sys
 import tempfile
@@ -965,8 +966,13 @@ class ConnectionPoolTests(unittest.TestCase):
         self.assertTrue(Path(f"{self.path}-wal").exists())
 
     def test_pooled_connection_uses_synchronous_normal(self):
+        # Under pytest, conftest wraps _connect to turn fsync off for test stores; check the real one.
+        connect = inspect.unwrap(Store._connect)
+        while (idle := self.store._pool.take()) is not None:  # drop connections the wrapper made
+            idle.pool = None
+            idle.close()
         for _ in range(2):  # a new connection, then the same one back from the pool
-            with closing(self.store._connect()) as db:
+            with closing(connect(self.store)) as db:
                 self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 1)
 
     def test_nested_call_gets_its_own_connection_outside_the_outer_transaction(self):
