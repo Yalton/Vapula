@@ -506,6 +506,95 @@ class ReviewTests(Planned):
         self.review("p1", "approve")
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "awaiting-ci")
 
+    def change_agent(self, agent_id, **fields):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        next(a for a in raw["agents"] if a["id"] == agent_id).update(fields)
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+
+    def resume_review_after_quota(self):
+        """The live review ran out of quota; start its local continuation and return it (None if none)."""
+        review = self.live("piece-review", "p1")
+        Path(review["workspace"]).mkdir(parents=True, exist_ok=True)
+        self.store.update_attempt(review["id"], status="quota-resume", finished_at=now())
+        with patch("messenger.team_engine.recovery.import_candidate"):
+            self.eng.team._start_review(self.thread(), self.store.piece(self.job, "p1"),
+                                        self.store.team(self.thread()), self.cfg.settings())
+        return self.live("piece-review", "p1")
+
+    def test_an_archived_quota_substitute_hands_its_review_to_another_agent(self):
+        self.local_reviewer(agents=[("alternate", "alternate-model"), ("spare", "spare-model")])
+        self.built()
+        self.assertEqual(self.live("piece-review", "p1")["agent"], "alternate")
+        self.change_agent("alternate", archived=True)
+        resumed = self.resume_review_after_quota()
+        self.assertEqual((resumed["agent"], resumed["model"]), ("spare", "spare-model"))
+        self.assertIn("continuing review as spare (@spare)", self.store.piece(self.job, "p1")["note"])
+
+    def test_an_archived_quota_substitute_with_no_other_agent_waits_for_you(self):
+        self.local_reviewer(agents=[("alternate", "alternate-model")])
+        self.built()
+        self.change_agent("alternate", archived=True)
+        self.assertIsNone(self.resume_review_after_quota())
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("cannot continue its review locally", self.thread()["reason"])
+
+    def test_a_quota_resume_on_the_builders_model_swaps_to_another_agent(self):
+        model = self.local_reviewer(agents=[("alternate", "alternate-model")])
+        self.built()
+        first = self.live("piece-review", "p1")
+        self.store.update_attempt(first["id"], agent="local", model=model)  # it ran as the builder's agent
+        resumed = self.resume_review_after_quota()
+        self.assertEqual((resumed["agent"], resumed["model"]), ("alternate", "alternate-model"))
+        self.assertEqual(self.store.attempt(resumed["id"])["detail"], "")
+
+    def test_a_quota_resume_on_the_builders_model_with_no_other_agent_says_so(self):
+        model = self.local_reviewer()
+        self.built()
+        resumed = self.resume_review_after_quota()
+        self.assertEqual((resumed["agent"], resumed["model"]), ("local", model))
+        self.assertIn("the builder's own model", self.store.attempt(resumed["id"])["detail"])
+
+    def test_a_frontier_quota_reviewer_with_no_local_engine_does_not_raise(self):
+        self.built()  # Clio (claude-code) reviews; it has no local engine to continue on
+        resumed = self.resume_review_after_quota()
+        # Forge built the piece on its model, so no agent can continue the review on another model.
+        self.assertIsNone(resumed)
+        self.assertEqual(self.thread()["state"], "needs-you")
+
+    def test_a_failed_reviewer_never_retries_on_a_builder_that_left_direct_tasks(self):
+        self.local_reviewer(agents=[("alternate", "alternate-model")])
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"].update(piece_reviewer="alternate", final_reviewer="alternate")
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        self.built()
+        self.change_agent("local", modes=["tickets"])
+        self.finish("piece-review", "p1", status="ERROR")
+        self.tick()
+        self.assertIsNone(self.live("piece-review", "p1"))
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("no other reviewer is available", self.thread()["reason"])
+
+    def test_a_reviewer_with_no_engine_waits_for_you_instead_of_a_default_model(self):
+        self.plan(piece("p1"))
+        self.finish("builder", "p1")
+        with patch.object(self.eng.team, "_engine", return_value=None):
+            self.tick()
+        self.assertIsNone(self.live("piece-review", "p1"))
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("no review runs on a model without an agent", self.thread()["reason"])
+
+    def test_a_review_start_with_no_engine_records_no_attempt(self):
+        self.built()
+        before = len(self.eng.team._attempts(self.thread(), "piece-review", "p1"))
+        with patch.object(self.eng.cfg, "engine_for", return_value=None):
+            attempt, problem = self.eng.team._start(
+                self.thread(), role="piece-review", piece_id="p1", agent="gone", provider="local",
+                workdir=self.root / "ws/none", clone="https://g/o/r.git", source="integration",
+                branch="team/test", prompt="review", settings=SETTINGS, read_only=True)
+        self.assertIsNone(attempt)
+        self.assertIn("no review runs on a model without an agent", problem)
+        self.assertEqual(len(self.eng.team._attempts(self.thread(), "piece-review", "p1")), before)
+
     def test_an_archived_agent_never_substitutes(self):
         model = self.local_reviewer(agents=[("gone", "gone-model")], change={"gone": {"archived": True}})
         self.built()

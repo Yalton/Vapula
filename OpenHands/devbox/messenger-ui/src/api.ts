@@ -40,8 +40,9 @@ export type Piece = {
   state_changed_at?: string;
   /** The agent its latest builder attempt ran as; "" before one recorded it. */
   builder_agent?: string;
-  /** The agent its latest review attempt ran as (a same-model swap runs as another agent); "" before one. */
-  reviewer_agent?: string;
+  /** Its review attempts that started, oldest first: each one's agent (a same-model swap reviews as another
+   * agent than the team's piece reviewer) and the event seq its own events come after. */
+  review_attempts?: { event_seq: number; agent: string }[];
 };
 export type Review = {
   piece_id: string; kind: "piece" | "final" | "epic"; round: number; agent: string; model: string; verdict: string; notes: string[];

@@ -227,11 +227,22 @@ store.add_pieces(arcade, [
 store.update_piece(arcade, "a1", state="reviewing")
 store.update_piece(arcade, "a2", state="merged", pr_number=12, pr_url="https://g/o/r/pulls/12")
 store.add_review(arcade, "a1", "piece", 1, "codex", "", "changes", ["fix the font"])
-# Its second review runs as Clio: a same-model swap reviews as another agent than the team's piece reviewer.
-store.update_attempt(store.new_attempt(arcade, "team/a1", str(root / "ws" / "a1-review2"), "claude", piece_id="a1",
-                                       role="piece-review", agent="claude"), status="done",
-                     finished_at="2026-10-07T10:00:00+00:00")
-store.update_piece(arcade, "a1", note="reviewed by Clio (@clio) instead of Forge: same model as the builder")
+# Round 1 ran as Codex; round 2 runs as Frontier, a same-model swap: neither is the team's piece reviewer
+# (Claude), so the card shows only what the attempts recorded. Each round has one event of its own.
+store.update_attempt(store.new_attempt(arcade, "team/a1", str(root / "ws" / "a1-review1"), "codex", piece_id="a1",
+                                       role="piece-review", agent="codex"), status="FINISHED",
+                     finished_at="2026-10-07T09:50:00+00:00")
+store.add_events(arcade, [{"id": "a1-r1", "timestamp": "2026-10-07T09:55:00", "type": "fleet.say",
+                           "text": "Round one: the font is wrong."}], piece_id="a1", role="piece-review")
+store.update_attempt(store.new_attempt(arcade, "team/a1", str(root / "ws" / "a1-review2"), "local", piece_id="a1",
+                                       role="piece-review", agent="frontier"), status="")
+store.add_events(arcade, [{"id": "a1-r2", "timestamp": "2026-10-07T10:01:00", "type": "fleet.say",
+                           "text": "Round two: checking the font fix."}], piece_id="a1", role="piece-review")
+# A review that never launched names no one.
+store.update_attempt(store.new_attempt(arcade, "team/a1", str(root / "ws" / "a1-review3"), "claude", piece_id="a1",
+                                       role="piece-review", agent="claude"), status="launch-failed",
+                     finished_at="2026-10-07T10:02:00+00:00")
+store.update_piece(arcade, "a1", note="reviewed by Frontier (@frontier) instead of Claude: same model as the builder")
 store.add_review(arcade, "", "final", 1, "frontier", "", "gaps", ["no cabinet yet"])
 # Fixed times the spec's fake clock reads "reviewing · 4m" against.
 with store._connect() as db:
@@ -261,6 +272,8 @@ store.update_attempt(store.new_attempt(launcher, "team/l1", str(root / "ws" / "l
 store.update_piece(launcher, "l2", state="reviewing")
 store.update_piece(launcher, "l4", state="building")
 store.add_review(launcher, "l2", "piece", 1, "local", "", "changes", ["handle a full disk"])
+store.update_attempt(store.new_attempt(launcher, "team/l2", str(root / "ws" / "l2-review"), "local", piece_id="l2",
+                                       role="piece-review", agent="local"), status="")
 store.set_state(launcher, "needs-you", "seeded: the launcher waits for you")
 # One piece, and the most a job may have (TEAM_LIMITS pieces: 12), for the graph's edge cases.
 solo = store.create_team("yalt/agent-integration-lab", "Fix the one bug", dict(TEAM), ["yalt/agent-integration-lab"])

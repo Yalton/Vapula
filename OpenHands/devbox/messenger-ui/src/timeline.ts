@@ -74,15 +74,16 @@ export function nestChildren<T extends { event: Event }>(items: T[]): { top: T[]
 /** The role a team job's event was written in and the agent that played it. */
 export type Actor = { label: string; agent: string };
 
-/** Who wrote an event: null outside team jobs (role "") and for roles this UI does not know. */
+/** Who wrote an event: null outside team jobs (role "") and for roles this UI does not know.
+ * A piece review event names the agent of the review attempt it came from (the one before its *seq*). */
 export function eventActor(role: EventRole, pieceId: string, team: Team | undefined, pieces: Piece[] = [],
-                           reviews: Review[] = []): Actor | null {
+                           seq?: number): Actor | null {
   if (!role || !team) return null;
   const piece = pieces.find((p) => p.id === pieceId);
   const title = piece?.title ?? pieceId;
   if (role === "lead") return { label: "Lead", agent: team.lead };
   if (role === "builder") return { label: `Builder · ${title}`, agent: piece?.builder ?? "" };
-  if (role === "piece-review") return { label: `Reviewer · ${title}`, agent: pieceReviewer(pieceId, team, reviews, pieces) };
+  if (role === "piece-review") return { label: `Reviewer · ${title}`, agent: pieceReviewer(pieces.find((p) => p.id === pieceId), seq) };
   if (role === "final-review") return { label: "Final review", agent: team.final_reviewer };
   return null;
 }
@@ -95,12 +96,17 @@ export function pieceBuilder(piece: Piece): string {
 /** Pieces whose agents can still get a message (the server refuses merged and cancelled ones). */
 export const pieceOpen = (p: Piece) => p.state !== "merged" && p.state !== "cancelled";
 
-/** A piece's reviewer: the agent its latest review attempt ran as, else the one its last review recorded,
- * else the team's choice. A same-model swap reviews as another agent, so the team's choice can be wrong. */
-export function pieceReviewer(pieceId: string, team: Team, reviews: Review[], pieces: Piece[] = []): string {
-  return pieces.find((p) => p.id === pieceId)?.reviewer_agent
-    || reviews.filter((r) => r.kind === "piece" && r.piece_id === pieceId).at(-1)?.agent || team.piece_reviewer;
+/** The agent a piece's review attempt ran as: the latest one, or with *seq* the one that event came after
+ * (an attempt's own events follow its event_seq). "" when none has started: the team's piece reviewer is
+ * no guess, since a same-model swap reviews as another agent. */
+export function pieceReviewer(piece: Piece | undefined, seq?: number): string {
+  const attempts = piece?.review_attempts ?? [];
+  const ran = seq === undefined ? attempts : attempts.filter((a) => a.event_seq < seq);
+  return ran.at(-1)?.agent ?? "";
 }
+
+/** How a piece card or label names a review with no attempt yet. */
+export const REVIEWER_NOT_STARTED = "reviewer (not started)";
 
 /** A message between a team job's agents, or from the owner to one (Store._insert_agent_message); from and to are addresses. */
 export const AGENT_MESSAGE = "fleet.agent-message";
@@ -112,15 +118,19 @@ export function addressPiece(address: string): string {
   return NOT_PIECES.has(address) ? "" : address;
 }
 
-/** How the timeline and the To picker name an address: "Clio · p2", "Rhea · p2 reviewer", "Lead", "You". */
-export function addressLabel(address: string, team: Team | undefined, pieces: Piece[], reviews: Review[],
-                             name: (id: string) => string): string {
+/** How the timeline and the To picker name an address: "Clio · p2", "Rhea · p2 reviewer", "Lead", "You".
+ * A *seq* names a reviewer as of that event; "p2 reviewer (not started)" before any review attempt. */
+export function addressLabel(address: string, team: Team | undefined, pieces: Piece[],
+                             name: (id: string) => string, seq?: number): string {
   if (address === "lead") return "Lead";
   if (address === "owner") return "You";
   if (address === "builders") return "All builders";
   if (address === "final-reviewer") return team ? `${name(team.final_reviewer)} · final reviewer` : "Final reviewer";
   const id = addressPiece(address);
-  if (address.startsWith("reviewer:")) return team ? `${name(pieceReviewer(id, team, reviews, pieces))} · ${id} reviewer` : `${id} reviewer`;
+  if (address.startsWith("reviewer:")) {
+    const reviewer = team ? pieceReviewer(pieces.find((p) => p.id === id), seq) : "";
+    return reviewer ? `${name(reviewer)} · ${id} reviewer` : `${id} ${team ? REVIEWER_NOT_STARTED : "reviewer"}`;
+  }
   const piece = pieces.find((p) => p.id === id);
   return piece ? `${name(pieceBuilder(piece))} · ${id}` : id;
 }
