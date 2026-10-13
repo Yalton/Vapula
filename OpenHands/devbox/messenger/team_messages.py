@@ -113,7 +113,8 @@ def send(store, limits, thread_id, sender, to, text, *, urgent=False):
     such address, whatever the reason, so nothing is learnt about other jobs), "not-allowed" (the
     permission matrix; *error* says why), "text", "finished" (the job), "sender" (the sending run
     has finished), or the limit reached ("message_chars", "messages_per_attempt",
-    "message_interval_seconds", "messages_per_job", "pair_exchanges", "repeat", "message_bytes"),
+    "message_interval_seconds", "messages_per_job", "pair_exchanges", "repeat", "message_bytes",
+    "lead_tool_messages"),
     with "count", "cap" and "retry_after" when the store gave them.
 
     A broadcast skips the builders that already have this text from this sender, and is refused

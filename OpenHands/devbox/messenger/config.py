@@ -33,9 +33,12 @@ TEAM_LIMITS = {"pieces": 12, "lead_runs": 25, "invalid_batches": 2, "review_roun
                # Messages between a team job's agents (Store.add_agent_message): the longest text, a
                # worker attempt's total and spacing, the job's total, the exchanges between two addresses
                # without a piece changing state, urgent lead wakes between merges, and how long the same
-               # text to the same address counts as a repeat.
+               # text to the same address counts as a repeat. lead_tool_messages caps the sends one lead
+               # run makes with the team send_to_agent tool while it runs (its batch's message actions are
+               # not counted); team_tool_refusals is how many refused team tool calls end a run.
                "message_chars": 4000, "messages_per_attempt": 12, "message_interval_seconds": 10,
-               "messages_per_job": 300, "pair_exchanges": 6, "agent_wakes": 4, "repeat_window_seconds": 600}
+               "messages_per_job": 300, "pair_exchanges": 6, "agent_wakes": 4, "repeat_window_seconds": 600,
+               "lead_tool_messages": 8, "team_tool_refusals": 20}
 # message_chars' ceiling, whatever messenger.json says: one message stays under one inbox read's
 # 16 KB (store.INBOX_BYTES), which the store also enforces in bytes.
 MAX_MESSAGE_CHARS = 16000

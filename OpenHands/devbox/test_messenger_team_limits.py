@@ -6,9 +6,10 @@ import unittest
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from messenger import engine, lead, team_messages
+from messenger.config import TEAM_LIMITS
 from team_fixture import TeamCase, piece
 
 
@@ -227,6 +228,76 @@ class BudgetTests(LongJobCase):
             self.finish("builder", "p1", status="ERROR")
             self.tick()
         self.assertEqual(self.store.piece(self.job, "p1")["note"], "the builder ended ERROR")
+
+
+REFUSAL = 'you have sent your 8 messages this run\n{"error": "you have sent your 8 messages this run", "unread": 0}'
+
+
+class TeamToolRefusalTests(LongJobCase):
+    """vap-7szr: a lead looped on send_to_agent with varied texts, so no result repeated, and
+    456 refused calls ran on until the lead timed out."""
+
+    def opencode_calls(self, role, piece_id, count, *, refused=True, prefix="c"):
+        for n in range(count):
+            for status in ("running", "completed"):
+                output = (REFUSAL if refused else '{"messages": [], "unread": 0}') if status == "completed" else ""
+                self.store.add_events(self.job, [{
+                    "id": f"{prefix}-{n}-{status}", "type": "tool_call", "tool": "team_send_to_agent",
+                    "args": {"to": "p2", "text": f"word {n}"}, "callId": f"{prefix}-{n}", "status": status,
+                    "output": output}], piece_id=piece_id, role=role)
+
+    def test_an_opencode_lead_ends_after_twenty_refused_team_calls(self):
+        self.tick()
+        attempt = self.live("lead")
+        self.store.update_attempt(attempt["id"], runtime="opencode-worker")
+        self.opencode_calls("lead", "", 8, refused=False, prefix="ok")  # accepted sends do not count
+        self.opencode_calls("lead", "", 19)
+        self.tick()
+        self.assertIsNone(self.store.attempt(attempt["id"])["finished_at"])
+        self.opencode_calls("lead", "", 20)
+        self.tick()
+        self.assertEqual(self.store.attempt(attempt["id"])["status"], "ERROR")
+        self.assertIn("repeated refused team messages", self.thread()["reason"])
+        self.assertTrue(any(e["event"].get("error", "").startswith("repeated refused team messages: 20")
+                            for e in self.store.events(self.job)))
+
+    def test_a_claude_code_builder_ends_after_twenty_refused_team_calls(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2")]})
+        attempt = self.live("builder", "p1")
+        for n in range(20):
+            tool = ("mcp__team__send_to_agent", "mcp__team__read_inbox", "mcp__team__list_team")[n % 3]
+            self.store.add_events(self.job, [
+                {"id": f"use-{n}", "type": "tool_call", "tool": tool, "args": {"to": "lead"},
+                 "callId": f"toolu_{n}", "status": "running", "output": ""},
+                {"id": f"result-{n}", "type": "tool_call", "tool": "", "args": {}, "callId": f"toolu_{n}",
+                 "status": "error", "output": REFUSAL}], piece_id="p1", role="builder")
+        # Other tools' errors are not team refusals.
+        self.store.add_events(self.job, [{"id": "bash-error", "type": "tool_call", "tool": "Bash", "args": {},
+                                          "callId": "toolu_bash", "status": "error", "output": "exit 1"}],
+                              piece_id="p1", role="builder")
+        self.assertEqual(self.store.refused_team_tool_calls(attempt), 20)
+        self.assertEqual(self.store.refused_team_tool_calls(self.live("builder", "p2")), 0)
+        self.tick()
+        self.assertEqual(self.store.attempt(attempt["id"])["status"], "ERROR")
+        retry = self.live("builder", "p1")  # the retry's prompt says why the first one ended
+        self.assertNotEqual(retry["id"], attempt["id"])
+        self.assertIn("the builder ended ERROR: repeated refused team messages", self.launch.call_args.args[1])
+        self.assertEqual(self.store.refused_team_tool_calls(retry), 0)  # its own count starts again
+        self.assertIsNotNone(self.live("builder", "p2"))
+
+    def test_the_refusal_limit_is_configurable_and_parked_leads_stop_too(self):
+        self.tick()
+        attempt = self.live("lead")
+        self.store.set_state(self.job, "needs-you", "waiting for owner")
+        self.opencode_calls("lead", "", 3)
+        with patch.dict(TEAM_LIMITS, team_tool_refusals=3), patch("fleet.launch.stop_and_revoke") as stop:
+            self.eng.team.tick()
+        stop.assert_called_once_with(attempt["container"])
+        self.assertEqual(self.store.attempt(attempt["id"])["status"], "ERROR")
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("repeated refused team messages while parked", self.thread()["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
