@@ -3283,7 +3283,13 @@ def ci_workflow_problem(repo, ref, token):
 
 
 def bead_age_seconds(bead, now=None):
-    """Seconds since bd last wrote the bead; a bead awaiting CI is not written."""
+    """Seconds since bd last changed the bead's fields (its updated_at).
+
+    A bead awaiting CI is not written. bd 1.3 moves updated_at only for a
+    write that changes a field: not for one that stores what is already there
+    (which beads.set_metadata now skips anyway) and not for a label change
+    (RealBdNoOpWriteTests).
+    """
     stamp = bead.get("updated_at") or bead.get("created_at")
     if not stamp:
         return 0
@@ -4219,7 +4225,9 @@ def _main():
 
 def main():
     try:
-        with scan_lock():
+        # The lock makes this pass the fleet database's only writer, so one
+        # listing serves every phase until the pass itself writes (vap-nbzp).
+        with scan_lock(), beads.scan_snapshot():
             return _main()
     except RuntimeError as exc:
         if "controller lock" not in str(exc):
