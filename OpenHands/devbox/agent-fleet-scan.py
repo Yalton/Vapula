@@ -641,14 +641,38 @@ def agent_labeler(events):
     the same way, as added by its poster. Event ids only grow, so the highest
     add is the most recent one.
     """
+    latest = agent_label_event(events)
+    login = ((latest or {}).get("user") or {}).get("login")
+    return (login, latest.get("id")) if login else None
+
+
+def agent_label_event(events):
+    """The timeline event that last added the fleet label, or None."""
     adds = [event for event in events
             if event.get("type") == "label" and event.get("body") == "1"
             and (event.get("label") or {}).get("name") == LABEL]
-    if not adds:
-        return None
-    latest = max(adds, key=lambda event: event.get("id") or 0)
-    login = (latest.get("user") or {}).get("login")
-    return (login, latest.get("id")) if login else None
+    return max(adds, key=lambda event: event.get("id") or 0) if adds else None
+
+
+# Adding a label moves an issue's updated_at to the label event's created_at,
+# to the second (Gitea 1.27, checked live 2026-10-13 on yalt/agent-testbed).
+# So do a body edit, a title edit, a comment and any other label change; a
+# comment edit does not. Body edits leave no timeline event, so updated_at is
+# the only trace of them.
+LABEL_TOUCH_TOLERANCE = timedelta(seconds=2)
+
+
+def unchanged_since_label(issue, event):
+    """Whether nothing has touched *issue* since label *event*.
+
+    Over-strict by design: a comment or another label change after the label
+    counts as a change too, since Gitea cannot tell those from a body edit.
+    An unreadable timestamp answers False.
+    """
+    updated = _instant((issue or {}).get("updated_at") or "")
+    labelled = _instant((event or {}).get("created_at") or "")
+    return updated is not None and labelled is not None \
+        and updated <= labelled + LABEL_TOUCH_TOLERANCE
 
 
 def trusted_labelers(repo, bot, settings, user_owner=True):
@@ -757,6 +781,18 @@ def trusted_new_issues(repo, issues, existing, settings, bot, token):
             continue
         login, event = found
         if login.lower() in trusted:
+            if not unchanged_since_label(issue, agent_label_event(events)):
+                # The text it would snapshot may not be the text that was
+                # approved: an edit after the label leaves no other trace.
+                print(f"  {repo}#{number}: changed after its {LABEL} label (updated "
+                      f"{issue.get('updated_at')}); not picked up until a trusted user "
+                      "re-applies it")
+                try:
+                    post_changed_notice(repo, number, event, events, bot, token)
+                except Exception as exc:  # noqa: BLE001 - the skip stands; retried next scan
+                    print(f"  {repo}#{number}: changed-after-label notice failed "
+                          f"({one_line(exc, token)})", file=sys.stderr)
+                continue
             kept.append({**issue, "trusted_label_event": event})
             continue
         print(f"  {repo}#{number}: {LABEL} label applied by {login}, not a trusted labeler; skipped")
@@ -773,6 +809,26 @@ def trusted_new_issues(repo, issues, existing, settings, bot, token):
 # when the fleet noticed one: the hold floor. A trusted label event above it
 # certainly came after the edit, so the text it re-approves is the edited text.
 EDITED_MARKER = "<!-- fleet-issue-edited:{digest} -->"
+CHANGED_MARKER = "<!-- fleet-changed-after-label:{event} -->"
+
+
+def post_changed_notice(repo, number, event, events, bot, token):
+    """Explain, once per label event, why a new pickup that changed after its
+    trusted label is not taken; False when already told."""
+    marker = CHANGED_MARKER.format(event=event)
+    if any(item.get("type") == "comment" and marker in (item.get("body") or "")
+           and ((item.get("user") or {}).get("login") or "").lower() == bot.lower()
+           for item in events):
+        return False
+    gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST", {"body": (
+        f"{marker}\nThis issue changed after the `{LABEL}` label was applied (an edit, a "
+        f"comment or another label change; Gitea does not say which), so the fleet will not "
+        f"pick it up: it only works text nobody has changed since a trusted labeler "
+        f"approved it.\n\n"
+        f"To have it worked as it reads now, a trusted labeler for {repo} removes and "
+        f"re-applies the `{LABEL}` label, and nobody changes the issue until the fleet's "
+        f"next scan picks it up.")})
+    return True
 
 
 class IssueEdited(Exception):
@@ -804,6 +860,12 @@ def release_edited_hold(repo, issue, bead, trusted, token):
             return False
         found = agent_labeler(events)
         if not found or found[0].lower() not in trusted or found[1] <= floor:
+            return False
+        if not unchanged_since_label(issue, agent_label_event(events)):
+            # Anything after the re-label may be an edit it never saw. The
+            # fleet's own hold notice predates the re-label, so it is never it.
+            print(f"  {repo}#{number}: still held; the issue changed after {found[0]} "
+                  f"re-applied the {LABEL} label, so it needs re-applying again")
             return False
         if bead.get("status") == "closed":
             # Removing the label for the re-label let a scan descope the bead.
@@ -2075,7 +2137,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         bead_id = source[1] if source else None
         branch = work_branch(number, bead_id)
         try:
-            issue = work_task(bead, token)
+            issue = work_task(bead, token, bot=bot)
         except IssueEdited as exc:
             # Not a launch failure: the bead leaves dispatch until a trusted
             # re-label, so the next ready bead may still launch this scan.
@@ -2684,16 +2746,18 @@ def work_workspace(repo, number, bead_id):
     return str(WORKSPACE_ROOT / f"{repo.replace('/', '-')}-{slug}")
 
 
-def work_task(bead, token, check_live=True):
+def work_task(bead, token, check_live=True, bot=None):
     """What a worker is asked to do: the mirrored bead, or the issue text a
     trusted label approved -- the bead's own snapshot, never a fresh read.
 
     With *check_live*, a new launch, the live issue must still read exactly as
     the snapshot, or this raises IssueEdited and nothing launches. A bead
-    projected before snapshots existed holds the text it was projected with;
-    if the issue still reads the same, that text is adopted as its snapshot.
-    A repair passes check_live=False: it continues work already launched on
-    the snapshot, and an edit never reaches it either way.
+    projected before snapshots existed holds the text it was projected with.
+    It is adopted as the snapshot only on the rule a new pickup meets: the
+    issue reads the same, its agent label was last added by a trusted user
+    (*bot* counts as one), and nothing has touched the issue since. A repair
+    passes check_live=False: it continues work already launched on the
+    snapshot, and an edit never reaches it either way.
     """
     metadata = bead.get("metadata") or {}
     source = bead_source(metadata)
@@ -2714,8 +2778,27 @@ def work_task(bead, token, check_live=True):
     if sync.snapshot_digest(live.get("title"), live.get("body")) != held:
         raise IssueEdited(f"the issue was edited after the trusted {LABEL} label")
     if not recorded:
-        beads.set_metadata(bead["id"], **{sync.SNAPSHOT_KEY: held})
+        event = legacy_trusted_label(metadata["repo"], metadata["issue"], live, bot, token)
+        beads.set_metadata(bead["id"], **{sync.SNAPSHOT_KEY: held,
+                                          sync.SNAPSHOT_EVENT_KEY: event})
     return {**live, "number": metadata["issue"], "title": title, "body": body}
+
+
+def legacy_trusted_label(repo, number, live, bot, token):
+    """The id of the trusted label event a pre-snapshot bead's text can be
+    adopted under, or IssueEdited. An unreadable timeline raises as itself:
+    a launch failure, retried next scan."""
+    found = agent_label_event(issue_timeline(repo, number, token))
+    login = ((found or {}).get("user") or {}).get("login") or ""
+    trusted = trusted_labelers(repo, bot or "", project_settings(repo, token),
+                               owner_is_user(repo, token))
+    if not found or login.lower() not in trusted:
+        raise IssueEdited(f"it was projected before snapshots, and its {LABEL} label "
+                          f"was not last added by a trusted labeler")
+    if not unchanged_since_label(live, found):
+        raise IssueEdited(f"it was projected before snapshots, and the issue changed after "
+                          f"its {LABEL} label")
+    return found["id"]
 
 
 def open_bead_pull(repo, bead_id, token):

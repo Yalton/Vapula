@@ -726,6 +726,22 @@ have it worked as it now reads, a trusted user removes and re-applies `agent`.
 The next scan logs `re-snapshotted after <user> re-applied the agent label; hold
 released`. A label applied before the hold does not count.
 
+**Nothing may change between the trusted label and the scan.** Gitea moves an
+issue's `updated_at` on any edit, comment or label change, and a body edit
+leaves no other trace. So the scanner takes text only when `updated_at` is
+within 2 seconds of the trusted label event. This applies to a new pickup, a
+re-snapshot, and a bead from before snapshots existed. Otherwise:
+
+- a new issue is skipped with a comment starting
+  `<!-- fleet-changed-after-label:<event id> -->`, and the log shows
+  `changed after its agent label`;
+- a held bead stays held, and the log shows `still held; the issue changed
+  after <user> re-applied the agent label`.
+
+Either way, re-apply `agent` and leave the issue alone until the next scan.
+The fleet's own comments come before the re-label they ask for, so they never
+block it.
+
 **Known risk: grandfathered beads.** The check gates new pickups only. An issue
 that already had a bead before 2026-10-12, whoever labelled it, keeps running
 and is never re-checked. None was open when the check shipped, so there is no

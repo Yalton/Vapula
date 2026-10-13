@@ -41,8 +41,15 @@ HOLD_FLOOR_KEY = "issue_edit_floor"
 
 
 def snapshot_digest(title, body):
-    """Digest of an issue's title and body, compared exactly: any edit counts."""
-    return hashlib.sha256(json.dumps([title or "", body or ""]).encode()).hexdigest()
+    """Digest of an issue's title and body: any edit to the body counts, and
+    any edit to the title but surrounding whitespace.
+
+    The title is stripped because Gitea trims titles on save and `bd update
+    --title` trims them too while `bd create` does not (both checked
+    2026-10-13); the body round-trips byte for byte through both, CRLF,
+    trailing whitespace and all (SnapshotRoundTripTests).
+    """
+    return hashlib.sha256(json.dumps([(title or "").strip(), body or ""]).encode()).hexdigest()
 
 
 def resnapshot(bead_id, issue, event):

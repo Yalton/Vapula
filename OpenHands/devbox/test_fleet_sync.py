@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -81,6 +84,9 @@ class IssueSnapshotTests(unittest.TestCase):
         self.assertEqual(sync.snapshot_digest("a", None), sync.snapshot_digest("a", ""))
         self.assertNotEqual(sync.snapshot_digest("ab", "c"), sync.snapshot_digest("a", "bc"))
         self.assertNotEqual(sync.snapshot_digest("a", "b"), sync.snapshot_digest("a", "b "))
+        self.assertNotEqual(sync.snapshot_digest("a", "b"), sync.snapshot_digest("a", "b\r\n"))
+        # Gitea and bd update both trim titles; only the title is normalised.
+        self.assertEqual(sync.snapshot_digest(" a ", "b"), sync.snapshot_digest("a", "b"))
 
     def test_a_resnapshot_replaces_the_text_then_releases_the_hold(self):
         calls = []
@@ -96,6 +102,62 @@ class IssueSnapshotTests(unittest.TestCase):
             # Last, so a failure part way leaves the bead held, not launchable.
             ("remove_label", ("bead-1", sync.EDITED_LABEL), {}),
         ])
+
+
+@unittest.skipUnless(shutil.which("bd") and shutil.which("git"), "real bd and git required")
+class SnapshotRoundTripTests(unittest.TestCase):
+    """The digest is taken over Gitea's text and checked against what bd gives
+    back, so bd must store title and description byte for byte."""
+
+    TEXTS = [
+        ("CRLF body", "line one\r\nline two  \r\n\r\n"),
+        ("  padded title  ", "trailing spaces   \n\n\n"),
+        ("ünïcode ✓ 標題", "émoji 🚀 and\ttabs\r\n"),
+        ("empty body", ""),
+        ("none body", None),
+        ("-leading dash", "-d looks like a flag\n"),
+    ]
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        db = Path(self.temp.name)
+        subprocess.run(["git", "init", "-q", str(db)], check=True)
+        subprocess.run([shutil.which("bd"), "init", "--prefix", "t", "--non-interactive",
+                        "--init-if-missing", "--stealth"], cwd=db, check=True,
+                       capture_output=True, text=True)
+        for name, value in (("BD_BIN", shutil.which("bd")), ("DB_DIR", db)):
+            patcher = patch.object(sync.beads, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_projected_text_reads_back_with_the_digest_it_was_given(self):
+        issues = [{"number": n, "title": title, "body": body}
+                  for n, (title, body) in enumerate(self.TEXTS, 1)]
+        sync.sync_repo("o/r", issues, existing={})
+        index = sync.beads.index_by_external_ref()
+        for n, (title, body) in enumerate(self.TEXTS, 1):
+            bead = index[sync.external_ref("o/r", n)]
+            with self.subTest(title=title):
+                self.assertEqual(bead.get("title"), title)
+                self.assertEqual(bead.get("description") or "", body or "")
+                self.assertEqual(bead["metadata"][sync.SNAPSHOT_KEY],
+                                 sync.snapshot_digest(bead.get("title"), bead.get("description")))
+
+    def test_a_resnapshot_reads_back_with_its_digest(self):
+        bead_id = sync.sync_repo("o/r", [issue(1, title="Old", body="old")], existing={})[
+            sync.external_ref("o/r", 1)]
+        sync.beads.add_label(bead_id, sync.EDITED_LABEL)
+        for title, body in self.TEXTS:
+            with self.subTest(title=title):
+                sync.resnapshot(bead_id, {"title": title, "body": body}, 9)
+                sync.beads.add_label(bead_id, sync.EDITED_LABEL)
+                bead = sync.beads.index_by_external_ref()[sync.external_ref("o/r", 1)]
+                # bd update trims the title, which the digest also ignores.
+                self.assertEqual((bead.get("title"), bead.get("description") or ""),
+                                 (title.strip(), body or ""))
+                self.assertEqual(bead["metadata"][sync.SNAPSHOT_KEY],
+                                 sync.snapshot_digest(bead.get("title"), bead.get("description")))
 
 
 class LinkBlockersTests(unittest.TestCase):

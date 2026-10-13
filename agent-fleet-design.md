@@ -427,52 +427,88 @@ can create or edit a bead there can start a worker on that repository.
 The label check says who accepted the issue, not who wrote it last, and anyone
 with write access can edit an issue's title or body. So the fleet works the
 text the trusted label approved, not the issue as it reads at launch
-(vap-s9iz):
+(vap-s9iz).
 
+How Gitea 1.27 behaves (checked live on 2026-10-13, on a throwaway issue in
+yalt/agent-testbed):
+
+- Adding a label sets the issue's `updated_at` to the label event's
+  `created_at`, to the second.
+- A body edit, a title edit, a new comment, and any other label change all
+  move `updated_at` as well. Editing an existing comment does not.
+- A body edit leaves no timeline event, and there is no content-history API.
+  A title edit leaves a `change_title` event.
+- The list endpoint `open_issues` uses and the single-issue endpoint return the
+  same title and body, CRLF included.
+- Gitea trims surrounding whitespace from titles when it saves them.
+
+So `updated_at` cannot say *what* changed, but it can say whether anything
+changed after the label. Within a 2-second tolerance (`LABEL_TOUCH_TOLERANCE`),
+`updated_at` no later than the label event's `created_at` means the label was
+the last change. The fleet requires that wherever it trusts text:
+
+- **New pickup.** A trusted issue is projected only if nothing has changed
+  since its trusted label. Otherwise it is skipped, and gets one comment per
+  label event asking for a re-label (`<!-- fleet-changed-after-label:<event id>
+  -->`). That comment also moves `updated_at`, but it comes before the
+  re-label it asks for, so it does not block that re-label.
 - **Snapshot.** When sync projects a trusted issue, the bead's title and
-  description are the issue's title and body as listed in that scan, stored
-  verbatim. Sync never refreshes them. Metadata `issue_snapshot` is their
-  SHA-256 digest; `issue_snapshot_event` is the id of the label event they were
-  trusted under.
+  description are the issue's title and body as listed in that scan. Sync
+  never refreshes them. Metadata `issue_snapshot` is a SHA-256 of the stripped
+  title and the exact body. `issue_snapshot_event` is the id of the trusted
+  label event. Only the title is normalised: Gitea and `bd update --title` both
+  trim it, while `bd create` does not. A real-bd test checks that the body
+  round-trips byte for byte through bd: CRLF, trailing whitespace and
+  newlines, unicode, an empty body, and text starting with `-`.
 - **Launch.** Dispatch builds the worker's prompt from the bead's copy. Before
   it launches, it reads the live issue. If the live title or body differs from
-  the snapshot at all, or the bead's own copy no longer matches its digest,
-  nothing launches. The bead goes back unclaimed with the label
-  `hold:issue-edited`, which dispatch excludes, and metadata `issue_edit_hold`
-  saying why. The issue gets one comment asking a trusted labeler to remove and
-  re-apply `agent`. It starts with `<!-- fleet-issue-edited:<digest> -->` and is
-  posted once per snapshot. Metadata `issue_edit_floor` records the highest
-  timeline event id at that moment, the comment included.
-- **Re-snapshot.** Each scan, a held bead's timeline is read. If the user who
-  last added `agent` is trusted and that event's id is above the floor, the
-  bead takes the issue's current title and body as its new snapshot, and the
-  hold is released. A label event at or below the floor might predate the edit,
-  so it does not count. If the hold could not read the timeline, the next sync
-  sets the floor instead, and only a label after that counts. If a scan ran
-  while the label was off, sync closed the bead as descoped. A held bead closed
-  that way (no `completion_pr`) is reopened by the re-snapshot.
+  the snapshot, or the bead's own copy no longer matches its digest, nothing
+  launches. The bead goes back unclaimed with the label `hold:issue-edited`,
+  which dispatch excludes, and metadata `issue_edit_hold` saying why. The issue
+  gets one comment per snapshot asking a trusted labeler to remove and re-apply
+  `agent` (`<!-- fleet-issue-edited:<digest> -->`). Metadata `issue_edit_floor`
+  records the highest timeline event id at that moment, the comment included.
+- **Re-snapshot.** Each scan reads a held bead's timeline. Three things must
+  all hold:
+  - the user who last added `agent` is trusted;
+  - that event's id is above the floor;
+  - nothing has changed on the issue since that event.
+
+  When they do, the bead takes the issue's current title and body as its new
+  snapshot, and the hold is released. A label event at or below the floor
+  might predate the edit, so it does not count. If the hold could not read the
+  timeline, the next sync sets the floor instead, and only a label after that
+  counts. If a scan ran while the label was off, sync closed the bead as
+  descoped. A held bead closed that way (no `completion_pr`) is reopened by the
+  re-snapshot.
 - **Repairs** of a retained candidate use the bead's copy and do not read the
   issue. They continue work already launched on the snapshot.
-- **Beads projected before snapshots existed** have no digest. Their title and
-  description are still the text they were projected with, which was checked
-  against a trusted label if projected on or after 2026-10-12. At launch, if
-  the live issue still reads exactly the same, that text becomes the snapshot
-  and the bead launches. If it differs, the bead is held as above. An edit
-  cannot be dated (see below), so a legacy bead whose issue changed is never
-  re-snapshotted silently. Only a trusted label after the hold releases it.
+- **Beads projected before snapshots existed** have no digest. Their text is
+  adopted as the snapshot only on the new-pickup rule: the live issue reads
+  the same as the bead's copy, a trusted user last added `agent`, and nothing
+  has changed since. Otherwise the bead is held as above, and a trusted
+  re-label releases it.
 
-Why a floor rather than edit times: Gitea 1.27 records title changes in the
-timeline but not body edits, and has no content-history API. The issue's
-`updated_at` also moves on comments and label changes, so it does not date an
-edit either. What the fleet can date is when it noticed the edit.
+Fleet activity cannot make a re-label impossible to satisfy. The fleet's
+comments on an issue (the hold and changed-after-label notices, stall notices,
+work reports) come before the re-label they lead to. Sync runs first in each
+scan, before `project_issue_health` changes any health label, so a re-label
+is judged before the fleet touches the issue again in that scan. The one way a
+re-label can fail is a change made after it and before the next scan: a
+comment, an edit, or a health label applied in a scan that ran in between,
+for example because an upstream issue went `agent-stuck`. The log line then
+says `still held; the issue changed after <user> re-applied the agent label`,
+and the fix is to re-apply the label again. Editing an existing comment does
+not count as a change.
 
-What is left: a snapshot is taken at the first scan that sees the trusted
-label, not at the moment of labelling. An edit made between the trusted label
-and that scan is part of the snapshot. The same is true between a re-label and
-the next scan.
+What is left: this is over-strict, not exact. A comment after a trusted label
+holds work back the same way an edit does. Legacy beads with fleet comments
+after their label (earlier attempts' reports) are held at their next launch
+and need a re-label. An edit that lands in the same second as the trusted
+label, or up to 2 seconds after it, is not detected.
 
 A `.fleet.json` addition also lives in the repository, so anyone who can push
-to its default branch can add themselves for that repository.
+to its default branch can add themselves for that repository (vap-7nvb).
 
 ## What the agents may do
 
