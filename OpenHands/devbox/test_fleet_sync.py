@@ -62,6 +62,42 @@ class SyncRepoTests(unittest.TestCase):
         self.assertEqual(self.created, [])
 
 
+class IssueSnapshotTests(unittest.TestCase):
+    """A bead keeps the issue text a trusted label approved; launch runs that,
+    never a later edit (vap-s9iz)."""
+
+    def test_a_new_bead_records_the_text_it_trusted_and_its_digest(self):
+        trusted = {**issue(1, title="Add X", body="Do X."), "trusted_label_event": 42}
+        with patch("fleet.sync.beads.create", return_value="bead-1") as create:
+            sync.sync_repo("o/r", [trusted], existing={})
+        args, kwargs = create.call_args
+        self.assertEqual((args[0], kwargs["body"]), ("Add X", "Do X."))
+        self.assertEqual(kwargs["metadata"], {
+            "repo": "o/r", "issue": 1,
+            sync.SNAPSHOT_KEY: sync.snapshot_digest("Add X", "Do X."),
+            sync.SNAPSHOT_EVENT_KEY: 42})
+
+    def test_the_digest_covers_title_and_body_separately(self):
+        self.assertEqual(sync.snapshot_digest("a", None), sync.snapshot_digest("a", ""))
+        self.assertNotEqual(sync.snapshot_digest("ab", "c"), sync.snapshot_digest("a", "bc"))
+        self.assertNotEqual(sync.snapshot_digest("a", "b"), sync.snapshot_digest("a", "b "))
+
+    def test_a_resnapshot_replaces_the_text_then_releases_the_hold(self):
+        calls = []
+        with patch("fleet.sync.beads.set_text",
+                   side_effect=lambda *a, **k: calls.append(("set_text", a, k))), \
+                patch("fleet.sync.beads.remove_label",
+                      side_effect=lambda *a: calls.append(("remove_label", a, {}))):
+            sync.resnapshot("bead-1", issue(1, title="Add Y", body="Do Y."), 77)
+        self.assertEqual(calls, [
+            ("set_text", ("bead-1", "Add Y", "Do Y."),
+             {sync.SNAPSHOT_KEY: sync.snapshot_digest("Add Y", "Do Y."),
+              sync.SNAPSHOT_EVENT_KEY: 77, sync.HOLD_REASON_KEY: "", sync.HOLD_FLOOR_KEY: ""}),
+            # Last, so a failure part way leaves the bead held, not launchable.
+            ("remove_label", ("bead-1", sync.EDITED_LABEL), {}),
+        ])
+
+
 class LinkBlockersTests(unittest.TestCase):
     """Dependencies are linked after every repository has synced, so a blocker in
     one repository can hold back an issue in another."""

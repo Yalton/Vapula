@@ -717,13 +717,29 @@ def trusted_new_issues(repo, issues, existing, settings, bot, token):
     that already has a bead was accepted earlier, and dropping it here would
     make the projection close its bead mid-flight. A timeline that cannot be
     read fails closed for this scan.
+
+    An issue whose bead is held because the issue was edited after its
+    snapshot (sync.EDITED_LABEL) is kept too, and re-snapshotted once a trusted
+    user has re-applied the label since (release_edited_hold). A new pickup
+    carries the id of the label event it was trusted under, which the
+    projection records beside the text it snapshots.
     """
     trusted = user_owner = None
     kept = []
     for issue in issues:
         number = issue["number"]
-        if sync.external_ref(repo, number) in existing:
+        bead = existing.get(sync.external_ref(repo, number))
+        if bead is not None:
             kept.append(issue)
+            # A closed held bead never launched since its hold; unless work
+            # merged, it was closed because the label came off for a re-label.
+            if sync.EDITED_LABEL in (bead.get("labels") or []) and (
+                    bead.get("status") != "closed"
+                    or not (bead.get("metadata") or {}).get("completion_pr")):
+                if trusted is None:
+                    user_owner = owner_is_user(repo, token)
+                    trusted = trusted_labelers(repo, bot, settings, user_owner)
+                release_edited_hold(repo, issue, bead, trusted, token)
             continue
         if trusted is None:
             user_owner = owner_is_user(repo, token)
@@ -741,7 +757,7 @@ def trusted_new_issues(repo, issues, existing, settings, bot, token):
             continue
         login, event = found
         if login.lower() in trusted:
-            kept.append(issue)
+            kept.append({**issue, "trusted_label_event": event})
             continue
         print(f"  {repo}#{number}: {LABEL} label applied by {login}, not a trusted labeler; skipped")
         try:
@@ -750,6 +766,98 @@ def trusted_new_issues(repo, issues, existing, settings, bot, token):
             print(f"  {repo}#{number}: untrusted-labeler notice failed ({one_line(exc, token)})",
                   file=sys.stderr)
     return kept
+
+
+# Gitea 1.27 records title changes in the timeline but not body edits, and has
+# no content-history API, so an edit cannot be dated. What can be dated is
+# when the fleet noticed one: the hold floor. A trusted label event above it
+# certainly came after the edit, so the text it re-approves is the edited text.
+EDITED_MARKER = "<!-- fleet-issue-edited:{digest} -->"
+
+
+class IssueEdited(Exception):
+    """The issue's text no longer matches what a trusted label approved."""
+
+
+def _event_id(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def release_edited_hold(repo, issue, bead, trusted, token):
+    """Re-snapshot a held bead once a trusted user re-applied the label after
+    the hold; otherwise leave it held. Never raises: one issue, one scan."""
+    number = issue["number"]
+    metadata = bead.get("metadata") or {}
+    try:
+        events = issue_timeline(repo, number, token)
+        floor = _event_id(metadata.get(sync.HOLD_FLOOR_KEY))
+        if floor is None:
+            # The hold could not read the timeline: anything after now is after it.
+            floor = max((event.get("id") or 0 for event in events), default=0)
+            beads.set_metadata(bead["id"], **{sync.HOLD_FLOOR_KEY: floor})
+            metadata[sync.HOLD_FLOOR_KEY] = floor
+            print(f"  {repo}#{number}: still held for its edit; a trusted {LABEL} label "
+                  f"after event {floor} releases it")
+            return False
+        found = agent_labeler(events)
+        if not found or found[0].lower() not in trusted or found[1] <= floor:
+            return False
+        if bead.get("status") == "closed":
+            # Removing the label for the re-label let a scan descope the bead.
+            # Reopened first: it stays held until the re-snapshot succeeds.
+            beads.reopen_closed(bead["id"])
+            bead["status"] = "open"
+        sync.resnapshot(bead["id"], issue, found[1])
+    except Exception as exc:  # noqa: BLE001 - the hold stands; retried next scan
+        print(f"  {repo}#{number}: still held for its edit ({one_line(exc, token)})",
+              file=sys.stderr)
+        return False
+    # sync_repo rewrites labels from this copy; a stale one would put the hold back.
+    bead["labels"] = [label for label in bead.get("labels") or [] if label != sync.EDITED_LABEL]
+    print(f"  {repo}#{number}: re-snapshotted after {found[0]} re-applied the {LABEL} label; "
+          "hold released")
+    return True
+
+
+def post_edited_notice(repo, number, digest, bot, token):
+    """Ask, once per snapshot, for a trusted re-label; return the hold floor:
+    the highest timeline event id now, the notice included."""
+    events = issue_timeline(repo, number, token)
+    top = max((event.get("id") or 0 for event in events), default=0)
+    marker = EDITED_MARKER.format(digest=digest)
+    if any(event.get("type") == "comment" and marker in (event.get("body") or "")
+           and ((event.get("user") or {}).get("login") or "").lower() == bot.lower()
+           for event in events):
+        return top
+    posted = gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST", {"body": (
+        f"{marker}\nThis issue's title or body changed after the `{LABEL}` label was applied, "
+        f"so the fleet will not work it: it only runs the text a trusted labeler approved.\n\n"
+        f"To have it worked as it reads now, a trusted labeler for {repo} removes and re-applies "
+        f"the `{LABEL}` label. The fleet then takes the text as it is at that point.")}) or {}
+    return max(top, posted.get("id") or 0)
+
+
+def hold_edited_issue(bead, reason, bot, token):
+    """Hand a claimed bead back, held out of dispatch until a trusted re-label."""
+    metadata = bead.get("metadata") or {}
+    repo, number = metadata["repo"], metadata["issue"]
+    beads.reopen(bead["id"])
+    beads.add_label(bead["id"], sync.EDITED_LABEL)
+    beads.set_metadata(bead["id"], **{sync.HOLD_REASON_KEY: (
+        f"{reason}. Held: a trusted labeler must remove and re-apply the {LABEL} label "
+        f"on {repo}#{number} to have it worked as it now reads")})
+    print(f"  {work_name(metadata)}: {reason}; not launched, held for a trusted re-label")
+    digest = metadata.get(sync.SNAPSHOT_KEY) or sync.snapshot_digest(
+        bead.get("title"), bead.get("description"))
+    try:
+        floor = post_edited_notice(repo, number, digest, bot, token)
+        beads.set_metadata(bead["id"], **{sync.HOLD_FLOOR_KEY: floor})
+    except Exception as exc:  # noqa: BLE001 - the hold stands; sync sets the floor later
+        print(f"  {work_name(metadata)}: edit notice not posted ({one_line(exc, token)})",
+              file=sys.stderr)
 
 
 def has_open_pr(repo, number, token):
@@ -1893,7 +2001,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     blocked = usage.unavailable_tiers(used) + missing
     exclude = (blocked
                + ["tier:claude", "tier:codex", "tier:local-coder", STUCK_LABEL,
-                  sync.WAITING_LABEL])
+                  sync.WAITING_LABEL, sync.EDITED_LABEL])
     if dry_run:
         # Read-only: claiming here would leave beads in_progress with no worker
         # behind them, which is the opposite of what a dry run is for.
@@ -1967,13 +2075,31 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         bead_id = source[1] if source else None
         branch = work_branch(number, bead_id)
         try:
+            issue = work_task(bead, token)
+        except IssueEdited as exc:
+            # Not a launch failure: the bead leaves dispatch until a trusted
+            # re-label, so the next ready bead may still launch this scan.
+            try:
+                hold_edited_issue(bead, str(exc), bot, token)
+            except Exception as hold_exc:  # noqa: BLE001 - never strand the claim
+                beads.reopen(bead["id"])
+                print(f"  {work_name(metadata)}: {exc}, and the hold failed "
+                      f"({one_line(hold_exc, token)}); bead reopened", file=sys.stderr)
+                break
+            continue
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
+            beads.reopen(bead["id"])
+            print(f"  {work_name(metadata)}: launch failed ({exc}); bead reopened", file=sys.stderr)
+            break
+        try:
             # A new attempt must not inherit lines a failed attempt learned:
             # finalize only overwrites them when this attempt writes the file.
             beads.set_metadata(bead["id"], phase="preparing", attempt_kind="normal",
                                candidate_workspace=work_workspace(repo, number, bead_id),
                                candidate_branch=branch, publication_state="preparing",
                                **({"learned": ""} if source else {}))
-            issue = work_task(bead, token)
             settings = project_settings(repo, token)
             worker, workspace, starting_sha = spawn(
                 repo, issue, bot, token, False, base=settings["integration_branch"],
@@ -2558,15 +2684,38 @@ def work_workspace(repo, number, bead_id):
     return str(WORKSPACE_ROOT / f"{repo.replace('/', '-')}-{slug}")
 
 
-def work_task(bead, token):
-    """What a worker is asked to do: the Gitea issue, or the mirrored bead."""
+def work_task(bead, token, check_live=True):
+    """What a worker is asked to do: the mirrored bead, or the issue text a
+    trusted label approved -- the bead's own snapshot, never a fresh read.
+
+    With *check_live*, a new launch, the live issue must still read exactly as
+    the snapshot, or this raises IssueEdited and nothing launches. A bead
+    projected before snapshots existed holds the text it was projected with;
+    if the issue still reads the same, that text is adopted as its snapshot.
+    A repair passes check_live=False: it continues work already launched on
+    the snapshot, and an edit never reaches it either way.
+    """
     metadata = bead.get("metadata") or {}
     source = bead_source(metadata)
     if source:
         return {"number": None, "bead": source[1],
                 "title": metadata.get("issue_title") or bead.get("title", ""),
                 "body": bead.get("description") or ""}
-    return gitea(f"/repos/{metadata['repo']}/issues/{metadata['issue']}", token)
+    title, body = bead.get("title") or "", bead.get("description") or ""
+    task = {"number": metadata["issue"], "title": title or metadata.get("issue_title", ""),
+            "body": body}
+    if not check_live:
+        return task
+    held = sync.snapshot_digest(title, body)
+    recorded = metadata.get(sync.SNAPSHOT_KEY)
+    if recorded and recorded != held:
+        raise IssueEdited("its bead's copy of the issue text no longer matches the snapshot")
+    live = gitea(f"/repos/{metadata['repo']}/issues/{metadata['issue']}", token) or {}
+    if sync.snapshot_digest(live.get("title"), live.get("body")) != held:
+        raise IssueEdited(f"the issue was edited after the trusted {LABEL} label")
+    if not recorded:
+        beads.set_metadata(bead["id"], **{sync.SNAPSHOT_KEY: held})
+    return {**live, "number": metadata["issue"], "title": title, "body": body}
 
 
 def open_bead_pull(repo, bead_id, token):
@@ -3502,7 +3651,7 @@ def prepare_retained_repair(bead, token):
     if not workspace.is_dir():
         mark_repair_stuck(bead, token, "retained candidate workspace is missing")
         return None
-    issue = work_task(bead, token)
+    issue = work_task(bead, token, check_live=False)
     isolation.make_worker_writable(workspace)
     return issue
 

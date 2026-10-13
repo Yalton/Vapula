@@ -8,6 +8,8 @@ failure that produced the double-promotion bug this design replaces.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sys
 
 from . import beads
@@ -20,6 +22,40 @@ WAITING_LABEL = "blocked:external"
 # Bead ids in other repositories this projection linked as blockers, comma
 # separated. A cross-repo link not listed here was made by hand and is kept.
 CROSS_REPO_KEY = "gitea_cross_repo_blockers"
+
+
+# The issue text a trusted label approved (vap-s9iz). A bead's title and
+# description are the issue's title and body as projected, stored verbatim and
+# never refreshed by sync; SNAPSHOT_KEY is their digest, so launch can tell
+# both a later edit of the issue and any drift of the bead's own copy.
+# SNAPSHOT_EVENT_KEY is the id of the label event the text was trusted under.
+SNAPSHOT_KEY = "issue_snapshot"
+SNAPSHOT_EVENT_KEY = "issue_snapshot_event"
+# Held on a bead whose issue was edited after its snapshot: dispatch excludes
+# it until a trusted user re-applies the agent label, which re-snapshots.
+EDITED_LABEL = "hold:issue-edited"
+# Why the bead is held, and the highest timeline event id seen when it was:
+# only a trusted label event above that floor is known to postdate the edit.
+HOLD_REASON_KEY = "issue_edit_hold"
+HOLD_FLOOR_KEY = "issue_edit_floor"
+
+
+def snapshot_digest(title, body):
+    """Digest of an issue's title and body, compared exactly: any edit counts."""
+    return hashlib.sha256(json.dumps([title or "", body or ""]).encode()).hexdigest()
+
+
+def resnapshot(bead_id, issue, event):
+    """Trust *issue*'s current text, as re-approved by label *event*.
+
+    Text, digest and event go in one bd write; the hold label comes off only
+    after it, so a failure part way leaves the bead held rather than launchable.
+    """
+    title, body = issue.get("title") or "", issue.get("body") or ""
+    beads.set_text(bead_id, title, body, **{
+        SNAPSHOT_KEY: snapshot_digest(title, body), SNAPSHOT_EVENT_KEY: event,
+        HOLD_REASON_KEY: "", HOLD_FLOOR_KEY: ""})
+    beads.remove_label(bead_id, EDITED_LABEL)
 
 
 # Tier labels the fleet no longer runs, and the tier each one now means.
@@ -112,11 +148,15 @@ def sync_repo(repo, issues, existing, default_tier="local"):
             continue
         if retired:
             print(f"  {repo}#{issue['number']}: {RETIRED_TIER} is retired; {declared} instead")
+        metadata = {"repo": repo, "issue": issue["number"],
+                    SNAPSHOT_KEY: snapshot_digest(issue["title"], issue.get("body"))}
+        if issue.get("trusted_label_event") is not None:
+            metadata[SNAPSHOT_EVENT_KEY] = issue["trusted_label_event"]
         ids[ref] = beads.create(
             issue["title"],
             body=issue.get("body") or "",
             external_ref=ref,
-            metadata={"repo": repo, "issue": issue["number"]},
+            metadata=metadata,
             labels=[declared or f"tier:{default_tier}"],
         )
 

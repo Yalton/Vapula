@@ -120,6 +120,14 @@ def set_metadata(bead_id, **fields):
     run_json(args)
 
 
+def set_text(bead_id, title, body, **fields):
+    """Replace a bead's title and description, and set metadata, in one write."""
+    args = ["update", bead_id, "--title", title, "-d", body]
+    for key, value in sorted(fields.items()):
+        args += ["--set-metadata", f"{key}={value}"]
+    run_json(args)
+
+
 def close(bead_id):
     """Close a mirror on its worker's behalf.
 

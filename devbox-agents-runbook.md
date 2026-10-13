@@ -715,6 +715,17 @@ scanner cannot read in full logs `label timeline unreadable` and the issue waits
 for a later scan; an issue list it cannot read in full logs
 `issue list unreadable` and that repository's beads are left untouched.
 
+**An issue edited after its label is not worked.** The worker runs the issue
+text as it was when the scanner first saw the trusted label. That text is the
+bead's own title and description. If the issue's title or body has changed
+since then, dispatch does not launch it. The bead gets `hold:issue-edited`,
+metadata `issue_edit_hold` says why, and the issue gets one comment starting
+`<!-- fleet-issue-edited:<digest> -->`. The scan log shows `the issue was edited
+after the trusted agent label; not launched, held for a trusted re-label`. To
+have it worked as it now reads, a trusted user removes and re-applies `agent`.
+The next scan logs `re-snapshotted after <user> re-applied the agent label; hold
+released`. A label applied before the hold does not count.
+
 **Known risk: grandfathered beads.** The check gates new pickups only. An issue
 that already had a bead before 2026-10-12, whoever labelled it, keeps running
 and is never re-checked. None was open when the check shipped, so there is no
