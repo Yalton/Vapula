@@ -103,15 +103,50 @@ test("arrows go around the boxes they do not connect", async ({ page }) => {
         .map((b) => { const r = b.getBoundingClientRect();
           return { id: b.dataset.pieceId ?? (b.classList.contains("piece-lead") ? "lead" : "final"),
                    x0: r.left - origin.left + 2, y0: r.top - origin.top + 2, x1: r.right - origin.left - 2, y1: r.bottom - origin.top - 2 }; });
-      const hits: string[] = [];
-      for (const p of g.querySelectorAll<SVGPathElement>("[data-testid=piece-edge]")) {
-        const len = p.getTotalLength();
-        for (let at = 0; at <= len; at += 2) {
-          const { x, y } = p.getPointAtLength(at);
-          for (const b of boxes) if (x > b.x0 && x < b.x1 && y > b.y0 && y < b.y1)
-            hits.push(`${p.dataset.from}->${p.dataset.to} through ${b.id}`);
+      type Point = [number, number];
+      type Curve = [Point, Point, Point];
+      // Every piece of a path as a quadratic Bezier (a straight piece gets its control point halfway along), so one
+      // exact test covers both. Each coordinate is a quadratic in t, so the times the piece meets the four sides of a
+      // box split it into spans lying wholly inside or wholly outside the box, and each span's middle says which.
+      const curves = (p: SVGPathElement): Curve[] => {
+        const d = p.getAttribute("d")!;
+        const result: Curve[] = [];
+        let at: Point | null = null;
+        for (const [, command, args] of d.matchAll(/([A-Za-z])([^A-Za-z]*)/g)) {
+          const n = [...args.matchAll(/-?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi)].map((m) => Number(m[0]));
+          const want = ({ M: 2, L: 2, Q: 4 } as Record<string, number>)[command];
+          // Any other command would slip past this check, so it fails loudly instead.
+          if (want !== n.length || (command !== "M" && !at)) throw new Error(`unexpected "${command}${args}" in ${d}`);
+          const end: Point = [n[want - 2], n[want - 1]];
+          if (command === "L") result.push([at!, [(at![0] + end[0]) / 2, (at![1] + end[1]) / 2], end]);
+          if (command === "Q") result.push([at!, [n[0], n[1]], end]);
+          at = end;
         }
-      }
+        // The parsed path ends where the browser's does, so nothing in d was misread.
+        const last = p.getPointAtLength(p.getTotalLength());
+        if (!at || Math.hypot(last.x - at[0], last.y - at[1]) > 0.5) throw new Error(`misread ${d}`);
+        return result;
+      };
+      const crosses = ([p0, p1, p2]: Curve, b: (typeof boxes)[number]) => {
+        const along = (t: number, k: 0 | 1) => (1 - t) ** 2 * p0[k] + 2 * (1 - t) * t * p1[k] + t * t * p2[k];
+        const times = [0, 1];
+        for (const [k, side] of [[0, b.x0], [0, b.x1], [1, b.y0], [1, b.y1]] as [0 | 1, number][]) {
+          const qa = p0[k] - 2 * p1[k] + p2[k], qb = 2 * (p1[k] - p0[k]), qc = p0[k] - side;
+          if (Math.abs(qa) < 1e-9) { if (Math.abs(qb) > 1e-9) times.push(-qc / qb); continue; }
+          const disc = qb * qb - 4 * qa * qc;
+          if (disc >= 0) times.push((-qb - Math.sqrt(disc)) / (2 * qa), (-qb + Math.sqrt(disc)) / (2 * qa));
+        }
+        const sorted = times.filter((t) => t >= 0 && t <= 1).sort((s, t) => s - t);
+        for (let i = 0; i + 1 < sorted.length; i++) {
+          const mid = (sorted[i] + sorted[i + 1]) / 2, x = along(mid, 0), y = along(mid, 1);
+          if (x > b.x0 && x < b.x1 && y > b.y0 && y < b.y1) return true;
+        }
+        return false;
+      };
+      const hits: string[] = [];
+      for (const p of g.querySelectorAll<SVGPathElement>("[data-testid=piece-edge]"))
+        for (const curve of curves(p)) for (const b of boxes) if (crosses(curve, b))
+          hits.push(`${p.dataset.from}->${p.dataset.to} through ${b.id}`);
       return [...new Set(hits)];
     });
     expect(crossings, String(job)).toEqual([]);
