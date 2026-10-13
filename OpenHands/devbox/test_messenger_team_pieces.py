@@ -204,8 +204,8 @@ class TeamMessageTests(Planned):
 
     def worked(self, attempt):
         """Give *attempt* an event of its worker's own: it had a turn."""
-        self.store.add_events(self.job, [{"id": f"work-{attempt['id']}", "type": "text", "timestamp": now(),
-                                          "text": "working on it"}],
+        self.store.add_events(self.job, [{"id": f"work-{attempt['id']}", "type": "token", "timestamp": now(),
+                                          "content": "working on it"}],
                               piece_id=attempt["piece_id"], role=attempt["role"])
 
     def next_builder(self, pid, after):
@@ -234,6 +234,42 @@ class TeamMessageTests(Planned):
         self.assertNotIn("earlier, already seen", prompt)
         self.assertEqual((self.row(sent)["delivered_attempt"], self.row(sent)["delivered_by"]),
                          (retry["id"], "prompt"))
+
+    def test_a_claude_code_builder_failing_at_start_hands_its_messages_on(self):
+        # What fleet.claude_worker maps an is_error result to: an error, then a step_finish. A controller
+        # notice (a "noted" tool_call) is not the worker's either.
+        decide = self.waiting_piece()
+        sent = self.store.add_agent_message(self.job, 0, "builder", "p2", "You can proceed")["id"]
+        self.cap.decide.side_effect = decide
+        self.tick()
+        dead = self.live("builder", "p2")
+        self.store.add_events(self.job, [
+            {"id": f"note-{dead['id']}", "type": "tool_call", "tool": "fleet: note", "status": "noted",
+             "timestamp": now()},
+            {"id": f"err-{dead['id']}", "type": "error", "error": "budget exhausted", "timestamp": now()},
+            {"id": f"fin-{dead['id']}", "type": "step_finish", "stepId": "result", "tokens": {}, "cost": 0,
+             "timestamp": now()},
+            {"id": f"start-{dead['id']}", "type": "step_start", "stepId": "s", "timestamp": now()},
+        ], piece_id="p2", role="builder")
+        self.assertFalse(self.eng.team._had_turn(self.store.attempt(dead["id"])))
+        self.finish("builder", "p2", status="ERROR")
+        self.tick()
+        retry = self.next_builder("p2", dead)
+        self.assertIn(f'- from the owner (message {sent}): "You can proceed"', self.launch.call_args.args[1])
+        self.assertEqual(self.row(sent)["delivered_attempt"], retry["id"])
+
+    def test_only_an_attempts_own_events_count_as_its_turn(self):
+        decide = self.waiting_piece()
+        self.cap.decide.side_effect = decide
+        self.tick()
+        first = self.live("builder", "p2")
+        self.finish("builder", "p2", status="ERROR")
+        self.tick()
+        second = self.next_builder("p2", first)
+        self.store.add_events(self.job, [{"id": "tok", "type": "token", "content": "hi", "timestamp": now()}],
+                              piece_id="p2", role="builder")  # after the second started: the second's
+        self.assertFalse(self.eng.team._had_turn(self.store.attempt(first["id"])))
+        self.assertTrue(self.eng.team._had_turn(self.store.attempt(second["id"])))
 
     def test_a_builder_that_had_a_turn_keeps_its_messages(self):
         decide = self.waiting_piece()

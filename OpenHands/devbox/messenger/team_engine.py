@@ -16,7 +16,7 @@ from pathlib import Path
 from fleet import isolation, launch, project, recovery, settings as fleet_settings, usage
 from fleet.opencode_config import team_mcp_url
 from messenger import engine as base
-from messenger import lead, pieces, plan, review, team as team_rules, team_messages, team_prompts, worker_events
+from messenger import lead, pieces, plan, review, team as team_rules, team_messages, team_prompts
 from messenger.store import FINAL, Store, agent_address, hash_team_token, now
 
 SAY_TYPE = "fleet.say"
@@ -26,8 +26,10 @@ NOTICE_TOOL = "fleet: same-model review"
 BUILDER_GONE = "its builder left the team; waiting for the lead"
 FRONTIER = {"claude", "codex"}
 REVIEW_ROLES = {"piece-review", "final-review"}  # never run on a runtime default model
-# Events of a worker's attempt that its worker did not produce, or that show no turn (_had_turn).
-CONTROLLER_EVENTS = {worker_events.PROMPT_TYPE, SAY_TYPE, "error"}
+# The events that show a worker had a turn (_had_turn): model text (token from Claude Code and the
+# OpenCode harness, text from older OpenCode parts) and tool calls. A tool_call with status "noted" is
+# a controller notice (NOTICE_TOOL) and does not count.
+TURN_EVENTS = ("token", "text", "tool_call")
 EARLIER_LOOKBACK = 10_000  # earlier messages read for a prompt: all of them, to count those not shown
 EXHAUSTED = "budget exhausted"  # the credential broker's refusal once a worker's budget is spent
 
@@ -556,15 +558,10 @@ class TeamRunner:
                   f" ({type(exc).__name__})", file=sys.stderr)
 
     def _had_turn(self, attempt):
-        """Whether *attempt*'s own events hold anything its worker did: not only its prompt, the
-        controller's notices and errors. The previous attempt's events are its own until the next
-        one starts (Store.attempt_events_saying)."""
-        for event in self.store.attempt_events_saying(attempt, ""):
-            kind = event.get("type")
-            if kind in CONTROLLER_EVENTS or (kind == "tool_call" and event.get("status") == "noted"):
-                continue
-            return True
-        return False
+        """Whether *attempt*'s worker produced model output: text or a tool call, not a controller
+        notice. Step boundaries and errors do not count: Claude Code reports a step_finish even for
+        a run that failed at start (a spent budget, a refused login)."""
+        return self.store.attempt_has_event(attempt, TURN_EVENTS, except_status="noted")
 
     def _say(self, job, text, attempt_id):
         stamp = now()
