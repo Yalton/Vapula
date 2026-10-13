@@ -100,6 +100,8 @@ summary::-webkit-details-marker { display: none; }
 .piece-arrow { fill: var(--piece-edge); }
 .piece-arrow-on { fill: var(--piece-edge-on); }
 .piece-meta { color: var(--piece-meta); }
+/* The piece's id (p1, p2...), which messages and the To picker name it by. */
+.piece-id { color: var(--piece-meta); box-shadow: inset 0 0 0 1px var(--piece-border); }
 .piece-pr { color: var(--piece-pr); }
 .piece-pr:hover { color: var(--piece-pr-hover); }
 

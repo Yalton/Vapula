@@ -82,13 +82,50 @@ export function eventActor(role: EventRole, pieceId: string, team: Team | undefi
   const title = piece?.title ?? pieceId;
   if (role === "lead") return { label: "Lead", agent: team.lead };
   if (role === "builder") return { label: `Builder · ${title}`, agent: piece?.builder ?? "" };
-  if (role === "piece-review") {
-    // The reviewer recorded on the piece's review outlives a later team change.
-    const recorded = reviews.filter((r) => r.kind === "piece" && r.piece_id === pieceId).at(-1);
-    return { label: `Reviewer · ${title}`, agent: recorded?.agent || team.piece_reviewer };
-  }
+  if (role === "piece-review") return { label: `Reviewer · ${title}`, agent: pieceReviewer(pieceId, team, reviews) };
   if (role === "final-review") return { label: "Final review", agent: team.final_reviewer };
   return null;
+}
+
+/** Who builds a piece now: the agent its latest attempt ran as; a pending piece waits for its assigned builder. */
+export function pieceBuilder(piece: Piece): string {
+  return (piece.state !== "pending" && piece.builder_agent) || piece.builder;
+}
+
+/** Pieces whose agents can still get a message (the server refuses merged and cancelled ones). */
+export const pieceOpen = (p: Piece) => p.state !== "merged" && p.state !== "cancelled";
+
+/** A piece's reviewer: the one its last review recorded outlives a later team change. */
+export function pieceReviewer(pieceId: string, team: Team, reviews: Review[]): string {
+  return reviews.filter((r) => r.kind === "piece" && r.piece_id === pieceId).at(-1)?.agent || team.piece_reviewer;
+}
+
+/** A message between a team job's agents, or from the owner to one (Store._insert_agent_message); from and to are addresses. */
+export const AGENT_MESSAGE = "fleet.agent-message";
+const NOT_PIECES = new Set(["lead", "owner", "builders", "final-reviewer"]);
+
+/** The piece an address names ("p3" and "reviewer:p3" both name p3); "" for the lead, the owner and the rest. */
+export function addressPiece(address: string): string {
+  if (address.startsWith("reviewer:")) return address.slice("reviewer:".length);
+  return NOT_PIECES.has(address) ? "" : address;
+}
+
+/** How the timeline and the To picker name an address: "Clio · p2", "Rhea · p2 reviewer", "Lead", "You". */
+export function addressLabel(address: string, team: Team | undefined, pieces: Piece[], reviews: Review[],
+                             name: (id: string) => string): string {
+  if (address === "lead") return "Lead";
+  if (address === "owner") return "You";
+  if (address === "builders") return "All builders";
+  if (address === "final-reviewer") return team ? `${name(team.final_reviewer)} · final reviewer` : "Final reviewer";
+  const id = addressPiece(address);
+  if (address.startsWith("reviewer:")) return team ? `${name(pieceReviewer(id, team, reviews))} · ${id} reviewer` : `${id} reviewer`;
+  const piece = pieces.find((p) => p.id === id);
+  return piece ? `${name(pieceBuilder(piece))} · ${id}` : id;
+}
+
+/** Whether a team message belongs under the piece filter: the sender's piece (the event's tag) or the recipient's. */
+export function messageTouches(event: Event, pieceId: string, piece: string): boolean {
+  return pieceId === piece || addressPiece(String(event.from ?? "")) === piece || addressPiece(String(event.to ?? "")) === piece;
 }
 
 /** The settings' agent for an id a team job recorded. An id the settings no longer have (a deleted agent,

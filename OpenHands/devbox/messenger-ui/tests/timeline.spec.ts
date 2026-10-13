@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import type { Piece, Review } from "../src/api";
-import { eventActor } from "../src/timeline";
+import { addressLabel, eventActor, messageTouches } from "../src/timeline";
 
 const team = { lead: "lead", builders: ["b1"], piece_reviewer: "rev", final_reviewer: "fin", max_parallel: 2 };
 const pieces = [{ id: "p1", title: "Lobby", builder: "b1" }] as Piece[];
@@ -29,4 +29,19 @@ test("a piece review names the agent that wrote the piece's latest review", () =
 test("events outside a team job have no actor", () => {
   expect(eventActor("", "", team, pieces)).toBeNull();
   expect(eventActor("lead", "", undefined)).toBeNull();
+});
+
+test("team message addresses name their agent and piece", () => {
+  const name = (id: string) => id.toUpperCase();
+  const label = (address: string) => addressLabel(address, team, pieces, [], name);
+  expect(["lead", "owner", "builders", "p1", "reviewer:p1", "final-reviewer", "p9"].map(label))
+    .toEqual(["Lead", "You", "All builders", "B1 · p1", "REV · p1 reviewer", "FIN · final reviewer", "p9"]);
+});
+
+test("a team message belongs to its sender's piece and its recipient's", () => {
+  const event = { id: "m", type: "fleet.agent-message", from: "owner", to: "reviewer:p3" };
+  expect(messageTouches(event, "", "p3")).toBe(true);
+  expect(messageTouches({ ...event, from: "p2", to: "lead" }, "p2", "p2")).toBe(true);
+  expect(messageTouches({ ...event, from: "lead", to: "p1" }, "", "p2")).toBe(false);
+  expect(messageTouches({ ...event, from: "lead", to: "builders" }, "", "p2")).toBe(false);
 });

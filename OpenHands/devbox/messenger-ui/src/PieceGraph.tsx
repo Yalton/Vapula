@@ -1,9 +1,10 @@
 import { KeyboardEvent, useEffect, useId, useState } from "react";
-import { ExternalLink } from "lucide-react";
+import { Ellipsis, ExternalLink } from "lucide-react";
 import { flowEnds, layoutPieces } from "./graph";
 import type { Contact, Piece, Review, Team } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 import { stateLabel } from "./TeamJobs";
+import { pieceBuilder, pieceOpen, pieceReviewer } from "./timeline";
 import { shortDuration, when } from "./time";
 
 /** Roomy cards and lanes for the graph's dedicated view. */
@@ -27,11 +28,8 @@ export function finalState(jobState: string, reviews: Review[]): FinalState {
 
 /** Who a piece's box names: its reviewer while in review, else its builder. */
 function onPiece(p: Piece, team: Team, reviews: Review[]): { agent: string; role: "builder" | "reviewer" } {
-  // The reviewer recorded on the piece's review outlives a later team change (as eventActor in timeline.ts).
-  if (p.state === "reviewing") return { role: "reviewer",
-    agent: reviews.filter((r) => r.kind === "piece" && r.piece_id === p.id).at(-1)?.agent || team.piece_reviewer };
-  // Who last built it, recorded on the attempt; a pending piece waits for its assigned builder.
-  return { role: "builder", agent: (p.state !== "pending" && p.builder_agent) || p.builder };
+  if (p.state === "reviewing") return { role: "reviewer", agent: pieceReviewer(p.id, team, reviews) };
+  return { role: "builder", agent: pieceBuilder(p) };
 }
 
 type Point = [number, number];
@@ -59,10 +57,19 @@ const FINAL_CLASS: Record<FinalState, string> = { waiting: "", running: "piece-r
 
 /** The job left to right: the lead, its pieces by dependency, the final review. Choosing a piece filters
  * the timeline to it; choosing the lead shows the whole job again. Hovering or choosing a piece lights the
- * arrows into and out of it and dims what it does not touch. */
-export function PieceGraph({ pieces, reviews, team, jobState, agent, selected, onSelect }:
+ * arrows into and out of it and dims what it does not touch. With *onMessage* (an open job), each
+ * unfinished piece's menu offers "Message builder". */
+export function PieceGraph({ pieces, reviews, team, jobState, agent, selected, onSelect, onMessage }:
   { pieces: Piece[]; reviews: Review[]; team: Team; jobState: string; agent: Agent;
-    selected: string | null; onSelect(id: string | null): void }) {
+    selected: string | null; onSelect(id: string | null): void; onMessage?: (pieceId: string) => void }) {
+  // The piece whose menu is open.
+  const [menu, setMenu] = useState<string | null>(null);
+  useEffect(() => {
+    if (menu === null) return;
+    const close = (e: MouseEvent) => { if (!(e.target instanceof Element && e.target.closest("[data-piece-menu]"))) setMenu(null); };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [menu]);
   // One marker pair per graph: two graphs on a page must not share (and lose) an id.
   const arrow = `piece-arrow-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
   const [now, setNow] = useState(Date.now);
@@ -251,8 +258,9 @@ export function PieceGraph({ pieces, reviews, team, jobState, agent, selected, o
                    className="absolute inset-0 flex cursor-pointer flex-col rounded-lg px-2.5 py-1.5"
                    onFocus={() => setFocus(p.id)} onBlur={() => setFocus(null)}
                    onClick={choose} onKeyDown={(e) => press(e, choose)}>
-                <div className="h-[3.5rem] shrink-0">
-                  <div className="piece-title line-clamp-3 text-sm font-medium leading-[18px]" title={p.title}>{p.title}</div>
+                <div className={`h-[3.5rem] shrink-0 ${onMessage && pieceOpen(p) ? "pr-6" : ""}`}>
+                  <div className="piece-title line-clamp-3 text-sm font-medium leading-[18px]" title={p.title}>
+                    <span data-testid="piece-id" className="piece-id mr-1.5 rounded px-1 py-px align-[1px] font-mono text-[10px] font-semibold">{p.id}</span>{p.title}</div>
                 </div>
                 <div className="mt-1 flex min-w-0 items-center gap-1.5 text-[11px] leading-4">
                   {who.agent ? <>
@@ -269,6 +277,19 @@ export function PieceGraph({ pieces, reviews, team, jobState, agent, selected, o
               {p.pr_number != null && p.pr_url && <a href={p.pr_url} target="_blank" rel="noreferrer"
                 className="piece-pr absolute right-2 inline-flex items-center gap-0.5 text-[11px] leading-4" style={{ bottom: 22 }}>
                 PR #{p.pr_number}<ExternalLink size={10} aria-hidden="true" /></a>}
+              {onMessage && pieceOpen(p) && <div data-piece-menu className="absolute right-1.5 top-1.5">
+                <button type="button" aria-label={`${p.id} ${p.title} menu`} aria-haspopup="menu" aria-expanded={menu === p.id}
+                        onClick={() => setMenu(menu === p.id ? null : p.id)}
+                        className="piece-meta flex h-6 w-6 items-center justify-center rounded-md hover:bg-white/10">
+                  <Ellipsis size={14} aria-hidden="true" /></button>
+                {menu === p.id && <div role="menu" aria-label={`${p.id} ${p.title}`}
+                     onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); setMenu(null); } }}
+                     className="absolute right-0 top-7 z-10 min-w-40 rounded-lg border border-white/10 bg-(--surface-dialog) p-1 shadow-lg">
+                  <button type="button" role="menuitem" autoFocus
+                          onClick={() => { setMenu(null); onMessage(p.id); }}
+                          className="block w-full rounded-md px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-white/8">Message builder</button>
+                </div>}
+              </div>}
             </div>
           );
         })}
