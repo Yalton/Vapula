@@ -63,7 +63,6 @@ class TeamRunner:
         self._mirror_reconcile_at = 0
         self._mirror_last_job = None
         self._mirror_ready = False  # the messenger bd workspace was ensured by this controller
-        self._mirror_unlinked = {}  # job id -> pieces whose bd dependency link failed; reconcile retries them
         self._repeating = {}  # job id -> the error last logged for a job that retries it every tick
 
     # -- the loop
@@ -1387,6 +1386,19 @@ class TeamRunner:
                 break  # At most one external mirror operation per pass, including failures.
         self._mirror_reconcile_at = self.e.clock() + 60
 
+    def mirror_links(self):
+        """(bead, [beads it depends on]) for each mirrored piece still open, for Engine's link reconcile."""
+        for job in self.store.mirror_pending_jobs():
+            if job["state"] in FINAL:
+                continue  # its beads are about to close; a missing link no longer matters
+            pieces = self.store.pieces(job["id"])
+            ids = {p["id"]: p["bd_id"] for p in pieces}
+            for piece in pieces:
+                deps = [ids[d] for d in piece["depends_on"] if ids.get(d)]
+                if (piece["bd_id"] and deps and not piece["bd_closed"]
+                        and piece["state"] not in ("merged", "cancelled")):
+                    yield piece["bd_id"], deps
+
     def _ensured_mirror(self):
         """Initialize the messenger bd workspace once, before the first team mirror call; a failure retries."""
         if not self._mirror_ready:
@@ -1424,11 +1436,6 @@ class TeamRunner:
                                            parent, deps, external_ref=f"messenger-{job['id']}-{piece['id']}")
                 self.store.update_piece(job["id"], piece["id"], bd_id=bead or "")
                 return True
-            for piece in pieces:
-                if piece["id"] in self._mirror_unlinked.get(job["id"], ()):
-                    mirror.depend(piece["bd_id"], [ids[d] for d in piece["depends_on"] if ids.get(d)])
-                    self._mirror_unlinked[job["id"]].discard(piece["id"])
-                    return True
             for piece in pieces:
                 if piece["bd_id"] and not piece["bd_closed"] and (piece["state"] in ("merged", "cancelled")
                         or job["state"] in FINAL):
@@ -1501,9 +1508,8 @@ class TeamRunner:
                 try:
                     mirror.depend(bead, [ids[d] for d in p["depends_on"] if ids.get(d)])
                 except Exception as exc:  # noqa: BLE001 - a missing link must not stop the rest of the batch
-                    self._mirror_unlinked.setdefault(job["id"], set()).add(p["id"])
-                    print(f"messenger: {job['id']} piece {p['id']} dependency mirror failed: {self.e._clean(exc)}",
-                          file=sys.stderr)
+                    print(f"messenger: {job['id']} piece {p['id']} dependency mirror failed, the link reconcile"
+                          f" retries it: {self.e._clean(exc)}", file=sys.stderr)
         except Exception as exc:  # noqa: BLE001 - the mirror is a view; the job goes on without it
             self._mirror_failed_until[job["id"]] = self.e.clock() + 60
             print(f"messenger: {job['id']} beads mirror failed: {self.e._clean(exc)}", file=sys.stderr)

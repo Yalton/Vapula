@@ -196,6 +196,20 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual((thread["state"], thread["bead_seq"]), ("queued", 1))
         self.assertIn("bd dep add failed", thread["reason"])
 
+    def test_a_failed_dependency_is_linked_by_a_later_reconcile_even_after_a_restart(self):
+        self.mirror.create_child.side_effect = ["msg-1", "msg-2", "msg-3"]
+        self.mirror.depend.side_effect = [RuntimeError("bd dep add failed"), None, None]
+        self.mirror.missing_links.side_effect = lambda wanted: {"msg-2": ["msg-1"]}
+        self.plan_until_finished({"beads": [B(1), B(2), B(3)]})
+        restarted = engine.Engine(self.store, CFG, self.git, self.cap, workspace_root=self.root, token="T",
+                                  mirror=self.mirror, beads=True)
+        restarted._reconcile_mirror_links(force=True)
+        self.mirror.missing_links.assert_called_once_with({"msg-2": ["msg-1"], "msg-3": ["msg-2"]})
+        self.assertEqual(self.mirror.depend.call_args.args, ("msg-2", ["msg-1"]))
+        restarted._reconcile_mirror_links(force=True)
+        self.assertEqual(self.mirror.depend.call_count, 3)  # both links now known; no bd call
+        self.assertEqual(self.mirror.missing_links.call_count, 1)
+
     def test_invalid_plan_falls_back_to_one_bead_with_a_note(self):
         self.plan_until_finished("not json")
         thread = self.store.thread(self.tid)

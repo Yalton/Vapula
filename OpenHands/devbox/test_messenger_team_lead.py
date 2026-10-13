@@ -459,6 +459,7 @@ class MirrorTests(TeamCase):
         self.eng.mirror = MagicMock()
         self.eng.mirror.create_parent.return_value = "vap-10"
         self.eng.mirror.create_piece.side_effect = lambda title, *a, **kw: f"vap-{title[-2:]}"
+        self.eng.mirror.missing_links.return_value = {}
 
     def test_pieces_become_child_beads_with_their_dependencies(self):
         self.tick()
@@ -482,24 +483,54 @@ class MirrorTests(TeamCase):
         self.assertIn("p2", err.getvalue())
         self.assertEqual(self.eng.team._mirror_failed_until.get(self.job, 0), 0)
 
-    def test_a_failed_dependency_is_linked_on_a_later_tick(self):
-        links = []
+    def fail_first_link(self):
+        """depend() fails for vap-p2 once; bd then reports every link not added through depend() as missing."""
+        linked = set()
 
         def depend(bead, deps):
-            if bead == "vap-p2" and not links:
-                links.append("failed")
+            if bead == "vap-p2" and not hasattr(depend, "failed"):
+                depend.failed = True
                 raise RuntimeError("bd dep add failed")
-            if deps:
-                links.append((bead, deps))
+            linked.update((bead, d) for d in deps)
         self.eng.mirror.depend.side_effect = depend
+        self.eng.mirror.missing_links.side_effect = lambda wanted: {
+            bead: gaps for bead, deps in wanted.items() if (gaps := [d for d in deps if (bead, d) not in linked])}
+        return linked
+
+    def test_a_failed_dependency_is_linked_on_a_later_reconcile(self):
+        linked = self.fail_first_link()
         self.tick()
         with contextlib.redirect_stderr(io.StringIO()):
             self.lead_says({"add_pieces": [piece("p1"), piece("p2", deps=["p1"])]})
-        self.assertEqual(links, ["failed"])
-        self.eng.team._reconcile_mirrors(force=True)
-        self.assertEqual(links, ["failed", ("vap-p2", ["vap-p1"])])
-        self.eng.team._reconcile_mirrors(force=True)
-        self.assertEqual(len(links), 2)  # linked once, never again
+        self.assertNotIn(("vap-p2", "vap-p1"), linked)
+        self.eng._reconcile_mirror_links(force=True)
+        self.assertIn(("vap-p2", "vap-p1"), linked)
+        self.eng._reconcile_mirror_links(force=True)
+        self.assertEqual(self.eng.mirror.missing_links.call_count, 1)  # once seen linked, never checked again
+        self.assertEqual(self.eng.mirror.depend.call_count, 3)  # p1, p2 failed, p2 linked by the reconcile
+
+    def test_a_failed_dependency_is_linked_after_a_restart(self):
+        linked = self.fail_first_link()
+        self.tick()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.lead_says({"add_pieces": [piece("p1"), piece("p2", deps=["p1"])]})
+        restarted = engine.Engine(self.store, self.cfg, self.git, self.cap, workspace_root=self.root / "ws",
+                                  token="T", mirror=self.eng.mirror)
+        restarted.recover()
+        self.assertIn(("vap-p2", "vap-p1"), linked)
+        self.assertEqual(self.eng.mirror.missing_links.call_args.args, ({"vap-p2": ["vap-p1"]},))
+
+    def test_link_reconcile_runs_at_most_once_a_minute_and_skips_without_gaps(self):
+        now = [1000.0]
+        self.eng.clock = lambda: now[0]
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2", deps=["p1"])]})
+        self.eng._reconcile_mirror_links()
+        self.eng._reconcile_mirror_links()
+        self.assertEqual(self.eng.mirror.missing_links.call_count, 1)
+        now[0] += 61
+        self.eng._reconcile_mirror_links()
+        self.assertEqual(self.eng.mirror.missing_links.call_count, 1)  # every link already seen in bd
 
     def test_a_failed_first_mirror_is_created_by_a_later_reconcile(self):
         self.eng.mirror.create_parent.side_effect = [RuntimeError("bd down"), "vap-10"]
@@ -513,7 +544,8 @@ class MirrorTests(TeamCase):
         self.assertEqual(self.thread()["bd_parent"], "vap-10")
         self.assertEqual([self.store.piece(self.job, p)["bd_id"] for p in ("p1", "p2")], ["vap-p1", "vap-p2"])
         p2 = self.eng.mirror.create_piece.call_args_list[-1]
-        self.assertEqual((p2.args[2:], p2.kwargs), (("vap-10", ["vap-p1"]), {"external_ref": f"messenger-{self.job}-p2"}))
+        self.assertEqual((p2.args[2:], p2.kwargs),
+                         (("vap-10", ["vap-p1"]), {"external_ref": f"messenger-{self.job}-p2"}))
 
     def test_a_job_from_before_the_team_mirror_is_left_alone(self):
         self.store.add_pieces(self.job, [piece("p1")])

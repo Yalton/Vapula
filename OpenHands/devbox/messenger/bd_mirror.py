@@ -77,9 +77,31 @@ class BeadsMirror:
 
     def _issues(self):
         if self._cache is None or self.clock() - self._cached_at >= self.cache_ttl:
-            self._cache, self._cached_at = None, self.clock()
-            self._cache = json.loads(self._run("list", "--all", "--limit", "0", "--json") or "[]")
+            self._list()
         return self._cache
+
+    def _list(self):
+        self._cache, self._cached_at = None, self.clock()
+        self._cache = json.loads(self._run("list", "--all", "--limit", "0", "--json") or "[]")
+        return self._cache
+
+    def missing_links(self, wanted):
+        """Of the wanted links {bead: [bead it depends on, ...]}, those bd lacks, read from one fresh listing.
+
+        bd list --json rows carry each issue's own dependencies (bd 1.3), so this needs no dep list per bead.
+        The listing also refreshes the cache for the creates that follow. A link is reported only when both
+        beads exist. A row that counts dependencies without listing them cannot be checked, so it is trusted."""
+        issues = self._list()
+        known = {issue.get("id") for issue in issues}
+        have = {issue["id"]: {dep.get("depends_on_id") for dep in issue.get("dependencies") or ()}
+                for issue in issues if issue.get("id") and ("dependencies" in issue
+                                                             or not issue.get("dependency_count"))}
+        missing = {}
+        for bead, deps in wanted.items():
+            gaps = [d for d in deps if bead in have and d in known and d != bead and d not in have[bead]]
+            if gaps:
+                missing[bead] = gaps
+        return missing
 
     def _create_with_ref(self, ref, issue_type, *args):
         """bd create with an external ref, recorded in the cache so the batch finds it without a list."""
