@@ -914,18 +914,24 @@ class Engine:
                 and self.opencode_runtime.interrupted_by_restart(attempt))
 
     def spawn(self, attempt_id, workdir, name, prompt, provider, resolved, settings, *, use_opencode,
-              resumable=False, read_only=False, writable=()):
+              resumable=False, read_only=False, writable=(), team_token=None):
         """Start one worker in a prepared checkout. An OpenCode worker is recorded here;
-        a fleet worker is returned for record_worker once the caller is ready."""
+        a fleet worker is returned for record_worker once the caller is ready.
+
+        *team_token* is a team worker's bearer token for /team-mcp, handed to its
+        configuration; it is never stored and is redacted from the recorded prompt.
+        Other workers get none."""
         # Taken before the launch, so the prompt sorts ahead of the worker's first event.
         prompt_at = now()
         if use_opencode:
             models = {"model": resolved.model, "base_url": resolved.endpoint} if resolved else {}
+            if team_token:  # passed only when set, so other launches call the runtime as before
+                models["team_token"] = team_token
             worker = self.opencode_runtime.launch(str(workdir), name, **models)
             self.store.update_attempt(attempt_id, endpoint=worker.endpoint,
                                       key=worker.key, conversation=worker.conversation, stage="launched")
             self.opencode_runtime.start_turn(self.store.attempt(attempt_id), prompt)
-            self._record_prompt(attempt_id, prompt, prompt_at, worker.key)
+            self._record_prompt(attempt_id, prompt, prompt_at, worker.key, team_token)
             return worker
         options = {"read_only": True, "writable": tuple(writable)} if read_only else {}
         if resumable:
@@ -937,13 +943,15 @@ class Engine:
             options["claude_state"] = claude_state
         if resolved is not None:
             options["engine"] = resolved
+        if team_token:
+            options["team_token"] = team_token
         worker, token = launch.start(str(workdir), prompt, provider, settings=settings, name=name,
                                      on_worker=lambda n: self.store.update_attempt(attempt_id, container=n),
                                      **options)
         # The grant is kept only to resume a session; a one-turn worker's is revoked on its stop.
         if resumable and worker.runtime == isolation.CLAUDE_CODE and token:
             self._grants[worker.container] = token
-        self._record_prompt(attempt_id, prompt, prompt_at, worker.key, token)
+        self._record_prompt(attempt_id, prompt, prompt_at, worker.key, token, team_token)
         return worker
 
     def _record_prompt(self, attempt_id, prompt, at, *secrets):

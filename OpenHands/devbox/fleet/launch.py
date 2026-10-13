@@ -58,7 +58,7 @@ def launched_model(tier, engine=None):
 
 
 def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=None,
-          claude_state=None, read_only=False, writable=(), engine=None):
+          claude_state=None, read_only=False, writable=(), engine=None, team_token=None):
     """Launch one isolated worker; return it with its broker token ("" for local).
 
     Local (any non-subscription tier) and codex workers serve OpenCode
@@ -79,6 +79,9 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
     *engine*: the agent's fleet_settings.ResolvedEngine for this provider; its
     model (and, for local, its endpoint) replace the runtime's env defaults.
     None launches exactly as before.
+
+    *team_token*: a team worker's bearer token for /team-mcp, passed to its
+    configuration builder; never logged, and redacted from a failed launch's error.
     """
     if tier == "frontier":
         raise RuntimeError("tier:frontier must be resolved to a provider before launch")
@@ -87,6 +90,8 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
     # Passed only when set, so worker launches call the runtimes exactly as before.
     limits = {"read_only": True, "writable": writable_names(writable)} if read_only else {}
     models = _engine_args(tier, engine)
+    if team_token:
+        models["team_token"] = team_token
     # Imported per call: opencode_worker imports this module.
     from fleet import claude_worker, opencode_worker
     if tier not in usage.PROVIDERS:
@@ -94,7 +99,12 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
             on_worker(name)
         if on_launch:
             on_launch()
-        return opencode_worker.start(workdir, prompt, name=name, **models, **limits), ""
+        try:
+            return opencode_worker.start(workdir, prompt, name=name, **models, **limits), ""
+        except BaseException as exc:
+            if team_token and team_token in str(exc):
+                raise RuntimeError(str(exc).replace(team_token, "[redacted]")) from None
+            raise
     token = broker_client.register(name, tier, settings["broker_budget"],
                                    settings["broker_deadline_seconds"])
     try:
@@ -114,8 +124,12 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
         except (broker_client.BrokerUnavailable, RuntimeError):
             pass
         # A failed `docker run` renders its argv, which carries the token.
-        if token in str(exc):
-            raise RuntimeError(str(exc).replace(token, "[redacted]")) from None
+        text = str(exc)
+        leaked = [secret for secret in (token, team_token) if secret and secret in text]
+        if leaked:
+            for secret in leaked:
+                text = text.replace(secret, "[redacted]")
+            raise RuntimeError(text) from None
         raise
     return worker, token
 

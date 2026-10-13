@@ -1064,6 +1064,8 @@ class Store:
             raise ValueError(f"unknown attempt fields: {sorted(unknown)}")
         if not fields:
             return
+        if fields.get("finished_at"):  # every way an attempt ends revokes its team token
+            fields = {**fields, "team_token_hash": ""}
         sets = ", ".join(f"{k} = ?" for k in fields)
         with closing(self._connect()) as db, db:
             db.execute(f"UPDATE attempts SET {sets} WHERE id = ?", (*fields.values(), attempt_id))
@@ -1071,6 +1073,12 @@ class Store:
                 v = self._bump(db)
                 db.execute("UPDATE threads SET version = ? WHERE id = (SELECT thread_id FROM attempts"
                            " WHERE id = ?)", (v, attempt_id))
+
+    def revoke_finished_team_tokens(self):
+        """Clear any team token still held by a finished attempt (one ended before revocation existed)."""
+        with closing(self._connect()) as db, db:
+            return db.execute("UPDATE attempts SET team_token_hash = '' WHERE finished_at IS NOT NULL"
+                              " AND team_token_hash != ''").rowcount
 
     def live_containers(self):
         return {r["container"] for r in self._rows(

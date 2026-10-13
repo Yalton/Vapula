@@ -66,23 +66,25 @@ class OpenCodeRuntime:
             future.cancel()
             raise
 
-    def _config(self, model=None, base_url=None) -> str:
+    def _config(self, model=None, base_url=None, team_token=None) -> str:
+        """*team_token* is a team worker's /team-mcp token, accepted and not yet used."""
         url = base_url or self.base_url
         return local_model_config(
             model or self.model, url, context_tokens=131072, output_tokens=16384,
             api_key="headroom-local" if "8787" in url else None,
         )
 
-    def launch(self, workspace: str, name: str, *, model=None, base_url=None) -> RuntimeWorker:
+    def launch(self, workspace: str, name: str, *, model=None, base_url=None, team_token=None) -> RuntimeWorker:
         """Return only after health and session creation; prompt submission is separate.
 
         *model* and *base_url* are the agent's settings; this runtime's defaults otherwise.
+        *team_token* is a team worker's /team-mcp token for its configuration.
         """
-        return self._call(self._launch(workspace, name, model, base_url), timeout=75)
+        return self._call(self._launch(workspace, name, model, base_url, team_token), timeout=75)
 
-    async def _launch(self, workspace: str, name: str, model=None, base_url=None) -> RuntimeWorker:
+    async def _launch(self, workspace: str, name: str, model=None, base_url=None, team_token=None) -> RuntimeWorker:
         worker = await start_opencode_worker(
-            workspace, self._config(model, base_url), image=self.image, network=self.network, name=name,
+            workspace, self._config(model, base_url, team_token), image=self.image, network=self.network, name=name,
             health_timeout=45,
         )
         client = worker.client()

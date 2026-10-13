@@ -136,6 +136,35 @@ class StopTests(TeamCase):
         self.assertEqual(self.thread()["state"], "stopped")
         self.assertEqual(self.launch.call_count, launched)
 
+    def test_stop_revokes_every_team_token(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2")]})
+        hashes = [a["team_token_hash"] for a in self.store.live_attempts(self.job)]
+        self.assertEqual(len(hashes), 2)
+        self.assertTrue(all(hashes))
+        self.eng.stop(self.job)
+        self.assertEqual({a["team_token_hash"] for a in self.store.attempts(self.job)}, {""})
+
+    def test_a_stop_whose_cleanup_fails_refuses_the_token_then_revokes_it(self):
+        self.tick()
+        lead = self.live("lead")
+        with patch("fleet.launch.stop_and_revoke", side_effect=RuntimeError("Docker down")):
+            with self.assertRaisesRegex(RuntimeError, "Docker down"):
+                self.eng.stop(self.job)
+        self.assertNotEqual(self.store.attempt(lead["id"])["team_token_hash"], "")
+        self.assertIsNone(self.store.attempt_for_team_token(lead["team_token_hash"]))  # the stopping fence
+        self.eng.tick()
+        self.assertEqual(self.store.attempt(lead["id"])["team_token_hash"], "")
+
+    def test_a_job_that_ended_winds_its_workers_down_and_revokes_their_tokens(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        builder = self.live("builder", "p1")
+        self.store.set_state(self.job, "failed", "gave up")
+        self.eng.tick()
+        self.assertIsNotNone(self.store.attempt(builder["id"])["finished_at"])
+        self.assertEqual(self.store.attempt(builder["id"])["team_token_hash"], "")
+
     def test_failed_launch_leftover_is_stopped_before_completion(self):
         attempt = self.store.new_attempt(self.job, "team/x", str(self.root / "leftover"), "codex",
                                          role="builder", piece_id="p1")
