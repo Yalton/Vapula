@@ -7,7 +7,7 @@ import unittest
 from datetime import datetime
 from unittest.mock import patch
 
-from fleet import settings as fleet_settings
+from fleet import launch, settings as fleet_settings
 from messenger import team
 from messenger.store import hash_team_token
 from settings_fixture import sample
@@ -185,6 +185,26 @@ class TeamTokenTests(TeamCase):
             self.assertEqual(attempt["team_token_hash"], "")
             self.assertIn("[redacted]", attempt["detail"])
         self.assertNotIn("team-token-", self.dump())
+
+    def test_a_finished_worker_whose_stop_fails_holds_no_token(self):
+        self.plan(piece("p1"))
+        builder = self.finish("builder", "p1")
+        with patch("fleet.launch.stop_and_revoke", side_effect=launch.StopFailed("docker timed out")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.tick()
+        live = self.store.attempt(builder["id"])
+        self.assertEqual((live["status"], live["finished_at"]), ("FINISHED", None))  # cleanup is retried
+        self.assertEqual(live["team_token_hash"], "")
+
+    def test_a_failed_launch_whose_cleanup_fails_still_revokes_the_token(self):
+        aid = self.store.new_attempt(self.job, "team/x", str(self.root / "ws" / "x"), "claude",
+                                     role="builder", piece_id="p1")
+        self.store.set_team_token(aid, "c" * 64)
+        with patch("fleet.launch.stop_and_revoke", side_effect=RuntimeError("docker down")):
+            why = self.eng.abort_spawn(aid, "fleet-direct-x", RuntimeError("docker run failed"))
+        self.assertIn("cleanup failed", why)
+        failed = self.store.attempt(aid)
+        self.assertEqual((failed["status"], failed["team_token_hash"]), ("launch-failed", ""))
 
     def test_a_cancelled_piece_revokes_its_builder_token(self):
         self.plan(piece("p1"))

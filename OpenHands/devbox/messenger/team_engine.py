@@ -82,7 +82,8 @@ class TeamRunner:
                 if launched and attempt["runtime"] != "opencode":
                     continue
                 if attempt["runtime"] == "opencode" and attempt["status"] in {"FINISHED", "ERROR"}:
-                    continue  # a settled turn still needs its normal role handler
+                    continue  # a settled turn still needs its normal role handler; settling revoked its token
+                self.store.set_team_token(attempt["id"], "")  # it is being ended, even if its stop fails
                 if attempt["container"]:
                     try:
                         self.e._stop_attempt(attempt)
@@ -1086,6 +1087,7 @@ class TeamRunner:
     def _stop_live(self, job, which, why):
         for attempt in self.store.live_attempts(job["id"]):
             if which(attempt):
+                self.store.set_team_token(attempt["id"], "")  # before the stop, which may fail
                 if attempt["container"]:  # an attempt that never named a container has nothing to stop
                     self.e._stop_attempt(attempt)
                 self.store.update_attempt(attempt["id"], status="cancelled", detail=why[:1000], finished_at=now())

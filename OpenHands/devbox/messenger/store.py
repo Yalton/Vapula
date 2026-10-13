@@ -209,6 +209,8 @@ AGENT_MESSAGE_LIMITS = ("message_chars", "messages_per_attempt", "message_interv
                         "pair_exchanges", "agent_wakes", "repeat_window_seconds")
 INBOX_MESSAGES, INBOX_BYTES = 20, 16 * 1024  # the most one inbox read returns
 TOKEN_HASH = re.compile(r"[0-9a-f]{64}")
+# Attempt statuses recorded once the worker's session has ended, before the attempt itself may finish.
+SESSION_ENDED = {"FINISHED", "ERROR", "TIMED_OUT"}
 
 
 def agent_address(role, piece=""):
@@ -1064,7 +1066,8 @@ class Store:
             raise ValueError(f"unknown attempt fields: {sorted(unknown)}")
         if not fields:
             return
-        if fields.get("finished_at"):  # every way an attempt ends revokes its team token
+        if fields.get("finished_at") or fields.get("status") in SESSION_ENDED:
+            # Every way an attempt ends, or its worker's session is seen to end, revokes its team token.
             fields = {**fields, "team_token_hash": ""}
         sets = ", ".join(f"{k} = ?" for k in fields)
         with closing(self._connect()) as db, db:
@@ -1075,10 +1078,13 @@ class Store:
                            " WHERE id = ?)", (v, attempt_id))
 
     def revoke_finished_team_tokens(self):
-        """Clear any team token still held by a finished attempt (one ended before revocation existed)."""
+        """Clear any team token still held by an attempt that finished or whose session ended
+        (one ended before revocation existed)."""
+        marks = ",".join("?" * len(SESSION_ENDED))
         with closing(self._connect()) as db, db:
-            return db.execute("UPDATE attempts SET team_token_hash = '' WHERE finished_at IS NOT NULL"
-                              " AND team_token_hash != ''").rowcount
+            return db.execute(f"UPDATE attempts SET team_token_hash = '' WHERE team_token_hash != ''"
+                              f" AND (finished_at IS NOT NULL OR status IN ({marks}))",
+                              sorted(SESSION_ENDED)).rowcount
 
     def live_containers(self):
         return {r["container"] for r in self._rows(
@@ -1423,7 +1429,7 @@ class Store:
                        " piece_id, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                        (thread_id, event["id"], event.get("timestamp"), json.dumps(event), bead_seq, series,
                         piece_id, role))
-            db.execute("UPDATE attempts SET status = ? WHERE id = ?", (status, attempt_id))
+            db.execute("UPDATE attempts SET status = ?, team_token_hash = '' WHERE id = ?", (status, attempt_id))
             v = self._bump(db)
             db.execute("UPDATE threads SET version = ? WHERE id = ?", (v, thread_id))
         return True

@@ -974,6 +974,7 @@ class Engine:
     def abort_spawn(self, attempt_id, name, exc, *, use_opencode=False):
         """Stop a worker whose launch raised and finish its attempt; returns why, for the thread."""
         cleanup = ""
+        self.store.set_team_token(attempt_id, "")  # before the stop, which may fail
         try:
             if use_opencode:
                 self._stop_attempt(self.store.attempt(attempt_id))
@@ -1546,6 +1547,8 @@ class Engine:
         failures = []
         for attempt in self.store.attempts(tid):
             try:
+                if not attempt["finished_at"]:  # revoked first, so a failing stop leaves no working token
+                    self.store.set_team_token(attempt["id"], "")
                 if attempt["container"] and not attempt["finished_at"] and attempt["runtime"] != "opencode":
                     self._cache_final_events(job, attempt)
                 self._quiesce_attempt(attempt)
