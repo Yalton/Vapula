@@ -102,9 +102,10 @@ def _first(rows):
 
 
 def create(title, *, body, external_ref, metadata, labels=None):
+    # --flag=value: a title or body starting with "-" must not parse as a flag.
     args = [
-        "create", title,
-        "-d", body,
+        "create", f"--title={title}",
+        f"--description={body}",
         "--external-ref", external_ref,
         "--metadata", json.dumps(metadata, sort_keys=True),
     ]
@@ -115,6 +116,14 @@ def create(title, *, body, external_ref, metadata, labels=None):
 
 def set_metadata(bead_id, **fields):
     args = ["update", bead_id]
+    for key, value in sorted(fields.items()):
+        args += ["--set-metadata", f"{key}={value}"]
+    run_json(args)
+
+
+def set_text(bead_id, title, body, **fields):
+    """Replace a bead's title and description, and set metadata, in one write."""
+    args = ["update", bead_id, f"--title={title}", f"--description={body}"]
     for key, value in sorted(fields.items()):
         args += ["--set-metadata", f"{key}={value}"]
     run_json(args)
