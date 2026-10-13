@@ -13,6 +13,7 @@ from fleet import settings as fleet_settings
 from fleet.opencode_config import local_model_config
 from fleet.opencode_docker import OpenCodeDockerWorker, start_opencode_worker
 from fleet.opencode_harness import OpenCodeHarness
+from fleet.opencode_identifier import OpenCodeIdentifier
 from messenger.store import now
 
 
@@ -183,6 +184,55 @@ class OpenCodeRuntime:
 
     def steer(self, attempt, message_id: int, text: str) -> bool:
         return self._call(self._steer(attempt["container"], message_id, text), timeout=15)
+
+    def push_urgent(self, attempt, message_id: int, text: str) -> bool:
+        """Queue an urgent team message on a live OpenCode turn without interrupting it."""
+        return self._call(self._push_urgent(attempt["container"], attempt["id"], message_id, text), timeout=15)
+
+    async def _push_urgent(self, name: str, attempt_id: int, message_id: int, text: str) -> bool:
+        session = self._sessions.get(name)
+        if session is None or session.attempt_id != attempt_id:
+            return False
+        if message_id in session.accepted_message_ids:
+            return True
+        if not session.accepting:
+            return False
+        push_id = OpenCodeIdentifier.ascending("message")
+        if not self.store.reserve_agent_push(message_id, attempt_id, push_id):
+            return False
+        try:
+            accepted = await session.harness.push_prompt(
+                HarnessPrompt(f"messenger-{message_id}", text), user_id=push_id)
+        except BaseException:
+            # The caller can cancel this coroutine after its synchronous timeout.
+            # OpenCode may already have accepted the HTTP request. Preserve the
+            # durable reservation so neither a retry nor read_inbox duplicates it.
+            session.delivery_uncertain = True
+            session.accepting = False
+            session.harness.finish_push(push_id, uncertain=True)
+            raise
+        if not accepted:
+            try:
+                if not self.store.finish_agent_push(message_id, attempt_id, push_id, accepted=False):
+                    raise RuntimeError("urgent push reservation vanished before refusal")
+            except BaseException:
+                session.delivery_uncertain = True
+                session.accepting = False
+                session.harness.finish_push(push_id, uncertain=True)
+                raise
+            session.harness.finish_push(push_id)
+            return False
+        try:
+            if not self.store.finish_agent_push(message_id, attempt_id, push_id, accepted=True):
+                raise RuntimeError("urgent push reservation vanished after acceptance")
+        except BaseException:
+            session.delivery_uncertain = True
+            session.accepting = False
+            session.harness.finish_push(push_id, uncertain=True)
+            raise
+        session.accepted_message_ids.add(message_id)
+        session.harness.finish_push(push_id, accepted=True)
+        return True
 
     async def _steer(self, name: str, message_id: int, text: str) -> bool:
         session = self._sessions.get(name)

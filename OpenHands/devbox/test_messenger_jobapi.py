@@ -359,6 +359,22 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual(self.call("GET", f"/api/v1/jobs/{job['id']}", token=OTHER_TOKEN)[0], 404)
         self.assertNotIn("repos", self.submit()[1])  # a direct job's body is unchanged
 
+    def test_team_job_view_lists_piece_branches_and_pull_requests(self):
+        self.team_settings()
+        _, job, _ = self.submit_team()
+        tid = job["id"]
+        self.store.add_pieces(tid, [{"id": "p1", "repo": "yalt/lab", "title": "API", "description": "",
+                                    "acceptance": "", "builder": "local", "depends_on": []},
+                                   {"id": "p2", "repo": "yalt/kit", "title": "Docs", "description": "",
+                                    "acceptance": "", "builder": "local", "depends_on": []}])
+        self.store.update_piece(tid, "p1", state="awaiting-ci", branch="team/p1",
+                                pr_url="https://repo.example/yalt/lab/pulls/4")
+        expected = [{"name": "p1", "branch": "team/p1", "pr_url": "https://repo.example/yalt/lab/pulls/4",
+                     "state": "awaiting-ci"},
+                    {"name": "p2", "branch": None, "pr_url": None, "state": "pending"}]
+        status, rest, _ = self.call("GET", f"/api/v1/jobs/{tid}")
+        self.assertEqual((status, rest["branches"]), (200, expected))
+
     def test_a_racing_team_resend_returns_the_existing_job(self):
         first, created = self.store.create_team_job("yalt/lab", "x", SAMPLE["team"], ["yalt/lab"],
                                                     api_client="ancilla", client_ref="t-race")
