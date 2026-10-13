@@ -177,10 +177,7 @@ class TeamRunner:
                 try:
                     attempt = self._live(job, role)
                     status = self._worker_status(attempt) if attempt is not None else None
-                    marker = f"lead-tool-loop-{attempt['id']}" if attempt is not None else ""
-                    looped = (role == "lead" and status == "ERROR" and any(
-                        event.get("id") == marker and event.get("type") == "error"
-                        for event in self.store.attempt_events_saying(attempt, marker)))
+                    looped = status == "ERROR" and self._loop_stopped(attempt) is not None
                     if status == "TIMED_OUT" or looped:
                         self.e.finish_worker(job, attempt, status)
                         detail = self._ended(job, attempt, status, "the " + role.replace("-", " "))
@@ -364,6 +361,16 @@ class TeamRunner:
                                   "error": "lead repeated the same tool call and result 8 times"}],
                                   role="lead")
             return "ERROR"
+        # Varied refused sends (vap-7szr) never repeat one result: count the refusals instead, on
+        # either runtime and for every role.
+        refused = self.store.refused_team_tool_calls(attempt)
+        if refused >= self.e.cfg.limit("team_tool_refusals"):
+            self.store.add_events(attempt["thread_id"], [{"id": f"team-tool-refusals-{attempt['id']}",
+                                  "timestamp": now(), "type": "error",
+                                  "error": f"repeated refused team messages: {refused} team tool calls refused"}],
+                                  bead_seq=attempt.get("bead_seq") or 0, series=attempt.get("series") or 0,
+                                  piece_id=attempt["piece_id"], role=attempt["role"])
+            return "ERROR"
         limit = self.e.cfg.limit(f"{attempt['role'].replace('-', '_')}_timeout_seconds")
         started = datetime.fromisoformat(attempt["created_at"]).timestamp()
         return "TIMED_OUT" if self.e.clock() - started >= limit else None
@@ -409,12 +416,23 @@ class TeamRunner:
         for event in self.store.attempt_events_saying(attempt, EXHAUSTED):
             if event.get("type") == "error" and EXHAUSTED in str(event.get("error", "")).lower():
                 return f"{why}: {EXHAUSTED}"
-        if who == "the lead" and status == "ERROR":
-            marker = f"lead-tool-loop-{attempt['id']}"
-            for event in self.store.attempt_events_saying(attempt, marker):
-                if event.get("id") == marker and event.get("type") == "error":
-                    return f"{why}: repeated identical tool results"
+        if status == "ERROR":
+            looped = self._loop_stopped(attempt)
+            if looped:
+                return f"{why}: {looped}"
         return why
+
+    def _loop_stopped(self, attempt):
+        """Why _worker_status ended *attempt* for looping ("repeated identical tool results" or
+        "repeated refused team messages"), or None when it did not."""
+        for marker, why in ((f"lead-tool-loop-{attempt['id']}", "repeated identical tool results"),
+                            (f"team-tool-refusals-{attempt['id']}", "repeated refused team messages")):
+            if marker.startswith("lead-") and attempt["role"] != "lead":
+                continue
+            if any(event.get("id") == marker and event.get("type") == "error"
+                   for event in self.store.attempt_events_saying(attempt, marker)):
+                return why
+        return None
 
     def _start(self, job, *, role, agent, provider, workdir, clone, source, branch, prompt, settings,
                piece_id="", resolved=None, read_only=False, writable=(), extra_repos=(), optional=(), files=None,

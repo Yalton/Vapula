@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import sqlite3
 import sys
 import tempfile
@@ -684,7 +685,10 @@ class AgentMessageStoreTests(unittest.TestCase):
         # The count is the attempt's: p1's next builder may send again.
         rebuilt = self.store.new_attempt(self.tid, "team/p1", "/w", "local", piece_id="p1", role="builder")
         self.assertEqual(self.send(rebuilt, "lead", "", "m13", limits=NO_PAIR_LIMIT)["left"], 11)
-        for n in range(15):  # the lead is held to neither the count nor the spacing
+        # The lead's batch, sent once its run has finished, is held to neither the count nor the
+        # spacing; a running lead's tool sends stop at lead_tool_messages (team_messages tests).
+        self.store.update_attempt(self.lead, finished_at=self.clock.isoformat())
+        for n in range(15):
             self.tick(-10)
             self.assertIsNone(self.send(self.lead, "builder", "p3", f"lead {n}", limits=NO_PAIR_LIMIT)["left"])
 
@@ -841,6 +845,7 @@ class AgentMessageStoreTests(unittest.TestCase):
 
     def test_the_inbox_is_oldest_first_and_capped_at_twenty(self):
         reviewer = self.store.new_attempt(self.tid, "team/p2", "/w", "local", piece_id="p2", role="piece-review")
+        self.store.update_attempt(self.lead, finished_at=self.clock.isoformat())  # its batch: no tool-send cap
         for n in range(22):
             self.send(self.lead if n % 2 else 0, "builder", "p2", f"note {n}", limits=NO_PAIR_LIMIT)
         self.send(self.lead, "builder", "p1", "for p1")
@@ -961,8 +966,13 @@ class ConnectionPoolTests(unittest.TestCase):
         self.assertTrue(Path(f"{self.path}-wal").exists())
 
     def test_pooled_connection_uses_synchronous_normal(self):
+        # Under pytest, conftest wraps _connect to turn fsync off for test stores; check the real one.
+        connect = inspect.unwrap(Store._connect)
+        while (idle := self.store._pool.take()) is not None:  # drop connections the wrapper made
+            idle.pool = None
+            idle.close()
         for _ in range(2):  # a new connection, then the same one back from the pool
-            with closing(self.store._connect()) as db:
+            with closing(connect(self.store)) as db:
                 self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 1)
 
     def test_nested_call_gets_its_own_connection_outside_the_outer_transaction(self):

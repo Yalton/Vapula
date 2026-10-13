@@ -532,6 +532,27 @@ CREATE INDEX IF NOT EXISTS agent_messages_to ON agent_messages (thread_id, to_ro
 | Urgent lead wakes | 4 per job, reset on merge | stored, no wake |
 | Concurrent `read_inbox` waits | 1 per attempt, 8 per job | refused |
 | `read_inbox` result | 20 messages or 16 KB | `more: true` |
+| Lead `send_to_agent` sends per lead run (`lead_tool_messages`) | 8 | refused, with the count |
+| Refused team tool calls per attempt (`team_tool_refusals`) | 20 | the run ends with an error |
+
+**The lead's tool sends.** The lead is exempt from the per-attempt count and
+spacing, which the batch needs, but a lead that loops on `send_to_agent` while
+it runs is not (vap-7szr: one lead run sent 16 messages such as "ping", "bye"
+and "stop" to one builder and made 456 refused calls). The store tells the two
+apart by the run: the controller applies a batch only after finishing the run,
+so every message from a lead run that has not finished is a tool send. Those
+are capped at `lead_tool_messages` per run, a `builders` broadcast counting
+once; the batch's `message` actions keep the rules above.
+
+**Refused team tool calls.** A turn that keeps calling the team tools after
+they refuse it is stuck, even when its calls differ, so the repeated-tool check
+(eight identical calls and results) never fires. `TeamRunner._worker_status`
+counts the attempt's team tool calls (`send_to_agent`, `read_inbox`,
+`list_team`) whose result was an error, from the attempt's `tool_call` events
+(OpenCode `team_<tool>`, Claude Code `mcp__team__<tool>`, joined to their
+results by call ID). At `team_tool_refusals` it ends the turn, lead or worker,
+with an error event, "repeated refused team messages", which the failure reason
+names as the repeated-tool check's does.
 
 **Ping-pong.** Two agents answering each other forever is the failure to stop.
 Messenger counts messages between each unordered pair of addresses since the

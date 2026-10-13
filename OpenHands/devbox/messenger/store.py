@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from fleet.opencode_config import TEAM_MCP_NAME, TEAM_TOOLS
 from messenger import pieces as pieces_mod
 from messenger.config import TEAM_LIMITS
 
@@ -208,9 +209,13 @@ INSERT OR IGNORE INTO pulls (thread_id, repo, series, pr_number, pr_url, state)
 # Team roles that send and receive agent messages, as attempts.role names them; "owner" only sends.
 AGENT_ROLES = {"lead", "builder", "piece-review", "final-review"}
 AGENT_MESSAGE_LIMITS = ("message_chars", "messages_per_attempt", "message_interval_seconds", "messages_per_job",
-                        "pair_exchanges", "agent_wakes", "repeat_window_seconds")
+                        "pair_exchanges", "agent_wakes", "repeat_window_seconds", "lead_tool_messages")
 INBOX_MESSAGES, INBOX_BYTES = 20, 16 * 1024  # the most one inbox read returns
 TOKEN_HASH = re.compile(r"[0-9a-f]{64}")
+# The team MCP tools as each runtime names them: OpenCode team_<tool>, Claude Code mcp__team__<tool>.
+TEAM_TOOL_NAMES = frozenset(name for tool in TEAM_TOOLS
+                            for name in (f"{TEAM_MCP_NAME}_{tool}", f"mcp__{TEAM_MCP_NAME}__{tool}"))
+TEAM_TOOL_ERROR = '{"error": '  # how a /team-mcp refusal's JSON starts (mcp.TeamServer.call)
 # Attempt statuses recorded once the worker's session has ended, before the attempt itself may finish.
 SESSION_ENDED = {"FINISHED", "ERROR", "TIMED_OUT"}
 
@@ -1367,7 +1372,7 @@ class Store:
         if from_role == "owner" and to_role == "lead":
             raise AgentMessageRefused("address", "no such address")
         sent = self._check_agent_message(db, thread_id, from_attempt, from_role, from_piece, to_role, to_piece,
-                                         text, stamp, limit)
+                                         text, stamp, limit, running=sender.get("finished_at") is None)
         wakes = self._agent_wakes(db, thread_id)
         woke = bool(urgent) and to_role == "lead" and from_role != "owner" and wakes < limit["agent_wakes"]
         cur = db.execute("INSERT INTO agent_messages (thread_id, from_role, from_piece, from_attempt, to_role,"
@@ -1411,7 +1416,7 @@ class Store:
 
     @staticmethod
     def _check_agent_message(db, thread_id, from_attempt, from_role, from_piece, to_role, to_piece, text, stamp,
-                             limit):
+                             limit, running=False):
         """Inside add_agent_message's transaction: raise AgentMessageRefused for the first limit
         the message would pass. Returns how many messages a worker attempt has sent, or None for
         the lead and the owner. The owner's messages count against the job's total and the repeat
@@ -1419,7 +1424,11 @@ class Store:
 
         The lead counts against neither the per-attempt total nor its spacing: the spec's lead
         protocol says lead messages "count against the job's limit but not the per-attempt limit",
-        and one lead run sends its whole batch, `builders` broadcasts included, at once."""
+        and one lead run sends its whole batch, `builders` broadcasts included, at once. A lead run
+        that is still *running* sends with the team send_to_agent tool, since the controller applies
+        the batch only after finishing the run: those sends are capped at lead_tool_messages, a
+        broadcast counting once (its rows share the text and the stamp), so a lead cannot loop on
+        the tool (vap-7szr)."""
         if len(text) > limit["message_chars"]:
             raise AgentMessageRefused("message_chars", f"a message is at most {limit['message_chars']} characters",
                                       count=len(text), cap=limit["message_chars"])
@@ -1446,6 +1455,15 @@ class Store:
         if from_role == "owner":
             return None
         sent = None
+        if from_role == "lead" and running:
+            # Every row of a running lead run is a tool send; this send's own broadcast rows are not counted.
+            sends = db.execute("SELECT COUNT(*) FROM (SELECT DISTINCT text, created_at FROM agent_messages"
+                               " WHERE from_attempt = ? AND NOT (text = ? AND created_at = ?))",
+                               (from_attempt, text, stamp)).fetchone()[0]
+            if sends >= limit["lead_tool_messages"]:
+                raise AgentMessageRefused("lead_tool_messages", f"you have sent your {sends} messages this run;"
+                                          " stop messaging, and finish your run with your batch",
+                                          count=sends, cap=limit["lead_tool_messages"])
         if from_role != "lead":
             sent, last = db.execute("SELECT COUNT(*), MAX(created_at) FROM agent_messages WHERE from_attempt = ?",
                                     (from_attempt,)).fetchone()
@@ -1730,6 +1748,34 @@ class Store:
             if results[key] >= threshold:
                 return True
         return False
+
+    def refused_team_tool_calls(self, attempt):
+        """How many of one team attempt's team MCP tool calls (send_to_agent, read_inbox, list_team)
+        were refused, each call ID counted once.
+
+        OpenCode names the tool on every update of a call; Claude Code only on the tool_use, its
+        tool_result carrying the call ID alone, so a call's name and result are joined by call ID.
+        A call is refused when its result has status "error" or carries /team-mcp's refusal JSON
+        (a runtime may report an MCP error result as completed). Only events naming a team tool or
+        an error are read, so a long run's other tool calls cost little here.
+        """
+        names = " OR ".join("instr(body, ?) > 0" for _ in TEAM_TOOLS)
+        rows = self._rows(
+            "SELECT body FROM events WHERE thread_id = ? AND piece_id = ? AND role = ? AND seq > ?"
+            f" AND instr(body, 'tool_call') > 0 AND (instr(body, 'error') > 0 OR {names}) ORDER BY seq",
+            (attempt["thread_id"], attempt["piece_id"], attempt["role"], attempt["event_seq"], *TEAM_TOOLS))
+        tools, refused = {}, set()
+        for row in rows:
+            event = json.loads(row["body"])
+            call_id = event.get("callId")
+            if event.get("type") != "tool_call" or not call_id or event.get("childSessionId"):
+                continue
+            if event.get("tool"):
+                tools[call_id] = event["tool"]
+            if event.get("status") == "error" or (event.get("status") == "completed"
+                                                   and TEAM_TOOL_ERROR in str(event.get("output") or "")):
+                refused.add(call_id)
+        return sum(tools.get(call_id) in TEAM_TOOL_NAMES for call_id in refused)
 
     def last_event_timestamp(self, thread_id, piece_id=None, role=None):
         sql, args = "SELECT MAX(timestamp) AS t FROM events WHERE thread_id = ?", [thread_id]

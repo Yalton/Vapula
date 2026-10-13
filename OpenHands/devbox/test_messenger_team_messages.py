@@ -263,6 +263,30 @@ class SendTests(unittest.TestCase):
         self.assertEqual(self.send(stranger, "p2", "hi")["refused"], "sender")
         self.assertEqual(self.rows(), [])
 
+    def test_a_running_lead_sends_at_most_lead_tool_messages_with_the_tool(self):
+        # vap-7szr: a live lead looped on send_to_agent with 'ping', 'bye', 'ok', 'stop', ...
+        cfg = config(lead_tool_messages=3, pair_exchanges=50)
+        self.assertTrue(self.send(self.lead, "builders", "the plan changed", limits=cfg)["ok"])  # counts once
+        self.assertTrue(self.send(self.lead, "p2", "ping", limits=cfg)["ok"])
+        self.clock -= timedelta(seconds=11)  # no spacing for the lead: same second as the last send
+        self.assertTrue(self.send(self.lead, "p2", "bye", limits=cfg)["ok"])
+        spent = self.send(self.lead, "p2", "stop", limits=cfg)
+        self.assertEqual((spent["ok"], spent["refused"], spent["count"], spent["cap"]),
+                         (False, "lead_tool_messages", 3, 3))
+        self.assertEqual(self.send(self.lead, "builders", "end", limits=cfg)["refused"], "lead_tool_messages")
+        self.assertEqual(len(self.rows()), 5)
+        # The batch's message actions are sent after the run has finished, and are not capped.
+        self.store.update_attempt(self.lead["id"], finished_at=self.clock.isoformat())
+        self.assertTrue(self.send(self.lead, "p2", "stop", limits=cfg)["ok"])
+        self.assertTrue(self.send(self.lead, "builders", "end", limits=cfg)["ok"])
+
+    def test_the_lead_tool_cap_defaults_to_eight_sends(self):
+        for n in range(8):
+            self.assertTrue(self.send(self.lead, f"p{n % 3 + 1}", f"note {n}")["ok"])
+        self.assertEqual(self.send(self.lead, "p1", "ninth")["refused"], "lead_tool_messages")
+        # Builders keep their own per-attempt limit.
+        self.assertTrue(self.send(self.p1, "lead", "still mine")["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()
