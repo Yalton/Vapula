@@ -1,4 +1,11 @@
-"""Real OpenCode worker, Messenger event store, and confirmed cleanup."""
+"""Real OpenCode worker, Messenger event store, and confirmed cleanup.
+
+The live OpenCodeRuntimeTests run only when FLEET_TEST_OPENCODE_IMAGE (a built
+worker image) and FLEET_TEST_OLLAMA_URL (an OpenAI-compatible model endpoint)
+are set; FLEET_TEST_OLLAMA_MODEL names the model. FLEET_TEST_TURN_TIMEOUT is
+how many seconds to wait for a worker turn to finish (default 300); raise it
+when the shared model endpoint is busy.
+"""
 
 import asyncio
 import os
@@ -20,6 +27,10 @@ from messenger import config, engine, server
 from messenger.config import Config, Contact
 from messenger.opencode_runtime import OpenCodeRuntime, _Session
 from messenger.store import Store
+
+# Seconds a live test waits for a model turn to finish. A shared endpoint under
+# load can take minutes, so this is generous and adjustable.
+TURN_TIMEOUT = float(os.environ.get("FLEET_TEST_TURN_TIMEOUT", "300"))
 
 
 class OpenCodeRecoveryTests(unittest.TestCase):
@@ -183,7 +194,9 @@ def _give_back_workspace(workspace):
 
 
 @unittest.skipUnless(os.environ.get("FLEET_TEST_OPENCODE_IMAGE") and os.environ.get("FLEET_TEST_OLLAMA_URL"),
-                     "requires a built worker image and local model endpoint")
+                     "requires a built worker image and local model endpoint "
+                     "(FLEET_TEST_OPENCODE_IMAGE, FLEET_TEST_OLLAMA_URL; optional "
+                     "FLEET_TEST_OLLAMA_MODEL, FLEET_TEST_TURN_TIMEOUT)")
 class OpenCodeRuntimeTests(unittest.TestCase):
     def test_api_quota_checkpoint_restarts_with_real_local_worker(self):
         from fleet.settings import ResolvedEngine
@@ -254,7 +267,7 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                 successor = store.current_attempt(tid)
                 self.assertEqual((successor["provider"], successor["continuation_of"]),
                                  ("local", first["id"]))
-                deadline = time.monotonic() + 120
+                deadline = time.monotonic() + TURN_TIMEOUT
                 while time.monotonic() < deadline and not runtime.status(successor):
                     time.sleep(0.2)
                 self.assertEqual(runtime.status(successor), "FINISHED")
@@ -293,7 +306,7 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                                      conversation=worker.conversation, stage="launched")
                 attempt = store.attempt(attempt_id)
                 runtime.start_turn(attempt, "Reply exactly READY.")
-                deadline = time.monotonic() + 90
+                deadline = time.monotonic() + TURN_TIMEOUT
                 while time.monotonic() < deadline and not runtime.status(attempt):
                     time.sleep(0.1)
                 self.assertEqual(runtime.status(attempt), "FINISHED")
@@ -427,7 +440,7 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                 delivered = store.messages(thread_id)
                 self.assertEqual(len(delivered), 1)
                 self.assertEqual(delivered[0]["attempt_id"], attempt["id"])
-                deadline = time.monotonic() + 120
+                deadline = time.monotonic() + TURN_TIMEOUT
                 while time.monotonic() < deadline and not runtime.status(attempt):
                     time.sleep(0.1)
                 if runtime.status(attempt) != "FINISHED":
