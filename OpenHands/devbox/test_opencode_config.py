@@ -83,13 +83,17 @@ class TeamMcpTests(unittest.TestCase):
             self.assertEqual(parsed["mcp"]["team"], TEAM_ENTRY)
             self.assertIn("serena", parsed["mcp"])
             # A writing worker's tools are all allowed already.
-            self.assertNotIn("team_*", parsed["permission"])
+            self.assertFalse([rule for rule in parsed["permission"] if rule.startswith("team")])
 
     def test_read_only_workers_keep_only_the_team_endpoint_and_may_use_it(self):
         for provider in ("local", "codex"):
             parsed = team_config(provider, read_only=True, writable=(".fleet-plan.json",))
             self.assertEqual(parsed["mcp"], {"team": TEAM_ENTRY})
-            self.assertEqual(parsed["permission"]["team_*"], "allow")
+            # Exactly the three tools, by name: no wildcard a future tool could match.
+            self.assertEqual({rule: action for rule, action in parsed["permission"].items()
+                              if rule.startswith("team")},
+                             {"team_send_to_agent": "allow", "team_read_inbox": "allow",
+                              "team_list_team": "allow"})
             self.assertEqual(parsed["permission"]["bash"], "deny")
             self.assertEqual(parsed["permission"]["edit"]["*"], "deny")
 

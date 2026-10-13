@@ -77,9 +77,22 @@ MCP_SERVERS = {
     # Godot game --rendering-driver opengl3.
     "eyesol8": {"type": "stdio", "command": "eyesol8", "args": []},
 }
-# Appended to the worker command when it has MCP servers; the JSON travels in
-# the environment like the prompt.
-MCP_FLAG = ' --mcp-config "$FLEET_MCP_CONFIG"'
+# A worker with MCP servers gets their JSON in the environment, and the shell
+# writes it to a file for --mcp-config: expanded onto claude's command line,
+# the team entry's token would show in /proc/<pid>/cmdline and `docker top`.
+# printf is a shell builtin, so no process gets the JSON as an argument
+# either. The file sits in the container's private tmpfs home (mode 700),
+# outside the checkout, readable only by the worker user (umask 077); the
+# variable is unset so Claude Code and its tools do not inherit it.
+MCP_FILE = "/home/openhands/.fleet-mcp.json"
+MCP_WRITE = (f"(umask 077; printf '%s' \"$FLEET_MCP_CONFIG\" > {MCP_FILE}); "
+             "unset FLEET_MCP_CONFIG; ")
+MCP_FLAG = f" --mcp-config {MCP_FILE}"
+
+
+def with_mcp(command: str) -> str:
+    """*command* writing FLEET_MCP_CONFIG to MCP_FILE first and passing it to claude."""
+    return command.replace("exec claude", MCP_WRITE + "exec claude", 1) + MCP_FLAG
 
 
 def mcp_names(value: str) -> tuple[str, ...]:
@@ -155,7 +168,8 @@ def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str
 
     *model* is the agent's model from the settings; MODEL (the env default) otherwise.
     *team_token* is a team worker's /team-mcp token: it adds the team entry,
-    which travels in FLEET_MCP_CONFIG like every MCP entry, never on the argv.
+    which travels in FLEET_MCP_CONFIG like every MCP entry and reaches claude
+    as a file (MCP_WRITE), never on the docker or claude argv.
     """
     team = team_server(team_token)
     command = RESUME_COMMAND if resume else COMMAND
@@ -171,7 +185,7 @@ def launch_args(name: str, checkout: Path, prompt: str, token: str, session: str
     servers = () if read_only else MCP
     if servers or team:
         env["FLEET_MCP_CONFIG"] = mcp_config(servers, team)
-        command += MCP_FLAG
+        command = with_mcp(command)
     mount = []
     if state is not None:
         env["CLAUDE_CONFIG_DIR"] = STATE_MOUNT

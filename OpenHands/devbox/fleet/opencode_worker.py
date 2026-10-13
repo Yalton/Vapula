@@ -26,7 +26,7 @@ import urllib.request
 from fleet import broker_client, isolation, launch, usage
 from fleet import settings as fleet_settings
 from fleet.harness_contract import stable_event_id
-from fleet.opencode_config import (REJECT_MESSAGE, SEARCH_MCP_NAME, TEAM_MCP_NAME, headless_permission,
+from fleet.opencode_config import (REJECT_MESSAGE, SEARCH_MCP_NAME, TEAM_MCP_NAME, TEAM_TOOLS, headless_permission,
                                    local_model_config, mcp_servers, team_mcp)
 from fleet.opencode_docker import start_opencode_worker
 from fleet.opencode_attribution import created_epoch_ms
@@ -61,8 +61,8 @@ def read_only_permission(writable: tuple[str, ...] = (), *, local: bool = False,
     headless_permission() rules (doom_loop and external_directory denied,
     reads allowed) still apply.
 
-    *team* allows the team endpoint's tools (team_*): they carry messages and
-    cannot touch files.
+    *team* allows the team endpoint's three tools by name (team_send_to_agent,
+    team_read_inbox, team_list_team): they carry messages and cannot touch files.
     """
     edit = {"*": "deny"}
     for name in launch.writable_names(writable):
@@ -74,7 +74,7 @@ def read_only_permission(writable: tuple[str, ...] = (), *, local: bool = False,
     if local:
         rules["skill"] = "deny"
     if team:
-        rules[f"{TEAM_MCP_NAME}_*"] = "allow"
+        rules.update({f"{TEAM_MCP_NAME}_{tool}": "allow" for tool in TEAM_TOOLS})
     return rules
 
 

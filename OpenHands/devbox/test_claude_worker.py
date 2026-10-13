@@ -130,7 +130,7 @@ class LaunchTests(unittest.TestCase):
 
     def test_worker_launch_keeps_skipping_permissions(self):
         args, _ = claude_worker.launch_args(WORKER.container, Path("/w"), "fix it", "tok", "sess")
-        self.assertEqual(args[-1], claude_worker.COMMAND + claude_worker.MCP_FLAG)
+        self.assertEqual(args[-1], claude_worker.with_mcp(claude_worker.COMMAND))
         self.assertIn("--dangerously-skip-permissions", args[-1])
         self.assertNotIn("dontAsk", args[-1])
 
@@ -138,7 +138,7 @@ class LaunchTests(unittest.TestCase):
         for resume in (False, True):
             args, envs = claude_worker.launch_args(WORKER.container, Path("/w"), "fix it", "tok", "sess",
                                                    state=Path("/s"), resume=resume)
-            self.assertIn('--mcp-config "$FLEET_MCP_CONFIG"', args[-1])
+            self.assertIn(claude_worker.MCP_FLAG, args[-1])
             self.assertIn("FLEET_MCP_CONFIG", args)
             servers = json.loads(envs["FLEET_MCP_CONFIG"])["mcpServers"]
             self.assertEqual(set(servers), {"serena", "playwright", "eyesol8"})
@@ -193,12 +193,12 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(set(servers), {"serena", "playwright", "eyesol8", "team"})
         self.assertEqual(servers["team"], {"type": "http", "url": TEAM_URL,
                                            "headers": {"Authorization": f"Bearer {TEAM_TOKEN}"}})
-        self.assertEqual(args[-1], claude_worker.COMMAND + claude_worker.MCP_FLAG)
+        self.assertEqual(args[-1], claude_worker.with_mcp(claude_worker.COMMAND))
         # Without the image servers the team entry still brings --mcp-config.
         with patch.object(claude_worker, "MCP", ()):
             args, envs = self.team_launch()
         self.assertEqual(set(json.loads(envs["FLEET_MCP_CONFIG"])["mcpServers"]), {"team"})
-        self.assertEqual(args[-1], claude_worker.COMMAND + claude_worker.MCP_FLAG)
+        self.assertEqual(args[-1], claude_worker.with_mcp(claude_worker.COMMAND))
 
     def test_the_team_token_is_never_on_the_docker_argv(self):
         for read_only in (False, True):
@@ -209,6 +209,32 @@ class LaunchTests(unittest.TestCase):
             claude_worker.start(".", "p", name=WORKER.container, token="tok", team_token=TEAM_TOKEN)
         self.assertFalse([arg for arg in run.call_args.args[0] if TEAM_TOKEN in arg])
         self.assertIn(TEAM_TOKEN, run.call_args.kwargs["env"]["FLEET_MCP_CONFIG"])
+
+    def test_the_shell_writes_the_mcp_config_to_a_private_file_and_keeps_it_off_claudes_argv(self):
+        import stat
+        import tempfile
+        for read_only in (False, True):
+            args, envs = self.team_launch(read_only=read_only)
+            self.assertNotIn(TEAM_TOKEN, args[-1])
+            self.assertNotIn("$FLEET_MCP_CONFIG\" --", args[-1])  # never expanded as an argument
+            with tempfile.TemporaryDirectory() as root:
+                root = Path(root)
+                (root / "bin").mkdir()
+                for tool, body in (("git", "exit 0"),
+                                   ("claude", f'printf "%s\\n" "$@" > {root}/argv; env > {root}/env')):
+                    (root / "bin" / tool).write_text(f"#!/bin/sh\n{body}\n")
+                    (root / "bin" / tool).chmod(0o755)
+                config = root / "mcp.json"
+                command = args[-1].replace(claude_worker.MCP_FILE, str(config))
+                subprocess.run(["/bin/sh", "-c", command], check=True, timeout=20, cwd=root,
+                               env={**envs, "PATH": f"{root}/bin:/usr/bin:/bin", "HOME": str(root)})
+                argv = (root / "argv").read_text()
+                self.assertNotIn(TEAM_TOKEN, argv)
+                self.assertIn(f"--mcp-config\n{config}\n", argv)
+                self.assertEqual(config.read_text(), envs["FLEET_MCP_CONFIG"])
+                self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
+                # Claude Code and the tools it starts do not inherit the variable.
+                self.assertNotIn("FLEET_MCP_CONFIG=", (root / "env").read_text())
 
     def test_a_read_only_team_worker_gets_only_the_team_endpoint_and_its_tools(self):
         args, envs = self.team_launch(read_only=True, writable=(".fleet-plan.json",))
