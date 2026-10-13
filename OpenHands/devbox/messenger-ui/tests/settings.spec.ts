@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page } from "./fixtures";
 
 // One agent, Anvil, carries this file from creation to archive, so the tests run in order.
 // Other spec files share the backend and never touch Anvil.

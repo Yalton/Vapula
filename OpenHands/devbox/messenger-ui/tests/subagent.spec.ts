@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./fixtures";
 
 // "Seeded subagent task" replays the real capture in fixtures/opencode/task-tool through
 // the harness translator (scripts/playwright-backend.py): the agent delegates with the
