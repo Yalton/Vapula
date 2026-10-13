@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from fleet import recovery
-from messenger import agents, engine, lead, server
+from messenger import agents, engine, lead, server, team_messages
 from messenger.config import ApiClient
 from team_fixture import SETTINGS, TEAM, TeamCase, piece
 
@@ -290,6 +290,167 @@ class ActionTests(TeamCase):
         self.tick()
         self.lead_says({"say": "hmm"})
         self.assertEqual(self.thread()["state"], "needs-you")
+
+
+class LeadMessageTests(TeamCase):
+    def limits(self, **values):
+        self.cfg._cfg = dataclasses.replace(self.cfg._cfg, team_limits=tuple(values.items()))
+
+    def sent(self):
+        return [(m["from_role"], m["from_attempt"], m["to_role"], m["to_piece"], m["text"], m["urgent"])
+                for m in self.store.agent_messages(self.job)]
+
+    def says(self):
+        return [e["event"]["text"] for e in self.store.events(self.job) if e["event"].get("type") == "fleet.say"]
+
+    def lead_state(self):
+        return json.loads((Path(self.live("lead")["workspace"]) / lead.STATE_FILE).read_text())
+
+    def test_a_lead_adds_a_piece_and_messages_its_builder_in_one_batch(self):
+        self.tick()
+        lead_id = self.live("lead")["id"]
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2")]},
+                       {"message": {"to": "p1", "text": "the kit has a helper", "urgent": True}},
+                       {"message": {"to": "builders", "text": "rebase on integration"}})
+        self.assertEqual(self.sent(), [("lead", lead_id, "builder", "p1", "the kit has a helper", 1),
+                                       ("lead", lead_id, "builder", "p1", "rebase on integration", 0),
+                                       ("lead", lead_id, "builder", "p2", "rebase on integration", 0)])
+        events = [e for e in self.store.events(self.job) if e["event"].get("type") == "fleet.agent-message"]
+        self.assertEqual([(e["event"]["from"], e["event"]["to"], e["role"]) for e in events],
+                         [("lead", "p1", "lead"), ("lead", "p1", "lead"), ("lead", "p2", "lead")])
+        self.assertEqual({p["state"] for p in self.store.pieces(self.job)}, {"building"})
+
+    def test_a_message_to_the_lead_or_a_merged_piece_refuses_the_whole_batch(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        self.store.update_piece(self.job, "p1", state="merged")
+        for to in ("lead", "p1", "p7", "owner"):
+            with self.subTest(to=to):
+                self.store.set_state(self.job, "leading", "", invalid_batches=0)
+                self.store.add_checkpoint(self.job, "owner-message")
+                self.tick()
+                self.lead_says({"say": "about to message"}, {"message": {"to": to, "text": "hi"}})
+                self.assertEqual((self.sent(), self.says()), ([], []))
+                self.assertIn("the lead's plan was refused", self.thread()["reason"])
+                self.assertEqual(self.thread()["invalid_batches"], 1)
+
+    def test_a_batch_that_would_pass_the_jobs_message_total_is_refused(self):
+        self.limits(messages_per_job=2)
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1"), piece("p2")]}, {"message": {"to": "p1", "text": "a"}},
+                       {"message": {"to": "builders", "text": "b"}})
+        self.assertEqual((self.sent(), self.store.pieces(self.job)), ([], []))
+        self.assertIn("the batch sends 3 messages and the job may send 2 more", self.thread()["reason"])
+
+    def test_a_message_refused_when_applied_skips_only_itself_and_tells_the_next_run(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]}, {"message": {"to": "p1", "text": "same"}},
+                       {"message": {"to": "p1", "text": "same"}}, {"say": "after the messages"})
+        self.assertEqual([m[4] for m in self.sent()], ["same"])  # the second is a repeat
+        self.assertEqual(self.says(), ["after the messages"])
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
+        self.assertTrue(self.woke("message-refused:p1: you sent this message to this address already"))
+        self.assertEqual(self.thread()["invalid_batches"], 1)  # counted as a refused batch would be
+        self.tick()
+        self.assertEqual(self.lead_state()["message_refusals"],
+                         [{"to": "p1", "text": "same", "error": "you sent this message to this address already"}])
+        self.lead_says({"say": "fine"})  # a clean batch clears the count
+        self.assertEqual(self.thread()["invalid_batches"], 0)
+
+    def test_the_same_refused_message_again_wakes_nobody_and_refusals_stop_at_the_batch_limit(self):
+        self.limits(invalid_batches=3)
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]}, {"message": {"to": "p1", "text": "same"}})
+        self.store.add_checkpoint(self.job, "owner-message")
+        self.tick()
+        self.lead_says({"message": {"to": "p1", "text": "same"}})
+        self.assertEqual(self.thread()["invalid_batches"], 1)
+        self.assertTrue(self.woke("message-refused:p1: you sent this message to this address already"))
+        self.tick()
+        self.lead_says({"message": {"to": "p1", "text": "same"}})  # the previous batch had it refused too
+        self.assertEqual(self.thread()["invalid_batches"], 2)
+        self.assertEqual(self.store.checkpoints(self.job), [])
+        self.assertIsNone(self.live("lead"))
+        self.eng.post_message(self.job, "status?")
+        self.tick()
+        self.assertEqual([r["to"] for r in self.lead_state()["message_refusals"]], ["p1"])
+        self.lead_says({"message": {"to": "p1", "text": "same"}})
+        job = self.thread()
+        self.assertEqual(job["state"], "needs-you")
+        self.assertIn("refused 3 times: message to p1 refused", job["reason"])
+
+    def test_actions_after_read_repos_are_named_in_the_next_run(self):
+        self.git.repo_exists.return_value = True
+        self.tick()
+        self.lead_says({"read_repos": ["o/lib"]}, {"add_pieces": [piece("p1")]}, {"say": "x"})
+        self.assertEqual(self.store.pieces(self.job), [])
+        self.tick()
+        self.assertTrue(self.woke("read-repos-ready"))
+        self.assertTrue(self.woke("read-repos-dropped: not applied after read_repos, send again if still wanted:"
+                                  " add_pieces, say"))
+
+    def test_teammates_messages_reach_the_lead_state_once_then_as_earlier(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        builder = self.live("builder", "p1")
+        sent = team_messages.send(self.store, self.cfg, self.job, builder["id"], "lead", "which API?")
+        self.assertEqual((sent["ok"], sent["woke"]), (True, False))  # not urgent: it waits for a run
+        self.assertIsNone(self.live("lead"))
+        self.eng.post_message(self.job, "status?")
+        self.tick()
+        lead_id = self.live("lead")["id"]
+        state = self.lead_state()
+        self.assertEqual([(m["from"], m["piece"], m["text"], m["urgent"], m["earlier"])
+                          for m in state["agent_messages"]], [("p1", "p1", "which API?", False, False)])
+        self.assertEqual(state["limits"]["agent_wakes_left"], self.cfg.limit("agent_wakes"))
+        self.assertIsNone(self.store.agent_messages(self.job)[0]["delivered_attempt"])  # not until its batch
+        self.lead_says({"message": {"to": "p1", "text": "the REST one"}})
+        row = self.store.agent_messages(self.job)[0]
+        self.assertEqual((row["delivered_attempt"], row["delivered_by"]), (lead_id, "lead-state"))
+        self.assertEqual(self.sent()[-1][:5], ("lead", lead_id, "builder", "p1", "the REST one"))
+        self.eng.post_message(self.job, "and now?")
+        self.tick()
+        self.assertEqual([(m["text"], m["earlier"]) for m in self.lead_state()["agent_messages"]],
+                         [("which API?", True)])
+
+    def test_a_lead_run_that_ends_without_a_batch_leaves_its_messages_new(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        builder = self.live("builder", "p1")
+        team_messages.send(self.store, self.cfg, self.job, builder["id"], "lead", "which API?", urgent=True)
+        for status in ("ERROR", "TIMED_OUT"):
+            with self.subTest(status=status):
+                self.tick()
+                self.assertEqual([(m["text"], m["earlier"]) for m in self.lead_state()["agent_messages"]],
+                                 [("which API?", False)])
+                self.finish("lead", status=status)
+                self.tick()
+                self.assertIsNone(self.store.agent_messages(self.job)[0]["delivered_attempt"])
+                self.store.add_checkpoint(self.job, "owner-message")
+
+    def test_a_rejected_batch_leaves_its_messages_new(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        builder = self.live("builder", "p1")
+        team_messages.send(self.store, self.cfg, self.job, builder["id"], "lead", "which API?", urgent=True)
+        self.tick()
+        self.lead_says({"message": {"to": "lead", "text": "hi"}})
+        self.assertIsNone(self.store.agent_messages(self.job)[0]["delivered_attempt"])
+        self.tick()
+        self.assertEqual([m["earlier"] for m in self.lead_state()["agent_messages"]], [False])
+
+    def test_an_urgent_teammate_message_wakes_the_lead_within_the_budget(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        builder = self.live("builder", "p1")
+        sent = team_messages.send(self.store, self.cfg, self.job, builder["id"], "lead", "blocked on auth",
+                                  urgent=True)
+        self.assertEqual((sent["woke"], sent["wakes_left"]), (True, self.cfg.limit("agent_wakes") - 1))
+        self.tick()
+        self.assertTrue(self.woke("agent-message:p1"))
+        state = self.lead_state()
+        self.assertEqual(state["limits"]["agent_wakes_left"], self.cfg.limit("agent_wakes") - 1)
+        self.assertEqual([(m["text"], m["urgent"]) for m in state["agent_messages"]], [("blocked on auth", True)])
 
 
 class MirrorTests(TeamCase):

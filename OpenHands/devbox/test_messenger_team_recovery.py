@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 from fleet import settings as fleet_settings
-from messenger import engine
+from messenger import engine, lead, team_messages
 from team_fixture import TeamCase, piece
 
 
@@ -35,6 +35,32 @@ class RecoveryTests(TeamCase):
         shutil.copytree(source, dest, dirs_exist_ok=True,
                         ignore=lambda root, names: {".fleet-repos"} if Path(root) == Path(source) else set())
         return MagicMock(workspace=Path(dest))
+
+    def test_a_quota_fallback_lead_gets_the_teams_messages_again_as_new(self):
+        self.tick()
+        self.finish("lead", files={".fleet-lead.json": {"actions": [{"add_pieces": [piece("p1")]}]}})
+        self.tick()
+        builder = self.live("builder", "p1")
+        team_messages.send(self.store, self.cfg, self.job, builder["id"], "lead", "which API?", urgent=True)
+        self.tick()
+        first = self.live("lead")
+        self.enable_auto_fallback()
+        self.store.add_events(self.job, [{"id": "lead-quota", "type": "error",
+                                          "error": "You've hit your usage limit"}], role="lead")
+        self.finish("lead", status="ERROR")
+        self.tick()
+        self.assertEqual(self.store.attempt(first["id"])["status"], "quota-switch")
+        self.restart()
+        with patch("fleet.recovery.import_candidate", side_effect=self.import_partial):
+            self.tick()
+        successor = self.live("lead")
+        self.assertNotEqual(successor["id"], first["id"])
+        state = json.loads((Path(successor["workspace"]) / lead.STATE_FILE).read_text())
+        self.assertEqual([(m["text"], m["earlier"]) for m in state["agent_messages"]], [("which API?", False)])
+        self.finish("lead", files={".fleet-lead.json": {"actions": [{"say": "use REST"}]}})
+        self.tick()
+        row = self.store.agent_messages(self.job)[0]
+        self.assertEqual((row["delivered_attempt"], row["delivered_by"]), (successor["id"], "lead-state"))
 
     def test_lead_quota_handoff_survives_restart_without_new_run(self):
         self.tick()
