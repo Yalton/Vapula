@@ -231,7 +231,17 @@ def _link_one(ref, bead_id, ids, blockers_by_ref, existing, names, refs_by_id):
     # this projection made looking hand-made.
     if cross - recorded:
         beads.set_metadata(bead_id, **{CROSS_REPO_KEY: ",".join(sorted(recorded | cross))})
-    for target in sorted(wanted):
+    # Each dep add is a Dolt write, and any write makes the scanner list the
+    # fleet again (vap-nbzp), so a link the bead's row already has is skipped.
+    # bd list leaves `dependencies` out for a bead with none, so a row without
+    # it, or a row for some other bead, skips nothing and every link is added.
+    # The row is this pass's listing, and nothing in the pass removes a link
+    # it still wants, so a skip never leaves a wanted link missing.
+    linked = set()
+    if known.get("id") == bead_id:
+        linked = {dep.get("depends_on_id") for dep in known.get("dependencies") or []
+                  if dep.get("type") == "blocks"}
+    for target in sorted(wanted - linked):
         beads.dep_add(bead_id, target)
     # A dependency deleted in Gitea must release the bd link, or the issue
     # stays held. Only links this projection could have made are dropped: any
