@@ -3,6 +3,7 @@
 import asyncio
 import os
 from pathlib import Path
+import re
 import time
 import unittest
 from unittest.mock import AsyncMock
@@ -15,7 +16,7 @@ from fleet.opencode_client import OpenCodeClient
 from fleet.opencode_docker import start_opencode_worker
 from fleet.opencode_event_size import MAX_EVENT_BYTES, event_size_bytes
 from fleet.opencode_config import REJECT_MESSAGE, local_model_config
-from fleet.opencode_harness import OpenCodeEventTranslator, OpenCodeHarness
+from fleet.opencode_harness import OpenCodeEventTranslator, OpenCodeHarness, PUSH_COVERAGE_OPENCODE_VERSION
 from fleet.opencode_identifier import OpenCodeIdentifier
 
 
@@ -87,6 +88,18 @@ class TranslatorTests(unittest.TestCase):
             "id": "msg_assistant", "role": "assistant", "parentID": "msg_user", "error": named}}})
         self.assertEqual(translator.error, "rate limited")
         self.assertEqual([a["error"] for _, a in activities if a["type"] == "error"], ["rate limited"])
+
+
+class PinnedOpenCodeTests(unittest.TestCase):
+    def test_push_coverage_rule_matches_the_worker_images_opencode(self):
+        """covers_pushes encodes how this OpenCode release's run loop answers queued users. A new
+        pin must re-check prompt.ts runLoop (and the real-worker push probes) before changing
+        PUSH_COVERAGE_OPENCODE_VERSION."""
+        dockerfile = (Path(__file__).parent / "worker-image" / "Dockerfile").read_text()
+        pins = re.findall(r"opencode-ai@([0-9][0-9.]*)", dockerfile)
+        self.assertEqual(len(pins), 1, f"expected one opencode-ai pin in worker-image/Dockerfile, found {pins}")
+        self.assertEqual(pins[0], PUSH_COVERAGE_OPENCODE_VERSION,
+                         "the worker image pins another OpenCode: re-verify OpenCodeEventTranslator.covers_pushes")
 
 
 class FakeClient:
@@ -448,6 +461,48 @@ class HarnessTimingTests(unittest.IsolatedAsyncioTestCase):
             "id": "assistant-2", "role": "assistant", "parentID": pushed_id}}})
         await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
         self.assertTrue((await asyncio.wait_for(running, 2)).success)
+
+    async def test_accepted_push_opencode_drops_settles_after_grace_as_unanswered(self):
+        self.harness.push_grace_seconds = 0.05
+        self.client.open_gate.set()
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        first_id = self.client.bodies[0]["messageID"]
+        for user_id in ("msg_answered", "msg_dropped"):
+            self.assertTrue(await self.harness.push_prompt(HarnessPrompt(user_id, user_id), user_id=user_id))
+            self.harness.finish_push(user_id, accepted=True)
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-1", "role": "assistant", "parentID": first_id}}})
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-2", "role": "assistant", "parentID": "msg_answered"}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        await self.client.queue.put({"type": "server.heartbeat", "properties": {}})  # not activity
+        outcome = await asyncio.wait_for(running, 2)
+        self.assertTrue(outcome.success)
+        self.assertEqual(self.harness.take_unanswered_pushes(), ["msg_dropped"])
+        self.assertEqual(self.harness.take_unanswered_pushes(), [])
+        self.assertNotIn("abort", self.client.calls)
+
+    async def test_activity_after_an_uncovered_idle_lifts_the_grace(self):
+        self.harness.push_grace_seconds = 0.05
+        self.client.open_gate.set()
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        first_id = self.client.bodies[0]["messageID"]
+        self.assertTrue(await self.harness.push_prompt(HarnessPrompt("m2", "urgent"), user_id="msg_urgent"))
+        self.harness.finish_push("msg_urgent", accepted=True)
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-1", "role": "assistant", "parentID": first_id}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        await self.client.queue.put({"type": "session.status", "properties": {
+            "sessionID": "ses_1", "status": {"type": "busy"}}})
+        await asyncio.sleep(0.15)
+        self.assertFalse(running.done(), "a busy session lost its pushed answer to the grace")
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-2", "role": "assistant", "parentID": "msg_urgent"}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        self.assertTrue((await asyncio.wait_for(running, 2)).success)
+        self.assertEqual(self.harness.take_unanswered_pushes(), [])
 
     async def test_accepted_push_preserves_session_error_before_answer(self):
         self.client.open_gate.set()

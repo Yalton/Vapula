@@ -30,6 +30,14 @@ from fleet.opencode_event_size import truncate_tool_call
 from fleet.opencode_identifier import OpenCodeIdentifier
 
 CONTEXT_OVERFLOW_ERROR = "ContextOverflowError"
+# covers_pushes reads which queued users one model request answers from the
+# run loop of this OpenCode release (packages/opencode/src/session/prompt.ts,
+# runLoop and filterCompactedEffect). test_opencode_harness checks it against
+# the worker image's pin, so a version bump fails until the rule is re-checked.
+PUSH_COVERAGE_OPENCODE_VERSION = "1.18.29"
+# After an idle that leaves an accepted push unanswered, how long the turn waits
+# for OpenCode to take it up before treating it as dropped.
+PUSH_GRACE_SECONDS = 60
 
 # A streaming text part is stored as whole-text snapshots, so each one costs a
 # row holding everything so far. One per part per second at most, and only
@@ -39,6 +47,17 @@ CONTEXT_OVERFLOW_ERROR = "ContextOverflowError"
 SNAPSHOT_INTERVAL_SECONDS = 1.0
 SNAPSHOT_GROWTH = 0.25
 TOOL_ERROR_CHARS = 4000  # a failed tool call's error text kept on its event
+
+
+def _session_activity(event: dict[str, Any]) -> bool:
+    """Whether *event* shows OpenCode working (a message or part, or a busy or retrying status),
+    as opposed to an idle, a heartbeat or the connection."""
+    kind = event.get("type")
+    if kind in ("message.updated", "message.part.updated", "message.part.delta"):
+        return True
+    props = event.get("properties")
+    status = props.get("status") if isinstance(props, dict) else None
+    return kind == "session.status" and isinstance(status, dict) and status.get("type") != "idle"
 
 
 def is_context_overflow(error: object) -> bool:
@@ -316,6 +335,13 @@ class OpenCodeEventTranslator:
                 return True
         return False
 
+    def unanswered_pushes(self, accepted: list[str]) -> list[str]:
+        """The tail of *accepted* (in submission order) no completed answer covered."""
+        for count in range(len(accepted), 0, -1):
+            if self.covers_pushes(accepted[:count]):
+                return list(accepted[count:])
+        return list(accepted)
+
     def _child_event(self, kind: object, props: dict[str, Any], child: str) -> list[tuple[str, dict[str, Any]]]:
         if kind == "message.updated":
             info = props.get("info")
@@ -445,7 +471,6 @@ class _TurnState:
     accepted_pushes: set[str] = field(default_factory=set)
     submitted_pushes: list[str] = field(default_factory=list)
     pushes_done: asyncio.Event = field(default_factory=asyncio.Event)
-    uncertain_push: bool = False
 
     def __post_init__(self) -> None:
         self.stops_done.set()
@@ -454,14 +479,18 @@ class _TurnState:
 
 class OpenCodeHarness:
     def __init__(self, client: OpenCodeClient, *, provider: str, model: str,
-                 max_duration_seconds: float = 3600, inactivity_timeout_seconds: float = 60) -> None:
-        if max_duration_seconds <= 0 or inactivity_timeout_seconds <= 0:
+                 max_duration_seconds: float = 3600, inactivity_timeout_seconds: float = 60,
+                 push_grace_seconds: float = PUSH_GRACE_SECONDS) -> None:
+        if max_duration_seconds <= 0 or inactivity_timeout_seconds <= 0 or push_grace_seconds <= 0:
             raise ValueError("OpenCode prompt budgets must be positive")
         self.client = client
         self.provider = provider
         self.model = model
         self.max_duration_seconds = max_duration_seconds
         self.inactivity_timeout_seconds = inactivity_timeout_seconds
+        self.push_grace_seconds = push_grace_seconds
+        # The accepted pushes the last finished turn never answered (take_unanswered_pushes).
+        self._unanswered_pushes: list[str] = []
         self.session_id: str | None = None
         self._submit_lock = asyncio.Lock()
         self._turn: _TurnState | None = None
@@ -534,18 +563,26 @@ class OpenCodeHarness:
                 return False
             raise
 
-    def finish_push(self, user_id: str, *, accepted: bool = False, uncertain: bool = False) -> None:
-        """Release a push's settlement gate after durable delivery is resolved."""
+    def finish_push(self, user_id: str, *, accepted: bool = False) -> None:
+        """Release a push's settlement gate after durable delivery is resolved.
+
+        Only an *accepted* push holds the turn open for its answer. One whose
+        delivery is uncertain is not an error: its message stays reserved, and
+        unread, until the attempt settles.
+        """
         turn = self._turn
         if turn is None or user_id not in turn.pending_pushes:
             return
         if accepted:
             turn.accepted_pushes.add(user_id)
-        if uncertain:
-            turn.uncertain_push = True
         turn.pending_pushes.remove(user_id)
         if not turn.pending_pushes:
             turn.pushes_done.set()
+
+    def take_unanswered_pushes(self) -> list[str]:
+        """The user IDs of accepted pushes the last turn settled without answering, once."""
+        unanswered, self._unanswered_pushes = self._unanswered_pushes, []
+        return unanswered
 
     async def run_prompt(self, prompt: HarnessPrompt, emit: EventSink) -> TurnOutcome:
         if not self.session_id:
@@ -563,6 +600,7 @@ class OpenCodeHarness:
             self._aborted = False
         turn = _TurnState(self.session_id)
         self._turn = turn
+        self._unanswered_pushes = []
         duration = min(prompt.max_duration_seconds or self.max_duration_seconds, self.max_duration_seconds)
         stream = self.client.events(inactivity_timeout=min(duration, self.inactivity_timeout_seconds))
         user_id = OpenCodeIdentifier.ascending("message")
@@ -585,7 +623,31 @@ class OpenCodeHarness:
                         return TurnOutcome(success=False, cancelled=True)
                     turn.may_have_submitted = True
                     await self.client.post_prompt(turn.session_id, body)
-                async for event in stream:
+                loop = asyncio.get_running_loop()
+                # Set by an idle that left an accepted push unanswered: OpenCode
+                # must take it up by then, or it dropped it.
+                grace_deadline: float | None = None
+                while True:
+                    try:
+                        if grace_deadline is None:
+                            event = await anext(stream)
+                        else:
+                            async with asyncio.timeout_at(grace_deadline):
+                                event = await anext(stream)
+                    except StopAsyncIteration:
+                        break
+                    except TimeoutError:
+                        # The grace ran out, or the stream went quiet during it.
+                        if grace_deadline is None:
+                            raise
+                        # A push submitted during the grace is resolved first, and
+                        # counts as unanswered too.
+                        await turn.pushes_done.wait()
+                        accepted = [user for user in turn.submitted_pushes if user in turn.accepted_pushes]
+                        self._unanswered_pushes = translator.unanswered_pushes(accepted)
+                        return TurnOutcome(success=True)
+                    if _session_activity(event):
+                        grace_deadline = None
                     if event.get("type") == "permission.asked":
                         await self._reject_permission(event)
                     activities, done = translator.feed(event, cancelled=turn.abort_requested)
@@ -602,14 +664,15 @@ class OpenCodeHarness:
                         await turn.pushes_done.wait()
                         if translator.error:
                             return TurnOutcome(success=False, error=translator.error)
-                        if turn.uncertain_push:
-                            return TurnOutcome(success=False, error="OpenCode push delivery is uncertain")
                         accepted = [user for user in turn.submitted_pushes if user in turn.accepted_pushes]
                         # The pinned OpenCode run loop feeds all un-compacted
                         # user messages to one model request, while parenting
                         # its assistant to the newest user. An answer to the
                         # last accepted push therefore covers earlier pushes.
                         if not translator.covers_pushes(accepted):
+                            # Its answer may still come; if OpenCode dropped
+                            # it, the grace settles the turn and reports it.
+                            grace_deadline = loop.time() + self.push_grace_seconds
                             continue
                         return TurnOutcome(success=True)
             if turn.may_have_submitted:

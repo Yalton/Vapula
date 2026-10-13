@@ -16,6 +16,9 @@ from fleet.opencode_harness import OpenCodeHarness
 from fleet.opencode_identifier import OpenCodeIdentifier
 from messenger.store import now
 
+PUSH_POST_TIMEOUT = 60  # an urgent push's own budget for OpenCode to accept its prompt
+PUSH_RETRY_SECONDS = 30  # after a refused or uncertain push, the session starts none for this long
+
 
 @dataclass(frozen=True)
 class RuntimeWorker:
@@ -36,8 +39,13 @@ class _Session:
     piece_id: str = ""
     role: str = ""
     messages: asyncio.Queue[tuple[str, str]] = field(default_factory=asyncio.Queue)
-    accepted_message_ids: set[int] = field(default_factory=set)
+    accepted_message_ids: set[int] = field(default_factory=set)  # owner steering (messages ids)
     delivery_uncertain: bool = False
+    # Urgent team pushes, by agent_messages id (a separate id space from steering's).
+    pushed_message_ids: set[int] = field(default_factory=set)
+    pushes: dict[int, asyncio.Task] = field(default_factory=dict)
+    push_messages: dict[str, int] = field(default_factory=dict)  # OpenCode user ID -> message id
+    push_retry_at: float = 0.0  # loop time before which no new push starts
     task: asyncio.Task | None = None
     accepting: bool = False
 
@@ -139,6 +147,7 @@ class OpenCodeRuntime:
                     outcome = await session.harness.run_prompt(HarnessPrompt(message_id, text), emit)
                 except Exception as exc:
                     outcome = TurnOutcome(success=False, error=f"OpenCode turn failed: {str(exc)[:300]}")
+                self._unsteer_unanswered(session)
                 if session.delivery_uncertain:
                     outcome = TurnOutcome(success=False, error="Steering delivery could not be confirmed")
                 terminal = TurnSettlement(message_id).terminal_event(outcome)
@@ -185,54 +194,88 @@ class OpenCodeRuntime:
     def steer(self, attempt, message_id: int, text: str) -> bool:
         return self._call(self._steer(attempt["container"], message_id, text), timeout=15)
 
-    def push_urgent(self, attempt, message_id: int, text: str) -> bool:
-        """Queue an urgent team message on a live OpenCode turn without interrupting it."""
-        return self._call(self._push_urgent(attempt["container"], attempt["id"], message_id, text), timeout=15)
+    def push_urgent(self, attempt, message_id: int, text: str, *, wait: float = 0) -> bool:
+        """Start queueing urgent team message *message_id* (agent_messages) on a live OpenCode
+        turn, as the user turn *text*, without interrupting it.
 
-    async def _push_urgent(self, name: str, attempt_id: int, message_id: int, text: str) -> bool:
+        The POST runs on the runtime's loop under its own PUSH_POST_TIMEOUT, never under this
+        call's, so a slow acceptance can neither be cancelled half-way nor hold up the caller.
+        Returns False when no push could start (no live turn, the message is not unread, or a
+        recent push failed); else True, or with *wait*, the outcome if the push resolves
+        within *wait* seconds: whether OpenCode accepted it.
+        """
+        return self._call(self._push_urgent(attempt["container"], attempt["id"], message_id, text, wait),
+                          timeout=wait + 10)
+
+    async def _push_urgent(self, name: str, attempt_id: int, message_id: int, text: str, wait: float) -> bool:
+        # No await before the push task exists: a cancelled call either starts it or does nothing.
         session = self._sessions.get(name)
         if session is None or session.attempt_id != attempt_id:
             return False
-        if message_id in session.accepted_message_ids:
+        if message_id in session.pushed_message_ids:
             return True
-        if not session.accepting:
-            return False
-        push_id = OpenCodeIdentifier.ascending("message")
-        if not self.store.reserve_agent_push(message_id, attempt_id, push_id):
+        task = session.pushes.get(message_id)
+        if task is None:
+            if not session.accepting or asyncio.get_running_loop().time() < session.push_retry_at:
+                return False
+            push_id = OpenCodeIdentifier.ascending("message")
+            if not self.store.reserve_agent_push(message_id, attempt_id, push_id):
+                return False
+            session.push_messages[push_id] = message_id
+            task = asyncio.create_task(self._deliver_push(session, message_id, push_id, text))
+            session.pushes[message_id] = task
+            task.add_done_callback(lambda _done: session.pushes.pop(message_id, None))
+        if wait <= 0:
+            return True
+        done, _ = await asyncio.wait({task}, timeout=wait)
+        if not done:
+            return True
+        return not task.cancelled() and task.result()
+
+    async def _deliver_push(self, session: _Session, message_id: int, push_id: str, text: str) -> bool:
+        """Submit one reserved push and record how it went; never fails the turn.
+
+        An uncertain submission (slow, failed, or its outcome not recorded) keeps the message
+        reserved: OpenCode may have taken it, so neither read_inbox nor another push repeats
+        it while this attempt runs. Settling the attempt releases it to the inbox
+        (Store._release_pushes) for the address's next attempt.
+        """
+        loop = asyncio.get_running_loop()
+        harness = session.harness
+        try:
+            async with asyncio.timeout(PUSH_POST_TIMEOUT):
+                accepted = await harness.push_prompt(HarnessPrompt(f"messenger-{message_id}", text),
+                                                     user_id=push_id)
+        except asyncio.CancelledError:
+            harness.finish_push(push_id)
+            raise
+        except Exception:  # noqa: BLE001 - uncertain, not an error: see above
+            session.push_retry_at = loop.time() + PUSH_RETRY_SECONDS
+            harness.finish_push(push_id)
             return False
         try:
-            accepted = await session.harness.push_prompt(
-                HarnessPrompt(f"messenger-{message_id}", text), user_id=push_id)
-        except BaseException:
-            # The caller can cancel this coroutine after its synchronous timeout.
-            # OpenCode may already have accepted the HTTP request. Preserve the
-            # durable reservation so neither a retry nor read_inbox duplicates it.
-            session.delivery_uncertain = True
-            session.accepting = False
-            session.harness.finish_push(push_id, uncertain=True)
-            raise
+            recorded = self.store.finish_agent_push(message_id, session.attempt_id, push_id, accepted=accepted)
+        except Exception:  # noqa: BLE001 - the reservation stays; see above
+            recorded = False
+        if accepted and recorded:
+            session.pushed_message_ids.add(message_id)
         if not accepted:
+            session.push_retry_at = loop.time() + PUSH_RETRY_SECONDS
+        # OpenCode has an accepted push either way, so the turn waits for its answer.
+        harness.finish_push(push_id, accepted=accepted)
+        return accepted
+
+    def _unsteer_unanswered(self, session: _Session) -> None:
+        """Accepted pushes the turn settled without answering are unread again."""
+        for push_id in session.harness.take_unanswered_pushes():
+            message_id = session.push_messages.get(push_id)
+            if message_id is None:
+                continue
+            session.pushed_message_ids.discard(message_id)
             try:
-                if not self.store.finish_agent_push(message_id, attempt_id, push_id, accepted=False):
-                    raise RuntimeError("urgent push reservation vanished before refusal")
-            except BaseException:
-                session.delivery_uncertain = True
-                session.accepting = False
-                session.harness.finish_push(push_id, uncertain=True)
-                raise
-            session.harness.finish_push(push_id)
-            return False
-        try:
-            if not self.store.finish_agent_push(message_id, attempt_id, push_id, accepted=True):
-                raise RuntimeError("urgent push reservation vanished after acceptance")
-        except BaseException:
-            session.delivery_uncertain = True
-            session.accepting = False
-            session.harness.finish_push(push_id, uncertain=True)
-            raise
-        session.accepted_message_ids.add(message_id)
-        session.harness.finish_push(push_id, accepted=True)
-        return True
+                self.store.unsteer_agent_message(message_id, session.attempt_id)
+            except Exception:  # noqa: BLE001 - it stays marked steered; the turn's outcome stands
+                pass
 
     async def _steer(self, name: str, message_id: int, text: str) -> bool:
         session = self._sessions.get(name)
@@ -278,6 +321,8 @@ class OpenCodeRuntime:
                     pass
             await worker.stop()  # Must prove the checkout can no longer change.
         finally:
+            for push in list(session.pushes.values()) if session else ():
+                push.cancel()  # its reservation goes back to the inbox when the attempt finishes
             if session and session.task and not session.task.done():
                 session.task.cancel()
                 try:

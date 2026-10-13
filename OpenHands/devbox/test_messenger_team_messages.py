@@ -312,35 +312,63 @@ class SendTests(unittest.TestCase):
         self.assertTrue(self.tool_send(self.p1, "lead", "still mine")["ok"])
 
 
+def _message(message_id, from_role, text, *, urgent=True, to_piece="p1", push_attempt=None):
+    return {"id": message_id, "to_role": "builder", "to_piece": to_piece, "delivered_attempt": None,
+            "push_attempt": push_attempt, "from_role": from_role, "urgent": urgent, "text": text}
+
+
 class UrgentPushTests(unittest.TestCase):
+    def runner(self, messages, attempts, runtime):
+        store = SimpleNamespace(live_attempts=mock.Mock(return_value=attempts),
+                                agent_messages=mock.Mock(return_value=messages))
+        engine = SimpleNamespace(store=store, opencode_runtime=runtime, _clean=lambda exc, limit: str(exc)[:limit])
+        runner = TeamRunner(engine)
+        runner._log_once = mock.Mock()
+        return runner, store
+
     def test_only_urgent_lead_or_owner_messages_to_live_opencode_builders_are_pushed(self):
         live = {"id": 8, "thread_id": "t", "role": "builder", "piece_id": "p1", "runtime": "opencode"}
-        messages = [
-            {"id": 1, "to_role": "builder", "to_piece": "p1", "delivered_attempt": None,
-             "from_role": "lead", "urgent": True, "text": "lead urgent"},
-            {"id": 2, "to_role": "builder", "to_piece": "p1", "delivered_attempt": None,
-             "from_role": "owner", "urgent": True, "text": "owner urgent"},
-            {"id": 3, "to_role": "builder", "to_piece": "p1", "delivered_attempt": None,
-             "from_role": "builder", "urgent": True, "text": "peer urgent"},
-            {"id": 4, "to_role": "builder", "to_piece": "p1", "delivered_attempt": None,
-             "from_role": "owner", "urgent": False, "text": "owner normal"},
-        ]
+        other = {"id": 9, "thread_id": "t", "role": "builder", "piece_id": "p2", "runtime": "opencode"}
+        messages = [_message(1, "lead", "lead urgent"), _message(2, "owner", 'owner "urgent"\nnow'),
+                    _message(3, "builder", "peer urgent"), _message(4, "owner", "owner normal", urgent=False),
+                    _message(5, "lead", "already reserved", push_attempt=8)]
         runtime = SimpleNamespace(push_urgent=mock.Mock(return_value=False))
-        store = SimpleNamespace(live_attempts=mock.Mock(return_value=[live]),
-                                agent_messages=mock.Mock(return_value=messages))
-        runner = TeamRunner(SimpleNamespace(store=store, opencode_runtime=runtime))
+        runner, store = self.runner(messages, [live, other], runtime)
         runner._push_urgent_messages({"id": "t"})
-        self.assertEqual(runtime.push_urgent.call_args_list,
-                         [mock.call(live, 1, "lead urgent"), mock.call(live, 2, "owner urgent")])
+        self.assertEqual(runtime.push_urgent.call_args_list, [
+            mock.call(live, 1, 'Team message 1 (urgent). A message from your team lead: "lead urgent"\n'
+                               "It is already marked read. Take it into account and carry on with your task."),
+            mock.call(live, 2, 'Team message 2 (urgent). A message from the owner: "owner \\"urgent\\"\\nnow"\n'
+                               "It is already marked read. Take it into account and carry on with your task.")])
+        store.agent_messages.assert_called_once_with("t")  # once per job, not once per attempt
+
+    def test_no_pending_urgent_message_reads_no_attempts(self):
+        runtime = SimpleNamespace(push_urgent=mock.Mock())
+        runner, store = self.runner([_message(1, "lead", "normal", urgent=False)], [], runtime)
+        runner._push_urgent_messages({"id": "t"})
+        store.live_attempts.assert_not_called()
+        runtime.push_urgent.assert_not_called()
+
+    def test_a_failed_push_backs_off_the_job(self):
+        live = {"id": 8, "thread_id": "t", "role": "builder", "piece_id": "p1", "runtime": "opencode"}
+        runtime = SimpleNamespace(push_urgent=mock.Mock(side_effect=TimeoutError("loop busy")))
+        runner, store = self.runner([_message(1, "lead", "a"), _message(2, "lead", "b")], [live], runtime)
+        with mock.patch("messenger.team_engine.time.monotonic", return_value=100.0):
+            runner._push_urgent_messages({"id": "t"})
+            runner._push_urgent_messages({"id": "t"})
+        self.assertEqual(runtime.push_urgent.call_count, 1)  # the rest wait for the backoff
+        self.assertEqual(store.agent_messages.call_count, 1)
+        runner._log_once.assert_called_once()
+        with mock.patch("messenger.team_engine.time.monotonic", return_value=131.0):
+            runner._push_urgent_messages({"id": "t"})
+        self.assertEqual(runtime.push_urgent.call_count, 2)
 
     def test_claude_attempts_stay_pull_only(self):
         live = {"id": 8, "thread_id": "t", "role": "builder", "piece_id": "p1", "runtime": "openhands"}
         runtime = SimpleNamespace(push_urgent=mock.Mock())
-        store = SimpleNamespace(live_attempts=mock.Mock(return_value=[live]), agent_messages=mock.Mock())
-        runner = TeamRunner(SimpleNamespace(store=store, opencode_runtime=runtime))
+        runner, _ = self.runner([_message(1, "lead", "urgent")], [live], runtime)
         runner._push_urgent_messages({"id": "t"})
         runtime.push_urgent.assert_not_called()
-        store.agent_messages.assert_not_called()
 
 
 if __name__ == "__main__":

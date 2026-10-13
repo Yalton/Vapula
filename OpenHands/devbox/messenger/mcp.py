@@ -302,6 +302,16 @@ class Server(Transport):
             raise ToolError(f"{error or 'refused'} (HTTP {status}{retry})")
         return status, body
 
+    def _create(self, client, payload):
+        """POST /api/v1/jobs for *client*: (status, job). Its router answers a BadInput with 400;
+        here it is the tool's error, as that 400 would be."""
+        from messenger.server import BadInput  # server imports this module
+        try:
+            response = self.app._job_create(client, payload)
+        except BadInput as exc:
+            raise ToolError(f"{exc.message} ({exc.field}; HTTP 400)") from None
+        return self._route(response, ok=(200, 201))
+
     def _job_id(self, arguments):
         return self._text(arguments, "job_id", required=True)
 
@@ -327,7 +337,7 @@ class Server(Transport):
             for key in ("repos", "team", "epic_mode", "standing_team_id", "client_ref", "callback_url"):
                 if key in arguments:
                     payload[key] = arguments[key]
-            status, job = self._route(self.app._job_create(client, payload), ok=(200, 201))
+            status, job = self._create(client, payload)
             return {"created": status == 201, "job": job}
         contact, tier = self._text(arguments, "contact"), self._text(arguments, "tier")
         if (contact is None) == (tier is None):
@@ -346,7 +356,7 @@ class Server(Transport):
         for key in ("repo", "new_repo", "client_ref", "callback_url"):
             if key in arguments:
                 payload[key] = arguments[key]
-        status, job = self._route(self.app._job_create(client, payload), ok=(200, 201))
+        status, job = self._create(client, payload)
         return {"created": status == 201, "job": job}
 
     def _job_status(self, client, arguments):

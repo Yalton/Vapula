@@ -193,6 +193,15 @@ def _message_line(message, earlier):
     return f"- {when}from {_sender(message['from'])} (message {message['id']}{urgent}): {_quoted(message['text'])}\n"
 
 
+def pushed_message(message):
+    """The user turn an urgent team message (an agent_messages row from the lead or the owner)
+    becomes when it is pushed into a running OpenCode worker (delivery case 3): labelled as a
+    team message, with its text quoted like the inbox's, so it reads as a teammate's note."""
+    return (f"Team message {message['id']} (urgent). A message from {_sender(message['from_role'])}: "
+            f"{_quoted(message['text'])}\n"
+            "It is already marked read. Take it into account and carry on with your task.")
+
+
 def fit_inbox(inbox):
     """Store.inbox's result cut to what a prompt shows: the unread messages, oldest first, within
     UNREAD_BYTES of escaped lines (always the first; *more* is set when any are left for read_inbox),

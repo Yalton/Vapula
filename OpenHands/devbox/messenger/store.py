@@ -632,6 +632,11 @@ class Store:
                 row = dict(db.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone())
                 row["prs"] = self._pulls(db, thread_id)
                 row["branch"] = self._job_branch(db, thread_id)
+                if before["kind"] == "team":
+                    # What jobs.view needs for the callback's "branches", as of this change.
+                    row["pieces"] = [{"id": p["id"], "branch": p["branch"], "pr_url": p["pr_url"],
+                                      "state": p["state"]}
+                                     for p in self._pieces_of(db, [thread_id]).get(thread_id, [])]
                 at = time.time()
                 db.execute("INSERT INTO callbacks (event_id, thread_id, client, url, event, snapshot,"
                            " next_at, first_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1060,11 +1065,26 @@ class Store:
         return found
 
     def pieces(self, thread_id):
-        rows = self._rows("SELECT * FROM pieces WHERE thread_id = ? ORDER BY created_seq", (thread_id,))
-        for row in rows:
+        return self.pieces_of([thread_id]).get(thread_id, [])
+
+    def pieces_of(self, thread_ids):
+        """{thread id: its pieces, as pieces() gives them} for *thread_ids*, in one query."""
+        if not thread_ids:
+            return {}
+        with closing(self._connect()) as db:
+            return self._pieces_of(db, thread_ids)
+
+    @staticmethod
+    def _pieces_of(db, thread_ids):
+        marks = ",".join("?" for _ in thread_ids)
+        found = {}
+        for row in db.execute(f"SELECT * FROM pieces WHERE thread_id IN ({marks}) ORDER BY thread_id, created_seq",
+                              tuple(thread_ids)):
+            row = dict(row)
             row["id"] = row.pop("piece_id")
             row["depends_on"] = json.loads(row.pop("depends_on_json"))
-        return rows
+            found.setdefault(row["thread_id"], []).append(row)
+        return found
 
     def piece_counts(self, thread_ids):
         """{thread id: (pieces, merged pieces)} for *thread_ids*, in one query."""
@@ -1222,10 +1242,29 @@ class Store:
         sets = ", ".join(f"{k} = ?" for k in fields)
         with closing(self._connect()) as db, db:
             db.execute(f"UPDATE attempts SET {sets} WHERE id = ?", (*fields.values(), attempt_id))
+            if fields.get("finished_at") or fields.get("status") in SESSION_ENDED:
+                self._release_pushes(db, attempt_id)
             if "stage" in fields:  # a version bump tells streaming clients how far publishing got
                 v = self._bump(db)
                 db.execute("UPDATE threads SET version = ? WHERE id = (SELECT thread_id FROM attempts"
                            " WHERE id = ?)", (v, attempt_id))
+
+    @staticmethod
+    def _release_pushes(db, attempt_id):
+        """An ended attempt's push reservations that never resolved (an uncertain, cancelled or
+        crash-interrupted submission) go back to the inbox, for the address's next attempt."""
+        db.execute("UPDATE agent_messages SET push_attempt = NULL, push_id = NULL"
+                   " WHERE push_attempt = ? AND delivered_attempt IS NULL", (attempt_id,))
+
+    def release_ended_pushes(self):
+        """Release every push reservation still held by an attempt that finished or whose
+        session ended (one ended before releasing on settlement existed). Returns how many."""
+        marks = ",".join("?" * len(SESSION_ENDED))
+        with closing(self._connect()) as db, db:
+            return db.execute(f"UPDATE agent_messages SET push_attempt = NULL, push_id = NULL"
+                              f" WHERE delivered_attempt IS NULL AND push_attempt IN (SELECT id FROM attempts"
+                              f" WHERE finished_at IS NOT NULL OR status IN ({marks}))",
+                              sorted(SESSION_ENDED)).rowcount
 
     def revoke_finished_team_tokens(self):
         """Clear any team token still held by an attempt that finished or whose session ended
@@ -1637,9 +1676,9 @@ class Store:
         """Exclusively claim an unread message for one live worker's network submission."""
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            attempt = db.execute("SELECT thread_id, role, piece_id FROM attempts WHERE id = ?"
+            attempt = db.execute("SELECT thread_id, role, piece_id, status FROM attempts WHERE id = ?"
                                  " AND finished_at IS NULL", (attempt_id,)).fetchone()
-            if attempt is None:
+            if attempt is None or attempt["status"] in SESSION_ENDED:
                 return False
             return db.execute("UPDATE agent_messages SET push_attempt = ?, push_id = ? WHERE id = ?"
                               " AND thread_id = ? AND to_role = ? AND to_piece = ?"
@@ -1658,6 +1697,14 @@ class Store:
             return db.execute(f"UPDATE agent_messages SET {fields} WHERE id = ?"
                               " AND push_attempt = ? AND push_id = ? AND delivered_attempt IS NULL",
                               (*values, message_id, attempt_id, push_id)).rowcount == 1
+
+    def unsteer_agent_message(self, message_id, attempt_id):
+        """Undo finish_agent_push(accepted=True) for a push OpenCode took but never answered:
+        the message is unread again. Returns whether it was."""
+        with closing(self._connect()) as db, db:
+            return db.execute("UPDATE agent_messages SET delivered_attempt = NULL, delivered_at = NULL,"
+                              " delivered_by = NULL WHERE id = ? AND delivered_attempt = ?"
+                              " AND delivered_by = 'steered'", (message_id, attempt_id)).rowcount == 1
 
     def release_agent_messages(self, attempt_id, how):
         """Undo mark_agent_delivered(*how*) for a finished attempt that never had them: its messages
@@ -1808,6 +1855,7 @@ class Store:
                        (thread_id, event["id"], event.get("timestamp"), json.dumps(event), bead_seq, series,
                         piece_id, role))
             db.execute("UPDATE attempts SET status = ?, team_token_hash = '' WHERE id = ?", (status, attempt_id))
+            self._release_pushes(db, attempt_id)
             v = self._bump(db)
             db.execute("UPDATE threads SET version = ? WHERE id = ?", (v, thread_id))
         return True
