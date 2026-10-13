@@ -40,6 +40,8 @@ export type Piece = {
   state_changed_at?: string;
   /** The agent its latest builder attempt ran as; "" before one recorded it. */
   builder_agent?: string;
+  /** The agent its latest review attempt ran as (a same-model swap runs as another agent); "" before one. */
+  reviewer_agent?: string;
 };
 export type Review = {
   piece_id: string; kind: "piece" | "final" | "epic"; round: number; agent: string; model: string; verdict: string; notes: string[];

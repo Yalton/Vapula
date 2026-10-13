@@ -82,7 +82,7 @@ export function eventActor(role: EventRole, pieceId: string, team: Team | undefi
   const title = piece?.title ?? pieceId;
   if (role === "lead") return { label: "Lead", agent: team.lead };
   if (role === "builder") return { label: `Builder · ${title}`, agent: piece?.builder ?? "" };
-  if (role === "piece-review") return { label: `Reviewer · ${title}`, agent: pieceReviewer(pieceId, team, reviews) };
+  if (role === "piece-review") return { label: `Reviewer · ${title}`, agent: pieceReviewer(pieceId, team, reviews, pieces) };
   if (role === "final-review") return { label: "Final review", agent: team.final_reviewer };
   return null;
 }
@@ -95,9 +95,11 @@ export function pieceBuilder(piece: Piece): string {
 /** Pieces whose agents can still get a message (the server refuses merged and cancelled ones). */
 export const pieceOpen = (p: Piece) => p.state !== "merged" && p.state !== "cancelled";
 
-/** A piece's reviewer: the one its last review recorded outlives a later team change. */
-export function pieceReviewer(pieceId: string, team: Team, reviews: Review[]): string {
-  return reviews.filter((r) => r.kind === "piece" && r.piece_id === pieceId).at(-1)?.agent || team.piece_reviewer;
+/** A piece's reviewer: the agent its latest review attempt ran as, else the one its last review recorded,
+ * else the team's choice. A same-model swap reviews as another agent, so the team's choice can be wrong. */
+export function pieceReviewer(pieceId: string, team: Team, reviews: Review[], pieces: Piece[] = []): string {
+  return pieces.find((p) => p.id === pieceId)?.reviewer_agent
+    || reviews.filter((r) => r.kind === "piece" && r.piece_id === pieceId).at(-1)?.agent || team.piece_reviewer;
 }
 
 /** A message between a team job's agents, or from the owner to one (Store._insert_agent_message); from and to are addresses. */
@@ -118,7 +120,7 @@ export function addressLabel(address: string, team: Team | undefined, pieces: Pi
   if (address === "builders") return "All builders";
   if (address === "final-reviewer") return team ? `${name(team.final_reviewer)} · final reviewer` : "Final reviewer";
   const id = addressPiece(address);
-  if (address.startsWith("reviewer:")) return team ? `${name(pieceReviewer(id, team, reviews))} · ${id} reviewer` : `${id} reviewer`;
+  if (address.startsWith("reviewer:")) return team ? `${name(pieceReviewer(id, team, reviews, pieces))} · ${id} reviewer` : `${id} reviewer`;
   const piece = pieces.find((p) => p.id === id);
   return piece ? `${name(pieceBuilder(piece))} · ${id}` : id;
 }

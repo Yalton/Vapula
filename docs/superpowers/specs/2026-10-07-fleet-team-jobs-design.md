@@ -80,11 +80,11 @@ Single-agent chats and Gitea-issue tickets are unchanged.
   move a stuck piece to a stronger one. There is no automatic escalation beyond
   the team.
 - **Reviewer substitution.** If a piece's builder runs the same model as the
-  piece reviewer, that piece is reviewed by another model through
-  `messenger.json` `"review_models"` (builder model to reviewer model, for
-  example `{"qwen3.6-35b-a3b": "gpt-oss-120b", "gpt-oss-120b":
-  "qwen3.6-35b-a3b"}`), on the Local endpoint. The thread notes the
-  substitution. Another model is preferred, not required: with none
+  piece reviewer, that piece is reviewed by another fleet agent: an
+  unarchived local agent that takes direct tasks and runs a model no builder
+  of the piece used. The review runs as that agent, and the piece's note
+  names it. (The `messenger.json` `"review_models"` map this first used was
+  removed on 2026-10-13: every model the fleet runs must be a visible agent.) Another model is preferred, not required: with none
   available, the builder's model reviews the piece and the thread says it was
   a same-model review. The final reviewer is not substituted: it reviews the
   whole job, not one builder's work.

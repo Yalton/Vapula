@@ -10,6 +10,9 @@
 
 **Spec:** `docs/superpowers/specs/2026-10-07-fleet-team-jobs-design.md`
 
+> **Superseded (2026-10-13):** `Config.review_models` and `team.reviewer_engine` below were removed (bead vap-snw2).
+> A same-model piece review now swaps to another fleet agent, never to a bare model id; see the spec's Reviewer substitution.
+
 All paths below are relative to `OpenHands/devhost/` unless they start with `docs/`.
 
 ## Global Constraints

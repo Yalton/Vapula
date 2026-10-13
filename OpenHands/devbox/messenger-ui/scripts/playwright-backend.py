@@ -227,6 +227,11 @@ store.add_pieces(arcade, [
 store.update_piece(arcade, "a1", state="reviewing")
 store.update_piece(arcade, "a2", state="merged", pr_number=12, pr_url="https://g/o/r/pulls/12")
 store.add_review(arcade, "a1", "piece", 1, "codex", "", "changes", ["fix the font"])
+# Its second review runs as Clio: a same-model swap reviews as another agent than the team's piece reviewer.
+store.update_attempt(store.new_attempt(arcade, "team/a1", str(root / "ws" / "a1-review2"), "claude", piece_id="a1",
+                                       role="piece-review", agent="claude"), status="done",
+                     finished_at="2026-10-07T10:00:00+00:00")
+store.update_piece(arcade, "a1", note="reviewed by Clio (@clio) instead of Forge: same model as the builder")
 store.add_review(arcade, "", "final", 1, "frontier", "", "gaps", ["no cabinet yet"])
 # Fixed times the spec's fake clock reads "reviewing · 4m" against.
 with store._connect() as db:

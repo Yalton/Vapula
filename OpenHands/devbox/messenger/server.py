@@ -734,13 +734,16 @@ class App:
         if row.get("kind") == "team":
             epics = self.store.epics(row["id"])
             builder_agents = self.store.builder_agents(row["id"])
+            # The agent that actually reviews (a same-model swap runs as another agent), not the team's choice.
+            reviewer_agents = self.store.builder_agents(row["id"], role="piece-review")
             data.update(team=Store.team(row), repos=Store.repos(row), lead_runs=row["lead_runs"],
                         final_rounds=row["final_rounds"],
                         epics=[dict(epic, approved=self.store.review_approved(row["id"], epic))
                                for epic in epics],
                         final_approved=self.store.review_approved(row["id"]) if row["epic_mode"] else None,
                         team_context=json.loads(row["context_json"] or "[]"),
-                        pieces=[{**{key: p[key] for key in PIECE_KEYS}, "builder_agent": builder_agents.get(p["id"], "")}
+                        pieces=[{**{key: p[key] for key in PIECE_KEYS}, "builder_agent": builder_agents.get(p["id"], ""),
+                                 "reviewer_agent": reviewer_agents.get(p["id"], "")}
                                 for p in self.store.pieces(row["id"])],
                         reviews=[{key: r[key] for key in REVIEW_KEYS} for r in self.store.reviews(row["id"])])
         return data

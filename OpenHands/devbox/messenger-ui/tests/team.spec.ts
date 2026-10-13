@@ -434,8 +434,9 @@ test("each piece shows who is on it, how long it has been in its state, and its 
   await openJob(page, /Build the arcade/);
   const name = await agentNames(page);
   const scoreboard = page.getByRole("button", { name: "Scoreboard, reviewing" });
-  // The reviewer the piece's last review recorded, not the team's piece reviewer.
-  await expect(scoreboard).toContainText(name.codex);
+  // The agent its review attempt runs as (a same-model swap), not the last review's or the team's piece reviewer.
+  await expect(scoreboard).toContainText(name.claude);
+  await expect(scoreboard).not.toContainText(name.codex);
   await expect(scoreboard).toContainText("reviewing · 4m");
   await expect(page.getByRole("link", { name: "PR #12", exact: true })).toHaveAttribute("href", "https://g/o/r/pulls/12");
   await page.clock.fastForward("02:00");

@@ -296,8 +296,10 @@ class TeamApiTests(ServerCase):
         self.assertEqual(detail["pieces"][0], {
             "id": "p1", "repo": "o/r", "title": "Piece p1", "description": "build p1", "acceptance": "p1 works",
             "builder": "local", "depends_on": [], "state": "review", "note": "", "branch": "team/p1",
-            "pr_number": 4, "pr_url": "u", "review_rounds": 0, "rebases": 0, "epic_id": "", "builder_agent": "codex"})
-        self.assertEqual((detail["pieces"][1]["depends_on"], detail["pieces"][1]["builder_agent"]), (["p1"], ""))
+            "pr_number": 4, "pr_url": "u", "review_rounds": 0, "rebases": 0, "epic_id": "", "builder_agent": "codex",
+            "reviewer_agent": "claude"})
+        self.assertEqual((detail["pieces"][1]["depends_on"], detail["pieces"][1]["builder_agent"],
+                          detail["pieces"][1]["reviewer_agent"]), (["p1"], "", ""))
         self.assertEqual(detail["reviews"], [{"piece_id": "p1", "kind": "piece", "round": 1, "agent": "claude",
                                               "model": "opus", "verdict": "changes", "notes": ["fix it"]}])
 

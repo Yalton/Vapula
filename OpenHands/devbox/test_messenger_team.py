@@ -73,25 +73,6 @@ class OrderTests(unittest.TestCase):
         self.assertEqual([b["agent"] for b in order], ["local"])
 
 
-class ReviewerTests(unittest.TestCase):
-    PAIRS = (("qwen", "gpt-oss"), ("gpt-oss", "qwen"))
-
-    def test_different_models_keep_the_chosen_reviewer(self):
-        self.assertIsNone(team.reviewer_engine("qwen", "gpt-oss", self.PAIRS, "http://l/v1"))
-
-    def test_same_model_swaps_to_the_paired_model_on_the_local_endpoint(self):
-        swapped = team.reviewer_engine("qwen", "qwen", self.PAIRS, "http://l/v1")
-        self.assertEqual((swapped.runtime, swapped.provider, swapped.model, swapped.endpoint),
-                         ("opencode", "local", "gpt-oss", "http://l/v1"))
-
-    def test_unpaired_model_takes_the_first_different_model_in_the_map(self):
-        swapped = team.reviewer_engine("mistral", "mistral", self.PAIRS, "http://l/v1")
-        self.assertEqual(swapped.model, "qwen")
-
-    def test_no_alternative_means_no_swap(self):
-        self.assertIsNone(team.reviewer_engine("qwen", "qwen", (), "http://l/v1"))
-
-
 class TeamTokenTests(TeamCase):
     """Each team worker gets its own /team-mcp token; only its hash is kept, and ending the attempt clears it."""
 

@@ -120,14 +120,14 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(config.ConfigError):
             self.load_with({"team": {"budget": 300_000, "worker_budget": 400_000}})
 
-    def test_bad_team_limits_and_review_models_are_refused(self):
+    def test_bad_team_limits_are_refused(self):
         for raw in ({"team": {"pieces": 0}}, {"team": {"surprise": 1}}, {"team": []},
                     {"team": {"worker_budget": 0}}, {"team": {"final_review_budget": True}},
-                    {"team": {"piece_review_timeout_seconds": 0}},
-                    {"review_models": {"a": 3}}, {"review_models": ["a"]}):
+                    {"team": {"piece_review_timeout_seconds": 0}}):
             with self.subTest(raw=raw), self.assertRaises(config.ConfigError):
                 self.load_with(raw)
 
-    def test_review_models_keep_their_order(self):
-        cfg = self.load_with({"review_models": {"qwen": "gpt-oss", "gpt-oss": "qwen"}})
-        self.assertEqual(cfg.review_models, (("qwen", "gpt-oss"), ("gpt-oss", "qwen")))
+    def test_a_leftover_review_models_map_runs_no_model(self):
+        # Every model the fleet runs is an agent: the old reviewer model map is read by nothing.
+        cfg = self.load_with({"review_models": {"qwen": "gpt-oss"}})
+        self.assertFalse(hasattr(cfg, "review_models"))

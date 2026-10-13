@@ -903,11 +903,11 @@ class Store:
                             start + offset, now()))
             self._bump_thread(db, thread_id)
 
-    def builder_agents(self, thread_id):
-        """{piece_id: agent} from each piece's latest builder attempt that recorded one."""
+    def builder_agents(self, thread_id, role="builder"):
+        """{piece_id: agent} from each piece's latest *role* attempt that recorded one."""
         return {row["piece_id"]: row["agent"] for row in self._rows(
-            "SELECT piece_id, agent FROM attempts WHERE thread_id = ? AND role = 'builder' AND agent != ''"
-            " ORDER BY id", (thread_id,))}
+            "SELECT piece_id, agent FROM attempts WHERE thread_id = ? AND role = ? AND agent != ''"
+            " ORDER BY id", (thread_id, role))}
 
     def pieces(self, thread_id):
         rows = self._rows("SELECT * FROM pieces WHERE thread_id = ? ORDER BY created_seq", (thread_id,))

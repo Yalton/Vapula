@@ -26,6 +26,13 @@ test("a piece review names the agent that wrote the piece's latest review", () =
   expect(eventActor("piece-review", "p2", team, pieces, reviews)).toEqual({ label: "Reviewer · p2", agent: "rev" });
 });
 
+test("a piece review names the agent its review attempt ran as, over the team's and the last review's", () => {
+  const swapped = [{ id: "p1", title: "Lobby", builder: "b1", reviewer_agent: "swap" }] as Piece[];
+  const reviews = [{ piece_id: "p1", kind: "piece", round: 1, agent: "old-rev", model: "m", verdict: "changes", notes: [] }] as Review[];
+  expect(eventActor("piece-review", "p1", team, swapped, reviews)).toEqual({ label: "Reviewer · Lobby", agent: "swap" });
+  expect(addressLabel("reviewer:p1", team, swapped, reviews, (id) => id.toUpperCase())).toBe("SWAP · p1 reviewer");
+});
+
 test("events outside a team job have no actor", () => {
   expect(eventActor("", "", team, pieces)).toBeNull();
   expect(eventActor("lead", "", undefined)).toBeNull();

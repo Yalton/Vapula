@@ -28,7 +28,7 @@ export function finalState(jobState: string, reviews: Review[]): FinalState {
 
 /** Who a piece's box names: its reviewer while in review, else its builder. */
 function onPiece(p: Piece, team: Team, reviews: Review[]): { agent: string; role: "builder" | "reviewer" } {
-  if (p.state === "reviewing") return { role: "reviewer", agent: pieceReviewer(p.id, team, reviews) };
+  if (p.state === "reviewing") return { role: "reviewer", agent: pieceReviewer(p.id, team, reviews, [p]) };
   return { role: "builder", agent: pieceBuilder(p) };
 }
 
