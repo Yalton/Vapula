@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import shutil
 import unittest
 from datetime import datetime
@@ -32,6 +33,28 @@ class FinalTests(TeamCase):
         bases = json.loads(self.thread()["bases_json"])
         self.assertIn(f"after commit {bases['o/r']}", prompt)
         self.assertTrue((Path(attempt["workspace"]) / ".fleet-repos" / "o__kit" / ".git").is_dir())
+
+    def test_a_message_for_the_final_reviewer_is_in_its_prompt_and_delivered(self):
+        self.merged_one()
+        sent = self.store.add_agent_message(self.job, 0, "final-review", "", "check the save files")["id"]
+        with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": "http://172.17.0.1:8801/team-mcp"}):
+            self.lead_says({"final_review": True})
+        attempt = self.live("final-review")
+        prompt = self.launch.call_args.args[1]
+        self.assertIn(f'from the owner (message {sent}): "check the save files"', prompt)
+        self.assertIn("You may message only the lead", prompt)
+        self.assertIn(".fleet-final-review.json", prompt)
+        row = next(m for m in self.store.agent_messages(self.job) if m["id"] == sent)
+        self.assertEqual((row["delivered_attempt"], row["delivered_by"]), (attempt["id"], "prompt"))
+
+    def test_a_final_reviewer_that_fails_to_launch_leaves_its_message_unread(self):
+        self.merged_one()
+        sent = self.store.add_agent_message(self.job, 0, "final-review", "", "check the save files")["id"]
+        self.launch.side_effect = RuntimeError("docker run failed")
+        self.lead_says({"final_review": True})
+        self.assertIsNone(self.live("final-review"))
+        row = next(m for m in self.store.agent_messages(self.job) if m["id"] == sent)
+        self.assertIsNone(row["delivered_attempt"])
 
     def test_lead_cannot_start_final_review_while_a_builder_is_working(self):
         self.tick()

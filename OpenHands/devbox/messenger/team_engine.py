@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from fleet import isolation, launch, project, recovery, settings as fleet_settings, usage
+from fleet.opencode_config import team_mcp_url
 from messenger import engine as base
 from messenger import lead, pieces, plan, review, team as team_rules, team_messages, team_prompts
 from messenger.store import FINAL, Store, agent_address, hash_team_token, now
@@ -423,6 +424,12 @@ class TeamRunner:
         (repo, source) pairs, checked out under .fleet-repos/; their starting shas
         are returned through self.prepared. An *optional* repo that cannot be checked
         out is left out, with why, in self.dropped. A callable *prompt* is built once they are.
+
+        A worker other than the lead (whose messages travel in its state file) finds in self.inbox
+        the messages waiting for its address (Store.inbox, with the newest EARLIER_MESSAGES its
+        earlier attempts had) and in self.team_tools whether its team MCP entry is configured, both
+        for a callable *prompt*. The waiting ones are marked delivered ("prompt") only once the
+        worker has started, so a failed launch leaves them for the next attempt.
         """
         use_opencode = (not read_only and provider in usage.LOCAL_TIERS and self.e.opencode_runtime is not None)
         quota_prior = self._quota_prior(job, role, piece_id)
@@ -440,6 +447,7 @@ class TeamRunner:
             handoff = ""
         attempt_id = name = team_token = None
         self.prepared, self.dropped = {}, {}
+        self.inbox, self.team_tools = None, False
         try:
             resolved = resolved or self.e.cfg.engine_for(agent, provider)
             if resolved is None and role in REVIEW_ROLES:
@@ -458,6 +466,10 @@ class TeamRunner:
             # The worker's bearer token for /team-mcp: only its hash is stored; finishing the attempt clears it.
             team_token = secrets.token_urlsafe(32)
             self.store.set_team_token(attempt_id, hash_team_token(team_token))
+            self.team_tools = bool(team_mcp_url(team_token))
+            if role != "lead":
+                self.inbox = self.store.inbox(job["id"], role, piece_id, attempt_id,
+                                              earlier=team_prompts.EARLIER_MESSAGES)
             name = isolation.new_direct_name()
             self.store.update_attempt(attempt_id, container=name)  # before Docker can run it
             if quota_prior is not None:
@@ -502,6 +514,12 @@ class TeamRunner:
                                               finished_at=now())
                 return None, self.e._clean(exc, 300)
             return None, self.e.abort_spawn(attempt_id, name, exc, use_opencode=use_opencode)
+        waiting = [m["id"] for m in (self.inbox or {}).get("messages", ())]
+        if waiting:
+            try:
+                self.store.mark_agent_delivered(waiting, attempt_id, "prompt")
+            except KeyError:  # the worker already ended; its messages stay for the next attempt
+                pass
         if not use_opencode:
             self.e.record_worker(attempt_id, worker)
         if quota_prior is not None:
@@ -899,9 +917,9 @@ class TeamRunner:
             job, role="builder", piece_id=p["id"], agent=p["builder"], provider=provider,
             workdir=self.e.workspace_root / f"{job['id']}-{p['id']}-build{n}", clone=clone, source=source,
             branch=branch, settings=settings, extra_repos=verify_repos,
-            prompt=team_prompts.builder_prompt(request=job["instruction"], piece=p, merged=merged,
-                                               verify_command=settings["verify_command"], notes=notes,
-                                               previous_failure=failure)
+            prompt=lambda: team_prompts.builder_prompt(
+                request=job["instruction"], piece=p, merged=merged, verify_command=settings["verify_command"],
+                notes=notes, previous_failure=failure, inbox=self.inbox, team_tools=self.team_tools)
                    + ("\n\nRequired verification repositories are available under .fleet-repos/: "
                       + ", ".join(repo_dir(repo) for repo, _ in verify_repos) if verify_repos else ""))
         if attempt_id is None:
@@ -1086,16 +1104,17 @@ class TeamRunner:
             notice = {"id": f"same-model-review-{p['id']}-{n}", "timestamp": now(), "type": "tool_call",
                       "tool": NOTICE_TOOL, "status": "noted", "args": {"model": same_model, "agent": reviewer},
                       "output": f"Piece {p['id']} is {detail}."}
+        changed = recovery.changed_files(p["checkout"], p["starting_sha"], p["commit_sha"])
         attempt_id, problem = self._start(
             job, role="piece-review", piece_id=p["id"], agent=reviewer, provider=provider, detail=detail,
             notice=notice,
             resolved=chosen, workdir=self.e.workspace_root / f"{job['id']}-{p['id']}-review{n}",
             clone=p["checkout"], source=p["commit_sha"], branch=p["branch"],
             settings=self._budget(settings, provider), read_only=True, writable=(review.PIECE_FILE,),
-            prompt=team_prompts.piece_review_prompt(request=job["instruction"], piece=p,
-                                                    starting_sha=p["starting_sha"], lead_note="",
-                                                    changed=recovery.changed_files(
-                                                        p["checkout"], p["starting_sha"], p["commit_sha"])))
+            prompt=lambda: team_prompts.piece_review_prompt(request=job["instruction"], piece=p,
+                                                            starting_sha=p["starting_sha"], lead_note="",
+                                                            changed=changed, inbox=self.inbox,
+                                                            team_tools=self.team_tools))
         if attempt_id is None:
             return self._reviewer_failed(job, p, team, settings_doc, f"the reviewer could not start: {problem}",
                                          chosen.model)
@@ -1319,6 +1338,7 @@ class TeamRunner:
         merged = [p for p in self.store.pieces(job["id"]) if p["state"] == "merged"
                   and (epic is None or p["epic_id"] == epic["epic_id"])]
         scope_hash = prior["review_scope_hash"] if prior else current_scope
+        owner_messages = [m["text"] for m in self.store.messages(job["id"])]
         attempt_id, problem = self._start(
             job, role="final-review", agent=reviewer, provider=provider,
             workdir=workdir, clone=self.e.git.clone_url(repos[0]),
@@ -1326,11 +1346,11 @@ class TeamRunner:
             settings=self._budget(settings, provider, "final_review_budget"), read_only=True,
             writable=(review.FINAL_FILE,),
             extra_repos=[(r, self._repo_settings(r)["integration_branch"]) for r in repos[1:]],
-            prompt=team_prompts.final_review_prompt(
+            prompt=lambda: team_prompts.final_review_prompt(
                 request=(job["instruction"] + f"\n\nCurrent epic: {epic['title']}\n{epic['description']}\n"
                          f"Done when: {epic['acceptance']}") if epic else job["instruction"],
-                                                    messages=[m["text"] for m in self.store.messages(job["id"])],
-                                                    pieces=merged, bases=ordered, epic=epic))
+                messages=owner_messages, pieces=merged, bases=ordered, epic=epic, inbox=self.inbox,
+                team_tools=self.team_tools))
         if attempt_id is None:
             if resuming:
                 self._needs_you(job, f"local fallback final review could not start: {problem}")

@@ -1,4 +1,5 @@
 import json
+import os
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -183,6 +184,100 @@ class BuildTests(Planned):
         self.assertEqual(states.count("building"), 2)
         waiting = next(p for p in self.store.pieces(self.job) if p["state"] == "pending")
         self.assertIn("fleet limit 2", waiting["note"])
+
+
+class TeamMessageTests(Planned):
+    """Messages waiting for a worker's address go into its prompt (spec: Delivery, case 1)."""
+
+    def waiting_piece(self, pid="p2"):
+        """Plan *pid* while no local builder is free, so it has not started."""
+        self.tick()
+        decide = self.cap.decide.side_effect
+        self.cap.decide.side_effect = lambda c: (None, "busy") if c.tier == "local" else decide(c)
+        self.lead_says({"add_pieces": [piece(pid)]})
+        self.assertIsNone(self.live("builder", pid))
+        return decide
+
+    def row(self, message_id):
+        return next(m for m in self.store.agent_messages(self.job) if m["id"] == message_id)
+
+    def test_an_owner_message_to_a_builder_not_started_is_in_its_first_prompt_and_delivered(self):
+        decide = self.waiting_piece()
+        sent = self.store.add_agent_message(self.job, 0, "builder", "p2", "You can proceed")["id"]
+        self.cap.decide.side_effect = decide
+        self.tick()
+        attempt = self.live("builder", "p2")
+        prompt = self.launch.call_args.args[1]
+        self.assertIn("Messages from your team", prompt)
+        self.assertIn(f'from the owner (message {sent}): "You can proceed"', prompt)
+        self.assertIn("The owner's messages may change your direction", prompt)
+        row = self.row(sent)
+        self.assertEqual((row["delivered_attempt"], row["delivered_by"]), (attempt["id"], "prompt"))
+
+    def test_a_launch_failure_leaves_the_message_unread_for_the_next_attempt(self):
+        decide = self.waiting_piece()
+        sent = self.store.add_agent_message(self.job, 0, "builder", "p2", "You can proceed")["id"]
+        self.cap.decide.side_effect = decide
+        started = self.launch.side_effect
+        self.launch.side_effect = RuntimeError("docker run failed")
+        self.tick()
+        self.assertIsNone(self.live("builder", "p2"))
+        self.assertIsNone(self.row(sent)["delivered_attempt"])
+        self.launch.side_effect = started
+        for _ in range(3):
+            if self.live("builder", "p2"):
+                break
+            self.tick()
+        attempt = self.live("builder", "p2")
+        self.assertIsNotNone(attempt)
+        self.assertIn('"You can proceed"', self.launch.call_args.args[1])
+        self.assertEqual(self.row(sent)["delivered_attempt"], attempt["id"])
+
+    def test_a_rebuild_sees_the_earlier_attempts_messages_marked_earlier(self):
+        decide = self.waiting_piece("p1")
+        first = self.store.add_agent_message(self.job, 0, "builder", "p1", "use the lobby API")["id"]
+        self.cap.decide.side_effect = decide
+        self.tick()
+        built = self.finish("builder", "p1")
+        self.tick()
+        later = self.store.add_agent_message(self.job, 0, "builder", "p1", "and keep it small")["id"]
+        self.review("p1", "changes", ["add a test"])
+        rebuild = self.live("builder", "p1")
+        self.assertNotEqual(rebuild["id"], built["id"])
+        prompt = self.launch.call_args.args[1]
+        self.assertIn(f'earlier, already seen by a previous attempt: from the owner (message {first}): '
+                      '"use the lobby API"', prompt)
+        self.assertIn(f'- from the owner (message {later}): "and keep it small"', prompt)
+        self.assertEqual(self.row(first)["delivered_attempt"], built["id"])  # not taken again
+        self.assertEqual(self.row(later)["delivered_attempt"], rebuild["id"])
+
+    def test_team_tools_are_described_only_when_the_team_endpoint_is_configured(self):
+        self.plan(piece("p1"))
+        self.assertNotIn("send_to_agent", self.launch.call_args.args[1])
+        self.finish("builder", "p1")
+        self.tick()
+        self.assertNotIn("send_to_agent", self.launch.call_args.args[1])  # the reviewer's
+        with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": "http://172.17.0.1:8801/team-mcp"}):
+            self.review("p1", "changes", ["add a test"])
+        self.assertIsNotNone(self.live("builder", "p1"))
+        prompt = self.launch.call_args.args[1]
+        for needle in ("send_to_agent", "read_inbox", "list_team", "never a\nreviewer", "whenever you are blocked"):
+            self.assertIn(needle, prompt)
+
+    def test_a_message_for_the_piece_reviewer_is_in_its_prompt(self):
+        self.plan(piece("p1"))
+        sent = self.store.add_agent_message(self.job, 0, "piece-review", "p1", "check the lobby")["id"]
+        self.finish("builder", "p1")
+        with patch.dict(os.environ, {"FLEET_TEAM_MCP_URL": "http://172.17.0.1:8801/team-mcp"}):
+            self.tick()
+        review = self.live("piece-review", "p1")
+        prompt = self.launch.call_args.args[1]
+        self.assertIn(f'from the owner (message {sent}): "check the lobby"', prompt)
+        self.assertIn("You may message only the lead", prompt)
+        self.assertIn("cannot run commands", prompt)
+        self.assertIn(".fleet-review.json", prompt)
+        self.assertEqual((self.row(sent)["delivered_attempt"], self.row(sent)["delivered_by"]),
+                         (review["id"], "prompt"))
 
 
 class ReviewTests(Planned):
