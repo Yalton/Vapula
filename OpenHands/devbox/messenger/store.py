@@ -137,7 +137,8 @@ CREATE TABLE IF NOT EXISTS agent_messages (
   from_role TEXT NOT NULL, from_piece TEXT NOT NULL DEFAULT '', from_attempt INTEGER NOT NULL,
   to_role TEXT NOT NULL, to_piece TEXT NOT NULL DEFAULT '',
   text TEXT NOT NULL, urgent INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL, delivered_attempt INTEGER, delivered_at TEXT, delivered_by TEXT);
+  created_at TEXT NOT NULL, delivered_attempt INTEGER, delivered_at TEXT, delivered_by TEXT,
+  push_attempt INTEGER, push_id TEXT);
 CREATE INDEX IF NOT EXISTS agent_messages_to ON agent_messages (thread_id, to_role, to_piece, id);
 CREATE INDEX IF NOT EXISTS agent_messages_from ON agent_messages (from_attempt);
 -- Team MCP tool calls of team attempts, one row per call ID, written by add_events as the
@@ -203,7 +204,10 @@ MIGRATIONS = {
     "epics": {"bd_id": "TEXT NOT NULL DEFAULT ''", "bd_closed": "INTEGER NOT NULL DEFAULT 0"},
     # A send_to_agent call's first message id on every row it stored (a broadcast stores several);
     # NULL for the lead's batch and the owner's messages.
-    "agent_messages": {"tool_send": "INTEGER"},
+    # A push owns an unread message until OpenCode definitely accepts or refuses it.
+    # Keep an ambiguous submission reserved across process restarts rather than
+    # exposing the same instruction to read_inbox or another worker attempt.
+    "agent_messages": {"tool_send": "INTEGER", "push_attempt": "INTEGER", "push_id": "TEXT"},
 }
 # After MIGRATIONS: an upgraded database has no api_client column until then.
 INDEXES = """
@@ -1577,7 +1581,7 @@ class Store:
 
     def _inbox(self, db, thread_id, to_role, to_piece, attempt_id, earlier):
         rows = db.execute("SELECT * FROM agent_messages WHERE thread_id = ? AND to_role = ? AND to_piece = ?"
-                          " AND delivered_attempt IS NULL ORDER BY id LIMIT ?",
+                          " AND delivered_attempt IS NULL AND push_attempt IS NULL ORDER BY id LIMIT ?",
                           (thread_id, to_role, to_piece, INBOX_MESSAGES + 1)).fetchall()
         old = db.execute("SELECT * FROM agent_messages WHERE thread_id = ? AND to_role = ? AND to_piece = ?"
                          " AND delivered_attempt IS NOT NULL AND delivered_attempt IS NOT ? ORDER BY id DESC LIMIT ?",
@@ -1595,7 +1599,7 @@ class Store:
         """How many messages for an address no attempt has had yet: what inbox() would return,
         uncapped."""
         return self._rows("SELECT COUNT(*) AS n FROM agent_messages WHERE thread_id = ? AND to_role = ?"
-                          " AND to_piece = ? AND delivered_attempt IS NULL",
+                          " AND to_piece = ? AND delivered_attempt IS NULL AND push_attempt IS NULL",
                           (thread_id, to_role, to_piece))[0]["n"]
 
     def mark_agent_delivered(self, ids, attempt_id, how):
@@ -1622,12 +1626,38 @@ class Store:
             if not ids:
                 return []
             where = (f"id IN ({','.join('?' * len(ids))}) AND thread_id = ? AND to_role = ? AND to_piece = ?"
-                     " AND delivered_attempt IS NULL")
+                     " AND delivered_attempt IS NULL AND push_attempt IS NULL")
             args = (*ids, attempt["thread_id"], attempt["role"], attempt["piece_id"])
             marked = [r["id"] for r in db.execute(f"SELECT id FROM agent_messages WHERE {where} ORDER BY id", args)]
             db.execute(f"UPDATE agent_messages SET delivered_attempt = ?, delivered_at = ?, delivered_by = ?"
                        f" WHERE {where}", (attempt_id, now(), how, *args))
         return marked
+
+    def reserve_agent_push(self, message_id, attempt_id, push_id):
+        """Exclusively claim an unread message for one live worker's network submission."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            attempt = db.execute("SELECT thread_id, role, piece_id FROM attempts WHERE id = ?"
+                                 " AND finished_at IS NULL", (attempt_id,)).fetchone()
+            if attempt is None:
+                return False
+            return db.execute("UPDATE agent_messages SET push_attempt = ?, push_id = ? WHERE id = ?"
+                              " AND thread_id = ? AND to_role = ? AND to_piece = ?"
+                              " AND delivered_attempt IS NULL AND push_attempt IS NULL",
+                              (attempt_id, push_id, message_id, attempt["thread_id"],
+                               attempt["role"], attempt["piece_id"])).rowcount == 1
+
+    def finish_agent_push(self, message_id, attempt_id, push_id, *, accepted):
+        """Commit accepted steering or release a definitely refused reservation."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            fields = ("delivered_attempt = ?, delivered_at = ?, delivered_by = 'steered', "
+                      "push_attempt = NULL, push_id = NULL" if accepted else
+                      "push_attempt = NULL, push_id = NULL")
+            values = (attempt_id, now()) if accepted else ()
+            return db.execute(f"UPDATE agent_messages SET {fields} WHERE id = ?"
+                              " AND push_attempt = ? AND push_id = ? AND delivered_attempt IS NULL",
+                              (*values, message_id, attempt_id, push_id)).rowcount == 1
 
     def release_agent_messages(self, attempt_id, how):
         """Undo mark_agent_delivered(*how*) for a finished attempt that never had them: its messages

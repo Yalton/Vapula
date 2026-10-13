@@ -3,7 +3,11 @@
 import asyncio
 import os
 from pathlib import Path
+import time
 import unittest
+from unittest.mock import AsyncMock
+
+import httpx
 
 from fleet.harness_contract import HarnessPrompt
 from fleet import isolation
@@ -12,6 +16,7 @@ from fleet.opencode_docker import start_opencode_worker
 from fleet.opencode_event_size import MAX_EVENT_BYTES, event_size_bytes
 from fleet.opencode_config import REJECT_MESSAGE, local_model_config
 from fleet.opencode_harness import OpenCodeEventTranslator, OpenCodeHarness
+from fleet.opencode_identifier import OpenCodeIdentifier
 
 
 class TranslatorTests(unittest.TestCase):
@@ -90,6 +95,7 @@ class FakeClient:
         self.posted = asyncio.Event()
         self.queue = asyncio.Queue()
         self.calls = []
+        self.bodies = []
         self.user_id = None
         self.post_gate = None
         self.abort_gate = None
@@ -113,6 +119,7 @@ class FakeClient:
 
     async def post_prompt(self, _session, body):
         self.calls.append("post")
+        self.bodies.append(body)
         self.user_id = body["messageID"]
         self.posted.set()
         if self.post_gate is not None:
@@ -200,6 +207,260 @@ class HarnessTimingTests(unittest.IsolatedAsyncioTestCase):
             "id": "assistant", "role": "assistant", "parentID": self.client.user_id}}})
         await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
         self.assertTrue((await asyncio.wait_for(running, 2)).success)
+
+    async def test_push_prompt_queues_without_aborting_and_is_part_of_live_turn(self):
+        self.client.open_gate.set()
+        events = []
+        async def emit(event):
+            events.append(event)
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        self.assertTrue(await self.harness.push_prompt(HarnessPrompt("m2", "urgent follow-up")))
+        self.assertEqual(self.client.calls, ["post", "post"])
+        self.assertEqual(self.client.bodies[1]["parts"][0]["text"], "urgent follow-up")
+        self.assertNotIn("abort", self.client.calls)
+        first_id, pushed_id = (body["messageID"] for body in self.client.bodies)
+        self.harness.finish_push(pushed_id, accepted=True)
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-1", "role": "assistant", "parentID": first_id}}})
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-2", "role": "assistant", "parentID": pushed_id}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        self.assertTrue((await asyncio.wait_for(running, 2)).success)
+        self.assertNotIn("abort", self.client.calls)
+
+    async def test_push_prompt_refusal_keeps_live_turn_usable(self):
+        self.client.open_gate.set()
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        refused = httpx.HTTPStatusError("busy", request=httpx.Request("POST", "http://worker"),
+                                        response=httpx.Response(409))
+        self.client.post_prompt = AsyncMock(side_effect=refused)
+        pushed_id = "msg_refused"
+        self.assertFalse(await self.harness.push_prompt(
+            HarnessPrompt("m2", "urgent follow-up"), user_id=pushed_id))
+        self.harness.finish_push(pushed_id)
+        self.assertNotIn("abort", self.client.calls)
+        user_id = self.client.bodies[0]["messageID"]
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-1", "role": "assistant", "parentID": user_id}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        self.assertTrue((await asyncio.wait_for(running, 2)).success)
+
+    async def test_two_accepted_pushes_can_share_one_assistant_response(self):
+        self.client.open_gate.set()
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        for user_id in ("msg_urgent_one", "msg_urgent_two"):
+            self.assertTrue(await self.harness.push_prompt(
+                HarnessPrompt(user_id, user_id), user_id=user_id))
+            self.harness.finish_push(user_id, accepted=True)
+        first_id = self.client.bodies[0]["messageID"]
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-1", "role": "assistant", "parentID": first_id}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        await asyncio.sleep(0.02)
+        self.assertFalse(running.done(), "original idle settled before queued answer")
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-2", "role": "assistant", "parentID": "msg_urgent_two"}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        self.assertTrue((await asyncio.wait_for(running, 2)).success)
+        self.assertEqual(self.client.calls, ["post", "post", "post"])
+
+    async def test_push_cannot_enter_after_idle_during_stream_cleanup(self):
+        self.client.open_gate.set()
+        original_events = self.client.events
+        cleaning = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_cleanup_events(**kwargs):
+            try:
+                async for event in original_events(**kwargs):
+                    yield event
+            finally:
+                cleaning.set()
+                await release.wait()
+
+        self.client.events = slow_cleanup_events
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-1", "role": "assistant", "parentID": self.client.user_id}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        await asyncio.wait_for(cleaning.wait(), 2)
+        self.assertFalse(await self.harness.push_prompt(HarnessPrompt("m2", "late")))
+        self.assertEqual(self.client.calls, ["post"])
+        release.set()
+        self.assertTrue((await asyncio.wait_for(running, 2)).success)
+
+    async def test_compaction_continuation_covers_prior_urgent_push(self):
+        self.client.open_gate.set()
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        pushed_id = "msg_urgent"
+        self.assertTrue(await self.harness.push_prompt(HarnessPrompt("m2", "urgent"), user_id=pushed_id))
+        self.harness.finish_push(pushed_id, accepted=True)
+        created = int(time.time() * 1000) + 1000
+
+        async def user(user_id):
+            await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+                "id": user_id, "role": "user", "time": {"created": created}}}})
+
+        await user(pushed_id)
+        await user("msg_compact")
+        await self.client.queue.put({"type": "message.part.updated", "properties": {"sessionID": "ses_1", "part": {
+            "id": "part_compact", "messageID": "msg_compact", "type": "compaction"}}})
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "summary", "role": "assistant", "parentID": "msg_compact", "summary": True,
+            "finish": "stop", "time": {"created": created}}}})
+        await user("msg_continue")
+        await self.client.queue.put({"type": "message.part.updated", "properties": {"sessionID": "ses_1", "part": {
+            "id": "part_continue", "messageID": "msg_continue", "type": "text", "synthetic": True,
+            "metadata": {"compaction_continue": True}, "text": "Continue"}}})
+        await self.client.queue.put({"type": "session.compacted", "properties": {"sessionID": "ses_1"}})
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-after", "role": "assistant", "parentID": "msg_continue",
+            "time": {"created": created}}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        self.assertTrue((await asyncio.wait_for(running, 2)).success)
+
+    async def test_earlier_compaction_cannot_cover_later_urgent_push(self):
+        self.client.open_gate.set()
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        created = int(time.time() * 1000) + 1000
+        for user_id in ("msg_compact", "msg_continue"):
+            await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+                "id": user_id, "role": "user", "time": {"created": created}}}})
+        await self.client.queue.put({"type": "message.part.updated", "properties": {"sessionID": "ses_1", "part": {
+            "id": "part_compact", "messageID": "msg_compact", "type": "compaction"}}})
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "summary", "role": "assistant", "parentID": "msg_compact", "summary": True,
+            "finish": "stop", "time": {"created": created}}}})
+        await self.client.queue.put({"type": "message.part.updated", "properties": {"sessionID": "ses_1", "part": {
+            "id": "part_continue", "messageID": "msg_continue", "type": "text", "synthetic": True,
+            "metadata": {"compaction_continue": True}, "text": "Continue"}}})
+        await self.client.queue.put({"type": "session.compacted", "properties": {"sessionID": "ses_1"}})
+        await asyncio.sleep(0.02)
+        pushed_id = "msg_later"
+        self.assertTrue(await self.harness.push_prompt(HarnessPrompt("m2", "later"), user_id=pushed_id))
+        self.harness.finish_push(pushed_id, accepted=True)
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": pushed_id, "role": "user", "time": {"created": created}}}})
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-old", "role": "assistant", "parentID": "msg_continue",
+            "time": {"created": created}}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        await asyncio.sleep(0.02)
+        self.assertFalse(running.done())
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-new", "role": "assistant", "parentID": pushed_id,
+            "time": {"created": created}}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        self.assertTrue((await asyncio.wait_for(running, 2)).success)
+
+    async def test_overflow_replay_covers_accepted_urgent_user(self):
+        self.client.open_gate.set()
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        pushed_id = "msg_urgent"
+        self.assertTrue(await self.harness.push_prompt(
+            HarnessPrompt("m2", "Urgent copied request"), user_id=pushed_id))
+        self.harness.finish_push(pushed_id, accepted=True)
+        created = int(time.time() * 1000) + 1000
+
+        async def user(user_id):
+            await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+                "id": user_id, "role": "user", "time": {"created": created}}}})
+
+        await user(pushed_id)
+        await self.client.queue.put({"type": "session.error", "properties": {"sessionID": "ses_1", "error": {
+            "name": "ContextOverflowError", "data": {"message": "too large"}}}})
+        await user("msg_compact")
+        await self.client.queue.put({"type": "message.part.updated", "properties": {"sessionID": "ses_1", "part": {
+            "id": "part_compact", "messageID": "msg_compact", "type": "compaction"}}})
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "summary", "role": "assistant", "parentID": "msg_compact", "summary": True,
+            "finish": "stop", "time": {"created": created}}}})
+        await user("msg_replay")
+        await self.client.queue.put({"type": "message.part.updated", "properties": {"sessionID": "ses_1", "part": {
+            "id": "part_replay", "messageID": "msg_replay", "type": "text",
+            "text": "Urgent copied request"}}})
+        await self.client.queue.put({"type": "session.compacted", "properties": {"sessionID": "ses_1"}})
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-replay", "role": "assistant", "parentID": "msg_replay",
+            "time": {"created": created}}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        self.assertTrue((await asyncio.wait_for(running, 2)).success)
+
+    async def test_unrelated_user_after_compaction_cannot_cover_urgent_push(self):
+        self.client.open_gate.set()
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        pushed_id = "msg_urgent"
+        self.assertTrue(await self.harness.push_prompt(HarnessPrompt("m2", "Urgent"), user_id=pushed_id))
+        self.harness.finish_push(pushed_id, accepted=True)
+        created = int(time.time() * 1000) + 1000
+        for user_id in (pushed_id, "msg_compact", "msg_unrelated"):
+            await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+                "id": user_id, "role": "user", "time": {"created": created}}}})
+        await self.client.queue.put({"type": "message.part.updated", "properties": {"sessionID": "ses_1", "part": {
+            "id": "part_compact", "messageID": "msg_compact", "type": "compaction"}}})
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "summary", "role": "assistant", "parentID": "msg_compact", "summary": True,
+            "finish": "stop", "time": {"created": created}}}})
+        await self.client.queue.put({"type": "message.part.updated", "properties": {"sessionID": "ses_1", "part": {
+            "id": "part_unrelated", "messageID": "msg_unrelated", "type": "text", "text": "Other"}}})
+        await self.client.queue.put({"type": "session.compacted", "properties": {"sessionID": "ses_1"}})
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-other", "role": "assistant", "parentID": "msg_unrelated",
+            "time": {"created": created}}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        await asyncio.sleep(0.02)
+        self.assertFalse(running.done())
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-urgent", "role": "assistant", "parentID": pushed_id}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        self.assertTrue((await asyncio.wait_for(running, 2)).success)
+
+    async def test_original_idle_waits_for_pending_push_and_queued_answer(self):
+        self.client.open_gate.set()
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        first_id = self.client.bodies[0]["messageID"]
+        self.client.post_gate = asyncio.Event()
+        pushed_id = "msg_queued"
+        pushing = asyncio.create_task(self.harness.push_prompt(
+            HarnessPrompt("m2", "urgent"), user_id=pushed_id))
+        while len(self.client.bodies) < 2:
+            await asyncio.sleep(0)
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-1", "role": "assistant", "parentID": first_id}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        await asyncio.sleep(0.02)
+        self.assertFalse(running.done(), "original idle settled during urgent POST")
+        self.client.post_gate.set()
+        self.assertTrue(await asyncio.wait_for(pushing, 2))
+        self.harness.finish_push(pushed_id, accepted=True)
+        await asyncio.sleep(0.02)
+        self.assertFalse(running.done(), "original idle settled before urgent answer")
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-2", "role": "assistant", "parentID": pushed_id}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        self.assertTrue((await asyncio.wait_for(running, 2)).success)
+
+    async def test_accepted_push_preserves_session_error_before_answer(self):
+        self.client.open_gate.set()
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        pushed_id = "msg_failed"
+        self.assertTrue(await self.harness.push_prompt(HarnessPrompt("m2", "urgent"), user_id=pushed_id))
+        self.harness.finish_push(pushed_id, accepted=True)
+        await self.client.queue.put({"type": "session.error", "properties": {
+            "sessionID": "ses_1", "error": {"name": "ProviderError", "message": "provider unavailable"}}})
+        outcome = await asyncio.wait_for(running, 2)
+        self.assertFalse(outcome.success)
+        self.assertIn("provider unavailable", outcome.error)
 
     async def test_permission_request_is_rejected_so_the_turn_continues(self):
         self.client.open_gate.set()
@@ -362,6 +623,63 @@ class HarnessTimingTests(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(os.environ.get("FLEET_TEST_OPENCODE_IMAGE") and os.environ.get("FLEET_TEST_OLLAMA_URL"),
                      "requires Docker image and FLEET_TEST_OLLAMA_URL")
 class LiveHarnessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_busy_session_queues_urgent_prompt_before_settlement(self):
+        import json
+        import tempfile
+        model = os.environ.get("FLEET_TEST_OLLAMA_MODEL", "qwen2.5-coder:7b")
+        config = local_model_config(model, os.environ["FLEET_TEST_OLLAMA_URL"],
+                                    context_tokens=32768, output_tokens=4096)
+        parsed = json.loads(config)
+        parsed["provider"]["fleet"]["models"][model]["temperature"] = True
+        parsed.setdefault("agent", {}).setdefault("build", {})["temperature"] = 0
+        with tempfile.TemporaryDirectory() as workspace:
+            isolation.make_worker_writable(Path(workspace))
+            worker = await start_opencode_worker(workspace, json.dumps(parsed),
+                                                 image=os.environ["FLEET_TEST_OPENCODE_IMAGE"],
+                                                 network="bridge", health_timeout=45)
+            client = worker.client()
+            try:
+                harness = OpenCodeHarness(client, provider="fleet", model=model)
+                await harness.create_session()
+                events = []
+                raw_events = []
+                original_events = client.events
+                async def recorded_events(**kwargs):
+                    async for event in original_events(**kwargs):
+                        raw_events.append(event)
+                        yield event
+                client.events = recorded_events
+                first_token = asyncio.Event()
+                async def emit(event):
+                    events.append(event)
+                    if event.get("type") == "token":
+                        first_token.set()
+                running = asyncio.create_task(harness.run_prompt(HarnessPrompt(
+                    "original", "Write 30 numbered lines and finish with ORIGINAL_DONE.",
+                    max_duration_seconds=300), emit))
+                await asyncio.wait_for(first_token.wait(), 120)
+                self.assertFalse(running.done(), "original step ended before urgent push")
+                turn = harness._turn
+                pushed_id = OpenCodeIdentifier.ascending("message")
+                self.assertTrue(await harness.push_prompt(
+                    HarnessPrompt("urgent", "After the current response, reply exactly URGENT_DONE."),
+                    user_id=pushed_id))
+                harness.finish_push(pushed_id, accepted=True)
+                outcome = await asyncio.wait_for(running, 310)
+                messages = await client.messages(harness.session_id)
+                metadata = [(m.get("info", {}).get("id"), m.get("info", {}).get("role"),
+                             m.get("info", {}).get("parentID")) for m in messages]
+                self.assertTrue(outcome.success,
+                                f"{outcome.error}; responses={turn.translator.responded_user_ids}; "
+                                f"messages={metadata}; last_events={[e.get('type') for e in raw_events[-30:]]}")
+                text = " ".join(str(event.get("content", "")) for event in events if event.get("type") == "token")
+                self.assertIn("ORIGINAL_DONE", text)
+                self.assertIn("URGENT_DONE", text)
+                self.assertLess(text.index("ORIGINAL_DONE"), text.index("URGENT_DONE"))
+            finally:
+                await client.aclose()
+                await worker.stop()
+
     async def test_real_prompt_stream_has_attributed_activity_and_terminal_outcome(self):
         model = os.environ.get("FLEET_TEST_OLLAMA_MODEL", "qwen2.5-coder:7b")
         config = local_model_config(model, os.environ["FLEET_TEST_OLLAMA_URL"],

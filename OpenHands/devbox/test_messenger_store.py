@@ -593,6 +593,32 @@ class AgentMessageStoreTests(unittest.TestCase):
         self.assertEqual(caught.exception.limit, limit)
         return caught.exception
 
+    def test_push_reservation_excludes_inbox_until_acceptance_or_refusal(self):
+        message_id = self.send(0, "builder", "p1", "urgent", urgent=True)["id"]
+        self.assertTrue(self.store.reserve_agent_push(message_id, self.p1, "msg_reserved"))
+        self.assertFalse(self.store.reserve_agent_push(message_id, self.p1, "msg_other"))
+        self.assertEqual(self.store.inbox(self.tid, "builder", "p1", self.p1)["messages"], [])
+        self.assertEqual(self.store.mark_agent_delivered([message_id], self.p1, "inbox"), [])
+        self.assertTrue(self.store.finish_agent_push(message_id, self.p1, "msg_reserved", accepted=False))
+        self.assertEqual([m["id"] for m in self.store.inbox(self.tid, "builder", "p1", self.p1)["messages"]],
+                         [message_id])
+        self.assertTrue(self.store.reserve_agent_push(message_id, self.p1, "msg_retry"))
+        self.assertTrue(self.store.finish_agent_push(message_id, self.p1, "msg_retry", accepted=True))
+        self.assertEqual(self.store.inbox(self.tid, "builder", "p1", self.p1)["messages"], [])
+        row = self.store.agent_messages(self.tid)[0]
+        self.assertEqual((row["delivered_attempt"], row["delivered_by"], row["push_attempt"]),
+                         (self.p1, "steered", None))
+
+    def test_inbox_claim_winning_after_runner_snapshot_refuses_push(self):
+        message_id = self.send(0, "builder", "p1", "urgent", urgent=True)["id"]
+        snapshot = self.store.agent_messages(self.tid)
+        self.assertEqual([row["id"] for row in snapshot], [message_id])
+        inbox = self.store.inbox(self.tid, "builder", "p1", self.p1)
+        self.assertEqual(self.store.mark_agent_delivered([m["id"] for m in inbox["messages"]],
+                                                         self.p1, "inbox"), [message_id])
+        self.assertFalse(self.store.reserve_agent_push(snapshot[0]["id"], self.p1, "msg_late"))
+        self.assertEqual(self.store.agent_messages(self.tid)[0]["delivered_by"], "inbox")
+
     def agent_events(self):
         return [e for e in self.store.events(self.tid) if e["event"]["type"] == "fleet.agent-message"]
 
@@ -956,6 +982,7 @@ class AgentMessageStoreTests(unittest.TestCase):
             indexes = {row[1] for row in db.execute("PRAGMA index_list(agent_messages)")}
         self.assertTrue({"from_role", "from_attempt", "to_piece", "delivered_by"} <= columns)
         self.assertTrue({"agent_messages_to", "agent_messages_from"} <= indexes)
+        self.assertTrue({"push_attempt", "push_id"} <= columns)
         old = store.attempts("j-old")[0]
         self.assertEqual(old["team_token_hash"], "")
         store.set_team_token(old["id"], store_module.hash_team_token("x"))

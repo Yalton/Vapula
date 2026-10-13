@@ -529,6 +529,53 @@ class RuntimeModelTests(unittest.TestCase):
                                         "headers": {"Authorization": "Bearer team-token-0123456789"}})
         self.assertNotIn("team", plain)
 
+    def test_urgent_push_marks_delivered_only_after_live_harness_accepts(self):
+        thread_id = self.store.create_direct("local", "lab/repo", "task")
+        attempt_id = self.store.new_attempt(thread_id, "b", "/w", "local", runtime="opencode",
+                                            piece_id="p1", role="builder")
+        self.store.update_attempt(attempt_id, container="test-push")
+        harness = MagicMock()
+        harness.push_prompt = AsyncMock(return_value=False)
+        session = _Session(MagicMock(), harness, thread_id, attempt_id, 0, 0,
+                           piece_id="p1", role="builder")
+        session.accepting = True
+        self.runtime._call(self._install_test_session(session))
+        attempt = self.store.attempt(attempt_id)
+        self.store.reserve_agent_push = MagicMock(return_value=True)
+        self.store.finish_agent_push = MagicMock(return_value=True)
+        self.assertFalse(self.runtime.push_urgent(attempt, 7, "urgent"))
+        self.store.finish_agent_push.assert_called_once()
+        self.store.finish_agent_push.reset_mock()
+        harness.push_prompt = AsyncMock(return_value=True)
+        self.assertTrue(self.runtime.push_urgent(attempt, 7, "urgent"))
+        self.store.finish_agent_push.assert_called_once()
+        self.assertTrue(self.store.finish_agent_push.call_args.kwargs["accepted"])
+        harness.finish_push.assert_called()
+
+    async def _install_test_session(self, session):
+        self.runtime._sessions["test-push"] = session
+
+    def test_cancelled_urgent_push_keeps_reservation_and_fails_attempt(self):
+        thread_id = self.store.create_direct("local", "lab/repo", "task")
+        attempt_id = self.store.new_attempt(thread_id, "b", "/w", "local", runtime="opencode",
+                                            piece_id="p1", role="builder")
+        self.store.update_attempt(attempt_id, container="test-push")
+        harness = MagicMock()
+        harness.push_prompt = AsyncMock(side_effect=asyncio.CancelledError())
+        session = _Session(MagicMock(), harness, thread_id, attempt_id, 0, 0,
+                           piece_id="p1", role="builder")
+        session.accepting = True
+        self.runtime._call(self._install_test_session(session))
+        self.store.reserve_agent_push = MagicMock(return_value=True)
+        self.store.finish_agent_push = MagicMock(return_value=True)
+        with self.assertRaises(BaseException):
+            self.runtime.push_urgent(self.store.attempt(attempt_id), 7, "urgent")
+        self.assertTrue(session.delivery_uncertain)
+        self.assertFalse(session.accepting)
+        self.store.finish_agent_push.assert_not_called()
+        harness.finish_push.assert_called_once()
+        self.assertTrue(harness.finish_push.call_args.kwargs["uncertain"])
+
     def test_a_turn_runs_the_model_its_attempt_recorded(self):
         harness = MagicMock()
         harness.resume_session = AsyncMock(return_value=False)

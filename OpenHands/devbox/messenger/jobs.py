@@ -35,7 +35,7 @@ def prs(row):
              "state": p["state"]} for p in pulls]
 
 
-def view(row, *, gitea_url="", public_url=""):
+def view(row, *, gitea_url="", public_url="", pieces=()):
     """The job body: GET /api/v1/jobs/{id} and the callback's "job".
 
     done: no further progress without help. A merged or failed job is over; a
@@ -73,5 +73,8 @@ def view(row, *, gitea_url="", public_url=""):
         "url": thread_link(public_url, row),
     }
     if row.get("kind") == "team":
-        body.update(repos=Store.repos(row), team=Store.team(row))
+        body.update(repos=Store.repos(row), team=Store.team(row),
+                    branches=[{"name": piece["id"], "branch": piece.get("branch") or None,
+                               "pr_url": piece.get("pr_url") or None, "state": piece["state"]}
+                              for piece in pieces])
     return body

@@ -88,7 +88,33 @@ class TeamRunner:
             else:
                 self._repeating.pop(job["id"], None)
         for job in self.store.open_team():
+            self._push_urgent_messages(job)
             self.step(job)
+
+    def _push_urgent_messages(self, job):
+        """Push lead/owner urgent inbox items to live OpenCode workers only.
+
+        Claude workers remain pull-only. Messages from builders and reviewers
+        remain in the inbox, regardless of urgency.
+        """
+        runtime = getattr(self.e, "opencode_runtime", None)
+        if runtime is None:
+            return
+        for attempt in self.store.live_attempts(job["id"]):
+            if attempt["runtime"] != "opencode" or attempt["role"] not in {
+                    "builder", "piece-review", "final-review"}:
+                continue
+            messages = self.store.agent_messages(job["id"])
+            for message in messages:
+                if (message["to_role"] != attempt["role"] or message["to_piece"] != attempt["piece_id"]
+                        or message["delivered_attempt"] is not None or not message["urgent"]
+                        or message["from_role"] not in {"lead", "owner"}):
+                    continue
+                try:
+                    runtime.push_urgent(attempt, message["id"], message["text"])
+                except Exception as exc:  # noqa: BLE001 - preserve inbox state; retry next tick
+                    self._log_once(job, f"urgent message push: {self.e._clean(exc, 200)}")
+                    break
 
     def recover(self):
         """After a restart: unlaunched or OpenCode workers are finished (their pieces restart);

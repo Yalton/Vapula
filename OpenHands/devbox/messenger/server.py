@@ -938,7 +938,8 @@ class App:
         return self._jobs([row])[0]
 
     def _jobs(self, rows):
-        return [jobs.view(row, gitea_url=self.gitea_url, public_url=self.cfg.public_url)
+        return [jobs.view(row, gitea_url=self.gitea_url, public_url=self.cfg.public_url,
+                         pieces=self.store.pieces(row["id"]) if row.get("kind") == "team" else ())
                 for row in self.store.job_details(rows)]
 
     def _owned(self, client, job_id):

@@ -51,12 +51,18 @@ INSTRUCTIONS = (
 _JOB_ID = {"type": "string", "description": "The job id submit_job returned, e.g. d-3f2a9c1b7e04"}
 TOOLS = [
     {"name": "submit_job", "title": "Submit a fleet job",
-     "description": "Queue a coding task for a fleet agent in one repository. The agent works on a branch, opens a "
+     "description": "Queue a direct task in one repository or a coordinated team task across repos. The agent works on a branch, opens a "
                     "PR and merges it when checks pass. Name the agent with contact, or a tier (local, frontier) "
                     "to take the first of this token's agents in it. Returns the job (see job_status); created is "
                     "false when client_ref named a job this token already submitted.",
      "inputSchema": {"type": "object", "properties": {
+         "kind": {"type": "string", "enum": ["direct", "team"]},
          "repo": {"type": "string", "description": "owner/name, within this token's repos"},
+         "repos": {"type": "array", "items": {"type": "string"},
+                   "description": "One to five writable owner/name repositories for a team job"},
+         "team": {"type": "object", "description": "Optional team roster; defaults to fleet settings"},
+         "epic_mode": {"type": "boolean"},
+         "standing_team_id": {"type": "string"},
          "new_repo": {"type": "boolean", "description": "Create a new repository instead of repo (needs "
                                                         "may_create_repo)"},
          "contact": {"type": "string", "description": "Agent id, within this token's contacts"},
@@ -310,6 +316,19 @@ class Server(Transport):
         return found.id
 
     def _submit_job(self, client, arguments):
+        kind = arguments.get("kind", "direct")
+        if kind not in ("direct", "team"):
+            raise ToolError("kind must be direct or team")
+        if kind == "team":
+            task = self._text(arguments, "task", required=True)
+            if not task.strip():
+                raise ToolError("task must be 1-8000 characters")
+            payload = {"kind": "team", "instruction": task.strip()}
+            for key in ("repos", "team", "epic_mode", "standing_team_id", "client_ref", "callback_url"):
+                if key in arguments:
+                    payload[key] = arguments[key]
+            status, job = self._route(self.app._job_create(client, payload), ok=(200, 201))
+            return {"created": status == 201, "job": job}
         contact, tier = self._text(arguments, "contact"), self._text(arguments, "tier")
         if (contact is None) == (tier is None):
             raise ToolError("give exactly one of contact or tier")
