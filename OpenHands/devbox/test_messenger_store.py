@@ -684,7 +684,10 @@ class AgentMessageStoreTests(unittest.TestCase):
         # The count is the attempt's: p1's next builder may send again.
         rebuilt = self.store.new_attempt(self.tid, "team/p1", "/w", "local", piece_id="p1", role="builder")
         self.assertEqual(self.send(rebuilt, "lead", "", "m13", limits=NO_PAIR_LIMIT)["left"], 11)
-        for n in range(15):  # the lead is held to neither the count nor the spacing
+        # The lead's batch, sent once its run has finished, is held to neither the count nor the
+        # spacing; a running lead's tool sends stop at lead_tool_messages (team_messages tests).
+        self.store.update_attempt(self.lead, finished_at=self.clock.isoformat())
+        for n in range(15):
             self.tick(-10)
             self.assertIsNone(self.send(self.lead, "builder", "p3", f"lead {n}", limits=NO_PAIR_LIMIT)["left"])
 
@@ -841,6 +844,7 @@ class AgentMessageStoreTests(unittest.TestCase):
 
     def test_the_inbox_is_oldest_first_and_capped_at_twenty(self):
         reviewer = self.store.new_attempt(self.tid, "team/p2", "/w", "local", piece_id="p2", role="piece-review")
+        self.store.update_attempt(self.lead, finished_at=self.clock.isoformat())  # its batch: no tool-send cap
         for n in range(22):
             self.send(self.lead if n % 2 else 0, "builder", "p2", f"note {n}", limits=NO_PAIR_LIMIT)
         self.send(self.lead, "builder", "p1", "for p1")
