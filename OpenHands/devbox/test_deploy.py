@@ -46,6 +46,17 @@ FAKE_SSH = textwrap.dedent("""\
                    .replace("/usr/local/bin/dolt", "/bin/sh"))
         env = {**os.environ, "HOME": os.environ["FAKE_BEADS_HOME"]}
         sys.exit(subprocess.run(["bash", "-c", command], env=env).returncode)
+    if "io-accounting:" in command:
+        if "FAKE_IO_ETC" not in os.environ:
+            print(os.environ.get("FAKE_IO_STATE", "io-accounting: unchanged"))
+            sys.exit(0)
+        # The drop-in install runs as real shell against a fake /etc and a
+        # sudo that runs its command, so what it rewrites is its own decision.
+        import subprocess
+        command = (command.replace("/tmp/fleet-deploy.ABCDEFGHIJ", os.environ["FAKE_SRC"])
+                   .replace("/etc/systemd", os.environ["FAKE_IO_ETC"]))
+        env = {**os.environ, "PATH": os.environ["FAKE_IO_PATH"]}
+        sys.exit(subprocess.run(["bash", "-c", command], env=env).returncode)
     if command.startswith("systemctl --user is-active"):
         sys.exit(0 if os.environ["FAKE_ACTIVE"] == "yes" else 3)
     if "| sha256sum" in command:
@@ -97,7 +108,23 @@ FAKE_SYSTEMCTL = textwrap.dedent("""\
 """)
 FAKE_NPM = "#!/bin/sh\nmkdir -p dist\n"
 FAKE_SUDO = "#!/bin/sh\necho \"sudo $*\" >> \"$FAKE_STATE/log\"\n"
-FAKE_SCP = "#!/bin/sh\necho \"scp $*\" >> \"$FAKE_STATE/log\"\n"
+# Runs its command as the caller: the owner flags only root may pass are dropped.
+FAKE_RUNNING_SUDO = textwrap.dedent("""\
+    #!/usr/bin/env python3
+    import os, sys
+    with open(os.path.join(os.environ["FAKE_STATE"], "log"), "a") as log:
+        log.write("sudo " + " ".join(sys.argv[1:]) + "\\n")
+    args, skip = [], False
+    for arg in sys.argv[1:]:
+        if skip:
+            skip = False
+        elif arg in ("-o", "-g"):
+            skip = True
+        else:
+            args.append(arg)
+    os.execvp(args[0], args)
+""")
+FAKE_SCP ="#!/bin/sh\necho \"scp $*\" >> \"$FAKE_STATE/log\"\n"
 
 
 FAKE_IPTABLES = textwrap.dedent("""\
@@ -161,7 +188,7 @@ class DeployTests(unittest.TestCase):
     def deploy(self, *, active="yes", before="a", after="b", workers="", direct="", icc="false",
                ok=True, script=None, timer="enabled active", docker_fails=False, scanning="no",
                restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)", eyesol8_rev=None,
-               pin_fails=False, beads=None, ports=PORTS_BLOCKED):
+               pin_fails=False, beads=None, ports=PORTS_BLOCKED, io_etc=None, io_state=None):
         with tempfile.TemporaryDirectory() as tmp:
             eyesol8_url, rev = eyesol8_repo(Path(tmp))
             bin_dir = Path(tmp) / "bin"
@@ -184,6 +211,21 @@ class DeployTests(unittest.TestCase):
                 beads_env = {"FAKE_BEADS_HOME": str(home),
                              "FAKE_BEADS_ACTIVE": " ".join(u for u, (up, _) in beads.items() if up),
                              "PATH": f"{bin_dir}:{Path(tmp) / 'sbin'}:{os.environ['PATH']}"}
+            io_env = {} if io_state is None else {"FAKE_IO_STATE": io_state}
+            if io_etc is not None:
+                # {path under /etc/systemd: content already there}
+                etc = Path(tmp) / "etc-systemd"
+                for relative, content in io_etc.items():
+                    (etc / relative).parent.mkdir(parents=True, exist_ok=True)
+                    (etc / relative).write_text(content)
+                etc.mkdir(exist_ok=True)
+                io_bin = Path(tmp) / "io-bin"
+                io_bin.mkdir()
+                (io_bin / "sudo").write_text(FAKE_RUNNING_SUDO)
+                (io_bin / "sudo").chmod(0o755)
+                io_env = {"FAKE_IO_ETC": str(etc), "FAKE_IO_PATH": f"{io_bin}:{os.environ['PATH']}"}
+            self.io_etc = Path(tmp) / "etc-systemd"
+            self.io_files = {}
             env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_STATE": tmp,
                    "FAKE_SRC": str(SRC), "FAKE_ACTIVE": active, "FAKE_BEFORE": before,
                    "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_DIRECT": direct,
@@ -192,7 +234,7 @@ class DeployTests(unittest.TestCase):
                    "FAKE_RESTART_RC": str(restart_rc), "FAKE_BD_VERSION": bd_version,
                    "FAKE_PIN_FAIL": "yes" if pin_fails else "no", "FAKE_PORTS": ports,
                    "FLEET_EYESOL8_REPO": eyesol8_url, "FLEET_EYESOL8_REV": eyesol8_rev or rev,
-                   **beads_env}
+                   **beads_env, **io_env}
             result = subprocess.run(["bash", str(script or SRC / "deploy.sh")], env=env, text=True,
                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
             log_path = Path(tmp) / "log"
@@ -201,6 +243,9 @@ class DeployTests(unittest.TestCase):
             self.build_context = (subprocess.run(["tar", "-tf", str(context)], check=True,
                                                  capture_output=True, text=True).stdout.split()
                                   if context.exists() else [])
+            if io_etc is not None:
+                self.io_files = {str(p.relative_to(self.io_etc)): (p.read_text(), p.stat().st_mode & 0o777)
+                                 for p in self.io_etc.rglob("*") if p.is_file()}
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr)
         return result, log
@@ -883,6 +928,58 @@ class DeployTests(unittest.TestCase):
         self.assertIn("FLEET_GITEA_TOKEN_FILE=%h/.config/agent-fleet/messenger-gitea-token", unit)
         self.assertIn("Environment=FLEET_MESSENGER_BEADS_DIR=%h/agent-fleet/beads/messenger", unit)
         self.assertIn("Environment=BD_BIN=%h/.local/bin/bd", unit)
+
+    IO_DROP_INS = {"system.conf.d/io-accounting.conf": ("system.conf.d/io-accounting.conf",
+                                                        "[Manager]", "DefaultIOAccounting=yes"),
+                   "user.conf.d/io-accounting.conf": ("user.conf.d/io-accounting.conf",
+                                                      "[Manager]", "DefaultIOAccounting=yes"),
+                   "system/user@.service.d/delegate-io.conf": ("user@.service.d/delegate-io.conf",
+                                                               "[Service]",
+                                                               "Delegate=cpu cpuset io memory pids")}
+
+    def test_io_accounting_drop_ins_enable_accounting_and_delegate_io(self):
+        for installed, (repo, section, setting) in self.IO_DROP_INS.items():
+            with self.subTest(installed):
+                lines = [line for line in (SRC / "systemd" / repo).read_text().splitlines()
+                         if line and not line.startswith("#")]
+                self.assertEqual(lines, [section, setting])
+
+    def test_deploy_installs_missing_io_drop_ins_root_owned_and_asks_for_a_reboot(self):
+        result, log = self.deploy(io_etc={})
+        self.assertEqual(self.io_files, {
+            installed: ((SRC / "systemd" / repo).read_text(), 0o644)
+            for installed, (repo, _, _) in self.IO_DROP_INS.items()})
+        installs = [line for line in log if line.startswith("sudo install -D ")]
+        self.assertEqual(len(installs), 3)
+        for line in installs:
+            self.assertIn("-m 0644 -o root -g root", line)
+        self.assertIn("reboot devhost for them to take effect", result.stdout)
+        self.assertIn("dest=/etc/systemd/", log[self.index(log, "io-accounting:")])
+
+    def test_deploy_rewrites_only_io_drop_ins_whose_content_differs(self):
+        current = {installed: (SRC / "systemd" / repo).read_text()
+                   for installed, (repo, _, _) in self.IO_DROP_INS.items()}
+        result, log = self.deploy(io_etc=current)
+        self.assertFalse([line for line in log if line.startswith("sudo install -D ")])
+        self.assertNotIn("reboot", result.stdout)
+        stale = {**current, "user.conf.d/io-accounting.conf": "old\n"}
+        result, log = self.deploy(io_etc=stale)
+        installs = [line for line in log if line.startswith("sudo install -D ")]
+        self.assertEqual(len(installs), 1)
+        self.assertIn("user.conf.d/io-accounting.conf", installs[0])
+        self.assertEqual(self.io_files["user.conf.d/io-accounting.conf"][0],
+                         current["user.conf.d/io-accounting.conf"])
+        self.assertIn("reboot devhost", result.stdout)
+
+    def test_io_drop_ins_never_reload_or_reboot_and_a_failed_install_stops_the_deploy(self):
+        _, log = self.deploy(io_state="io-accounting: /etc/systemd/user.conf.d/io-accounting.conf")
+        line = log[self.index(log, "io-accounting:")]
+        for word in ("daemon-reexec", "daemon-reload", "reboot", "systemctl"):
+            self.assertNotIn(word, line)
+        result, _ = self.deploy(io_state="", ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not install the IO accounting drop-ins", result.stderr)
+        self.assertNotIn("deploy OK", result.stdout)
 
 
 if __name__ == "__main__":

@@ -270,6 +270,25 @@ beads_state="$(ssh "$HOST" "changed=; for u in beads-dolt.service beads-backup.t
      else echo 'beads-server: ~/beads-server or dolt missing; not started'; fi")"
 echo "$beads_state"
 
+# IO accounting (vap-y31d): systemd drop-ins so every unit and container scope
+# reports the bytes it wrote. A file is rewritten only when its content
+# differs. systemd reads them at boot, so nothing is reloaded here: a changed
+# file is reported and the operator reboots devhost when it suits.
+scp -r "$SRC/systemd" "$HOST:$remote_stage/"
+io_state="$(ssh "$HOST" "changed=; for pair in system.conf.d/io-accounting.conf:system.conf.d \
+    user.conf.d/io-accounting.conf:user.conf.d user@.service.d/delegate-io.conf:system/user@.service.d; do \
+    src='$remote_stage/systemd/'\${pair%%:*}; dest=/etc/systemd/\${pair#*:}/\${src##*/}; \
+    sudo cmp -s \$src \$dest && continue; \
+    sudo install -D -m 0644 -o root -g root \$src \$dest || exit 1; \
+    changed=\"\$changed \$dest\"; done; \
+  echo \"io-accounting:\${changed:- unchanged}\"")"
+case "$io_state" in
+  "io-accounting: unchanged") ;;
+  "io-accounting: /"*)
+    echo "IO accounting drop-ins changed (${io_state#io-accounting: }); reboot devhost for them to take effect" ;;
+  *) echo "could not install the IO accounting drop-ins: ${io_state:-no output}" >&2; exit 1 ;;
+esac
+
 # The scanner and Messenger share one venv: OpenCode workers need httpx.
 # It must exist before the scan timer runs the scanner from it.
 scp "$SRC/messenger-requirements.txt" "$HOST:/tmp/fleet-messenger-requirements.txt"
