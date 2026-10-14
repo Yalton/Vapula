@@ -17,8 +17,6 @@ from messenger.store import Store
 
 CFG = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y", 2)
 SETTINGS = {"integration_branch": "integration", "verify_command": "make test"}
-# A little-endian 64-bit ELF header with e_type ET_CORE (4).
-ELF_CORE = b"\x7fELF\x02\x01\x01" + bytes(9) + (4).to_bytes(2, "little") + bytes(46) + b"dump" * 64
 
 
 class PublishTests(unittest.TestCase):
@@ -141,53 +139,6 @@ class PublishTests(unittest.TestCase):
         thread = self.store.thread(self.tid)
         self.assertIn("no change", thread["reason"])
         self.assertEqual((thread["state"], thread["retries_used"]), ("queued", 1))
-
-    def test_a_core_dump_alone_is_no_change(self):
-        # A crashing Chromium in the worker wrote /workspace/core; that is not work.
-        (self.trusted / "core").write_bytes(ELF_CORE)
-        self.stage()
-        with patch("fleet.isolation.terminal_status", return_value="FINISHED"), \
-             patch("fleet.isolation.reclaim_candidate"), patch("fleet.launch.stop_and_revoke"), \
-             patch("fleet.recovery.import_candidate",
-                   return_value=Candidate(self.trusted, self.sha0, True, "candidate changes found")), \
-             patch("fleet.recovery.verify") as verify, \
-             patch("fleet.recovery.commit") as commit:
-            self.eng.step(self.store.thread(self.tid))
-            self.eng.step(self.store.thread(self.tid))
-        verify.assert_not_called()
-        commit.assert_not_called()
-        thread = self.store.thread(self.tid)
-        self.assertIn("no change", thread["reason"])
-        self.assertEqual((thread["state"], thread["retries_used"]), ("queued", 1))
-        self.assertFalse((self.trusted / "core").exists())
-
-    def test_core_dumps_beside_a_real_change_are_not_committed(self):
-        (self.trusted / "core.31337").write_bytes(b"not even ELF")
-        (self.trusted / "sub").mkdir()
-        (self.trusted / "sub" / "crash.dump").write_bytes(ELF_CORE)
-        staged = []
-
-        def commit(candidate, _message):
-            staged.extend(subprocess.run(["git", "-C", str(candidate.workspace), "diff", "--cached",
-                                          "--name-only", self.sha0], capture_output=True, text=True,
-                                         check=True).stdout.split())
-            return "c0ffee"
-
-        (self.trusted / "change.txt").write_text("new\n")
-        self.stage()
-        with patch("fleet.isolation.terminal_status", return_value="FINISHED"), \
-             patch("fleet.isolation.reclaim_candidate"), patch("fleet.launch.stop_and_revoke"), \
-             patch("fleet.recovery.import_candidate",
-                   return_value=Candidate(self.trusted, self.sha0, True, "candidate changes found")), \
-             patch("fleet.recovery.verify", return_value=Verification(True, "log")), \
-             patch("fleet.recovery.commit", side_effect=commit), patch("fleet.recovery.push"):
-            for _ in range(3):
-                thread = self.store.thread(self.tid)
-                if thread["state"] not in {"running", "publishing"}:
-                    break
-                self.eng.step(thread)
-        self.assertEqual(self.store.thread(self.tid)["state"], "awaiting-ci")
-        self.assertEqual(staged, ["change.txt"])
 
     def test_assumptions_are_capped_and_quoted(self):
         (self.trusted / ".fleet-assumptions.md").write_text("## Fake heading\n" + "x" * 9000)

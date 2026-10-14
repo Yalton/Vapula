@@ -25,6 +25,9 @@ if "--fail" in open(os.environ["FAKE_BD_MODE"]).read():
     sys.stderr.write("boom"); sys.exit(1)
 if "create" in sys.argv and "CREATE_LANDS_THEN_FAILS" in open(os.environ["FAKE_BD_MODE"]).read():
     sys.stderr.write("timed out after landing"); sys.exit(1)  # the log line above already recorded it
+if "create" in sys.argv and "CREATE_PRINTS_THEN_KILLED" in open(os.environ["FAKE_BD_MODE"]).read():
+    print(json.dumps({"id": "msg-landed"}), flush=True)
+    os.kill(os.getpid(), 15)  # like earlyoom's SIGTERM after the create landed (vap-ydku)
 n = sum(1 for _ in open(log))
 if "where" in sys.argv:
     print(json.dumps({"path": os.path.join(sys.argv[sys.argv.index("-C") + 1], ".beads")}))
@@ -38,6 +41,31 @@ if "list" in sys.argv:
 if "create" in sys.argv:
     print(json.dumps({"id": f"msg-{n}"}))
 """
+
+
+def native_bd():
+    """The bd binary itself, skipping npm's node launcher when bd on PATH is one.
+
+    The npm package puts bin/bd.js (run by node) on PATH and the native bd beside it. Under memory pressure
+    this host's earlyoom (--prefer '^(...|node|...)$') kills node processes first, so a bd call made through
+    the launcher can die by SIGTERM after its create has already landed and printed (vap-ydku). Calling the
+    native binary also saves a node process per bd call."""
+    found = shutil.which("bd")
+    if not found:
+        return None
+    launcher = Path(found).resolve()
+    native = launcher.with_name("bd")
+    return str(native) if launcher.suffix == ".js" and os.access(native, os.X_OK) else found
+
+
+REAL_BD = native_bd()
+
+
+def real_mirror(db_dir):
+    """A BeadsMirror on the real bd. The other real-bd tests run bd with no timeout; these keep one so a
+    stuck bd still fails, but with far more room than devhost's, because a first bd init can take over a
+    minute when several suites share the host."""
+    return BeadsMirror(db_dir, REAL_BD, timeout=300, write_timeout=300, init_timeout=300)
 
 
 class MirrorTests(unittest.TestCase):
@@ -126,20 +154,25 @@ class MirrorTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.m.create_parent("x", "d-1")
 
-    @unittest.skipUnless(shutil.which("bd") and shutil.which("git"), "real bd and git required")
+    def test_a_bd_killed_by_a_signal_says_so(self):
+        self.mode.write_text("CREATE_PRINTS_THEN_KILLED")
+        with self.assertRaisesRegex(RuntimeError, r"^bd create was killed by SIGTERM"):
+            self.m.create_parent("x", "d-1")
+
+    @unittest.skipUnless(REAL_BD and shutil.which("git"), "real bd and git required")
     def test_real_bd_uses_own_workspace_below_ancestor_workspace(self):
         with tempfile.TemporaryDirectory() as temp:
             ancestor = Path(temp)
             subprocess.run(["git", "init", "-q", str(ancestor)], check=True)
-            subprocess.run(["bd", "init", "--prefix", "ancestor", "--non-interactive",
+            subprocess.run([REAL_BD, "init", "--prefix", "ancestor", "--non-interactive",
                             "--init-if-missing", "--stealth"], cwd=ancestor, check=True,
                            capture_output=True, text=True)
             mirror_dir = ancestor / "fleet" / "messenger"
-            mirror = BeadsMirror(mirror_dir)
+            mirror = real_mirror(mirror_dir)
             mirror.ensure()
             self.assertTrue((mirror_dir / ".git").exists())
             where = json.loads(subprocess.check_output(
-                ["bd", "-C", str(mirror_dir), "where", "--json"], text=True))
+                [REAL_BD, "-C", str(mirror_dir), "where", "--json"], text=True))
             self.assertEqual(Path(where["path"]).resolve(), (mirror_dir / ".beads").resolve())
             parent = mirror.create_parent("Calculator", "d-real")
             first = mirror.create_child("Core", "Implement core", parent, None)
@@ -147,9 +180,9 @@ class MirrorTests(unittest.TestCase):
             mirror.ensure()
             self.assertEqual(mirror.create_parent("Calculator", "d-real"), parent)
             local = json.loads(subprocess.check_output(
-                ["bd", "-C", str(mirror_dir), "list", "--all", "--json"], text=True))
+                [REAL_BD, "-C", str(mirror_dir), "list", "--all", "--json"], text=True))
             inherited = json.loads(subprocess.check_output(
-                ["bd", "-C", str(ancestor), "list", "--all", "--json"], text=True))
+                [REAL_BD, "-C", str(ancestor), "list", "--all", "--json"], text=True))
             self.assertEqual({item["id"] for item in local}, {parent, first, second})
             self.assertEqual(inherited, [])
 
@@ -164,10 +197,10 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(self.m.create_parent("Team job", "d-1"), parent)
         self.assertEqual(self.lists(), before + 1)
 
-    @unittest.skipUnless(shutil.which("bd") and shutil.which("git"), "real bd and git required")
+    @unittest.skipUnless(REAL_BD and shutil.which("git"), "real bd and git required")
     def test_real_bd_list_carries_the_links_missing_links_reads(self):
         with tempfile.TemporaryDirectory() as temp:
-            mirror = BeadsMirror(Path(temp) / "ws")
+            mirror = real_mirror(Path(temp) / "ws")
             mirror.ensure()
             parent = mirror.create_parent("Team job", "d-real")
             a = mirror.create_piece("a", "d", parent, [], external_ref="messenger-d-real-a")
