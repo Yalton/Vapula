@@ -112,6 +112,27 @@ class FleetVerifyTests(TeamCase):
         self.assertEqual(self.git.create_status.call_args.args[1:3], ("pushed-meanwhile", "failure"))
         self.assertEqual(self.git.merge.call_count, 1)
 
+    def test_a_failed_re_read_after_a_409_waits_for_the_next_tick(self):
+        p = self.approved()
+        self.pull(p["commit_sha"])
+        self.tick()  # success posted
+        reply = self.git.pull.return_value
+
+        def gitea_down(repo, number, head=None):
+            self.git.pull.side_effect = gitea.GiteaError(502, "GET pull: bad gateway")
+            raise gitea.GiteaError(409, "POST merge: merge failed because of conflict")
+        self.git.merge.side_effect = gitea_down
+        self.tick()  # neither raises nor counts the 409
+        q = self.store.piece(self.job, "p1")
+        self.assertEqual(q["state"], "awaiting-ci")
+        self.assertNotIn("(1/3)", q["note"])
+        self.assertNotEqual(self.thread()["state"], "needs-you")
+        self.git.pull.side_effect = None
+        self.git.pull.return_value = reply
+        self.git.merge.side_effect = None
+        self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "merged")
+
     def test_a_merge_409_on_an_unchanged_head_needs_you_after_three(self):
         p = self.approved()
         self.pull(p["commit_sha"])
@@ -338,15 +359,21 @@ class GiteaStatusTests(unittest.TestCase):
                           "/repos/o/r/contents/.github/workflows?ref=integration"])
         with patch.object(self.client, "request", side_effect=[missing, workflow]):
             self.assertTrue(self.client.has_workflows("o/r", "abc"))
-        # .gitea/workflows exists, so Gitea never reads .github/workflows: no workflow runs.
-        with patch.object(self.client, "request",
-                          side_effect=[[{"type": "file", "name": "README.md", "path": ".gitea/workflows/README.md"}],
-                                       workflow]) as req:
-            self.assertFalse(self.client.has_workflows("o/r", "abc"))
-        self.assertEqual(len(req.call_args_list), 1)
         with patch.object(self.client, "request", side_effect=gitea.GiteaError(502, "down")):
             with self.assertRaises(gitea.GiteaError):
                 self.client.has_workflows("o/r", "abc")
+
+    def test_a_github_workflow_beside_a_gitea_dir_without_one_counts_as_ci(self):
+        # Gitea 1.27 reads only .gitea/workflows when it exists and would run nothing here; the
+        # fleet still treats .github/workflows/ci.yml as CI, so it never posts beside real CI.
+        readme = [{"type": "file", "name": "README.md", "path": ".gitea/workflows/README.md"}]
+        workflow = [{"type": "file", "name": "ci.yml", "path": ".github/workflows/ci.yml"}]
+        with patch.object(self.client, "request", side_effect=[readme, workflow]) as req:
+            self.assertTrue(self.client.has_workflows("o/r", "abc"))
+        self.assertEqual(req.call_args_list[-1].args[0], "/repos/o/r/contents/.github/workflows?ref=abc")
+        missing = gitea.GiteaError(404, "object does not exist")
+        with patch.object(self.client, "request", side_effect=[readme, missing]):
+            self.assertFalse(self.client.has_workflows("o/r", "abc"))
 
     def test_a_workflow_in_a_subdirectory_counts(self):
         # Gitea 1.27 lists the workflow directory recursively (ListEntriesRecursiveFast in
@@ -358,7 +385,8 @@ class GiteaStatusTests(unittest.TestCase):
             self.assertTrue(self.client.has_workflows("o/r", "abc"))
         self.assertEqual(req.call_args_list[-1].args[0], "/repos/o/r/contents/.gitea/workflows/ci?ref=abc")
         replies = [[{"type": "dir", "name": "ci", "path": ".gitea/workflows/ci"}],
-                   [{"type": "file", "name": "test.json", "path": ".gitea/workflows/ci/test.json"}]]
+                   [{"type": "file", "name": "test.json", "path": ".gitea/workflows/ci/test.json"}],
+                   gitea.GiteaError(404, "object does not exist")]
         with patch.object(self.client, "request", side_effect=replies):
             self.assertFalse(self.client.has_workflows("o/r", "abc"))  # only .yml and .yaml
 

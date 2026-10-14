@@ -1362,7 +1362,12 @@ class TeamRunner:
         moved during the merge, merge or rebase conflicts, unrelated histories and a rejected push.
         A moved head is waited out; the rest repeat on an unchanged head and, after MERGE_CONFLICTS,
         the job needs you."""
-        current = (self.e.git.pull(p["repo"], number).get("head") or {}).get("sha")
+        try:
+            current = ((self.e.git.pull(p["repo"], number) or {}).get("head") or {}).get("sha")
+        except Exception as exc2:  # noqa: BLE001 - unknown head: nothing counts, the next tick looks again
+            self._log_once(job, f"piece {p['id']}: re-reading pull request #{number} after a 409: "
+                                f"{self.e._clean(exc2, 200)}")
+            return
         key = (job["id"], p["id"])
         if current != head:
             self._merge_refusals.pop(key, None)

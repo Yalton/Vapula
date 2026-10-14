@@ -156,8 +156,11 @@ class Client:
         modules/actions/workflows.go ListWorkflows takes the first directory of WORKFLOW_DIRS
         (default .gitea/workflows, then .github/workflows) that exists in the commit and lists it
         recursively (ListEntriesRecursiveFast), keeping entries whose name ends in .yml or .yaml.
-        So .github/workflows is read only when .gitea/workflows is absent, and a file in a
-        subdirectory counts. This assumes the server keeps the default WORKFLOW_DIRS.
+        So Gitea reads .github/workflows only when .gitea/workflows is absent, and a file in a
+        subdirectory counts. This check is more conservative than that: a workflow in either
+        directory counts, so a .gitea/workflows that holds no workflow beside a
+        .github/workflows/ci.yml still reads as CI. The fleet must never post fleet/verify beside
+        what may be real CI (another WORKFLOW_DIRS setting, a Gitea version that reads both).
         """
         for top in WORKFLOW_DIRS:
             try:
@@ -182,7 +185,6 @@ class Client:
                             return True  # too many to list: assume CI, so the fleet never posts beside it
                         listing = self._contents(repo, path, ref)
                         pending.append(listing if isinstance(listing, list) else [])
-            return False  # the first existing directory decides, as in Gitea
         return False
 
     def _contents(self, repo, path, ref):
