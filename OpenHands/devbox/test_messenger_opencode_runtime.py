@@ -758,6 +758,53 @@ class RuntimeModelTests(unittest.TestCase):
         row = self._row(thread_id, message_id)
         self.assertEqual((row["delivered_attempt"], row["push_attempt"]), (None, None))
 
+    def test_a_push_in_flight_when_a_turn_ends_resolves_before_the_next_steered_turn(self):
+        push, gate = self._gated_push()
+        thread_id, attempt, message_id, session = self._push_setup(push)
+        session.harness.finish_push = MagicMock(return_value=False)  # the first turn already ended
+        session.harness.take_unanswered_pushes = MagicMock(return_value=[])
+        self.assertTrue(self.runtime.push_urgent(attempt, message_id, "urgent"))
+        order = []
+        finish = self.store.finish_agent_push
+
+        def finish_and_note(*args, **kwargs):
+            order.append("push recorded")
+            return finish(*args, **kwargs)
+
+        async def turn(prompt, _emit):
+            order.append(f"turn {prompt.message_id}")
+            if prompt.message_id == "m1":
+                session.messages.put_nowait(("m2", "steered"))  # the owner steered meanwhile
+                asyncio.get_running_loop().call_soon(gate.set)  # resolves only once the turn ended
+            return TurnOutcome(success=True)
+        session.harness.run_prompt = AsyncMock(side_effect=turn)
+        with patch.object(self.store, "finish_agent_push", side_effect=finish_and_note):
+            self.runtime._call(self.runtime._work(session, ("m1", "prompt")), timeout=10)
+        self.assertEqual(order, ["turn m1", "push recorded", "turn m2"])
+        # Judged against the turn it joined (which ended first), not left for the next turn's end.
+        self.assertEqual(session.late_pushes, [])
+        row = self._row(thread_id, message_id)
+        self.assertEqual((row["delivered_attempt"], row["push_attempt"]), (None, None))
+
+    def test_a_refused_push_is_noted_once_per_message(self):
+        thread_id, attempt, message_id, session = self._push_setup(AsyncMock(return_value=False))
+        for _ in range(3):
+            session.push_retry_at = 0
+            self.assertFalse(self.runtime.push_urgent(attempt, message_id, "urgent", wait=5))
+        self.assertEqual(session.harness.push_prompt.await_count, 3)
+        notes = self._notices(thread_id)
+        self.assertEqual(len(notes), 1)
+        self.assertIn(f"OpenCode refused urgent message {message_id}", notes[0])
+        self.assertIn("It stays unread", notes[0])
+
+    def test_push_backing_off_reads_the_session_without_a_loop_call(self):
+        thread_id, attempt, message_id, session = self._push_setup(AsyncMock(return_value=False))
+        self.assertFalse(self.runtime.push_backing_off(attempt))
+        self.assertFalse(self.runtime.push_urgent(attempt, message_id, "urgent", wait=5))
+        with patch.object(self.runtime, "_call", side_effect=AssertionError("blocked on the loop")):
+            self.assertTrue(self.runtime.push_backing_off(attempt))
+            self.assertFalse(self.runtime.push_backing_off(dict(attempt, id=attempt["id"] + 1)))
+
     def test_a_failed_unsteer_is_retried_once_then_noted(self):
         for failures, noted in ((1, False), (2, True)):
             with self.subTest(failures=failures):

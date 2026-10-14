@@ -511,9 +511,11 @@ class HarnessTimingTests(unittest.IsolatedAsyncioTestCase):
         """A turn whose original prompt is answered, with an accepted push still unanswered at idle."""
         self.harness.push_grace_seconds = 0
         self.client.open_gate.set()
-        self.emitted = []
+        self.emitted, self.emit_override = [], None
 
         async def emit(event):
+            if self.emit_override is not None:
+                return await self.emit_override(event)
             self.emitted.append(event)
         running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), emit))
         await asyncio.wait_for(self.client.posted.wait(), 2)
@@ -549,6 +551,32 @@ class HarnessTimingTests(unittest.IsolatedAsyncioTestCase):
         outcome = await asyncio.wait_for(running, 2)
         self.assertTrue(outcome.success)
         self.assertEqual(self.harness.take_unanswered_pushes(), ["msg_urgent"])
+
+    async def test_the_grace_waits_for_a_push_submitted_during_it(self):
+        running = await self._uncovered_idle()
+        late = None
+
+        async def push_during_the_grace(event):
+            nonlocal late
+            self.emitted.append(event)
+            if event.get("type") == "compaction" and late is None:
+                self.client.post_gate = asyncio.Event()
+                late = asyncio.create_task(self.harness.push_prompt(HarnessPrompt("m3", "later"),
+                                                                    user_id="msg_during"))
+                await asyncio.sleep(0)  # it is pending, its POST held, before the grace runs out
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        # Not activity, so the grace stays on; its timeline event lets the test push mid-grace.
+        await self.client.queue.put({"type": "session.compacted", "properties": {"sessionID": "ses_1"}})
+        self.emit_override = push_during_the_grace
+        for _ in range(50):  # the stream is empty and the grace is over: only the push holds it
+            await asyncio.sleep(0)
+        self.assertIsNotNone(late)
+        self.assertFalse(running.done(), "the grace settled with a push still in flight")
+        self.client.post_gate.set()
+        self.assertTrue(await asyncio.wait_for(late, 2))
+        self.assertTrue(self.harness.finish_push("msg_during", accepted=True))  # the turn took it
+        self.assertTrue((await asyncio.wait_for(running, 2)).success)
+        self.assertEqual(self.harness.take_unanswered_pushes(), ["msg_urgent", "msg_during"])
 
     async def test_a_push_resolved_after_its_turn_ended_is_refused(self):
         self.client.open_gate.set()

@@ -660,6 +660,10 @@ class OpenCodeHarness:
                                                    source_event_id=source_id)
                         if translator.error:
                             return TurnOutcome(success=False, error=translator.error)
+                        # A push submitted during the grace resolves first (bounded by the
+                        # turn's own timeout, as at an idle), so an accepted one is reported
+                        # unanswered rather than refused as late.
+                        await turn.pushes_done.wait()
                         return TurnOutcome(success=True)
                     if _session_activity(event, turn.submitted_pushes):
                         grace_deadline = None

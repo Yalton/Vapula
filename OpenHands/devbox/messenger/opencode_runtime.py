@@ -54,6 +54,7 @@ class _Session:
     push_messages: dict[str, int] = field(default_factory=dict)  # OpenCode user ID -> message id
     push_retry_at: float = 0.0  # loop time before which no new push starts
     late_pushes: list[str] = field(default_factory=list)  # accepted after their turn ended
+    refusal_noted: set[int] = field(default_factory=set)  # message ids with a refusal notice
     task: asyncio.Task | None = None
     accepting: bool = False
 
@@ -159,6 +160,10 @@ class OpenCodeRuntime:
                     outcome = TurnOutcome(success=False, error="Steering delivery could not be confirmed")
                 terminal = TurnSettlement(message_id).terminal_event(outcome)
                 terminal["timestamp"] = now()
+                # Every turn's end, before the next steered turn or settling (which releases
+                # the attempt's reservations): a push still in flight resolves (or is
+                # cancelled) now, so its acceptance is judged against the turn it joined.
+                await self._drain_pushes(session)
                 following = None
                 if outcome.success or outcome.cancelled:
                     try:
@@ -171,9 +176,7 @@ class OpenCodeRuntime:
                     self._event(session, terminal)
                     continue
                 session.accepting = False
-                # Before settling, which releases the attempt's reservations: a push still in
-                # flight resolves (or is cancelled), so its acceptance is not recorded after.
-                await self._drain_pushes(session)
+                await self._drain_pushes(session)  # one may have started since
                 self._unsteer_unanswered(session)
                 self.store.settle_opencode_attempt(
                     session.attempt_id, session.thread_id, terminal,
@@ -283,6 +286,12 @@ class OpenCodeRuntime:
             session.pushed_message_ids.add(message_id)
         if not accepted:
             session.push_retry_at = loop.time() + PUSH_RETRY_SECONDS
+            if recorded and message_id not in session.refusal_noted:  # once per message and attempt
+                session.refusal_noted.add(message_id)
+                self._notice(session, f"{push_id}-refused",
+                             f"OpenCode refused urgent message {message_id} (no turn to queue it on, or it "
+                             f"rejected the request). It stays unread; pushes pause for {PUSH_RETRY_SECONDS}"
+                             " seconds, and the worker can still read it with read_inbox.")
         if problem:
             self._notice(session, f"{push_id}-unrecorded",
                          f"OpenCode {'took' if accepted else 'refused'} urgent message {message_id}, but "
@@ -306,13 +315,13 @@ class OpenCodeRuntime:
 
     def push_backing_off(self, attempt) -> bool:
         """Whether the attempt's session is waiting out PUSH_RETRY_SECONDS after a refused or
-        uncertain push, so the caller need not try one (push_urgent would refuse it)."""
-        return self._call(self._push_backing_off(attempt["container"], attempt["id"]), timeout=10)
+        uncertain push, so the caller need not try one (push_urgent would refuse it).
 
-    async def _push_backing_off(self, name: str, attempt_id: int) -> bool:
-        session = self._sessions.get(name)
-        return (session is not None and session.attempt_id == attempt_id
-                and asyncio.get_running_loop().time() < session.push_retry_at)
+        Read from the caller's thread without a loop call, so it never blocks: the loop thread
+        only replaces a float, and loop.time() is time.monotonic() on asyncio's loops."""
+        session = self._sessions.get(attempt["container"])
+        return (session is not None and session.attempt_id == attempt["id"]
+                and self._loop.time() < session.push_retry_at)
 
     def _notice(self, session: _Session, key: str, text: str) -> None:
         """A controller notice in the attempt's timeline (a "noted" tool call, not a turn)."""
