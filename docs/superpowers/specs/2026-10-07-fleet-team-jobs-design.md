@@ -231,7 +231,14 @@ A piece's states: `pending` → `building` → `reviewing` → `publishing` →
    `integration` branch, wait for CI and merge, as for direct chats. A pull
    request that conflicts because another piece merged first gets one rebase
    attempt by the builder (reviewed again); a second conflict makes the piece
-   `stuck`.
+   `stuck`. A repository with no CI workflow (no `.gitea/workflows` or
+   `.github/workflows` file on its integration branch or in the pull request
+   head), such as one the New team job dialog just created, reports no checks.
+   For it the controller posts its own `fleet/verify` commit status on the
+   head: `success` when the head is the commit whose tree its verify_command
+   passed in step 2, `failure` (and the piece is `stuck`) for any other head.
+   It posts nothing where real CI exists or has reported, and the piece's
+   builder timeline shows one notice per head saying it did so.
 6. **Failure:** a builder attempt that fails the gates gets today's one
    automatic retry, then the piece is `stuck`.
 

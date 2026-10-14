@@ -11,6 +11,10 @@ from urllib.parse import quote, urlencode
 
 from fleet import merge, project
 
+# Where Gitea Actions looks for workflow files: its own directory and GitHub's.
+WORKFLOW_DIRS = (".gitea/workflows", ".github/workflows")
+STATUS_DESCRIPTION_LIMIT = 140
+
 
 class GiteaError(RuntimeError):
     def __init__(self, status, detail):
@@ -144,6 +148,26 @@ class Client:
     def check_state(self, repo, sha):
         status = self.request(f"/repos/{repo}/commits/{sha}/status") or {}
         return merge.check_state(status.get("statuses") or [])
+
+    def has_workflows(self, repo, ref):
+        """True when *ref* holds a workflow file in either directory Gitea Actions reads."""
+        for directory in WORKFLOW_DIRS:
+            try:
+                found = self.request(f"/repos/{repo}/contents/{directory}?ref={quote(ref, safe='')}")
+            except GiteaError as exc:
+                if exc.status == 404:
+                    continue
+                raise
+            if isinstance(found, list) and any(
+                    isinstance(entry, dict) and entry.get("type") == "file"
+                    and str(entry.get("name") or "").endswith((".yml", ".yaml")) for entry in found):
+                return True
+        return False
+
+    def create_status(self, repo, sha, state, context, description):
+        """Post a commit status on *sha*. Gitea requires write access to the repository's code."""
+        self.request(f"/repos/{repo}/statuses/{sha}", "POST", {
+            "state": state, "context": context, "description": description[:STATUS_DESCRIPTION_LIMIT]})
 
     def merge(self, repo, number):
         self.request(f"/repos/{repo}/pulls/{number}/merge", "POST", {"Do": "merge"})

@@ -34,6 +34,10 @@ TURN_EVENTS = ("token", "text", "tool_call")
 EARLIER_LOOKBACK = 10_000  # earlier messages read for a prompt: all of them, to count those not shown
 EXHAUSTED = "budget exhausted"  # the credential broker's refusal once a worker's budget is spent
 PUSH_BACKOFF_SECONDS = 30  # after a failed urgent push, a job's next pushes wait this long
+# A repository without CI workflows gets this commit status from the controller's own verify (vap-1gq0).
+FLEET_VERIFY_CONTEXT = "fleet/verify"
+FLEET_VERIFY_NOTICE = "fleet: own check"  # the piece timeline's notice that the fleet posted it
+CI_RECHECK_SECONDS = 600  # how long "this repository has no CI" is believed before Gitea is asked again
 
 
 def repo_dir(repo):
@@ -73,6 +77,8 @@ class TeamRunner:
         self._mirror_ready = False  # the messenger bd workspace was ensured by this controller
         self._repeating = {}  # job id -> the error last logged for a job that retries it every tick
         self._push_backoff = {}  # job id -> time.monotonic() before which no urgent push is tried
+        self._integration_ci = {}  # (job id, repo) -> (integration branch has a CI workflow, checked at)
+        self._head_ci = {}  # (repo, head sha) -> that commit has a CI workflow; a commit never changes
 
     # -- the loop
     def tick(self):
@@ -1286,6 +1292,8 @@ class TeamRunner:
         if state == "red":
             return self._stuck(job, p, f"CI failed on pull request #{number}")
         if state == "none":
+            if head and not self._has_ci(job, p, head):
+                return self._fleet_verify(job, p, number, head)
             created = base.datetime.fromisoformat(pull["created_at"].replace("Z", "+00:00")).timestamp()
             if self.e.clock() - created > base.NO_CHECKS_SECONDS:
                 self._stuck(job, p, f"no CI checks reported on pull request #{number} after 30 minutes")
@@ -1312,7 +1320,62 @@ class TeamRunner:
         self.e.git.merge(repo, number)
         self._merged(job, p)
 
+    def _has_ci(self, job, p, head):
+        """Whether Gitea Actions would check this pull request: a workflow on the integration branch or
+        in the head commit (a piece may add one). The integration answer is cached per job and repo
+        until a piece merges there or CI_RECHECK_SECONDS pass; a head's answer never changes."""
+        repo = p["repo"]
+        key = (job["id"], repo)
+        cached = self._integration_ci.get(key)
+        if cached is None or self.e.clock() - cached[1] > CI_RECHECK_SECONDS:
+            branch = self._repo_settings(repo)["integration_branch"]
+            cached = (bool(self.e.git.has_workflows(repo, branch)), self.e.clock())
+            self._integration_ci[key] = cached
+        if cached[0]:
+            return True
+        if (repo, head) not in self._head_ci:
+            self._head_ci[(repo, head)] = bool(self.e.git.has_workflows(repo, head))
+        return self._head_ci[(repo, head)]
+
+    def _fleet_verify(self, job, p, number, head):
+        """Post the fleet/verify status on a pull request head in a repository without CI.
+
+        Success only when the head is the commit the controller's own verify_command passed:
+        _building sets commit_sha only after the gate's verification of exactly that tree, and a
+        rebuild clears it. Any other head was never verified, so it gets a failure and the piece sticks.
+        """
+        command = self._repo_settings(p["repo"])["verify_command"]
+        if head == p["commit_sha"]:
+            state, description = "success", f"{command} passed on this commit"
+            text = (f"{p['repo']} has no CI workflow (.gitea/workflows or .github/workflows), so the fleet "
+                    f"posted its own {FLEET_VERIFY_CONTEXT} check on pull request #{number}: success, because "
+                    f"`{command}` passed on {head[:12]} when the controller verified this piece.")
+        else:
+            state, description = "failure", "the fleet did not verify this commit"
+            text = (f"{p['repo']} has no CI workflow (.gitea/workflows or .github/workflows), so the fleet "
+                    f"posted its own {FLEET_VERIFY_CONTEXT} check on pull request #{number}: failure, because "
+                    f"its head {head[:12]} is not the commit the controller verified "
+                    f"({(p['commit_sha'] or 'none')[:12]}).")
+        try:
+            self.e.git.create_status(p["repo"], head, state, FLEET_VERIFY_CONTEXT, description)
+        except Exception as exc:  # noqa: BLE001 - shown on the piece; the no-checks timeout still applies
+            note = f"could not post {FLEET_VERIFY_CONTEXT} on pull request #{number}: {self.e._clean(exc, 300)}"
+            if p["note"] != note:
+                self.store.update_piece(job["id"], p["id"], note=note)
+            return
+        self.store.add_events(job["id"], [{
+            "id": f"fleet-verify-{p['id']}-{head}", "timestamp": now(), "type": "tool_call",
+            "tool": FLEET_VERIFY_NOTICE, "status": "noted",
+            "args": {"context": FLEET_VERIFY_CONTEXT, "state": state, "sha": head, "pull": number},
+            "output": text}], piece_id=p["id"], role="builder")
+        if state == "failure":
+            return self._stuck(job, p, f"pull request #{number}'s head {head[:12]} is not the commit the fleet "
+                                       f"verified, and {p['repo']} has no CI to check it")
+        self.store.update_piece(job["id"], p["id"], note=f"no CI in {p['repo']}: the fleet posted "
+                                                         f"{FLEET_VERIFY_CONTEXT} (success)")
+
     def _merged(self, job, p):
+        self._integration_ci.pop((job["id"], p["repo"]), None)  # the merge may have added a workflow
         self._forget_conflict(job, p)
         self.store.update_piece(job["id"], p["id"], state="merged", note="")
         if p["pr_number"]:

@@ -1,0 +1,281 @@
+"""vap-1gq0: a repository without CI gets the fleet's own fleet/verify commit status."""
+
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+from fleet import merge, project, recovery
+from messenger import engine, gitea, team_engine
+from team_fixture import TeamCase, piece
+from test_messenger_gitea import Resp
+
+
+class FleetVerifyTests(TeamCase):
+    def setUp(self):
+        super().setUp()
+        self.posted = {}  # sha -> statuses, standing in for Gitea's combined status
+        self.real = {}    # sha -> statuses a real CI reported
+        self.git.has_workflows.return_value = False
+        self.git.create_status.side_effect = lambda repo, sha, state, context, description: \
+            self.posted.setdefault(sha, []).append({"status": state, "context": context})
+        self.git.check_state.side_effect = lambda repo, sha: merge.check_state(
+            self.real.get(sha, []) + self.posted.get(sha, []))
+
+    def approved(self, pid="p1"):
+        self.tick()
+        self.lead_says({"add_pieces": [piece(pid)]})
+        self.finish("builder", pid)
+        self.tick()
+        self.review(pid, "approve")
+        return self.store.piece(self.job, pid)
+
+    def pull(self, head, **fields):
+        self.git.pull.return_value = {"state": "open", "merged": False, "mergeable": True,
+                                      "head": {"sha": head}, "created_at": "2026-10-07T10:00:00Z", **fields}
+
+    def notices(self, pid="p1"):
+        return [e["event"] for e in self.store.events(self.job)
+                if e["piece_id"] == pid and e["role"] == "builder"
+                and e["event"].get("tool") == team_engine.FLEET_VERIFY_NOTICE]
+
+    def test_no_ci_and_a_passed_verify_posts_success_and_the_piece_merges(self):
+        p = self.approved()
+        self.assertEqual(p["state"], "awaiting-ci")
+        self.pull(p["commit_sha"])
+        self.tick()
+        self.git.create_status.assert_called_once()
+        repo, sha, state, context, _ = self.git.create_status.call_args.args
+        self.assertEqual((repo, sha, state, context), ("o/r", p["commit_sha"], "success", "fleet/verify"))
+        self.tick()
+        self.git.merge.assert_called_once_with("o/r", 1)
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "merged")
+        # One visible notice that the fleet posted its own check, and why.
+        notices = self.notices()
+        self.assertEqual(len(notices), 1)
+        self.assertIn("no CI workflow", notices[0]["output"])
+        self.assertEqual(notices[0]["status"], "noted")
+        self.tick()
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_a_head_the_controller_did_not_verify_gets_failure_and_sticks(self):
+        p = self.approved()
+        self.pull("someone-else-pushed")
+        self.tick()
+        self.assertEqual(self.git.create_status.call_args.args[1:4],
+                         ("someone-else-pushed", "failure", "fleet/verify"))
+        self.assertNotEqual(p["commit_sha"], "someone-else-pushed")
+        stuck = self.store.piece(self.job, "p1")
+        self.assertEqual(stuck["state"], "stuck")
+        self.assertIn("not the commit the fleet verified", stuck["note"])
+        self.git.merge.assert_not_called()
+        self.assertIn("failure", self.notices()[0]["output"])
+
+    def test_a_failed_verify_publishes_nothing_and_posts_no_success(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        attempt = self.finish("builder", "p1")
+        self.gated[attempt["id"]] = engine.Gate(None, None, "verification failed: 1 test failed", False)
+        self.tick()
+        p = self.store.piece(self.job, "p1")
+        self.assertIn(p["state"], ("pending", "building"))  # the same tick may start the retry
+        self.assertEqual((p["commit_sha"], p["pr_number"]), ("", None))
+        self.assertEqual(p["failures"], 1)  # retried with the verify failure in its prompt
+        self.git.open_pull.assert_not_called()
+        self.git.create_status.assert_not_called()
+
+    def test_a_repository_with_ci_gets_no_fleet_status(self):
+        self.git.has_workflows.return_value = True
+        p = self.approved()
+        self.pull(p["commit_sha"])
+        created = datetime.fromisoformat("2026-10-07T10:00:00+00:00").timestamp()
+        self.eng.clock = lambda: created + 60
+        self.tick()
+        self.git.create_status.assert_not_called()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "awaiting-ci")
+        self.eng.clock = lambda: created + 1801
+        self.tick()  # the no-checks timeout is unchanged
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "stuck")
+        self.git.create_status.assert_not_called()
+
+    def test_a_piece_that_adds_a_workflow_gets_no_fleet_status(self):
+        p = self.approved()
+        self.git.has_workflows.side_effect = lambda repo, ref: ref == p["commit_sha"]
+        self.pull(p["commit_sha"])
+        self.tick()
+        self.git.create_status.assert_not_called()
+
+    def test_a_real_check_is_never_overridden(self):
+        p = self.approved()
+        self.real[p["commit_sha"]] = [{"status": "failure", "context": "ci/test"}]
+        self.pull(p["commit_sha"])
+        self.tick()
+        self.git.create_status.assert_not_called()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "stuck")
+        self.git.merge.assert_not_called()
+
+    def test_a_rebuilt_head_gets_its_own_status(self):
+        p = self.approved()
+        self.pull(p["commit_sha"], mergeable=False)
+        self.eng.clock = lambda: 0
+        self.tick()  # posts success on the first head
+        self.tick()  # green, first unmergeable sighting
+        self.eng.clock = lambda: 1000
+        self.tick()  # confirmed: rebuild
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
+        self.finish("builder", "p1")
+        self.tick()
+        self.review("p1", "approve")
+        rebuilt = self.store.piece(self.job, "p1")
+        self.assertNotEqual(rebuilt["commit_sha"], p["commit_sha"])
+        self.pull(rebuilt["commit_sha"])
+        self.tick()
+        shas = [c.args[1:3] for c in self.git.create_status.call_args_list]
+        self.assertEqual(shas, [(p["commit_sha"], "success"), (rebuilt["commit_sha"], "success")])
+        self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "merged")
+        self.assertEqual(len(self.notices()), 2)
+
+    def test_a_stale_status_is_not_reused_for_a_new_head(self):
+        p = self.approved()
+        self.posted[p["commit_sha"]] = [{"status": "success", "context": "fleet/verify"}]
+        self.pull("new-unverified-head")
+        self.tick()
+        self.git.merge.assert_not_called()
+        self.assertEqual(self.git.create_status.call_args.args[1:3], ("new-unverified-head", "failure"))
+
+    def test_detection_is_cached_and_rechecked(self):
+        p = self.approved()
+        self.git.check_state.side_effect = lambda repo, sha: "none"
+        self.git.create_status.side_effect = None
+        self.pull(p["commit_sha"])
+        self.eng.clock = lambda: 1000
+        self.tick()
+        self.tick()
+        self.tick()
+        integration = [c for c in self.git.has_workflows.call_args_list if c.args[1] == "integration"]
+        head = [c for c in self.git.has_workflows.call_args_list if c.args[1] == p["commit_sha"]]
+        self.assertEqual((len(integration), len(head)), (1, 1))
+        self.eng.clock = lambda: 1000 + team_engine.CI_RECHECK_SECONDS + 1
+        self.git.has_workflows.return_value = True  # the owner added CI by hand
+        self.git.create_status.reset_mock()
+        self.tick()
+        integration = [c for c in self.git.has_workflows.call_args_list if c.args[1] == "integration"]
+        self.assertEqual(len(integration), 2)
+        self.git.create_status.assert_not_called()
+
+    def test_a_merge_rechecks_detection(self):
+        self.eng.team._integration_ci[(self.job, "o/r")] = (False, self.eng.clock())
+        self.approved()
+        self.git.pull.return_value = {"state": "closed", "merged": True}
+        self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "merged")
+        self.assertNotIn((self.job, "o/r"), self.eng.team._integration_ci)
+
+    def test_a_refused_status_post_is_shown_on_the_piece(self):
+        p = self.approved()
+        self.git.create_status.side_effect = gitea.GiteaError(403, "POST /repos/o/r/statuses: forbidden")
+        self.pull(p["commit_sha"])
+        self.tick()
+        q = self.store.piece(self.job, "p1")
+        self.assertEqual(q["state"], "awaiting-ci")
+        self.assertIn("could not post fleet/verify", q["note"])
+        self.assertEqual(self.notices(), [])
+
+
+class GiteaStatusTests(unittest.TestCase):
+    def setUp(self):
+        self.client = gitea.Client("https://git.example", "SECRET")
+
+    def test_create_status_posts_to_the_sha(self):
+        with patch.object(self.client, "request") as req:
+            self.client.create_status("o/r", "abc", "success", "fleet/verify", "x" * 500)
+        path, method, body = req.call_args.args
+        self.assertEqual((path, method), ("/repos/o/r/statuses/abc", "POST"))
+        self.assertEqual((body["state"], body["context"]), ("success", "fleet/verify"))
+        self.assertEqual(len(body["description"]), gitea.STATUS_DESCRIPTION_LIMIT)
+
+    def test_create_status_errors_never_carry_the_token(self):
+        import io
+        import urllib.error
+        err = urllib.error.HTTPError("u", 403, "x", {}, io.BytesIO(b"denied for SECRET"))
+        with patch("urllib.request.urlopen", side_effect=err):
+            with self.assertRaises(gitea.GiteaError) as caught:
+                self.client.create_status("o/r", "abc", "success", "fleet/verify", "ok")
+        self.assertNotIn("SECRET", str(caught.exception))
+
+    def test_has_workflows_reads_both_directories(self):
+        missing = gitea.GiteaError(404, "object does not exist")
+        workflow = [{"type": "file", "name": "ci.yml"}]
+        with patch.object(self.client, "request", side_effect=[missing, missing]) as req:
+            self.assertFalse(self.client.has_workflows("o/r", "integration"))
+        self.assertEqual([c.args[0] for c in req.call_args_list],
+                         ["/repos/o/r/contents/.gitea/workflows?ref=integration",
+                          "/repos/o/r/contents/.github/workflows?ref=integration"])
+        with patch.object(self.client, "request", side_effect=[missing, workflow]):
+            self.assertTrue(self.client.has_workflows("o/r", "abc"))
+        with patch.object(self.client, "request", side_effect=[[{"type": "file", "name": "README.md"}], missing]):
+            self.assertFalse(self.client.has_workflows("o/r", "abc"))
+        with patch.object(self.client, "request", side_effect=gitea.GiteaError(502, "down")):
+            with self.assertRaises(gitea.GiteaError):
+                self.client.has_workflows("o/r", "abc")
+
+
+class NewRepositoryTests(unittest.TestCase):
+    """A repository the New team job dialog creates can be planned on and verified."""
+
+    def test_a_new_repository_is_initialised_and_integration_branches_from_main(self):
+        client = gitea.Client("https://git.example", "SECRET")
+        with patch.object(client, "request", return_value={"full_name": "fleet/calc"}) as req:
+            client.create_org_repo("fleet", "calc")
+        body = req.call_args.args[2]
+        self.assertEqual((body["auto_init"], body["default_branch"]), (True, "main"))
+        replies = [gitea.GiteaError(404, "branch does not exist"), {"default_branch": "main"}, {}]
+        with patch.object(client, "request", side_effect=replies) as req:
+            client.ensure_branch("fleet/calc", "integration")
+        self.assertEqual(req.call_args.args, ("/repos/fleet/calc/branches", "POST",
+                                              {"new_branch_name": "integration", "old_branch_name": "main"}))
+
+    def verify(self, files):
+        """The default verify_command on a fresh repository's files, run here instead of a container."""
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            (workspace / "README.md").write_text("# calc\n")
+            for name, text in files.items():
+                (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+                (workspace / name).write_text(text)
+
+            def run_here(path, command, timeout_seconds=None):
+                snapshot = Path(directory + "-snapshot")
+                shutil.copytree(path, snapshot)
+                try:
+                    done = subprocess.run(command.replace("python ", f"{sys.executable} ", 1), shell=True,
+                                          cwd=snapshot, capture_output=True, text=True, timeout=60)
+                finally:
+                    shutil.rmtree(snapshot)
+                return done.returncode == 0, done.stdout + done.stderr
+
+            candidate = recovery.Candidate(workspace, "", True, "")
+            command = project.DEFAULTS["verify_command"]
+            with patch("fleet.isolation.verify", side_effect=run_here):
+                return recovery.verify(candidate, command), command
+
+    def test_the_first_piece_verifies_once_it_has_tests(self):
+        verification, command = self.verify({})
+        self.assertFalse(verification.passed)
+        reason = engine.Engine._verification_reason(None, verification.detail, {"verify_command": command})
+        self.assertIn("put test files in tests/test_*.py", reason)
+        verification, _ = self.verify({"calc.py": "def add(a, b):\n    return a + b\n",
+                                       "tests/test_calc.py": "import unittest\nfrom calc import add\n\n\n"
+                                                             "class T(unittest.TestCase):\n"
+                                                             "    def test_add(self):\n"
+                                                             "        self.assertEqual(add(1, 2), 3)\n"})
+        self.assertTrue(verification.passed, verification.detail)
+
+
+if __name__ == "__main__":
+    unittest.main()
