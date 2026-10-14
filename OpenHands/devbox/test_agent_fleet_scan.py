@@ -41,6 +41,9 @@ scan = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(scan)
 
 import fleet_test_guard  # noqa: E402  (needs the sys.path entry above)
+from real_bd import native_bd
+
+REAL_BD = native_bd()
 
 
 FORBIDDEN_BD = "/nonexistent/fleet-scan-unit-tests-must-not-run-bd"
@@ -1177,7 +1180,7 @@ class IssueSnapshotTests(unittest.TestCase):
         self.assertEqual(self.new_pickup(), [])
 
 
-@unittest.skipUnless(shutil.which("bd") and shutil.which("git"), "real bd and git required")
+@unittest.skipUnless(REAL_BD and shutil.which("git"), "real bd and git required")
 class CrossRepoBlockerDispatchTests(unittest.TestCase):
     """Sync then claim against a real bd in a temporary database: dispatch must
     skip work blocked from another repository and take it once the blocker is
@@ -1188,10 +1191,10 @@ class CrossRepoBlockerDispatchTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         db = Path(self.temp.name)
         subprocess.run(["git", "init", "-q", str(db)], check=True)
-        subprocess.run([shutil.which("bd"), "init", "--prefix", "t", "--non-interactive",
+        subprocess.run([REAL_BD, "init", "--prefix", "t", "--non-interactive",
                         "--init-if-missing", "--stealth"], cwd=db, check=True,
                        capture_output=True, text=True)
-        for name, value in (("BD_BIN", shutil.which("bd")), ("DB_DIR", db)):
+        for name, value in (("BD_BIN", REAL_BD), ("DB_DIR", db)):
             patcher = patch.object(scan.beads, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)

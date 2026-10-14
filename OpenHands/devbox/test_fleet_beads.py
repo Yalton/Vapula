@@ -15,6 +15,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parent))
 
 from fleet import beads
+from real_bd import native_bd
+
+REAL_BD = native_bd()
 
 
 class RunJsonTests(unittest.TestCase):
@@ -435,7 +438,7 @@ class ScanSnapshotTests(unittest.TestCase):
 def _bd_path():
     """The bd on PATH, so the integration test runs against whatever version
     this machine has rather than a hard-coded install location."""
-    return shutil.which("bd")
+    return REAL_BD
 
 
 @unittest.skipUnless(_bd_path() and shutil.which("git"), "real bd and git required")

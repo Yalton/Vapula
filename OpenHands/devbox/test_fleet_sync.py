@@ -13,6 +13,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parent))
 
 from fleet import sync
+from real_bd import native_bd
+
+REAL_BD = native_bd()
 
 
 def issue(number, title="t", body="b", state="open"):
@@ -110,16 +113,16 @@ def use_temp_bd(test):
     test.addCleanup(temp.cleanup)
     db = Path(temp.name)
     subprocess.run(["git", "init", "-q", str(db)], check=True)
-    subprocess.run([shutil.which("bd"), "init", "--prefix", "t", "--non-interactive",
+    subprocess.run([REAL_BD, "init", "--prefix", "t", "--non-interactive",
                     "--init-if-missing", "--stealth"], cwd=db, check=True,
                    capture_output=True, text=True)
-    for name, value in (("BD_BIN", shutil.which("bd")), ("DB_DIR", db)):
+    for name, value in (("BD_BIN", REAL_BD), ("DB_DIR", db)):
         patcher = patch.object(sync.beads, name, value)
         patcher.start()
         test.addCleanup(patcher.stop)
 
 
-@unittest.skipUnless(shutil.which("bd") and shutil.which("git"), "real bd and git required")
+@unittest.skipUnless(REAL_BD and shutil.which("git"), "real bd and git required")
 class RealLinkBlockersTests(unittest.TestCase):
     """The skip in _link_one reads bd list's own row shape, so check it on bd."""
 
@@ -159,7 +162,7 @@ class RealLinkBlockersTests(unittest.TestCase):
         self.assertIn(first, self.blockers_of(ref))
 
 
-@unittest.skipUnless(shutil.which("bd") and shutil.which("git"), "real bd and git required")
+@unittest.skipUnless(REAL_BD and shutil.which("git"), "real bd and git required")
 class SnapshotRoundTripTests(unittest.TestCase):
     """The digest is taken over Gitea's text and checked against what bd gives
     back, so bd must store title and description byte for byte."""

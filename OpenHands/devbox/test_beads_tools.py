@@ -16,6 +16,9 @@ import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from real_bd import native_bd
+
+REAL_BD = native_bd()
 
 BIN = Path(__file__).resolve().parents[2] / "Beads" / "bin"
 FAKE_BD = textwrap.dedent("""\
@@ -386,7 +389,7 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("missing", out)
 
 
-@unittest.skipUnless(shutil.which("bd") and shutil.which("git"), "real bd and git required")
+@unittest.skipUnless(REAL_BD and shutil.which("git"), "real bd and git required")
 class MigrateTests(unittest.TestCase):
     def make_db(self, root, name):
         path = Path(root, name)
@@ -471,7 +474,7 @@ class MigrateTests(unittest.TestCase):
 DOLT = shutil.which("dolt")
 
 
-@unittest.skipUnless(DOLT and shutil.which("bd") and shutil.which("git"), "dolt, bd and git required")
+@unittest.skipUnless(DOLT and REAL_BD and shutil.which("git"), "dolt, bd and git required")
 class ServerReadOnlyTests(unittest.TestCase):
     """The migrate dry run against a live dolt server must not write to it."""
 
@@ -526,7 +529,7 @@ class ServerReadOnlyTests(unittest.TestCase):
 
 
 
-@unittest.skipUnless(DOLT and shutil.which("bd") and shutil.which("git"), "dolt, bd and git required")
+@unittest.skipUnless(DOLT and REAL_BD and shutil.which("git"), "dolt, bd and git required")
 class RealSharedDatabaseTests(unittest.TestCase):
     """The rollout order: the first enroll or stub creates the database, and
     every later enroll and stub, in any directory, attaches to it without
@@ -588,7 +591,7 @@ class RealSharedDatabaseTests(unittest.TestCase):
                    patch.object(server_beads, "PORT", self.port),
                    patch.object(server_beads, "USER", "root"),
                    patch.object(server_beads, "STUB_ROOT", stub_root),
-                   patch.object(beads, "BD_BIN", shutil.which("bd")),
+                   patch.object(beads, "BD_BIN", REAL_BD),
                    patch.dict(os.environ, {"BEADS_CREDENTIALS_FILE": self.env["BEADS_CREDENTIALS_FILE"]})]
         for patcher in patches:
             patcher.start()
@@ -641,7 +644,7 @@ def lan_address():
     return None if address.startswith("127.") else address
 
 
-@unittest.skipUnless(DOLT and shutil.which("bd") and shutil.which("git") and lan_address(),
+@unittest.skipUnless(DOLT and REAL_BD and shutil.which("git") and lan_address(),
                      "dolt, bd, git and a LAN address required")
 class RealEnrollTests(unittest.TestCase):
     """Enroll as a password user at a LAN address, as on devhost. bd only

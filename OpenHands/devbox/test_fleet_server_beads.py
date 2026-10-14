@@ -18,6 +18,9 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).parent))
 
 from fleet import beads, server_beads
+from real_bd import native_bd
+
+REAL_BD = native_bd()
 
 
 class FakeBd:
@@ -484,7 +487,7 @@ def _lan_address():
     return None if address.startswith("127.") else address
 
 
-REAL = shutil.which("dolt") and shutil.which("bd") and shutil.which("git")
+REAL = shutil.which("dolt") and REAL_BD and shutil.which("git")
 
 
 class _RealServerCase(unittest.TestCase):
@@ -516,7 +519,7 @@ class _RealServerCase(unittest.TestCase):
             patcher = patch.object(server_beads, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        patcher = patch.object(beads, "BD_BIN", shutil.which("bd"))
+        patcher = patch.object(beads, "BD_BIN", REAL_BD)
         patcher.start()
         self.addCleanup(patcher.stop)
         deadline = time.monotonic() + 30
