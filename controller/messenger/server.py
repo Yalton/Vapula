@@ -404,13 +404,13 @@ class App:
         payload = payload if isinstance(payload, dict) else {}
         if payload.get("kind") != "team":
             raise BadInput("kind", "Only team jobs are created here; chats start from an agent.")
-        instruction, repos, chosen = self._team_input(payload)
+        instruction, repos, chosen = self._team_input(payload, allow_new_repo=True)
         epic_mode, standing_team_id = self._orchestration_input(payload)
         try:
             documents, note = spec_uploads.parse(payload.get("spec_uploads"))
         except spec_uploads.InvalidSpecs as exc:
             raise BadInput("spec_uploads", str(exc)) from None
-        job = self.store.create_team(repos[0], instruction, chosen, repos, epic_mode=epic_mode,
+        job = self.store.create_team(repos[0] if repos else "", instruction, chosen, repos, epic_mode=epic_mode,
                                      standing_team_id=standing_team_id,
                                      spec_uploads_json=spec_uploads.stored(documents) if documents else "",
                                      spec_upload_note=note)
@@ -450,7 +450,7 @@ class App:
             raise BadInput("standing_team_id", "Use a team workspace name of up to 32 lowercase letters, digits or hyphens.")
         return epic_mode, team_id
 
-    def _team_input(self, payload, *, scope=None):
+    def _team_input(self, payload, *, scope=None, allow_new_repo=False):
         """(instruction, repos, team) for a valid team job, else BadInput naming the field.
 
         Shared by the owner's routes and the job API. *scope* is the ApiClient
@@ -465,8 +465,8 @@ class App:
         if len(instruction) > TEAM_INSTRUCTION_LIMIT:
             raise BadInput("instruction", f"Keep the request under {TEAM_INSTRUCTION_LIMIT:,} characters.")
         repos = payload.get("repos")
-        if not isinstance(repos, list) or not 1 <= len(repos) <= TEAM_REPOS:
-            raise BadInput("repos", f"Choose between one and {TEAM_REPOS} repositories.")
+        if not isinstance(repos, list) or not (0 if allow_new_repo else 1) <= len(repos) <= TEAM_REPOS:
+            raise BadInput("repos", f"Choose {'up to' if allow_new_repo else 'between one and'} {TEAM_REPOS} repositories.")
         if not all(isinstance(repo, str) and config.REPO.fullmatch(repo) for repo in repos):
             raise BadInput("repos", "Each repository must look like owner/name.")
         if len(set(repos)) != len(repos):

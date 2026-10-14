@@ -20,7 +20,7 @@ from messenger.gitea import GiteaError
 from messenger.config import Config
 from messenger.store import JobLimit, Store
 from settings_fixture import SAMPLE, write_settings
-from team_fixture import TEAM, piece
+from team_fixture import TEAM, TeamCase, piece
 from test_messenger_jobapi import TOKEN, client
 
 
@@ -53,6 +53,102 @@ class ServerCase(unittest.TestCase):
 
     def create(self, **body):
         return self.json("POST", "/api/threads", {"kind": "team", "instruction": "x", "repos": ["o/r"], **body})
+
+
+class BlankRepositoryJobTests(TeamCase):
+    """The owner API and actual team runner create a repository before the lead starts."""
+
+    def setUp(self):
+        super().setUp()
+        owner = agents.LiveConfig(Config((), ("o/r", "o/kit"), config.hash_password("pw"), 4),
+                                  self.root / "fleet.json")
+        self.app = server.App(owner, self.store, self.eng, wake=threading.Event(), ui_dir=None,
+                              can_write=lambda repo: repo in {"o/r", "o/kit"},
+                              settings_path=self.root / "fleet.json")
+        status, headers, _ = self.app.handle("POST", "/login", {"Content-Type": "application/json"},
+                                             b'{"password":"pw"}')
+        self.assertEqual(status, 200)
+        self.cookie = headers["Set-Cookie"].split(";")[0]
+
+    def submit(self):
+        status, _, raw = self.app.handle("POST", "/api/threads",
+                                         {"Content-Type": "application/json", "Cookie": self.cookie},
+                                         json.dumps({"kind": "team", "instruction": "Build homelab-status",
+                                                     "repos": [], "epic_mode": True}).encode())
+        self.assertEqual(status, 201, raw)
+        self.job = json.loads(raw)["thread"]["id"]
+        return self.store.thread(self.job)
+
+    def test_blank_repository_is_created_and_used_by_the_lead(self):
+        self.assertEqual((self.submit()["repo"], Store.repos(self.thread())), ("", []))
+        self.tick()
+        job = self.thread()
+        self.assertTrue(job["repo"].startswith("fleet/build-homelab-status-"))
+        self.assertEqual(Store.repos(job), [job["repo"]])
+        self.assertEqual((job["repo_created"], job["state"]), (1, "leading"))
+        self.git.create_org_repo.assert_called_once_with("fleet", job["repo"].split("/", 1)[1],
+                                                         f"fleet thread {self.job}")
+        self.git.ensure_branch.assert_called_once_with(job["repo"], "integration")
+        self.assertIn(job["repo"], self.launch.call_args.args[1])
+        self.assertEqual(self.live("lead")["role"], "lead")
+        self.lead_says({"plan_epics": [{"id": "e1", "title": "Checker", "description": "probe targets",
+                                          "acceptance": "checks work"}]},
+                       {"add_pieces": [piece("p1", repo=job["repo"])]})
+        self.assertEqual(self.store.piece(self.job, "p1")["repo"], job["repo"])
+        self.assertEqual(self.live("builder", "p1")["role"], "builder")
+
+    def test_lost_database_write_adopts_only_the_repo_marked_for_this_job(self):
+        self.submit()
+        with patch.object(self.store, "set_team_repo", side_effect=OSError("database unavailable")):
+            self.tick()
+        self.assertEqual((self.thread()["repo"], Store.repos(self.thread())), ("", []))
+        self.git.create_org_repo.side_effect = GiteaError(422, "name exists")
+        self.git.request.return_value = {"description": f"fleet thread {self.job}"}
+        self.tick()
+        self.assertEqual(self.thread()["state"], "leading")
+        self.assertEqual(self.git.create_org_repo.call_args_list[0], self.git.create_org_repo.call_args_list[1])
+        self.assertEqual(Store.repos(self.thread()), [self.thread()["repo"]])
+
+    def test_existing_name_without_this_jobs_marker_uses_another_name(self):
+        self.submit()
+        self.git.create_org_repo.side_effect = [GiteaError(409, "name exists"), {"full_name": "unused"}]
+        self.git.request.return_value = {"description": "another job"}
+        self.tick()
+        self.assertEqual(self.thread()["state"], "leading")
+        self.assertEqual(self.git.create_org_repo.call_count, 2)
+        self.assertNotEqual(self.git.create_org_repo.call_args_list[0].args[1],
+                            self.git.create_org_repo.call_args_list[1].args[1])
+
+    def test_retry_after_creation_failures_creates_the_repo_before_leading(self):
+        self.submit()
+        self.eng._failures[self.job] = (4, self.eng.clock() - 2000)
+        self.git.create_org_repo.side_effect = GiteaError(403, "org unavailable")
+        self.tick()
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.git.create_org_repo.side_effect = None
+        self.eng.retry(self.job)
+        self.eng.team.tick()
+        self.assertEqual(self.thread()["state"], "leading")
+        self.assertEqual(Store.repos(self.thread()), [self.thread()["repo"]])
+        self.assertIsNotNone(self.live("lead"))
+
+    def test_lost_write_after_fallback_adopts_the_same_repository(self):
+        self.submit()
+        marker = f"fleet thread {self.job}"
+        self.git.create_org_repo.side_effect = [GiteaError(409, "first name taken"), {},
+                                                GiteaError(409, "first name taken"),
+                                                GiteaError(422, "fallback already created")]
+        self.git.request.side_effect = [{"description": "another job"}, {"description": "another job"},
+                                        {"description": marker}]
+        with patch.object(self.store, "set_team_repo", side_effect=OSError("database unavailable")):
+            self.tick()
+        self.assertEqual(self.thread()["repo"], "")
+        self.tick()
+        names = [call.args[1] for call in self.git.create_org_repo.call_args_list]
+        self.assertEqual(names[0], names[2])
+        self.assertEqual(names[1], names[3])
+        self.assertNotEqual(names[0], names[1])
+        self.assertEqual(Store.repos(self.thread()), [self.thread()["repo"]])
 
 
 class TeamApiTests(ServerCase):
@@ -165,7 +261,7 @@ class TeamApiTests(ServerCase):
     def test_bad_input_names_the_field(self):
         cases = [({"instruction": "", "repos": ["o/r"]}, "instruction"),
                  ({"instruction": "x" * 20_001, "repos": ["o/r"]}, "instruction"),
-                 ({"instruction": "x", "repos": []}, "repos"),
+                 ({"instruction": "x"}, "repos"),
                  ({"instruction": "x", "repos": "o/r"}, "repos"),
                  ({"instruction": "x", "repos": ["o/r"] * 6}, "repos"),
                  ({"instruction": "x", "repos": ["o/r", "o/r"]}, "repos"),

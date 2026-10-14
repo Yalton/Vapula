@@ -367,6 +367,9 @@ class TeamRunner:
         for p in self.store.pieces(job["id"]):
             if p["state"] == "reviewing" and p["failures"] and self._live(job, "piece-review", p["id"]) is None:
                 self.store.update_piece(job["id"], p["id"], failures=0)
+        if not job["repo"]:
+            self.store.set_state(job["id"], "queued", "", lead_runs=0, invalid_batches=0, final_rounds=0)
+            return
         if self._quota_prior(job, "lead") or self._quota_prior(job, "final-review"):
             self.store.set_state(job["id"], "leading", "", invalid_batches=0)
             return
@@ -387,6 +390,8 @@ class TeamRunner:
             self._start_final(job, team, settings)
             return
         if job["state"] == "queued":
+            if not job["repo"]:
+                job = self.e._ensure_repo(job, team=True)
             self.store.add_checkpoint(job["id"], "start")
             self.store.set_state(job["id"], "leading", "")
             job = self.store.thread(job["id"])

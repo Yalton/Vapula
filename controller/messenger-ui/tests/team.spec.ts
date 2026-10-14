@@ -58,6 +58,23 @@ test("a team job starts from the Team jobs list", async ({ page }) => {
   await expect(page.getByRole("heading", { name: /Add a lobby/ })).toBeVisible();
 });
 
+test("a prompt alone starts a job that will create its own repository", async ({ page }) => {
+  let sent: { instruction?: string; repos?: string[] } = {};
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === "/api/threads") {
+      sent = request.postDataJSON();
+    }
+  });
+  await openTeamJobs(page);
+  await page.getByRole("button", { name: "New team job" }).click();
+  await page.getByLabel("What should the team build?").fill("Build homelab-status");
+  await expect(page.getByText(/Leave this blank to create a private repository/)).toBeVisible();
+  await page.getByRole("button", { name: "Start" }).click();
+  await expect(page.getByRole("heading", { name: /Build homelab-status/ })).toBeVisible();
+  expect(sent.instruction).toBe("Build homelab-status");
+  expect(sent.repos).toEqual([]);
+});
+
 test("a team job sends specs and shows skipped files before opening", async ({ page }) => {
   await page.route("**/api/repositories/resolve?*", async (route) => route.fulfill({
     status: 200, contentType: "application/json",
@@ -315,14 +332,18 @@ test("a field error from the server shows under its field", async ({ page }) => 
   await openTeamJobs(page);
   await page.getByRole("button", { name: "New team job" }).click();
   await page.getByLabel("What should the team build?").fill("x");
+  await page.route("**/api/threads", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    await route.fulfill({ status: 400, json: { error: "Repository unavailable.", field: "repos" } });
+  });
   await page.getByRole("button", { name: "Start" }).click();
-  await expect(page.getByTestId("error-repos")).toHaveText("Choose between one and 5 repositories.");
+  await expect(page.getByTestId("error-repos")).toHaveText("Repository unavailable.");
   // A second Start clears the last refusal while it waits for the server's answer.
   let answer!: () => void;
   await page.route("**/api/threads", async (route) => {
     if (route.request().method() !== "POST") return route.fallback();
     await new Promise<void>((resolve) => { answer = resolve; });
-    await route.fulfill({ status: 400, json: { error: "Choose between one and 5 repositories.", field: "repos" } });
+    await route.fulfill({ status: 400, json: { error: "Repository unavailable.", field: "repos" } });
   });
   await page.getByRole("button", { name: "Start" }).click();
   await expect(page.getByRole("button", { name: "Starting…" })).toBeVisible();
