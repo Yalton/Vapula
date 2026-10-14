@@ -58,6 +58,24 @@ test("a team job starts from the Team jobs list", async ({ page }) => {
   await expect(page.getByRole("heading", { name: /Add a lobby/ })).toBeVisible();
 });
 
+test("team job list shows and clears a builder usage wait", async ({ page }) => {
+  let waiting = true;
+  await page.route("**/api/threads?kind=team", async (route) => route.fulfill({
+    status: 200, contentType: "application/json", body: JSON.stringify({ threads: [{
+      id: "j-gated", kind: "team", repo: "o/r", instruction: "Build the gated job",
+      state: "running", reason: waiting ? "waiting for builders: claude weekly usage 85% (gate 70%)" : "",
+      updated_at: new Date().toISOString(), pieces_total: 1, pieces_merged: 0,
+    }] }),
+  }));
+  await openTeamJobs(page);
+  const job = page.getByRole("button", { name: /Build the gated job/ });
+  await expect(job).toContainText("waiting for builders: claude weekly usage 85% (gate 70%)");
+  waiting = false;
+  await page.reload();
+  await page.getByRole("button", { name: "Team jobs" }).click();
+  await expect(page.getByRole("button", { name: /Build the gated job/ })).not.toContainText("waiting for builders");
+});
+
 test("the owner can stop a team job", async ({ page }) => {
   await openTeamJobs(page);
   expect(await page.evaluate(async () => (await fetch("/api/threads", {
@@ -717,6 +735,64 @@ test("Message builder on a piece's menu opens the chat addressed to its builder"
   await expect(page.getByRole("combobox", { name: "To" })).toHaveValue("p2");
   await expect(page.getByRole("textbox", { name: "Message" })).toBeFocused();
   await expect(page.getByTestId("piece-filter")).toHaveText(/Showing Lobby only/);
+});
+
+test("filtering the chat to a piece addresses its builder, and clearing the filter restores the choice", async ({ page }) => {
+  const sent: unknown[] = [];
+  await page.route("**/api/threads/*/agent-messages", async (route) => {
+    sent.push(route.request().postDataJSON());
+    await route.fulfill({ status: 202, json: { ok: true, messages: [{ id: 1, to: "p2", delivery: "inbox" }], skipped: [] } });
+  });
+  await openJob(page);
+  const chat = page.getByRole("button", { name: "Chat", exact: true });
+  const map = page.getByRole("button", { name: "Task map" });
+  const bar = page.getByTestId("piece-filter");
+  const picker = page.getByRole("combobox", { name: "To" });
+  const filterTo = async (name: string) => {
+    await map.click();
+    await page.getByRole("button", { name }).click();
+    await chat.click();
+  };
+  await chat.click();
+  await picker.selectOption("final-reviewer");
+
+  // The filter moves To to the piece's builder, and a message typed there goes to it.
+  await filterTo("Lobby, building");
+  await expect(bar).toHaveText(/Showing Lobby only/);
+  await expect(picker).toHaveValue("p2");
+  await page.getByRole("textbox", { name: "Message" }).fill("Use the new lobby art");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect.poll(() => sent).toEqual([{ to: "p2", text: "Use the new lobby art", urgent: false }]);
+
+  // Show all, Esc and the Lead node each put back the choice from before the filter.
+  await bar.getByRole("button", { name: "Show all" }).click();
+  await expect(picker).toHaveValue("final-reviewer");
+  await filterTo("Lobby, building");
+  await expect(picker).toHaveValue("p2");
+  await page.keyboard.press("Escape");
+  await expect(bar).toHaveCount(0);
+  await expect(picker).toHaveValue("final-reviewer");
+  await filterTo("Lobby, building");
+  await expect(picker).toHaveValue("p2");
+  await map.click();
+  await page.getByRole("button", { name: /^Lead, / }).click();
+  await chat.click();
+  await expect(picker).toHaveValue("final-reviewer");
+
+  // A choice the owner makes while filtered stays, through re-renders and after the filter clears.
+  await filterTo("Lobby, building");
+  await picker.selectOption("reviewer:p2");
+  await map.click();
+  await chat.click();
+  await expect(picker).toHaveValue("reviewer:p2");
+  await bar.getByRole("button", { name: "Show all" }).click();
+  await expect(picker).toHaveValue("reviewer:p2");
+
+  // A merged piece's builder takes no messages, so filtering to it leaves To alone.
+  await picker.selectOption("lead");
+  await filterTo("Netcode, merged");
+  await expect(bar).toHaveText(/Showing Netcode only/);
+  await expect(picker).toHaveValue("lead");
 });
 
 test("a finished team job offers only the lead's message box", async ({ page }) => {
