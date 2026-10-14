@@ -231,7 +231,32 @@ A piece's states: `pending` → `building` → `reviewing` → `publishing` →
    `integration` branch, wait for CI and merge, as for direct chats. A pull
    request that conflicts because another piece merged first gets one rebase
    attempt by the builder (reviewed again); a second conflict makes the piece
-   `stuck`.
+   `stuck`. The merge names the head whose checks were read, so a push in
+   between makes Gitea refuse it and the next tick checks the new head.
+
+   A repository with no CI workflow (no `.yml` or `.yaml` file anywhere under
+   `.gitea/workflows` or `.github/workflows`, subdirectories included as Gitea
+   lists them recursively, on its integration branch or in the pull request
+   head), such as one the New team job dialog just created, reports no checks.
+   For it the controller posts its own `fleet/verify` commit status on the
+   head. It posts `success` when the head is the commit whose tree its
+   verify_command passed in step 2; the publish step pushes that exact SHA.
+   Any other head changed outside the fleet (a person's push or Update
+   branch): it gets `failure`, the piece note says the branch changed outside
+   the fleet and was not verified, and the job goes to `needs-you`; a retry
+   closes the pull request and rebuilds the piece from `integration`. It posts
+   nothing where real CI exists or has reported, a refused post is retried
+   after five minutes, and the piece's builder timeline shows one notice per
+   head. A repository with a workflow file that runs nothing for the commit
+   (Actions disabled, dispatch-only, a paths filter) still sticks after 30
+   minutes, with a note saying so.
+
+   Limitations: CI that reports by webhook from outside Gitea Actions (Jenkins
+   and the like) is not detected, so if it has not reported yet the fleet may
+   post `fleet/verify` first and merge; only a red or pending status from it that arrives before the merge blocks it. The
+   no-CI answer for the integration branch is cached for up to ten minutes, so
+   a workflow someone adds to that branch outside the fleet is seen only after
+   that (a piece merge clears the cache at once).
 6. **Failure:** a builder attempt that fails the gates gets today's one
    automatic retry, then the piece is `stuck`.
 

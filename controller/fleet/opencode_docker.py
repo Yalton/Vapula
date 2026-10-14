@@ -167,6 +167,9 @@ def _remove_container(name: str, timeout: float = 12) -> None:
                 return
             raise _unconfirmed(name, detail[:200]) from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
+            # Intended (vap-xeky): a slow or unreachable daemon is retried until the same
+            # 12 s cleanup deadline, so transient Docker latency is not reported as an
+            # unconfirmed cleanup; a definite inspect error above still raises at once.
             last_inspect_error = str(exc)
         time.sleep(min(0.2, max(0, deadline - time.monotonic())))
     raise _unconfirmed(name, last_inspect_error)

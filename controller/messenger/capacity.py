@@ -10,7 +10,17 @@ from __future__ import annotations
 import time
 import math
 
-from fleet import broker_client, usage
+from fleet import broker_client, subscription, usage
+
+USAGE_STEP = 5  # a gate reason shows usage to this many percent, so a poll rewrites it only per step
+
+
+def _shown(percent, gate):
+    """Usage to the nearest step, or exact within a step of the gate, so rounding never puts a
+    blocked window on the other side of the gate ('~80% (gate 82%)')."""
+    if abs(percent - gate) < USAGE_STEP:
+        return f"{percent:.0f}%"
+    return f"~{USAGE_STEP * round(percent / USAGE_STEP):.0f}%"
 
 
 class Capacity:
@@ -35,7 +45,8 @@ class Capacity:
                 self._cached[name] = window if self._measured(window, name) else None
             self._error = ""
         except (broker_client.BrokerUnavailable, RuntimeError) as exc:
-            self._cached, self._error = {name: None for name in usage.PROVIDERS}, f"broker unavailable ({exc})"
+            self._cached, self._error = {name: None for name in usage.PROVIDERS}, (
+                f"broker unavailable ({subscription.redact(exc)[:300]})")
         self._at = self._clock()
         return self._cached, self._error
 
@@ -63,9 +74,9 @@ class Capacity:
                 return contact.provider, ""
             if not window:
                 return None, f"{contact.provider} usage unknown (needs login?)"
-            short = f"5h {window['five_hour']:.0f}% / " if "five_hour" in window else ""
+            short = f"5h {_shown(window['five_hour'], gate)} / " if "five_hour" in window else ""
             return None, (f"{contact.provider} at {short}"
-                          f"7d {window['seven_day']:.0f}% (gate {gate:.0f}%)")
+                          f"7d {_shown(window['seven_day'], gate)} (gate {gate:.0f}%)")
         chosen = usage.choose_provider(used, threshold=gate)
         if chosen:
             return chosen, ""

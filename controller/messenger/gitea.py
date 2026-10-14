@@ -11,6 +11,11 @@ from urllib.parse import quote, urlencode
 
 from fleet import merge, project
 
+# Where Gitea Actions looks for workflow files: its own directory and GitHub's.
+WORKFLOW_DIRS = (".gitea/workflows", ".github/workflows")
+STATUS_DESCRIPTION_LIMIT = 140
+WORKFLOW_LISTINGS = 20  # directory listings has_workflows makes before it assumes CI
+
 
 class GiteaError(RuntimeError):
     def __init__(self, status, detail):
@@ -145,8 +150,55 @@ class Client:
         status = self.request(f"/repos/{repo}/commits/{sha}/status") or {}
         return merge.check_state(status.get("statuses") or [])
 
-    def merge(self, repo, number):
-        self.request(f"/repos/{repo}/pulls/{number}/merge", "POST", {"Do": "merge"})
+    def has_workflows(self, repo, ref):
+        """True when *ref* holds a workflow file, by Gitea 1.27's own rule.
+
+        modules/actions/workflows.go ListWorkflows takes the first directory of WORKFLOW_DIRS
+        (default .gitea/workflows, then .github/workflows) that exists in the commit and lists it
+        recursively (ListEntriesRecursiveFast), keeping entries whose name ends in .yml or .yaml.
+        So Gitea reads .github/workflows only when .gitea/workflows is absent, and a file in a
+        subdirectory counts. This check is more conservative than that: a workflow in either
+        directory counts, so a .gitea/workflows that holds no workflow beside a
+        .github/workflows/ci.yml still reads as CI. The fleet must never post fleet/verify beside
+        what may be real CI (another WORKFLOW_DIRS setting, a Gitea version that reads both).
+        """
+        for top in WORKFLOW_DIRS:
+            try:
+                found = self._contents(repo, top, ref)
+            except GiteaError as exc:
+                if exc.status == 404:
+                    continue
+                raise
+            if not isinstance(found, list):
+                continue  # a file, not a directory: Gitea's SubTree fails on it and tries the next
+            pending, listed = [found], 1
+            while pending:
+                for entry in pending.pop():
+                    if not isinstance(entry, dict):
+                        continue
+                    name, path = str(entry.get("name") or ""), str(entry.get("path") or "")
+                    if entry.get("type") == "file" and name.endswith((".yml", ".yaml")):
+                        return True
+                    if entry.get("type") == "dir" and path:
+                        listed += 1
+                        if listed > WORKFLOW_LISTINGS:
+                            return True  # too many to list: assume CI, so the fleet never posts beside it
+                        listing = self._contents(repo, path, ref)
+                        pending.append(listing if isinstance(listing, list) else [])
+        return False
+
+    def _contents(self, repo, path, ref):
+        return self.request(f"/repos/{repo}/contents/{quote(path)}?ref={quote(ref, safe='')}")
+
+    def create_status(self, repo, sha, state, context, description):
+        """Post a commit status on *sha*. Gitea requires write access to the repository's code."""
+        self.request(f"/repos/{repo}/statuses/{sha}", "POST", {
+            "state": state, "context": context, "description": description[:STATUS_DESCRIPTION_LIMIT]})
+
+    def merge(self, repo, number, head=None):
+        """Merge a pull request; with *head*, Gitea refuses (409) unless that is still its head commit."""
+        self.request(f"/repos/{repo}/pulls/{number}/merge", "POST",
+                     {"Do": "merge", **({"head_commit_id": head} if head else {})})
 
     def close_pull(self, repo, number, comment):
         self.request(f"/repos/{repo}/issues/{number}/comments", "POST", {"body": comment})

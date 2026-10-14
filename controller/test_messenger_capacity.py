@@ -32,14 +32,14 @@ class CapacityTests(unittest.TestCase):
         provider, reason = cap.decide(contact("frontier", "claude"))
         self.assertIsNone(provider)
         self.assertIn("claude", reason)
-        self.assertIn("92", reason)
+        self.assertIn("~90%", reason)
 
     def test_weekly_only_codex_response_is_admitted_or_readably_gated(self):
         # Codex Pro reports a 604800-second primary window and no secondary.
         weekly = {"state": "ok", "window": {"seven_day": 92.0}}
         cap = capacity.Capacity(status=lambda: {"claude": HIGH, "codex": weekly})
         self.assertEqual(cap.decide(contact("frontier", "codex")),
-                         (None, "codex at 7d 92% (gate 70%)"))
+                         (None, "codex at 7d ~90% (gate 70%)"))
         self.assertEqual(cap.decide(auto_fallback())[0], "local")
         weekly["window"]["seven_day"] = 10.0
         cap.refresh()
@@ -95,3 +95,29 @@ class CapacityTests(unittest.TestCase):
         self.assertIsNone(cap.decide(contact("frontier"))[0])
         cap = capacity.Capacity(status=lambda: {"claude": mid, "codex": mid})
         self.assertEqual(cap.decide(contact("frontier", "claude")), ("claude", ""))
+
+    def test_a_gate_reason_changes_only_when_usage_crosses_a_step(self):
+        window = {"five_hour": 91.2, "seven_day": 40.4}
+        cap = capacity.Capacity(status=lambda: {"claude": {"state": "ok", "window": dict(window)}, "codex": LOW},
+                                ttl=0)
+        first = cap.decide(contact("frontier", "claude"))[1]
+        window["five_hour"], window["seven_day"] = 92.4, 41.0
+        self.assertEqual(cap.decide(contact("frontier", "claude"))[1], first)
+        self.assertEqual(first, "claude at 5h ~90% / 7d ~40% (gate 70%)")
+        window["five_hour"] = 94.0
+        self.assertIn("5h ~95%", cap.decide(contact("frontier", "claude"))[1])
+
+    def test_usage_near_the_gate_is_shown_exactly(self):
+        window = {"state": "ok", "window": {"five_hour": 83.0, "seven_day": 40.0}}
+        cap = capacity.Capacity(status=lambda: {"claude": window, "codex": LOW}, threshold=lambda: 82)
+        reason = cap.decide(contact("frontier", "claude"))[1]
+        self.assertEqual(reason, "claude at 5h 83% / 7d ~40% (gate 82%)")  # not '~85%' or '~80%'
+
+    def test_a_broker_error_is_redacted_before_it_becomes_a_reason(self):
+        def refuse():
+            raise RuntimeError("upstream said Bearer abc.def-123 and sk-ant-SECRETKEY")
+        provider, reason = capacity.Capacity(status=refuse).decide(contact("frontier", "claude"))
+        self.assertIsNone(provider)
+        self.assertNotIn("abc.def-123", reason)
+        self.assertNotIn("SECRETKEY", reason)
+        self.assertIn("broker unavailable", reason)
