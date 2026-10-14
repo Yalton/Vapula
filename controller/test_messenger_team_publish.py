@@ -30,7 +30,7 @@ class PublishTests(TeamCase):
         self.pull()
         self.git.check_state.return_value = "green"
         self.tick()
-        self.git.merge.assert_called_once_with("o/r", 1)
+        self.git.merge.assert_called_once_with("o/r", 1, head="h1")
         states = {p["id"]: p["state"] for p in self.store.pieces(self.job)}
         self.assertEqual(states, {"p1": "merged", "p2": "building"})
         self.assertTrue(self.woke("piece-merged:p1"))

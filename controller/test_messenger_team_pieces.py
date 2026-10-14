@@ -34,6 +34,14 @@ class BuildTests(Planned):
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
         self.assertEqual(self.thread()["reason"], "")
 
+    def test_a_ready_piece_without_a_note_does_not_clear_the_gate_wait(self):
+        self.tick()
+        with patch.object(self.cap, "decide", return_value=(None, "claude weekly usage ~85% (gate 70%)")):
+            self.lead_says({"add_pieces": [piece("p0"), piece("p1")]})
+            self.store.update_piece(self.job, "p1", note="")  # not tried yet, say a fresh piece
+            self.eng.team._settle(self.thread())
+        self.assertEqual(self.thread()["reason"], "waiting for builders: claude weekly usage ~85% (gate 70%)")
+
     def test_builder_without_configured_engine_parks_job_before_launch(self):
         self.plan(piece("p1"))
         first = self.live("builder", "p1")

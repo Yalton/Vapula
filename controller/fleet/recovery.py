@@ -341,13 +341,17 @@ def commit(candidate: Candidate, message: str) -> str:
     return _git(candidate.workspace, "rev-parse", "HEAD").stdout.strip()
 
 
-def push(workspace: Path, branch: str, *, token: str, remote_url: str | None = None) -> None:
+def push(workspace: Path, branch: str, *, token: str, remote_url: str | None = None,
+         sha: str | None = None) -> None:
     """Push a previously persisted candidate SHA with ephemeral credentials.
 
     *remote_url* pushes there instead of origin: a checkout cloned from a local
-    controller checkout has that directory, not Gitea, as its origin.
+    controller checkout has that directory, not Gitea, as its origin. *sha*
+    pushes exactly that commit rather than whatever HEAD is, so the branch tip
+    after a successful push is the commit the caller verified.
     """
-    _git(workspace, "push", remote_url or "origin", f"HEAD:{branch}", token=token, remote_url=remote_url)
+    source = f"{sha}:refs/heads/{branch}" if sha else f"HEAD:{branch}"
+    _git(workspace, "push", remote_url or "origin", source, token=token, remote_url=remote_url)
 
 
 def prepare_conflict(workdir: str | Path, clean_url: str, branch: str,

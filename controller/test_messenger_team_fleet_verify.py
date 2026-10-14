@@ -52,7 +52,7 @@ class FleetVerifyTests(TeamCase):
         repo, sha, state, context, _ = self.git.create_status.call_args.args
         self.assertEqual((repo, sha, state, context), ("o/r", p["commit_sha"], "success", "fleet/verify"))
         self.tick()
-        self.git.merge.assert_called_once_with("o/r", 1)
+        self.git.merge.assert_called_once_with("o/r", 1, head=p["commit_sha"])
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "merged")
         # One visible notice that the fleet posted its own check, and why.
         notices = self.notices()
@@ -62,18 +62,60 @@ class FleetVerifyTests(TeamCase):
         self.tick()
         self.assertEqual(len(self.notices()), 1)
 
-    def test_a_head_the_controller_did_not_verify_gets_failure_and_sticks(self):
+    def test_the_publish_push_sends_the_verified_sha(self):
+        self.approved()
+        p = self.store.piece(self.job, "p1")
+        self.assertEqual(recovery.push.call_args.kwargs["sha"], p["commit_sha"])
+
+    def test_a_head_changed_outside_the_fleet_posts_failure_once_and_waits_for_the_owner(self):
         p = self.approved()
         self.pull("someone-else-pushed")
         self.tick()
         self.assertEqual(self.git.create_status.call_args.args[1:4],
                          ("someone-else-pushed", "failure", "fleet/verify"))
         self.assertNotEqual(p["commit_sha"], "someone-else-pushed")
-        stuck = self.store.piece(self.job, "p1")
-        self.assertEqual(stuck["state"], "stuck")
-        self.assertIn("not the commit the fleet verified", stuck["note"])
+        held = self.store.piece(self.job, "p1")
+        self.assertEqual(held["state"], "awaiting-ci")  # not a silent permanent stuck
+        self.assertIn("branch changed outside the fleet; not verified", held["note"])
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("branch changed outside the fleet", self.thread()["reason"])
+        for _ in range(3):  # parked: the fleet's own red check neither sticks nor re-posts
+            self.tick()
+        self.assertEqual(self.git.create_status.call_count, 1)
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "awaiting-ci")
+        self.assertEqual(len(self.notices()), 1)
         self.git.merge.assert_not_called()
-        self.assertIn("failure", self.notices()[0]["output"])
+        self.eng.retry(self.job)  # the owner retries: the piece is rebuilt and verified again
+        self.eng.team.tick()  # resumes the job
+        self.tick()
+        rebuilt = self.store.piece(self.job, "p1")
+        self.assertEqual((rebuilt["state"], rebuilt["commit_sha"], rebuilt["pr_number"]), ("building", "", None))
+        self.assertEqual(self.git.close_pull.call_args.args[:2], ("o/r", 1))
+        self.assertEqual(self.store.pulls(self.job)[0]["state"], "closed")
+
+    def test_a_head_that_moves_between_check_and_merge_is_not_merged(self):
+        p = self.approved()
+        self.pull(p["commit_sha"])
+        self.tick()  # success posted
+        self.git.merge.side_effect = gitea.GiteaError(409, "POST merge: head out of date")
+        self.tick()
+        self.git.merge.assert_called_once_with("o/r", 1, head=p["commit_sha"])
+        q = self.store.piece(self.job, "p1")
+        self.assertEqual(q["state"], "awaiting-ci")
+        self.assertIn("changed while merging", q["note"])
+        self.git.merge.side_effect = None
+        self.pull("pushed-meanwhile")
+        self.tick()  # the new head has no status: the fleet does not vouch for it
+        self.assertEqual(self.git.create_status.call_args.args[1:3], ("pushed-meanwhile", "failure"))
+        self.assertEqual(self.git.merge.call_count, 1)
+
+    def test_a_merge_error_other_than_a_moved_head_still_raises(self):
+        p = self.approved()
+        self.pull(p["commit_sha"])
+        self.tick()
+        self.git.merge.side_effect = gitea.GiteaError(405, "not mergeable")
+        self.tick()
+        self.assertTrue(self.thread()["reason"].startswith("waiting: "))
 
     def test_a_failed_verify_publishes_nothing_and_posts_no_success(self):
         self.tick()
@@ -98,8 +140,10 @@ class FleetVerifyTests(TeamCase):
         self.git.create_status.assert_not_called()
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "awaiting-ci")
         self.eng.clock = lambda: created + 1801
-        self.tick()  # the no-checks timeout is unchanged
-        self.assertEqual(self.store.piece(self.job, "p1")["state"], "stuck")
+        self.tick()  # the no-checks timeout is unchanged, and says why nothing ran
+        stuck = self.store.piece(self.job, "p1")
+        self.assertEqual(stuck["state"], "stuck")
+        self.assertIn("the repo has a workflow file but no CI ran for this commit", stuck["note"])
         self.git.create_status.assert_not_called()
 
     def test_a_piece_that_adds_a_workflow_gets_no_fleet_status(self):
@@ -180,11 +224,36 @@ class FleetVerifyTests(TeamCase):
         p = self.approved()
         self.git.create_status.side_effect = gitea.GiteaError(403, "POST /repos/o/r/statuses: forbidden")
         self.pull(p["commit_sha"])
+        created = datetime.fromisoformat("2026-10-07T10:00:00+00:00").timestamp()
+        self.eng.clock = lambda: created + 10
         self.tick()
         q = self.store.piece(self.job, "p1")
         self.assertEqual(q["state"], "awaiting-ci")
         self.assertIn("could not post fleet/verify", q["note"])
         self.assertEqual(self.notices(), [])
+        version = self.thread()["version"]
+        for _ in range(5):  # backed off: no new post, no new note, no notice
+            self.tick()
+        self.assertEqual(self.git.create_status.call_count, 1)
+        self.assertEqual(self.thread()["version"], version)
+        self.eng.clock = lambda: created + 10 + team_engine.STATUS_RETRY_SECONDS + 1
+        self.git.create_status.side_effect = lambda repo, sha, state, context, description: \
+            self.posted.setdefault(sha, []).append({"status": state, "context": context})
+        self.tick()  # the retry succeeds
+        self.assertEqual(self.git.create_status.call_count, 2)
+        self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "merged")
+        self.assertEqual(len(self.notices()), 1)  # one notice across the retries
+
+    def test_the_notice_is_posted_once_when_gitea_lags(self):
+        p = self.approved()
+        self.git.check_state.side_effect = lambda repo, sha: "none"  # the posted status is not read back yet
+        self.pull(p["commit_sha"])
+        created = datetime.fromisoformat("2026-10-07T10:00:00+00:00").timestamp()
+        self.eng.clock = lambda: created + 10
+        for _ in range(3):
+            self.tick()
+        self.assertEqual(len(self.notices()), 1)
 
 
 class GiteaStatusTests(unittest.TestCase):
@@ -223,6 +292,27 @@ class GiteaStatusTests(unittest.TestCase):
         with patch.object(self.client, "request", side_effect=gitea.GiteaError(502, "down")):
             with self.assertRaises(gitea.GiteaError):
                 self.client.has_workflows("o/r", "abc")
+
+    def test_a_workflow_in_a_subdirectory_counts(self):
+        # Gitea 1.27 lists a workflow directory recursively (ListEntriesRecursiveFast in
+        # modules/actions/workflows.go), so .gitea/workflows/ci/test.yml runs as CI.
+        missing = gitea.GiteaError(404, "object does not exist")
+        replies = [[{"type": "file", "name": "notes.txt"}, {"type": "dir", "name": "ci"}], missing,
+                   [{"type": "file", "name": "test.yml"}]]
+        with patch.object(self.client, "request", side_effect=replies) as req:
+            self.assertTrue(self.client.has_workflows("o/r", "abc"))
+        self.assertEqual(req.call_args_list[-1].args[0], "/repos/o/r/contents/.gitea/workflows/ci?ref=abc")
+        replies = [[{"type": "dir", "name": "ci"}], missing, [{"type": "file", "name": "README.md"}]]
+        with patch.object(self.client, "request", side_effect=replies):
+            self.assertFalse(self.client.has_workflows("o/r", "abc"))
+
+    def test_merge_pins_the_head_commit(self):
+        with patch.object(self.client, "request") as req:
+            self.client.merge("o/r", 3, head="abc")
+            self.client.merge("o/r", 4)
+        self.assertEqual(req.call_args_list[0].args,
+                         ("/repos/o/r/pulls/3/merge", "POST", {"Do": "merge", "head_commit_id": "abc"}))
+        self.assertEqual(req.call_args_list[1].args, ("/repos/o/r/pulls/4/merge", "POST", {"Do": "merge"}))
 
 
 class NewRepositoryTests(unittest.TestCase):

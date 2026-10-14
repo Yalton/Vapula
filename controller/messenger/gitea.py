@@ -14,6 +14,7 @@ from fleet import merge, project
 # Where Gitea Actions looks for workflow files: its own directory and GitHub's.
 WORKFLOW_DIRS = (".gitea/workflows", ".github/workflows")
 STATUS_DESCRIPTION_LIMIT = 140
+WORKFLOW_LISTINGS = 20  # directory listings has_workflows makes before it assumes CI
 
 
 class GiteaError(RuntimeError):
@@ -150,18 +151,33 @@ class Client:
         return merge.check_state(status.get("statuses") or [])
 
     def has_workflows(self, repo, ref):
-        """True when *ref* holds a workflow file in either directory Gitea Actions reads."""
-        for directory in WORKFLOW_DIRS:
+        """True when *ref* holds a .yml or .yaml file anywhere under a directory Gitea Actions reads.
+
+        Gitea 1.27 lists a workflow directory recursively (modules/actions/workflows.go,
+        ListEntriesRecursiveFast), so a file in a subdirectory is a workflow too. Gitea reads only
+        the first of these directories that exists; either one counts here, which errs towards CI.
+        """
+        pending = list(WORKFLOW_DIRS)
+        listed = 0
+        while pending:
+            directory = pending.pop(0)
+            listed += 1
+            if listed > WORKFLOW_LISTINGS:
+                return True  # too deep to list: assume CI, so the fleet never posts beside it
             try:
-                found = self.request(f"/repos/{repo}/contents/{directory}?ref={quote(ref, safe='')}")
+                found = self.request(f"/repos/{repo}/contents/{quote(directory)}?ref={quote(ref, safe='')}")
             except GiteaError as exc:
                 if exc.status == 404:
                     continue
                 raise
-            if isinstance(found, list) and any(
-                    isinstance(entry, dict) and entry.get("type") == "file"
-                    and str(entry.get("name") or "").endswith((".yml", ".yaml")) for entry in found):
-                return True
+            for entry in found if isinstance(found, list) else []:
+                if not isinstance(entry, dict):
+                    continue
+                name = str(entry.get("name") or "")
+                if entry.get("type") == "file" and name.endswith((".yml", ".yaml")):
+                    return True
+                if entry.get("type") == "dir" and name:
+                    pending.append(f"{directory}/{name}")
         return False
 
     def create_status(self, repo, sha, state, context, description):
@@ -169,8 +185,10 @@ class Client:
         self.request(f"/repos/{repo}/statuses/{sha}", "POST", {
             "state": state, "context": context, "description": description[:STATUS_DESCRIPTION_LIMIT]})
 
-    def merge(self, repo, number):
-        self.request(f"/repos/{repo}/pulls/{number}/merge", "POST", {"Do": "merge"})
+    def merge(self, repo, number, head=None):
+        """Merge a pull request; with *head*, Gitea refuses (409) unless that is still its head commit."""
+        self.request(f"/repos/{repo}/pulls/{number}/merge", "POST",
+                     {"Do": "merge", **({"head_commit_id": head} if head else {})})
 
     def close_pull(self, repo, number, comment):
         self.request(f"/repos/{repo}/issues/{number}/comments", "POST", {"body": comment})

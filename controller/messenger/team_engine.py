@@ -37,7 +37,9 @@ PUSH_BACKOFF_SECONDS = 30  # after a failed urgent push, a job's next pushes wai
 # A repository without CI workflows gets this commit status from the controller's own verify (vap-1gq0).
 FLEET_VERIFY_CONTEXT = "fleet/verify"
 FLEET_VERIFY_NOTICE = "fleet: own check"  # the piece timeline's notice that the fleet posted it
-CI_RECHECK_SECONDS = 600  # how long "this repository has no CI" is believed before Gitea is asked again
+CI_RECHECK_SECONDS = 600
+STATUS_RETRY_SECONDS = 300  # after Gitea refuses a fleet/verify post, the next try waits this long
+OUTSIDE_NOTE = "branch changed outside the fleet"  # how long "this repository has no CI" is believed before Gitea is asked again
 
 
 def repo_dir(repo):
@@ -78,6 +80,7 @@ class TeamRunner:
         self._repeating = {}  # job id -> the error last logged for a job that retries it every tick
         self._push_backoff = {}  # job id -> time.monotonic() before which no urgent push is tried
         self._integration_ci = {}  # (job id, repo) -> (integration branch has a CI workflow, checked at)
+        self._status_retry = {}  # (job id, piece id, head) -> clock time before which no post is retried
         self._head_ci = {}  # (repo, head sha) -> that commit has a CI workflow; a commit never changes
 
     # -- the loop
@@ -319,7 +322,9 @@ class TeamRunner:
         gate_wait = False
         if state == "running" and not pieces.active(rows):
             ready = self._startable(job, rows)
-            waits = [p["note"] for p in ready]
+            # A ready piece with no note has not been tried this tick (no slot reached it yet):
+            # it says nothing about the gate, so it neither holds nor clears the reason.
+            waits = [p["note"] for p in ready if p["note"]]
             gated = [note for note in waits if note.startswith("waiting: ")]
             gate_wait = bool(gated) and all(
                 note.startswith(("waiting: ", "waiting for a free worker")) for note in waits)
@@ -1283,7 +1288,9 @@ class TeamRunner:
         settings = self._repo_settings(p["repo"])
         trusted = Path(p["checkout"])
         # A rebuilt piece's checkout was cloned from the previous round's, so its origin is not Gitea.
-        recovery.push(trusted, p["branch"], token=self.e.token, remote_url=self.e.git.clone_url(p["repo"]))
+        # The verified commit by SHA, so the branch tip after this push is exactly commit_sha.
+        recovery.push(trusted, p["branch"], token=self.e.token, remote_url=self.e.git.clone_url(p["repo"]),
+                      sha=p["commit_sha"] or None)
         body = (base.read_bookkeeping(trusted, base.pr_body_path(trusted), base.PR_BODY)
                 or piece_pr_body(job, p, ""))
         pull = self.e.git.open_pull(p["repo"], head=p["branch"], base=settings["integration_branch"],
@@ -1302,13 +1309,18 @@ class TeamRunner:
         head = (pull.get("head") or {}).get("sha")
         state = self.e.git.check_state(repo, head)
         if state == "red":
+            if head and self._changed_outside(p, head):
+                return self._outside_change(job, p, team, number, head)
             return self._stuck(job, p, f"CI failed on pull request #{number}")
         if state == "none":
             if head and not self._has_ci(job, p, head):
                 return self._fleet_verify(job, p, number, head)
             created = base.datetime.fromisoformat(pull["created_at"].replace("Z", "+00:00")).timestamp()
             if self.e.clock() - created > base.NO_CHECKS_SECONDS:
-                self._stuck(job, p, f"no CI checks reported on pull request #{number} after 30 minutes")
+                why = f"no CI checks reported on pull request #{number} after 30 minutes"
+                if head:  # _has_ci answered: a workflow exists, yet nothing reported (Actions off, a filter)
+                    why += ": the repo has a workflow file but no CI ran for this commit"
+                self._stuck(job, p, why)
             return
         if state != "green":
             return
@@ -1319,18 +1331,46 @@ class TeamRunner:
             self.e._unmergeable.pop(key["id"], None)
             if p["rebases"] >= 1:
                 return self._stuck(job, p, f"pull request #{number} conflicted again after a rebuild")
-            self.e.git.close_pull(repo, number, f"Conflicts with {repo}'s integration branch; "
-                                                f"Fleet Messenger rebuilds piece {p['id']} of job {job['id']}.")
-            self.store.record_pull(job["id"], 0, number, p["pr_url"], state="closed", repo=p["repo"])
-            # An empty branch makes _start_build derive a fresh one, so the closed PR's branch is never reused.
-            self.store.update_piece(job["id"], p["id"], state="building", rebases=p["rebases"] + 1, branch="",
-                                    commit_sha="", checkout="", starting_sha="", pr_number=None, pr_url="",
-                                    review_rounds=0, failures=0,
-                                    note="rebuilding on the new integration after a merge conflict")
-            return self._start_build(job, self.store.piece(job["id"], p["id"]), team)
+            return self._rebuild(job, p, team, f"Conflicts with {repo}'s integration branch; "
+                                               f"Fleet Messenger rebuilds piece {p['id']} of job {job['id']}.",
+                                 "rebuilding on the new integration after a merge conflict")
         self.e._unmergeable.pop(key["id"], None)
-        self.e.git.merge(repo, number)
+        try:
+            # Pinned to the head whose checks were just read: a push since then makes Gitea refuse (409).
+            self.e.git.merge(repo, number, head=head)
+        except Exception as exc:  # noqa: BLE001 - only a moved head is waited out
+            if getattr(exc, "status", None) != 409:
+                raise
+            note = f"pull request #{number} changed while merging; checking its new head"
+            if p["note"] != note:
+                self.store.update_piece(job["id"], p["id"], note=note)
+            return
         self._merged(job, p)
+
+    def _rebuild(self, job, p, team, comment, note, last_failure=""):
+        """Close the piece's pull request and build it afresh from the integration branch."""
+        self.e.git.close_pull(p["repo"], p["pr_number"], comment)
+        self.store.record_pull(job["id"], 0, p["pr_number"], p["pr_url"], state="closed", repo=p["repo"])
+        # An empty branch makes _start_build derive a fresh one, so the closed PR's branch is never reused.
+        self.store.update_piece(job["id"], p["id"], state="building", rebases=p["rebases"] + 1, branch="",
+                                commit_sha="", checkout="", starting_sha="", pr_number=None, pr_url="",
+                                review_rounds=0, failures=0, note=note, last_failure=last_failure)
+        return self._start_build(job, self.store.piece(job["id"], p["id"]), team)
+
+    @staticmethod
+    def _changed_outside(p, head):
+        """The piece is held on a head the fleet did not push (its note names that head)."""
+        return head != p["commit_sha"] and p["note"].startswith(OUTSIDE_NOTE) and head[:12] in p["note"]
+
+    def _outside_change(self, job, p, team, number, head):
+        """A no-CI piece whose branch changed outside the fleet waits for the owner; a retry rebuilds it."""
+        if self._parked or self.store.thread(job["id"])["state"] == "needs-you":
+            return
+        self._rebuild(job, p, team, f"The branch of piece {p['id']} changed outside Fleet Messenger, so the "
+                                    f"fleet never verified its head; the owner retried and the piece is rebuilt.",
+                      "rebuilding: the branch changed outside the fleet",
+                      last_failure=f"pull request #{number}'s branch changed outside the fleet (head {head[:12]}); "
+                                   f"it was rebuilt from the integration branch")
 
     def _has_ci(self, job, p, head):
         """Whether Gitea Actions would check this pull request: a workflow on the integration branch or
@@ -1353,9 +1393,14 @@ class TeamRunner:
         """Post the fleet/verify status on a pull request head in a repository without CI.
 
         Success only when the head is the commit the controller's own verify_command passed:
-        _building sets commit_sha only after the gate's verification of exactly that tree, and a
-        rebuild clears it. Any other head was never verified, so it gets a failure and the piece sticks.
+        _building sets commit_sha only after the gate's verification of exactly that tree, a rebuild
+        clears it, and _publishing pushes that SHA itself. Any other head came from outside the fleet
+        (a person's push or Update branch): it gets a failure and the job waits for its owner.
+        A refused post is retried after STATUS_RETRY_SECONDS.
         """
+        retry_key = (job["id"], p["id"], head)
+        if self.e.clock() < self._status_retry.get(retry_key, 0):
+            return
         command = self._repo_settings(p["repo"])["verify_command"]
         if head == p["commit_sha"]:
             state, description = "success", f"{command} passed on this commit"
@@ -1371,18 +1416,23 @@ class TeamRunner:
         try:
             self.e.git.create_status(p["repo"], head, state, FLEET_VERIFY_CONTEXT, description)
         except Exception as exc:  # noqa: BLE001 - shown on the piece; the no-checks timeout still applies
+            self._status_retry[retry_key] = self.e.clock() + STATUS_RETRY_SECONDS
             note = f"could not post {FLEET_VERIFY_CONTEXT} on pull request #{number}: {self.e._clean(exc, 300)}"
             if p["note"] != note:
                 self.store.update_piece(job["id"], p["id"], note=note)
             return
+        self._status_retry.pop(retry_key, None)
         self.store.add_events(job["id"], [{
             "id": f"fleet-verify-{p['id']}-{head}", "timestamp": now(), "type": "tool_call",
             "tool": FLEET_VERIFY_NOTICE, "status": "noted",
             "args": {"context": FLEET_VERIFY_CONTEXT, "state": state, "sha": head, "pull": number},
             "output": text}], piece_id=p["id"], role="builder")
         if state == "failure":
-            return self._stuck(job, p, f"pull request #{number}'s head {head[:12]} is not the commit the fleet "
-                                       f"verified, and {p['repo']} has no CI to check it")
+            note = (f"{OUTSIDE_NOTE}; not verified: pull request #{number}'s head {head[:12]} is not the commit "
+                    f"the fleet verified ({(p['commit_sha'] or 'none')[:12]}), and {p['repo']} has no CI")
+            self.store.update_piece(job["id"], p["id"], note=note)
+            self._needs_you(job, f"piece {p['id']}: {note}; retry to rebuild the piece from the integration branch")
+            return
         self.store.update_piece(job["id"], p["id"], note=f"no CI in {p['repo']}: the fleet posted "
                                                          f"{FLEET_VERIFY_CONTEXT} (success)")
 
