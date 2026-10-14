@@ -309,8 +309,20 @@ class TeamRunner:
             state = "leading"
         else:
             return self._needs_you(job, "the lead finished with nothing left to run; send a message or retry")
-        if state != job["state"]:
-            self.store.set_state(job["id"], state, job["reason"])
+        reason = job["reason"]
+        gate_wait = False
+        if state == "running" and not pieces.active(rows):
+            ready = self._startable(job, rows)
+            waits = [p["note"] for p in ready]
+            gated = [note for note in waits if note.startswith("waiting: ")]
+            gate_wait = bool(gated) and all(
+                note.startswith(("waiting: ", "waiting for a free worker")) for note in waits)
+            if gate_wait:
+                reason = f"waiting for builders: {gated[0][len('waiting: '):]}"
+        if reason.startswith("waiting for builders: ") and not gate_wait:
+            reason = ""
+        if state != job["state"] or reason != job["reason"]:
+            self.store.set_state(job["id"], state, reason)
 
     def _needs_you(self, job, reason):
         """Only a wake that arrives after this (message, retry, team change) resumes the job."""

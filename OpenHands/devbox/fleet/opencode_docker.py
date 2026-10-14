@@ -153,6 +153,7 @@ def _docker_command(args: list[str], timeout: float,
 def _remove_container(name: str, timeout: float = 12) -> None:
     """Try removal and verify absence within one cleanup deadline."""
     deadline = time.monotonic() + timeout
+    last_inspect_error = "container still exists after removal deadline"
     try:
         _docker_command(["rm", "--force", "--volumes", name], min(6, deadline - time.monotonic()))
     except (OSError, subprocess.SubprocessError):
@@ -166,9 +167,9 @@ def _remove_container(name: str, timeout: float = 12) -> None:
                 return
             raise _unconfirmed(name, detail[:200]) from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise _unconfirmed(name, str(exc)) from exc
-        time.sleep(0.2)
-    raise _unconfirmed(name, "container still exists after removal deadline")
+            last_inspect_error = str(exc)
+        time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+    raise _unconfirmed(name, last_inspect_error)
 
 
 @dataclass(frozen=True)

@@ -143,6 +143,21 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
             _remove_container("fleet-direct-1")
         self.assertEqual(calls[0], ["rm", "--force", "--volumes", "fleet-direct-1"])
 
+    def test_transient_inspect_timeout_retries_until_absence_is_confirmed(self):
+        inspections = []
+
+        def command(args, _timeout, _env=None):
+            if args[0] == "inspect":
+                inspections.append(args)
+                if len(inspections) == 1:
+                    raise subprocess.TimeoutExpired(args, 0.01)
+                raise subprocess.CalledProcessError(1, args, stderr="No such container")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with patch("fleet.opencode_docker._docker_command", side_effect=command):
+            _remove_container("fleet-direct-1")
+        self.assertEqual(len(inspections), 2)
+
     async def test_password_and_config_reach_docker_only_through_its_environment(self):
         runs = []
 
