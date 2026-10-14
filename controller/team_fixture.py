@@ -49,6 +49,7 @@ class TeamCase(unittest.TestCase):
         self.git.settings.return_value = SETTINGS
         self.git.clone_url.side_effect = lambda repo: f"https://g/{repo}.git"
         self.git.pull_for_branch.return_value = None
+        self.git.review_pull.return_value = None  # no integration -> default-branch review pull request
         numbers = itertools.count(1)
         self.git.open_pull.side_effect = lambda repo, **kw: {"number": (n := next(numbers)),
                                                              "html_url": f"https://g/{repo}/pulls/{n}"}

@@ -154,7 +154,7 @@ ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", 
                   "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent"}
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq",
                  "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent", "bd_closed",
-                 "stop_message_id", "completion_summary"}
+                 "stop_message_id", "completion_summary", "review_pull"}
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 PIECE_FIELDS = {"builder", "state", "branch", "starting_sha", "commit_sha", "pr_number", "pr_url",
                 "review_rounds", "rebases", "failures", "note", "checkout", "bd_id", "bd_closed", "last_failure"}
@@ -175,7 +175,10 @@ MIGRATIONS = {
                 "final_rounds": "INTEGER NOT NULL DEFAULT 0", "bases_json": "TEXT NOT NULL DEFAULT '{}'",
                 "bd_parent": "TEXT NOT NULL DEFAULT ''", "bd_closed": "INTEGER NOT NULL DEFAULT 0",
                 "epic_mode": "INTEGER NOT NULL DEFAULT 0", "standing_team_id": "TEXT NOT NULL DEFAULT ''",
-                "context_json": "TEXT NOT NULL DEFAULT '[]'", "completion_summary": "TEXT NOT NULL DEFAULT ''"},
+                "context_json": "TEXT NOT NULL DEFAULT '[]'", "completion_summary": "TEXT NOT NULL DEFAULT ''",
+                # A finished team job's integration -> default-branch review pull requests (vap-ziwm):
+                # '' never asked (jobs from before), 'pending' until opened or found unneeded, then 'done'.
+                "review_pull": "TEXT NOT NULL DEFAULT ''"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'",
                  # The model the attempt launched with; steering and resumes keep it.
@@ -778,6 +781,24 @@ class Store:
                           " WHERE threads.kind = 'team' AND attempts.finished_at IS NULL")[0]["n"]
 
     # -- team jobs
+    def record_review_pull(self, thread_id, repo, number, url, *, primary):
+        """An open integration -> default-branch pull request of a finished team job.
+
+        The pulls row stays open: the owner merges it, never the fleet. *primary* (the job's own
+        repository) also shows it as the thread's pull request, without the merged-state
+        bookkeeping set_state would apply to it.
+        """
+        with closing(self._connect()) as db, db:
+            db.execute("INSERT INTO pulls (thread_id, repo, series, pr_number, pr_url, state) "
+                       "VALUES (?, ?, 0, ?, ?, 'open') ON CONFLICT (thread_id, repo, pr_number) "
+                       "DO UPDATE SET pr_url = excluded.pr_url", (thread_id, repo, number, url))
+            if primary:
+                db.execute("UPDATE threads SET pr_number = ?, pr_url = ? WHERE id = ?", (number, url, thread_id))
+            self._bump_thread(db, thread_id)
+
+    def set_review_pull(self, thread_id, value):
+        self._touch(thread_id, "review_pull = ?", (value,))
+
     def _bump_thread(self, db, thread_id):
         """Raises KeyError for a missing thread, rolling back the caller's writes with it."""
         if db.execute("UPDATE threads SET version = ?, updated_at = ? WHERE id = ?",
