@@ -7,6 +7,7 @@ effect before the next one, so a restart resumes rather than repeats.
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import os
 import re
@@ -417,7 +418,7 @@ class Engine:
         if thread["reason"] != reason or not thread.get("held"):
             self.store.set_state(thread["id"], thread["state"], reason, held=True)
 
-    def _ensure_repo(self, thread):
+    def _ensure_repo(self, thread, *, team=False):
         """Create the private repository of a thread that named none; idempotent.
 
         The description marks the repository as this thread's, so a restart after
@@ -429,18 +430,22 @@ class Engine:
         marker = f"fleet thread {thread['id']}"
         last = ""
         for attempt in range(NAME_ATTEMPTS):
-            suffix = thread["id"][2:6] if attempt == 0 else secrets.token_hex(2)
+            suffix = (thread["id"][2:6] if attempt == 0 else
+                      hashlib.blake2s(f"{thread['id']}:{attempt}".encode(), digest_size=4).hexdigest())
             name = naming.provisional_name(thread["instruction"], suffix)
             try:
                 self.git.create_org_repo(org, name, marker)
             except GiteaError as exc:
-                if exc.status != 409:
+                if exc.status not in {409, 422}:
                     raise
                 last = self._clean(exc, 200)
                 existing = self.git.request(f"/repos/{org}/{name}")
                 if not isinstance(existing, dict) or existing.get("description") != marker:
                     continue
-            self.store.set_repo(thread["id"], f"{org}/{name}", created=True)
+            if team:
+                self.store.set_team_repo(thread["id"], f"{org}/{name}")
+            else:
+                self.store.set_repo(thread["id"], f"{org}/{name}", created=True)
             return self.store.thread(thread["id"])
         raise RuntimeError(f"could not find a free repository name: {last}")
 

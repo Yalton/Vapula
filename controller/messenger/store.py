@@ -1233,6 +1233,19 @@ class Store:
                        " updated_at = ?, version = ? WHERE id = ?",
                        (repo, 1 if created else 0, now(), v, thread_id))
 
+    def set_team_repo(self, thread_id, repo):
+        """Publish a newly created team repo as its main and only writable repo atomically."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT repo, repos_json FROM threads WHERE id = ? AND kind = 'team'",
+                             (thread_id,)).fetchone()
+            if row is None or row["repo"] or json.loads(row["repos_json"] or "[]"):
+                raise ValueError("team job already has a repository")
+            v = self._bump(db)
+            db.execute("UPDATE threads SET repo = ?, repos_json = ?, repo_created = 1,"
+                       " updated_at = ?, version = ? WHERE id = ?",
+                       (repo, json.dumps([repo]), now(), v, thread_id))
+
     def new_attempt(self, thread_id, branch, workspace, provider, bead_seq=0, runtime="openhands", model="",
                     piece_id="", role="", agent="", continuation_of=0):
         with closing(self._connect()) as db, db:

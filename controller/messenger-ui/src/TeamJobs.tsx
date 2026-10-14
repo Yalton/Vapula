@@ -73,7 +73,7 @@ function RepoChoice({ chosen, onChosen, onBusyChange, error, onAuthLost, maxRepo
   };
   return <fieldset>
     <legend className="mb-1 block text-sm font-medium text-slate-200">Where should the team work?</legend>
-    <p className="mb-3 text-xs text-slate-400">Find a writable Gitea repository by name. The first is the main repository; add up to {maxRepos} if the task spans repos.</p>
+    <p className="mb-3 text-xs text-slate-400">Leave this blank to create a private repository from your task when the job starts. Or find a writable Gitea repository by name; add up to {maxRepos} if the task spans repos.</p>
     <div className="mb-2 space-y-1.5">
       {chosen.map((repo, index) => <div key={repo} className="flex items-center gap-2 rounded-lg border border-white/10 px-3 py-2 text-sm text-slate-200">
         <span className="min-w-0 flex-1 truncate">{repo}</span>
