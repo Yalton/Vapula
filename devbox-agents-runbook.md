@@ -695,22 +695,37 @@ timeline and takes the user who most recently added `agent`. Trusted users are
 the repository owner when it is a user (an organisation repository has no
 default human labeler), `openhands-bot` (which labels its own discoveries), anyone
 in `fleet.trusted_labelers` in `~/.config/agent-fleet/fleet-settings.json`, and
-for one repository, anyone in that repository's `.fleet.json`
-`trusted_labelers`. Neither list can remove the defaults. The settings page does
-not edit the list yet; edit the file, and a later save from the page keeps it:
+for one repository, anyone listed under that repository in
+`fleet.repo_trusted_labelers` in the same file (the `owner/repo` key matches
+without case). Neither list can remove the defaults. The settings page does
+not edit these lists yet; edit the file, and a later save from the page keeps
+them:
 
 ```json
 "fleet": {"max_direct_workers": 2, "usage_threshold": 70,
           "local_endpoint": "http://192.168.1.174:8080/v1",
-          "trusted_labelers": ["purpleteam-bot"]}
+          "trusted_labelers": ["purpleteam-bot"],
+          "repo_trusted_labelers": {"acme/tools": ["dev-login"]}}
 ```
+
+A bad entry (not a list of Gitea logins, a key that is not `owner/repo`, the
+same repository twice) makes the file invalid: Messenger refuses the save and
+the scanner falls back to the last good copy, as for any other settings error.
+
+A repository's own `.fleet.json` can no longer add labelers, because anyone
+who can push to the repository could add themselves. A `.fleet.json` that
+still sets `trusted_labelers` is ignored, and each scan logs once
+`<repo>: .fleet.json trusted_labelers is ignored; set it as fleet.repo_trusted_labelers in devhost's fleet-settings.json instead`.
+Move those logins into `fleet.repo_trusted_labelers` and delete the key from
+the repository.
 
 An issue labelled by anyone else is skipped, never queued or claimed, and gets
 one comment from the bot naming the labeler and the fix (the comment starts
 with a hidden `<!-- fleet-untrusted-labeler:<event id> -->` marker, which is
 what stops it repeating), and never more than one such comment per issue a
 day. To accept it, a trusted user removes and re-applies `agent`, or the owner
-adds the labeler to `fleet.trusted_labelers`. The scan log shows
+adds the labeler to `fleet.trusted_labelers` or to the repository's entry in
+`fleet.repo_trusted_labelers`. The scan log shows
 `agent label applied by <user>, not a trusted labeler; skipped`. A timeline the
 scanner cannot read in full logs `label timeline unreadable` and the issue waits
 for a later scan; an issue list it cannot read in full logs

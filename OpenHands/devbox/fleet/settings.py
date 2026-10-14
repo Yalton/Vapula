@@ -68,11 +68,16 @@ TIER_COST = {"local": 1, "codex": 2, "claude": 2, "frontier": 3}
 AGENT_KEYS = {"id", "name", "handle", "avatar", "engine", "modes", "archived"}
 FLEET_KEYS = {"max_direct_workers", "usage_threshold", "local_endpoint"}
 # Optional fleet keys: a settings file written before them stays valid.
-FLEET_OPTIONAL_KEYS = {"trusted_labelers"}
+FLEET_OPTIONAL_KEYS = {"trusted_labelers", "repo_trusted_labelers"}
 # Gitea logins, beyond each repo's owner and the bot, whose `agent` label the
 # scanner accepts on any tracked repository (agent-fleet-scan.py).
 LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
 MAX_TRUSTED_LABELERS = 50
+# fleet.repo_trusted_labelers is {"owner/repo": [login, ...]}: logins trusted on
+# that one repository. It lives here on devhost, never in the repository's own
+# .fleet.json, which anyone who can push the repository could edit (vap-7nvb).
+REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+MAX_TRUSTED_REPOS = 100
 
 
 class SettingsError(ValueError):
@@ -151,6 +156,13 @@ class Fleet:
     usage_threshold: int
     local_endpoint: str
     trusted_labelers: tuple[str, ...] = ()
+    # (repository, logins) pairs in file order; repository names keep their case.
+    repo_trusted_labelers: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+    def labelers_for(self, repo):
+        """The logins fleet.repo_trusted_labelers trusts on *repo*, whose name matches in any case."""
+        wanted = repo.lower()
+        return next((names for name, names in self.repo_trusted_labelers if name.lower() == wanted), ())
 
     def endpoint(self, provider):
         """The fleet endpoint *provider* runs on: fleet.local_endpoint for local, "" for the others."""
@@ -161,6 +173,8 @@ class Fleet:
                 "local_endpoint": self.local_endpoint}
         if self.trusted_labelers:
             data["trusted_labelers"] = list(self.trusted_labelers)
+        if self.repo_trusted_labelers:
+            data["repo_trusted_labelers"] = {repo: list(names) for repo, names in self.repo_trusted_labelers}
         return data
 
 
@@ -289,6 +303,20 @@ def _labelers(value, field):
     return tuple(unique.values())
 
 
+def _repo_labelers(value, field):
+    if not isinstance(value, dict) or len(value) > MAX_TRUSTED_REPOS:
+        raise SettingsError(f"must be an object of at most {MAX_TRUSTED_REPOS} owner/repo keys", field)
+    seen, pairs = set(), []
+    for repo, names in value.items():
+        if not isinstance(repo, str) or not REPO.fullmatch(repo):
+            raise SettingsError("must be keyed by owner/repo", f"{field}.{repo}")
+        if repo.lower() in seen:
+            raise SettingsError(f"{repo} is listed twice", f"{field}.{repo}")
+        seen.add(repo.lower())
+        pairs.append((repo, _labelers(names, f"{field}.{repo}")))
+    return tuple(pairs)
+
+
 def _endpoint(value, field):
     message = "must be an http(s) URL with a host"
     if (not isinstance(value, str) or not value or len(value) > ENDPOINT_LIMIT or not value.isprintable()
@@ -380,7 +408,8 @@ def validate(raw) -> Settings:
     fleet = Fleet(_int(fleet_raw["max_direct_workers"], 1, 16, "fleet.max_direct_workers"),
                   _int(fleet_raw["usage_threshold"], 1, 100, "fleet.usage_threshold"),
                   _endpoint(fleet_raw["local_endpoint"], "fleet.local_endpoint"),
-                  _labelers(fleet_raw.get("trusted_labelers", []), "fleet.trusted_labelers"))
+                  _labelers(fleet_raw.get("trusted_labelers", []), "fleet.trusted_labelers"),
+                  _repo_labelers(fleet_raw.get("repo_trusted_labelers", {}), "fleet.repo_trusted_labelers"))
     # Archived agents stay valid team names so archiving never makes a save fail; use-time checks are elsewhere.
     team = _team(raw["team"], ids)
     return Settings(version, tuple(agents), fleet, team)
