@@ -1,0 +1,48 @@
+# Agent fleet controller
+
+The fleet controller running on devhost (192.168.1.154): the scanner, Fleet
+Messenger, the credential broker, the Gitea catalog and the worker image.
+`deploy.sh` ships it to `~/agent-fleet/controller` on devhost, the same name as
+this directory. The running instance, its commands and gotchas are in
+[devhost-agents-runbook.md](../devhost-agents-runbook.md); the design is in
+[agent-fleet-design.md](../agent-fleet-design.md).
+
+## What is here
+
+| Path | Role |
+|---|---|
+| `agent-fleet-scan.py` | Scanner: claims `agent` issues, launches and reconciles workers (user timer, every 15 min) |
+| `agent-fleet-watchdog.py` | Watchdog: renews fleet claims on the beads server and reports scanner and ticket stalls to a Gitea ops issue (user timer, every 5 min) |
+| `messenger/`, `messenger-ui/` | Fleet Messenger, the UI at devhost:8800; its job API is in `docs/job-api.md` |
+| `fleet/launch.py` | The one launch contract the scanner and Messenger share |
+| `fleet/opencode_worker.py`, `fleet/claude_worker.py` | OpenCode workers (local and codex tiers) and headless Claude Code workers (claude tier) |
+| `fleet/isolation.py` | Hardened worker and networkless verifier containers |
+| `fleet/server_stub.py` | Beads server stub writer, shared with `Beads/bin/beads-enroll`, `beads-doctor` and `beads-migrate` |
+| `broker/` | Credential broker: holds the subscription logins, issues per-worker grants |
+| `catalog/` | Read-only Gitea catalog for the search-first skill |
+| `search/` | SearXNG behind an MCP server, for worker web search |
+| `worker-image/Dockerfile` | `python:3.13-slim-trixie` + Node 22 + `opencode-ai` + `@anthropic-ai/claude-code` |
+| `*.service`, `*.timer`, `systemd/`, `*-firewall.sh`, `beads-backup.sh` | Host units, drop-ins and scripts that `deploy.sh` installs |
+
+## Testing and deploying
+
+Tests run from this directory:
+
+```bash
+python3 -m unittest discover -q
+python3 -m pytest -q -p no:cacheprovider
+```
+
+CI (`.gitea/workflows/ci.yml`) runs the pytest suite here. The Messenger UI
+builds with `npm ci && npm run build` in `messenger-ui/`.
+
+Deploy only after review and tests: `bash controller/deploy.sh`. It ships the
+git-tracked modules only, so commit first.
+
+## History
+
+This code began as the staging area for OpenHands Agent Canvas, deployed to
+devhost on 2026-09-09, and lived under `OpenHands/devhost/` until 2026-10-13.
+Canvas, its compose files and the agent-server integration were retired on
+2026-10-04 (PRs #8, #9 and #19); the measurements and decisions from that era
+are kept in the runbook and the design document, marked as history.

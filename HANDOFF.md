@@ -327,7 +327,7 @@ plan: `docs/superpowers/plans/2026-09-23-fleet-credential-broker.md`.
 
 - Re-login a provider: `ssh -t yalt@192.168.1.154 'cd ~/agent-fleet/controller && set -a && . ~/.config/agent-fleet/worker-image.env && set +a && python3 -m broker.login claude'` (or `codex`).
 - Status: `ssh yalt@192.168.1.154 'cd ~/agent-fleet/controller && python3 -c "from fleet import broker_client as b; print(b.status())"'`.
-- Deploy: `bash OpenHands/devhost/deploy.sh` (restarts the broker only when its
+- Deploy: `bash controller/deploy.sh` (restarts the broker only when its
   files changed and no fleet worker is running; refuses a `fleet-workers`
   network that allows inter-container traffic).
 - Per-project caps: `.fleet.json` `broker_budget` (default 3,000,000 tokens)
@@ -341,7 +341,7 @@ plan: `docs/superpowers/plans/2026-09-23-fleet-credential-broker.md`.
 - `vap-dna` point the broker at a loopback-only Headroom or the vendors.
 - `vap-ni0`, `vap-746`, `vap-1nm`, `vap-6gw`, `vap-8kq`, `vap-9i3`,
   `vap-9ng`, `vap-qcz`, `vap-e4d`, `vap-ehx`: smaller hardening items.
-- Not done, needs a decision: `OpenHands/devhost/compose.yaml` still mounts the
+- Not done, needs a decision: `OpenHands/devhost/compose.yaml` (since removed with Canvas) still mounts the
   old Claude/Codex login homes into the Canvas container.
 
 ---
@@ -471,7 +471,7 @@ fixed and reviewed.**
 - Candidate workspaces: `/home/user/openhands/projects`
 - Host Beads: `/home/user/agent-fleet/beads/fleet`
 - Controller token: `/home/user/.config/agent-fleet/gitea-token` (never print)
-- Deploy command: `bash OpenHands/devhost/deploy.sh`
+- Deploy command: `bash controller/deploy.sh`
 - Do not query host `bd` while `agent-fleet-scan.service` is active; embedded
   Dolt access contends with the controller.
 

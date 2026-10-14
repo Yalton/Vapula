@@ -205,7 +205,7 @@ Claims and leases (verified with bd 1.3.0 against a scratch server, vap-ek2):
 
 ### Step 1: suite and docs
 
-`cd OpenHands/devhost && python3 -m unittest discover -q` must report OK.
+`cd controller && python3 -m unittest discover -q` must report OK.
 
 ### Step 2 (owner): devhost prerequisites
 
@@ -217,7 +217,7 @@ Claims and leases (verified with bd 1.3.0 against a scratch server, vap-ek2):
 
 ### Step 3 (owner): deploy
 
-`cd OpenHands/devhost && ./deploy.sh` prints `beads-server: enabled`. Checks:
+`cd controller && ./deploy.sh` prints `beads-server: enabled`. Checks:
 
 - `nc -zv 192.168.1.154 3307` from a workstation succeeds.
 - `ssh yalt@192.168.1.154 "docker run --rm --network fleet-workers busybox nc -zv -w 3 192.168.1.154 3307"` fails (and the same for 50051 and `--network bridge`).
@@ -230,7 +230,7 @@ Claims and leases (verified with bd 1.3.0 against a scratch server, vap-ek2):
 - On every other machine with a copy, the order is enroll first, then migrate. `beads-enroll vap` moves the embedded `.beads` aside to `.beads.embedded-<stamp>` and points the clone at the server. Then run `beads-migrate --compare vap --local <the kept .beads.embedded-* copy, or the clone holding it> --dry-run`, then the same command without `--dry-run`, and pick what to import. `beads-enroll` attaches to the existing `vap` database without writing to it (see below), is idempotent (a second run prints "already enrolled"), and restores the original `.beads` if it fails partway.
 - Fleet's old per-repo memory dirs on devhost (`~/agent-fleet/beads/<owner>-<repo>`): for each repo being enrolled, `beads-migrate --compare <prefix> --local ~/agent-fleet/beads/<owner>-<repo> --dry-run`, then import. These are embedded copies, so the same rule applies: enroll the repo first, and point `--local` at the old copy.
 
-How enrollment attaches to the server. `bd init --server --external` against a database that already exists writes to it: it adds a dolt commit and rewrites the metadata `repo_id` and `clone_id`. In a git worktree of an enrolled clone (or with `BEADS_DIR` set) it refuses outright with "Found existing Dolt database ... Aborting.", because it checks the main clone's `.beads` instead. So `beads-enroll`, the scanner's stubs and `beads-migrate` never run `bd init` against an existing database. They share one implementation, `OpenHands/devhost/fleet/server_stub.py`, which works like this:
+How enrollment attaches to the server. `bd init --server --external` against a database that already exists writes to it: it adds a dolt commit and rewrites the metadata `repo_id` and `clone_id`. In a git worktree of an enrolled clone (or with `BEADS_DIR` set) it refuses outright with "Found existing Dolt database ... Aborting.", because it checks the main clone's `.beads` instead. So `beads-enroll`, the scanner's stubs and `beads-migrate` never run `bd init` against an existing database. They share one implementation, `controller/fleet/server_stub.py`, which works like this:
 
 1. Write the workspace by hand: `.beads/metadata.json` (server mode, host, user, database), `.beads/dolt-server.port` and `.beads/config.yaml` (`dolt.auto-start: false`, `issue-prefix`).
 2. Probe it with `bd count --json`, which only reads. If the count succeeds, the database exists and the workspace is done; the server was not written to.

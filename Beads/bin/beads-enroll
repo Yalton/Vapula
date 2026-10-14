@@ -62,7 +62,7 @@ real_dir() {
 # missing one is made with `bd init`, which alone gets the password, through
 # its environment.
 here="$(real_dir "${BASH_SOURCE[0]}")"
-server_stub="${BEADS_SERVER_STUB:-$here/../../OpenHands/devhost/fleet/server_stub.py}"
+server_stub="${BEADS_SERVER_STUB:-$here/../../controller/fleet/server_stub.py}"
 if [ ! -f "$server_stub" ]; then
   echo "cannot find $server_stub (run beads-enroll from its repository checkout)" >&2
   exit 1

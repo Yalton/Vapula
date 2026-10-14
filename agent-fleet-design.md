@@ -211,10 +211,10 @@ That is also the default. A ladder that still lists `local-small` reads it as
 `local`, so `["local-small", "local", "frontier"]` becomes `["local", "frontier"]`.
 
 All three use one image, `fleet-worker:latest`, built from
-`OpenHands/devhost/worker-image/Dockerfile` (`python:3.13-slim-trixie`, Node 22,
+`controller/worker-image/Dockerfile` (`python:3.13-slim-trixie`, Node 22,
 `opencode-ai`, `@anthropic-ai/claude-code`).
 
-Workers never hold a credential. The broker (`OpenHands/devhost/broker/`) owns
+Workers never hold a credential. The broker (`controller/broker/`) owns
 the subscription logins, created with `python3 -m broker.login claude|codex`,
 and gives each frontier worker a grant that is revoked when the worker stops.
 Because the broker is the only refresher, OAuth refresh no longer races between
@@ -251,7 +251,7 @@ Polling costs latency measured in minutes, which for issue triage is nothing.
 Canvas.)
 
 Agents on other machines skip the issue and the timer altogether. Messenger's
-job API (`OpenHands/devhost/docs/job-api.md`) takes a job straight away under a
+job API (`controller/docs/job-api.md`) takes a job straight away under a
 per-client token, and the same API is an MCP server at `POST /mcp` on port
 8800, so a Claude Code session can submit a job, wait for it, and read back
 the branch, PR URL and merge state. Neither path claims issues, so they cannot

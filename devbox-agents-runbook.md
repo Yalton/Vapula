@@ -6,7 +6,7 @@ Canvas behaviour are kept, marked as history, because the measurements in them
 still apply.
 
 The fleet now runs without Canvas. A scanner and Fleet Messenger launch
-disposable worker containers through one contract (`OpenHands/devhost/fleet/launch.py`);
+disposable worker containers through one contract (`controller/fleet/launch.py`);
 local work goes to the llama.cpp server (`ornith-1.5-q4`), and frontier
 work goes to the Claude and ChatGPT subscriptions through a credential broker,
 whose upstream is the Headroom proxy. (The opt-in local-small tier, Nemotron on
@@ -20,7 +20,7 @@ mlbox through Headroom, was retired on 2026-10-12.)
 | UI | Fleet Messenger, <http://192.168.1.154:8800>, user unit `fleet-messenger`, password set with `python3 -m messenger.passwd` |
 | Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (every 15 min, `--max-spawn 1`) |
 | Broker | `fleet-broker` user unit, 172.17.0.1:8790; sole holder of the frontier logins |
-| Workers | `fleet-worker:latest`, built from `OpenHands/devhost/worker-image/Dockerfile`; containers `fleet-worker-*`, verifiers `fleet-verifier-*` |
+| Workers | `fleet-worker:latest`, built from `controller/worker-image/Dockerfile`; containers `fleet-worker-*`, verifiers `fleet-verifier-*` |
 | Proxy | headroom 0.37.0, uv tool, systemd user unit `headroom-proxy` |
 | Web search | Compose project `fleet-search`: SearXNG (127.0.0.1:8888) behind mcp-searxng, MCP at 172.17.0.1:8791/mcp |
 | Gitea catalog | `fleet-catalog.service`, read-only Gitea search for workers at 172.17.0.1:8792 |
@@ -41,8 +41,8 @@ worker and verifier runs as uid 10001 with no capabilities, a tmpfs home and
 only its own checkout mounted (`fleet/isolation.py`). Workers sit on the
 `fleet-workers` bridge; verifiers have no network.
 
-Controller code is deployed from `OpenHands/devhost/` to `~/agent-fleet/controller`
-by `OpenHands/devhost/deploy.sh`, which also builds the worker image and pins the
+Controller code is deployed from `controller/` to `~/agent-fleet/controller`
+by `controller/deploy.sh`, which also builds the worker image and pins the
 units to it through `~/.config/agent-fleet/worker-image.env`.
 
 | Installed path on devhost | Repo copy |
@@ -51,9 +51,9 @@ units to it through `~/.config/agent-fleet/worker-image.env`.
 | `~/.config/systemd/user/headroom-proxy.service` | `Headroom/devhost/headroom-proxy.service` |
 | `~/.config/systemd/user/headroom-proxy.service.d/passthrough.conf` | `Headroom/devhost/headroom-proxy-passthrough.conf` |
 | `~/.config/systemd/user/headroom-loopback.{socket,service}` | `Headroom/devhost/` |
-| `~/agent-fleet/search/` | `OpenHands/devhost/search/` (`compose.yml`, `settings.yml`) |
-| `~/agent-fleet/controller/` | `OpenHands/devhost/` (scanner, `fleet/`, `broker/`, `messenger/`) |
-| `~/.config/systemd/user/{agent-fleet-scan,agent-fleet-watchdog,fleet-broker,fleet-messenger}.*` | `OpenHands/devhost/*.service`, `*.timer` |
+| `~/agent-fleet/search/` | `controller/search/` (`compose.yml`, `settings.yml`) |
+| `~/agent-fleet/controller/` | `controller/` (scanner, `fleet/`, `broker/`, `messenger/`) |
+| `~/.config/systemd/user/{agent-fleet-scan,agent-fleet-watchdog,fleet-broker,fleet-messenger}.*` | `controller/*.service`, `*.timer` |
 
 ## Verified, with the numbers
 
@@ -194,7 +194,7 @@ on loopback) only.
 Workers cannot reach Messenger's port 8800 at any host address; they get their
 own listener on `172.17.0.1:8801`, which only the `fleet-workers` bridge may
 reach. `messenger-firewall` (`/usr/local/sbin`, from
-`OpenHands/devhost/messenger-firewall.sh`) puts the rules in an `iptables` chain
+`controller/messenger-firewall.sh`) puts the rules in an `iptables` chain
 `FLEET-MESSENGER-A` or `-B`, jumped to from one `INPUT` rule commented
 `fleet-messenger`. Check them with
 `sudo iptables -S INPUT | grep fleet-messenger` and
