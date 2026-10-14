@@ -152,6 +152,9 @@ CREATE TABLE IF NOT EXISTS team_tool_calls (
   team INTEGER NOT NULL DEFAULT 0, refused INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (thread_id, call_id));
 CREATE INDEX IF NOT EXISTS team_tool_calls_attempt ON team_tool_calls (attempt_id, refused);
+CREATE TABLE IF NOT EXISTS deleted_tickets (
+  thread_id TEXT NOT NULL, started_at TEXT NOT NULL, deleted_at TEXT NOT NULL,
+  PRIMARY KEY (thread_id, started_at));
 """
 ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation", "starting_sha", "stage",
                   "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent"}
@@ -567,13 +570,20 @@ class Store:
         """Mirror one scanner worker; True when the thread was created or changed state."""
         state = "finished" if stopped_at else "running"
         with closing(self._connect()) as db, db:
+            # The owner deleted this run; the registry keeps it for days, so it must not come back.
+            # A later run in the same container name starts at another time and still shows.
+            if db.execute("SELECT 1 FROM deleted_tickets WHERE thread_id = ? AND started_at = ?",
+                          (thread_id, started_at)).fetchone():
+                return False
             current = db.execute("SELECT state FROM threads WHERE id = ?", (thread_id,)).fetchone()
             if current and current["state"] == state:
                 return False
             v = self._bump(db)
             db.execute("INSERT INTO threads (id, kind, tier, repo, title, issue, container, state,"
                        " created_at, updated_at, version) VALUES (?, 'ticket', ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                       " ON CONFLICT(id) DO UPDATE SET state = excluded.state,"
+                       # A container name can run again; created_at is the current run's start,
+                       # which is what a deleted run's tombstone records.
+                       " ON CONFLICT(id) DO UPDATE SET state = excluded.state, created_at = excluded.created_at,"
                        " updated_at = excluded.updated_at, version = excluded.version",
                        (thread_id, contact_tier, repo, title, issue, container, state,
                         started_at, stopped_at or started_at, v))
@@ -739,21 +749,63 @@ class Store:
                        " AND state IN ('stalled', 'stopped')", (reason, now(), v, thread_id))
             return True
 
-    def delete_direct(self, thread_id):
-        """Forget a stopped or finished direct chat and all of its local records."""
-        with closing(self._connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT kind, state FROM threads WHERE id = ?", (thread_id,)).fetchone()
+    @staticmethod
+    def deletable_problem(db, thread):
+        """Why *thread* (a threads row) cannot be deleted yet, or None when it can."""
+        kind, state = thread["kind"], thread["state"]
+        if kind == "ticket":
+            if state != "finished":
+                return "this ticket is still running; delete it once it finishes"
+        elif kind == "team":
+            if state not in {"merged", "failed", "stopped"}:
+                return "stop this team job before deleting it"
+            # Follow-through the controller still owes an ended job (TeamRunner.tick).
+            if thread["review_pull"] == "pending":
+                return "its review pull requests are still being opened; delete it when that finishes"
+            if thread["bd_parent"] and not thread["bd_closed"]:
+                return "its beads are still being closed; try again in a minute"
+        elif kind != "direct" or state not in FINAL:
+            return "stop this chat before deleting it"
+        if db.execute("SELECT 1 FROM attempts WHERE thread_id = ? AND finished_at IS NULL",
+                      (thread["id"],)).fetchone():
+            return "a worker is still running; stop it first"
+        if db.execute("SELECT 1 FROM callbacks WHERE thread_id = ? AND status = 'pending'",
+                      (thread["id"],)).fetchone():
+            return "its API callback is still being delivered; try again later"
+        active = tuple(pieces_mod.ACTIVE)
+        if kind == "team" and db.execute(
+                f"SELECT 1 FROM pieces WHERE thread_id = ? AND state IN ({','.join('?' * len(active))})",
+                (thread["id"], *active)).fetchone():
+            return "the team job is still winding down; delete it when that finishes"
+        return None
+
+    def delete_problem(self, thread_id):
+        """Why the thread cannot be deleted yet, or None when it can (KeyError when it is unknown)."""
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
             if row is None:
                 raise KeyError(thread_id)
-            if row["kind"] != "direct" or row["state"] not in FINAL:
-                raise ValueError("stop this chat before deleting it")
-            if db.execute("SELECT 1 FROM attempts WHERE thread_id = ? AND finished_at IS NULL",
-                          (thread_id,)).fetchone():
-                raise ValueError("a worker is still running; stop this chat first")
+            return self.deletable_problem(db, row)
+
+    def delete_thread(self, thread_id):
+        """Forget a finished chat, ticket thread or team job and all of its local records.
+
+        A deleted ticket is remembered (deleted_tickets) so the scanner registry, which keeps a
+        finished run for days, does not mirror it back."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
+            if row is None:
+                raise KeyError(thread_id)
+            problem = self.deletable_problem(db, row)
+            if problem:
+                raise ValueError(problem)
             for table in ("attempts", "messages", "events", "beads", "callbacks", "pulls", "pieces", "reviews",
-                          "agent_messages", "team_tool_calls", "screenshots", "epics"):
+                          "agent_messages", "team_tool_calls", "screenshots", "epics", "team_specs"):
                 db.execute(f"DELETE FROM {table} WHERE thread_id = ?", (thread_id,))
+            if row["kind"] == "ticket":
+                db.execute("INSERT OR IGNORE INTO deleted_tickets (thread_id, started_at, deleted_at)"
+                           " VALUES (?, ?, ?)", (thread_id, row["created_at"], now()))
             db.execute("DELETE FROM threads WHERE id = ?", (thread_id,))
             self._bump(db)
 

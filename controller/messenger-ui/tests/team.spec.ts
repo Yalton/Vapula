@@ -137,6 +137,27 @@ test("the owner can stop a team job", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Retry", exact: true })).toHaveCount(0);
 });
 
+test("a finished team job can be deleted, an open one cannot", async ({ page }) => {
+  await openTeamJobs(page);
+  expect(await page.evaluate(async () => (await fetch("/api/threads", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ kind: "team", instruction: "Delete this team job", repos: ["o/r"] }),
+  })).status)).toBe(201);
+  await page.reload();
+  await page.getByRole("button", { name: "Team jobs" }).click();
+  await page.getByRole("button", { name: /Delete this team job/ }).click();
+  await expect(page.getByRole("button", { name: "Stop job" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Delete job" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Stop job" }).click();
+  await expect(page.getByTestId("state")).toHaveText("stopped");
+  let message = "";
+  page.once("dialog", (dialog) => { message = dialog.message(); dialog.accept(); });
+  await page.getByRole("button", { name: "Delete job" }).click();
+  await expect(page.getByRole("button", { name: /Delete this team job/ })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Team jobs" })).toBeVisible();
+  expect(message).toContain("pull requests will remain");
+});
+
 test("epic map distinguishes a stale approval from whole-job review gaps", async ({ page }) => {
   await openTeamJobs(page);
   await page.getByRole("button", { name: /Seeded epic review/ }).click();

@@ -742,6 +742,10 @@ class App:
         data["model"] = attempt["model"] if attempt else ""
         data["stage"] = attempt["stage"] if attempt else ""
         data["verify_command"] = self._verify_command(row, attempt)
+        try:
+            data["deletable"] = self.store.delete_problem(row["id"]) is None
+        except KeyError:  # deleted while this was being built
+            data["deletable"] = False
         repo = row.get("repo") or ""
         data["repo_url"] = f"{self.gitea_url.rstrip('/')}/{repo}" if repo and self.gitea_url else None
         data["live_usage"] = self._live_usage(row)
@@ -921,7 +925,7 @@ class App:
             return self._json(409, {"error": str(exc)})
         except (OSError, RuntimeError) as exc:
             print(f"messenger: could not delete {thread_id}: {type(exc).__name__}", file=sys.stderr)
-            return self._json(503, {"error": "Could not remove the chat workspace; the chat was kept."})
+            return self._json(503, {"error": "Could not remove its workspace; it was kept. Retry Delete."})
         return self._json(200, {"ok": True})
 
     # -- job API (bearer token)

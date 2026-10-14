@@ -1670,22 +1670,34 @@ class Engine:
         self._launch_failures.pop(tid, None)
 
     def delete(self, thread_id):
-        """Forget a terminal direct chat and its controller and worker checkouts."""
+        """Forget a finished chat, ticket thread or team job and the checkouts the controller made for it.
+
+        Gitea repositories, branches and pull requests stay. A ticket's container and workspace
+        belong to the scanner, so deleting a ticket only forgets the messenger's mirror of it."""
         with self.lock:
             thread = self.store.thread(thread_id)
             if thread is None:
                 raise KeyError(thread_id)
-            if thread["kind"] != "direct" or thread["state"] not in FINAL:
-                raise ValueError("stop this chat before deleting it")
-            if self.store.live_attempts(thread_id):
-                raise ValueError("a worker is still running; stop this chat first")
-            if any(self.verifications.busy(attempt["workspace"] + "-controller")
-                   for attempt in self.store.attempts(thread_id)):
+            problem = self.store.delete_problem(thread_id)
+            if problem:
+                raise ValueError(problem)
+            if thread["kind"] == "ticket":
+                self.store.delete_thread(thread_id)
+                return
+            root = self.workspace_root.resolve()
+            paths = set()
+            if thread["kind"] == "team":
+                # Every team checkout (lead, build, review, final review and their trusted copies)
+                # is named after the job: workspace_root / f"{job id}-...".
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", thread_id):
+                    raise ValueError("team job id is not a safe workspace prefix")
+                paths.update(root.glob(f"{thread_id}-*"))
+            checkouts = {attempt["workspace"] + "-controller" for attempt in self.store.attempts(thread_id)}
+            checkouts.update(str(path) for path in paths)
+            if any(self.verifications.busy(path) for path in sorted(checkouts)):
                 raise ValueError("its verification is still running; delete it when that finishes")
             for attempt in self.store.attempts(thread_id):
                 self._quiesce_attempt(attempt)
-            root = self.workspace_root.resolve()
-            paths = set()
             for attempt in self.store.attempts(thread_id):
                 workdir = Path(attempt["workspace"])
                 if workdir.parent.resolve() != root:
@@ -1695,7 +1707,7 @@ class Engine:
                 paths.update((workdir, trusted, Path(str(workdir) + ".claude-state"),
                               pr_body_path(workdir), repo_request_path(workdir),
                               pr_body_path(trusted), repo_request_path(trusted)))
-            for series in range(thread["followups"] + 1):
+            for series in range(thread["followups"] + 1 if thread["kind"] == "direct" else 0):
                 repo = root / f"{thread_id}-{series + 1}-thread"
                 paths.update((repo, Path(str(repo) + ".tmp"), assumptions_path(repo),
                               pr_body_path(repo), repo_request_path(repo)))
@@ -1706,10 +1718,15 @@ class Engine:
                 else:
                     isolation.reclaim_candidate(path)
                     _remove_tree(path)
-            self.store.delete_direct(thread_id)
+            if thread["kind"] == "team":
+                self.team.forget(thread_id)  # before its attempts are gone: it reads their ids
+            self.store.delete_thread(thread_id)
             self._failures.pop(thread_id, None)
             self._launch_failures.pop(thread_id, None)
             self._unmergeable.pop(thread_id, None)
+            if thread["kind"] == "team":
+                for key in [k for k in self._unmergeable if k.startswith(f"{thread_id}/")]:
+                    del self._unmergeable[key]
 
     def _requeue_stalled(self, thread, reason):
         """Requeue a stalled thread; one that already has a PR gets a fresh branch."""

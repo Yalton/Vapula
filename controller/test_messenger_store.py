@@ -281,7 +281,7 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
     def test_late_poller_and_message_cannot_recreate_deleted_chat_records(self):
         tid = self.store.create_direct("local", "o/r", "task")
         self.store.set_state(tid, "stopped")
-        self.store.delete_direct(tid)
+        self.store.delete_thread(tid)
         self.assertEqual(self.store.add_events(tid, [{"id": "late", "type": "text"}]), 0)
         with self.assertRaises(KeyError):
             self.store.add_message(tid, "late message")
@@ -301,7 +301,7 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
             for table in ("screenshots", "epics"):
                 self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table} WHERE thread_id = ?", (tid,))
                                  .fetchone()[0], 1)
-        self.store.delete_direct(tid)
+        self.store.delete_thread(tid)
         with sqlite3.connect(self.store.path) as db:
             for table in ("screenshots", "epics"):
                 self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table} WHERE thread_id = ?", (tid,))
@@ -324,7 +324,7 @@ INSERT INTO beads (thread_id, series, seq, title, description, acceptance) VALUE
             poll.start()
             self.assertTrue(entered.wait(5))
             self.store.set_state(tid, "stopped")
-            self.store.delete_direct(tid)
+            self.store.delete_thread(tid)
             release.set()
             poll.join(5)
         self.assertFalse(poll.is_alive())

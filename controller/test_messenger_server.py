@@ -262,11 +262,28 @@ class ServerTests(unittest.TestCase):
         self.engine.delete.assert_called_once_with(tid)
         self.assertEqual(self.call("DELETE", f"/api/threads/{tid}", auth=False)[0], 401)
 
+    def test_thread_detail_says_whether_it_can_be_deleted(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.assertFalse(self.json("GET", f"/api/threads/{tid}")[1]["deletable"])
+        self.store.set_state(tid, "stopped")
+        self.assertTrue(self.json("GET", f"/api/threads/{tid}")[1]["deletable"])
+        self.store.upsert_ticket("t-fleet-a", contact_tier="local", repo="o/r", title="t", issue=1,
+                                 container="fleet-a", started_at="2026-10-14T13:50:00+00:00", stopped_at=None)
+        self.assertFalse(self.json("GET", "/api/threads/t-fleet-a")[1]["deletable"])
+        self.store.upsert_ticket("t-fleet-a", contact_tier="local", repo="o/r", title="t", issue=1,
+                                 container="fleet-a", started_at="2026-10-14T13:50:00+00:00",
+                                 stopped_at="2026-10-14T14:00:00+00:00")
+        self.assertTrue(self.json("GET", "/api/threads/t-fleet-a")[1]["deletable"])
+        team = self.store.create_team("o/r", "build", {"lead": "local"}, ["o/r"])
+        self.assertFalse(self.json("GET", f"/api/threads/{team}")[1]["deletable"])
+        self.store.set_state(team, "merged")
+        self.assertTrue(self.json("GET", f"/api/threads/{team}")[1]["deletable"])
+
     def test_stop_and_delete_unknown_threads_are_not_found(self):
         self.assertEqual(self.json("POST", "/api/threads/nope/stop")[0], 404)
         self.assertEqual(self.json("DELETE", "/api/threads/nope")[0], 404)
 
-    def test_owner_can_stop_team_job_but_cannot_resume_or_delete_it(self):
+    def test_owner_can_stop_team_job_but_cannot_resume_it(self):
         tid = self.store.create_team("o/r", "build", {"lead": "local"}, ["o/r"])
         self.engine.stop.side_effect = lambda thread_id: self.store.set_state(thread_id, "stopped")
         status, body = self.json("POST", f"/api/threads/{tid}/stop")
@@ -276,8 +293,13 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.json("POST", f"/api/threads/{tid}/retry")[0], 409)
         self.assertEqual(self.json("POST", f"/api/threads/{tid}/messages", {"text": "continue"})[0], 409)
         self.assertEqual(self.json("PUT", f"/api/threads/{tid}/team", {})[0], 409)
-        self.engine.delete.side_effect = ValueError("only direct chats can be deleted")
-        self.assertEqual(self.json("DELETE", f"/api/threads/{tid}")[0], 409)
+        self.engine.delete.side_effect = ValueError("the team job is still winding down")
+        status, body = self.json("DELETE", f"/api/threads/{tid}")
+        self.assertEqual((status, body["error"]), (409, "the team job is still winding down"))
+        self.engine.delete.side_effect = OSError("busy")
+        status, body = self.json("DELETE", f"/api/threads/{tid}")
+        self.assertEqual(status, 503)
+        self.assertIn("Retry Delete", body["error"])
 
     def test_team_stop_cleanup_failure_remains_retryable(self):
         tid = self.store.create_team("o/r", "build", {"lead": "local"}, ["o/r"])
