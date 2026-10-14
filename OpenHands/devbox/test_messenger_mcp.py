@@ -24,7 +24,7 @@ from messenger import store as store_module
 from messenger.config import Config, Contact
 from messenger.store import Store
 from test_messenger_jobapi import OTHER_TOKEN, TOKEN, client
-from settings_fixture import SAMPLE, write_settings
+from settings_fixture import SAMPLE, sample, write_settings
 
 
 class McpTests(unittest.TestCase):
@@ -242,6 +242,68 @@ class McpTests(unittest.TestCase):
         status = self.tool("job_status", job_id=job["id"])["structuredContent"]
         self.assertEqual(status["branches"], [{"name": "p1", "branch": "team/p1", "pr_url": None,
                                                 "state": "building"}])
+
+    def test_team_job_refusals_hold_the_tokens_scope(self):
+        self.app.settings_path = Path(self.dir.name) / "fleet.json"
+        write_settings(self.app.settings_path)
+        team = {"lead": "frontier", "builders": ["local"], "piece_reviewer": "claude",
+                "final_reviewer": "frontier", "max_parallel": 1}
+        # Another client's saved team, under the name this one asks for.
+        self.store.create_team_job("yalt/lab", "theirs", dict(team, builders=["local", "claude"]), ["yalt/lab"],
+                                   api_client="other", standing_team_id="shared")
+        cases = [
+            ("outside repos", {"repos": ["elsewhere/x"]}, "may not work in elsewhere/x"),
+            ("roster outside contacts", {"team": dict(team, builders=["codex"])}, "may not use codex"),
+            ("another client's standing team", {"standing_team_id": "shared"}, "no saved team"),
+            ("unknown standing team", {"standing_team_id": "typo"}, "no saved team"),
+            ("bad standing team name", {"standing_team_id": "Not Valid"}, "standing_team_id"),
+            ("team not an object", {"team": ["local"]}, "team needs exactly"),
+            ("team with a model", {"team": dict(team, model="gpt-9")}, "team needs exactly"),
+            ("team missing a slot", {"team": {k: v for k, v in team.items() if k != "lead"}}, "team needs exactly"),
+            ("bad builder", {"team": dict(team, builders=[7])}, "must name an agent"),
+        ]
+        for label, arguments, expected in cases:
+            with self.subTest(label):
+                text = self.refused("submit_job", kind="team", task="add co-op",
+                                    **{"repos": ["yalt/lab"], **arguments})
+                self.assertIn(expected, text)
+        self.assertEqual(len(self.store.team_threads()), 1)  # only the other client's
+        # A name this client has not used starts a saved team when the team is given.
+        started = self.tool("submit_job", kind="team", task="add co-op", repos=["yalt/lab"], team=team,
+                            standing_team_id="shared")
+        self.assertFalse(started["isError"], started)
+        self.assertEqual(started["structuredContent"]["job"]["team"], team)
+
+    def test_a_team_job_uses_only_visible_fleet_agents(self):
+        """Owner rule: every agent (and so every model) a team runs is an unarchived fleet agent;
+        a client names agents, never models."""
+        self.app.settings_path = Path(self.dir.name) / "fleet.json"
+        raw = sample()
+        raw["agents"] = [dict(a, archived=True) if a["id"] == "claude" else a
+                         for a in raw["agents"] if a["id"] != "frontier"]
+        raw["team"] = {"lead": "local", "builders": ["local"], "piece_reviewer": "local",
+                       "final_reviewer": "local", "max_parallel": 1}
+        write_settings(self.app.settings_path, raw)
+        team = {"lead": "local", "builders": ["local"], "piece_reviewer": "local", "final_reviewer": "local",
+                "max_parallel": 1}
+        for slot, agent, expected in (("piece_reviewer", "claude", "archived"),
+                                      ("lead", "frontier", "no agent frontier")):
+            with self.subTest(agent=agent):
+                text = self.refused("submit_job", kind="team", task="x", repos=["yalt/lab"],
+                                    team=dict(team, **{slot: agent}))
+                self.assertIn(expected, text)
+        # A saved roster is checked again when it is reused: its agent was archived since.
+        self.store.create_team_job("yalt/lab", "earlier", dict(team, piece_reviewer="claude"), ["yalt/lab"],
+                                   api_client="ancilla", standing_team_id="main")
+        self.assertIn("archived", self.refused("submit_job", kind="team", task="x", repos=["yalt/lab"],
+                                               standing_team_id="main"))
+        for model_field in ("model", "models", "engine"):
+            with self.subTest(model_field=model_field):
+                self.assertIn("team needs exactly", self.refused(
+                    "submit_job", kind="team", task="x", repos=["yalt/lab"],
+                    team=dict(team, **{model_field: "gpt-9"})))
+        ok = self.tool("submit_job", kind="team", task="x", repos=["yalt/lab"], team=team)
+        self.assertFalse(ok["isError"], ok)
 
     def test_a_title_becomes_the_first_line(self):
         job = self.submit(title="Add a version flag", task="Print the version and exit.")["job"]

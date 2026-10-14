@@ -476,6 +476,12 @@ class App:
                           if r["id"] == payload["standing_team_id"]), None)
             if saved:
                 raw = json.loads(saved["team_json"])
+            elif scope is not None:
+                # A client's saved teams are its own. A name it never used (a typo, or another
+                # client's) must not quietly run the default team. The owner's UI sends "main" on
+                # its first team job, so the owner's routes still start one from the default.
+                raise BadInput("standing_team_id", "This client has no saved team by that name;"
+                                                   " give team to start one.")
         if raw is None:
             document = settings.to_json()
             raw = document.get("team") or fleet_settings.default_team(document["agents"],
@@ -938,8 +944,9 @@ class App:
         return self._jobs([row])[0]
 
     def _jobs(self, rows):
+        pieces = self.store.pieces_of([row["id"] for row in rows if row.get("kind") == "team"])
         return [jobs.view(row, gitea_url=self.gitea_url, public_url=self.cfg.public_url,
-                         pieces=self.store.pieces(row["id"]) if row.get("kind") == "team" else ())
+                         pieces=pieces.get(row["id"], ()))
                 for row in self.store.job_details(rows)]
 
     def _owned(self, client, job_id):

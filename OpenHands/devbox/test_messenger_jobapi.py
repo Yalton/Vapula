@@ -374,6 +374,17 @@ class JobApiTests(unittest.TestCase):
                     {"name": "p2", "branch": None, "pr_url": None, "state": "pending"}]
         status, rest, _ = self.call("GET", f"/api/v1/jobs/{tid}")
         self.assertEqual((status, rest["branches"]), (200, expected))
+        _, second, _ = self.submit_team(instruction="another")
+        self.submit()  # a direct job reads no pieces
+        # A list reads every team job's pieces in one query, not one per row.
+        with patch.object(self.store, "pieces", side_effect=AssertionError("per-row pieces query")), \
+                patch.object(self.store, "pieces_of", wraps=self.store.pieces_of) as batched:
+            status, body, _ = self.call("GET", "/api/v1/jobs")
+        self.assertEqual(status, 200)
+        batched.assert_called_once()
+        self.assertEqual(sorted(batched.call_args.args[0]), sorted([tid, second["id"]]))
+        self.assertEqual({j["id"]: j.get("branches") for j in body["jobs"] if "repos" in j},
+                         {tid: expected, second["id"]: []})
 
     def test_a_racing_team_resend_returns_the_existing_job(self):
         first, created = self.store.create_team_job("yalt/lab", "x", SAMPLE["team"], ["yalt/lab"],
@@ -401,7 +412,7 @@ class JobApiTests(unittest.TestCase):
 
     def test_client_can_stop_only_its_own_team_job(self):
         self.team_settings()
-        _, job, _ = self.submit_team(epic_mode=True, standing_team_id="docs")
+        _, job, _ = self.submit_team(epic_mode=True, team=SAMPLE["team"], standing_team_id="docs")
         self.assertEqual(self.call("POST", f"/api/v1/jobs/{job['id']}/stop", {}, token=OTHER_TOKEN)[0], 404)
         self.engine.stop.side_effect = lambda tid: self.store.set_state(tid, "stopped", "Stopped by owner")
         status, stopped, _ = self.call("POST", f"/api/v1/jobs/{job['id']}/stop", {})
@@ -420,9 +431,15 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual(status, 201)
         self.assertEqual(json.loads(self.store.thread(other["id"])["context_json"]), [])
         self.assertEqual(json.loads(self.store.standing_teams()[0]["team_json"]), SAMPLE["team"])
-        status, first, _ = self.submit_team(standing_team_id="main")
+        # This client has no "main" of its own: neither the owner's nor the other client's is used,
+        # and an unknown name is refused rather than run with the default team.
+        status, refused, _ = self.submit_team(standing_team_id="main")
+        self.assertEqual((status, refused.get("field")), (400, "standing_team_id"))
+        status, first, _ = self.submit_team(team=SAMPLE["team"], standing_team_id="main")
         self.assertEqual(status, 201)
         self.assertEqual(json.loads(self.store.thread(first["id"])["context_json"]), [])
+        status, again, _ = self.submit_team(standing_team_id="main")  # now saved: its roster is reused
+        self.assertEqual((status, again["team"]), (201, SAMPLE["team"]))
         self.assertEqual(len(self.store.standing_teams("ancilla")), 1)
         self.assertEqual(len(self.store.standing_teams("other")), 1)
 
