@@ -15,7 +15,7 @@ and development methodology.
 | [HANDOFF.md](HANDOFF.md) | **Resume here.** Current state, credentials, what is in flight, open items | current |
 | [devhost-agents-runbook.md](devhost-agents-runbook.md) | **Start here.** The running deployment: what is up, routine commands, gotchas | operational |
 | [agent-fleet-design.md](agent-fleet-design.md) | Multiple agent fleets tracking many repos, claiming issues without collision | built; local, codex and claude tiers |
-| [OpenHands/](OpenHands/) | Fleet controller: scanner, Fleet Messenger, broker, worker image (Canvas retired 2026-10-04) | running |
+| [controller/](controller/) | Fleet controller: scanner, Fleet Messenger, broker, worker image (moved from `OpenHands/devhost/`; Canvas retired 2026-10-04) | running |
 | [Headroom/](Headroom/) | Context compression proxy | running, compression disabled — see below |
 | [Context7/](Context7/) | Documentation retrieval | **tabled** — hosted service, 1,000 free calls/month, spends context |
 | [Beads/](Beads/) | Persistent task graph | wired in as per-repo agent memory (read-only) |
