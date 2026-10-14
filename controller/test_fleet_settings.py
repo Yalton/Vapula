@@ -243,6 +243,38 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(settings.to_json()["fleet"]["trusted_labelers"], ["purple-bot", "Ancilla.bot"])
         self.assertEqual(fleet_settings.validate(settings.to_json()), settings)
 
+    def test_repo_trusted_labelers_are_optional_and_round_trip(self):
+        raw = sample()
+        self.assertEqual(fleet_settings.validate(raw).fleet.repo_trusted_labelers, ())
+        self.assertNotIn("repo_trusted_labelers", fleet_settings.validate(raw).to_json()["fleet"])
+        raw["fleet"]["repo_trusted_labelers"] = {"yalt/Vapula": ["purple-bot", "PURPLE-BOT", "ancilla"],
+                                                 "acme/tools": []}
+        settings = fleet_settings.validate(raw)
+        self.assertEqual(settings.fleet.repo_trusted_labelers,
+                         (("yalt/Vapula", ("purple-bot", "ancilla")), ("acme/tools", ())))
+        self.assertEqual(settings.to_json()["fleet"]["repo_trusted_labelers"],
+                         {"yalt/Vapula": ["purple-bot", "ancilla"], "acme/tools": []})
+        self.assertEqual(fleet_settings.validate(settings.to_json()), settings)
+
+    def test_repo_trusted_labelers_match_the_repo_in_any_case(self):
+        raw = sample()
+        raw["fleet"]["repo_trusted_labelers"] = {"yalt/Vapula": ["ancilla"]}
+        fleet = fleet_settings.validate(raw).fleet
+        self.assertEqual(fleet.labelers_for("YALT/vapula"), ("ancilla",))
+        self.assertEqual(fleet.labelers_for("yalt/other"), ())
+
+    def test_invalid_repo_trusted_labelers_are_refused_at_their_field(self):
+        field = "fleet.repo_trusted_labelers"
+        for value, where in ((["yalt/r"], field), ({f"o/r{i}": [] for i in range(101)}, field),
+                             ({"no-slash": []}, f"{field}.no-slash"), ({"a/b/c": []}, f"{field}.a/b/c"),
+                             ({"o/r": [], "O/R": []}, f"{field}.O/R"),
+                             ({"o/r": "purple-bot"}, f"{field}.o/r"), ({"o/r": ["x"] * 51}, f"{field}.o/r"),
+                             ({"o/r": ["ok", "has space"]}, f"{field}.o/r.1"), ({"o/r": [3]}, f"{field}.o/r.0")):
+            raw = sample()
+            raw["fleet"]["repo_trusted_labelers"] = value
+            with self.subTest(value=value):
+                self.assertEqual(field_of(raw), where)
+
     def test_invalid_trusted_labelers_are_refused_at_their_field(self):
         for value, field in (("purple-bot", "fleet.trusted_labelers"), (["x"] * 51, "fleet.trusted_labelers"),
                              ([3], "fleet.trusted_labelers.0"), (["ok", "has space"], "fleet.trusted_labelers.1"),

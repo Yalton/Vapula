@@ -203,25 +203,41 @@ class BeadsEnrollmentTests(unittest.TestCase):
 
 
 class TrustedLabelerConfigTests(unittest.TestCase):
-    def config(self, declared):
+    """A .fleet.json trusted_labelers is ignored: anyone who can push the repo could edit it."""
+
+    def setUp(self):
+        project._warned.clear()
+        self.addCleanup(project._warned.clear)
+
+    def config(self, declared, repo="o/r"):
         with patch("builtins.print") as printed:
-            result = project.config("o/r", lambda path: json.dumps(declared))
+            result = project.config(repo, lambda path: json.dumps(declared))
         return result, printed
 
-    def test_defaults_add_nobody(self):
-        self.assertEqual(project.config("o/r", lambda path: None)["trusted_labelers"], [])
+    def test_defaults_carry_no_labelers(self):
+        self.assertNotIn("trusted_labelers", project.config("o/r", lambda path: None))
 
-    def test_declared_logins_are_kept_once_each(self):
-        result, printed = self.config({"trusted_labelers": ["purple-bot", "ancilla.bot", "purple-bot"]})
-        self.assertEqual(result["trusted_labelers"], ["purple-bot", "ancilla.bot"])
+    def test_a_declared_list_is_ignored_with_a_warning_naming_the_repo_and_fleet_settings(self):
+        result, printed = self.config({"trusted_labelers": ["mallory"], "tier": "frontier"})
+        self.assertNotIn("trusted_labelers", result)
+        self.assertEqual(result["tier"], "frontier")
+        printed.assert_called_once()
+        message = printed.call_args.args[0]
+        self.assertIn("o/r", message)
+        self.assertIn("trusted_labelers is ignored", message)
+        self.assertIn("fleet.repo_trusted_labelers", message)
+        self.assertIn("fleet-settings.json", message)
+
+    def test_the_warning_is_given_once_per_repo_per_process(self):
+        self.config({"trusted_labelers": ["mallory"]})
+        _, again = self.config({"trusted_labelers": ["mallory"]}, repo="O/R")
+        again.assert_not_called()
+        _, other = self.config({"trusted_labelers": "anything"}, repo="o/other")
+        other.assert_called_once()
+
+    def test_a_file_without_the_key_warns_nothing(self):
+        _, printed = self.config({"tier": "frontier"})
         printed.assert_not_called()
-
-    def test_an_invalid_list_adds_nobody_with_a_warning(self):
-        for bad in ("purple-bot", [3], ["has space"], [""], ["-dash"], ["x"] * 51, None):
-            with self.subTest(bad=bad):
-                result, printed = self.config({"trusted_labelers": bad})
-                self.assertEqual(result["trusted_labelers"], [])
-                self.assertIn("trusted_labelers", printed.call_args.args[0])
 
 
 if __name__ == "__main__":

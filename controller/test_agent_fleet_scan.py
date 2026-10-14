@@ -647,11 +647,18 @@ class TrustedLabelerTests(unittest.TestCase):
         page = int(match.group(3))
         return events[(page - 1) * 50:page * 50]
 
-    def gate(self, numbers, existing=None, settings=None, repo=REPO, updated_at=LABELLED_AT):
+    @staticmethod
+    def fleet(trusted=(), per_repo=()):
+        """Fleet settings with these trusted labelers, as validate() would build them."""
+        return MagicMock(fleet=scan.fleet_settings.Fleet(2, 90, "http://x:1/v1", tuple(trusted),
+                                                         tuple(per_repo)))
+
+    def gate(self, numbers, existing=None, fleet=None, repo=REPO, updated_at=LABELLED_AT):
         issues = [{"number": number, "updated_at": updated_at} for number in numbers]
         with patch.object(scan, "gitea", side_effect=self.fake_gitea), \
+                patch.object(scan, "FLEET_SETTINGS", fleet), \
                 patch("builtins.print") as printed:
-            kept = scan.trusted_new_issues(repo, issues, existing or {}, settings or {},
+            kept = scan.trusted_new_issues(repo, issues, existing or {},
                                            "openhands-bot", "token")
         self.printed = " ".join(str(c.args[0]) for c in printed.call_args_list)
         return [issue["number"] for issue in kept]
@@ -677,10 +684,12 @@ class TrustedLabelerTests(unittest.TestCase):
         body = self.posted[0][1]["body"]
         self.assertNotIn("repository owner", body)
         self.assertIn("a trusted labeler (someone in `fleet.trusted_labelers` or in this "
-                      "repository's .fleet.json `trusted_labelers`", body)
+                      "repository's entry in `fleet.repo_trusted_labelers`", body)
+        self.assertNotIn(".fleet.json", body)
         self.posted.clear()
         self.timelines = {1: [label_event(10, "dev")]}
-        self.assertEqual(self.gate([1], repo="acme/r", settings={"trusted_labelers": ["dev"]}), [1])
+        self.assertEqual(self.gate([1], repo="acme/r",
+                                   fleet=self.fleet(per_repo=[("acme/r", ("dev",))])), [1])
 
     def test_an_unknown_owner_type_trusts_only_listed_labelers(self):
         self.timelines = {1: [label_event(10, "yalt")]}
@@ -697,18 +706,33 @@ class TrustedLabelerTests(unittest.TestCase):
 
     def test_a_fleet_trusted_labeler_is_trusted_on_every_repo(self):
         self.timelines = {1: [label_event(10, "purple-bot")]}
-        fleet = MagicMock()
-        fleet.fleet.trusted_labelers = ("Purple-Bot",)
-        with patch.object(scan, "FLEET_SETTINGS", fleet):
-            self.assertEqual(self.gate([1]), [1])
-            self.assertEqual(self.gate([1], repo="other/repo"), [1])
+        fleet = self.fleet(trusted=("Purple-Bot",))
+        self.assertEqual(self.gate([1], fleet=fleet), [1])
+        self.assertEqual(self.gate([1], repo="other/repo", fleet=fleet), [1])
         self.assertEqual(self.posted, [])
 
-    def test_a_fleet_json_labeler_is_trusted_only_on_its_repo(self):
+    def test_a_per_repo_labeler_from_fleet_settings_is_trusted_only_on_its_repo(self):
         self.timelines = {1: [label_event(10, "ancilla")]}
-        self.assertEqual(self.gate([1], settings={"trusted_labelers": ["ancilla"]}), [1])
+        fleet = self.fleet(per_repo=[("Yalt/R", ("Ancilla",))])
+        self.assertEqual(self.gate([1], fleet=fleet), [1])
         self.assertEqual(self.posted, [])
-        self.assertEqual(self.gate([1], repo="other/repo"), [])
+        self.assertEqual(self.gate([1], repo="other/repo", fleet=fleet), [])
+
+    def test_the_defaults_still_apply_beside_per_repo_labelers(self):
+        self.timelines = {1: [label_event(10, "yalt")], 2: [label_event(11, "openhands-bot")]}
+        self.assertEqual(self.gate([1, 2], fleet=self.fleet(per_repo=[("yalt/r", ("ancilla",))])), [1, 2])
+
+    def test_a_fleet_json_labeler_is_ignored(self):
+        """A repository's .fleet.json is pushable by anyone with write access; its list adds nobody."""
+        self.timelines = {1: [label_event(10, "mallory")]}
+        with patch.object(scan, "fetch_file",
+                          return_value=json.dumps({"trusted_labelers": ["mallory"]})), \
+                patch("builtins.print"):
+            settings = scan.project_settings(self.REPO, "token")
+        self.assertNotIn("trusted_labelers", settings)
+        self.assertNotIn("mallory", scan.trusted_labelers(self.REPO, "openhands-bot"))
+        self.assertEqual(self.gate([1]), [])
+        self.assertIn("mallory, not a trusted labeler", self.printed)
 
     def test_an_untrusted_labeler_is_skipped_and_told_once(self):
         self.timelines = {1: [label_event(10, "yalt", added=False), label_event(11, "mallory")]}
@@ -826,7 +850,7 @@ class TrustedLabelerTests(unittest.TestCase):
                           (_ for _ in ()).throw(RuntimeError("POST -> 500")) if method == "POST"
                           else self.fake_gitea(path, token, method, payload)), \
                 patch("builtins.print"):
-            kept = scan.trusted_new_issues(self.REPO, [{"number": 1}], {}, {}, "openhands-bot", "token")
+            kept = scan.trusted_new_issues(self.REPO, [{"number": 1}], {}, "openhands-bot", "token")
         self.assertEqual(kept, [])
 
     def test_an_issue_that_already_has_a_bead_is_not_regated(self):
@@ -1026,7 +1050,7 @@ class IssueSnapshotTests(unittest.TestCase):
                 patch.object(scan.beads, "remove_label") as remove_label, \
                 patch.object(scan.beads, "set_metadata") as set_metadata, \
                 patch("builtins.print") as printed:
-            kept = scan.trusted_new_issues(self.REPO, [issue], existing, {}, self.BOT, "token")
+            kept = scan.trusted_new_issues(self.REPO, [issue], existing, self.BOT, "token")
         self.printed = " ".join(str(c.args[0]) for c in printed.call_args_list)
         self.set_text, self.remove_label, self.set_metadata = set_text, remove_label, set_metadata
         self.assertEqual([i["number"] for i in kept], [1])  # never dropped: no descope
@@ -1144,7 +1168,7 @@ class IssueSnapshotTests(unittest.TestCase):
     def new_pickup(self):
         with patch.object(scan, "gitea", side_effect=self.fake_gitea), \
                 patch("builtins.print") as printed:
-            kept = scan.trusted_new_issues(self.REPO, [dict(self.live)], {}, {}, self.BOT, "token")
+            kept = scan.trusted_new_issues(self.REPO, [dict(self.live)], {}, self.BOT, "token")
         self.printed = " ".join(str(c.args[0]) for c in printed.call_args_list)
         return kept
 
