@@ -466,7 +466,7 @@ class TeamRunner:
         """Prepare a checkout (plus read-only *extra_repos* inside it) and start one worker.
 
         A *detail* is stored on the new attempt before anything can fail, and a *notice* event right
-        after the attempt is recorded, so the timeline files it under that attempt. A review never
+        after the attempt is recorded, so the timeline files it under that attempt. A worker never
         runs on a runtime default model: with no engine for its agent it does not start.
 
         Returns (attempt id, "") or (None, why it could not start). *extra_repos* are
@@ -486,10 +486,6 @@ class TeamRunner:
         quota_prior = self._quota_prior(job, role, piece_id)
         if quota_prior is not None:
             provider = resolved.provider if resolved is not None and resolved.provider in usage.LOCAL_TIERS else "local"
-            resolved = resolved or self.e.cfg.engine_for(agent, provider)
-            if (quota_prior["provider"] == "local" and resolved is not None
-                    and not (role == "piece-review" and resolved.model != quota_prior["model"])):
-                resolved = type(resolved)(resolved.runtime, resolved.provider, quota_prior["model"], resolved.endpoint)
             use_opencode = not read_only and self.e.opencode_runtime is not None
             handoff = ("\n\nThe frontier subscription reached its usage limit. Continue this same "
                        "assignment from the files already present. Inspect unfinished work and finish it; "
@@ -502,12 +498,15 @@ class TeamRunner:
         if role != "lead":
             self._release_unrun(job, role, piece_id)
         try:
-            resolved = resolved or self.e.cfg.engine_for(agent, provider)
-            if resolved is None and role in REVIEW_ROLES:
-                raise RuntimeError(f"agent {agent or '(none)'} has no engine for {provider}; "
-                                   "no review runs on a model without an agent")
-            model = (resolved.model if resolved else
-                     self.e.opencode_runtime.model if use_opencode else launch.launched_model(provider))
+            # Resolve again even when a caller supplied an engine: an agent may have been removed
+            # from settings between selection and launch. ValueError means it cannot run this provider.
+            resolved = self._engine(agent, provider)
+            if resolved is None:
+                kind = "review" if role in REVIEW_ROLES else "worker"
+                location = "local engine" if quota_prior is not None else f"engine for {provider}"
+                raise RuntimeError(f"agent {agent or '(none)'} has no {location}; "
+                                   f"no {kind} runs on a model without an agent")
+            model = resolved.model
             attempt_id = self.store.new_attempt(job["id"], branch, str(workdir), provider,
                                                 runtime="opencode" if use_opencode else "openhands", model=model,
                                                 piece_id=piece_id, role=role, agent=agent,
@@ -999,6 +998,10 @@ class TeamRunner:
                    + ("\n\nRequired verification repositories are available under .fleet-repos/: "
                       + ", ".join(repo_dir(repo) for repo, _ in verify_repos) if verify_repos else ""))
         if attempt_id is None:
+            if "no worker runs on a model without an agent" in problem:
+                reason = f"piece {p['id']} cannot start: {problem}; change the team or retry"
+                self.store.update_piece(job["id"], p["id"], note=reason)
+                return self._needs_you(job, reason)
             return self._piece_failed(job, p, f"launch failed: {problem}")
         starting = p["starting_sha"] or self.store.attempt(attempt_id)["starting_sha"]
         self.store.update_piece(job["id"], p["id"], state="building", branch=branch, note="",

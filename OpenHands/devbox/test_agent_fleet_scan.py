@@ -4160,6 +4160,17 @@ class FleetSettingsTests(unittest.TestCase):
         self.assertEqual((start.call_args.kwargs["model"], start.call_args.kwargs["base_url"]),
                          ("qwen3-coder:30b", "http://mlbox:11434/v1"))
 
+    def test_view_records_the_selected_agent_id_and_model(self):
+        self.write()
+        settings = scan.load_fleet_settings()
+        with worker_start(return_value=worker()) as start, \
+                patch.object(scan.view_registry, "record") as record:
+            scan.start_isolated("/w", "prompt", "local", BrokerLaunchTests.SETTINGS,
+                                view=BrokerLaunchTests.VIEW)
+        self.assertEqual(record.call_args.kwargs["agent_id"], settings.ticket_agent("local").id)
+        self.assertEqual(record.call_args.kwargs["model"], "ornith-1.5-q4")
+        self.assertEqual(start.call_args.kwargs["model"], record.call_args.kwargs["model"])
+
     def test_frontier_tickets_run_the_auto_agents_model_for_the_chosen_provider(self):
         self.write(lambda raw: raw["agents"][3]["engine"]["models"].update(codex="gpt-6"))
         scan.load_fleet_settings()
@@ -4206,15 +4217,54 @@ class FleetSettingsTests(unittest.TestCase):
         self.write(lambda raw: raw["agents"][3].update(modes=["direct"]))
         scan.load_fleet_settings()
         self.assertEqual(scan.tiers_without_agent(), ["tier:frontier"])
-        with patch("builtins.print") as logged:
-            self.assertIsNone(scan.ticket_engine("claude"))  # repairs of claimed beads still launch
-        self.assertIn("frontier", " ".join(str(c) for c in logged.call_args_list))
+        with self.assertRaisesRegex(RuntimeError, "no active settings agent takes frontier tickets"):
+            scan.ticket_engine("claude")
         with patch.object(scan.beads, "ready_claim", return_value=None) as claim, \
                 patch.object(scan, "refuse_unmergeable_work"), patch("builtins.print") as printed:
             scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used=LOW_USAGE)
         self.assertIn("tier:frontier", claim.call_args.kwargs["exclude_labels"])
         self.assertIn("no settings agent takes frontier tickets",
                       " ".join(str(c) for c in printed.call_args_list))
+
+    def test_claimed_work_waits_visibly_for_its_ticket_agent(self):
+        self.write(lambda raw: raw["agents"][0].update(modes=["direct"]))
+        scan.load_fleet_settings()
+        bead = {"id": "fleet-1", "metadata": {"repo": "o/r", "source_database": "o",
+                                                "source_bead": "vap-1"}}
+        with patch.object(scan.beads, "set_metadata") as metadata, \
+                patch.object(scan.server_beads, "note") as note, \
+                patch.object(scan.view_registry, "record_alert") as alert:
+            self.assertTrue(scan.wait_for_ticket_agent(bead, "local"))
+            self.assertTrue(scan.wait_for_ticket_agent(bead, "local"))
+        metadata.assert_called_once_with("fleet-1", agent_wait_reason=
+                                         "Waiting: no active settings agent takes local tickets.")
+        note.assert_called_once_with("o", "vap-1",
+                                     "Waiting: no active settings agent takes local tickets. "
+                                     "Add or reactivate a ticket agent; the fleet will retry.")
+        alert.assert_called_once()
+
+    def test_dry_run_does_not_write_or_clear_agent_wait(self):
+        self.write(lambda raw: raw["agents"][0].update(modes=["direct"]))
+        scan.load_fleet_settings()
+        bead = {"id": "fleet-1", "metadata": {"repo": "o/r", "source_database": "o",
+                                                "source_bead": "vap-1"}}
+        with patch.object(scan.beads, "set_metadata") as metadata, \
+                patch.object(scan.server_beads, "note") as note, \
+                patch.object(scan.view_registry, "record_alert") as alert, \
+                patch("builtins.print"):
+            self.assertTrue(scan.wait_for_ticket_agent(bead, "local", dry_run=True))
+        metadata.assert_not_called()
+        note.assert_not_called()
+        alert.assert_not_called()
+        self.assertNotIn("agent_wait_reason", bead["metadata"])
+
+        self.write(lambda raw: raw)
+        scan.load_fleet_settings()
+        bead["metadata"]["agent_wait_reason"] = "Waiting: no active settings agent takes local tickets."
+        with patch.object(scan.beads, "set_metadata") as metadata:
+            self.assertFalse(scan.wait_for_ticket_agent(bead, "local", dry_run=True))
+        metadata.assert_not_called()
+        self.assertTrue(bead["metadata"]["agent_wait_reason"])
 
     def _without_local_ticket_agent(self):
         self.write(lambda raw: raw["agents"][0].update(modes=["direct"]))
@@ -5465,6 +5515,18 @@ class MirrorPullPathTests(unittest.TestCase):
                 patch("builtins.print") as printed:
             scan.remediate_ci_failures(["o/r"], "bot", "token", dry_run, 1, {})
         return gitea, set_metadata, [str(c.args[0]) for c in printed.call_args_list]
+
+    def test_ci_repair_dry_run_with_no_ticket_agent_has_no_side_effects(self):
+        settings = MagicMock()
+        settings.ticket_agent.return_value = None
+        with patch.object(scan, "FLEET_SETTINGS", settings), \
+                patch.object(scan.server_beads, "note") as note, \
+                patch.object(scan.view_registry, "record_alert") as alert:
+            _, metadata, lines = self.remediate(mirror(phase="ci-failed"), self.bead_pull())
+        metadata.assert_not_called()
+        note.assert_not_called()
+        alert.assert_not_called()
+        self.assertTrue(any("no active settings agent takes local tickets" in line for line in lines))
 
     def test_ci_exhaustion_on_a_bead_pull_gives_up_without_raising(self):
         gitea, set_metadata, lines = self.remediate(mirror(phase="ci-failed"), self.bead_pull(),
