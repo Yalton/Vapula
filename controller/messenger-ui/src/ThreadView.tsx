@@ -278,6 +278,10 @@ function LiveUsageBar({ usage }: { usage: LiveUsage }) {
   </div>;
 }
 
+// An open team job's message box can write to one agent (TEAM_FINISHED in messenger/store.py refuses the rest).
+const teamOpen = (thread: Thread) => thread.kind === "team" && Boolean(thread.team)
+  && !["merged", "failed", "stopping", "stopped"].includes(thread.state);
+
 export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onAuthLost }:
   { threadId: string; contact: Contact | null; contacts: Contact[]; onBack: () => void;
     onDeleted: () => void; onAuthLost: () => void }) {
@@ -299,6 +303,21 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   // A team job's message box: who it goes to ("lead" is the job's own message route) and whether it is urgent.
   const [to, setTo] = useState("lead");
   const [urgent, setUrgent] = useState(false);
+  // What the piece filter did to To: the filter it last saw, the owner's choice from before it moved To, and
+  // the builder it moved To to. A filter on an open piece addresses its builder; clearing the filter puts the
+  // owner's choice back, unless the owner chose someone else meanwhile.
+  const [follow, setFollow] = useState<{ piece: string | null; before: string | null; set: string | null }>(
+    { piece: null, before: null, set: null });
+  if (follow.piece !== piece) {
+    const filtered = thread?.pieces?.find((p) => p.id === piece);
+    if (piece === null) {
+      if (follow.before !== null && to === follow.set) setTo(follow.before);
+      setFollow({ piece: null, before: null, set: null });
+    } else if (thread && teamOpen(thread) && filtered && pieceOpen(filtered)) {
+      setFollow({ piece, before: follow.before ?? to, set: piece });
+      setTo(piece);
+    } else setFollow({ ...follow, piece });
+  }
   const composer = useRef<HTMLInputElement>(null);
   // Bumped by a piece's "Message builder": the composer takes the focus once the chat shows.
   const [compose, setCompose] = useState(0);
@@ -451,8 +470,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   const contactOf = (id: string) => contactFor(contacts, id);
   const nameOf = (id: string) => agentIdentity(contactOf(id)).name;
   const label = (address: string, seq?: number) => addressLabel(address, thread.team, thread.pieces ?? [], nameOf, seq);
-  // An open team job's message box can write to one agent (TEAM_FINISHED in messenger/store.py refuses the rest).
-  const openTeam = thread.kind === "team" && Boolean(thread.team) && !["merged", "failed", "stopping", "stopped"].includes(thread.state);
+  const openTeam = teamOpen(thread);
   const openPieces = (thread.pieces ?? []).filter(pieceOpen);
   const recipients = openTeam ? [
     { address: "lead", text: "Lead" },
@@ -469,7 +487,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
     ? [...(recipients.length ? recipients : [{ address: "lead", text: "Lead" }]), { address: to, text: `${label(to)} — can no longer get messages` }]
     : recipients;
   const messageBuilder = (pieceId: string) => {
-    setTo(pieceId);
+    // A new filter moves To itself, keeping the owner's choice to put back when the filter clears.
+    if (piece === pieceId) setTo(pieceId);
     setPiece(pieceId);
     setTeamView("chat");
     setCompose((n) => n + 1);
