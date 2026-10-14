@@ -15,6 +15,7 @@ import unittest
 
 import pytest
 
+import git_quiet  # noqa: F401  (importing turns off git auto-maintenance, see git_quiet.py)
 from messenger.store import Store
 
 
