@@ -82,6 +82,8 @@ export type FleetLimits = {
   max_direct_workers: number; usage_threshold: number; local_endpoint: string;
   /** Extra Gitea logins whose `agent` label the scanner accepts; edited in the file, kept by a UI save. */
   trusted_labelers?: string[];
+  /** Extra logins trusted on one repository, keyed "owner/repo"; edited in the file, kept by a UI save. */
+  repo_trusted_labelers?: Record<string, string[]>;
 };
 /** The settings document; its version rides inside and is also sent at the top level of a save. */
 export type FleetSettings = { version: number; agents: AgentSettings[]; fleet: FleetLimits; team: Team | null };

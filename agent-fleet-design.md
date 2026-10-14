@@ -380,13 +380,25 @@ Trusted, as logins compared without case:
   counts as an organisation. **An organisation repository has no default
   human labeler**: only users listed below can start work there;
 - `fleet.trusted_labelers` in `fleet-settings.json`, for every repository;
-- `trusted_labelers` in a repository's `.fleet.json`, for that repository only.
-  Both lists can only add users; nothing removes the owner or the bot.
+- `fleet.repo_trusted_labelers` in `fleet-settings.json`, an object keyed
+  `"owner/repo"` (matched without case) whose value is a list of logins
+  trusted on that repository only. Both lists can only add users; nothing
+  removes the owner or the bot. Each list is validated like the other: at most
+  50 Gitea logins, and at most 100 repositories, or the settings file is
+  refused at the offending field.
+
+Both lists live only on devhost. A repository's `.fleet.json` cannot add
+labelers: anyone who can push to its default branch could otherwise add
+themselves and start workers (vap-7nvb). A `.fleet.json` that still sets
+`trusted_labelers` is ignored; the scan logs
+`<repo>: .fleet.json trusted_labelers is ignored; set it as fleet.repo_trusted_labelers in devhost's fleet-settings.json instead`
+once per run for that repository and carries on.
 
 An untrusted issue is skipped before it is projected into Beads, so it is never
 queued, claimed or assigned. The scanner posts one comment saying who applied
 the label and how to fix it: a trusted user removes and re-applies the label,
-or the owner adds that user to `fleet.trusted_labelers`. On an organisation
+or the owner adds that user to `fleet.trusted_labelers`, or to the
+repository's entry in `fleet.repo_trusted_labelers`. On an organisation
 repository the comment names only a listed trusted labeler, never "the
 repository owner". The comment carries a hidden marker,
 `<!-- fleet-untrusted-labeler:<event id> -->`. It is not posted again while a
@@ -506,9 +518,6 @@ holds work back the same way an edit does. Legacy beads with fleet comments
 after their label (earlier attempts' reports) are held at their next launch
 and need a re-label. An edit that lands in the same second as the trusted
 label, or up to 2 seconds after it, is not detected.
-
-A `.fleet.json` addition also lives in the repository, so anyone who can push
-to its default branch can add themselves for that repository (vap-7nvb).
 
 ## What the agents may do
 

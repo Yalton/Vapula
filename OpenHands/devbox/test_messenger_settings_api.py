@@ -98,6 +98,21 @@ class ReadAndSaveTests(SettingsApiCase):
         contacts = self.call("GET", "/api/contacts")[1]
         self.assertEqual(contacts[0]["name"], "Smith")
 
+    def test_file_edited_trusted_labelers_survive_a_settings_page_save(self):
+        """The page has no editor for them; it sends the fleet object back whole."""
+        raw = sample()
+        raw["fleet"]["trusted_labelers"] = ["purple-bot"]
+        raw["fleet"]["repo_trusted_labelers"] = {"yalt/Vapula": ["ancilla"]}
+        write_settings(self.path, raw)
+        document, _ = self.read()
+        self.assertEqual(document["fleet"]["repo_trusted_labelers"], {"yalt/Vapula": ["ancilla"]})
+        document["fleet"]["max_direct_workers"] = 3
+        status, body = self.put(document)
+        self.assertEqual(status, 200)
+        saved = json.loads(self.path.read_text())["fleet"]
+        self.assertEqual((saved["max_direct_workers"], saved["trusted_labelers"], saved["repo_trusted_labelers"]),
+                         (3, ["purple-bot"], {"yalt/Vapula": ["ancilla"]}))
+
     def test_a_model_the_broker_would_refuse_saves_with_a_warning(self):
         raw = self.settings()
         self.assertEqual(self.put(raw)[1]["warnings"], [])  # the shipped models, aliases included, are fine

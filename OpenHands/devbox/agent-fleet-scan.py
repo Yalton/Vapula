@@ -666,20 +666,22 @@ def unchanged_since_label(issue, event):
         and updated <= labelled + LABEL_TOUCH_TOLERANCE
 
 
-def trusted_labelers(repo, bot, settings, user_owner=True):
+def trusted_labelers(repo, bot, user_owner=True):
     """Logins whose agent label starts work on *repo*, lowercased.
 
     The bot always qualifies: it labels the issues it files itself
     (discoveries). So does the owner when the owner is a user (*user_owner*);
     an organisation repository has no default human labeler.
-    fleet.trusted_labelers adds users fleet-wide, and a repository's
-    .fleet.json trusted_labelers adds users for that repository only; neither
-    can remove the defaults.
+    fleet.trusted_labelers adds users fleet-wide, and
+    fleet.repo_trusted_labelers adds users for one repository; neither can
+    remove the defaults. Both live in devhost's fleet-settings.json: a
+    repository's own .fleet.json is ignored here, since anyone who can push
+    the repository could add themselves to it (vap-7nvb).
     """
-    extra = FLEET_SETTINGS.fleet.trusted_labelers if FLEET_SETTINGS else ()
+    fleet = FLEET_SETTINGS.fleet if FLEET_SETTINGS else None
+    extra = (*fleet.trusted_labelers, *fleet.labelers_for(repo)) if fleet else ()
     owner = (repo.split("/", 1)[0],) if user_owner else ()
-    return {name.lower() for name in
-            (*owner, bot, *extra, *(settings.get("trusted_labelers") or ()))}
+    return {name.lower() for name in (*owner, bot, *extra)}
 
 
 def recent_notice(repo, number, bot, token, now=None):
@@ -712,18 +714,20 @@ def post_untrusted_notice(repo, number, login, event, events, bot, token, user_o
         adder = "the owner"
     else:
         who = (f"a trusted labeler (someone in `fleet.trusted_labelers` or in this repository's "
-               f".fleet.json `trusted_labelers`; this organisation repository has no default one)")
+               f"entry in `fleet.repo_trusted_labelers`; this organisation repository has no "
+               f"default one)")
         adder = "the fleet owner"
     gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST", {"body": (
         f"{marker}\nThe `{LABEL}` label on this issue was applied by {login}, who is not a "
         f"trusted labeler for {repo}, so the fleet will not pick it up.\n\n"
         f"To have it worked, either {who} removes and re-applies the `{LABEL}` label, or "
-        f"{adder} adds {login} to `fleet.trusted_labelers` in fleet-settings.json or to "
-        f"`trusted_labelers` in this repository's .fleet.json.")})
+        f"{adder} adds {login} to `fleet.trusted_labelers` (every repository) or to "
+        f"`fleet.repo_trusted_labelers` under `{repo}` (this repository) in devhost's "
+        f"fleet-settings.json.")})
     return True
 
 
-def trusted_new_issues(repo, issues, existing, settings, bot, token):
+def trusted_new_issues(repo, issues, existing, bot, token):
     """*issues* the fleet may work: everything already projected, plus new
     pickups whose agent label was last added by a trusted user.
 
@@ -753,12 +757,12 @@ def trusted_new_issues(repo, issues, existing, settings, bot, token):
                     or not (bead.get("metadata") or {}).get("completion_pr")):
                 if trusted is None:
                     user_owner = owner_is_user(repo, token)
-                    trusted = trusted_labelers(repo, bot, settings, user_owner)
+                    trusted = trusted_labelers(repo, bot, user_owner)
                 release_edited_hold(repo, issue, bead, trusted, token)
             continue
         if trusted is None:
             user_owner = owner_is_user(repo, token)
-            trusted = trusted_labelers(repo, bot, settings, user_owner)
+            trusted = trusted_labelers(repo, bot, user_owner)
         try:
             events = issue_timeline(repo, number, token)
         except Exception as exc:  # noqa: BLE001 - this issue only, and only this scan
@@ -1681,7 +1685,7 @@ def sync_all(repos, token, bot):
                     ids[ref] = bead["id"]
                     blockers_by_ref[ref] = None
             continue
-        issues = trusted_new_issues(repo, listed, existing, settings, bot, token)
+        issues = trusted_new_issues(repo, listed, existing, bot, token)
         ids.update(sync.sync_repo(
             repo,
             issues,
@@ -2836,8 +2840,7 @@ def legacy_trusted_label(repo, number, live, bot, token):
     a launch failure, retried next scan."""
     found = agent_label_event(issue_timeline(repo, number, token))
     login = ((found or {}).get("user") or {}).get("login") or ""
-    trusted = trusted_labelers(repo, bot or "", project_settings(repo, token),
-                               owner_is_user(repo, token))
+    trusted = trusted_labelers(repo, bot or "", owner_is_user(repo, token))
     if not found or login.lower() not in trusted:
         raise IssueEdited(f"it was projected before snapshots, and its {LABEL} label "
                           f"was not last added by a trusted labeler")
