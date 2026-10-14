@@ -21,6 +21,19 @@ class Planned(TeamCase):
 
 
 class BuildTests(Planned):
+    def test_usage_gate_wait_is_visible_on_job_and_clears_when_builder_starts(self):
+        self.tick()
+        with patch.object(self.cap, "decide", return_value=(None, "claude weekly usage 85% (gate 70%)")):
+            self.lead_says({"add_pieces": [piece(f"p{i}") for i in range(4)]})
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "pending")
+        self.assertIn("waiting for a free worker", self.store.piece(self.job, "p3")["note"])
+        self.assertEqual(self.thread()["state"], "running")
+        self.assertEqual(self.thread()["reason"],
+                         "waiting for builders: claude weekly usage 85% (gate 70%)")
+        self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
+        self.assertEqual(self.thread()["reason"], "")
+
     def test_builder_without_configured_engine_parks_job_before_launch(self):
         self.plan(piece("p1"))
         first = self.live("builder", "p1")
