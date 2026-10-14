@@ -107,6 +107,12 @@ class CapacityTests(unittest.TestCase):
         window["five_hour"] = 94.0
         self.assertIn("5h ~95%", cap.decide(contact("frontier", "claude"))[1])
 
+    def test_usage_near_the_gate_is_shown_exactly(self):
+        window = {"state": "ok", "window": {"five_hour": 83.0, "seven_day": 40.0}}
+        cap = capacity.Capacity(status=lambda: {"claude": window, "codex": LOW}, threshold=lambda: 82)
+        reason = cap.decide(contact("frontier", "claude"))[1]
+        self.assertEqual(reason, "claude at 5h 83% / 7d ~40% (gate 82%)")  # not '~85%' or '~80%'
+
     def test_a_broker_error_is_redacted_before_it_becomes_a_reason(self):
         def refuse():
             raise RuntimeError("upstream said Bearer abc.def-123 and sk-ant-SECRETKEY")

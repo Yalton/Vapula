@@ -151,34 +151,42 @@ class Client:
         return merge.check_state(status.get("statuses") or [])
 
     def has_workflows(self, repo, ref):
-        """True when *ref* holds a .yml or .yaml file anywhere under a directory Gitea Actions reads.
+        """True when *ref* holds a workflow file, by Gitea 1.27's own rule.
 
-        Gitea 1.27 lists a workflow directory recursively (modules/actions/workflows.go,
-        ListEntriesRecursiveFast), so a file in a subdirectory is a workflow too. Gitea reads only
-        the first of these directories that exists; either one counts here, which errs towards CI.
+        modules/actions/workflows.go ListWorkflows takes the first directory of WORKFLOW_DIRS
+        (default .gitea/workflows, then .github/workflows) that exists in the commit and lists it
+        recursively (ListEntriesRecursiveFast), keeping entries whose name ends in .yml or .yaml.
+        So .github/workflows is read only when .gitea/workflows is absent, and a file in a
+        subdirectory counts. This assumes the server keeps the default WORKFLOW_DIRS.
         """
-        pending = list(WORKFLOW_DIRS)
-        listed = 0
-        while pending:
-            directory = pending.pop(0)
-            listed += 1
-            if listed > WORKFLOW_LISTINGS:
-                return True  # too deep to list: assume CI, so the fleet never posts beside it
+        for top in WORKFLOW_DIRS:
             try:
-                found = self.request(f"/repos/{repo}/contents/{quote(directory)}?ref={quote(ref, safe='')}")
+                found = self._contents(repo, top, ref)
             except GiteaError as exc:
                 if exc.status == 404:
                     continue
                 raise
-            for entry in found if isinstance(found, list) else []:
-                if not isinstance(entry, dict):
-                    continue
-                name = str(entry.get("name") or "")
-                if entry.get("type") == "file" and name.endswith((".yml", ".yaml")):
-                    return True
-                if entry.get("type") == "dir" and name:
-                    pending.append(f"{directory}/{name}")
+            if not isinstance(found, list):
+                continue  # a file, not a directory: Gitea's SubTree fails on it and tries the next
+            pending, listed = [found], 1
+            while pending:
+                for entry in pending.pop():
+                    if not isinstance(entry, dict):
+                        continue
+                    name, path = str(entry.get("name") or ""), str(entry.get("path") or "")
+                    if entry.get("type") == "file" and name.endswith((".yml", ".yaml")):
+                        return True
+                    if entry.get("type") == "dir" and path:
+                        listed += 1
+                        if listed > WORKFLOW_LISTINGS:
+                            return True  # too many to list: assume CI, so the fleet never posts beside it
+                        listing = self._contents(repo, path, ref)
+                        pending.append(listing if isinstance(listing, list) else [])
+            return False  # the first existing directory decides, as in Gitea
         return False
+
+    def _contents(self, repo, path, ref):
+        return self.request(f"/repos/{repo}/contents/{quote(path)}?ref={quote(ref, safe='')}")
 
     def create_status(self, repo, sha, state, context, description):
         """Post a commit status on *sha*. Gitea requires write access to the repository's code."""

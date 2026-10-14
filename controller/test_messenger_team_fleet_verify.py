@@ -97,17 +97,68 @@ class FleetVerifyTests(TeamCase):
         p = self.approved()
         self.pull(p["commit_sha"])
         self.tick()  # success posted
-        self.git.merge.side_effect = gitea.GiteaError(409, "POST merge: head out of date")
+
+        def pushed_meanwhile(repo, number, head=None):
+            self.pull("pushed-meanwhile")  # Gitea's PR now has a new head
+            raise gitea.GiteaError(409, "POST merge: head out of date")
+        self.git.merge.side_effect = pushed_meanwhile
         self.tick()
         self.git.merge.assert_called_once_with("o/r", 1, head=p["commit_sha"])
         q = self.store.piece(self.job, "p1")
         self.assertEqual(q["state"], "awaiting-ci")
         self.assertIn("changed while merging", q["note"])
         self.git.merge.side_effect = None
-        self.pull("pushed-meanwhile")
         self.tick()  # the new head has no status: the fleet does not vouch for it
         self.assertEqual(self.git.create_status.call_args.args[1:3], ("pushed-meanwhile", "failure"))
         self.assertEqual(self.git.merge.call_count, 1)
+
+    def test_a_merge_409_on_an_unchanged_head_needs_you_after_three(self):
+        p = self.approved()
+        self.pull(p["commit_sha"])
+        self.tick()  # success posted
+        self.git.merge.side_effect = gitea.GiteaError(409, "POST merge: merge failed because of conflict")
+        self.tick()
+        self.tick()
+        q = self.store.piece(self.job, "p1")
+        self.assertIn("(2/3)", q["note"])
+        self.assertNotEqual(self.thread()["state"], "needs-you")
+        self.tick()
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("refused to merge pull request #1 3 times", self.thread()["reason"])
+        for _ in range(3):  # parked: no merge is retried on the same head
+            self.tick()
+        self.assertEqual(self.git.merge.call_count, 3)
+        self.git.merge.side_effect = None
+        self.eng.retry(self.job)
+        self.eng.team.tick()
+        self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "merged")
+
+    def test_a_refused_status_post_needs_you_after_three(self):
+        p = self.approved()
+        self.git.create_status.side_effect = gitea.GiteaError(403, "forbidden")
+        self.pull(p["commit_sha"])
+        created = datetime.fromisoformat("2026-10-07T10:00:00+00:00").timestamp()
+        for i in range(3):
+            self.eng.clock = lambda i=i: created + 10 + i * (team_engine.STATUS_RETRY_SECONDS + 1)
+            self.tick()
+        self.assertEqual(self.git.create_status.call_count, 3)
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("could not post fleet/verify", self.thread()["reason"])
+        self.assertIn("(3/3)", self.store.piece(self.job, "p1")["note"])
+        self.eng.clock = lambda: created + 100_000
+        self.tick()  # held: no fourth post while the job waits for its owner
+        self.assertEqual(self.git.create_status.call_count, 3)
+
+    def test_publishing_without_a_verified_commit_pushes_nothing(self):
+        p = self.approved()
+        self.store.update_piece(self.job, "p1", state="publishing", commit_sha="")
+        recovery.push.reset_mock()
+        self.tick()
+        recovery.push.assert_not_called()
+        self.assertIn("no verified commit", self.thread()["reason"])
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "publishing")
+        self.assertTrue(p["commit_sha"])
 
     def test_a_merge_error_other_than_a_moved_head_still_raises(self):
         p = self.approved()
@@ -277,9 +328,9 @@ class GiteaStatusTests(unittest.TestCase):
                 self.client.create_status("o/r", "abc", "success", "fleet/verify", "ok")
         self.assertNotIn("SECRET", str(caught.exception))
 
-    def test_has_workflows_reads_both_directories(self):
+    def test_has_workflows_reads_the_first_existing_directory_like_gitea(self):
         missing = gitea.GiteaError(404, "object does not exist")
-        workflow = [{"type": "file", "name": "ci.yml"}]
+        workflow = [{"type": "file", "name": "ci.yml", "path": ".github/workflows/ci.yml"}]
         with patch.object(self.client, "request", side_effect=[missing, missing]) as req:
             self.assertFalse(self.client.has_workflows("o/r", "integration"))
         self.assertEqual([c.args[0] for c in req.call_args_list],
@@ -287,24 +338,29 @@ class GiteaStatusTests(unittest.TestCase):
                           "/repos/o/r/contents/.github/workflows?ref=integration"])
         with patch.object(self.client, "request", side_effect=[missing, workflow]):
             self.assertTrue(self.client.has_workflows("o/r", "abc"))
-        with patch.object(self.client, "request", side_effect=[[{"type": "file", "name": "README.md"}], missing]):
+        # .gitea/workflows exists, so Gitea never reads .github/workflows: no workflow runs.
+        with patch.object(self.client, "request",
+                          side_effect=[[{"type": "file", "name": "README.md", "path": ".gitea/workflows/README.md"}],
+                                       workflow]) as req:
             self.assertFalse(self.client.has_workflows("o/r", "abc"))
+        self.assertEqual(len(req.call_args_list), 1)
         with patch.object(self.client, "request", side_effect=gitea.GiteaError(502, "down")):
             with self.assertRaises(gitea.GiteaError):
                 self.client.has_workflows("o/r", "abc")
 
     def test_a_workflow_in_a_subdirectory_counts(self):
-        # Gitea 1.27 lists a workflow directory recursively (ListEntriesRecursiveFast in
+        # Gitea 1.27 lists the workflow directory recursively (ListEntriesRecursiveFast in
         # modules/actions/workflows.go), so .gitea/workflows/ci/test.yml runs as CI.
-        missing = gitea.GiteaError(404, "object does not exist")
-        replies = [[{"type": "file", "name": "notes.txt"}, {"type": "dir", "name": "ci"}], missing,
-                   [{"type": "file", "name": "test.yml"}]]
+        replies = [[{"type": "file", "name": "notes.txt", "path": ".gitea/workflows/notes.txt"},
+                    {"type": "dir", "name": "ci", "path": ".gitea/workflows/ci"}],
+                   [{"type": "file", "name": "test.yml", "path": ".gitea/workflows/ci/test.yml"}]]
         with patch.object(self.client, "request", side_effect=replies) as req:
             self.assertTrue(self.client.has_workflows("o/r", "abc"))
         self.assertEqual(req.call_args_list[-1].args[0], "/repos/o/r/contents/.gitea/workflows/ci?ref=abc")
-        replies = [[{"type": "dir", "name": "ci"}], missing, [{"type": "file", "name": "README.md"}]]
+        replies = [[{"type": "dir", "name": "ci", "path": ".gitea/workflows/ci"}],
+                   [{"type": "file", "name": "test.json", "path": ".gitea/workflows/ci/test.json"}]]
         with patch.object(self.client, "request", side_effect=replies):
-            self.assertFalse(self.client.has_workflows("o/r", "abc"))
+            self.assertFalse(self.client.has_workflows("o/r", "abc"))  # only .yml and .yaml
 
     def test_merge_pins_the_head_commit(self):
         with patch.object(self.client, "request") as req:

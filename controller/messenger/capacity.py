@@ -15,7 +15,11 @@ from fleet import broker_client, subscription, usage
 USAGE_STEP = 5  # a gate reason shows usage to this many percent, so a poll rewrites it only per step
 
 
-def _shown(percent):
+def _shown(percent, gate):
+    """Usage to the nearest step, or exact within a step of the gate, so rounding never puts a
+    blocked window on the other side of the gate ('~80% (gate 82%)')."""
+    if abs(percent - gate) < USAGE_STEP:
+        return f"{percent:.0f}%"
     return f"~{USAGE_STEP * round(percent / USAGE_STEP):.0f}%"
 
 
@@ -70,9 +74,9 @@ class Capacity:
                 return contact.provider, ""
             if not window:
                 return None, f"{contact.provider} usage unknown (needs login?)"
-            short = f"5h {_shown(window['five_hour'])} / " if "five_hour" in window else ""
+            short = f"5h {_shown(window['five_hour'], gate)} / " if "five_hour" in window else ""
             return None, (f"{contact.provider} at {short}"
-                          f"7d {_shown(window['seven_day'])} (gate {gate:.0f}%)")
+                          f"7d {_shown(window['seven_day'], gate)} (gate {gate:.0f}%)")
         chosen = usage.choose_provider(used, threshold=gate)
         if chosen:
             return chosen, ""

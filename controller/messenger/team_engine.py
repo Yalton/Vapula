@@ -37,9 +37,11 @@ PUSH_BACKOFF_SECONDS = 30  # after a failed urgent push, a job's next pushes wai
 # A repository without CI workflows gets this commit status from the controller's own verify (vap-1gq0).
 FLEET_VERIFY_CONTEXT = "fleet/verify"
 FLEET_VERIFY_NOTICE = "fleet: own check"  # the piece timeline's notice that the fleet posted it
-CI_RECHECK_SECONDS = 600
+CI_RECHECK_SECONDS = 600  # how long "this repository has no CI" is believed before Gitea is asked again
 STATUS_RETRY_SECONDS = 300  # after Gitea refuses a fleet/verify post, the next try waits this long
-OUTSIDE_NOTE = "branch changed outside the fleet"  # how long "this repository has no CI" is believed before Gitea is asked again
+STATUS_REFUSALS = 3  # refused fleet/verify posts on one head before the job needs you
+MERGE_CONFLICTS = 3  # merge 409s on an unchanged head before the job needs you
+OUTSIDE_NOTE = "branch changed outside the fleet"  # starts the note of a piece held on such a head
 
 
 def repo_dir(repo):
@@ -81,6 +83,8 @@ class TeamRunner:
         self._push_backoff = {}  # job id -> time.monotonic() before which no urgent push is tried
         self._integration_ci = {}  # (job id, repo) -> (integration branch has a CI workflow, checked at)
         self._status_retry = {}  # (job id, piece id, head) -> clock time before which no post is retried
+        self._status_refusals = {}  # (job id, piece id, head) -> fleet/verify posts Gitea refused
+        self._merge_refusals = {}  # (job id, piece id) -> (head, merge 409s on that unchanged head)
         self._head_ci = {}  # (repo, head sha) -> that commit has a CI workflow; a commit never changes
 
     # -- the loop
@@ -254,6 +258,9 @@ class TeamRunner:
     def _resume(self, job):
         """A message, a retry or a team change wakes a job that needs you; its counters start afresh."""
         self._repeating.pop(job["id"], None)
+        for held in (self._status_retry, self._status_refusals, self._merge_refusals):
+            for key in [k for k in held if k[0] == job["id"]]:
+                del held[key]
         if "timed out after" in job["reason"]:
             self.store.add_checkpoint(job["id"], f"parked-worker: {job['reason']}")
         for p in self.store.pieces(job["id"]):
@@ -1289,8 +1296,10 @@ class TeamRunner:
         trusted = Path(p["checkout"])
         # A rebuilt piece's checkout was cloned from the previous round's, so its origin is not Gitea.
         # The verified commit by SHA, so the branch tip after this push is exactly commit_sha.
+        if not p["commit_sha"]:
+            raise RuntimeError(f"piece {p['id']} has no verified commit to publish")
         recovery.push(trusted, p["branch"], token=self.e.token, remote_url=self.e.git.clone_url(p["repo"]),
-                      sha=p["commit_sha"] or None)
+                      sha=p["commit_sha"])
         body = (base.read_bookkeeping(trusted, base.pr_body_path(trusted), base.PR_BODY)
                 or piece_pr_body(job, p, ""))
         pull = self.e.git.open_pull(p["repo"], head=p["branch"], base=settings["integration_branch"],
@@ -1335,17 +1344,44 @@ class TeamRunner:
                                                f"Fleet Messenger rebuilds piece {p['id']} of job {job['id']}.",
                                  "rebuilding on the new integration after a merge conflict")
         self.e._unmergeable.pop(key["id"], None)
+        held_head, refused = self._merge_refusals.get((job["id"], p["id"]), ("", 0))
+        if held_head == head and refused >= MERGE_CONFLICTS:
+            return  # refused MERGE_CONFLICTS times on this head: the job waits for its owner
         try:
             # Pinned to the head whose checks were just read: a push since then makes Gitea refuse (409).
             self.e.git.merge(repo, number, head=head)
-        except Exception as exc:  # noqa: BLE001 - only a moved head is waited out
+        except Exception as exc:  # noqa: BLE001 - only a 409 is examined; anything else raises as before
             if getattr(exc, "status", None) != 409:
                 raise
+            return self._merge_conflict(job, p, number, head, exc)
+        self._merge_refusals.pop((job["id"], p["id"]), None)
+        self._merged(job, p)
+
+    def _merge_conflict(self, job, p, number, head, exc):
+        """A merge 409. Gitea 1.27 answers 409 for a moved head ("head out of date"), a base that
+        moved during the merge, merge or rebase conflicts, unrelated histories and a rejected push.
+        A moved head is waited out; the rest repeat on an unchanged head and, after MERGE_CONFLICTS,
+        the job needs you."""
+        current = (self.e.git.pull(p["repo"], number).get("head") or {}).get("sha")
+        key = (job["id"], p["id"])
+        if current != head:
+            self._merge_refusals.pop(key, None)
             note = f"pull request #{number} changed while merging; checking its new head"
             if p["note"] != note:
                 self.store.update_piece(job["id"], p["id"], note=note)
             return
-        self._merged(job, p)
+        seen_head, count = self._merge_refusals.get(key, (head, 0))
+        count = count + 1 if seen_head == head else 1
+        detail = self.e._clean(exc, 300)
+        if count < MERGE_CONFLICTS:
+            self._merge_refusals[key] = (head, count)
+            note = f"Gitea refused to merge pull request #{number} ({count}/{MERGE_CONFLICTS}): {detail}"
+            self.store.update_piece(job["id"], p["id"], note=note)
+            return
+        self._merge_refusals[key] = (head, count)  # held: no merge is tried until the owner retries (_resume)
+        note = f"Gitea refused to merge pull request #{number} {count} times: {detail}"
+        self.store.update_piece(job["id"], p["id"], note=note)
+        self._needs_you(job, f"piece {p['id']}: {note}; fix it in Gitea, then retry")
 
     def _rebuild(self, job, p, team, comment, note, last_failure=""):
         """Close the piece's pull request and build it afresh from the integration branch."""
@@ -1396,7 +1432,7 @@ class TeamRunner:
         _building sets commit_sha only after the gate's verification of exactly that tree, a rebuild
         clears it, and _publishing pushes that SHA itself. Any other head came from outside the fleet
         (a person's push or Update branch): it gets a failure and the job waits for its owner.
-        A refused post is retried after STATUS_RETRY_SECONDS.
+        A refused post is retried after STATUS_RETRY_SECONDS; after STATUS_REFUSALS the job needs you.
         """
         retry_key = (job["id"], p["id"], head)
         if self.e.clock() < self._status_retry.get(retry_key, 0):
@@ -1415,13 +1451,22 @@ class TeamRunner:
                     f"({(p['commit_sha'] or 'none')[:12]}).")
         try:
             self.e.git.create_status(p["repo"], head, state, FLEET_VERIFY_CONTEXT, description)
-        except Exception as exc:  # noqa: BLE001 - shown on the piece; the no-checks timeout still applies
+        except Exception as exc:  # noqa: BLE001 - shown on the piece, retried, then the job needs you
+            refusals = self._status_refusals.get(retry_key, 0) + 1
+            note = (f"could not post {FLEET_VERIFY_CONTEXT} on pull request #{number} "
+                    f"({refusals}/{STATUS_REFUSALS}): {self.e._clean(exc, 300)}")
+            self.store.update_piece(job["id"], p["id"], note=note)
+            if refusals >= STATUS_REFUSALS:
+                self._status_refusals.pop(retry_key, None)
+                self._status_retry[retry_key] = float("inf")  # held until the owner retries (_resume)
+                self._needs_you(job, f"piece {p['id']}: {note}; give the bot write access to "
+                                     f"{p['repo']}'s commit statuses, then retry")
+                return
+            self._status_refusals[retry_key] = refusals
             self._status_retry[retry_key] = self.e.clock() + STATUS_RETRY_SECONDS
-            note = f"could not post {FLEET_VERIFY_CONTEXT} on pull request #{number}: {self.e._clean(exc, 300)}"
-            if p["note"] != note:
-                self.store.update_piece(job["id"], p["id"], note=note)
             return
         self._status_retry.pop(retry_key, None)
+        self._status_refusals.pop(retry_key, None)
         self.store.add_events(job["id"], [{
             "id": f"fleet-verify-{p['id']}-{head}", "timestamp": now(), "type": "tool_call",
             "tool": FLEET_VERIFY_NOTICE, "status": "noted",
