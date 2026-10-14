@@ -550,10 +550,16 @@ class TeamStoreTests(unittest.TestCase):
                              "updated_at TEXT NOT NULL, version INTEGER NOT NULL, followups INTEGER "
                              "NOT NULL DEFAULT 0, pr_number INTEGER, pr_url TEXT, reason TEXT NOT NULL "
                              "DEFAULT '', retries_used INTEGER NOT NULL DEFAULT 0);")
+            db.execute("INSERT INTO threads (id, kind, repo, state, created_at, updated_at, version) "
+                       "VALUES ('old-team', 'team', 'o/r', 'merged', '2026-10-01', '2026-10-01', 1)")
         Store(path)
         with sqlite3.connect(path) as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
-        self.assertTrue({"team_json", "repos_json", "checkpoints_json", "lead_runs", "stop_message_id"} <= columns)
+            review_fields = db.execute("SELECT review_pull FROM threads "
+                                       "WHERE id = 'old-team'").fetchone()
+        self.assertTrue({"team_json", "repos_json", "checkpoints_json", "lead_runs", "stop_message_id",
+                         "review_pull"} <= columns)
+        self.assertEqual(review_fields, ("",))
 
 
 NO_PAIR_LIMIT = {"pair_exchanges": 99}
