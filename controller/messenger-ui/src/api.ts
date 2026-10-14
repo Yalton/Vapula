@@ -2,6 +2,9 @@
 export type Contact = {
   id: string; name: string; tier: string; provider: string | null; modes: string[];
   handle?: string; avatar?: string; engine?: string;
+  /** An auto/frontier agent may actually run this local model when frontier capacity is exhausted. */
+  fallback_model?: string;
+  engine_model?: string;
   /** Archived agents are listed only so their threads stay reachable. */
   archived?: boolean;
 };
@@ -26,11 +29,14 @@ export type Thread = {
   repo_url?: string | null;
   /** Team jobs only: the job's own team, its repositories, pieces and reviews, and the lead's progress. */
   team?: Team; repos?: string[]; pieces?: Piece[]; reviews?: Review[]; lead_runs?: number; final_rounds?: number;
+  team_attempts?: TeamAttempt[];
   epic_mode?: boolean; standing_team_id?: string; epics?: Epic[]; team_context?: TeamContext[]; final_approved?: boolean;
   /** The team jobs list only: how many of the job's pieces there are and how many have merged. */
   pieces_total?: number; pieces_merged?: number;
 };
 export type Team = { lead: string; builders: string[]; piece_reviewer: string; final_reviewer: string; max_parallel: number };
+export type TeamAttempt = { role: "lead" | "builder" | "piece-review" | "final-review"; piece_id: string;
+  agent: string; provider: string; model: string; status: string; created_at: string };
 export type PieceState = "pending" | "building" | "reviewing" | "publishing" | "awaiting-ci" | "merged" | "stuck" | "cancelled";
 export type Piece = {
   id: string; repo: string; title: string; description: string; acceptance: string; builder: string;

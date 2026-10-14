@@ -59,6 +59,9 @@ export function TeamForm({ agents, value, onChange, error, limits }: { agents: C
   const live = agents.filter((a) => !a.archived && a.modes.includes("direct")).sort((a, b) => rank(a) - rank(b));
   const unavailable = (id: string) => `${agents.find((a) => a.id === id)?.name ?? id} (unavailable)`;
   const offered = new Set(live.map((a) => a.id));
+  const fallbackRoles = [...new Set([value.lead, value.piece_reviewer, value.final_reviewer])]
+    .map((id) => agents.find((a) => a.id === id)).filter((a): a is Contact => !!a?.fallback_model);
+  const builderModels = new Set(value.builders.map((id) => agents.find((a) => a.id === id)?.engine_model).filter(Boolean));
   const role = (key: Role, title: string) => <div>
     <label htmlFor={`team-${key}`} className={label}>{title}</label>
     <select id={`team-${key}`} className={input} value={value[key]} onChange={(e) => onChange({ ...value, [key]: e.target.value })}>
@@ -91,6 +94,10 @@ export function TeamForm({ agents, value, onChange, error, limits }: { agents: C
     </fieldset>
     {role("piece_reviewer", "Piece reviewer")}
     {role("final_reviewer", "Final reviewer")}
+    {fallbackRoles.map((agent) => <p key={agent.id} role="note" className="rounded-lg border border-amber-400/25 bg-amber-400/8 px-3 py-2 text-xs text-amber-100">
+      {agent.name} may run local model {agent.fallback_model} when frontier capacity is exhausted.
+      {builderModels.has(agent.fallback_model) && " That is also a selected builder's model, so an independent model may be unavailable for review."}
+    </p>)}
     <div>
       <label htmlFor="team-max-parallel" className={label}>Max parallel pieces</label>
       <p className="mt-1 text-xs text-slate-400">At most this many pieces can be active at once, from building through CI. Worker capacity may lower it.</p>

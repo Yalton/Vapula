@@ -107,6 +107,7 @@ class TeamRunner:
         self._status_refusals = {}  # (job id, piece id, head) -> fleet/verify posts Gitea refused
         self._merge_refusals = {}  # (job id, piece id) -> (head, merge 409s on that unchanged head)
         self._head_ci = {}  # (repo, head sha) -> that commit has a CI workflow; a commit never changes
+        self._review_progress = {}  # attempt id -> (latest inserted event seq, controller observation time)
 
     # -- the loop
     def tick(self):
@@ -552,7 +553,24 @@ class TeamRunner:
             return "ERROR"
         limit = self.e.cfg.limit(f"{attempt['role'].replace('-', '_')}_timeout_seconds")
         started = datetime.fromisoformat(attempt["created_at"]).timestamp()
-        return "TIMED_OUT" if self.e.clock() - started >= limit else None
+        if self.e.clock() - started >= limit:
+            return "TIMED_OUT"
+        if attempt["role"] == "piece-review":
+            activity_at = self._review_activity_at(attempt)
+            if self.e.clock() - activity_at >= self.e.cfg.limit("piece_review_idle_timeout_seconds"):
+                return "TIMED_OUT"
+        return None
+
+    def _review_activity_at(self, attempt):
+        """Observe new event IDs, whose source timestamps may stay fixed while text streams.
+
+        A tool call still running (a long test suite) is activity too; the wall-clock limit
+        still bounds it."""
+        seq = self.store.last_team_event_seq(attempt)
+        previous = self._review_progress.get(attempt["id"])
+        if previous is None or seq > previous[0] or self.store.attempt_tool_running(attempt):
+            self._review_progress[attempt["id"]] = (seq, self.e.clock())
+        return self._review_progress[attempt["id"]][1]
     def _quota_prior(self, job, role, piece_id=""):
         return self.store.continuation_source(job["id"], job["followups"], role=role, piece_id=piece_id)
 
@@ -614,6 +632,12 @@ class TeamRunner:
         """
         if status == "TIMED_OUT":
             limit = self.e.cfg.limit(f"{attempt['role'].replace('-', '_')}_timeout_seconds")
+            if attempt["role"] == "piece-review":
+                started = datetime.fromisoformat(attempt["created_at"]).timestamp()
+                activity_at = self._review_activity_at(attempt)
+                idle_limit = self.e.cfg.limit("piece_review_idle_timeout_seconds")
+                if self.e.clock() - started < limit and self.e.clock() - activity_at >= idle_limit:
+                    return f"{who} timed out after {idle_limit} seconds without activity"
             return f"{who} timed out after {limit} seconds"
         why = f"{who} ended {status}"
         for event in self.store.attempt_events_saying(attempt, EXHAUSTED):
@@ -873,6 +897,7 @@ class TeamRunner:
                 epic_mode=bool(job["epic_mode"]),
                 checkpoint="; ".join(checkpoints), agent_messages=inbox, message_refusals=refusals,
                 limits={"pieces_left": self.e.cfg.limit("pieces") - len(lead.unfinished(p["state"] for p in rows)),
+                        "parallel_pieces": team_rules.effective_parallel(team, settings_doc.fleet.max_direct_workers),
                         "lead_runs_left": self.e.cfg.limit("lead_runs") - n,
                         "final_reviews_left": self.e.cfg.limit("final_rounds") - job["final_rounds"],
                         "agent_wakes_left": self.store.agent_wakes_left(job["id"], self.e.cfg)})
@@ -1308,6 +1333,7 @@ class TeamRunner:
             previous = self._attempts(job, "piece-review", p["id"])[-1]
             replacement = team["final_reviewer"]
             candidates = []  # (agent, provider, engine, model): reviewers other than the one that failed
+            same_reviewer_retry = False
             if replacement not in (reviewer, p["builder"]):
                 other_provider, _ = self.e.capacity.decide(self.e.cfg.contact(replacement))
                 if other_provider is not None:
@@ -1323,6 +1349,15 @@ class TeamRunner:
                        if built["provider"] in fleet_settings.LOCAL_PROVIDERS else None)
                 if own is not None and own.model != previous["model"]:
                     candidates.append((built["agent"], own.provider, own, own.model))
+            if not candidates and previous["status"] == "TIMED_OUT" \
+                    and previous["provider"] in fleet_settings.LOCAL_PROVIDERS:
+                # A transient local-model stall need not strand a verified piece. Repeat only once,
+                # with the same visible agent/model and the unchanged reviewed commit. The next
+                # failure reaches _reviewer_failed's terminal path; it never publishes unreviewed work.
+                own = self._local_engine(settings_doc, previous["agent"])
+                if own is not None and own.model == previous["model"]:
+                    candidates.append((previous["agent"], own.provider, own, own.model))
+                    same_reviewer_retry = True
             # Prefer a model outside the builder's; the builder's own model reviews when it is all there is.
             pick = next((c for c in candidates if c[3] not in builder_models), candidates[0] if candidates else None)
             provider = chosen = None
@@ -1331,11 +1366,17 @@ class TeamRunner:
                 if picked_model in builder_models:
                     same_model = picked_model
             if provider is None:
-                reason = f"piece {p['id']} reviewer failed; no other reviewer is available to replace it"
+                failure = "timed out" if previous["status"] == "TIMED_OUT" else "failed"
+                reason = (f"piece {p['id']} reviewer {failure}; no other reviewer is available to replace it; "
+                          "change the team or Retry")
                 self.store.update_piece(job["id"], p["id"], note=reason)
                 return self._needs_you(job, reason)
-            note = (f"retrying review with {agent_label(settings_doc, reviewer)} "
-                    f"on {chosen.model} after reviewer failure")
+            if same_reviewer_retry:
+                note = (f"retrying timed-out review once with {agent_label(settings_doc, reviewer)} "
+                        f"on {chosen.model}; no alternate reviewer is available")
+            else:
+                note = (f"retrying review with {agent_label(settings_doc, reviewer)} "
+                        f"on {chosen.model} after reviewer failure")
         else:
             provider, why = self.e.capacity.decide(self.e.cfg.contact(reviewer))
             if provider is None:
@@ -1412,6 +1453,7 @@ class TeamRunner:
         verdict, problem = (review.read_verdict(attempt["workspace"], "piece",
                                                 self._final_assistant_text(attempt)) if status == "FINISHED"
                             else (None, self._ended(job, attempt, status, "the reviewer")))
+        self._review_progress.pop(attempt["id"], None)
         if verdict is None:
             self.store.update_attempt(attempt["id"], detail=problem)
             return self._reviewer_failed(job, p, team, settings_doc, problem, attempt["model"])
@@ -1428,7 +1470,7 @@ class TeamRunner:
         self._start_build(job, self.store.piece(job["id"], p["id"]), team)
 
     def _reviewer_failed(self, job, p, team, settings_doc, problem, model):
-        """Retry once with a reviewer other than the one that failed; never publish an unreviewed piece."""
+        """Retry once with another reviewer, or the same local reviewer after a timeout."""
         if p["failures"] < 1:
             self.store.update_piece(job["id"], p["id"], failures=p["failures"] + 1)
             return self._start_review(job, self.store.piece(job["id"], p["id"]), team, settings_doc)
