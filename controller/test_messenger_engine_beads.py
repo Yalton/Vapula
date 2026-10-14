@@ -440,8 +440,14 @@ class BeadFixture:
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.root = Path(self.dir.name)
+        # maintenance.auto=false: commit, fetch and merge otherwise start a detached
+        # `git maintenance run --auto`. When objects/17 happens to hold two loose objects, git's
+        # default geometric strategy repacks in that detached child, which recreates .git/objects
+        # while TemporaryDirectory cleanup is removing the checkout ("Directory not empty").
         env = patch.dict(os.environ, {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
-                                      "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"})
+                                      "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+                                      "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "maintenance.auto",
+                                      "GIT_CONFIG_VALUE_0": "false"})
         env.start()
         self.addCleanup(env.stop)
         self.store = Store(self.root / "m.db")
