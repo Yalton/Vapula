@@ -297,7 +297,9 @@ class App:
         return self._json(200, [{"id": c.id, "name": c.name, "tier": c.tier, "provider": c.provider,
                                  "modes": list(c.modes), "handle": c.handle or c.id,
                                  "avatar": f"/avatars/{c.avatar}" if c.avatar else "",
-                                 "engine": c.engine, "archived": c.archived} for c in self.cfg.all_contacts])
+                                 "engine": c.engine, "archived": c.archived,
+                                 "fallback_model": c.fallback_model, "engine_model": c.engine_model}
+                                for c in self.cfg.all_contacts])
 
     def _alerts(self, payload=None, query=None):
         """Controller alerts, newest first, each linked to its ticket thread when one is named."""
@@ -748,10 +750,21 @@ class App:
         if row.get("kind") == "team":
             epics = self.store.epics(row["id"])
             builder_agents = self.store.builder_agents(row["id"])
+            latest_attempts = {}
+            for team_attempt in self.store.attempts(row["id"]):
+                if team_attempt["role"] in {"lead", "builder", "piece-review", "final-review"} \
+                        and team_attempt["model"]:
+                    # Every model that built a piece contributed to it, so keep one builder entry
+                    # per model; other roles show only their latest attempt.
+                    model_key = team_attempt["model"] if team_attempt["role"] == "builder" else None
+                    latest_attempts[(team_attempt["role"], team_attempt["piece_id"], model_key)] = team_attempt
             # The agents that actually reviewed (a same-model swap runs as another agent), not the team's choice.
             review_attempts = self.store.review_attempts(row["id"])
             data.update(team=Store.team(row), repos=Store.repos(row), lead_runs=row["lead_runs"],
                         final_rounds=row["final_rounds"],
+                        team_attempts=[{key: attempt[key] for key in ("role", "piece_id", "agent", "provider",
+                                                                        "model", "status", "created_at")}
+                                       for attempt in latest_attempts.values()],
                         epics=[dict(epic, approved=self.store.review_approved(row["id"], epic))
                                for epic in epics],
                         final_approved=self.store.review_approved(row["id"]) if row["epic_mode"] else None,

@@ -25,7 +25,8 @@ def contact(agent, label=None) -> Contact:
     else:
         tier, pinned = "frontier", provider
     return Contact(agent.id, agent.name, tier, pinned, agent.modes, agent.handle, agent.avatar,
-                   agent.engine.summary(label), agent.archived, bool(agent.engine.fallback_model))
+                   agent.engine.summary(label), agent.archived, bool(agent.engine.fallback_model),
+                   agent.engine.fallback_model, agent.engine.model_for())
 
 
 class LiveConfig:

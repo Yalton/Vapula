@@ -2,12 +2,13 @@ import json
 import os
 import sqlite3
 import unittest
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from messenger import engine
-from fleet import launch
+from fleet import launch, opencode_worker
 from messenger.store import now
 from team_fixture import SETTINGS, TeamCase, piece
 
@@ -733,6 +734,98 @@ class ReviewTests(Planned):
         self.assertEqual(self.live("piece-review", "p1")["provider"], "codex")
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "reviewing")
 
+    def test_idle_piece_reviewer_times_out_before_wall_clock_limit(self):
+        self.local_reviewer(final_reviewer="local")
+        self.built()
+        first = self.live("piece-review", "p1")
+        started = datetime.fromisoformat(first["created_at"]).timestamp()
+        idle = self.cfg.limit("piece_review_idle_timeout_seconds")
+        self.eng.clock = lambda: started
+        self.assertIsNone(self.eng.team._worker_status(first))
+        self.eng.clock = lambda: started + idle - 1
+        self.assertIsNone(self.eng.team._worker_status(first))
+        self.eng.clock = lambda: started + idle + 1
+        self.tick()
+        self.assertEqual(self.store.attempt(first["id"])["status"], "TIMED_OUT")
+        self.assertIn("without activity", self.store.attempt(first["id"])["detail"])
+        self.assertIsNotNone(self.live("piece-review", "p1"))
+
+    def test_piece_review_activity_resets_idle_deadline(self):
+        self.built()
+        first = self.live("piece-review", "p1")
+        started = datetime.fromisoformat(first["created_at"]).timestamp()
+        idle = self.cfg.limit("piece_review_idle_timeout_seconds")
+        info = {"time": {"created": int(started * 1000)}}
+        self.eng.clock = lambda: started
+        self.assertIsNone(self.eng.team._worker_status(first))
+        for offset, part in ((idle - 20, "part-1"), (2 * idle - 100, "part-2")):
+            self.eng.clock = lambda offset=offset: started + offset
+            event = opencode_worker._stamped([(part, {"type": "text", "text": part})], "assistant-1", info)
+            self.assertEqual(self.store.add_events(self.job, event, piece_id="p1", role="piece-review"), 1)
+            self.assertIsNone(self.eng.team._worker_status(first))
+        # Polling the same adapter event again is not progress, even if the source is still alive.
+        self.assertEqual(self.store.add_events(self.job, event, piece_id="p1", role="piece-review"), 0)
+        self.eng.clock = lambda: started + 2 * idle
+        self.assertIsNone(self.eng.team._worker_status(first))
+        self.eng.clock = lambda: started + 2 * idle + 201
+        self.assertEqual(self.eng.team._worker_status(first), "TIMED_OUT")
+
+    def test_follow_up_round_reviewer_activity_from_poller_resets_idle_deadline(self):
+        # The event poller tags team events series 0 / bead_seq 0, while a follow-up
+        # round's attempts carry series = followups. Activity must still count.
+        self.built()
+        first = self.live("piece-review", "p1")
+        with closing(self.store._connect()) as db, db:
+            db.execute("UPDATE attempts SET series = 2, bead_seq = 3 WHERE id = ?", (first["id"],))
+        first = self.store.attempt(first["id"])
+        started = datetime.fromisoformat(first["created_at"]).timestamp()
+        idle = self.cfg.limit("piece_review_idle_timeout_seconds")
+        self.eng.clock = lambda: started
+        self.assertIsNone(self.eng.team._worker_status(first))
+        for n, offset in enumerate((idle - 20, 2 * idle - 100)):
+            self.eng.clock = lambda offset=offset: started + offset
+            event = [{"id": f"poll-{n}", "timestamp": now(), "kind": "MessageEvent",
+                      "source": "agent", "llm_message": {"role": "assistant",
+                                                         "content": [{"type": "text", "text": "x"}]}}]
+            self.assertEqual(self.store.add_events(self.job, event, bead_seq=0, series=0,
+                                                   piece_id="p1", role="piece-review"), 1)
+            self.assertIsNone(self.eng.team._worker_status(first))
+
+    def test_running_tool_keeps_piece_reviewer_alive_past_idle_limit(self):
+        # A reviewer running a long test suite emits one running tool_call and nothing
+        # until it ends; that is not idleness. The wall-clock limit still bounds it.
+        self.built()
+        first = self.live("piece-review", "p1")
+        started = datetime.fromisoformat(first["created_at"]).timestamp()
+        idle = self.cfg.limit("piece_review_idle_timeout_seconds")
+        wall = self.cfg.limit("piece_review_timeout_seconds")
+
+        def tool(event_id, status):
+            return [{"id": event_id, "timestamp": now(), "type": "tool_call", "tool": "bash",
+                     "callId": "c1", "status": status}]
+
+        self.eng.clock = lambda: started
+        self.assertEqual(self.store.add_events(self.job, tool("t1", "running"),
+                                               piece_id="p1", role="piece-review"), 1)
+        self.assertIsNone(self.eng.team._worker_status(first))
+        self.eng.clock = lambda: started + idle + 50
+        self.assertIsNone(self.eng.team._worker_status(first))
+        self.eng.clock = lambda: started + idle + 60
+        self.assertEqual(self.store.add_events(self.job, tool("t2", "completed"),
+                                               piece_id="p1", role="piece-review"), 1)
+        self.assertIsNone(self.eng.team._worker_status(first))
+        self.eng.clock = lambda: started + 2 * idle + 61
+        self.assertEqual(self.eng.team._worker_status(first), "TIMED_OUT")
+        self.assertLess(2 * idle + 61, wall)
+
+    def test_finished_review_drops_its_idle_observation(self):
+        self.built()
+        first = self.live("piece-review", "p1")
+        self.assertIsNone(self.eng.team._worker_status(first))
+        self.assertIn(first["id"], self.eng.team._review_progress)
+        self.review("p1", "approve")
+        self.assertNotIn(first["id"], self.eng.team._review_progress)
+
     def test_a_reviewer_on_the_builders_model_is_swapped_for_another_agent(self):
         raw = json.loads((self.root / "fleet.json").read_text())
         raw["team"]["piece_reviewer"] = "local"
@@ -919,6 +1012,33 @@ class ReviewTests(Planned):
         self.assertIsNone(self.live("piece-review", "p1"))
         self.assertEqual(self.thread()["state"], "needs-you")
         self.assertIn("no other reviewer is available", self.thread()["reason"])
+
+    def test_timed_out_same_model_reviewer_retries_once_then_needs_you(self):
+        self.local_reviewer(final_reviewer="local")
+        self.built()
+        first = self.live("piece-review", "p1")
+        self.finish("piece-review", "p1", status="TIMED_OUT")
+        self.tick()
+        retry = self.live("piece-review", "p1")
+        self.assertIsNotNone(retry)
+        self.assertNotEqual(retry["id"], first["id"])
+        self.assertEqual(self.thread()["state"], "running")
+        self.assertIn("retrying timed-out review", self.store.piece(self.job, "p1")["note"])
+        self.finish("piece-review", "p1", status="TIMED_OUT")
+        self.tick()
+        self.assertIsNone(self.live("piece-review", "p1"))
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("timed out", self.thread()["reason"])
+        self.git.open_pull.assert_not_called()
+
+    def test_timed_out_same_model_review_can_approve_on_retry(self):
+        self.local_reviewer(final_reviewer="local")
+        self.built()
+        self.finish("piece-review", "p1", status="TIMED_OUT")
+        self.tick()
+        self.review("p1", "approve")
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "awaiting-ci")
+        self.assertEqual(self.thread()["state"], "running")
 
     def test_same_model_review_is_recorded_before_the_worker_spawns(self):
         model = self.local_reviewer()

@@ -2001,6 +2001,35 @@ class Store:
         rows = self._rows(sql, tuple(args))
         return rows[0]["t"] if rows else None
 
+    def last_team_event_seq(self, attempt):
+        """Newest event of this team attempt: its piece and role, after its event_seq.
+
+        Not filtered by series/bead_seq: the event poller tags team events series 0 and
+        bead_seq 0, while a follow-up round's attempts carry series = followups."""
+        rows = self._rows(
+            "SELECT MAX(seq) AS seq FROM events WHERE thread_id = ? AND piece_id = ? AND role = ?"
+            " AND seq > ?",
+            (attempt["thread_id"], attempt["piece_id"], attempt["role"], attempt["event_seq"] or 0),
+        )
+        return rows[0]["seq"] or 0
+
+    def attempt_tool_running(self, attempt):
+        """Whether this team attempt's newest row of any tool call says it is still running."""
+        rows = self._rows(
+            "SELECT json_extract(body, '$.callId') AS call, json_extract(body, '$.status') AS status"
+            " FROM events WHERE thread_id = ? AND piece_id = ? AND role = ? AND seq > ?"
+            " AND json_extract(body, '$.type') = 'tool_call' ORDER BY seq DESC LIMIT 100",
+            (attempt["thread_id"], attempt["piece_id"], attempt["role"], attempt["event_seq"] or 0),
+        )
+        seen = set()
+        for row in rows:
+            if row["call"] in seen:
+                continue
+            seen.add(row["call"])
+            if row["status"] in ("running", "pending"):
+                return True
+        return False
+
     def activity(self, thread_id):
         """What a working indicator shows: the newest event time and the tool still running, if any.
 

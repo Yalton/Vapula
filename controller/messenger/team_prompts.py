@@ -46,8 +46,15 @@ Then write .fleet-lead.json at the workspace root and finish:
 
 Rules:
 - Split the request into pieces small enough for one agent session each, with acceptance criteria a reviewer
-  can check. Pieces without dependencies between them run at the same time; add depends_on only where a
-  piece needs another's merged code.
+  can check. Plan for limits.parallel_pieces pieces to make progress at once when the work permits it.
+  One builder agent can run several pieces concurrently; a team with one builder is not a serial team.
+  Identify independent tracks and specify shared interfaces in their descriptions so they can start
+  together. For example, after a scaffold exists, a config loader, a storage layer and documentation
+  can proceed in parallel from agreed data shapes and commands; a CLI joining them waits for the
+  implementations it calls. Pieces without dependencies run at the same time. Add depends_on only
+  where a piece truly needs another piece's merged code, not just because it was listed earlier.
+  When a multi-piece plan is fully serial, explain the concrete prerequisite each dependency supplies
+  in the piece descriptions.
 - Pieces may only change the job's repositories. Ask for another repository with ask_repo.
 - Give each piece to the cheapest builder that can do it well; move a stuck piece to a stronger builder or
   split it.

@@ -14,6 +14,17 @@ from team_fixture import SETTINGS, TEAM, TeamCase, piece
 
 
 class StartTests(TeamCase):
+    def test_lead_knows_one_builder_can_fill_parallel_worker_slots(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["builders"] = ["local"]
+        raw["fleet"]["max_direct_workers"] = 2
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        self.tick()
+        state = json.loads((Path(self.live("lead")["workspace"]) / lead.STATE_FILE).read_text())
+        self.assertEqual(state["limits"]["parallel_pieces"], 2)
+        self.assertIn("One builder agent can run several pieces concurrently", self.launch.call_args.args[1])
+
     def test_lead_without_engine_does_not_launch_default_model(self):
         with patch.object(self.cfg, "engine_for", return_value=None):
             self.tick()

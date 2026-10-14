@@ -604,6 +604,45 @@ test("the header shows the job's team", async ({ page }) => {
   await expect(header.getByRole("img", { name: / avatar$/ })).toHaveCount(0);
 });
 
+test("team setup warns when frontier fallback shares a builder model", async ({ page }) => {
+  await page.route("**/api/contacts", async (route) => {
+    const response = await route.fetch();
+    const contacts = await response.json();
+    if (!Array.isArray(contacts)) return route.fulfill({ response });
+    const local = contacts.find((agent: { id: string }) => agent.id === "local");
+    const frontier = contacts.find((agent: { id: string }) => agent.id === "frontier");
+    frontier.fallback_model = local.engine_model;
+    await route.fulfill({ response, json: contacts });
+  });
+  await openTeamJobs(page);
+  await page.getByRole("button", { name: "New team job" }).click();
+  const dialog = page.getByRole("dialog", { name: "New team job" });
+  await dialog.getByText("Team", { exact: true }).click();
+  await expect(dialog.getByRole("note")).toContainText("also a selected builder's model");
+});
+
+test("team header shows the actual fallback model and review overlap", async ({ page }) => {
+  await page.route("**/api/threads/*", async (route) => {
+    const response = await route.fetch();
+    if (!/^\/api\/threads\/[^/]+$/.test(new URL(route.request().url()).pathname)) return route.fulfill({ response });
+    const thread = await response.json();
+    if (thread.kind === "team") thread.team_attempts = [
+      { role: "lead", piece_id: "", agent: "frontier", provider: "local", model: "ornith-1.5-q4", status: "FINISHED", created_at: thread.created_at },
+      { role: "builder", piece_id: "p1", agent: "local", provider: "local", model: "ornith-1.5-q4", status: "FINISHED", created_at: thread.created_at },
+      { role: "piece-review", piece_id: "p1", agent: "local", provider: "local", model: "ornith-1.5-q4", status: "FINISHED", created_at: thread.created_at },
+      { role: "final-review", piece_id: "", agent: "frontier", provider: "local", model: "ornith-1.5-q4", status: "FINISHED", created_at: thread.created_at },
+    ];
+    await route.fulfill({ response, json: thread });
+  });
+  // Keep the seeded thread from replacing the intercepted detail response.
+  await page.route("**/api/threads/*/stream?*", (route) => route.abort());
+  await openJob(page);
+  const chips = page.getByTestId("team-chips");
+  await expect(chips).toContainText("local/ornith-1.5-q4");
+  await expect(chips).toContainText("Piece review used builder model ornith-1.5-q4");
+  await expect(chips).toContainText("Final review used builder model ornith-1.5-q4");
+});
+
 test("a team job with no team offers no Change team", async ({ page }) => {
   await openTeamJobs(page);
   // The job as the server sends it, but with no team (fetched in the page, which carries the session).
