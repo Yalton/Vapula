@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import secrets
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -32,6 +33,7 @@ REVIEW_ROLES = {"piece-review", "final-review"}  # never run on a runtime defaul
 TURN_EVENTS = ("token", "text", "tool_call")
 EARLIER_LOOKBACK = 10_000  # earlier messages read for a prompt: all of them, to count those not shown
 EXHAUSTED = "budget exhausted"  # the credential broker's refusal once a worker's budget is spent
+PUSH_BACKOFF_SECONDS = 30  # after a failed urgent push, a job's next pushes wait this long
 
 
 def repo_dir(repo):
@@ -70,6 +72,7 @@ class TeamRunner:
         self._mirror_last_job = None
         self._mirror_ready = False  # the messenger bd workspace was ensured by this controller
         self._repeating = {}  # job id -> the error last logged for a job that retries it every tick
+        self._push_backoff = {}  # job id -> time.monotonic() before which no urgent push is tried
 
     # -- the loop
     def tick(self):
@@ -95,26 +98,39 @@ class TeamRunner:
         """Push lead/owner urgent inbox items to live OpenCode workers only.
 
         Claude workers remain pull-only. Messages from builders and reviewers
-        remain in the inbox, regardless of urgency.
+        remain in the inbox, regardless of urgency. The runtime only schedules
+        a push, so the tick never waits on OpenCode; after a failure, this
+        job's pushes pause for PUSH_BACKOFF_SECONDS.
         """
         runtime = getattr(self.e, "opencode_runtime", None)
-        if runtime is None:
+        if runtime is None or self._push_backoff.get(job["id"], 0) > time.monotonic():
+            return
+        pending = {}
+        for message in self.store.agent_messages(job["id"]):
+            if (message["urgent"] and message["from_role"] in {"lead", "owner"}
+                    and message["delivered_attempt"] is None and message["push_attempt"] is None):
+                pending.setdefault((message["to_role"], message["to_piece"]), []).append(message)
+        if not pending:
             return
         for attempt in self.store.live_attempts(job["id"]):
             if attempt["runtime"] != "opencode" or attempt["role"] not in {
                     "builder", "piece-review", "final-review"}:
                 continue
-            messages = self.store.agent_messages(job["id"])
-            for message in messages:
-                if (message["to_role"] != attempt["role"] or message["to_piece"] != attempt["piece_id"]
-                        or message["delivered_attempt"] is not None or not message["urgent"]
-                        or message["from_role"] not in {"lead", "owner"}):
-                    continue
+            for message in pending.get((attempt["role"], attempt["piece_id"]), ()):
                 try:
-                    runtime.push_urgent(attempt, message["id"], message["text"])
-                except Exception as exc:  # noqa: BLE001 - preserve inbox state; retry next tick
+                    started = runtime.push_urgent(attempt, message["id"], team_prompts.pushed_message(message))
+                    # A push fails on the runtime's loop, after push_urgent returned; the
+                    # session then refuses pushes for a while, which is the failure signal.
+                    failing = not started and runtime.push_backing_off(attempt)
+                except Exception as exc:  # noqa: BLE001 - preserve inbox state; retry after a pause
+                    self._push_backoff[job["id"]] = time.monotonic() + PUSH_BACKOFF_SECONDS
                     self._log_once(job, f"urgent message push: {self.e._clean(exc, 200)}")
-                    break
+                    return
+                if failing:
+                    self._push_backoff[job["id"]] = time.monotonic() + PUSH_BACKOFF_SECONDS
+                    self._log_once(job, f"urgent message push: attempt {attempt['id']} refused or lost a"
+                                        " recent push; pushes pause, and the messages stay unread")
+                    return
 
     def recover(self):
         """After a restart: unlaunched or OpenCode workers are finished (their pieces restart);
@@ -122,6 +138,7 @@ class TeamRunner:
         so their team tokens keep working; every finished attempt's token is revoked."""
         self._retry_stopping()
         self.store.revoke_finished_team_tokens()
+        self.store.release_ended_pushes()
         self.store.reconcile_team_outcomes()
         self._reconcile_mirrors(force=True)
         for job in self.store.open_team():
@@ -1193,7 +1210,9 @@ class TeamRunner:
             prompt=lambda: team_prompts.piece_review_prompt(request=job["instruction"], piece=p,
                                                             starting_sha=p["starting_sha"], lead_note="",
                                                             changed=changed, inbox=self.inbox,
-                                                            team_tools=self.team_tools))
+                                                            team_tools=self.team_tools,
+                                                            builder_unread=self.store.unread_messages(
+                                                                job["id"], "builder", p["id"])))
         if attempt_id is None:
             return self._reviewer_failed(job, p, team, settings_doc, f"the reviewer could not start: {problem}",
                                          chosen.model)

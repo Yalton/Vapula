@@ -105,7 +105,7 @@ curl -sS -X POST http://devhost:8800/api/v1/jobs \
 
 Validation is the same as the owner's New task form. Scope checks run before the Gitea write check, so a client cannot use the API to probe repositories outside its scope.
 
-For a long-running team job, submit `kind: "team"` with `repos` (one to five writable `owner/name` repositories), `instruction`, and optionally `team`. Set `epic_mode: true` to have the lead plan ordered epics, assign pieces within the current epic, review each epic, and run a whole-job final review. `standing_team_id` is an optional lowercase workspace name (up to 32 characters); jobs with the same name reuse the saved roster and receive a bounded snapshot of successful earlier job summaries. Jobs without a name share no team context. Existing jobs keep their original workflow.
+For a long-running team job, submit `kind: "team"` with `repos` (one to five writable `owner/name` repositories), `instruction`, and optionally `team`. Set `epic_mode: true` to have the lead plan ordered epics, assign pieces within the current epic, review each epic, and run a whole-job final review. `standing_team_id` is an optional lowercase workspace name (up to 32 characters); jobs with the same name reuse the saved roster and receive a bounded snapshot of successful earlier job summaries. Names belong to the client. The first job under a name must give `team`, which starts that saved team; a name the client has not used, given without `team`, is refused (400, field `standing_team_id`) rather than run with the default team. Jobs without a name share no team context. Existing jobs keep their original workflow.
 
 ```json
 {"kind":"team","instruction":"Build the reporting suite","repos":["yalt/service","yalt/docs"],

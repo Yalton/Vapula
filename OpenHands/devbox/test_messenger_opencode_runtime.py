@@ -8,6 +8,7 @@ when the shared model endpoint is busy.
 """
 
 import asyncio
+from contextlib import closing
 import os
 import secrets
 import subprocess
@@ -26,7 +27,7 @@ from fleet.opencode_docker import OpenCodeDockerWorker
 from messenger import config, engine, server
 from messenger.config import Config, Contact
 from messenger.opencode_runtime import OpenCodeRuntime, _Session
-from messenger.store import Store
+from messenger.store import Store, now as store_now
 
 # Seconds a live test waits for a model turn to finish. A shared endpoint under
 # load can take minutes, so this is generous and adjustable.
@@ -529,52 +530,303 @@ class RuntimeModelTests(unittest.TestCase):
                                         "headers": {"Authorization": "Bearer team-token-0123456789"}})
         self.assertNotIn("team", plain)
 
-    def test_urgent_push_marks_delivered_only_after_live_harness_accepts(self):
-        thread_id = self.store.create_direct("local", "lab/repo", "task")
-        attempt_id = self.store.new_attempt(thread_id, "b", "/w", "local", runtime="opencode",
+    # -- urgent team pushes, against the real store
+    def _push_setup(self, push_prompt):
+        """A team job with an owner's urgent message to the live OpenCode builder of p1."""
+        team = {"lead": "frontier", "builders": ["local"], "piece_reviewer": "local",
+                "final_reviewer": "frontier", "max_parallel": 3}
+        thread_id = self.store.create_team("o/r", "task", team, ["o/r"])
+        piece = {"repo": "o/r", "title": "t", "description": "d", "acceptance": "a", "builder": "local",
+                 "depends_on": []}
+        self.store.add_pieces(thread_id, [dict(piece, id="p1")])
+        attempt_id = self.store.new_attempt(thread_id, "team/p1", "/w", "local", runtime="opencode",
                                             piece_id="p1", role="builder")
         self.store.update_attempt(attempt_id, container="test-push")
+        message_id = self.store.add_agent_message(thread_id, 0, "builder", "p1", "stop editing x",
+                                                  urgent=True)["id"]
         harness = MagicMock()
-        harness.push_prompt = AsyncMock(return_value=False)
+        harness.push_prompt = push_prompt
+        harness.client.aclose = AsyncMock()
         session = _Session(MagicMock(), harness, thread_id, attempt_id, 0, 0,
                            piece_id="p1", role="builder")
         session.accepting = True
         self.runtime._call(self._install_test_session(session))
-        attempt = self.store.attempt(attempt_id)
-        self.store.reserve_agent_push = MagicMock(return_value=True)
-        self.store.finish_agent_push = MagicMock(return_value=True)
-        self.assertFalse(self.runtime.push_urgent(attempt, 7, "urgent"))
-        self.store.finish_agent_push.assert_called_once()
-        self.store.finish_agent_push.reset_mock()
-        harness.push_prompt = AsyncMock(return_value=True)
-        self.assertTrue(self.runtime.push_urgent(attempt, 7, "urgent"))
-        self.store.finish_agent_push.assert_called_once()
-        self.assertTrue(self.store.finish_agent_push.call_args.kwargs["accepted"])
-        harness.finish_push.assert_called()
+        return thread_id, self.store.attempt(attempt_id), message_id, session
+
+    def _row(self, thread_id, message_id):
+        return next(m for m in self.store.agent_messages(thread_id) if m["id"] == message_id)
+
+    def _unread(self, thread_id, attempt_id):
+        return [m["id"] for m in self.store.inbox(thread_id, "builder", "p1", attempt_id)["messages"]]
 
     async def _install_test_session(self, session):
         self.runtime._sessions["test-push"] = session
 
-    def test_cancelled_urgent_push_keeps_reservation_and_fails_attempt(self):
-        thread_id = self.store.create_direct("local", "lab/repo", "task")
-        attempt_id = self.store.new_attempt(thread_id, "b", "/w", "local", runtime="opencode",
-                                            piece_id="p1", role="builder")
-        self.store.update_attempt(attempt_id, container="test-push")
-        harness = MagicMock()
-        harness.push_prompt = AsyncMock(side_effect=asyncio.CancelledError())
-        session = _Session(MagicMock(), harness, thread_id, attempt_id, 0, 0,
-                           piece_id="p1", role="builder")
-        session.accepting = True
-        self.runtime._call(self._install_test_session(session))
-        self.store.reserve_agent_push = MagicMock(return_value=True)
-        self.store.finish_agent_push = MagicMock(return_value=True)
-        with self.assertRaises(BaseException):
-            self.runtime.push_urgent(self.store.attempt(attempt_id), 7, "urgent")
-        self.assertTrue(session.delivery_uncertain)
-        self.assertFalse(session.accepting)
-        self.store.finish_agent_push.assert_not_called()
-        harness.finish_push.assert_called_once()
-        self.assertTrue(harness.finish_push.call_args.kwargs["uncertain"])
+    def test_urgent_push_marks_delivered_only_after_live_harness_accepts(self):
+        thread_id, attempt, message_id, session = self._push_setup(AsyncMock(return_value=False))
+        self.assertFalse(self.runtime.push_urgent(attempt, message_id, "urgent", wait=5))
+        row = self._row(thread_id, message_id)
+        self.assertEqual((row["delivered_attempt"], row["push_attempt"]), (None, None))
+        self.assertEqual(self._unread(thread_id, attempt["id"]), [message_id])  # refused: still unread
+        self.assertFalse(self.runtime.push_urgent(attempt, message_id, "urgent", wait=5))  # backing off
+        self.assertEqual(session.harness.push_prompt.await_count, 1)
+        session.push_retry_at = 0
+        session.harness.push_prompt = AsyncMock(return_value=True)
+        self.assertTrue(self.runtime.push_urgent(attempt, message_id, "urgent", wait=5))
+        row = self._row(thread_id, message_id)
+        self.assertEqual((row["delivered_attempt"], row["delivered_by"], row["push_attempt"]),
+                         (attempt["id"], "steered", None))
+        self.assertEqual(self._unread(thread_id, attempt["id"]), [])
+        push_id = session.harness.push_prompt.await_args.kwargs["user_id"]
+        session.harness.finish_push.assert_called_with(push_id, accepted=True)
+        # Steering ids are another table's: an accepted push never answers for an owner steer.
+        self.assertEqual(session.accepted_message_ids, set())
+
+    def test_slow_push_acceptance_keeps_the_reservation_without_failing_the_turn(self):
+        async def slow(*_args, **_kwargs):
+            await asyncio.sleep(30)
+        thread_id, attempt, message_id, session = self._push_setup(AsyncMock(side_effect=slow))
+        started = time.monotonic()
+        with patch("messenger.opencode_runtime.PUSH_POST_TIMEOUT", 0.05):
+            self.assertTrue(self.runtime.push_urgent(attempt, message_id, "urgent"))  # only scheduled
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertFalse(self.runtime.push_urgent(attempt, message_id, "urgent", wait=5))
+        self.assertFalse(session.delivery_uncertain)
+        self.assertTrue(session.accepting)
+        push_id = session.harness.push_prompt.await_args.kwargs["user_id"]
+        session.harness.finish_push.assert_called_once_with(push_id)  # not accepted, not an error
+        # OpenCode may have taken it: hidden from read_inbox and later pushes while the attempt runs.
+        self.assertEqual(self._row(thread_id, message_id)["push_attempt"], attempt["id"])
+        self.assertEqual(self._unread(thread_id, attempt["id"]), [])
+        self.assertFalse(self.store.reserve_agent_push(message_id, attempt["id"], "msg_again"))
+        # Settling releases it to the inbox for the address's next attempt.
+        self.store.settle_opencode_attempt(attempt["id"], thread_id, {"id": "done", "type": "turn.done"},
+                                           "FINISHED", piece_id="p1", role="builder")
+        self.assertEqual(self._row(thread_id, message_id)["push_attempt"], None)
+        later = self.store.new_attempt(thread_id, "team/p1", "/w", "local", runtime="opencode",
+                                       piece_id="p1", role="builder")
+        self.assertEqual(self._unread(thread_id, later), [message_id])
+        self.assertEqual(self.store.mark_agent_delivered([message_id], later, "prompt"), [message_id])
+
+    def test_push_finished_after_its_attempt_settled_leaves_the_message_unread(self):
+        gate = threading.Event()
+
+        async def gated(*_args, **_kwargs):
+            while not gate.is_set():
+                await asyncio.sleep(0.01)
+            return True
+        thread_id, attempt, message_id, session = self._push_setup(AsyncMock(side_effect=gated))
+        self.assertTrue(self.runtime.push_urgent(attempt, message_id, "urgent"))
+        self.store.settle_opencode_attempt(attempt["id"], thread_id, {"id": "done", "type": "turn.done"},
+                                           "FINISHED", piece_id="p1", role="builder")
+        gate.set()
+        self.assertTrue(self.runtime.push_urgent(attempt, message_id, "urgent", wait=5))  # OpenCode took it
+        push_id = session.harness.push_prompt.await_args.kwargs["user_id"]
+        # The settled attempt's reservation is gone, so the acceptance cannot be recorded...
+        self.assertFalse(self.store.finish_agent_push(message_id, attempt["id"], push_id, accepted=True))
+        row = self._row(thread_id, message_id)
+        self.assertEqual((row["delivered_attempt"], row["push_attempt"]), (None, None))
+        self.assertNotIn(message_id, session.pushed_message_ids)
+        # ...nor can a settled attempt reserve it again.
+        self.assertFalse(self.store.reserve_agent_push(message_id, attempt["id"], "msg_late"))
+
+    def test_reservation_left_by_a_crash_is_released_when_the_attempt_finishes(self):
+        thread_id, attempt, message_id, _ = self._push_setup(AsyncMock(return_value=True))
+        self.assertTrue(self.store.reserve_agent_push(message_id, attempt["id"], "msg_crashed"))
+        self.store.update_attempt(attempt["id"], finished_at=store_now())
+        self.assertEqual(self._row(thread_id, message_id)["push_attempt"], None)
+        # One finished before release on settlement existed is swept on recovery.
+        other = self.store.new_attempt(thread_id, "team/p1", "/w", "local", runtime="opencode",
+                                       piece_id="p1", role="builder")
+        self.assertTrue(self.store.reserve_agent_push(message_id, other, "msg_old"))
+        with closing(self.store._connect()) as db, db:
+            db.execute("UPDATE attempts SET finished_at = ? WHERE id = ?", (store_now(), other))
+        self.assertEqual(self.store.release_ended_pushes(), 1)
+        self.assertEqual(self._row(thread_id, message_id)["push_attempt"], None)
+
+    def test_an_accepted_push_the_turn_never_answered_is_unread_again(self):
+        thread_id, attempt, message_id, session = self._push_setup(AsyncMock(return_value=True))
+        self.assertTrue(self.runtime.push_urgent(attempt, message_id, "urgent", wait=5))
+        self.assertEqual(self._row(thread_id, message_id)["delivered_by"], "steered")
+        push_id = session.harness.push_prompt.await_args.kwargs["user_id"]
+        session.harness.run_prompt = AsyncMock(return_value=TurnOutcome(success=True))
+        session.harness.take_unanswered_pushes = MagicMock(return_value=[push_id])
+        self.runtime._call(self.runtime._work(session, ("m1", "prompt")))
+        self.assertEqual(self.store.attempt(attempt["id"])["status"], "FINISHED")  # the turn still succeeded
+        row = self._row(thread_id, message_id)
+        self.assertEqual((row["delivered_attempt"], row["delivered_by"], row["push_attempt"]), (None, None, None))
+        self.assertNotIn(message_id, session.pushed_message_ids)
+
+    def _notices(self, thread_id):
+        return [row["event"]["output"] for row in self.store.events(thread_id)
+                if row["event"].get("tool") == "fleet: urgent message"]
+
+    def _gated_push(self, result=True):
+        """A push_prompt that waits for the returned asyncio.Event (set it on the runtime's loop)."""
+        gate = asyncio.Event()
+
+        async def push(*_args, **_kwargs):
+            await gate.wait()
+            return result
+        return AsyncMock(side_effect=push), gate
+
+    def test_a_failed_push_is_noted_in_the_attempts_timeline(self):
+        thread_id, attempt, message_id, session = self._push_setup(
+            AsyncMock(side_effect=RuntimeError("connection reset")))
+        self.assertFalse(self.runtime.push_urgent(attempt, message_id, "urgent", wait=5))
+        notes = self._notices(thread_id)
+        self.assertEqual(len(notes), 1)
+        self.assertIn(f"urgent message {message_id} failed or timed out", notes[0])
+        self.assertIn("RuntimeError: connection reset", notes[0])
+        self.assertIn("may see it twice", notes[0])
+        # A controller notice, not a turn: the working indicator and tool-loop checks skip it.
+        row = next(r for r in self.store.events(thread_id) if r["event"].get("tool") == "fleet: urgent message")
+        self.assertEqual((row["event"]["type"], row["event"]["status"], row["role"], row["piece_id"]),
+                         ("tool_call", "noted", "builder", "p1"))
+
+    def test_an_unrecorded_push_outcome_is_noted(self):
+        thread_id, attempt, message_id, session = self._push_setup(AsyncMock(return_value=True))
+        with patch.object(self.store, "finish_agent_push", side_effect=OSError("disk full")):
+            self.assertTrue(self.runtime.push_urgent(attempt, message_id, "urgent", wait=5))
+        self.assertNotIn(message_id, session.pushed_message_ids)
+        notes = self._notices(thread_id)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("OpenCode took urgent message", notes[0])
+        self.assertIn("OSError: disk full", notes[0])
+
+    def test_stopping_the_worker_cancels_an_in_flight_push(self):
+        push, _gate = self._gated_push()
+        thread_id, attempt, message_id, session = self._push_setup(push)
+        session.worker.stop = AsyncMock()
+        self.assertTrue(self.runtime.push_urgent(attempt, message_id, "urgent"))
+
+        async def started():
+            while not push.await_count:
+                await asyncio.sleep(0)
+        self.runtime._call(started(), timeout=5)
+        self.runtime._call(self.runtime._stop(attempt), timeout=10)
+        self.assertEqual(session.pushes, {})
+        push_id = push.await_args.kwargs["user_id"]
+        session.harness.finish_push.assert_called_once_with(push_id)
+        self.assertIn("the attempt ended before OpenCode took it", self._notices(thread_id)[0])
+        # Reserved while the attempt runs; finishing it puts the message back in the inbox.
+        self.assertEqual(self._row(thread_id, message_id)["push_attempt"], attempt["id"])
+        self.store.update_attempt(attempt["id"], status="stopped", finished_at=store_now())
+        later = self.store.new_attempt(thread_id, "team/p1", "/w", "local", runtime="opencode",
+                                       piece_id="p1", role="builder")
+        self.assertEqual(self._unread(thread_id, later), [message_id])
+
+    def test_settling_waits_for_an_in_flight_push(self):
+        # The turn ends while a push POST is in flight. Settling (which releases the attempt's
+        # reservations) waits for it, so its acceptance is recorded before, not after; the turn
+        # can no longer answer it, so it is unread again for the address's next attempt.
+        push, gate = self._gated_push()
+        thread_id, attempt, message_id, session = self._push_setup(push)
+        session.harness.finish_push = MagicMock(return_value=False)  # the turn already ended
+        session.harness.take_unanswered_pushes = MagicMock(return_value=[])
+        self.assertTrue(self.runtime.push_urgent(attempt, message_id, "urgent"))
+        recorded = []
+        finish = self.store.finish_agent_push
+
+        def finish_and_note(*args, **kwargs):
+            recorded.append(self.store.attempt(attempt["id"])["status"])
+            return finish(*args, **kwargs)
+
+        async def turn(*_args, **_kwargs):
+            asyncio.get_running_loop().call_soon(gate.set)  # resolves only once settling waits
+            return TurnOutcome(success=True)
+        session.harness.run_prompt = AsyncMock(side_effect=turn)
+        with patch.object(self.store, "finish_agent_push", side_effect=finish_and_note):
+            self.runtime._call(self.runtime._work(session, ("m1", "prompt")), timeout=10)
+        self.assertEqual(len(recorded), 1)
+        self.assertNotIn(recorded[0], {"FINISHED", "ERROR"})  # recorded before settling
+        self.assertEqual(self.store.attempt(attempt["id"])["status"], "FINISHED")
+        row = self._row(thread_id, message_id)
+        self.assertEqual((row["delivered_attempt"], row["push_attempt"]), (None, None))
+        self.assertEqual(self._notices(thread_id), [])
+
+    def test_settling_cancels_a_push_that_does_not_resolve(self):
+        push, _gate = self._gated_push()
+        thread_id, attempt, message_id, session = self._push_setup(push)
+        session.harness.run_prompt = AsyncMock(return_value=TurnOutcome(success=True))
+        session.harness.take_unanswered_pushes = MagicMock(return_value=[])
+        self.assertTrue(self.runtime.push_urgent(attempt, message_id, "urgent"))
+        with patch("messenger.opencode_runtime.PUSH_DRAIN_SECONDS", 0):
+            self.runtime._call(self.runtime._work(session, ("m1", "prompt")), timeout=10)
+        self.assertEqual(session.pushes, {})
+        self.assertIn("the attempt ended before OpenCode took it", self._notices(thread_id)[0])
+        row = self._row(thread_id, message_id)
+        self.assertEqual((row["delivered_attempt"], row["push_attempt"]), (None, None))
+
+    def test_a_push_in_flight_when_a_turn_ends_resolves_before_the_next_steered_turn(self):
+        push, gate = self._gated_push()
+        thread_id, attempt, message_id, session = self._push_setup(push)
+        session.harness.finish_push = MagicMock(return_value=False)  # the first turn already ended
+        session.harness.take_unanswered_pushes = MagicMock(return_value=[])
+        self.assertTrue(self.runtime.push_urgent(attempt, message_id, "urgent"))
+        order = []
+        finish = self.store.finish_agent_push
+
+        def finish_and_note(*args, **kwargs):
+            order.append("push recorded")
+            return finish(*args, **kwargs)
+
+        async def turn(prompt, _emit):
+            order.append(f"turn {prompt.message_id}")
+            if prompt.message_id == "m1":
+                session.messages.put_nowait(("m2", "steered"))  # the owner steered meanwhile
+                asyncio.get_running_loop().call_soon(gate.set)  # resolves only once the turn ended
+            return TurnOutcome(success=True)
+        session.harness.run_prompt = AsyncMock(side_effect=turn)
+        with patch.object(self.store, "finish_agent_push", side_effect=finish_and_note):
+            self.runtime._call(self.runtime._work(session, ("m1", "prompt")), timeout=10)
+        self.assertEqual(order, ["turn m1", "push recorded", "turn m2"])
+        # Judged against the turn it joined (which ended first), not left for the next turn's end.
+        self.assertEqual(session.late_pushes, [])
+        row = self._row(thread_id, message_id)
+        self.assertEqual((row["delivered_attempt"], row["push_attempt"]), (None, None))
+
+    def test_a_refused_push_is_noted_once_per_message(self):
+        thread_id, attempt, message_id, session = self._push_setup(AsyncMock(return_value=False))
+        for _ in range(3):
+            session.push_retry_at = 0
+            self.assertFalse(self.runtime.push_urgent(attempt, message_id, "urgent", wait=5))
+        self.assertEqual(session.harness.push_prompt.await_count, 3)
+        notes = self._notices(thread_id)
+        self.assertEqual(len(notes), 1)
+        self.assertIn(f"OpenCode refused urgent message {message_id}", notes[0])
+        self.assertIn("It stays unread", notes[0])
+
+    def test_push_backing_off_reads_the_session_without_a_loop_call(self):
+        thread_id, attempt, message_id, session = self._push_setup(AsyncMock(return_value=False))
+        self.assertFalse(self.runtime.push_backing_off(attempt))
+        self.assertFalse(self.runtime.push_urgent(attempt, message_id, "urgent", wait=5))
+        with patch.object(self.runtime, "_call", side_effect=AssertionError("blocked on the loop")):
+            self.assertTrue(self.runtime.push_backing_off(attempt))
+            self.assertFalse(self.runtime.push_backing_off(dict(attempt, id=attempt["id"] + 1)))
+
+    def test_a_failed_unsteer_is_retried_once_then_noted(self):
+        for failures, noted in ((1, False), (2, True)):
+            with self.subTest(failures=failures):
+                thread_id, attempt, message_id, session = self._push_setup(AsyncMock(return_value=True))
+                self.assertTrue(self.runtime.push_urgent(attempt, message_id, "urgent", wait=5))
+                push_id = session.harness.push_prompt.await_args.kwargs["user_id"]
+                session.harness.take_unanswered_pushes = MagicMock(return_value=[push_id])
+                unsteer = self.store.unsteer_agent_message
+                errors = [OSError("locked")] * failures
+                def flaky(*args):
+                    if errors:
+                        raise errors.pop()
+                    return unsteer(*args)
+                with patch.object(self.store, "unsteer_agent_message", side_effect=flaky) as patched:
+                    self.runtime._unsteer_unanswered(session)
+                self.assertEqual(patched.call_count, 2)
+                row = self._row(thread_id, message_id)
+                self.assertEqual(row["delivered_by"], "steered" if noted else None)
+                notes = self._notices(thread_id)
+                self.assertEqual(bool(notes), noted)
+                if noted:
+                    self.assertIn("could not be marked unread again (OSError: locked)", notes[0])
 
     def test_a_turn_runs_the_model_its_attempt_recorded(self):
         harness = MagicMock()

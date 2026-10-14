@@ -95,10 +95,17 @@ class Deliverer:
         if not client.may_call_back(row["url"]):
             self._give_up(row, "the callback URL is outside the client's callback_hosts")
             return 0
+        snapshot = json.loads(row["snapshot"])
+        pieces = ()
+        if snapshot.get("kind") == "team":
+            # Store.set_state keeps a team job's pieces in the snapshot, as they were at that
+            # state change. A legacy row, queued before snapshots held pieces, has none, so it
+            # carries the pieces as they are at delivery, not as they were when it was queued.
+            pieces = snapshot["pieces"] if "pieces" in snapshot else self.store.pieces(snapshot["id"])
         body = json.dumps({
             "event": row["event"],
-            "job": jobs.view(json.loads(row["snapshot"]), gitea_url=self.gitea_url,
-                             public_url=self.cfg.public_url),
+            "job": jobs.view(snapshot, gitea_url=self.gitea_url, public_url=self.cfg.public_url,
+                             pieces=pieces),
             "delivered_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }).encode()
         timestamp = str(int(self.clock()))
