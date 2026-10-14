@@ -58,6 +58,9 @@ CREATE TABLE IF NOT EXISTS threads (
   epic_mode INTEGER NOT NULL DEFAULT 0, standing_team_id TEXT NOT NULL DEFAULT '',
   context_json TEXT NOT NULL DEFAULT '[]', completion_summary TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS team_specs (
+  thread_id TEXT PRIMARY KEY, docs_json TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '', commit_sha TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS attempts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, branch TEXT NOT NULL,
   workspace TEXT NOT NULL, provider TEXT NOT NULL, container TEXT NOT NULL DEFAULT '',
@@ -818,7 +821,8 @@ class Store:
         return self.create_team_job(repo, instruction, team, repos, **options)[0]
 
     def create_team_job(self, repo, instruction, team, repos, *, api_client="", client_ref="", callback_url="",
-                        max_open=None, epic_mode=False, standing_team_id=""):
+                        max_open=None, epic_mode=False, standing_team_id="", spec_uploads_json="",
+                        spec_upload_note=""):
         """(id, True) for a new team job. For an API client: (existing id, False) when
         it already has a job under *client_ref*; JobLimit when it has *max_open* jobs
         that are not done."""
@@ -849,7 +853,22 @@ class Store:
                        (tid, team["lead"], repo, instruction, json.dumps(team), json.dumps(repos),
                         api_client, client_ref, callback_url, int(epic_mode), standing_team_id,
                         json.dumps(context), stamp, stamp, version))
+            if spec_uploads_json:
+                db.execute("INSERT INTO team_specs (thread_id, docs_json, note) VALUES (?, ?, ?)",
+                           (tid, spec_uploads_json, spec_upload_note))
         return tid, True
+
+    def team_specs(self, thread_id):
+        rows = self._rows("SELECT docs_json, note, commit_sha FROM team_specs WHERE thread_id = ?", (thread_id,))
+        return rows[0] if rows else None
+
+    def has_team_specs(self, thread_id):
+        return bool(self._rows("SELECT 1 FROM team_specs WHERE thread_id = ?", (thread_id,)))
+
+    def set_team_specs_commit(self, thread_id, sha):
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE team_specs SET commit_sha = ? WHERE thread_id = ? AND commit_sha = ''",
+                       (sha, thread_id))
 
     def standing_teams(self, api_client=""):
         prefix = self._team_key(api_client, "")

@@ -58,6 +58,35 @@ test("a team job starts from the Team jobs list", async ({ page }) => {
   await expect(page.getByRole("heading", { name: /Add a lobby/ })).toBeVisible();
 });
 
+test("a team job sends specs and shows skipped files before opening", async ({ page }) => {
+  await page.route("**/api/repositories/resolve?*", async (route) => route.fulfill({
+    status: 200, contentType: "application/json",
+    body: JSON.stringify({ matches: ["yalt/agent-integration-lab"], create_target: null }),
+  }));
+  let sent: { spec_uploads?: { name: string; content_b64: string }[] } = {};
+  await page.route("**/api/threads", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    sent = route.request().postDataJSON();
+    await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({
+      thread: { id: "j-upload", kind: "team", repo: "yalt/agent-integration-lab",
+        instruction: "Build from specs", state: "queued" },
+      spec_upload_note: "Skipped 1 non-text file: image.png",
+    }) });
+  });
+  await openTeamJobs(page);
+  await page.getByRole("button", { name: "New team job" }).click();
+  await page.getByLabel("What should the team build?").fill("Build from specs");
+  await page.getByLabel("Find main repository").fill("agent-integration-lab");
+  await page.getByRole("button", { name: "Find", exact: true }).click();
+  await page.getByLabel("Specifications (optional)").setInputFiles({
+    name: "brief.md", mimeType: "text/markdown", buffer: Buffer.from("# Brief\n"),
+  });
+  await page.getByRole("button", { name: "Start" }).click();
+  await expect(page.getByText("Skipped 1 non-text file: image.png")).toBeVisible();
+  expect(sent.spec_uploads).toEqual([{ name: "brief.md", content_b64: Buffer.from("# Brief\n").toString("base64") }]);
+  await expect(page.getByRole("button", { name: "Open team job" })).toBeVisible();
+});
+
 test("team job list shows and clears a builder usage wait", async ({ page }) => {
   let waiting = true;
   await page.route("**/api/threads?kind=team", async (route) => route.fulfill({
