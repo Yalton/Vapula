@@ -380,6 +380,31 @@ class TeamMessageTests(Planned):
         self.assertEqual((self.row(sent)["delivered_attempt"], self.row(sent)["delivered_by"]),
                          (review["id"], "prompt"))
 
+    def test_the_piece_reviewer_sees_messages_its_builder_finished_without_reading(self):
+        self.plan(piece("p1"))
+        builder = self.live("builder", "p1")
+        # Sent while the builder ran; it finished before reading it (no push, no read_inbox).
+        sent = self.store.add_agent_message(self.job, 0, "builder", "p1", "keep the old API", urgent=True)["id"]
+        self.finish("builder", "p1")
+        self.tick()
+        review = self.live("piece-review", "p1")
+        self.assertNotEqual(review["id"], builder["id"])
+        prompt = self.launch.call_args.args[1]
+        self.assertIn("Messages sent to the builder but not answered", prompt)
+        self.assertIn(f'- from the owner (message {sent}, urgent): "keep the old API"', prompt)
+        # Shown, not delivered: a rebuild of the piece still gets it in its own prompt.
+        self.assertEqual(self.row(sent)["delivered_attempt"], None)
+        self.review("p1", "changes", ["keep the old API"])
+        rebuild = self.live("builder", "p1")
+        self.assertIn(f'- from the owner (message {sent}, urgent): "keep the old API"', self.launch.call_args.args[1])
+        self.assertEqual(self.row(sent)["delivered_attempt"], rebuild["id"])
+
+    def test_a_piece_reviewer_prompt_without_unread_builder_messages_has_no_such_section(self):
+        self.plan(piece("p1"))
+        self.finish("builder", "p1")
+        self.tick()
+        self.assertNotIn("sent to the builder but not answered", self.launch.call_args.args[1])
+
 
 class ReviewTests(Planned):
     def built(self, pid="p1"):

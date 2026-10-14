@@ -399,6 +399,14 @@ each record `delivered_attempt`. A later attempt for the same address also gets
 the last five messages already delivered to earlier attempts, marked as
 earlier, so a rebuilt piece keeps the conversation it had.
 
+A builder can finish while a message to it is still unread (it never called
+`read_inbox`, and no push reached it). Nothing is hidden from the piece's
+reviewer: its prompt lists those messages under "Messages sent to the builder
+but not answered" (`Store.unread_messages`), without marking them delivered, so
+a rebuild still gets them in its own prompt. A pushed message that OpenCode
+took but never answered (the turn settled first) is unread again; a push that
+failed or whose outcome is uncertain is noted in the attempt's timeline.
+
 ### Waking the lead
 
 The lead is not a process that waits; it is started at checkpoints. So:

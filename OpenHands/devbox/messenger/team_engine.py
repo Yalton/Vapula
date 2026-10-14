@@ -118,10 +118,18 @@ class TeamRunner:
                 continue
             for message in pending.get((attempt["role"], attempt["piece_id"]), ()):
                 try:
-                    runtime.push_urgent(attempt, message["id"], team_prompts.pushed_message(message))
+                    started = runtime.push_urgent(attempt, message["id"], team_prompts.pushed_message(message))
+                    # A push fails on the runtime's loop, after push_urgent returned; the
+                    # session then refuses pushes for a while, which is the failure signal.
+                    failing = not started and runtime.push_backing_off(attempt)
                 except Exception as exc:  # noqa: BLE001 - preserve inbox state; retry after a pause
                     self._push_backoff[job["id"]] = time.monotonic() + PUSH_BACKOFF_SECONDS
                     self._log_once(job, f"urgent message push: {self.e._clean(exc, 200)}")
+                    return
+                if failing:
+                    self._push_backoff[job["id"]] = time.monotonic() + PUSH_BACKOFF_SECONDS
+                    self._log_once(job, f"urgent message push: attempt {attempt['id']} refused or lost a"
+                                        " recent push; pushes pause, and the messages stay unread")
                     return
 
     def recover(self):
@@ -1199,7 +1207,9 @@ class TeamRunner:
             prompt=lambda: team_prompts.piece_review_prompt(request=job["instruction"], piece=p,
                                                             starting_sha=p["starting_sha"], lead_note="",
                                                             changed=changed, inbox=self.inbox,
-                                                            team_tools=self.team_tools))
+                                                            team_tools=self.team_tools,
+                                                            builder_unread=self.store.unread_messages(
+                                                                job["id"], "builder", p["id"])))
         if attempt_id is None:
             return self._reviewer_failed(job, p, team, settings_doc, f"the reviewer could not start: {problem}",
                                          chosen.model)

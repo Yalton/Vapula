@@ -1618,6 +1618,12 @@ class Store:
         with closing(self._connect()) as db:
             return self._inbox(db, thread_id, "lead", "", None, earlier)
 
+    def unread_messages(self, thread_id, to_role, to_piece):
+        """The unread messages for an address, as inbox() returns them, read by anyone: a piece's
+        reviewer is shown the ones its builder finished without reading. Marks nothing."""
+        with closing(self._connect()) as db:
+            return self._inbox(db, thread_id, to_role, to_piece, None, 0)
+
     def _inbox(self, db, thread_id, to_role, to_piece, attempt_id, earlier):
         rows = db.execute("SELECT * FROM agent_messages WHERE thread_id = ? AND to_role = ? AND to_piece = ?"
                           " AND delivered_attempt IS NULL AND push_attempt IS NULL ORDER BY id LIMIT ?",

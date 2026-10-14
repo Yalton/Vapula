@@ -462,8 +462,10 @@ class HarnessTimingTests(unittest.IsolatedAsyncioTestCase):
         await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
         self.assertTrue((await asyncio.wait_for(running, 2)).success)
 
+    # The grace tests use a zero grace, so they need no timers: the grace runs out at the
+    # harness's first wait on an empty stream, and every event queued before it is read first.
     async def test_accepted_push_opencode_drops_settles_after_grace_as_unanswered(self):
-        self.harness.push_grace_seconds = 0.05
+        self.harness.push_grace_seconds = 0
         self.client.open_gate.set()
         running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), self._emit))
         await asyncio.wait_for(self.client.posted.wait(), 2)
@@ -484,7 +486,7 @@ class HarnessTimingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("abort", self.client.calls)
 
     async def test_activity_after_an_uncovered_idle_lifts_the_grace(self):
-        self.harness.push_grace_seconds = 0.05
+        self.harness.push_grace_seconds = 0
         self.client.open_gate.set()
         running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), self._emit))
         await asyncio.wait_for(self.client.posted.wait(), 2)
@@ -496,13 +498,72 @@ class HarnessTimingTests(unittest.IsolatedAsyncioTestCase):
         await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
         await self.client.queue.put({"type": "session.status", "properties": {
             "sessionID": "ses_1", "status": {"type": "busy"}}})
-        await asyncio.sleep(0.15)
+        for _ in range(20):  # the stream is empty again: a grace still running would end the turn
+            await asyncio.sleep(0)
         self.assertFalse(running.done(), "a busy session lost its pushed answer to the grace")
         await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
             "id": "assistant-2", "role": "assistant", "parentID": "msg_urgent"}}})
         await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
         self.assertTrue((await asyncio.wait_for(running, 2)).success)
         self.assertEqual(self.harness.take_unanswered_pushes(), [])
+
+    async def _uncovered_idle(self, pushed_id="msg_urgent"):
+        """A turn whose original prompt is answered, with an accepted push still unanswered at idle."""
+        self.harness.push_grace_seconds = 0
+        self.client.open_gate.set()
+        self.emitted = []
+
+        async def emit(event):
+            self.emitted.append(event)
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        first_id = self.client.bodies[0]["messageID"]
+        self.assertTrue(await self.harness.push_prompt(HarnessPrompt("m2", "urgent"), user_id=pushed_id))
+        self.assertTrue(self.harness.finish_push(pushed_id, accepted=True))
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-1", "role": "assistant", "parentID": first_id}}})
+        return running
+
+    async def test_an_overflow_during_the_grace_fails_the_turn(self):
+        running = await self._uncovered_idle()
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        # OpenCode overflowed answering the push, and its compaction never came.
+        await self.client.queue.put({"type": "session.error", "properties": {"sessionID": "ses_1", "error": {
+            "name": "ContextOverflowError", "data": {"message": "prompt is too long"}}}})
+        outcome = await asyncio.wait_for(running, 2)
+        self.assertFalse(outcome.success)
+        self.assertIn("prompt is too long", outcome.error)
+        # The timeline shows the error too, as an idle that never compacted would.
+        self.assertIn({"type": "error", "error": outcome.error}, [
+            {k: e.get(k) for k in ("type", "error")} for e in self.emitted])
+        self.assertEqual(self.harness.take_unanswered_pushes(), ["msg_urgent"])
+
+    async def test_the_echo_of_a_pushed_message_does_not_lift_the_grace(self):
+        running = await self._uncovered_idle()
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        # OpenCode stores the queued user message (and its text part) after the idle.
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "msg_urgent", "role": "user"}}})
+        await self.client.queue.put({"type": "message.part.updated", "properties": {"sessionID": "ses_1", "part": {
+            "id": "part_urgent", "messageID": "msg_urgent", "type": "text", "text": "urgent"}}})
+        outcome = await asyncio.wait_for(running, 2)
+        self.assertTrue(outcome.success)
+        self.assertEqual(self.harness.take_unanswered_pushes(), ["msg_urgent"])
+
+    async def test_a_push_resolved_after_its_turn_ended_is_refused(self):
+        self.client.open_gate.set()
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        first_id = self.client.bodies[0]["messageID"]
+        self.assertTrue(await self.harness.push_prompt(HarnessPrompt("m2", "urgent"), user_id="msg_late"))
+        # The stream ends before the push's outcome is recorded: nothing will answer it.
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-1", "role": "assistant", "parentID": first_id}}})
+        await self.client.queue.put(None)
+        outcome = await asyncio.wait_for(running, 2)
+        self.assertFalse(outcome.success)
+        self.assertFalse(self.harness.finish_push("msg_late", accepted=True))
+        self.assertEqual(self.harness.take_unanswered_pushes(), [])  # the caller reports it
 
     async def test_accepted_push_preserves_session_error_before_answer(self):
         self.client.open_gate.set()

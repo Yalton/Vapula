@@ -49,14 +49,20 @@ SNAPSHOT_GROWTH = 0.25
 TOOL_ERROR_CHARS = 4000  # a failed tool call's error text kept on its event
 
 
-def _session_activity(event: dict[str, Any]) -> bool:
+def _session_activity(event: dict[str, Any], own_users: set[str] | list[str] = ()) -> bool:
     """Whether *event* shows OpenCode working (a message or part, or a busy or retrying status),
-    as opposed to an idle, a heartbeat or the connection."""
+    as opposed to an idle, a heartbeat or the connection. OpenCode's echo of a user message
+    this harness posted (*own_users*: its IDs) is not work: storing a queued push says nothing
+    about whether it will be answered."""
     kind = event.get("type")
-    if kind in ("message.updated", "message.part.updated", "message.part.delta"):
-        return True
     props = event.get("properties")
-    status = props.get("status") if isinstance(props, dict) else None
+    props = props if isinstance(props, dict) else {}
+    if kind in ("message.updated", "message.part.updated", "message.part.delta"):
+        info = props.get("info") if isinstance(props.get("info"), dict) else {}
+        part = props.get("part") if isinstance(props.get("part"), dict) else {}
+        message_id = info.get("id") or part.get("messageID") or props.get("messageID")
+        return message_id not in own_users
+    status = props.get("status")
     return kind == "session.status" and isinstance(status, dict) and status.get("type") != "idle"
 
 
@@ -304,7 +310,7 @@ class OpenCodeEventTranslator:
                 # Children whose task never named them still show, untagged.
                 for activity in self.children.flush():
                     output.extend(self._pending_child(activity))
-                output.extend(self._unrecovered_overflow())
+                output.extend(self.unrecovered_overflow())
             return output, done
         return [], False
 
@@ -409,7 +415,7 @@ class OpenCodeEventTranslator:
         stream.last_snapshot_length = len(stream.text)
         return self._part({"id": part_id, "type": "text", "text": stream.text})
 
-    def _unrecovered_overflow(self) -> list[tuple[str, dict[str, Any]]]:
+    def unrecovered_overflow(self) -> list[tuple[str, dict[str, Any]]]:
         """The swallowed overflow as the turn's error when its compaction never came."""
         if self.pending_overflow is None or self.error is not None:
             return []
@@ -563,21 +569,26 @@ class OpenCodeHarness:
                 return False
             raise
 
-    def finish_push(self, user_id: str, *, accepted: bool = False) -> None:
+    def finish_push(self, user_id: str, *, accepted: bool = False) -> bool:
         """Release a push's settlement gate after durable delivery is resolved.
 
         Only an *accepted* push holds the turn open for its answer. One whose
         delivery is uncertain is not an error: its message stays reserved, and
-        unread, until the attempt settles.
+        unread, until the attempt settles. Returns whether a live turn took the
+        result; False means the turn already ended, so an accepted push will
+        not be answered by it (and take_unanswered_pushes does not list it).
         """
         turn = self._turn
         if turn is None or user_id not in turn.pending_pushes:
-            return
-        if accepted:
-            turn.accepted_pushes.add(user_id)
+            return False
         turn.pending_pushes.remove(user_id)
         if not turn.pending_pushes:
             turn.pushes_done.set()
+        if not turn.active:
+            return False
+        if accepted:
+            turn.accepted_pushes.add(user_id)
+        return True
 
     def take_unanswered_pushes(self) -> list[str]:
         """The user IDs of accepted pushes the last turn settled without answering, once."""
@@ -640,13 +651,17 @@ class OpenCodeHarness:
                         # The grace ran out, or the stream went quiet during it.
                         if grace_deadline is None:
                             raise
-                        # A push submitted during the grace is resolved first, and
-                        # counts as unanswered too.
-                        await turn.pushes_done.wait()
-                        accepted = [user for user in turn.submitted_pushes if user in turn.accepted_pushes]
-                        self._unanswered_pushes = translator.unanswered_pushes(accepted)
+                        # The original prompt was answered; the unanswered pushes are
+                        # reported when the turn ends (see finally). An error seen
+                        # during the grace still fails the turn, as at an idle: a
+                        # context overflow whose compaction never came is one.
+                        for source_id, activity in translator.unrecovered_overflow():
+                            await forward_activity(activity, emit, message_id=prompt.message_id,
+                                                   source_event_id=source_id)
+                        if translator.error:
+                            return TurnOutcome(success=False, error=translator.error)
                         return TurnOutcome(success=True)
-                    if _session_activity(event):
+                    if _session_activity(event, turn.submitted_pushes):
                         grace_deadline = None
                     if event.get("type") == "permission.asked":
                         await self._reject_permission(event)
@@ -688,6 +703,10 @@ class OpenCodeHarness:
             raise
         finally:
             turn.active = False
+            # Every way the turn ends reports the accepted pushes it never answered. A push
+            # still in flight now is refused by finish_push and reported by its caller.
+            accepted = [user for user in turn.submitted_pushes if user in turn.accepted_pushes]
+            self._unanswered_pushes = translator.unanswered_pushes(accepted)
             await stream.aclose()
             await turn.stops_done.wait()
             if self._turn is turn:

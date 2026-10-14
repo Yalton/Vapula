@@ -178,7 +178,7 @@ class DelivererTests(unittest.TestCase):
         snapshot = json.loads(row["snapshot"])
         self.assertEqual(job["branches"], jobs.view(snapshot, pieces=snapshot["pieces"])["branches"])
 
-    def test_a_team_callback_queued_before_snapshots_held_pieces_reads_them(self):
+    def test_a_legacy_team_callback_carries_the_pieces_as_they_are_at_delivery(self):
         team = {"lead": "local", "builders": ["local"], "piece_reviewer": "local", "final_reviewer": "local",
                 "max_parallel": 1}
         tid = self.store.create_team("yalt/lab", "job", team, ["yalt/lab"], api_client="ancilla",
@@ -192,9 +192,13 @@ class DelivererTests(unittest.TestCase):
                                   .fetchone()[0])
             snapshot.pop("pieces")
             db.execute("UPDATE callbacks SET snapshot = ? WHERE thread_id = ?", (json.dumps(snapshot), tid))
+        # Changed after the row was queued: a legacy row has no pieces of its own, so it
+        # reports current state, not the state at the time it was queued.
+        self.store.update_piece(tid, "p1", branch="team/p1-rebuilt")
         self.assertEqual(self.deliverer.run_once(), 1)
         job = json.loads(self.receiver.requests[-1][2])["job"]
-        self.assertEqual(job["branches"], [{"name": "p1", "branch": "team/p1", "pr_url": None, "state": "pending"}])
+        self.assertEqual(job["branches"], [{"name": "p1", "branch": "team/p1-rebuilt", "pr_url": None,
+                                            "state": "pending"}])
 
     def test_stalled_sends_job_stalled(self):
         self.finish("stalled")

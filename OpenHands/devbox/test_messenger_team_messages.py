@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).parent))
 from messenger import store as store_module
 from messenger import team_messages as tm
+from messenger.opencode_runtime import OpenCodeRuntime, _Session
 from messenger.team_engine import TeamRunner
 from messenger.config import Config
 from messenger.store import Store
@@ -332,7 +334,8 @@ class UrgentPushTests(unittest.TestCase):
         messages = [_message(1, "lead", "lead urgent"), _message(2, "owner", 'owner "urgent"\nnow'),
                     _message(3, "builder", "peer urgent"), _message(4, "owner", "owner normal", urgent=False),
                     _message(5, "lead", "already reserved", push_attempt=8)]
-        runtime = SimpleNamespace(push_urgent=mock.Mock(return_value=False))
+        runtime = SimpleNamespace(push_urgent=mock.Mock(return_value=False),
+                                  push_backing_off=mock.Mock(return_value=False))
         runner, store = self.runner(messages, [live, other], runtime)
         runner._push_urgent_messages({"id": "t"})
         self.assertEqual(runtime.push_urgent.call_args_list, [
@@ -350,6 +353,58 @@ class UrgentPushTests(unittest.TestCase):
         runtime.push_urgent.assert_not_called()
 
     def test_a_failed_push_backs_off_the_job(self):
+        # The real path: the engine schedules the pushes on a real OpenCodeRuntime, and OpenCode
+        # refuses them on the runtime's loop after push_urgent returned, so the messages are
+        # unread again. The next tick sees the session refusing pushes and pauses the job's.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(Path(tmp.name) / "messenger.db")
+        runtime = OpenCodeRuntime(store, model="m", base_url="http://127.0.0.1:1/v1")
+        self.addCleanup(runtime.close)
+        thread_id = store.create_team("o/r", "task", TEAM, ["o/r"])
+        store.add_pieces(thread_id, [dict(PIECE, id="p1")])
+        attempt_id = store.new_attempt(thread_id, "team/p1", "/w", "local", runtime="opencode",
+                                       piece_id="p1", role="builder")
+        store.update_attempt(attempt_id, container="test-push")
+        first = store.add_agent_message(thread_id, 0, "builder", "p1", "a", urgent=True)["id"]
+        second = store.add_agent_message(thread_id, 0, "builder", "p1", "b", urgent=True)["id"]
+        # No sleeps or timers: time.monotonic, which the loop's clock reads, is patched below.
+        gate = asyncio.Event()
+
+        async def refuse(*_args, **_kwargs):
+            await gate.wait()  # both pushes start before either is refused
+            return False
+        harness = mock.MagicMock()
+        harness.push_prompt = mock.AsyncMock(side_effect=refuse)
+        session = _Session(mock.MagicMock(), harness, thread_id, attempt_id, 0, 0, piece_id="p1", role="builder")
+        session.accepting = True
+
+        async def install():
+            runtime._sessions["test-push"] = session
+        runtime._call(install())
+        engine = SimpleNamespace(store=store, opencode_runtime=runtime, _clean=lambda exc, limit: str(exc)[:limit])
+        runner = TeamRunner(engine)
+        runner._log_once = mock.Mock()
+        job = {"id": thread_id}
+        with mock.patch("messenger.team_engine.time.monotonic", return_value=100.0):
+            runner._push_urgent_messages(job)  # starts both pushes
+
+            async def settled():
+                gate.set()
+                await asyncio.wait(list(session.pushes.values()))
+            runtime._call(settled(), timeout=10)
+            runner._log_once.assert_not_called()  # push_urgent itself did not fail
+            runner._push_urgent_messages(job)
+            runner._log_once.assert_called_once()
+            self.assertIn("pushes pause", runner._log_once.call_args.args[1])
+            with mock.patch.object(store, "agent_messages", wraps=store.agent_messages) as read:
+                runner._push_urgent_messages(job)  # within the backoff: nothing is read
+            read.assert_not_called()
+        self.assertEqual(harness.push_prompt.await_count, 2)
+        unread = [m["id"] for m in store.inbox(thread_id, "builder", "p1", attempt_id)["messages"]]
+        self.assertEqual(unread, [first, second])
+
+    def test_an_exception_from_push_urgent_backs_off_the_job(self):
         live = {"id": 8, "thread_id": "t", "role": "builder", "piece_id": "p1", "runtime": "opencode"}
         runtime = SimpleNamespace(push_urgent=mock.Mock(side_effect=TimeoutError("loop busy")))
         runner, store = self.runner([_message(1, "lead", "a"), _message(2, "lead", "b")], [live], runtime)
