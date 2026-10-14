@@ -119,6 +119,9 @@ function NewTeamJob({ contacts, onCreated, onAuthLost }:
   const [error, setError] = useState<FieldError | null>(null);
   const [sending, setSending] = useState(false);
   const [repoBusy, setRepoBusy] = useState(false);
+  const [specFiles, setSpecFiles] = useState<File[]>([]);
+  const [uploadError, setUploadError] = useState("");
+  const [created, setCreated] = useState<{ thread: Thread; note: string } | null>(null);
   useEffect(() => {
     Promise.all([api.settings(), standingTeams(), teamLimits()]).then(([s, saved, known]) => {
       setSavedTeams(saved);
@@ -129,24 +132,61 @@ function NewTeamJob({ contacts, onCreated, onAuthLost }:
   const limits = useTeamLimits();  // after the settings read above, so it reuses that reply
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (repoBusy) return;
+    if (repoBusy || created) return;
     setError(null);
     setSending(true);
     // A null team (settings still loading) asks the server for the saved default team.
-    createTeamJob(instruction, chosen, team, standingTeamId.trim().toLowerCase()).then(({ thread }) => onCreated(thread))
+    Promise.all(specFiles.map(async (file) => {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let binary = "";
+      for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+      return { name: file.name, content_b64: btoa(binary) };
+    })).then((uploads) => createTeamJob(instruction, chosen, team, standingTeamId.trim().toLowerCase(), uploads))
+      .then(({ thread, spec_upload_note }) => {
+        if (specFiles.length > 0 && spec_upload_note) setCreated({ thread, note: spec_upload_note });
+        else onCreated(thread);
+      })
       .catch((err) => {
         if (isAuthLost(err)) onAuthLost();
-        else setError({ field: err instanceof ApiError ? err.field : "", message: err.message });
+        else {
+          const field = err instanceof ApiError ? err.field : "";
+          if (field === "spec_uploads") setUploadError(err.message);
+          else setError({ field, message: err.message });
+        }
       })
       .finally(() => setSending(false));
   };
+  const selectSpecFiles = (files: FileList | null) => {
+    const selected = Array.from(files ?? []);
+    const zipCount = selected.filter((file) => file.name.toLowerCase().endsWith(".zip")).length;
+    const supported = selected.every((file) => /\.(zip|md|markdown|txt)$/i.test(file.name));
+    if (!supported) { setUploadError("Choose .zip, .md, .markdown, or .txt files."); setSpecFiles([]); return; }
+    if ((zipCount > 0 && (zipCount !== 1 || selected.length !== 1))) {
+      setUploadError("Choose one ZIP file, or one or more Markdown/text files."); setSpecFiles([]); return;
+    }
+    setUploadError("");
+    setSpecFiles(selected);
+  };
   const teamError = error?.field.startsWith("team.") ?? false;
   const placed = error && (["instruction", "repos"].includes(error.field) || teamError);
+  if (created) return <div className="space-y-4" role="status">
+    <p className="text-sm text-emerald-200">Team job created.</p>
+    {created.note && <p className="rounded-xl border border-amber-300/20 bg-amber-400/10 p-3 text-sm text-amber-100" role="alert">{created.note}</p>}
+    <button type="button" onClick={() => onCreated(created.thread)} className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-violet-400 font-semibold text-slate-950 hover:bg-violet-300">Open team job<ArrowRight size={17} aria-hidden="true" /></button>
+  </div>;
   return <form onSubmit={submit} className="space-y-5">
     <div><label htmlFor="team-instruction" className="mb-2 block text-sm font-medium text-slate-200">What should the team build?</label>
       <textarea id="team-instruction" placeholder="Describe the outcome you want…" value={instruction}
         onChange={(e) => setInstruction(e.target.value)} rows={5} maxLength={limits.instruction_length} className={`${input} resize-y py-3 leading-6`} />
       <FieldMessage error={error} field="instruction" name="instruction" /></div>
+    <div><label htmlFor="team-spec-uploads" className="mb-1 block text-sm font-medium text-slate-200">Specifications (optional)</label>
+      <input id="team-spec-uploads" type="file" multiple accept=".zip,.md,.markdown,.txt" onChange={(e) => selectSpecFiles(e.target.files)}
+        className="block w-full text-sm text-slate-300 file:mr-3 file:rounded-lg file:border-0 file:bg-white/10 file:px-3 file:py-2 file:text-slate-100" />
+      <p className="mt-1 text-xs text-slate-400">Attach one ZIP archive or one or more Markdown/text files.</p>
+      {specFiles.length > 0 && <p className="mt-1 text-xs text-slate-300">Selected: {specFiles.map((file) => file.name).join(", ")}</p>}
+      {uploadError && <p className="mt-1 text-sm text-rose-300" role="alert">{uploadError}</p>}
+      <FieldMessage error={error} field="spec_uploads" name="spec_uploads" />
+    </div>
     <div><label htmlFor="standing-team-id" className="mb-1 block text-sm font-medium text-slate-200">Standing team workspace</label>
       <input id="standing-team-id" list="saved-standing-teams" value={standingTeamId}
         onChange={(e) => {

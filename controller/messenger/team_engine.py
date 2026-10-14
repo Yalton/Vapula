@@ -18,7 +18,7 @@ from pathlib import Path
 from fleet import isolation, launch, project, recovery, settings as fleet_settings, usage
 from fleet.opencode_config import team_mcp_url
 from messenger import engine as base
-from messenger import lead, pieces, plan, review, team as team_rules, team_messages, team_prompts
+from messenger import lead, pieces, plan, review, spec_uploads, team as team_rules, team_messages, team_prompts
 from messenger.store import FINAL, Store, agent_address, hash_team_token, now
 
 SAY_TYPE = "fleet.say"
@@ -570,6 +570,30 @@ class TeamRunner:
             raise ValueError("verify_repos map to the same checkout path")
         return [(repo, self._repo_settings(repo)["integration_branch"]) for repo in declared]
 
+    def _spec_read_repos(self, job, p, extra):
+        """Make the main repo's specs visible without adding it to verification gates."""
+        if (self.store.has_team_specs(job["id"]) and p["repo"] != job["repo"]
+                and job["repo"] not in {repo for repo, _ in extra}):
+            return [*extra, (job["repo"], self._repo_settings(job["repo"])["integration_branch"])]
+        return extra
+
+    def _spec_request(self, job, *, lead_role=False):
+        if not self.store.has_team_specs(job["id"]):
+            return job["instruction"]
+        root = f"docs/specs/{job['id']}/"
+        direction = ("Read every Markdown/text spec before planning epics and pieces."
+                     if lead_role else "Read the specs relevant to this piece before working on it.")
+        return (f"{job['instruction']}\n\nSpecs are in the main repository at {root}. {direction} "
+                "For another repository's piece, the main repository is available under .fleet-repos/.")
+
+    def _spec_hint(self, job, repo):
+        if not self.store.has_team_specs(job["id"]):
+            return ""
+        root = f"docs/specs/{job['id']}/"
+        if repo != job["repo"]:
+            root = f"{repo_dir(job['repo'])}/{root}"
+        return f"\n\nRead the Markdown/text specs relevant to this work at {root}.\n"
+
     def _budget(self, settings, provider, limit="worker_budget"):
         """A frontier worker's broker budget: the fleet's own, lowered to the team *limit* when one is set."""
         cap = self.e.cfg.limit(limit)
@@ -802,6 +826,12 @@ class TeamRunner:
         settings = repo_settings[main]
         for repo in repos:
             self.e.git.ensure_branch(repo, repo_settings[repo]["integration_branch"])
+        specs = self.store.team_specs(job["id"])
+        if specs and not specs["commit_sha"]:
+            sha = spec_uploads.publish(job, json.loads(specs["docs_json"]), git=self.e.git,
+                                       token=self.e.token, workspace_root=self.e.workspace_root,
+                                       integration_branch=settings["integration_branch"])
+            self.store.set_team_specs_commit(job["id"], sha)
         readable = [r for r in json.loads(job["readable_repos_json"] or "[]") if r not in repos]
         rows = self.store.pieces(job["id"])
         reviews = self.store.reviews(job["id"])
@@ -828,7 +858,7 @@ class TeamRunner:
         checkpoints = [] if resuming else self.store.take_checkpoints(job["id"])
         try:
             state = lead.lead_state(
-                request=job["instruction"], messages=messages, repos=repos, builders=builders,
+                request=self._spec_request(job, lead_role=True), messages=messages, repos=repos, builders=builders,
                 pieces=[dict(p, review_notes=notes.get(p["id"], [])) for p in rows],
                 final_reviews=[{"kind": r["kind"], "epic_id": r["piece_id"],
                                 "verdict": r["verdict"], "gaps": r["notes"]} for r in reviews
@@ -1146,12 +1176,13 @@ class TeamRunner:
         attempt_id, problem = self._start(
             job, role="builder", piece_id=p["id"], agent=p["builder"], provider=provider,
             workdir=self.e.workspace_root / f"{job['id']}-{p['id']}-build{n}", clone=clone, source=source,
-            branch=branch, settings=settings, extra_repos=verify_repos,
+            branch=branch, settings=settings, extra_repos=self._spec_read_repos(job, p, verify_repos),
             prompt=lambda: team_prompts.builder_prompt(
                 request=job["instruction"], piece=p, merged=merged, verify_command=settings["verify_command"],
                 notes=notes, previous_failure=failure, inbox=self.inbox, team_tools=self.team_tools)
                    + ("\n\nRequired verification repositories are available under .fleet-repos/: "
-                      + ", ".join(repo_dir(repo) for repo, _ in verify_repos) if verify_repos else ""))
+                      + ", ".join(repo_dir(repo) for repo, _ in verify_repos) if verify_repos else "")
+                  + self._spec_hint(job, p["repo"]))
         if attempt_id is None:
             if "no worker runs on a model without an agent" in problem:
                 reason = f"piece {p['id']} cannot start: {problem}; change the team or retry"
@@ -1345,12 +1376,14 @@ class TeamRunner:
             resolved=chosen, workdir=self.e.workspace_root / f"{job['id']}-{p['id']}-review{n}",
             clone=p["checkout"], source=p["commit_sha"], branch=p["branch"],
             settings=self._budget(settings, provider), read_only=True, writable=(review.PIECE_FILE,),
+            extra_repos=self._spec_read_repos(job, p, []),
             prompt=lambda: team_prompts.piece_review_prompt(request=job["instruction"], piece=p,
                                                             starting_sha=p["starting_sha"], lead_note="",
                                                             changed=changed, inbox=self.inbox,
                                                             team_tools=self.team_tools,
                                                             builder_unread=self.store.unread_messages(
-                                                                job["id"], "builder", p["id"])))
+                                                                job["id"], "builder", p["id"]))
+                          + self._spec_hint(job, p["repo"]))
         if attempt_id is None:
             return self._reviewer_failed(job, p, team, settings_doc, f"the reviewer could not start: {problem}",
                                          chosen.model)
@@ -1736,7 +1769,7 @@ class TeamRunner:
                          f"Done when: {epic['acceptance']}") if epic else job["instruction"],
                 messages=owner_messages, pieces=merged, bases=ordered, epic=epic, inbox=self.inbox,
                 changed={r: recovery.changed_files(clones[r], ordered[r], "HEAD") for r in repos},
-                team_tools=self.team_tools))
+                team_tools=self.team_tools) + self._spec_hint(job, repos[0]))
         if attempt_id is None:
             if resuming:
                 self._needs_you(job, f"local fallback final review could not start: {problem}")

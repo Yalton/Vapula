@@ -169,8 +169,9 @@ export function teamLimits(): Promise<TeamLimits> {
 }
 
 // A null team asks the server for the saved default team.
-export const createTeamJob = (instruction: string, repos: string[], team: Team | null, standingTeamId = "main") =>
-  call<{ thread: Thread }>("/api/threads", { method: "POST", body: JSON.stringify({ kind: "team", instruction, repos, team, epic_mode: true, standing_team_id: standingTeamId }) });
+export type SpecUpload = { name: string; content_b64: string };
+export const createTeamJob = (instruction: string, repos: string[], team: Team | null, standingTeamId = "main", specUploads: SpecUpload[] = []) =>
+  call<{ thread: Thread; spec_upload_note?: string }>("/api/threads", { method: "POST", body: JSON.stringify({ kind: "team", instruction, repos, team, epic_mode: true, standing_team_id: standingTeamId, ...(specUploads.length ? { spec_uploads: specUploads } : {}) }) });
 export const resolveRepository = (name: string) =>
   call<{ matches: string[]; create_target: string | null }>(`/api/repositories/resolve?q=${encodeURIComponent(name)}`);
 export const createRepository = (name: string) =>

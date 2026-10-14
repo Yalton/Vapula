@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
 from fleet import view_registry
-from messenger import avatars, capacity, config, jobs, mcp, models, team, team_messages, tickets
+from messenger import avatars, capacity, config, jobs, mcp, models, spec_uploads, team, team_messages, tickets
 from messenger.gitea import GiteaError
 from messenger.store import TEAM_FINISHED, JobLimit, Store
 
@@ -92,9 +92,11 @@ AVATAR_UPLOAD = re.compile(r"/api/agents/[a-z][a-z0-9-]{0,31}/avatar")
 
 
 def request_limit(method, path):
-    """The body cap for one request: the avatar upload's is larger; every other route keeps MAX_BODY."""
+    """Route-specific caps; all other routes keep MAX_BODY."""
     if method == "POST" and AVATAR_UPLOAD.fullmatch(urlsplit(path).path):
         return avatars.MAX_BODY
+    if method == "POST" and urlsplit(path).path == "/api/threads":
+        return spec_uploads.MAX_REQUEST
     return MAX_BODY
 
 
@@ -404,10 +406,16 @@ class App:
             raise BadInput("kind", "Only team jobs are created here; chats start from an agent.")
         instruction, repos, chosen = self._team_input(payload)
         epic_mode, standing_team_id = self._orchestration_input(payload)
+        try:
+            documents, note = spec_uploads.parse(payload.get("spec_uploads"))
+        except spec_uploads.InvalidSpecs as exc:
+            raise BadInput("spec_uploads", str(exc)) from None
         job = self.store.create_team(repos[0], instruction, chosen, repos, epic_mode=epic_mode,
-                                     standing_team_id=standing_team_id)
+                                     standing_team_id=standing_team_id,
+                                     spec_uploads_json=spec_uploads.stored(documents) if documents else "",
+                                     spec_upload_note=note)
         self.wake.set()
-        return self._json(201, {"thread": public_thread(self.store.thread(job))})
+        return self._json(201, {"thread": public_thread(self.store.thread(job)), "spec_upload_note": note})
 
     def _change_team(self, thread_id, payload=None, query=None):
         with self.engine.lock:
