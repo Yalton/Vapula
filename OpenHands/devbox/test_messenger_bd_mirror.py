@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from messenger.bd_mirror import BeadsMirror
+from real_bd import native_bd
 
 FAKE = """#!/usr/bin/env python3
 import json, os, sys
@@ -41,21 +42,6 @@ if "list" in sys.argv:
 if "create" in sys.argv:
     print(json.dumps({"id": f"msg-{n}"}))
 """
-
-
-def native_bd():
-    """The bd binary itself, skipping npm's node launcher when bd on PATH is one.
-
-    The npm package puts bin/bd.js (run by node) on PATH and the native bd beside it. Under memory pressure
-    this host's earlyoom (--prefer '^(...|node|...)$') kills node processes first, so a bd call made through
-    the launcher can die by SIGTERM after its create has already landed and printed (vap-ydku). Calling the
-    native binary also saves a node process per bd call."""
-    found = shutil.which("bd")
-    if not found:
-        return None
-    launcher = Path(found).resolve()
-    native = launcher.with_name("bd")
-    return str(native) if launcher.suffix == ".js" and os.access(native, os.X_OK) else found
 
 
 REAL_BD = native_bd()
