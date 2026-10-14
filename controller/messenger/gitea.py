@@ -146,10 +146,21 @@ class Client:
             if ((pull.get("head") or {}).get("ref") == head
                     and (pull.get("base") or {}).get("ref") == default):
                 old = pull.get("body") or ""
-                kept = ""
-                if PROPOSALS_START in old and PROPOSALS_END in old:
-                    kept = old[old.index(PROPOSALS_START):old.index(PROPOSALS_END) + len(PROPOSALS_END)]
-                updated = body.rstrip() + ("\n\n" + kept if kept else "")
+                start = body.split("\n", 1)[0]
+                end = body.rsplit("\n", 1)[-1]
+                if start.startswith("<!-- fleet-job:") and end.startswith("<!-- fleet-job:"):
+                    left = old.find(start)
+                    right = old.find(end, left + len(start)) if left >= 0 else -1
+                    if right >= 0:
+                        updated = old[:left] + body + old[right + len(end):]
+                    else:
+                        updated = old.rstrip() + ("\n\n" if old.strip() else "") + body
+                else:
+                    # Other callers still replace their own body, retaining scanner proposals.
+                    kept = ""
+                    if PROPOSALS_START in old and PROPOSALS_END in old:
+                        kept = old[old.index(PROPOSALS_START):old.index(PROPOSALS_END) + len(PROPOSALS_END)]
+                    updated = body.rstrip() + ("\n\n" + kept if kept else "")
                 if updated != old:
                     self.request(f"/repos/{repo}/pulls/{pull['number']}", "PATCH", {"body": updated})
                 return {**pull, "body": updated}

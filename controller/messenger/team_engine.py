@@ -8,6 +8,7 @@ effect before the next, so a restart resumes rather than repeats (Task 12).
 from __future__ import annotations
 
 import json
+import html
 import secrets
 import sys
 import time
@@ -34,7 +35,7 @@ TURN_EVENTS = ("token", "text", "tool_call")
 EARLIER_LOOKBACK = 10_000  # earlier messages read for a prompt: all of them, to count those not shown
 EXHAUSTED = "budget exhausted"  # the credential broker's refusal once a worker's budget is spent
 PUSH_BACKOFF_SECONDS = 30  # after a failed urgent push, a job's next pushes wait this long
-REVIEW_PULL_RETRY_SECONDS = 60  # after Gitea fails a finished job's review pull request, the next try waits
+REVIEW_PULL_BACKOFF = (60, 300, 1800)
 # A repository without CI workflows gets this commit status from the controller's own verify (vap-1gq0).
 FLEET_VERIFY_CONTEXT = "fleet/verify"
 FLEET_VERIFY_NOTICE = "fleet: own check"  # the piece timeline's notice that the fleet posted it
@@ -53,6 +54,13 @@ def review_pull_title(job, default):
 def review_pull_text(opened):
     """The completion message's pointer to the review pull requests."""
     return "\n\nReview and merge: " + ", ".join(f"{repo} #{number} {url}".rstrip() for repo, number, url in opened)
+
+
+def review_body_quote(value):
+    """Keep model text inert in a shared Gitea PR body and scanner proposal parser."""
+    value = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    value = html.escape(base.neutralize(value), quote=False).replace("\n", "&#10;")
+    return f"> <pre><code>{value}</code></pre>"
 
 
 def repo_dir(repo):
@@ -93,6 +101,7 @@ class TeamRunner:
         self._repeating = {}  # job id -> the error last logged for a job that retries it every tick
         self._push_backoff = {}  # job id -> time.monotonic() before which no urgent push is tried
         self._review_pull_retry = {}  # job id -> clock time before which its review pull request is not retried
+        self._review_pull_failures = {}  # job id -> consecutive failed tries, capped at the final backoff
         self._integration_ci = {}  # (job id, repo) -> (integration branch has a CI workflow, checked at)
         self._status_retry = {}  # (job id, piece id, head) -> clock time before which no post is retried
         self._status_refusals = {}  # (job id, piece id, head) -> fleet/verify posts Gitea refused
@@ -117,9 +126,10 @@ class TeamRunner:
                 self._repeating.pop(job["id"], None)
         for job in self.store.team_threads_in({"merged"}):
             if job["review_pull"] == "pending" and self.e.clock() >= self._review_pull_retry.get(job["id"], 0):
-                opened = self._open_review_pulls(job)  # the first try failed when the job finished
-                if opened:
-                    self._say(job, review_pull_text(opened).strip(), 0)
+                try:
+                    self._open_review_pulls(job)
+                except Exception as exc:  # noqa: BLE001 - another job can still advance this tick
+                    self._review_pull_failed(job, exc)
         for job in self.store.open_team():
             self._push_urgent_messages(job)
             self.step(job)
@@ -129,12 +139,12 @@ class TeamRunner:
 
         Every repository of the job whose integration branch is not its default branch and is ahead
         of it gets one; the fleet never merges it. Returns [(repo, number, url)] for those opened or
-        reused; on a Gitea error the job stays 'pending' and the tick retries after REVIEW_PULL_RETRY_SECONDS.
+        reused; on a Gitea error the job stays 'pending' and the tick retries with backoff.
         """
         repos = Store.repos(job) or [job["repo"]]
-        opened = []
-        try:
-            for repo in repos:
+        opened, errors = [], []
+        for repo in repos:
+            try:
                 pull = self.e.git.review_pull(
                     repo, head=self._repo_settings(repo)["integration_branch"],
                     title=lambda default, repo=repo: review_pull_title(job, default),
@@ -142,38 +152,61 @@ class TeamRunner:
                 if pull:
                     url = pull.get("html_url") or ""
                     self.store.record_review_pull(job["id"], repo, pull["number"], url, primary=repo == repos[0])
-                    opened.append((repo, pull["number"], url))
-        except Exception as exc:  # noqa: BLE001 - the job is done; the review pull request is retried
-            self._review_pull_retry[job["id"]] = self.e.clock() + REVIEW_PULL_RETRY_SECONDS
-            self._log_once(job, f"review pull request: {self.e._clean(exc, 300)}")
+                    link = (repo, pull["number"], url)
+                    self._review_event(job, f"review-pr:{repo}:{pull['number']}",
+                                       review_pull_text([link]).strip())
+                    opened.append(link)
+            except Exception as exc:  # noqa: BLE001 - try every repository, retry the failed ones
+                errors.append(f"{repo}: {self.e._clean(exc, 200)}")
+        if errors:
+            self._review_pull_failed(job, "; ".join(errors))
             return opened
         self._review_pull_retry.pop(job["id"], None)
+        self._review_pull_failures.pop(job["id"], None)
         self.store.set_review_pull(job["id"], "done")
         return opened
+
+    def _review_pull_failed(self, job, error):
+        count = self._review_pull_failures.get(job["id"], 0)
+        self._review_pull_retry[job["id"]] = self.e.clock() + REVIEW_PULL_BACKOFF[min(count, 2)]
+        self._review_pull_failures[job["id"]] = count + 1
+        detail = self.e._clean(error, 300)
+        self._log_once(job, f"review pull request: {detail}")
+        try:
+            self._review_event(job, "review-pr:pending",
+                               f"Review pull request pending; I'll retry after a Gitea error: {detail}")
+        except Exception as notice_exc:  # noqa: BLE001 - reporting must not stop other jobs
+            self._log_once(job, f"review pull request notice: {self.e._clean(notice_exc, 200)}")
+
+    def _review_event(self, job, event_id, text):
+        self.store.add_events(job["id"], [{"id": event_id, "timestamp": now(),
+                                           "type": SAY_TYPE, "text": text}], role="lead")
 
     def _review_pull_body(self, job, repo):
         """The job in one page: its request, epics and pieces with their pull requests, and the summary."""
         rows = [p for p in self.store.pieces(job["id"]) if p["repo"] == repo]
         lines = [f"Fleet Messenger team job {job['id']} finished. Review the integration branch and merge "
                  f"it when satisfied; the fleet never merges this pull request.", "",
-                 f"**Request:** {base.neutralize((job['instruction'] or '').strip()[:1000])}"]
+                 "**Request:**", review_body_quote((job['instruction'] or '').strip()[:1000])]
 
         def piece_line(p):
             link = f" ([#{p['pr_number']}]({p['pr_url']}))" if p["pr_url"] and p["pr_number"] else ""
-            return f"- {base.neutralize(p['title'])}{link}: {p['state']}"
+            return f"- Piece {p['id']}{link}: {p['state']}\n{review_body_quote(p['title'])}"
 
         epics = self.store.epics(job["id"])
         grouped = {e["epic_id"]: [p for p in rows if p["epic_id"] == e["epic_id"]] for e in epics}
         loose = [p for p in rows if p["epic_id"] not in grouped]
         for e in epics:
             if grouped[e["epic_id"]]:
-                lines += ["", f"### {base.neutralize(e['title'])}", *map(piece_line, grouped[e["epic_id"]])]
+                lines += ["", f"### Epic {e['epic_id']}", review_body_quote(e['title']),
+                          *map(piece_line, grouped[e["epic_id"]])]
         if loose:
             lines += ["", "### Pieces" if epics else "**Pieces**", *map(piece_line, loose)]
         summary = (job["completion_summary"] or "").strip()
         if summary:
-            lines += ["", "**Summary**", "", base.neutralize(summary)]
-        return "\n".join(lines)
+            lines += ["", "**Summary**", "", review_body_quote(summary)]
+        marker = f"<!-- fleet-job:{job['id']}"
+        return f"{marker}:start -->\n" + "\n".join(lines) + f"\n{marker}:end -->"
 
     def _push_urgent_messages(self, job):
         """Push lead/owner urgent inbox items to live OpenCode workers only.
@@ -992,8 +1025,14 @@ class TeamRunner:
                 except ValueError as exc:
                     self.store.add_checkpoint(job["id"], f"recheck final approval: {exc}")
                     return
-                opened = self._open_review_pulls(self.store.thread(job["id"]))
-                self._say(job, action["done"] + (review_pull_text(opened) if opened else ""), attempt["id"])
+                try:
+                    self._open_review_pulls(self.store.thread(job["id"]))
+                except Exception as exc:  # noqa: BLE001 - review PR can be retried after completion
+                    self._review_pull_failed(self.store.thread(job["id"]), exc)
+                try:
+                    self._say(job, action["done"], attempt["id"])
+                except Exception as exc:  # noqa: BLE001 - completion still winds down; event is best effort
+                    self._log_once(job, f"completion message: {self.e._clean(exc, 300)}")
                 self.store.record_team_outcome(job["id"], action["done"])
                 self._wind_down(job, "the team job is done")
                 return
