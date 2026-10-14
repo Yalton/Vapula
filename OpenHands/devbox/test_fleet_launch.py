@@ -218,6 +218,8 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(launch.launched_model("codex"), launch.CODEX_MODEL)
         self.assertEqual(launch.launched_model("local", ResolvedEngine("opencode", "local", "m", "http://h/v1")),
                          "m")
+        with self.assertRaisesRegex(RuntimeError, "must be resolved to a provider"):
+            launch.launched_model("frontier")
 
 
 if __name__ == "__main__":

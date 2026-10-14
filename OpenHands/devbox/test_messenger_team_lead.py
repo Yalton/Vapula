@@ -14,6 +14,14 @@ from team_fixture import SETTINGS, TEAM, TeamCase, piece
 
 
 class StartTests(TeamCase):
+    def test_lead_without_engine_does_not_launch_default_model(self):
+        with patch.object(self.cfg, "engine_for", return_value=None):
+            self.tick()
+        self.assertIsNone(self.live("lead"))
+        self.assertEqual(self.store.attempts(self.job), [])
+        self.assertIn("agent frontier has no engine", self.thread()["reason"])
+        self.launch.assert_not_called()
+
     def test_lead_state_bounds_historical_merged_pieces(self):
         self.store.add_pieces(self.job, [piece(f"p{i}") for i in range(200)] + [piece("pending")])
         for i in range(200):

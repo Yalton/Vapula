@@ -79,7 +79,7 @@ class LiveConfig:
 
         The thread's own agent when it can run that provider; else the active
         auto agent (claude or codex); else the first active agent pinned to
-        the provider; else None (the runtime defaults).
+        the provider; else None.
         """
         settings = self.settings()
         own = settings.agent(contact_id) if contact_id else None
@@ -89,7 +89,7 @@ class LiveConfig:
                 return provider in fleet_settings.AUTO_PROVIDERS or (provider == "local" and bool(agent.engine.fallback_model))
             return agent.engine.provider == provider
 
-        candidates = [own] if own is not None else []
+        candidates = [own] if own is not None and not own.archived else []
         candidates += [a for a in settings.active() if a.engine.runtime == "auto"]
         candidates += [a for a in settings.active() if a.engine.provider == provider]
         for agent in candidates:

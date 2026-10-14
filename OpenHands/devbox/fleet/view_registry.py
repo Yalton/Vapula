@@ -89,7 +89,8 @@ def redact_prompt(text: object, secrets=()) -> str:
 
 def record(worker, *, tier: str, broker_token: str, repo: str, issue, title: str,
            bead: str, attempt: str, source_bead: str = "", prompt: str = "",
-           prompt_at: str | None = None, gitea_token: str = "") -> None:
+           prompt_at: str | None = None, gitea_token: str = "",
+           agent_id: str = "", model: str = "") -> None:
     """Record a launched worker; *prompt* is what it was started on, sent at *prompt_at*.
 
     *gitea_token* is only redacted from the prompt; it is never recorded.
@@ -100,6 +101,7 @@ def record(worker, *, tier: str, broker_token: str, repo: str, issue, title: str
             "container": worker.container, "endpoint": worker.endpoint, "key": worker.key,
             "conversation": worker.conversation, "runtime": worker.runtime,
             "tier": tier, "broker_token": broker_token,
+            "agent_id": agent_id, "model": model,
             "repo": repo, "issue": issue, "title": title, "bead": bead, "source_bead": source_bead, "attempt": attempt,
             "started_at": now(), "stopped_at": None, "broker_usage": None,
             **({"prompt": shown, "prompt_at": prompt_at or now()} if shown else {}),

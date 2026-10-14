@@ -72,6 +72,24 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(thread["state"], "running")
         self.assertEqual((attempt["container"], attempt["conversation"], attempt["starting_sha"]),
                          ("fleet-direct-0123456789abcdef", "conv", "sha0"))
+        self.assertEqual((attempt["agent"], attempt["model"]), ("local", "ornith-1.5-q4"))
+
+    def test_live_settings_without_an_active_agent_refuse_direct_launch(self):
+        class Settings:
+            def agent(self, agent_id):
+                return None
+
+        class LiveConfig(Config):
+            def settings(self):
+                return Settings()
+
+        self.eng.cfg = LiveConfig(CFG.contacts, CFG.repos, CFG.password_scrypt, CFG.max_direct_workers)
+        tid = self.store.create_direct("local", "o/r", "add a flag")
+        _, start = self.launch(tid)
+        start.assert_not_called()
+        self.assertEqual(self.store.thread(tid)["state"], "queued")
+        self.assertIn("no active agent local", self.store.thread(tid)["reason"])
+        self.assertIsNone(self.store.current_attempt(tid))
 
     def test_non_beaded_quota_handoff_uses_a_new_workspace(self):
         self.eng.cfg = Config((Contact("auto", "Nova", "frontier", None, ("direct",),
