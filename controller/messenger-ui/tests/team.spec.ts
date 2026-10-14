@@ -58,6 +58,24 @@ test("a team job starts from the Team jobs list", async ({ page }) => {
   await expect(page.getByRole("heading", { name: /Add a lobby/ })).toBeVisible();
 });
 
+test("team job list shows and clears a builder usage wait", async ({ page }) => {
+  let waiting = true;
+  await page.route("**/api/threads?kind=team", async (route) => route.fulfill({
+    status: 200, contentType: "application/json", body: JSON.stringify({ threads: [{
+      id: "j-gated", kind: "team", repo: "o/r", instruction: "Build the gated job",
+      state: "running", reason: waiting ? "waiting for builders: claude weekly usage 85% (gate 70%)" : "",
+      updated_at: new Date().toISOString(), pieces_total: 1, pieces_merged: 0,
+    }] }),
+  }));
+  await openTeamJobs(page);
+  const job = page.getByRole("button", { name: /Build the gated job/ });
+  await expect(job).toContainText("waiting for builders: claude weekly usage 85% (gate 70%)");
+  waiting = false;
+  await page.reload();
+  await page.getByRole("button", { name: "Team jobs" }).click();
+  await expect(page.getByRole("button", { name: /Build the gated job/ })).not.toContainText("waiting for builders");
+});
+
 test("the owner can stop a team job", async ({ page }) => {
   await openTeamJobs(page);
   expect(await page.evaluate(async () => (await fetch("/api/threads", {
