@@ -242,6 +242,22 @@ test("seeded ticket thread is read-only", async ({ page }) => {
   await expect(page.getByLabel("Message", { exact: true })).toHaveCount(0);
 });
 
+test("a finished ticket thread can be deleted, a running one cannot", async ({ page }) => {
+  await signIn(page);
+  await page.getByRole("button", { name: /#8 Live usage ticket/ }).click();
+  await expect(page.getByTestId("state")).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Delete/ })).toHaveCount(0);
+  await page.getByRole("button", { name: /#11 Deletable finished ticket/ }).click();
+  let message = "";
+  page.once("dialog", (dialog) => { message = dialog.message(); dialog.accept(); });
+  await page.getByRole("button", { name: "Delete ticket thread" }).click();
+  await expect(page.getByRole("button", { name: /#11 Deletable finished ticket/ })).toHaveCount(0);
+  expect(message).toContain("Gitea issue");
+  await page.reload();
+  await expect(page.getByRole("button", { name: /#7 Seeded ticket/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /#11 Deletable finished ticket/ })).toHaveCount(0);
+});
+
 test("seeded bead plan shows planner, active checklist, historical series dividers, and list progress", async ({ page }) => {
   await signIn(page);
   const row = page.getByRole("button", { name: /Beaded progress task/ });

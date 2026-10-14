@@ -347,6 +347,17 @@ class TeamRunner:
         finally:
             self._parked = False
 
+    def forget(self, job_id):
+        """Drop what this runner remembers about a deleted job (Engine.delete)."""
+        for memo in (self._mirror_failed_until, self._repeating, self._push_backoff, self._review_pull_retry,
+                     self._review_pull_failures, self._integration_ci, self._status_retry,
+                     self._status_refusals, self._merge_refusals):
+            for key in [k for k in memo if k == job_id or (isinstance(k, tuple) and k and k[0] == job_id)]:
+                del memo[key]
+        attempt_ids = {a["id"] for a in self.store.attempts(job_id)}
+        for attempt_id in attempt_ids & set(self._review_progress):
+            del self._review_progress[attempt_id]
+
     def _log_once(self, job, text):
         if self._repeating.get(job["id"]) != text:
             self._repeating[job["id"]] = text

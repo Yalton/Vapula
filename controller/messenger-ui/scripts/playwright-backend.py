@@ -319,6 +319,10 @@ store.set_state(mixed, "needs-you", "seeded: mixed dense dependencies")
 store.upsert_ticket("t-seeded", contact_tier="local", repo="yalt/agent-integration-lab",
                     title="Seeded ticket", issue=7, container="fleet-worker-seeded",
                     started_at="2026-10-01T09:00:00Z", stopped_at="2026-10-01T09:30:00Z")
+# Deleted by its own spec, so it must not be one another spec opens.
+store.upsert_ticket("t-deletable", contact_tier="local", repo="yalt/agent-integration-lab",
+                    title="Deletable finished ticket", issue=11, container="fleet-worker-deletable",
+                    started_at="2026-10-01T08:00:00Z", stopped_at="2026-10-01T08:30:00Z")
 
 # Controller alerts, one naming the seeded ticket so the UI can link it.
 os.environ["FLEET_VIEW_REGISTRY"] = str(root / "view" / "registry.json")

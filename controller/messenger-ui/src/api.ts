@@ -25,6 +25,8 @@ export type Thread = {
   stage?: string;
   /** The command checking the work, while publishing has yet to commit it; "" otherwise or when unknown. */
   verify_command?: string;
+  /** Thread detail only: finished, with nothing still running, so the owner may delete it. */
+  deletable?: boolean;
   /** The repository's Gitea page; null when the server knows no Gitea URL or there is no repository yet. */
   repo_url?: string | null;
   /** Team jobs only: the job's own team, its repositories, pieces and reviews, and the lead's progress. */

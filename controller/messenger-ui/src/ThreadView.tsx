@@ -454,7 +454,12 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   };
 
   const deleteChat = () => {
-    if (!window.confirm("Delete this chat and its local workspace? Git branches and pull requests will remain.")) return;
+    const question = thread?.kind === "team"
+      ? "Delete this team job, its history and local workspaces? Repositories, branches and pull requests will remain."
+      : thread?.kind === "ticket"
+        ? "Delete this ticket thread from the messenger? The Gitea issue, branches and pull requests will remain."
+        : "Delete this chat and its local workspace? Git branches and pull requests will remain.";
+    if (!window.confirm(question)) return;
     setChatAction("delete");
     setChatActionError("");
     api.deleteThread(threadId).then(onDeleted)
@@ -532,7 +537,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
           aria-label={thread.state === "stopping" ? "Retry Stop job" : "Stop job"}
           title="Stop all team workers and close unfinished pull requests; merged work stays merged"
           className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300/20 px-3 py-2 text-xs text-rose-200 hover:bg-rose-300/10 disabled:opacity-50"><Square size={13} />{thread.state === "stopping" ? "Retry Stop" : "Stop job"}</button>}
-        {thread.kind === "direct" && ["merged", "stalled", "failed", "stopped"].includes(thread.state) && <button onClick={deleteChat} disabled={chatAction !== null} aria-label="Delete chat" className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300/20 px-3 py-2 text-xs text-rose-200 hover:bg-rose-300/10 disabled:opacity-50"><Trash2 size={14} />Delete</button>}
+        {thread.deletable && <button onClick={deleteChat} disabled={chatAction !== null}
+          aria-label={thread.kind === "team" ? "Delete job" : thread.kind === "ticket" ? "Delete ticket thread" : "Delete chat"} className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300/20 px-3 py-2 text-xs text-rose-200 hover:bg-rose-300/10 disabled:opacity-50"><Trash2 size={14} />Delete</button>}
       </header>
       {thread.live_usage && LIVE_STATES.includes(thread.state) && <LiveUsageBar usage={thread.live_usage} />}
       {loadError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{loadError}</div>}

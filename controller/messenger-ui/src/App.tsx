@@ -95,7 +95,7 @@ export function App() {
     {thread ? <div className={focusedTeam ? "min-w-0" : "min-w-0 max-sm:col-start-2"}>
       <ThreadView key={thread.id} threadId={thread.id} contact={pane === "team" ? null : contact} contacts={contacts}
         onBack={() => { setThread(null); if (thread.kind === "team") setPane("team"); }}
-        onDeleted={() => { setThread(null); setListVersion((version) => version + 1); }}
+        onDeleted={() => { setThread(null); if (thread.kind === "team") setPane("team"); setListVersion((version) => version + 1); }}
         onAuthLost={() => setAuthed(false)} />
     </div> : <main className="flex min-w-0 items-center justify-center bg-(--surface-main) max-sm:hidden">
       <div className="max-w-md px-8 text-center">
