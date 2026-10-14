@@ -913,7 +913,14 @@ request into the integration branch, then waits for CI. A green PR is merged
 by the Messenger (or by the scanner, which may get there first). A PR whose
 merge conflicts is closed and the piece rebuilt on the new integration branch,
 once; a second conflict sticks it. Nothing reaches the default branch from a
-team job; merging integration into it is yours.
+team job; merging integration into it is yours. When the job finishes, the
+Messenger opens a pull request from each repository's integration branch into
+its default branch, if the integration branch is ahead, listing the job's
+epics, pieces and their pull requests with the completion summary. An open one
+(the scanner's, or an earlier job's) is reused and its description replaced.
+The finished job's message links them, the job's header the job repository's
+one; the fleet never merges them.
+If Gitea fails, the Messenger retries every minute until it opens.
 
 ### Reading a stuck piece
 

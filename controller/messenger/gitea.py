@@ -14,6 +14,8 @@ from fleet import merge, project
 # Where Gitea Actions looks for workflow files: its own directory and GitHub's.
 WORKFLOW_DIRS = (".gitea/workflows", ".github/workflows")
 STATUS_DESCRIPTION_LIMIT = 140
+# The scanner's memory-proposal block in a review pull request body (fleet/bead_work.py).
+PROPOSALS_START, PROPOSALS_END = "<!-- fleet-memory-proposals:start -->", "<!-- fleet-memory-proposals:end -->"
 WORKFLOW_LISTINGS = 20  # directory listings has_workflows makes before it assumes CI
 
 
@@ -122,6 +124,37 @@ class Client:
         default = self.request(f"/repos/{repo}")["default_branch"]
         self.request(f"/repos/{repo}/branches", "POST",
                      {"new_branch_name": branch, "old_branch_name": default})
+
+    def review_pull(self, repo, *, head, title, body):
+        """Open, or reuse and update, the *head* -> default-branch pull request a person reviews.
+
+        *title* is called with the default branch's name.
+
+        None when *head* is the default branch or has no commits ahead of it. An open pull request
+        with the same head and base is reused whoever opened it (agent-fleet-scan.py's
+        open_review_pull opens the same one), its body replaced but its memory proposals kept.
+        Never merged here.
+        """
+        default = self.request(f"/repos/{repo}")["default_branch"]
+        if head == default:
+            return None
+        comparison = self.request(f"/repos/{repo}/compare/{default}...{head}") or {}
+        if not comparison.get("total_commits"):
+            return None
+        title = title(default)  # the caller names the default branch only Gitea knows
+        for pull in self.request(f"/repos/{repo}/pulls?state=open&limit=50") or []:
+            if ((pull.get("head") or {}).get("ref") == head
+                    and (pull.get("base") or {}).get("ref") == default):
+                old = pull.get("body") or ""
+                kept = ""
+                if PROPOSALS_START in old and PROPOSALS_END in old:
+                    kept = old[old.index(PROPOSALS_START):old.index(PROPOSALS_END) + len(PROPOSALS_END)]
+                updated = body.rstrip() + ("\n\n" + kept if kept else "")
+                if updated != old:
+                    self.request(f"/repos/{repo}/pulls/{pull['number']}", "PATCH", {"body": updated})
+                return {**pull, "body": updated}
+        return self.request(f"/repos/{repo}/pulls", "POST",
+                            {"title": title, "body": body, "head": head, "base": default})
 
     def open_pull(self, repo, *, head, base, title, body):
         for pull in self.request(f"/repos/{repo}/pulls?state=open&limit=50") or []:
