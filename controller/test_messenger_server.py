@@ -279,6 +279,13 @@ class ServerTests(unittest.TestCase):
         self.store.set_state(team, "merged")
         self.assertTrue(self.json("GET", f"/api/threads/{team}")[1]["deletable"])
 
+    def test_a_delete_that_loses_a_race_to_another_delete_is_not_found(self):
+        # Queued duplicate deletes find the thread already gone inside the engine.
+        tid = self.store.create_direct("local", "o/r", "x")
+        self.engine.delete.side_effect = KeyError(tid)
+        status, body = self.json("DELETE", f"/api/threads/{tid}")
+        self.assertEqual((status, body["error"]), (404, "no such thread"))
+
     def test_stop_and_delete_unknown_threads_are_not_found(self):
         self.assertEqual(self.json("POST", "/api/threads/nope/stop")[0], 404)
         self.assertEqual(self.json("DELETE", "/api/threads/nope")[0], 404)

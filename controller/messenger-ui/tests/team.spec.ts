@@ -158,6 +158,35 @@ test("a finished team job can be deleted, an open one cannot", async ({ page }) 
   expect(message).toContain("pull requests will remain");
 });
 
+test("a slow team delete shows progress, and one already done elsewhere counts as deleted", async ({ page }) => {
+  await openTeamJobs(page);
+  expect(await page.evaluate(async () => {
+    const created = await (await fetch("/api/threads", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind: "team", instruction: "Slow delete job", repos: ["o/r"] }),
+    })).json();
+    return (await fetch(`/api/threads/${created.thread.id}/stop`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).status;
+  })).toBe(200);
+  await page.reload();
+  await page.getByRole("button", { name: "Team jobs" }).click();
+  await page.getByRole("button", { name: /Slow delete job/ }).click();
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  // Another tab's delete won: this one finds the job gone.
+  await page.route(/\/api\/threads\/[^/]+$/, async (route) => {
+    if (route.request().method() !== "DELETE") return route.fallback();
+    await held;
+    await route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "no such thread" }) });
+  });
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Delete job" }).click();
+  await expect(page.getByRole("button", { name: "Delete job" })).toHaveText("Deleting…");
+  await expect(page.getByRole("button", { name: "Delete job" })).toBeDisabled();
+  release();
+  await expect(page.getByRole("heading", { name: "Team jobs" })).toBeVisible();
+  await expect(page.getByText("no such thread")).toHaveCount(0);
+});
+
 test("epic map distinguishes a stale approval from whole-job review gaps", async ({ page }) => {
   await openTeamJobs(page);
   await page.getByRole("button", { name: /Seeded epic review/ }).click();

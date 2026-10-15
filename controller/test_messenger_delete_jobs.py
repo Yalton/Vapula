@@ -146,6 +146,35 @@ class TeamDeleteTests(TeamCase):
                 self.eng.delete(self.job)
         self.assertTrue(trusted.exists())
 
+    def test_team_delete_checks_containers_in_one_docker_call(self):
+        # A long job has a hundred attempts; one inspect each held the engine lock ~10s.
+        for n in range(30):
+            aid = self.store.new_attempt(self.job, f"team/p{n}", str(self.root / "ws" / f"{self.job}-p{n}-build1"),
+                                         "local", piece_id=f"p{n}", role="builder", agent="local")
+            self.store.update_attempt(aid, container=f"fleet-team-{n}", runtime="opencode-worker",
+                                      finished_at="2026-10-14T00:00:00+00:00", status="FINISHED")
+        self.store.set_state(self.job, "stopped")
+        with patch("messenger.engine.isolation.container_states", return_value={}) as states, \
+                patch("messenger.engine.isolation.container_state") as one:
+            self.eng.delete(self.job)
+        self.assertEqual(states.call_count, 1)
+        one.assert_not_called()
+        self.assertIsNone(self.store.thread(self.job))
+
+    def test_a_running_container_found_by_the_listing_is_still_stopped(self):
+        aid = self.store.new_attempt(self.job, "team/p1", str(self.root / "ws" / f"{self.job}-p1-build1"),
+                                     "local", piece_id="p1", role="builder", agent="local")
+        self.store.update_attempt(aid, container="fleet-team-live", runtime="opencode-worker",
+                                  finished_at="2026-10-14T00:00:00+00:00", status="FINISHED")
+        self.store.set_state(self.job, "stopped")
+        with patch("messenger.engine.isolation.container_states",
+                   return_value={"fleet-team-live": "running"}), \
+                patch("messenger.engine.isolation.stop_worker") as stop, \
+                patch("messenger.engine.launch.stop_and_revoke",
+                      side_effect=lambda name, stop, require_revoke: stop(name)):
+            self.eng.delete(self.job)
+        stop.assert_called_once_with("fleet-team-live")
+
     def test_every_final_state_is_deletable(self):
         for state in ("merged", "failed", "stopped"):
             with self.subTest(state=state):

@@ -294,6 +294,24 @@ def new_direct_name() -> str:
     return _name("direct")
 
 
+def container_states(containers) -> dict[str, str]:
+    """container_state for many containers in one Docker call: name -> state, "" if gone.
+
+    Like container_state, a Docker failure raises RuntimeError rather than
+    reporting every container missing.
+    """
+    result = subprocess.run([DOCKER, "ps", "-a", "--format", "{{.Names}}\t{{.State}}"],
+                            text=True, capture_output=True, check=False, timeout=20)
+    if result.returncode != 0:
+        raise RuntimeError(f"could not list containers: {result.stderr.strip()[:200]}")
+    known = {}
+    for line in result.stdout.splitlines():
+        name, _, state = line.partition("\t")
+        if name.strip():
+            known[name.strip()] = state.strip().lower()
+    return {name: known.get(name, "") for name in containers}
+
+
 def running_containers(prefix: str) -> set[str]:
     """Names of running containers starting with *prefix*, or none if Docker fails.
 

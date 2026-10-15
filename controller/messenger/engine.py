@@ -719,15 +719,22 @@ class Engine:
         if attempt["runtime"] == "claude-code":
             self._drop_claude_state(attempt)
 
-    def _quiesce_attempt(self, attempt):
-        """Prove a worker stopped and its grant was revoked before finishing it."""
+    def _quiesce_attempt(self, attempt, states=None):
+        """Prove a worker stopped and its grant was revoked before finishing it.
+
+        *states* (isolation.container_states) answers for many attempts from one Docker call."""
         if attempt["cleanup_done"]:
             return
         name = attempt["container"]
         if name:
             # A failed launch can be marked finished while its container survives.
             # Inspect each such name directly; running_containers hides Docker errors.
-            state = isolation.container_state(name) if attempt["finished_at"] else "running"
+            if not attempt["finished_at"]:
+                state = "running"
+            elif states is not None:
+                state = states.get(name, "")
+            else:
+                state = isolation.container_state(name)
             if attempt["runtime"] == "opencode":
                 if state:
                     self._stop_attempt(attempt)
@@ -1696,8 +1703,14 @@ class Engine:
             checkouts.update(str(path) for path in paths)
             if any(self.verifications.busy(path) for path in sorted(checkouts)):
                 raise ValueError("its verification is still running; delete it when that finishes")
-            for attempt in self.store.attempts(thread_id):
-                self._quiesce_attempt(attempt)
+            attempts = self.store.attempts(thread_id)
+            # One Docker listing, not an inspect per attempt: a long team job has a hundred
+            # attempts, and inspecting each held the engine lock for about ten seconds.
+            unproven = [a["container"] for a in attempts
+                        if a["container"] and a["finished_at"] and not a["cleanup_done"]]
+            states = isolation.container_states(unproven) if unproven else None
+            for attempt in attempts:
+                self._quiesce_attempt(attempt, states)
             for attempt in self.store.attempts(thread_id):
                 workdir = Path(attempt["workspace"])
                 if workdir.parent.resolve() != root:

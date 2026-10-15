@@ -143,6 +143,17 @@ class IsolationTests(unittest.TestCase):
             isolation.container_state("fleet-direct-1")
 
     @patch("fleet.isolation.subprocess.run")
+    def test_container_states_lists_every_container_in_one_call(self, run):
+        run.return_value.returncode, run.return_value.stdout = 0, "fleet-direct-1\texited\nother\trunning\n"
+        self.assertEqual(isolation.container_states(["fleet-direct-1", "fleet-direct-2"]),
+                         {"fleet-direct-1": "exited", "fleet-direct-2": ""})
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0][1:3], ["ps", "-a"])
+        run.return_value.returncode, run.return_value.stderr = 1, "Cannot connect to the Docker daemon"
+        with self.assertRaises(RuntimeError):
+            isolation.container_states(["fleet-direct-1"])
+
+    @patch("fleet.isolation.subprocess.run")
     def test_stop_worker_removes_anonymous_volumes_with_the_container(self, run):
         run.side_effect = [subprocess.CompletedProcess([], 0, "", ""),
                            subprocess.CompletedProcess([], 1, "", "Error: No such object: c")]
