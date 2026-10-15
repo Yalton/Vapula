@@ -329,11 +329,46 @@ def gitea(path, token, method="GET", payload=None):
     return _request(f"{GITEA}/api/v1{path}", token, method, payload)
 
 
-def ingest_discoveries(workspace, repo, token, source=None):
+DISCOVERY_MARKER = "<!-- fleet-discovery:"
+MAINTENANCE_DISCOVERY_RULE = (
+    f"Do not write {DISCOVERIES_FILE} for maintenance work: report your finding "
+    "only in the outcome file, and the controller records it on this issue.")
+
+
+def discovery_refusal(bead):
+    """Why this bead's worker may not file discoveries, or None if it may.
+
+    Discoveries become dispatched `agent` issues. Two sources turned that into
+    an unbounded chain (vap-unyb): a maintenance worker restating its verdict
+    as a discovery, and a discovery-born issue whose worker, with nothing to
+    change, filed its own conclusion as yet another discovery. Maintenance
+    reports through its outcome file instead, and discoveries are one level
+    deep: an issue that was itself a discovery files none.
+    """
+    metadata = bead.get("metadata") or {}
+    body = bead.get("description") or ""
+    if metadata.get("maintenance_issue") == "yes" or maintenance.is_maintenance_issue(body):
+        return "maintenance work reports through its outcome file"
+    if DISCOVERY_MARKER in body:
+        return "this issue was itself filed as a discovery"
+    return None
+
+
+def ingest_discoveries(workspace, repo, token, source=None, refuse=None):
     """File a worker's credential-free JSON file as labeled Gitea issues, or,
     for a run of a repo bead (*source* is (database, bead id)), as child beads
-    of that bead on the beads server."""
+    of that bead on the beads server.
+
+    With *refuse* (a reason), the file is discarded unread: it must neither
+    reach Gitea nor be left in the candidate where it could be committed.
+    """
     path = Path(workspace) / DISCOVERIES_FILE
+    if refuse:
+        if path.is_symlink() or path.exists():
+            # unlink removes a symlink itself, never the file it points at.
+            path.unlink()
+            print(f"  {repo}: discarded worker discoveries ({refuse})")
+        return []
     if path.is_symlink():
         # The worker owns this path; following it would let the controller
         # read an arbitrary host file into a Gitea issue.
@@ -390,7 +425,7 @@ def ingest_discoveries(workspace, repo, token, source=None):
         ids = [labels.get(LABEL), labels.get(f"tier:{tier}")]
         if not all(ids):
             raise RuntimeError(f"{repo} is missing discovery labels")
-        marker = "<!-- fleet-discovery:" + hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest() + " -->"
+        marker = DISCOVERY_MARKER + hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest() + " -->"
         if any(marker in (issue.get("body") or "") for issue in existing):
             continue
         issue = gitea(f"/repos/{repo}/issues", token, "POST", {"title": row["title"], "body": row["body"] + "\n\n" + marker, "labels": ids})
@@ -3714,7 +3749,10 @@ def _finalize_terminal_candidate(bead, token):
     stop_and_revoke(bead, worker)
     isolation.reclaim_candidate(workspace)
     try:
-        discovered = ingest_discoveries(workspace, metadata["repo"], token, source=bead_source(metadata))
+        # Repo-bead runs file child beads, never dispatched Gitea issues.
+        refusal = None if bead_source(metadata) else discovery_refusal(bead)
+        discovered = ingest_discoveries(workspace, metadata["repo"], token,
+                                        source=bead_source(metadata), refuse=refusal)
         if discovered:
             print(f" {work_name(metadata)}: filed {len(discovered)} discovered "
                   f"{'bead' if bead_source(metadata) else 'issue'}(s)")
@@ -4300,7 +4338,7 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
             f"{maintenance.OUTCOME_FILE} in the workdir as JSON with exactly "
             "{\"status\": \"not_applicable\" or \"unresolved\", "
             "\"evidence\": \"at least 20 characters of concrete source-backed reasoning\"}. "
-            "Never call an uncertain finding fixed.\n"
+            "Never call an uncertain finding fixed. " + MAINTENANCE_DISCOVERY_RULE + "\n"
             "For an application security patch, add a focused regression check "
             "that fails against the starting source and passes after your change. "
             f"Write {maintenance.REGRESSION_FILE} with JSON keys `command`, `test_paths`, "

@@ -246,6 +246,52 @@ class DiscoveryIntakeTests(unittest.TestCase):
         self.assertIn("child bead", scan.BEAD_WORKER_PROMPT)
         self.assertNotIn("remote issue", scan.BEAD_WORKER_PROMPT)
 
+    # vap-unyb: a maintenance worker filed its "not applicable" verdict as a
+    # discovery (#13 -> #17), and each discovery-born issue's worker filed
+    # another (#17 -> #18, #19), an unbounded chain of dispatched duplicates.
+
+    def test_a_refused_discovery_file_is_discarded_without_touching_gitea(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / scan.DISCOVERIES_FILE
+            path.write_text(json.dumps([{"title": "GO-1 not applicable", "body": "restated"}]))
+            with patch.object(scan, "gitea") as gitea, patch("builtins.print"):
+                self.assertEqual(scan.ingest_discoveries(
+                    tmp, "acme/game", "token", refuse="maintenance work"), [])
+            gitea.assert_not_called()
+            self.assertFalse(path.exists())
+
+    def test_a_refused_symlinked_discovery_file_is_removed_not_followed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "secret"
+            target.write_text("host data")
+            (Path(tmp) / scan.DISCOVERIES_FILE).symlink_to(target)
+            with patch.object(scan, "gitea") as gitea, patch("builtins.print"):
+                self.assertEqual(scan.ingest_discoveries(tmp, "acme/game", "token", refuse="x"), [])
+            gitea.assert_not_called()
+            self.assertFalse((Path(tmp) / scan.DISCOVERIES_FILE).is_symlink())
+            self.assertEqual(target.read_text(), "host data")
+
+    def test_maintenance_work_may_not_file_discoveries(self):
+        by_metadata = {"metadata": {"repo": "o/r", "maintenance_issue": "yes"}, "description": "x"}
+        by_marker = {"metadata": {"repo": "o/r"}, "description": "Assess GO-1\n<!-- maintenance:ab -->"}
+        upkeep = {"metadata": {"repo": "o/r"}, "description": "<!-- maintenance-upkeep:ab -->"}
+        for bead in (by_metadata, by_marker, upkeep):
+            self.assertIn("maintenance", scan.discovery_refusal(bead))
+
+    def test_a_discovery_born_issue_may_not_file_further_discoveries(self):
+        bead = {"metadata": {"repo": "o/r"},
+                "description": "Found while testing\n\n<!-- fleet-discovery:" + "a" * 64 + " -->"}
+        self.assertIn("discovery", scan.discovery_refusal(bead))
+
+    def test_an_ordinary_ticket_may_still_file_discoveries(self):
+        self.assertIsNone(scan.discovery_refusal(
+            {"metadata": {"repo": "o/r"}, "description": "Add a settings page"}))
+        self.assertIsNone(scan.discovery_refusal({"metadata": {"repo": "o/r"}}))
+
+    def test_maintenance_prompt_forbids_discoveries(self):
+        self.assertIn(scan.DISCOVERIES_FILE, scan.MAINTENANCE_DISCOVERY_RULE)
+        self.assertIn("Do not write", scan.MAINTENANCE_DISCOVERY_RULE)
+
 
 class FailingBotPrsTests(unittest.TestCase):
     def test_only_bot_prs_with_branch_only_failure_are_eligible(self):
@@ -2948,6 +2994,9 @@ class UnchangedWorkerRetryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, scan.maintenance.OUTCOME_FILE).write_text(json.dumps({
                 "status": "unresolved", "evidence": "No compatible fixed module exists yet."}))
+            # vap-unyb: the verdict restated as a discovery must not become an issue.
+            Path(directory, scan.DISCOVERIES_FILE).write_text(json.dumps(
+                [{"title": "GO-1 not applicable", "body": "restates the outcome"}]))
             bead = self._bead(candidate_workspace=directory, candidate_branch="fix/issue-12",
                               starting_sha="base", maintenance_issue="yes",
                               **worker_metadata(conversation="worker-12"))
@@ -2966,7 +3015,7 @@ class UnchangedWorkerRetryTests(unittest.TestCase):
             with patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
                  patch.object(scan.isolation, "stop_worker"), \
                  patch.object(scan.recovery, "import_candidate", return_value=None), \
-                 patch.object(scan, "ingest_discoveries", return_value=[]), \
+                 patch("builtins.print"), \
                  patch.object(scan, "gitea", side_effect=gitea), \
                  patch.object(scan.beads, "set_metadata") as metadata, \
                  patch.object(scan.beads, "close") as close, \
@@ -2978,6 +3027,7 @@ class UnchangedWorkerRetryTests(unittest.TestCase):
                                 for c in metadata.call_args_list))
             self.assertIn("No compatible fixed module", comments[0]["body"])
             self.assertFalse(Path(directory, scan.maintenance.OUTCOME_FILE).exists())
+            self.assertFalse(Path(directory, scan.DISCOVERIES_FILE).exists())
 
     def test_normal_retry_uses_current_conversation_not_historical_repair(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -4951,7 +5001,7 @@ class BeadWorkerTests(unittest.TestCase):
                 patch.object(scan, "queue_retained_repair"), \
                 patch("builtins.print") as printed:
             scan.finalize_terminal_candidate(bead, "token")
-        ingest.assert_called_once_with("/projects/c", "o/r", "token", source=("vap", "vap-1"))
+        ingest.assert_called_once_with("/projects/c", "o/r", "token", source=("vap", "vap-1"), refuse=None)
         self.assertIn("o/r vap-1: filed 1 discovered bead(s)", str(printed.call_args_list))
 
     def test_lost_claim_fences_candidate_before_worker_import(self):
