@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -51,16 +52,19 @@ class MaintenanceControllerTests(unittest.TestCase):
             return {"default_branch": "main"}
         with patch.object(scanner, "gitea", side_effect=gitea), \
                 patch.object(scanner.beads, "index_by_external_ref", return_value={"gitea-mine/watchtower#2": bead}), \
+                patch.object(scanner.beads, "set_metadata") as mark, \
                 patch.object(scanner.recovery, "is_ancestor", return_value=False):
             scanner.reconcile_maintenance_default("mine/watchtower", "token")
             self.assertFalse(any(method == "PATCH" for _, method, _ in calls))
         calls.clear()
         with patch.object(scanner, "gitea", side_effect=gitea), \
                 patch.object(scanner.beads, "index_by_external_ref", return_value={"gitea-mine/watchtower#2": bead}), \
+                patch.object(scanner.beads, "set_metadata") as mark, \
                 patch.object(scanner.recovery, "is_ancestor", return_value=True):
             scanner.reconcile_maintenance_default("mine/watchtower", "token")
             self.assertEqual([payload for _, method, payload in calls if method == "PATCH"],
                              [{"state": "closed"}])
+            mark.assert_called_once_with("b1", maintenance_default_closed="7")
 
     def test_reconcile_skips_gitea_for_a_repo_without_closed_maintenance_beads(self):
         # Runs for every known repo on every scan pass; with nothing to close it
@@ -74,6 +78,57 @@ class MaintenanceControllerTests(unittest.TestCase):
                     "gitea-mine/watchtower#3": plain}):
             scanner.reconcile_maintenance_default("mine/watchtower", "token")
         gitea.assert_not_called()
+
+    def test_default_reconciliation_marks_closed_findings_without_git_and_then_skips(self):
+        metadata = {"repo": "mine/watchtower", "issue": 2, "maintenance_issue": "yes",
+                    "completion_pr": 7, "candidate_commit": "a" * 40}
+        bead = {"id": "b1", "status": "closed", "metadata": metadata}
+        pull = {"number": 7, "body": "Refs #2", "head": {"sha": "a" * 40},
+                "merge_commit_sha": "b" * 40, "merged": True}
+        def gitea(path, token, method="GET", payload=None):
+            if path.endswith("/pulls?state=closed&limit=50&page=1"):
+                return [pull]
+            if path.endswith("/issues/2"):
+                return {"state": "closed"}
+            return {"default_branch": "main"}
+        with patch.object(scanner, "gitea", side_effect=gitea), \
+                patch.object(scanner.beads, "index_by_external_ref", return_value={"gitea-mine/watchtower#2": bead}), \
+                patch.object(scanner.beads, "set_metadata") as mark, \
+                patch.object(scanner.recovery, "is_ancestor", side_effect=AssertionError("no git")):
+            scanner.reconcile_maintenance_default("mine/watchtower", "token")
+        mark.assert_called_once_with("b1", maintenance_default_closed="7")
+        done = {**bead, "metadata": {**metadata, "maintenance_default_closed": "7"}}
+        with patch.object(scanner, "gitea", side_effect=AssertionError("no Gitea call")), \
+                patch.object(scanner.beads, "index_by_external_ref", return_value={"gitea-mine/watchtower#2": done}):
+            scanner.reconcile_maintenance_default("mine/watchtower", "token")
+        # Reopened and fixed again by PR 8: the old marker no longer applies.
+        redone = {**bead, "metadata": {**metadata, "completion_pr": 8,
+                                       "maintenance_default_closed": "7"}}
+        pulled = []
+        def gitea_again(path, token, method="GET", payload=None):
+            pulled.append(path)
+            return [] if "/pulls?" in path else {"default_branch": "main"}
+        with patch.object(scanner, "gitea", side_effect=gitea_again), \
+                patch.object(scanner.beads, "index_by_external_ref", return_value={"gitea-mine/watchtower#2": redone}):
+            scanner.reconcile_maintenance_default("mine/watchtower", "token")
+        self.assertTrue(any("/pulls?state=closed" in path for path in pulled))
+
+
+    def test_default_reconciliation_failure_does_not_stop_other_repositories(self):
+        seen = []
+        def reconcile_default(repo, token):
+            seen.append(repo)
+            raise RuntimeError("gitea down")
+        with patch.object(scanner, "known_repos", return_value={"mine/a", "mine/b"}), \
+                patch.object(scanner, "project_settings", return_value={"integration_branch": "integration"}), \
+                patch.object(scanner, "reconcile_merged_pulls"), \
+                patch.object(scanner, "reconcile_maintenance_default", side_effect=reconcile_default), \
+                patch.object(scanner.view_registry, "record_alert") as alert, \
+                patch("builtins.print"):
+            scanner.reconcile_known_merges(["mine/a", "mine/b"], "bot", "token")
+        self.assertEqual(seen, ["mine/a", "mine/b"])
+        self.assertEqual(alert.call_count, 2)
+
 
     def test_maintenance_pr_references_issue_without_autoclose(self):
         body = scanner.pull_request_payload({"issue": 2, "maintenance_issue": "yes",
@@ -165,6 +220,151 @@ class MaintenanceControllerTests(unittest.TestCase):
                 self.assertFalse(scanner.reverify_refreshed_maintenance_head(
                     "mine/watchtower", pull, bead, "token"))
                 save.assert_not_called()
+
+
+def _bead(bead_id, repo, status="open", *, maintenance=True, labels=None, priority=2,
+          created="2026-10-14T21:00:00Z", metadata=None):
+    body = "<!-- maintenance:abc -->" if maintenance else "plain ticket"
+    return {"id": bead_id, "status": status, "description": body, "priority": priority,
+            "created_at": created, "labels": list(labels or ["tier:local"]),
+            "metadata": {"repo": repo, "issue": 1, **(metadata or {})}}
+
+
+class MaintenanceConcurrencyTests(unittest.TestCase):
+    """One maintenance worker per repository; the next starts after it finishes."""
+
+    W = scanner.MAINTENANCE_WAIT_LABEL
+
+    def gate(self, rows):
+        added, removed = [], []
+        with patch.object(scanner.beads, "list_all", return_value=rows), \
+                patch.object(scanner.beads, "add_label",
+                             side_effect=lambda b, l: added.append((b, l))), \
+                patch.object(scanner.beads, "remove_label",
+                             side_effect=lambda b, l: removed.append((b, l))):
+            busy = scanner.gate_maintenance_concurrency()
+        return busy, sorted(added), sorted(removed)
+
+    def test_running_maintenance_worker_holds_every_queued_one_in_its_repo(self):
+        busy, added, removed = self.gate([
+            _bead("run", "mine/a", "in_progress"), _bead("q1", "mine/a"), _bead("q2", "mine/a")])
+        self.assertEqual(busy, {"mine/a"})
+        self.assertEqual(added, [("q1", self.W), ("q2", self.W)])
+        self.assertEqual(removed, [])
+
+    def test_finished_worker_releases_its_repository(self):
+        busy, added, removed = self.gate([
+            _bead("done", "mine/a", "closed"),
+            _bead("n1", "mine/a", labels=["tier:local", self.W]),
+            _bead("n2", "mine/a", labels=["tier:local", self.W])])
+        self.assertEqual(busy, set())
+        self.assertEqual(removed, [("n1", self.W), ("n2", self.W)])
+        self.assertEqual(added, [])
+
+    def test_repositories_are_independent_and_plain_tickets_untouched(self):
+        busy, added, removed = self.gate([
+            _bead("run", "mine/a", "in_progress"), _bead("qa", "mine/a"), _bead("qb", "mine/b"),
+            _bead("plain", "mine/a", maintenance=False),
+            _bead("plain-run", "mine/c", "in_progress", maintenance=False)])
+        self.assertEqual(busy, {"mine/a"})
+        self.assertEqual(added, [("qa", self.W)])
+        self.assertEqual(removed, [])
+
+    def test_maintenance_flag_from_launch_metadata_counts_as_running(self):
+        busy, added, _ = self.gate([
+            _bead("run", "mine/a", "in_progress", maintenance=False,
+                  metadata={"maintenance_issue": "yes"}), _bead("q", "mine/a")])
+        self.assertEqual(busy, {"mine/a"})
+        self.assertEqual(added, [("q", self.W)])
+
+    def test_stuck_maintenance_bead_does_not_block_the_chain(self):
+        for stuck in (_bead("s", "mine/a", "in_progress", labels=["tier:local", scanner.STUCK_LABEL]),
+                      _bead("s", "mine/a", "in_progress", metadata={"phase": scanner.PHASE_STUCK})):
+            busy, added, removed = self.gate([stuck, _bead("q", "mine/a", labels=["tier:local", self.W])])
+            self.assertEqual(busy, set())
+            self.assertEqual(removed, [("q", self.W)])
+            self.assertEqual(added, [])
+
+    # -- dispatch with a fake bd queue that honours labels and claim order --
+
+    def run_dispatch(self, rows, *, gate_error=None, max_spawn=5):
+        queue = {row["id"]: row for row in rows}
+        spawned, reopened = [], []
+
+        def ready_claim(*, actor, exclude_labels):
+            for row in sorted(queue.values(), key=lambda r: (r["priority"], r["created_at"])):
+                if row["status"] == "open" and not set(row["labels"]) & set(exclude_labels):
+                    row["status"] = "in_progress"
+                    return dict(row, labels=list(row["labels"]))
+            return None
+
+        def add_label(bead_id, label):
+            if label not in queue[bead_id]["labels"]:
+                queue[bead_id]["labels"].append(label)
+
+        def remove_label(bead_id, label):
+            queue[bead_id]["labels"] = [l for l in queue[bead_id]["labels"] if l != label]
+
+        def reopen(bead_id):
+            reopened.append(bead_id)
+            queue[bead_id]["status"] = "open"
+
+        def spawn(repo, issue, *args, **kwargs):
+            spawned.append(issue["id"])
+            return SimpleNamespace(conversation="c-" + issue["id"]), "/w", "sha"
+
+        gate = patch.object(scanner, "gate_maintenance_concurrency",
+                            side_effect=gate_error) if gate_error else \
+            patch.object(scanner.beads, "list_all", side_effect=lambda: list(queue.values()))
+        with gate, patch.object(scanner, "provider_usage", return_value={}), \
+                patch.object(scanner, "tiers_without_agent", return_value=[]), \
+                patch.object(scanner.usage, "unavailable_tiers", return_value=[]), \
+                patch.object(scanner, "refuse_unmergeable_work"), \
+                patch.object(scanner.beads, "ready", return_value=[]), \
+                patch.object(scanner.beads, "ready_claim", side_effect=ready_claim), \
+                patch.object(scanner.beads, "add_label", side_effect=add_label), \
+                patch.object(scanner.beads, "remove_label", side_effect=remove_label), \
+                patch.object(scanner.beads, "reopen", side_effect=reopen), \
+                patch.object(scanner.beads, "set_metadata"), \
+                patch.object(scanner, "set_phase"), \
+                patch.object(scanner, "work_task", side_effect=lambda b, t, bot=None: {
+                    "id": b["id"], "title": "t", "body": b["description"]}), \
+                patch.object(scanner, "project_settings", return_value={"integration_branch": "integration"}), \
+                patch.object(scanner, "spawn", side_effect=spawn), \
+                patch.object(scanner.isolation, "metadata", return_value={}), \
+                patch("builtins.print"):
+            count = scanner.dispatch("token", "bot", max_spawn, False)
+        return count, spawned, reopened, queue
+
+    def test_one_maintenance_worker_per_repository_in_a_single_scan(self):
+        count, spawned, reopened, queue = self.run_dispatch([
+            _bead("a1", "mine/a", created="1"), _bead("a2", "mine/a", created="2"),
+            _bead("b1", "mine/b", created="3"), _bead("t1", "mine/a", maintenance=False, created="4")])
+        self.assertEqual(spawned, ["a1", "b1", "t1"])
+        self.assertEqual(count, 3)
+        self.assertEqual(reopened, ["a2"])
+        self.assertIn(self.W, queue["a2"]["labels"])
+
+    def test_busy_repository_launches_no_maintenance_but_still_runs_tickets(self):
+        count, spawned, _, _ = self.run_dispatch([
+            _bead("run", "mine/a", "in_progress"), _bead("a1", "mine/a"),
+            _bead("t1", "mine/a", maintenance=False, created="9")])
+        self.assertEqual(spawned, ["t1"])
+
+    def test_unclaimable_head_does_not_stall_the_repository(self):
+        # The oldest maintenance bead is excluded by another rule; the next one runs.
+        count, spawned, _, _ = self.run_dispatch([
+            _bead("edited", "mine/a", created="1", labels=["tier:local", scanner.sync.EDITED_LABEL]),
+            _bead("a2", "mine/a", created="2")])
+        self.assertEqual(spawned, ["a2"])
+
+    def test_gate_failure_holds_maintenance_but_not_tickets(self):
+        count, spawned, reopened, queue = self.run_dispatch([
+            _bead("a1", "mine/a", created="1"), _bead("t1", "mine/b", maintenance=False, created="2")],
+            gate_error=RuntimeError("bd down"))
+        self.assertEqual(spawned, ["t1"])
+        self.assertEqual(reopened, ["a1"])
+        self.assertIn(self.W, queue["a1"]["labels"])
 
 
 if __name__ == "__main__":
