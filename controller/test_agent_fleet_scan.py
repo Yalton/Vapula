@@ -1797,6 +1797,44 @@ class MergeReadyPullsTests(unittest.TestCase):
 
         close.assert_called_once_with("bead-1")
 
+    def test_maintenance_issue_closes_only_after_default_contains_merge(self):
+        pull = {**self._pull(), "merged": True, "merge_commit_sha": "integration-merge"}
+        issue = {"state": "open"}
+        calls = []
+        def fake_gitea(path, token, method="GET", payload=None):
+            calls.append((path, method, payload))
+            if path == "/repos/o/r":
+                return {"default_branch": "main"}
+            if path.endswith("/pulls?state=closed&limit=50&page=1"):
+                return [pull]
+            if path == "/repos/o/r/issues/1":
+                if method == "PATCH":
+                    issue.update(payload)
+                return issue
+            self.fail(f"unexpected Gitea request: {path}")
+        bead = {"id": "bead-1", "status": "in_progress",
+                "metadata": {"maintenance_issue": "yes", "candidate_commit": pull["head"]["sha"]}}
+        with patch.object(scan, "gitea", side_effect=fake_gitea), \
+                patch.object(scan.beads, "index_by_external_ref",
+                             return_value={"gitea-o/r#1": bead}), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan.beads, "close") as close, \
+                patch.object(scan.recovery, "is_ancestor", side_effect=[False, True]):
+            self.assertTrue(scan.complete_merged_pull("o/r", pull,
+                {"gitea-o/r#1": bead}, "token"))
+            close.assert_called_once_with("bead-1")
+            self.assertEqual(issue["state"], "open")
+            bead["status"] = "closed"
+            bead["metadata"]["completion_pr"] = pull["number"] + 1
+            scan.reconcile_maintenance_default("o/r", "token")
+            self.assertEqual(issue["state"], "open")
+            bead["metadata"]["completion_pr"] = pull["number"]
+            scan.reconcile_maintenance_default("o/r", "token")
+            self.assertEqual(issue["state"], "open")
+            scan.reconcile_maintenance_default("o/r", "token")
+            self.assertEqual(issue["state"], "closed")
+        self.assertEqual(len([c for c in calls if c[1] == "PATCH"]), 1)
+
     def test_historical_merge_outside_current_integration_never_closes_new_bead(self):
         pull = self._pull()
         pull.update(merged=True, merge_commit_sha="old-merge")
@@ -2743,7 +2781,7 @@ class WorkerPromptTests(unittest.TestCase):
     def test_the_template_still_renders_with_every_placeholder(self):
         rendered = self.prompt().format(
             number=7, repo="o/r", gitea="https://g", host="g", workdir="/w",
-            bot="bot", base="integration", memory_step="", module_step="",
+            bot="bot", base="integration", memory_step="", module_step="", maintenance_step="",
             issue_title="title", issue_body="body", verify_command="python -m pytest -q")
 
         self.assertIn("candidate branch", rendered)
@@ -2905,6 +2943,41 @@ class UnchangedWorkerRetryTests(unittest.TestCase):
                  patch.object(scan, "requeue_unchanged_normal_worker", return_value=True) as requeue:
                 self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
             requeue.assert_called_once_with(bead, "token")
+
+    def test_maintenance_no_patch_assessment_leaves_issue_open_without_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, scan.maintenance.OUTCOME_FILE).write_text(json.dumps({
+                "status": "unresolved", "evidence": "No compatible fixed module exists yet."}))
+            bead = self._bead(candidate_workspace=directory, candidate_branch="fix/issue-12",
+                              starting_sha="base", maintenance_issue="yes",
+                              **worker_metadata(conversation="worker-12"))
+            comments = []
+
+            def gitea(path, token, method="GET", payload=None):
+                if method == "GET" and "/comments?" in path:
+                    return comments
+                if method == "GET" and path == "/repos/o/r/issues/12":
+                    return {"comments": len(comments), "state": "open"}
+                if method == "POST" and path.endswith("/comments"):
+                    comments.append(payload)
+                    return {"id": 1}
+                raise AssertionError((path, method))
+
+            with patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
+                 patch.object(scan.isolation, "stop_worker"), \
+                 patch.object(scan.recovery, "import_candidate", return_value=None), \
+                 patch.object(scan, "ingest_discoveries", return_value=[]), \
+                 patch.object(scan, "gitea", side_effect=gitea), \
+                 patch.object(scan.beads, "set_metadata") as metadata, \
+                 patch.object(scan.beads, "close") as close, \
+                 patch.object(scan, "requeue_unchanged_normal_worker") as retry:
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+            retry.assert_not_called()
+            close.assert_called_once_with("fleet-unchanged")
+            self.assertTrue(any(c.kwargs.get("maintenance_outcome_status") == "unresolved"
+                                for c in metadata.call_args_list))
+            self.assertIn("No compatible fixed module", comments[0]["body"])
+            self.assertFalse(Path(directory, scan.maintenance.OUTCOME_FILE).exists())
 
     def test_normal_retry_uses_current_conversation_not_historical_repair(self):
         with tempfile.TemporaryDirectory() as directory:
