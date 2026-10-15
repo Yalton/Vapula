@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import shutil
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -91,6 +92,8 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 project.maintenance_policy(json.dumps(valid))
 
+    @unittest.skipUnless(shutil.which("go"), "needs a host Go toolchain; "
+                         "the Go container path is covered behind FLEET_DOCKER_TESTS")
     def test_go_inventory_uses_real_go_parser_on_isolated_module(self):
         result = maintenance.go_inventory("module example.test/pilot\n\ngo 1.20\n")
         self.assertEqual(result["go"], "1.20")
