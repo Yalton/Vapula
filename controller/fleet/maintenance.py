@@ -6,7 +6,7 @@ the Gitea token; public advisory requests carry no repository credentials.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import base64
 import binascii
 import hashlib
@@ -189,7 +189,8 @@ def findings(inventory, upstream, fetch=public_json):
     queries.extend({**row, "name": row["original_name"]} for row in inventory["modules"]
                    if row.get("original_name") and row["original_name"] != row["name"])
     found = _osv_matches(queries, fetch)
-    found.extend(_upstream_advisories(upstream, fetch))
+    if upstream:
+        found.extend(_upstream_advisories(upstream, fetch))
     # A neglected fork can have a large historical backlog. Present recently
     # revised evidence first when the per-scan issue cap is reached.
     return sorted(found, key=lambda row: (row["modified"], row["id"], row["component"]),
@@ -343,7 +344,8 @@ def _agent_label(gitea, repo, token):
                  {"name": "agent", "color": "2da44e", "description": "Fleet work"})["id"]
 
 
-def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_ISSUES):
+def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_ISSUES,
+                     created_rows=None):
     """Create or refresh durable Gitea intake; closed records are deduped too."""
     if not rows:
         return 0
@@ -376,6 +378,11 @@ def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_I
             issue = gitea(f"/repos/{repo}/issues", token, "POST",
                           {"title": title, "body": body, "labels": [label]})
             existing.insert(0, issue)
+            if created_rows is not None:
+                created_rows.append({"number": issue["number"], "id": row["id"],
+                                     "component": row["component"], "version": row["version"],
+                                     "source": row["source"],
+                                     "reason": "version in advisory affected range"})
         created += 1
     return created
 
@@ -387,9 +394,9 @@ def pending_findings(repo, rows, token, gitea):
         _context(row) in (issue.get("body") or "") for issue in existing))
 
 
-def upkeep_issue(repo, month, token, gitea, *, dry_run=False):
-    """One bounded monthly source-upkeep task, without a second task database."""
-    marker = f"<!-- maintenance-upkeep:{repo}:{month} -->"
+def upkeep_issue(repo, period, token, gitea, *, dry_run=False, frequency="monthly"):
+    """One bounded source-upkeep task per configured period."""
+    marker = f"<!-- maintenance-upkeep:{repo}:{period} -->"
     existing = _issues(gitea, repo, token, "open") + _issues(gitea, repo, token, "closed")
     if any(marker in (row.get("body") or "") for row in existing):
         return False
@@ -397,7 +404,7 @@ def upkeep_issue(repo, month, token, gitea, *, dry_run=False):
         return True
     label = _agent_label(gitea, repo, token)
     gitea(f"/repos/{repo}/issues", token, "POST", {
-        "title": f"Monthly Go source upkeep ({month})",
+        "title": f"{frequency.capitalize()} Go source upkeep ({period})",
         "body": ("Choose one outdated Go toolchain or dependency component. "
                  "Research a compatible update, make a bounded change, verify "
                  "the project and report any Docker API behavior exercised. "
@@ -481,17 +488,29 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
     due = (previous.get("source_commit") != commit or previous.get("policy") != policy)
     if last:
         try:
-            due = due or (now - datetime.fromisoformat(last)).total_seconds() >= 86400
+            interval = 86400 if policy["security_scan"] == "daily" else 7 * 86400
+            due = due or (now - datetime.fromisoformat(last)).total_seconds() >= interval
         except (ValueError, TypeError):
             due = True
     else:
         due = True
-    month = now.strftime("%Y-%m")
-    upkeep_due = previous.get("last_upkeep_month") != month
+    interval = timedelta(days=1 if policy["security_scan"] == "daily" else 7)
+    try:
+        next_due = (datetime.fromisoformat(last) + interval).isoformat() if last else ""
+    except (TypeError, ValueError):
+        next_due = ""
+    period = (now.strftime("%Y-%m") if policy["upkeep_scan"] == "monthly"
+              else f"{now.isocalendar().year}-W{now.isocalendar().week:02d}")
+    last_upkeep = previous.get("last_upkeep_period", previous.get("last_upkeep_month"))
+    upkeep_due = last_upkeep != period
     if not due and not upkeep_due:
-        return {"status": "current", "inventory": previous.get("inventory")}
+        return {"status": "current", "inventory": previous.get("inventory"),
+                "last_scan": previous.get("last_security_scan", ""),
+                "next_scan": next_due,
+                "deferred": previous.get("deferred", 0)}
     result = {"status": "scanned", "inventory": previous.get("inventory"),
-              "created": 0, "upkeep_created": False, "deferred": previous.get("deferred", 0)}
+              "created": 0, "upkeep_created": False, "deferred": previous.get("deferred", 0),
+              "last_scan": last, "next_scan": next_due}
     if due:
         inventory = go_inventory(fetch_file(repo, "go.mod", token, ref=commit),
                                  fetch_file(repo, "go.sum", token, ref=commit))
@@ -500,17 +519,23 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
         matches = findings(inventory, policy["upstream"], fetch_public)
         for row in matches:
             row["source_commit"] = commit
-        result["created"] = publish_findings(repo, matches, token, gitea, dry_run=dry_run)
+        result["new_issues"] = []
+        result["created"] = publish_findings(repo, matches, token, gitea, dry_run=dry_run,
+                                              limit=policy["max_new_issues"],
+                                              created_rows=result["new_issues"])
         result["deferred"] = pending_findings(repo, matches, token, gitea) if not dry_run else max(
             0, len(matches) - result["created"])
         previous["last_security_scan"] = now.isoformat()
+        result["last_scan"] = now.isoformat()
+        result["next_scan"] = (now + interval).isoformat()
         previous["inventory"] = inventory
         previous["source_commit"] = commit
         previous["policy"] = policy
         previous["deferred"] = result["deferred"]
     if upkeep_due:
-        result["upkeep_created"] = upkeep_issue(repo, month, token, gitea, dry_run=dry_run)
-        previous["last_upkeep_month"] = month
+        result["upkeep_created"] = upkeep_issue(repo, period, token, gitea, dry_run=dry_run,
+                                                 frequency=policy["upkeep_scan"])
+        previous["last_upkeep_period"] = period
     if not dry_run:
         state_dir.mkdir(parents=True, exist_ok=True)
         temporary = state_path.with_suffix(".tmp")

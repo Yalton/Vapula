@@ -43,7 +43,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, beads, broker_client, isolation, launch, maintenance, merge, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
+from fleet import bead_work, beads, broker_client, isolation, launch, maintenance, maintenance_view, merge, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 
 # Configuration comes from the environment when present, so tests and the host
@@ -453,6 +453,7 @@ def tracked_repos(token):
             break
         repos.extend(r["full_name"] for r in batch
                      if (r.get("permissions") or {}).get("push")
+                     and not r.get("empty")
                      and r["full_name"].split("/", 1)[0].lower() != MESSENGER_ORG.lower())
         if len(batch) < 50:
             break
@@ -1318,7 +1319,13 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
     spawned = 0
     index = beads.index_by_external_ref()
     for repo in repos:
-        for pr in gitea(f"/repos/{repo}/pulls?state=open&limit=50", token) or []:
+        try:
+            pulls = gitea(f"/repos/{repo}/pulls?state=open&limit=50", token) or []
+        except Exception as exc:  # one missing repo must not prevent other repairs
+            print(f"  {repo}: conflict recovery lookup failed ({one_line(exc, token)})",
+                  file=sys.stderr)
+            continue
+        for pr in pulls:
             if spawned >= max_spawn:
                 return spawned
             if (pr.get("user") or {}).get("login") != bot or pr.get("mergeable") is not False:
@@ -1464,6 +1471,12 @@ def settle_merged_work(bead, token, repo, issue_number=None):
                 gitea(f"/repos/{repo}/issues/{issue_number}", token, "PATCH", {"state": "closed"})
         if bead.get("status") != "closed":
             beads.close(bead["id"])
+        if issue_number is not None and (bead.get("metadata") or {}).get("maintenance_issue") == "yes":
+            try:
+                maintenance_view.outcome(repo, issue_number, bead["id"], "merged")
+            except Exception as exc:  # projection failure must not undo the merge
+                print(f"  {repo}#{issue_number}: maintenance view unavailable ({one_line(exc, token)})",
+                      file=sys.stderr)
         return True
     except ScanTimeout:
         raise
@@ -2264,6 +2277,7 @@ def gate_maintenance_concurrency():
             if (bead.get("metadata") or {}).get("repo") and _is_maintenance_bead(bead)]
     busy = {bead["metadata"]["repo"] for bead in rows
             if bead.get("status") == "in_progress" and not stuck(bead)}
+    busy |= maintenance_view.suppressed_repos()
     for bead in rows:
         if bead.get("status") != "open":
             continue
@@ -2781,9 +2795,15 @@ def project_issue_health(repos, token):
              or STUCK_LABEL in (bead.get("labels") or [])}
     label_ids = {}
     for repo in repos:
-        label_ids[repo] = {label["name"]: label["id"] for label in
-                           (gitea(f"/repos/{repo}/labels?limit=100", token) or [])}
+        try:
+            label_ids[repo] = {label["name"]: label["id"] for label in
+                               (gitea(f"/repos/{repo}/labels?limit=100", token) or [])}
+        except Exception as exc:  # project reachable repositories independently
+            print(f"  {repo}: health labels unavailable ({one_line(exc, token)})",
+                  file=sys.stderr)
     for (repo, number), bead in by_issue.items():
+        if repo not in label_ids:
+            continue
         try:
             issue = gitea(f"/repos/{repo}/issues/{number}", token)
             if issue.get("state") != "open":
@@ -3748,6 +3768,12 @@ def _finalize_terminal_candidate(bead, token):
                 maintenance.post_assessment(metadata["repo"], metadata["issue"],
                                             bead["id"], outcome, token, gitea)
                 beads.close(bead["id"])
+                try:
+                    maintenance_view.outcome(metadata["repo"], metadata["issue"], bead["id"],
+                                             outcome["status"], outcome["evidence"])
+                except Exception as exc:  # the Gitea assessment is already durable
+                    print(f"  {work_name(metadata)}: maintenance view unavailable ({one_line(exc, token)})",
+                          file=sys.stderr)
                 print(f"  {work_name(metadata)}: maintenance assessment; issue remains open")
                 return True
             # An unchanged normal worker has no candidate state to preserve.
@@ -4336,7 +4362,12 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
     spawned = 0
     bead_index = beads.index_by_external_ref()
     for repo in repos:
-        for pr, status in failing_bot_prs(repo, bot, token):
+        try:
+            failing = failing_bot_prs(repo, bot, token)
+        except Exception as exc:  # noqa: BLE001 - one repo must not abort every repo's CI repairs
+            print(f"  {repo}: CI remediation lookup failed ({one_line(exc, token)})", file=sys.stderr)
+            continue
+        for pr, status in failing:
             pr_number = pr["number"]
             issue_number = pull_issue_number(pr)
             ref = bead_pull_ref(repo, pr) or (sync.external_ref(repo, issue_number) if issue_number else None)
@@ -4440,6 +4471,77 @@ def scan_lock():
         yield
 
 
+def run_maintenance_discovery(repos, token, dry_run):
+    """Scan tracked repos independently and update Messenger maintenance state."""
+    maintenance_failed = False
+    try:
+        known_maintained = maintenance_view.list_repos()
+    except Exception:
+        known_maintained = {}
+    for repo in repos:
+        try:
+            view_row = known_maintained.get(repo) or {}
+            if view_row.get("suppressed") is True:
+                raw = fetch_file_for_preflight(repo, project.CONFIG_PATH, token)
+                if project.maintenance_policy(raw) is None:
+                    if not dry_run:
+                        maintenance_view.not_enrolled(repo)
+                elif view_row.get("status") in {"pending", "unenrolled", "setup-closed"}:
+                    pass  # verify branch protection and pinned policy before resuming work
+                else:
+                    number = view_row.get("unenroll_pr_number")
+                    pull = gitea(f"/repos/{repo}/pulls/{number}", token) if number else {}
+                    if pull.get("state") == "closed" and not (pull.get("merged") or pull.get("merged_at")):
+                        if not dry_run:
+                            maintenance_view.resume_after_closed_unenroll(repo)
+                    else:
+                        print(f"  {repo}: maintenance suppressed pending owner unenrollment")
+                        continue
+            result = maintenance.scan_repo(
+                repo, token, gitea, fetch_file_for_preflight,
+                STATE_DIR / "maintenance", dry_run=dry_run)
+            if not dry_run and result["status"] in {"scanned", "current"}:
+                try:
+                    if view_row.get("suppressed") is True and view_row.get("status") in {
+                            "pending", "unenrolled", "setup-closed"}:
+                        maintenance_view.activated(repo)
+                    maintenance_view.scan(repo, result)
+                except Exception as exc:  # UI projection does not change scan success
+                    detail = one_line(exc, token)
+                    print(f"  {repo}: maintenance view unavailable ({detail})", file=sys.stderr)
+                    try:
+                        view_registry.record_alert(f"{repo}: maintenance view unavailable ({detail})")
+                    except Exception:
+                        pass
+            if not dry_run and result["status"] == "not-enrolled" and repo in known_maintained:
+                row = known_maintained[repo]
+                setup_closed = False
+                if row.get("status") == "pending" and row.get("pr_number"):
+                    pull = gitea(f"/repos/{repo}/pulls/{row['pr_number']}", token) or {}
+                    setup_closed = pull.get("state") == "closed" and not (pull.get("merged") or pull.get("merged_at"))
+                maintenance_view.not_enrolled(repo, setup_closed=setup_closed)
+            if result["status"] == "scanned":
+                print(f"  {repo}: maintenance inventory {len(result['inventory']['modules'])} "
+                      f"module(s), {result['created']} candidate(s), "
+                      f"{result['deferred']} deferred")
+        except Exception as exc:  # one repository must not halt the others
+            maintenance_failed = True
+            detail = one_line(exc, token)
+            print(f"  {repo}: maintenance scan incomplete ({detail})", file=sys.stderr)
+            if not dry_run:
+                try:
+                    view_registry.record_alert(f"{repo}: maintenance scan incomplete ({detail})")
+                except Exception:
+                    pass
+                try:
+                    if repo in maintenance_view.list_repos():
+                        maintenance_view.scan(repo, {}, error=detail)
+                except Exception:
+                    pass
+
+    return maintenance_failed
+
+
 def _main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true",
@@ -4476,25 +4578,7 @@ def _main():
     print(f"bot {bot} tracks {len(repos)} repo(s): {', '.join(repos)}")
 
     phase("maintenance-discovery")
-    maintenance_failed = False
-    for repo in repos:
-        try:
-            result = maintenance.scan_repo(
-                repo, token, gitea, fetch_file_for_preflight,
-                STATE_DIR / "maintenance", dry_run=args.dry_run)
-            if result["status"] == "scanned":
-                print(f"  {repo}: maintenance inventory {len(result['inventory']['modules'])} "
-                      f"module(s), {result['created']} candidate(s), "
-                      f"{result['deferred']} deferred")
-        except Exception as exc:  # one repository must not halt the others
-            maintenance_failed = True
-            detail = one_line(exc, token)
-            print(f"  {repo}: maintenance scan incomplete ({detail})", file=sys.stderr)
-            if not args.dry_run:
-                try:
-                    view_registry.record_alert(f"{repo}: maintenance scan incomplete ({detail})")
-                except Exception:
-                    pass
+    maintenance_failed = run_maintenance_discovery(repos, token, args.dry_run)
 
     # Gitea is projected into Beads first, so the queue this scan dispatches from
     # reflects issues and dependencies as they are right now. Reconcile then hands

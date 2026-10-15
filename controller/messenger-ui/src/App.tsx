@@ -9,6 +9,7 @@ import { Threads } from "./Threads";
 import { ThreadView } from "./ThreadView";
 import { Settings } from "./Settings";
 import { TeamJobs } from "./TeamJobs";
+import { MaintainedRepos } from "./MaintainedRepos";
 
 const firstActive = (list: Contact[]) => list.find((c) => !c.archived) ?? list[0] ?? null;
 
@@ -19,7 +20,7 @@ export function App() {
   const [thread, setThread] = useState<Thread | null>(null);
   const [listVersion, setListVersion] = useState(0);
   // The middle column: one agent's chats, or the team jobs.
-  const [pane, setPane] = useState<"agents" | "team">("agents");
+  const [pane, setPane] = useState<"agents" | "team" | "maintained">("agents");
   const [page, setPage] = useState<"main" | "settings">(window.location.pathname === "/settings" ? "settings" : "main");
 
   useEffect(() => {
@@ -79,13 +80,14 @@ export function App() {
   const focusedTeam = page === "main" && thread?.kind === "team";
   return <div className={`messenger-shell grid h-dvh min-h-[36rem] text-slate-100 ${focusedTeam
     ? "grid-cols-[minmax(0,1fr)]" : "grid-cols-[14rem_22rem_minmax(0,1fr)] max-lg:grid-cols-[5.5rem_20rem_minmax(0,1fr)] max-sm:grid-cols-[4.5rem_minmax(0,1fr)]"}`}>
-    {!focusedTeam && <Contacts contacts={contacts} selected={page === "settings" || pane === "team" ? null : contact}
+    {!focusedTeam && <Contacts contacts={contacts} selected={page === "settings" || pane !== "agents" ? null : contact}
       onSelect={(c) => { setContact(c); setThread(null); setPane("agents"); go("main"); }} onSettings={() => go("settings")}
       onTeamJobs={() => { setThread(null); setPane("team"); go("main"); }} teamActive={page === "main" && pane === "team"}
+      onMaintained={() => { setThread(null); setPane("maintained"); go("main"); }} maintainedActive={page === "main" && pane === "maintained"}
       alerts={<Alerts onOpenThread={(contactId, threadId) => { go("main"); openThread(contactId, threadId); }} onAuthLost={() => setAuthed(false)} />} />}
     {page === "settings" ? <div className="col-span-2 min-h-0 min-w-0 max-sm:col-span-1">
       <Settings contacts={contacts} onBack={() => go("main")} onSaved={refreshContacts} onAuthLost={() => setAuthed(false)} />
-    </div> : <>
+    </div> : pane === "maintained" ? <MaintainedRepos onAuthLost={() => setAuthed(false)} /> : <>
     {!focusedTeam && (pane === "team" ? <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
       <TeamJobs contacts={contacts} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />
     </div> : contact && <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
