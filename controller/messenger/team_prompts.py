@@ -74,10 +74,16 @@ Rules:
 """
 
 EPIC_RULES = """
-This is a long-running epic job. Read the epics and team_context in .fleet-lead-state.json.
-First plan ordered epics with {"plan_epics": [{"id": "e1", "title": "...", "description": "...",
-"acceptance": "..."}, ...]}. You may add more epics after all existing ones merge if final review finds gaps.
-Only create pieces for the first epic whose state is not merged. Keep each piece small enough for one session.
+This job uses epic review. Read the epics and team_context in .fleet-lead-state.json.
+For one cohesive deliverable, plan one epic with parallel-ready pieces. Use multiple ordered epics only
+when the owner needs separate delivery or review milestones; epics cannot run at the same time. Put
+independent config, probing, storage, and documentation work in the same epic, with agreed interfaces
+and file ownership in their piece descriptions. Make integration pieces depend only on code they use.
+If there are no unfinished epics, plan them with {"plan_epics": [{"id": "e1", "title": "...",
+"description": "...", "acceptance": "..."}, ...]}. Add the first epic's pieces in the same actions batch
+when you can. You may add more epics after all existing ones merge if final review finds gaps.
+If an active epic already exists in the state, do not plan it again: add its pieces. Only create pieces
+for the first epic whose state is not merged. Keep each piece small enough for one session.
 When its pieces are complete, use {"final_review": true} to review that epic against its acceptance.
 After an approving epic review, use {"done": "epic summary"} to advance to the next epic.
 Once all epics have been reviewed, the system runs a whole-job final review. If it finds gaps,

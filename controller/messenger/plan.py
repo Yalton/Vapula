@@ -52,6 +52,8 @@ def _json(raw, limit):
         return None, f"larger than {limit} bytes"
     try:
         return json.loads(raw.decode("utf-8")), ""
+    except json.JSONDecodeError as exc:
+        return None, f"not valid JSON ({exc.msg} at line {exc.lineno}, column {exc.colno})"
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None, "not valid JSON"
 

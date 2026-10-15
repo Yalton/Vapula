@@ -198,6 +198,20 @@ class ActionTests(TeamCase):
         self.assertIsNotNone(self.live("lead"))
         self.assertTrue(self.woke("not one of this job's repositories"))
 
+    def test_malformed_json_reports_location_and_allows_corrected_batch(self):
+        self.tick()
+        self.finish("lead", files={".fleet-lead.json": '{"actions": []}]}'})
+        self.tick()
+        self.assertEqual(self.store.pieces(self.job), [])
+        self.assertEqual(self.thread()["invalid_batches"], 1)
+        self.tick()
+        self.assertIsNotNone(self.live("lead"))
+        self.assertTrue(self.woke("not valid JSON"))
+        self.assertTrue(self.woke("column"))
+        self.lead_says({"add_pieces": [piece("p1")]})
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
+        self.assertEqual(self.thread()["invalid_batches"], 0)
+
     def test_two_invalid_batches_in_a_row_need_you(self):
         self.tick()
         self.lead_says({"done": "nothing"})
