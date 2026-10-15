@@ -248,6 +248,48 @@ def verify_dependency_candidate(workspace, target, fetch=public_json):
     return True, f"OSV no longer matches {target['id']} for resolved {target['component']}"
 
 
+def verify_dependency_change(workspace, target, starting_sha, fetch=public_json, *, scope_base=None):
+    """Accept a focused dependency fix only when the starting graph was affected.
+
+    Git runs only in the controller-owned checkout, never in the worker's tree.
+    A dependency assessment may add focused Go tests, but copied source trees,
+    nested modules, and hidden scratch directories need a repair before a PR.
+    """
+    root = Path(workspace)
+    # A refreshed PR may contain unrelated changes inherited from integration.
+    # The triple-dot diff selects only changes made on the PR side of that base.
+    scope = f"{scope_base}...HEAD" if scope_base else starting_sha
+    changed = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "-z",
+                              scope, "--"], capture_output=True, text=True)
+    if changed.returncode:
+        return False, "cannot compare dependency candidate with its starting commit"
+    base_mod = subprocess.run(["git", "-C", str(root), "show", f"{starting_sha}:go.mod"],
+                              capture_output=True, text=True)
+    if base_mod.returncode:
+        return False, "cannot read starting go.mod for dependency assessment"
+    base_sum = subprocess.run(["git", "-C", str(root), "show", f"{starting_sha}:go.sum"],
+                              capture_output=True, text=True)
+    with tempfile.TemporaryDirectory(prefix="fleet-maintenance-base-") as directory:
+        Path(directory, "go.mod").write_text(base_mod.stdout)
+        if base_sum.returncode == 0:
+            Path(directory, "go.sum").write_text(base_sum.stdout)
+        base_safe, base_detail = verify_dependency_candidate(directory, target, fetch)
+    if base_safe:
+        return False, (f"already safe: starting commit {starting_sha[:12]} resolved "
+                       f"{target['component']} without {target['id']}. {base_detail}")
+    if "has a replacement" in base_detail:
+        return False, "starting dependency has a replacement; assess applicability before publishing"
+    paths = [Path(name) for name in changed.stdout.split("\0") if name]
+    allowed = {Path("go.mod"), Path("go.sum"), Path(REGRESSION_FILE)}
+    unrelated = [str(path) for path in paths if path not in allowed and
+                 (not path.name.endswith("_test.go") or
+                  any(part.startswith(".") for part in path.parts))]
+    if len(paths) > 20 or unrelated:
+        names = ", ".join(unrelated[:5]) or f"{len(paths)} changed files"
+        return False, f"dependency candidate includes unrelated files: {names}"
+    return verify_dependency_candidate(root, target, fetch)
+
+
 def verify_application_candidate(candidate, verifier, baseline_commit=None):
     """Independently run one focused check against the base and candidate."""
     path = candidate.workspace / REGRESSION_FILE

@@ -3337,11 +3337,14 @@ class BrokerLaunchTests(unittest.TestCase):
 class BrokerStopTests(unittest.TestCase):
     def test_stop_marks_the_view_stopped_with_usage(self):
         usage = {"input_tokens": 5, "output_tokens": 6, "requests": 2}
-        with patch.object(scan.isolation, "stop_worker"), \
+        order = []
+        with patch.object(scan.view_registry, "stopping", side_effect=lambda _: order.append("intent")), \
+                patch.object(scan.isolation, "stop_worker", side_effect=lambda _: order.append("stop")), \
                 patch.object(scan.broker_client, "revoke", return_value=usage), \
                 patch.object(scan.beads, "set_metadata"), \
                 patch.object(scan.view_registry, "stopped") as stopped:
             scan.stop_and_revoke({"id": "fleet-1"}, worker())
+        self.assertEqual(order, ["intent", "stop"])
         stopped.assert_called_once_with("fleet-test-worker", usage)
 
     def test_stop_with_the_broker_down_still_marks_the_view(self):
@@ -4992,7 +4995,7 @@ class BeadWorkerTests(unittest.TestCase):
         candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
         bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace="/projects/c",
                       candidate_branch="bead/vap-1", starting_sha="base", **worker_metadata())
-        with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+        with patch.object(scan, "worker_terminal_status", return_value="ERROR"), \
                 patch.object(scan.server_beads, "held", return_value=True), \
                 patch.object(scan, "stop_and_revoke"), \
                 patch.object(scan.isolation, "reclaim_candidate"), \
@@ -5006,6 +5009,7 @@ class BeadWorkerTests(unittest.TestCase):
                 patch.object(scan.recovery, "push"), \
                 patch.object(scan, "gitea", return_value=[]) as gitea, \
                 patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan, "note_view_result") as result, \
                 patch("builtins.print"):
             self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
         self.assertEqual(commit.call_args.args[1], "Fix bead vap-1")
@@ -5015,6 +5019,45 @@ class BeadWorkerTests(unittest.TestCase):
         phases = [c.kwargs.get("phase") for c in set_metadata.call_args_list]
         self.assertEqual(phases[-1], scan.PHASE_AWAITING_CI)
         self.assertNotIn("recovery_result", set_metadata.call_args_list[-1].kwargs)
+        result.assert_called_once_with("fleet-test-worker", "Candidate verified and published for CI review.")
+
+    def test_already_safe_dependency_records_assessment_without_publishing(self):
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "base", True, "dirty")
+        bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", issue=29,
+                      source_bead="", source_database="", maintenance_issue="yes",
+                      maintenance_target_kind="dependency", maintenance_target_id="GO-2026-5970",
+                      maintenance_target_component="golang.org/x/text",
+                      candidate_workspace="/projects/c", candidate_branch="fix/issue-29",
+                      starting_sha="base", **worker_metadata())
+        with patch.object(scan, "worker_terminal_status", return_value="ERROR"), \
+                patch.object(scan.server_beads, "held", return_value=True), \
+                patch.object(scan, "stop_and_revoke"), \
+                patch.object(scan.isolation, "reclaim_candidate"), \
+                patch.object(scan, "ingest_discoveries", return_value=[]), \
+                patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
+                patch.object(scan.tamper, "candidate_findings", return_value=[]), \
+                patch.object(scan.maintenance, "verify_dependency_change",
+                             return_value=(False, "already safe: base graph had no advisory")), \
+                patch.object(scan.maintenance, "post_assessment") as assess, \
+                patch.object(scan.maintenance_view, "outcome") as view, \
+                patch.object(scan.beads, "close") as close, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan.recovery, "commit") as commit, \
+                patch.object(scan.recovery, "push") as push, \
+                patch.object(scan, "note_view_result") as result, \
+                patch("builtins.print"):
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+        assess.assert_called_once_with("o/r", 29, "fleet-9",
+                                       {"status": "not_applicable",
+                                        "evidence": "already safe: base graph had no advisory"},
+                                       "token", scan.gitea)
+        close.assert_called_once_with("fleet-9")
+        view.assert_called_once()
+        result.assert_called_once()
+        commit.assert_not_called()
+        push.assert_not_called()
 
     def test_finalize_never_commits_a_core_dump_the_worker_left(self):
         # A crashing browser in the worker wrote /workspace/core beside the real change.

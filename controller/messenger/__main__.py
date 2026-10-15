@@ -128,7 +128,8 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
         live += team_workers(store, eng)
         worker_events.poll_once(store, live, series_by_thread=series_by_thread,
                                 on_error=lambda tid, worker, error:
-                                tickets.settle_if_dead(store, tid, worker, error))
+                                tickets.settle_if_dead(store, tid, worker, error),
+                                on_success=tickets.poll_succeeded)
 
     last_reap = [time.monotonic()]
 

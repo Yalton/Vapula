@@ -1975,6 +1975,17 @@ class Store:
         return bool(self._rows("SELECT 1 FROM events WHERE thread_id = ? AND event_id = ?",
                                (thread_id, event_id)))
 
+    def remove_event(self, thread_id, event_id):
+        """Remove a superseded ticket transport error and notify thread readers."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            removed = db.execute("DELETE FROM events WHERE thread_id = ? AND event_id = ?",
+                                 (thread_id, event_id)).rowcount
+            if removed:
+                v = self._bump(db)
+                db.execute("UPDATE threads SET version = ? WHERE id = ?", (v, thread_id))
+        return bool(removed)
+
     def events(self, thread_id, after=0, limit=500):
         return [{"seq": r["seq"], "event": json.loads(r["body"]),
                  "bead_seq": r["bead_seq"], "series": r["series"],

@@ -152,6 +152,55 @@ class PolicyTests(unittest.TestCase):
             self.assertFalse(maintenance.verify_dependency_candidate(
                 directory, target, patched)[0])
 
+    def test_dependency_candidate_rejects_already_safe_base_and_scratch_files(self):
+        target = {"id": "GO-2099-0001", "component": "example.test/lib"}
+
+        def inventory(go_mod, _go_sum=None):
+            version = "v0.2.0" if "v0.2.0" in go_mod else "v0.1.0"
+            return {"modules": [{"name": "example.test/lib", "version": version}]}
+
+        def osv(_url, payload=None):
+            return {"results": [{"vulns": ([{"id": target["id"]}]
+                    if query["version"] == "v0.1.0" else [])}
+                    for query in payload["queries"]]}
+
+        def candidate(base_version, candidate_version, extra, *, refresh=False):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                subprocess.run(["git", "init", "-q", str(root)], check=True)
+                subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.test"], check=True)
+                subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+                (root / "go.mod").write_text(f"module example.test/pilot\nrequire example.test/lib {base_version}\n")
+                (root / "go.sum").write_text("starting checksum\n")
+                subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(root), "commit", "-qm", "base"], check=True)
+                base = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+                if refresh:
+                    subprocess.run(["git", "-C", str(root), "switch", "-qc", "integration"], check=True)
+                    (root / "server.go").write_text("package pilot\n")
+                    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+                    subprocess.run(["git", "-C", str(root), "commit", "-qm", "upstream source"], check=True)
+                    subprocess.run(["git", "-C", str(root), "switch", "-qc", "candidate", base], check=True)
+                (root / "go.mod").write_text(f"module example.test/pilot\nrequire example.test/lib {candidate_version}\n")
+                (root / "go.sum").write_text("starting checksum\nextra checksum\n")
+                for name in extra:
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("package pilot\n")
+                subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+                if refresh:
+                    subprocess.run(["git", "-C", str(root), "commit", "-qm", "candidate fix"], check=True)
+                    subprocess.run(["git", "-C", str(root), "merge", "--no-edit", "-q", "integration"], check=True)
+                with patch.object(maintenance, "go_inventory", side_effect=inventory):
+                    return maintenance.verify_dependency_change(
+                        root, target, base, osv, **({"scope_base": "integration"} if refresh else {}))
+
+        self.assertIn("already safe", candidate("v0.2.0", "v0.2.0", [])[1])
+        self.assertTrue(candidate("v0.1.0", "v0.2.0", ["internal/lib_test.go"])[0])
+        self.assertIn("unrelated", candidate("v0.1.0", "v0.2.0", ["pbtest_full/main.go"])[1])
+        self.assertIn("unrelated", candidate("v0.1.0", "v0.2.0", [".oldcheck/debug_test.go"])[1])
+        self.assertTrue(candidate("v0.1.0", "v0.2.0", ["internal/lib_test.go"], refresh=True)[0])
+
     def test_application_regression_fails_on_old_source_and_passes_on_candidate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
