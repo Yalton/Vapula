@@ -25,8 +25,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
-from fleet import view_registry
-from messenger import avatars, capacity, config, jobs, mcp, models, spec_uploads, team, team_messages, tickets
+from fleet import maintenance_view, view_registry
+from messenger import avatars, capacity, config, jobs, maintenance_repos, mcp, models, spec_uploads, team, team_messages, tickets
 from messenger.gitea import GiteaError
 from messenger.store import TEAM_FINISHED, JobLimit, Store
 
@@ -220,6 +220,11 @@ class App:
             ("GET", r"/api/models", self._models),
             ("GET", r"/api/alerts", self._alerts),
             ("POST", r"/api/alerts/dismiss", self._dismiss_alert),
+            ("GET", r"/api/maintenance/repos", self._maintenance_repos),
+            ("GET", r"/api/maintenance/repos/preview", self._maintenance_preview),
+            ("POST", r"/api/maintenance/repos", self._maintenance_enroll),
+            ("DELETE", r"/api/maintenance/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", self._maintenance_unenroll),
+            ("GET", r"/api/maintenance/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues", self._maintenance_issues),
             ("GET", r"/api/repositories/resolve", self._resolve_repository),
             ("POST", r"/api/repositories", self._create_repository),
             ("GET", r"/api/contacts/([a-z0-9-]+)/threads", self._threads),
@@ -328,6 +333,65 @@ class App:
         if not view_registry.dismiss_alert(text, at):
             return self._json(404, {"error": "no such alert"})
         return self._json(200, {"ok": True})
+
+    def _maintenance_repos(self, payload=None, query=None):
+        return self._json(200, {"repos": maintenance_view.list_repos(),
+                                "gitea_url": self.gitea_url.rstrip("/")})
+
+    def _maintenance_preview(self, payload=None, query=None):
+        values = (query or {}).get("repo") or []
+        repo = values[0].strip() if len(values) == 1 else ""
+        if not config.REPO.fullmatch(repo):
+            raise BadInput("repo", "Enter a repository as owner/name.")
+        try:
+            checked = maintenance_repos.preview(self.engine.git, repo,
+                                                 excluded_org=self.cfg.new_repo_org)
+        except maintenance_repos.EnrollmentError as exc:
+            raise BadInput("repo", str(exc)) from None
+        except GiteaError:
+            return self._json(502, {"error": "Could not check the repository in Gitea."})
+        return self._json(200, {key: checked[key] for key in (
+            "repo", "default_branch", "ecosystem", "upstream", "enrolled")})
+
+    def _maintenance_enroll(self, payload=None, query=None):
+        if not isinstance(payload, dict) or not isinstance(payload.get("repo"), str):
+            raise BadInput("repo", "Enter a repository as owner/name.")
+        repo = payload["repo"].strip()
+        if not config.REPO.fullmatch(repo):
+            raise BadInput("repo", "Enter a repository as owner/name.")
+        try:
+            pull = maintenance_repos.enroll(self.engine.git, repo, payload.get("settings"),
+                                             excluded_org=self.cfg.new_repo_org)
+        except maintenance_repos.EnrollmentError as exc:
+            raise BadInput("repo", str(exc)) from None
+        except GiteaError:
+            return self._json(502, {"error": "Could not open the enrollment PR in Gitea. Try again."})
+        return self._json(201, {"repo": repo, "pr_number": pull["number"],
+                                "pr_url": pull.get("html_url", "")})
+
+    def _maintenance_issues(self, owner, name, payload=None, query=None):
+        repo = f"{owner}/{name}"
+        if repo not in maintenance_view.list_repos():
+            return self._json(404, {"error": "repository is not maintained"})
+        try:
+            issues = maintenance_repos.open_issues(self.engine.git, repo)
+        except maintenance_repos.EnrollmentError as exc:
+            return self._json(422, {"error": str(exc)})
+        except GiteaError:
+            return self._json(502, {"error": "Could not read maintenance issues from Gitea."})
+        return self._json(200, {"issues": issues})
+
+    def _maintenance_unenroll(self, owner, name, payload=None, query=None):
+        repo = f"{owner}/{name}"
+        try:
+            pull = maintenance_repos.unenroll(self.engine.git, repo,
+                                               excluded_org=self.cfg.new_repo_org)
+        except maintenance_repos.EnrollmentError as exc:
+            raise BadInput("repo", str(exc)) from None
+        except GiteaError:
+            return self._json(502, {"error": "Could not open the unenrollment PR in Gitea. Try again."})
+        return self._json(200, {"repo": repo, "pr_number": pull["number"],
+                                "pr_url": pull.get("html_url", "")})
 
     def _threads(self, contact_id, payload=None, query=None):
         contact = self.cfg.contact(contact_id)

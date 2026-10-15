@@ -50,6 +50,18 @@ class GiteaFixture:
 
 
 class PolicyTests(unittest.TestCase):
+    def test_owner_frequencies_issue_cap_and_optional_upstream_are_validated(self):
+        block = {"enabled": True, "ecosystems": ["go"], "security_scan": "weekly",
+                 "upkeep_scan": "weekly", "max_new_issues": 3}
+        policy = project.maintenance_policy(json.dumps({"maintenance": block}))
+        self.assertEqual((policy["upstream"], policy["security_scan"],
+                          policy["upkeep_scan"], policy["max_new_issues"]),
+                         (None, "weekly", "weekly", 3))
+        for key, invalid in (("security_scan", "hourly"), ("upkeep_scan", "daily"),
+                             ("max_new_issues", 0), ("max_new_issues", True)):
+            with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
+                project.maintenance_policy(json.dumps({"maintenance": {**block, key: invalid}}))
+
     def test_opt_in_is_strict_and_absence_does_nothing(self):
         self.assertIsNone(project.maintenance_policy(None))
         self.assertIsNone(project.maintenance_policy("{}"))
@@ -264,6 +276,38 @@ class IntakeTests(unittest.TestCase):
         self.assertIn("Pinned source commit: `" + "a" * 40 + "`", security["body"])
         self.assertEqual(maintenance.target_from_issue(security["body"])["component"],
                          "example.test/lib")
+
+    def test_weekly_scan_without_upstream_waits_a_week_and_caps_new_issues(self):
+        api = GiteaFixture()
+        policy = json.dumps({"maintenance": {"enabled": True, "ecosystems": ["go"],
+                                               "security_scan": "weekly", "upkeep_scan": "weekly",
+                                               "max_new_issues": 1}})
+        def files(repo, path, token, ref=None):
+            return policy if path == ".fleet.json" else self.files(repo, path, token, ref)
+        calls = []
+        def public(url, payload=None):
+            calls.append(url)
+            if url.endswith("/querybatch"):
+                return {"results": [{"vulns": [{"id": "GO-1", "modified": "2099-01-01T00:00:00Z"},
+                                               {"id": "GO-2", "modified": "2099-01-02T00:00:00Z"}]}]}
+            raise AssertionError("upstream advisory request was not configured")
+        now = datetime(2026, 10, 14, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(maintenance, "go_inventory", return_value=self.INVENTORY):
+            first = maintenance.scan_repo("mine/watchtower", "secret", api, files,
+                                          directory, now, fetch_public=public)
+            self.assertEqual((first["created"], first["deferred"]), (1, 1))
+            self.assertEqual(first["next_scan"], (now + timedelta(days=7)).isoformat())
+            self.assertEqual(len(first["new_issues"]), 1)
+            current = maintenance.scan_repo("mine/watchtower", "secret", api, files,
+                                            directory, now + timedelta(days=1), fetch_public=public)
+            self.assertEqual(current["status"], "current")
+            self.assertEqual(current["next_scan"], first["next_scan"])
+            week = maintenance.scan_repo("mine/watchtower", "secret", api, files,
+                                         directory, now + timedelta(days=7), fetch_public=public)
+            self.assertEqual(week["status"], "scanned")
+            self.assertTrue(any(issue["title"].startswith("Weekly Go source upkeep") for issue in api.issues))
+        self.assertTrue(all(url.endswith("/querybatch") for url in calls))
 
     def test_closed_finding_is_reassessed_only_when_context_changes(self):
         api = GiteaFixture()

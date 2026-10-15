@@ -29,26 +29,35 @@ def maintenance_policy(raw):
     if policy is None:
         return None
     if not isinstance(policy, dict) or set(policy) - {
-            "enabled", "upstream", "ecosystems", "security_scan", "upkeep_scan"}:
+            "enabled", "upstream", "ecosystems", "security_scan", "upkeep_scan", "max_new_issues"}:
         raise ValueError("invalid maintenance policy fields")
     if policy.get("enabled") is False:
         return None
     if policy.get("enabled") is not True:
         raise ValueError("maintenance.enabled must be true or false")
     upstream = policy.get("upstream")
-    if not isinstance(upstream, str):
+    if upstream is not None and not isinstance(upstream, str):
         raise ValueError("maintenance.upstream must be a GitHub repository URL")
-    url = urlsplit(upstream)
-    path = url.path.strip("/").split("/")
-    if (url.scheme != "https" or url.netloc != "github.com" or url.query or
-            url.fragment or len(path) != 2 or not all(path)):
-        raise ValueError("maintenance.upstream must be a GitHub repository URL")
+    if upstream is not None:
+        url = urlsplit(upstream)
+        path = url.path.strip("/").split("/")
+        if (url.scheme != "https" or url.netloc != "github.com" or url.query or
+                url.fragment or len(path) != 2 or not all(path)):
+            raise ValueError("maintenance.upstream must be a GitHub repository URL")
     if policy.get("ecosystems") != ["go"]:
         raise ValueError("maintenance currently supports only the Go ecosystem")
-    for key, allowed in (("security_scan", "daily"), ("upkeep_scan", "monthly")):
-        if policy.get(key, allowed) != allowed:
-            raise ValueError(f"maintenance.{key} must be {allowed}")
-    return {"upstream": f"{path[0]}/{path[1]}", "ecosystem": "go"}
+    security = policy.get("security_scan", "daily")
+    upkeep = policy.get("upkeep_scan", "monthly")
+    cap = policy.get("max_new_issues", 5)
+    if security not in ("daily", "weekly"):
+        raise ValueError("maintenance.security_scan must be daily or weekly")
+    if upkeep not in ("weekly", "monthly"):
+        raise ValueError("maintenance.upkeep_scan must be weekly or monthly")
+    if type(cap) is not int or not 1 <= cap <= 20:
+        raise ValueError("maintenance.max_new_issues must be between 1 and 20")
+    return {"upstream": f"{path[0]}/{path[1]}" if upstream else None,
+            "ecosystem": "go", "security_scan": security, "upkeep_scan": upkeep,
+            "max_new_issues": cap}
 
 # Every ticket tier, cheapest first; unlabelled tickets start at "tier".
 TIERS = ("local", "frontier")
