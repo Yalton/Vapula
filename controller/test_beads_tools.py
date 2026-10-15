@@ -394,12 +394,12 @@ class MigrateTests(unittest.TestCase):
     def make_db(self, root, name):
         path = Path(root, name)
         subprocess.run(["git", "init", "-q", str(path)], check=True)
-        subprocess.run(["bd", "init", "--prefix", "t", "--non-interactive", "--stealth", "-q"],
+        subprocess.run([REAL_BD, "init", "--prefix", "t", "--non-interactive", "--stealth", "-q"],
                        cwd=path, check=True, capture_output=True)
         return path
 
     def bd(self, path, *args):
-        return subprocess.run(["bd", "-C", str(path), *args], check=True, capture_output=True,
+        return subprocess.run([REAL_BD, "-C", str(path), *args], check=True, capture_output=True,
                               text=True).stdout
 
     def setUp(self):
@@ -412,6 +412,7 @@ class MigrateTests(unittest.TestCase):
         self.bd(self.local, "create", "Only local", "--id", "t-local")
         self.bd(self.local, "remember", "--key", "only-local", "--", "a local fact")
         self.migrate = load_migrate()
+        self.migrate.BD = REAL_BD
 
     def test_compare_lists_only_what_the_server_lacks(self):
         local, server = self.migrate.export(self.local), self.migrate.export(self.server)
