@@ -15,6 +15,58 @@ if ! git -C "$SRC" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo "deploy.sh must run from a git checkout: the payload is the tracked files" >&2
   exit 1
 fi
+
+force=no
+for arg in "$@"; do
+  case "$arg" in
+    --force) force=yes ;;
+    *) echo "usage: deploy.sh [--force]" >&2; exit 2 ;;
+  esac
+done
+
+# Never replace a controller this checkout does not contain. devhost records the
+# commit each deploy shipped (DEPLOYED.json, written below); a deploy from a
+# commit that lacks it would silently remove whatever that deploy added, as two
+# master deploys did to the unmerged maintenance scanner on 2026-10-14.
+head="$(git -C "$SRC" rev-parse HEAD)"
+branch="$(git -C "$SRC" rev-parse --abbrev-ref HEAD)"
+local_dirty=false
+[ -z "$(git -C "$SRC" status --porcelain -- .)" ] || local_dirty=true
+stamp="$(ssh "$HOST" "cat ${DEST}/DEPLOYED.json 2>/dev/null || true")"
+refusal="$(STAMP="$stamp" HEAD_SHA="$head" LOCAL_DIRTY="$local_dirty" SRC="$SRC" python3 - <<'PY'
+import json, os, subprocess
+stamp, head, src = os.environ["STAMP"].strip(), os.environ["HEAD_SHA"], os.environ["SRC"]
+if os.environ["LOCAL_DIRTY"] == "true":
+    print(f"uncommitted changes in {src}; commit them first so devhost runs a known commit")
+elif not stamp:
+    print("devhost has no deploy stamp, so what it runs is unknown; compare its files with this "
+          "commit, then rerun with --force to deploy and write the first stamp")
+else:
+    try:
+        deployed = json.loads(stamp)
+        commit, branch = str(deployed["commit"]), str(deployed.get("branch", "?"))
+        dirty = deployed.get("dirty") is True
+    except (ValueError, KeyError, TypeError):
+        print("devhost's deploy stamp is unreadable; check what it runs, then rerun with --force")
+    else:
+        if dirty:
+            print(f"devhost runs {commit[:12]} ({branch}) with uncommitted changes; land them, "
+                  "then rerun with --force")
+        elif subprocess.run(["git", "-C", src, "merge-base", "--is-ancestor", commit, head],
+                            capture_output=True).returncode != 0:
+            print(f"devhost runs {commit[:12]} ({branch}), which is not contained in {head[:12]}; "
+                  "merge it (or fetch it) first, or rerun with --force to discard it")
+PY
+)"
+if [ -n "$refusal" ]; then
+  if [ "$force" = yes ]; then
+    echo "WARNING: --force: deploying anyway: ${refusal}" >&2
+  else
+    echo "refusing to deploy: ${refusal}" >&2
+    exit 1
+  fi
+fi
+
 files=("agent-fleet-scan.py" "agent-fleet-watchdog.py")
 while IFS= read -r module; do
   files+=("$module")
@@ -101,6 +153,19 @@ for f in "${files[@]}"; do
   fi
 done
 [ "$failed" -eq 0 ] || { echo "deploy FAILED" >&2; exit 1; }
+
+# The code is in place now, so the stamp says so even if a later step fails.
+stamp_cmd="$(HEAD_SHA="$head" BRANCH="$branch" LOCAL_DIRTY="$local_dirty" DEST="$DEST" python3 - <<'PY'
+import json, os, shlex, time
+body = json.dumps({"commit": os.environ["HEAD_SHA"], "branch": os.environ["BRANCH"],
+                   "dirty": os.environ["LOCAL_DIRTY"] == "true",
+                   "deployed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+dest = os.environ["DEST"]
+print(f"printf '%s\\n' {shlex.quote(body)} | sudo tee {dest}/DEPLOYED.json.tmp >/dev/null"
+      f" && sudo mv {dest}/DEPLOYED.json.tmp {dest}/DEPLOYED.json")
+PY
+)"
+ssh "$HOST" "$stamp_cmd"
 
 # Named explicitly rather than globbed: only the files this deploy shipped are
 # compiled, never a stale module left in the controller directory.
