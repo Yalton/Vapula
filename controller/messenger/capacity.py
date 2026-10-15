@@ -9,10 +9,25 @@ from __future__ import annotations
 
 import time
 import math
+import json
+import http.client
+import sys
+import urllib.parse
+import urllib.request
 
 from fleet import broker_client, subscription, usage
 
 USAGE_STEP = 5  # a gate reason shows usage to this many percent, so a poll rewrites it only per step
+LOCAL_SLOT_WAIT = "waiting for a free model slot"
+
+
+def read_slots(model, endpoint):
+    """Read llama-server's slots for one local model, bypassing the OpenAI /v1 path."""
+    parts = urllib.parse.urlsplit(endpoint)
+    url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, "/slots",
+                                   urllib.parse.urlencode({"model": model}), ""))
+    with urllib.request.urlopen(url, timeout=2) as response:
+        return json.load(response)
 
 
 def _shown(percent, gate):
@@ -24,10 +39,43 @@ def _shown(percent, gate):
 
 
 class Capacity:
-    def __init__(self, status=broker_client.status, ttl=60.0, clock=time.monotonic, threshold=None):
+    def __init__(self, status=broker_client.status, ttl=60.0, clock=time.monotonic, threshold=None,
+                 slots=read_slots):
         self._status, self._ttl, self._clock = status, ttl, clock
         self._threshold = threshold  # a callable: the settings' usage gate; None: usage.THRESHOLD
         self._cached, self._at, self._error = None, None, ""
+        self._slots, self._slot_errors, self._slot_reservations = slots, set(), {}
+
+    def begin_tick(self):
+        """Forget provisional admissions; live slot state is read again on this tick."""
+        self._slot_reservations.clear()
+
+    def local_wait(self, model, endpoint):
+        """Reserve a free local slot for this tick, or return a visible wait reason.
+
+        An endpoint without a working /slots API cannot veto a launch. Only a
+        valid nonempty list where every available slot is occupied may gate it.
+        """
+        if not model or not endpoint:
+            return None
+        key = (endpoint, model)
+        try:
+            slots = self._slots(model, endpoint)
+            if not isinstance(slots, list) or not slots or not all(
+                    isinstance(slot, dict) and isinstance(slot.get("is_processing"), bool) for slot in slots):
+                raise ValueError("invalid /slots response")
+        except (OSError, ValueError, TypeError, http.client.HTTPException) as exc:
+            if endpoint not in self._slot_errors:
+                print(f"messenger: local model slots unavailable at {endpoint} ({exc}); allowing launches",
+                      file=sys.stderr)
+                self._slot_errors.add(endpoint)
+            return None
+        self._slot_errors.discard(endpoint)
+        free = sum(not slot["is_processing"] for slot in slots)
+        if free <= self._slot_reservations.get(key, 0):
+            return LOCAL_SLOT_WAIT
+        self._slot_reservations[key] = self._slot_reservations.get(key, 0) + 1
+        return None
 
     def _gate(self):
         value = self._threshold() if self._threshold is not None else None

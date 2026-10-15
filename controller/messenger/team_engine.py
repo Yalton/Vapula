@@ -17,7 +17,7 @@ from pathlib import Path
 
 from fleet import isolation, launch, project, recovery, settings as fleet_settings, usage
 from fleet.opencode_config import team_mcp_url
-from messenger import engine as base
+from messenger import capacity as capacity_gate, engine as base
 from messenger import lead, pieces, plan, review, spec_uploads, team as team_rules, team_messages, team_prompts
 from messenger.store import FINAL, Store, agent_address, hash_team_token, now
 
@@ -719,6 +719,9 @@ class TeamRunner:
                 raise RuntimeError(f"agent {agent or '(none)'} has no {location}; "
                                    f"no {kind} runs on a model without an agent")
             model = resolved.model
+            wait = self.e.local_slot_wait(provider, resolved)
+            if wait:
+                return None, wait
             attempt_id = self.store.new_attempt(job["id"], branch, str(workdir), provider,
                                                 runtime="opencode" if use_opencode else "openhands", model=model,
                                                 piece_id=piece_id, role=role, agent=agent,
@@ -927,6 +930,9 @@ class TeamRunner:
             self._restore_lead(job, checkpoints, job["reason"])  # step() records why
             raise
         if attempt_id is None:
+            if problem == capacity_gate.LOCAL_SLOT_WAIT:
+                self._restore_lead(job, checkpoints, f"waiting for the lead: {problem}")
+                return
             if resuming:
                 self._needs_you(job, f"local fallback lead could not start: {problem}")
                 return
@@ -1225,6 +1231,9 @@ class TeamRunner:
                       + ", ".join(repo_dir(repo) for repo, _ in verify_repos) if verify_repos else "")
                   + self._spec_hint(job, p["repo"]))
         if attempt_id is None:
+            if problem == capacity_gate.LOCAL_SLOT_WAIT:
+                self.store.update_piece(job["id"], p["id"], note=f"waiting: {problem}")
+                return
             if "no worker runs on a model without an agent" in problem:
                 reason = f"piece {p['id']} cannot start: {problem}; change the team or retry"
                 self.store.update_piece(job["id"], p["id"], note=reason)
@@ -1442,6 +1451,9 @@ class TeamRunner:
                                                                 job["id"], "builder", p["id"]))
                           + self._spec_hint(job, p["repo"]))
         if attempt_id is None:
+            if problem == capacity_gate.LOCAL_SLOT_WAIT:
+                self.store.update_piece(job["id"], p["id"], note=f"waiting for the reviewer: {problem}")
+                return
             return self._reviewer_failed(job, p, team, settings_doc, f"the reviewer could not start: {problem}",
                                          chosen.model)
         if p["note"] != note and not same_model:
@@ -1829,6 +1841,11 @@ class TeamRunner:
                 changed={r: recovery.changed_files(clones[r], ordered[r], "HEAD") for r in repos},
                 team_tools=self.team_tools) + self._spec_hint(job, repos[0]))
         if attempt_id is None:
+            if problem == capacity_gate.LOCAL_SLOT_WAIT:
+                # This pending state is also used when the fleet worker limit is full.
+                # It retries the final review on each tick without re-running the lead.
+                self.store.set_state(job["id"], "epic-final-pending", f"waiting for final review: {problem}")
+                return
             if resuming:
                 self._needs_you(job, f"local fallback final review could not start: {problem}")
                 return
