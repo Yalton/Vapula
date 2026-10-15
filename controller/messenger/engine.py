@@ -418,6 +418,13 @@ class Engine:
         if thread["reason"] != reason or not thread.get("held"):
             self.store.set_state(thread["id"], thread["state"], reason, held=True)
 
+    def local_slot_wait(self, provider, resolved):
+        """Admit a configured local engine before creating a worker attempt."""
+        if provider not in usage.LOCAL_TIERS or resolved is None:
+            return None
+        wait = self.capacity.local_wait(resolved.model, resolved.endpoint)
+        return wait if isinstance(wait, str) and wait else None
+
     def _ensure_repo(self, thread, *, team=False):
         """Create the private repository of a thread that named none; idempotent.
 
@@ -609,6 +616,10 @@ class Engine:
             model = self.opencode_runtime.model
         else:
             model = launch.launched_model(provider)
+        wait = self.local_slot_wait(provider, resolved)
+        if wait:
+            self._wait(thread, wait)
+            return
         attempt_id = self.store.new_attempt(thread["id"], branch, str(workdir), provider,
                                             bead_seq=n, runtime="opencode" if use_opencode else "openhands",
                                             model=model, agent=agent,
@@ -807,6 +818,10 @@ class Engine:
         if callable(getattr(self.cfg, "settings", None)) and not planner_agent:
             self.store.set_state(thread["id"], "queued",
                                  f"planner could not start: no active agent resolves for {planner}")
+            return
+        wait = self.local_slot_wait(planner, resolved)
+        if wait:
+            self._wait(thread, wait)
             return
         workdir = self.workspace_root / f"{thread['id']}-{thread['followups'] + 1}-plan"
         if quota_source is not None:
@@ -1789,6 +1804,7 @@ class Engine:
 
     def tick(self):
         with self.lock:
+            self.capacity.begin_tick()
             self._start_follow_ups()
             for thread in self.store.open_direct():
                 self.step(thread)
