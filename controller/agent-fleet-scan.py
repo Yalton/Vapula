@@ -1584,43 +1584,65 @@ def reconcile_known_merges(repos, bot, token):
         try:
             settings = project_settings(repo, token)
             reconcile_merged_pulls(repo, settings["integration_branch"], bot, token)
-            reconcile_maintenance_default(repo, token)
         except Exception as exc:
             view_registry.record_alert(f"Could not reconcile merged pulls for {repo}: {exc}")
             raise
+        # Closing a finding after promotion is bookkeeping: retried next scan,
+        # never a reason to stop reconciling the other repositories.
+        try:
+            reconcile_maintenance_default(repo, token)
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - alert and continue
+            view_registry.record_alert(f"Could not close promoted maintenance findings for {repo}: {exc}")
+            print(f"  {repo}: maintenance default reconciliation failed ({exc})", file=sys.stderr)
+
+
+MAINTENANCE_DEFAULT_CLOSED = "maintenance_default_closed"
 
 
 def reconcile_maintenance_default(repo, token):
     """Close a maintenance finding only after its exact merge reaches default."""
     index = beads.index_by_external_ref()
-    # This runs for every known repo on every pass. Only a closed maintenance
-    # bead of this repo can match below, so without one there is nothing to page.
-    if not any(ref.startswith(f"gitea-{repo}#") and bead.get("status") == "closed"
-               and ((bead.get("metadata") or {}).get("maintenance_issue") == "yes")
-               for ref, bead in index.items()):
+    # Every known repository passes through here each scan. Only a closed
+    # maintenance bead that recorded its completion PR and whose finding has
+    # not been closed yet has anything to promote; the rest cost no Gitea calls.
+    prefix = f"gitea-{repo}#"
+    pending = {ref for ref, bead in index.items()
+               if ref.startswith(prefix) and bead.get("status") == "closed"
+               and (bead.get("metadata") or {}).get("maintenance_issue") == "yes"
+               and (bead.get("metadata") or {}).get("completion_pr")
+               # Keyed to the PR, so a reopened finding with a new completion
+               # PR is reconsidered without anyone having to clear the marker.
+               and str((bead.get("metadata") or {}).get(MAINTENANCE_DEFAULT_CLOSED) or "")
+               != str((bead.get("metadata") or {}).get("completion_pr"))}
+    if not pending:
         return
     default = gitea(f"/repos/{repo}", token)["default_branch"]
     for page in range(1, 101):
         pulls = gitea(f"/repos/{repo}/pulls?state=closed&limit=50&page={page}", token) or []
         for pull in pulls:
             number = pull_issue_number(pull)
-            bead = index.get(f"gitea-{repo}#{number}") if number is not None else None
-            metadata = (bead or {}).get("metadata") or {}
-            if not bead or metadata.get("maintenance_issue") != "yes":
+            ref = f"gitea-{repo}#{number}" if number is not None else None
+            if ref not in pending:
                 continue
+            bead = index[ref]
+            metadata = bead.get("metadata") or {}
             if (str(metadata.get("completion_pr", "")) != str(pull.get("number", ""))
                     or not metadata.get("candidate_commit")
                     or metadata["candidate_commit"] != (pull.get("head") or {}).get("sha")
-                    or bead.get("status") != "closed"
                     or not (pull.get("merged") or pull.get("has_merged"))):
-                continue
-            merge_sha = pull.get("merge_commit_sha")
-            if not merge_sha or not recovery.is_ancestor(repo_url(repo), merge_sha, default, token=token):
                 continue
             issue = gitea(f"/repos/{repo}/issues/{number}", token)
             if issue.get("state") != "closed":
+                merge_sha = pull.get("merge_commit_sha")
+                if not merge_sha or not recovery.is_ancestor(repo_url(repo), merge_sha, default, token=token):
+                    continue
                 gitea(f"/repos/{repo}/issues/{number}", token, "PATCH", {"state": "closed"})
-        if len(pulls) < 50:
+            # Closed here or by a human: either way there is nothing left to do.
+            beads.set_metadata(bead["id"], **{MAINTENANCE_DEFAULT_CLOSED: str(pull["number"])})
+            pending.discard(ref)
+        if len(pulls) < 50 or not pending:
             return
     raise ValueError("maintenance merged pull pagination limit reached")
 
@@ -2211,6 +2233,68 @@ def _held_tier(bead, blocked, token):
     return label if label in blocked else None
 
 
+MAINTENANCE_WAIT_LABEL = "maintenance-wait"
+
+
+def _is_maintenance_bead(bead):
+    metadata = bead.get("metadata") or {}
+    return (metadata.get("maintenance_issue") == "yes"
+            or maintenance.is_maintenance_issue(bead.get("description")))
+
+
+def gate_maintenance_concurrency():
+    """Hold queued maintenance in repositories already running maintenance.
+
+    Maintenance is unattended, slow, and shares one local model server, so a
+    repository's advisory issues form a chain: while one maintenance bead is in
+    progress (worker running, verifying, or publishing) every queued one in that
+    repository waits. bd excludes by label, not by repository, so the wait is a
+    label recomputed every scan: added in busy repositories, removed elsewhere.
+    Which queued bead goes next is left to bd's own claim order; dispatch's
+    post-claim guard admits at most one per repository per scan. Stuck beads
+    need a human and do not block the chain. Ordinary tickets are untouched.
+
+    Returns the set of busy repositories for that guard.
+    """
+    def stuck(bead):
+        return STUCK_LABEL in (bead.get("labels") or []) or \
+            (bead.get("metadata") or {}).get("phase") == PHASE_STUCK
+
+    rows = [bead for bead in beads.list_all()
+            if (bead.get("metadata") or {}).get("repo") and _is_maintenance_bead(bead)]
+    busy = {bead["metadata"]["repo"] for bead in rows
+            if bead.get("status") == "in_progress" and not stuck(bead)}
+    for bead in rows:
+        if bead.get("status") != "open":
+            continue
+        waiting = MAINTENANCE_WAIT_LABEL in (bead.get("labels") or [])
+        if bead["metadata"]["repo"] in busy and not waiting:
+            beads.add_label(bead["id"], MAINTENANCE_WAIT_LABEL)
+        elif bead["metadata"]["repo"] not in busy and waiting:
+            beads.remove_label(bead["id"], MAINTENANCE_WAIT_LABEL)
+    return busy
+
+
+def admit_maintenance_claim(bead, busy):
+    """Post-claim guard: True if this claim may launch.
+
+    A maintenance claim in a busy repository, or any maintenance claim when the
+    busy set is unknown (the gate failed), goes back to the queue with the wait
+    label so the same scan cannot claim it again. This is what enforces one
+    worker per repository even for beads synced since the last gate.
+    """
+    if not _is_maintenance_bead(bead):
+        return True
+    repo = (bead.get("metadata") or {}).get("repo")
+    if busy is not None and repo not in busy:
+        return True
+    beads.reopen(bead["id"])
+    beads.add_label(bead["id"], MAINTENANCE_WAIT_LABEL)
+    why = "maintenance gate unavailable" if busy is None else "another maintenance worker is active"
+    print(f"  {work_name(bead.get('metadata') or {})}: waits; {why} in {repo}")
+    return False
+
+
 def dispatch(token, bot, max_spawn, dry_run, used=None):
     """Claim ready beads and start a worker for each.
 
@@ -2226,7 +2310,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     blocked = usage.unavailable_tiers(used) + missing
     exclude = (blocked
                + ["tier:claude", "tier:codex", "tier:local-coder", STUCK_LABEL,
-                  sync.WAITING_LABEL, sync.EDITED_LABEL])
+                  sync.WAITING_LABEL, sync.EDITED_LABEL, MAINTENANCE_WAIT_LABEL])
     if dry_run:
         # Read-only: claiming here would leave beads in_progress with no worker
         # behind them, which is the opposite of what a dry run is for.
@@ -2263,6 +2347,17 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         why = (getattr(exc, "stderr", None) or "").strip()
         print(f"  CI precheck skipped ({exc}{': ' + why if why else ''})", file=sys.stderr)
 
+    # Fail closed: with no busy set, the post-claim guard holds every
+    # maintenance claim this scan while ordinary tickets dispatch as usual.
+    try:
+        busy_maintenance = gate_maintenance_concurrency()
+    except ScanTimeout:
+        raise
+    except Exception as exc:  # noqa: BLE001 - reported, maintenance held this scan
+        busy_maintenance = None
+        print(f"  maintenance concurrency gate failed ({one_line(exc, token)}); "
+              "holding maintenance this scan", file=sys.stderr)
+
     spawned = 0
     while spawned < max_spawn:
         bead = beads.ready_claim(actor=FLEET_ACTOR, exclude_labels=exclude)
@@ -2294,6 +2389,16 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                 beads.reopen(bead["id"])
                 print(f"  {work_name(bead['metadata'])}: unlabelled, resolves to {resolved}; left unclaimed")
                 continue
+        try:
+            if not admit_maintenance_claim(bead, busy_maintenance):
+                continue
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - never strand the claim
+            beads.reopen(bead["id"])
+            print(f"  {work_name(bead.get('metadata') or {})}: maintenance hold failed "
+                  f"({one_line(exc, token)}); bead reopened", file=sys.stderr)
+            break
         metadata = bead.get("metadata") or {}
         repo, number = metadata["repo"], metadata.get("issue")
         source = bead_source(metadata)
@@ -2358,6 +2463,8 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                            attempt_kind="normal",
                            publication_state="prepared")
         set_phase(bead, PHASE_RUNNING, publication_state="running")
+        if busy_maintenance is not None and _is_maintenance_bead(bead):
+            busy_maintenance.add(repo)
         spawned += 1
         print(f"  {work_name(metadata)}: claimed {bead['id']} and spawned {worker.conversation}")
     return spawned
