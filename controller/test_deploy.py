@@ -32,6 +32,9 @@ FAKE_SSH = textwrap.dedent("""\
         # docker/systemctl, so its fail-closed branches are exercised.
         import subprocess
         sys.exit(subprocess.run(["bash", "-c", command]).returncode)
+    if "DEPLOYED.json" in command and command.lstrip().startswith("cat "):
+        print(os.environ.get("FAKE_STAMP", ""))
+        sys.exit(0)
     if command == "mktemp -d /tmp/fleet-deploy.XXXXXXXXXX":
         print("/tmp/fleet-deploy.ABCDEFGHIJ")
         sys.exit(0)
@@ -188,7 +191,8 @@ class DeployTests(unittest.TestCase):
     def deploy(self, *, active="yes", before="a", after="b", workers="", direct="", icc="false",
                ok=True, script=None, timer="enabled active", docker_fails=False, scanning="no",
                restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)", eyesol8_rev=None,
-               pin_fails=False, beads=None, ports=PORTS_BLOCKED, io_etc=None, io_state=None):
+               pin_fails=False, beads=None, ports=PORTS_BLOCKED, io_etc=None, io_state=None,
+               args=("--force",), stamp=None):
         with tempfile.TemporaryDirectory() as tmp:
             eyesol8_url, rev = eyesol8_repo(Path(tmp))
             bin_dir = Path(tmp) / "bin"
@@ -234,8 +238,9 @@ class DeployTests(unittest.TestCase):
                    "FAKE_RESTART_RC": str(restart_rc), "FAKE_BD_VERSION": bd_version,
                    "FAKE_PIN_FAIL": "yes" if pin_fails else "no", "FAKE_PORTS": ports,
                    "FLEET_EYESOL8_REPO": eyesol8_url, "FLEET_EYESOL8_REV": eyesol8_rev or rev,
+                   **({} if stamp is None else {"FAKE_STAMP": stamp}),
                    **beads_env, **io_env}
-            result = subprocess.run(["bash", str(script or SRC / "deploy.sh")], env=env, text=True,
+            result = subprocess.run(["bash", str(script or SRC / "deploy.sh"), *args], env=env, text=True,
                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
             log_path = Path(tmp) / "log"
             log = log_path.read_text().splitlines() if log_path.exists() else []
@@ -984,3 +989,98 @@ class DeployTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeployGuardTests(unittest.TestCase):
+    """deploy.sh must not replace a devhost controller it cannot prove it contains."""
+
+    deploy = DeployTests.deploy
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.repo = Path(self._tmp.name) / "checkout"
+        (self.repo / "controller").mkdir(parents=True)
+        self.git("init", "-q", "-b", "master")
+        (self.repo / "controller" / "deploy.sh").write_text((SRC / "deploy.sh").read_text())
+        self.commit("deployed")
+        self.deployed = self.rev("HEAD")
+        self.git("switch", "-q", "-c", "side")
+        self.commit("only on a side branch")
+        self.side = self.rev("HEAD")
+        self.git("switch", "-q", "master")
+        self.commit("newer master")
+        self.script = self.repo / "controller" / "deploy.sh"
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                               *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    def rev(self, ref):
+        return self.git("rev-parse", ref)
+
+    def commit(self, message):
+        (self.repo / "controller" / "marker.txt").write_text(message)
+        self.git("add", ".")
+        self.git("commit", "-qm", message)
+
+    def guarded(self, stamp, args=()):
+        return self.deploy(script=self.script, ok=False, args=args,
+                           stamp="" if stamp is None else json.dumps(stamp))
+
+    def assert_refused(self, result, log, text):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(text, result.stderr)
+        self.assertFalse(any("mktemp -d /tmp/fleet-deploy" in line for line in log), log)
+
+    def test_no_stamp_on_devbox_refuses(self):
+        result, log = self.guarded(None)
+        self.assert_refused(result, log, "no deploy stamp")
+        self.assertIn("--force", result.stderr)
+
+    def test_a_deployed_commit_missing_from_head_refuses_and_names_it(self):
+        result, log = self.guarded({"commit": self.side, "branch": "side", "dirty": False})
+        self.assert_refused(result, log, "not contained in")
+        self.assertIn(self.side[:12], result.stderr)
+        self.assertIn("side", result.stderr)
+
+    def test_a_dirty_deploy_on_devbox_refuses(self):
+        result, log = self.guarded({"commit": self.deployed, "branch": "master", "dirty": True})
+        self.assert_refused(result, log, "uncommitted changes")
+
+    def test_an_unknown_deployed_commit_refuses(self):
+        result, log = self.guarded({"commit": "f" * 40, "branch": "elsewhere", "dirty": False})
+        self.assert_refused(result, log, "not contained in")
+
+    def test_a_dirty_local_checkout_refuses(self):
+        (self.repo / "controller" / "marker.txt").write_text("edited")
+        result, log = self.guarded({"commit": self.deployed, "branch": "master", "dirty": False})
+        self.assert_refused(result, log, "uncommitted changes in")
+
+    def test_an_ancestor_deploy_passes_the_guard(self):
+        result, log = self.guarded({"commit": self.deployed, "branch": "master", "dirty": False})
+        self.assertNotIn("refusing", result.stderr)
+        self.assertTrue(any("is-active --quiet fleet-broker" in line for line in log), log)
+
+    def test_force_skips_the_guard_with_a_warning(self):
+        result, log = self.guarded({"commit": self.side, "branch": "side", "dirty": False}, args=("--force",))
+        self.assertNotIn("refusing", result.stderr)
+        self.assertIn("WARNING", result.stderr)
+        self.assertTrue(any("is-active --quiet fleet-broker" in line for line in log), log)
+
+    def test_unknown_arguments_are_refused(self):
+        result, log = self.guarded(None, args=("--frce",))
+        self.assert_refused(result, log, "usage")
+
+
+class DeployStampTests(unittest.TestCase):
+    deploy = DeployTests.deploy
+    index = staticmethod(DeployTests.index)
+    def test_a_successful_deploy_stamps_the_commit_after_the_files_verify(self):
+        _, log = self.deploy()
+        head = subprocess.run(["git", "-C", str(SRC), "rev-parse", "HEAD"], check=True,
+                              capture_output=True, text=True).stdout.strip()
+        stamp = self.index(log, "DEPLOYED.json.tmp")
+        self.assertIn(head, log[stamp])
+        self.assertGreater(stamp, self.index(log, "sudo sha256sum"))
+        self.assertLess(stamp, self.index(log, "py_compile"))
