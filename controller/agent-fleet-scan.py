@@ -35,6 +35,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -42,7 +43,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, beads, broker_client, isolation, launch, merge, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
+from fleet import bead_work, beads, broker_client, isolation, launch, maintenance, merge, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 
 # Configuration comes from the environment when present, so tests and the host
@@ -1148,9 +1149,16 @@ def merge_ready_pulls(repo, branch, bot, token):
             bead = index.get(ref) if ref else None
             handle_unmergeable_pull(repo, pull, bead, token)
             continue
+        ref = pull_work_ref(repo, pull)
+        bead = index.get(ref) if ref else None
+        metadata = (bead or {}).get("metadata") or {}
+        if metadata.get("maintenance_issue") == "yes" and metadata.get("candidate_commit") != sha:
+            if not reverify_refreshed_maintenance_head(repo, pull, bead, token):
+                continue
         try:
             gitea(f"/repos/{repo}/pulls/{pull['number']}/merge", token, "POST",
-                  {"Do": "merge"})
+                  {"Do": "merge", "head_commit_id": sha} if metadata.get("maintenance_issue") == "yes"
+                  else {"Do": "merge"})
         except RuntimeError as exc:
             print(f"  {repo}!{pull['number']}: merge deferred ({exc})")
             continue
@@ -1162,6 +1170,75 @@ def merge_ready_pulls(repo, branch, bot, token):
             continue
         complete_merged_pull(repo, pull, index, token)
     return merged
+
+
+def reverify_refreshed_maintenance_head(repo, pull, bead, token):
+    """Accept a base-refresh SHA only after repeating the source maintenance gates."""
+    metadata = (bead or {}).get("metadata") or {}
+    head = (pull.get("head") or {}).get("sha")
+    old = metadata.get("candidate_commit")
+    if (not bead or bead.get("status") != "in_progress"
+            or metadata.get("phase") != PHASE_AWAITING_CI or not old or not head):
+        print(f"  {repo}!{pull['number']}: refreshed maintenance head lacks an active candidate")
+        return False
+    if verify_deferred(bead, token):
+        return False
+    try:
+        settings = project_settings(repo, token)
+        extend_deadline_for_verify(settings.get("verify_timeout_seconds"))
+        if not recovery.is_ancestor(repo_url(repo), old, head, token=token):
+            print(f"  {repo}!{pull['number']}: refreshed head lost verified candidate")
+            return False
+        with tempfile.TemporaryDirectory(prefix="fleet-maintenance-refresh-") as directory:
+            workspace, checked = recovery.prepare(
+                Path(directory) / "candidate", repo_url(repo),
+                (pull.get("head") or {}).get("ref") or "candidate", token=token, source=head)
+            if checked != head:
+                raise RuntimeError("refreshed checkout differs from pull request head")
+            candidate = recovery.Candidate(workspace, head, False, "refreshed pull request")
+            verification = recovery.verify(candidate, settings["verify_command"],
+                                           timeout_seconds=settings.get("verify_timeout_seconds"))
+            if not verification.passed:
+                print(f"  {repo}!{pull['number']}: refreshed source verification failed: "
+                      f"{one_line(verification.detail, token)}")
+                return False
+            findings = tamper.committed_findings(workspace, old)
+            if findings:
+                print(f"  {repo}!{pull['number']}: refreshed tests altered: "
+                      f"{tamper.describe(findings)}")
+                return False
+            kind = metadata.get("maintenance_target_kind")
+            if kind == "dependency":
+                passed, detail = maintenance.verify_dependency_candidate(
+                    workspace, {"id": metadata["maintenance_target_id"],
+                                "component": metadata["maintenance_target_component"]})
+            elif kind == "application":
+                passed, detail = maintenance.verify_application_candidate(
+                    candidate, isolation.verify,
+                    baseline_commit=metadata.get("maintenance_baseline_commit"))
+            elif kind in (None, ""):
+                passed, detail = True, ""
+            else:
+                raise RuntimeError(f"unknown maintenance target kind: {kind}")
+            if not passed:
+                print(f"  {repo}!{pull['number']}: refreshed maintenance check failed: "
+                      f"{one_line(detail, token)}")
+                return False
+        current = gitea(f"/repos/{repo}/pulls/{pull['number']}", token)
+        if (current.get("head") or {}).get("sha") != head:
+            print(f"  {repo}!{pull['number']}: head moved during verification")
+            return False
+        beads.set_metadata(bead["id"], candidate_commit=head,
+                           verification_result="passed", maintenance_check=detail or
+                           metadata.get("maintenance_check", ""))
+        print(f"  {repo}!{pull['number']}: independently verified refreshed head {head[:12]}")
+        return True
+    except ScanTimeout:
+        raise
+    except Exception as exc:
+        print(f"  {repo}!{pull['number']}: refreshed verification deferred "
+              f"({one_line(exc, token)})", file=sys.stderr)
+        return False
 
 
 def handle_unmergeable_pull(repo, pull, bead, token):
@@ -1383,7 +1460,7 @@ def settle_merged_work(bead, token, repo, issue_number=None):
     try:
         if issue_number is not None:
             issue = gitea(f"/repos/{repo}/issues/{issue_number}", token) or {}
-            if issue.get("state") != "closed":
+            if issue.get("state") != "closed" and (bead.get("metadata") or {}).get("maintenance_issue") != "yes":
                 gitea(f"/repos/{repo}/issues/{issue_number}", token, "PATCH", {"state": "closed"})
         if bead.get("status") != "closed":
             beads.close(bead["id"])
@@ -1507,9 +1584,45 @@ def reconcile_known_merges(repos, bot, token):
         try:
             settings = project_settings(repo, token)
             reconcile_merged_pulls(repo, settings["integration_branch"], bot, token)
+            reconcile_maintenance_default(repo, token)
         except Exception as exc:
             view_registry.record_alert(f"Could not reconcile merged pulls for {repo}: {exc}")
             raise
+
+
+def reconcile_maintenance_default(repo, token):
+    """Close a maintenance finding only after its exact merge reaches default."""
+    index = beads.index_by_external_ref()
+    # This runs for every known repo on every pass. Only a closed maintenance
+    # bead of this repo can match below, so without one there is nothing to page.
+    if not any(ref.startswith(f"gitea-{repo}#") and bead.get("status") == "closed"
+               and ((bead.get("metadata") or {}).get("maintenance_issue") == "yes")
+               for ref, bead in index.items()):
+        return
+    default = gitea(f"/repos/{repo}", token)["default_branch"]
+    for page in range(1, 101):
+        pulls = gitea(f"/repos/{repo}/pulls?state=closed&limit=50&page={page}", token) or []
+        for pull in pulls:
+            number = pull_issue_number(pull)
+            bead = index.get(f"gitea-{repo}#{number}") if number is not None else None
+            metadata = (bead or {}).get("metadata") or {}
+            if not bead or metadata.get("maintenance_issue") != "yes":
+                continue
+            if (str(metadata.get("completion_pr", "")) != str(pull.get("number", ""))
+                    or not metadata.get("candidate_commit")
+                    or metadata["candidate_commit"] != (pull.get("head") or {}).get("sha")
+                    or bead.get("status") != "closed"
+                    or not (pull.get("merged") or pull.get("has_merged"))):
+                continue
+            merge_sha = pull.get("merge_commit_sha")
+            if not merge_sha or not recovery.is_ancestor(repo_url(repo), merge_sha, default, token=token):
+                continue
+            issue = gitea(f"/repos/{repo}/issues/{number}", token)
+            if issue.get("state") != "closed":
+                gitea(f"/repos/{repo}/issues/{number}", token, "PATCH", {"state": "closed"})
+        if len(pulls) < 50:
+            return
+    raise ValueError("maintenance merged pull pagination limit reached")
 
 
 def fetch_file(repo, path, token):
@@ -2238,6 +2351,10 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                            starting_sha=starting_sha,
                            destination_branch=settings["integration_branch"],
                            issue_title=issue.get("title", ""),
+                           maintenance_issue=("yes" if maintenance.is_maintenance_issue(issue.get("body")) else ""),
+                           maintenance_target_kind=(maintenance.target_from_issue(issue.get("body")) or {}).get("kind", ""),
+                           maintenance_target_id=(maintenance.target_from_issue(issue.get("body")) or {}).get("id", ""),
+                           maintenance_target_component=(maintenance.target_from_issue(issue.get("body")) or {}).get("component", ""),
                            attempt_kind="normal",
                            publication_state="prepared")
         set_phase(bead, PHASE_RUNNING, publication_state="running")
@@ -2870,8 +2987,12 @@ def pull_request_payload(metadata, branch, base):
     if source:
         return {"title": metadata.get("issue_title") or f"Bead {source[1]}",
                 "body": bead_work.pr_body(source[1]), "head": branch, "base": base}
+    maintenance_check = metadata.get("maintenance_check", "")
     return {"title": metadata.get("issue_title") or f"Fix issue {metadata['issue']}",
-            "body": f"Closes #{metadata['issue']}", "head": branch, "base": base}
+            "body": (f"{'Refs' if metadata.get('maintenance_issue') == 'yes' else 'Closes'} "
+                     f"#{metadata['issue']}" +
+                     (f"\n\nMaintenance check: {maintenance_check}" if maintenance_check else "")),
+            "head": branch, "base": base}
 
 
 def commit_subject(metadata, ci):
@@ -3495,6 +3616,19 @@ def _finalize_terminal_candidate(bead, token):
             learned = bead_work.read_learned(workspace)
             if learned:
                 beads.set_metadata(bead["id"], learned=json.dumps(learned))
+        outcome = None
+        if metadata.get("maintenance_issue") == "yes":
+            if metadata.get("maintenance_outcome_status"):
+                outcome = {"status": metadata["maintenance_outcome_status"],
+                           "evidence": metadata["maintenance_outcome_evidence"]}
+            else:
+                outcome = maintenance.read_outcome(workspace)
+                if outcome:
+                    beads.set_metadata(bead["id"],
+                                       maintenance_outcome_status=outcome["status"],
+                                       maintenance_outcome_evidence=outcome["evidence"])
+            if outcome:
+                Path(workspace, maintenance.OUTCOME_FILE).unlink(missing_ok=True)
         # The worker checkout is untrusted: import its files into a fresh
         # controller clone and let Git inspect only that clone.
         controller_workspace = Path(workspace).with_name(Path(workspace).name + "-controller")
@@ -3503,6 +3637,12 @@ def _finalize_terminal_candidate(bead, token):
             token=token, starting_sha=metadata["starting_sha"],
         )
         if not candidate:
+            if outcome and normal:
+                maintenance.post_assessment(metadata["repo"], metadata["issue"],
+                                            bead["id"], outcome, token, gitea)
+                beads.close(bead["id"])
+                print(f"  {work_name(metadata)}: maintenance assessment; issue remains open")
+                return True
             # An unchanged normal worker has no candidate state to preserve.
             # Return it via a durable retry transition; changed-but-invalid
             # candidates still take the retained-candidate path below.
@@ -3513,6 +3653,11 @@ def _finalize_terminal_candidate(bead, token):
             return True
         if recovery.publication_rejected(candidate):
             queue_retained_repair(bead, token, candidate.detail)
+            return True
+        if outcome:
+            beads.set_metadata(bead["id"], maintenance_outcome_status="",
+                               maintenance_outcome_evidence="")
+            queue_retained_repair(bead, token, "maintenance outcome cannot accompany code changes")
             return True
         set_phase(bead, PHASE_VERIFYING, candidate_head=candidate.head)
         settings = project_settings(metadata["repo"], token)
@@ -3530,6 +3675,24 @@ def _finalize_terminal_candidate(bead, token):
         if tampering:
             mark_test_tamper_stuck(bead, token, tamper.describe(tampering))
             return True
+        maintenance_check = ""
+        if metadata.get("maintenance_target_kind") == "dependency":
+            passed, maintenance_check = maintenance.verify_dependency_candidate(
+                candidate.workspace, {"id": metadata["maintenance_target_id"],
+                                      "component": metadata["maintenance_target_component"]})
+            if not passed:
+                queue_retained_repair(bead, token, maintenance_check)
+                return True
+        elif metadata.get("maintenance_target_kind") == "application":
+            passed, maintenance_check = maintenance.verify_application_candidate(
+                candidate, isolation.verify)
+            if not passed:
+                queue_retained_repair(bead, token, maintenance_check)
+                return True
+            beads.set_metadata(bead["id"], maintenance_baseline_commit=candidate.head)
+        if maintenance_check:
+            beads.set_metadata(bead["id"], maintenance_check=maintenance_check)
+            metadata = {**metadata, "maintenance_check": maintenance_check}
         commit = recovery.commit(candidate, commit_subject(metadata, ci))
         set_phase(bead, PHASE_VERIFYING, candidate_commit=commit,
                   publication_state="committed", verification_result="passed")
@@ -3609,6 +3772,23 @@ def _finalize_conflict_candidate(bead, token):
             if findings:
                 mark_repair_stuck(bead, token, tamper.describe(findings))
                 return True
+            if metadata.get("maintenance_target_kind") == "dependency":
+                passed, detail = maintenance.verify_dependency_candidate(
+                    candidate.workspace, {"id": metadata["maintenance_target_id"],
+                                          "component": metadata["maintenance_target_component"]})
+                if not passed:
+                    mark_repair_stuck(bead, token, detail)
+                    return True
+            elif metadata.get("maintenance_target_kind") == "application":
+                baseline = metadata.get("maintenance_baseline_commit")
+                if not baseline:
+                    mark_repair_stuck(bead, token, "application regression baseline is missing")
+                    return True
+                passed, detail = maintenance.verify_application_candidate(
+                    candidate, isolation.verify, baseline_commit=baseline)
+                if not passed:
+                    mark_repair_stuck(bead, token, detail)
+                    return True
             commit = recovery.commit_conflict(candidate, head, base,
                                               f"Resolve integration conflict for {subject}")
             set_phase(bead, PHASE_CONFLICT_VERIFYING, candidate_commit=commit,
@@ -3854,6 +4034,7 @@ Issue body:
 {issue_body}
 {memory_step}
 {module_step}
+{maintenance_step}
 1. cd {workdir}; it is already checked out on its candidate branch. Do not delete it or change its remote.
 2. Read the supplied issue context below.
    Read the modules you are about to build on before you use them. Another agent
@@ -4006,6 +4187,19 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
         issue_title=issue.get("title", ""), issue_body=issue.get("body", ""),
         verify_command=settings.get("verify_command", "python -m unittest discover -s tests -v"),
         memory_step=memory_step, module_step=module_prompt(modules),
+        maintenance_step=(
+            "For this maintenance issue, establish whether the source is affected. "
+            "If you cannot produce a verified patch, make no source changes and write "
+            f"{maintenance.OUTCOME_FILE} in the workdir as JSON with exactly "
+            "{\"status\": \"not_applicable\" or \"unresolved\", "
+            "\"evidence\": \"at least 20 characters of concrete source-backed reasoning\"}. "
+            "Never call an uncertain finding fixed.\n"
+            "For an application security patch, add a focused regression check "
+            "that fails against the starting source and passes after your change. "
+            f"Write {maintenance.REGRESSION_FILE} with JSON keys `command`, `test_paths`, "
+            "optional `fixture_paths`, `expected_failure`, and `evidence`. "
+            "The old run must show the expected assertion failure.\n"
+            if maintenance.is_maintenance_issue(issue.get("body")) else ""),
     )
     if dry_run:
         label = f"{repo} {bead_id}" if bead_id else f"{repo}#{number}"
@@ -4174,6 +4368,27 @@ def _main():
     repos = tracked_repos(token)
     print(f"bot {bot} tracks {len(repos)} repo(s): {', '.join(repos)}")
 
+    phase("maintenance-discovery")
+    maintenance_failed = False
+    for repo in repos:
+        try:
+            result = maintenance.scan_repo(
+                repo, token, gitea, fetch_file_for_preflight,
+                STATE_DIR / "maintenance", dry_run=args.dry_run)
+            if result["status"] == "scanned":
+                print(f"  {repo}: maintenance inventory {len(result['inventory']['modules'])} "
+                      f"module(s), {result['created']} candidate(s), "
+                      f"{result['deferred']} deferred")
+        except Exception as exc:  # one repository must not halt the others
+            maintenance_failed = True
+            detail = one_line(exc, token)
+            print(f"  {repo}: maintenance scan incomplete ({detail})", file=sys.stderr)
+            if not args.dry_run:
+                try:
+                    view_registry.record_alert(f"{repo}: maintenance scan incomplete ({detail})")
+                except Exception:
+                    pass
+
     # Gitea is projected into Beads first, so the queue this scan dispatches from
     # reflects issues and dependencies as they are right now. Reconcile then hands
     # back anything whose worker died, before new work is claimed.
@@ -4276,7 +4491,7 @@ def _main():
     # reading as a quiet scan that found nothing to do.
     if not args.dry_run and not queue_failed:
         (STATE_DIR / SCAN_HEARTBEAT).touch()
-    return 1 if queue_failed else 0
+    return 1 if queue_failed or maintenance_failed else 0
 
 
 def main():

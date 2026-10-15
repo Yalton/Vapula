@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
-from fleet import isolation
+from fleet import isolation, project
 
 
 class IsolationTests(unittest.TestCase):
@@ -101,6 +101,22 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(launch[launch.index("--network") + 1], "none")
         self.assertIn("/home/openhands:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700", launch)
         self.assertNotIn(str(source), " ".join(launch))
+
+    @patch("fleet.isolation.subprocess.run")
+    def test_verifier_preserves_submitted_go_vendor_tree(self, run):
+        def docker_result(args, **_kwargs):
+            if len(args) > 1 and args[1] == "inspect":
+                return subprocess.CompletedProcess(args, 1, "", "No such object")
+            return subprocess.CompletedProcess(args, 0, "ok\n", "")
+        run.side_effect = docker_result
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            (source / "vendor").mkdir(parents=True)
+            (source / "vendor" / "modules.txt").write_text("submitted vendor tree")
+            (source / "go.mod").write_text("module example.test/pilot\ngo 1.20\n")
+            passed, _ = isolation.verify(source, "go test -mod=vendor ./...")
+        self.assertTrue(passed)
+        self.assertFalse(any("go mod vendor" in str(c.args[0]) for c in run.call_args_list))
 
     @patch("fleet.isolation._run")
     def test_running_workers_lists_only_fleet_worker_names(self, run):
@@ -264,23 +280,26 @@ class IsolationTests(unittest.TestCase):
 
     @patch("fleet.isolation.stop_worker")
     @patch("fleet.isolation._run")
-    def test_only_old_created_or_exited_verifiers_are_reaped(self, run, stop):
+    def test_only_old_verifier_and_go_vendor_containers_are_reaped(self, run, stop):
+        # A verify run is capped at VERIFY_TIMEOUT_RANGE's 3600 s, so a verifier or Go
+        # vendoring container older than STALE_VERIFIER_SECONDS (7200 s) is hung even
+        # if Docker still reports it running. Workers are never reaped here.
+        self.assertGreater(isolation.STALE_VERIFIER_SECONDS, project.VERIFY_TIMEOUT_RANGE[1])
         run.return_value.stdout = (
             "fleet-verifier-00000000000000aa\t2026-10-04 08:00:00 +0000 UTC\n"
             "fleet-verifier-00000000000000bb\t2026-10-04 09:59:00 +0000 UTC\n"
+            "fleet-go-vendor-00000000000000ee\t2026-10-04 07:00:00 +0000 UTC\n"
             "fleet-worker-00000000000000cc\t2026-10-01 00:00:00 +0000 UTC\n"
             "fleet-verifier-00000000000000dd\tgarbage\n")
         now = isolation._docker_created_at("2026-10-04 10:00:00 +0000 UTC")
         with patch("fleet.isolation.time.time", return_value=now):
             removed = isolation.reap_stale_verifiers()
-        self.assertEqual(removed, ["fleet-verifier-00000000000000aa"])
-        stop.assert_called_once_with("fleet-verifier-00000000000000aa")
+        self.assertEqual(removed, ["fleet-verifier-00000000000000aa", "fleet-go-vendor-00000000000000ee"])
+        self.assertEqual([c.args[0] for c in stop.call_args_list], removed)
         argv = run.call_args.args[0]
         self.assertIn("--all", argv)
-        self.assertIn("name=^fleet-verifier-", argv)
-        self.assertIn("status=created", argv)
-        self.assertIn("status=exited", argv)
-        self.assertNotIn("status=running", argv)
+        for status in ("created", "exited", "running"):
+            self.assertIn(f"status={status}", argv)
 
     @patch("fleet.isolation.stop_worker")
     @patch("fleet.isolation._run", side_effect=OSError("no docker"))

@@ -366,7 +366,7 @@ def _docker_created_at(value: str) -> float | None:
 
 
 def reap_stale_verifiers(max_age_seconds: float = STALE_VERIFIER_SECONDS) -> list[str]:
-    """Remove fleet-verifier containers left Created or Exited for too long.
+    """Remove verifier and Go vendor containers left Created or Exited too long.
 
     Verifier names are controller-owned and a live verifier is Running, or
     Created/Exited only for the seconds around its run. One older than
@@ -374,8 +374,9 @@ def reap_stale_verifiers(max_age_seconds: float = STALE_VERIFIER_SECONDS) -> lis
     interrupted launch. A Docker failure removes nothing.
     """
     try:
-        listing = _run(["ps", "--all", "--filter", "name=^fleet-verifier-",
+        listing = _run(["ps", "--all", "--filter", "name=^fleet-",
                         "--filter", "status=created", "--filter", "status=exited",
+                        "--filter", "status=running",
                         "--format", "{{.Names}}\t{{.CreatedAt}}"])
     except (OSError, subprocess.SubprocessError) as exc:
         detail = (str(exc).splitlines() or [exc.__class__.__name__])[0]
@@ -386,7 +387,7 @@ def reap_stale_verifiers(max_age_seconds: float = STALE_VERIFIER_SECONDS) -> lis
     for line in listing.stdout.splitlines():
         name, _, created = line.partition("\t")
         name, created_at = name.strip(), _docker_created_at(created)
-        if not name.startswith("fleet-verifier-") or created_at is None:
+        if not name.startswith(("fleet-verifier-", "fleet-go-vendor-")) or created_at is None:
             continue
         if now - created_at < max_age_seconds:
             continue
@@ -417,11 +418,51 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
         # disposable, so grant the verifier's controller group write access
         # without changing the retained candidate source.
         make_worker_writable(snapshot)
+        if (snapshot / "vendor").is_symlink():
+            return False, "Go vendor directory cannot be a symlink"
+        timeout = VERIFY_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+        if ((snapshot / "go.mod").is_file() and "go test" in command
+                and not (snapshot / "vendor").exists()):
+            manifests = {item: (snapshot / item).read_bytes() if (snapshot / item).exists()
+                         else None for item in ("go.mod", "go.sum")}
+            vendor_name = _name("go-vendor")
+            vendor_args = _hardening_args(vendor_name, snapshot, network="bridge",
+                                          detached=False, create=True) + [
+                "--env", "HOME=/tmp", "--env", "GOTOOLCHAIN=local",
+                "--env", "GOPROXY=https://proxy.golang.org", "--env", "GOSUMDB=sum.golang.org",
+                "--env", "GOPRIVATE=", "--env", "GONOSUMDB=",
+                "--env", "GOCACHE=/tmp/go-cache", "--env", "GOMODCACHE=/tmp/go-modules",
+                "--entrypoint", "/bin/sh", IMAGE, "-c", "umask 0007; go mod vendor",
+            ]
+            created = False
+            try:
+                try:
+                    subprocess.run([DOCKER, *vendor_args], text=True, capture_output=True,
+                                   check=True, timeout=CREATE_TIMEOUT_SECONDS)
+                    created = True
+                except subprocess.TimeoutExpired:
+                    _await_container(vendor_name, CREATE_GRACE_SECONDS)
+                    return False, "Go module vendoring container could not be created in time"
+                except subprocess.CalledProcessError as exc:
+                    return False, "Go module vendoring container failed: " + (exc.stderr or "")[-2000:]
+                vendor = subprocess.run([DOCKER, "start", "--attach", vendor_name], text=True,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        timeout=timeout)
+            except subprocess.TimeoutExpired:
+                return False, "Go module vendoring timed out"
+            finally:
+                if not created:
+                    _await_container(vendor_name, CREATE_GRACE_SECONDS)
+                stop_worker(vendor_name)
+            if vendor.returncode:
+                return False, "Go module vendoring failed: " + (vendor.stdout + vendor.stderr)[-2000:]
+            if any(((snapshot / item).read_bytes() if (snapshot / item).exists() else None)
+                   != before for item, before in manifests.items()):
+                return False, "Go vendoring changed the submitted module manifests"
         name = _name("verifier")
         args = _hardening_args(name, snapshot, network="none", detached=False, create=True) + [
-            "--entrypoint", "/bin/sh", IMAGE, "-c", command,
+            "--entrypoint", "/bin/sh", IMAGE, "-c", "umask 0007; " + command,
         ]
-        timeout = VERIFY_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
         # Create, then start: a killed `docker run` can leave the daemon still
         # creating the container, so a removal right after the timeout finds
         # nothing and the container appears later, stranded in Created. Once

@@ -10,8 +10,45 @@ from __future__ import annotations
 import json
 import re
 import tomllib
+from urllib.parse import urlsplit
 
 CONFIG_PATH = ".fleet.json"
+
+
+def maintenance_policy(raw):
+    """Parse an explicit protected-default-branch maintenance enrollment."""
+    if raw is None:
+        return None
+    try:
+        declared = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError("invalid .fleet.json maintenance policy") from exc
+    if not isinstance(declared, dict):
+        raise ValueError(".fleet.json must be an object")
+    policy = declared.get("maintenance")
+    if policy is None:
+        return None
+    if not isinstance(policy, dict) or set(policy) - {
+            "enabled", "upstream", "ecosystems", "security_scan", "upkeep_scan"}:
+        raise ValueError("invalid maintenance policy fields")
+    if policy.get("enabled") is False:
+        return None
+    if policy.get("enabled") is not True:
+        raise ValueError("maintenance.enabled must be true or false")
+    upstream = policy.get("upstream")
+    if not isinstance(upstream, str):
+        raise ValueError("maintenance.upstream must be a GitHub repository URL")
+    url = urlsplit(upstream)
+    path = url.path.strip("/").split("/")
+    if (url.scheme != "https" or url.netloc != "github.com" or url.query or
+            url.fragment or len(path) != 2 or not all(path)):
+        raise ValueError("maintenance.upstream must be a GitHub repository URL")
+    if policy.get("ecosystems") != ["go"]:
+        raise ValueError("maintenance currently supports only the Go ecosystem")
+    for key, allowed in (("security_scan", "daily"), ("upkeep_scan", "monthly")):
+        if policy.get(key, allowed) != allowed:
+            raise ValueError(f"maintenance.{key} must be {allowed}")
+    return {"upstream": f"{path[0]}/{path[1]}", "ecosystem": "go"}
 
 # Every ticket tier, cheapest first; unlabelled tickets start at "tier".
 TIERS = ("local", "frontier")

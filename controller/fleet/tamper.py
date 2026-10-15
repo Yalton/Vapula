@@ -280,6 +280,21 @@ def candidate_findings(workspace: str | Path) -> list[Finding]:
     return findings
 
 
+def committed_findings(workspace: str | Path, verified_base: str) -> list[Finding]:
+    """Scan test lines committed after an already verified candidate."""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(workspace), *args], text=True,
+                              capture_output=True, check=True, errors="replace").stdout
+
+    diff = git("diff", "--no-color", "--no-ext-diff", "--no-renames",
+               "--diff-filter=AM", "-U0", verified_base, "HEAD", "--", "*.py")
+    findings: list[Finding] = []
+    for path, lines in sorted(added_lines(diff).items()):
+        if is_test_path(path):
+            findings.extend(scan_source(path, git("show", f"HEAD:{path}"), lines))
+    return findings
+
+
 def conflict_findings(workspace: str | Path, head: str, base: str) -> list[Finding]:
     """Scan only staged test lines absent from both merge parents.
 

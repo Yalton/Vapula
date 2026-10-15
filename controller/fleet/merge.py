@@ -21,6 +21,8 @@ def check_state(statuses):
         return "red"
     if any(s in PENDING for s in states):
         return "pending"
-    if all(s == "success" for s in states):
+    # Gitea reports jobs excluded by an intentional workflow condition as
+    # skipped.  They are neutral, but a skipped-only run proves no code check.
+    if "success" in states and all(s in {"success", "skipped"} for s in states):
         return "green"
     return "pending"
