@@ -108,14 +108,44 @@ def record(worker, *, tier: str, broker_token: str, repo: str, issue, title: str
         }
 
 
-def stopped(container: str, usage: dict | None = None) -> None:
+def stopped(container: str, usage: dict | None = None, *, status: str = "") -> None:
     with _update() as entries:
         entry = entries.get(container)
         if entry is None:
             return
         entry["stopped_at"] = entry.get("stopped_at") or now()
+        if status:
+            entry["terminal_status"] = status
         if usage:
             entry["broker_usage"] = usage
+
+
+def stopping(container: str) -> None:
+    """Fence Messenger's dead-worker inference before Docker removal starts."""
+    with _update() as entries:
+        entry = entries.get(container)
+        if entry is not None:
+            entry["stop_requested_at"] = entry.get("stop_requested_at") or now()
+
+
+def mark_unexpected_stop(container: str) -> bool:
+    """Atomically settle an unclaimed disappearance; False for controller stops."""
+    with _update() as entries:
+        entry = entries.get(container)
+        if not isinstance(entry, dict) or entry.get("stop_requested_at") or entry.get("stopped_at"):
+            return False
+        entry["stopped_at"] = now()
+        return True
+
+
+def result(container: str, text: str, *, failed: bool = False) -> None:
+    """Record the controller's final, verified outcome for a stopped worker."""
+    with _update() as entries:
+        entry = entries.get(container)
+        if entry is not None:
+            entry["result"] = redact_prompt(text, (entry.get("key"), entry.get("broker_token")))[:1000]
+            entry["result_failed"] = failed
+            entry["result_at"] = now()
 
 
 def _expired(entry: object, before: datetime) -> bool:

@@ -1210,9 +1210,11 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
                 return False
             kind = metadata.get("maintenance_target_kind")
             if kind == "dependency":
-                passed, detail = maintenance.verify_dependency_candidate(
+                passed, detail = maintenance.verify_dependency_change(
                     workspace, {"id": metadata["maintenance_target_id"],
-                                "component": metadata["maintenance_target_component"]})
+                                "component": metadata["maintenance_target_component"]},
+                    metadata["starting_sha"],
+                    scope_base=f"origin/{settings['integration_branch']}")
             elif kind == "application":
                 passed, detail = maintenance.verify_application_candidate(
                     candidate, isolation.verify,
@@ -1882,12 +1884,21 @@ def record_view(worker, tier, broker_token, view, prompt="", prompt_at=None, git
     return worker
 
 
-def note_view_stopped(container, usage):
+def note_view_stopped(container, usage, status=""):
     """Mark a worker stopped in the view registry; never fails a stop."""
     try:
-        view_registry.stopped(container, usage)
+        view_registry.stopped(container, usage, **({"status": status} if status else {}))
     except Exception as exc:  # noqa: BLE001 - visibility must not block a stop
         print(f"  fleet view: could not mark {container} stopped ({exc})", file=sys.stderr)
+
+
+def note_view_result(container, message, *, failed=False):
+    """Make a verified controller outcome visible without affecting publication."""
+    try:
+        if container in view_registry.load():
+            view_registry.result(container, message, failed=failed)
+    except Exception as exc:  # noqa: BLE001 - visibility must not undo a published candidate
+        print(f"  fleet view: could not record {container} result ({exc})", file=sys.stderr)
 
 
 # This run's fleet settings (load_fleet_settings). None only before a run has
@@ -2031,14 +2042,18 @@ def stop_worker(name):
     isolation.stop_worker(name)
 
 
-def stop_and_revoke(bead, worker):
+def stop_and_revoke(bead, worker, *, status=""):
     """Stop a worker and end its broker grant, recording what it spent."""
+    try:
+        view_registry.stopping(worker.container)
+    except Exception as exc:  # noqa: BLE001 - visibility must not block a stop
+        print(f"  fleet view: could not mark {worker.container} stopping ({exc})", file=sys.stderr)
     stop_error = None
     try:
         spent = launch.stop_and_revoke(worker.container, stop=stop_worker)
     except launch.StopFailed as exc:
         stop_error, spent = exc, exc.spent  # Record the spend, then fail the stop.
-    note_view_stopped(worker.container, spent)
+    note_view_stopped(worker.container, spent, status)
     if bead is not None and spent and spent.get("requests"):
         beads.set_metadata(bead["id"], broker_usage=spent)
     if stop_error:
@@ -3731,8 +3746,14 @@ def _finalize_terminal_candidate(bead, token):
         return True
     if verify_deferred(bead, token):
         return True
-    stop_and_revoke(bead, worker)
+    stop_and_revoke(bead, worker, status=status)
     isolation.reclaim_candidate(workspace)
+
+    def repair(reason):
+        queue_retained_repair(bead, token, reason)
+        note_view_result(worker.container, f"Candidate needs repair: {one_line(reason, token)[:800]}",
+                         failed=True)
+
     try:
         discovered = ingest_discoveries(workspace, metadata["repo"], token, source=bead_source(metadata))
         if discovered:
@@ -3775,22 +3796,25 @@ def _finalize_terminal_candidate(bead, token):
                     print(f"  {work_name(metadata)}: maintenance view unavailable ({one_line(exc, token)})",
                           file=sys.stderr)
                 print(f"  {work_name(metadata)}: maintenance assessment; issue remains open")
+                note_view_result(worker.container, "Maintenance assessment recorded; issue remains open.")
                 return True
             # An unchanged normal worker has no candidate state to preserve.
             # Return it via a durable retry transition; changed-but-invalid
             # candidates still take the retained-candidate path below.
             if (metadata.get("attempt_kind") == "normal"
                     and metadata.get("phase") == PHASE_RUNNING and Path(workspace).is_dir()):
+                note_view_result(worker.container, "Worker ended without a candidate; work returned to queue.",
+                                 failed=True)
                 return requeue_unchanged_normal_worker(bead, token)
-            queue_retained_repair(bead, token, "no candidate")
+            repair("no candidate")
             return True
         if recovery.publication_rejected(candidate):
-            queue_retained_repair(bead, token, candidate.detail)
+            repair(candidate.detail)
             return True
         if outcome:
             beads.set_metadata(bead["id"], maintenance_outcome_status="",
                                maintenance_outcome_evidence="")
-            queue_retained_repair(bead, token, "maintenance outcome cannot accompany code changes")
+            repair("maintenance outcome cannot accompany code changes")
             return True
         set_phase(bead, PHASE_VERIFYING, candidate_head=candidate.head)
         settings = project_settings(metadata["repo"], token)
@@ -3798,7 +3822,7 @@ def _finalize_terminal_candidate(bead, token):
         verification = recovery.verify(candidate, settings["verify_command"],
                                        timeout_seconds=settings.get("verify_timeout_seconds"))
         if not verification.passed:
-            queue_retained_repair(bead, token, verification.detail)
+            repair(verification.detail)
             # A controller failure must never discard the only candidate by
             # reopening and preparing the same workspace for another worker.
             return True
@@ -3807,20 +3831,36 @@ def _finalize_terminal_candidate(bead, token):
         tampering = tamper.candidate_findings(candidate.workspace)
         if tampering:
             mark_test_tamper_stuck(bead, token, tamper.describe(tampering))
+            note_view_result(worker.container, "Candidate rejected: test tampering detected.", failed=True)
             return True
         maintenance_check = ""
         if metadata.get("maintenance_target_kind") == "dependency":
-            passed, maintenance_check = maintenance.verify_dependency_candidate(
+            passed, maintenance_check = maintenance.verify_dependency_change(
                 candidate.workspace, {"id": metadata["maintenance_target_id"],
-                                      "component": metadata["maintenance_target_component"]})
+                                      "component": metadata["maintenance_target_component"]},
+                metadata["starting_sha"])
             if not passed:
-                queue_retained_repair(bead, token, maintenance_check)
+                if normal and maintenance_check.startswith("already safe: "):
+                    assessment = {"status": "not_applicable", "evidence": maintenance_check}
+                    maintenance.post_assessment(metadata["repo"], metadata["issue"],
+                                                bead["id"], assessment, token, gitea)
+                    beads.close(bead["id"])
+                    try:
+                        maintenance_view.outcome(metadata["repo"], metadata["issue"], bead["id"],
+                                                 assessment["status"], assessment["evidence"])
+                    except Exception as exc:  # Gitea assessment is already durable
+                        print(f"  {work_name(metadata)}: maintenance view unavailable ({one_line(exc, token)})",
+                              file=sys.stderr)
+                    note_view_result(worker.container, "Starting dependency was already safe; "
+                                     "not-applicable assessment recorded for review.")
+                    return True
+                repair(maintenance_check)
                 return True
         elif metadata.get("maintenance_target_kind") == "application":
             passed, maintenance_check = maintenance.verify_application_candidate(
                 candidate, isolation.verify)
             if not passed:
-                queue_retained_repair(bead, token, maintenance_check)
+                repair(maintenance_check)
                 return True
             beads.set_metadata(bead["id"], maintenance_baseline_commit=candidate.head)
         if maintenance_check:
@@ -3838,6 +3878,7 @@ def _finalize_terminal_candidate(bead, token):
         set_phase(bead, PHASE_AWAITING_CI, candidate_commit=commit,
                   publication_state="pr-created" if not ci else "pushed")
         print(f"  {work_name(metadata)}: verified and published {commit[:12]}")
+        note_view_result(worker.container, "Candidate verified and published for CI review.")
         return True
     except Exception as exc:  # noqa: BLE001 - candidate metadata permits safe replay
         detail = str(exc).replace(token, "[redacted]")[-2000:]
