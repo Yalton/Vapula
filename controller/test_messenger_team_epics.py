@@ -192,6 +192,46 @@ class EpicTests(TeamCase):
                                        standing_team_id="other")
         self.assertEqual(json.loads(self.store.thread(other)["context_json"]), [])
 
+    def test_api_epic_only_plan_wakes_lead_to_create_parallel_pieces(self):
+        settings = json.loads((self.root / "fleet.json").read_text())
+        settings["fleet"]["max_direct_workers"] = 2
+        (self.root / "fleet.json").write_text(json.dumps(settings))
+        app = server.App(self.cfg, self.store, self.eng, wake=MagicMock(), ui_dir=None,
+                         settings_path=self.root / "fleet.json")
+        app.sessions.add("epic-test")
+        headers = {"Cookie": "fm_session=epic-test", "Content-Type": "application/json"}
+        request = {"kind": "team", "instruction": "Build an endpoint health tool", "repos": ["o/r"],
+                   "team": TEAM, "epic_mode": True}
+        status, _, raw = app.handle("POST", "/api/threads", headers, json.dumps(request).encode())
+        self.assertEqual(status, 201)
+        self.job = json.loads(raw)["thread"]["id"]
+
+        self.tick()
+        first = self.finish("lead", files={".fleet-lead.json": {"actions": [
+            {"plan_epics": [epic("e1")]}]}})
+        self.tick()
+        self.assertEqual(self.thread()["state"], "leading")
+        self.assertEqual(self.store.epics(self.job)[0]["state"], "active")
+        self.tick()
+        second = self.live("lead")
+        self.assertIsNotNone(second)
+        self.assertNotEqual(second["id"], first["id"])
+        self.finish("lead", files={".fleet-lead.json": {"actions": [
+            {"add_pieces": [piece("p1"), piece("p2"), piece("p3")]}]}})
+        self.tick()
+        states = [p["state"] for p in self.store.pieces(self.job)]
+        self.assertEqual(states.count("building"), 2)
+        self.assertEqual(states.count("pending"), 1)
+        self.assertEqual(self.thread()["state"], "running")
+
+    def test_combined_epic_and_pieces_do_not_start_an_extra_lead(self):
+        self.tick()
+        self.lead_says({"plan_epics": [epic("e1")]}, {"add_pieces": [piece("p1")]})
+        self.assertEqual(self.store.checkpoints(self.job), [])
+        self.tick()
+        self.assertIsNone(self.live("lead"))
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
+
     def test_change_team_updates_saved_roster_for_next_job(self):
         app = server.App(self.cfg, self.store, self.eng, wake=MagicMock(), ui_dir=None,
                          settings_path=self.root / "fleet.json")

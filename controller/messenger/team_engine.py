@@ -1115,6 +1115,15 @@ class TeamRunner:
                 return
         job = self.store.thread(job["id"])
         if job["state"] not in FINAL | {"needs-you"}:
+            # A lead may submit the epic outline before its pieces. An accepted outline must
+            # wake the lead to fill the new active epic; otherwise _settle parks an empty job.
+            if any("plan_epics" in action for action in actions):
+                epic = self.store.active_epic(job["id"])
+                if (epic and not any(p["epic_id"] == epic["epic_id"]
+                                     for p in self.store.pieces(job["id"]))
+                        and not self.store.checkpoints(job["id"])
+                        and not any("ask_repo" in action for action in actions)):
+                    self.store.add_checkpoint(job["id"], "epic-start: plan pieces for the active epic")
             self._advance_pieces(job, team, settings_doc)
 
     def _lead_message(self, job, attempt, message):
