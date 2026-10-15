@@ -289,13 +289,13 @@ class CiTests(unittest.TestCase):
         self.assertEqual(self.store.thread(self.tid)["state"], "queued")
         self.assertEqual(self.store.attempt(self.aid)["cleanup_done"], 0)
         self.store.set_state(self.tid, "stalled")
-        with patch("fleet.isolation.container_state", return_value="running"), \
+        with patch("fleet.isolation.container_states", return_value={"fleet-direct-leftover": "running"}), \
              patch("fleet.launch.stop_and_revoke", side_effect=RuntimeError("docker unavailable")):
             with self.assertRaisesRegex(RuntimeError, "docker unavailable"):
                 self.eng.delete(self.tid)
         self.assertTrue(workdir.exists())
         self.assertIsNotNone(self.store.attempt(self.aid))
-        with patch("fleet.isolation.container_state", return_value="running"), \
+        with patch("fleet.isolation.container_states", return_value={"fleet-direct-leftover": "running"}), \
              patch("fleet.launch.stop_and_revoke") as stopped:
             self.eng.delete(self.tid)
         self.assertTrue(stopped.call_args.kwargs["require_revoke"])

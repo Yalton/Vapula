@@ -921,6 +921,8 @@ class App:
             return self._json(404, {"error": "no such thread"})
         try:
             self.engine.delete(thread_id)
+        except KeyError:  # another delete of the same thread finished first
+            return self._json(404, {"error": "no such thread"})
         except ValueError as exc:
             return self._json(409, {"error": str(exc)})
         except (OSError, RuntimeError) as exc:

@@ -3,7 +3,7 @@ import { EventMessage, shouldRenderEvent } from "#/components/conversation-event
 import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, CircleAlert, ExternalLink, Gauge, LoaderCircle, MessagesSquare, RotateCcw, Square, Trash2 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Activity, api, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, stream, Thread } from "./api";
+import { Activity, api, ApiError, CachedEvent, Contact, isAuthLost, LiveUsage, OwnerMessage, stream, Thread } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 import { PieceGraph } from "./PieceGraph";
 import { ImagePreview } from "#/components/features/images/image-preview";
@@ -463,7 +463,12 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
     setChatAction("delete");
     setChatActionError("");
     api.deleteThread(threadId).then(onDeleted)
-      .catch((err) => { if (isAuthLost(err)) onAuthLost(); else setChatActionError(err.message); })
+      .catch((err) => {
+        if (isAuthLost(err)) onAuthLost();
+        // Already gone, e.g. an earlier click or another tab finished the delete first.
+        else if (err instanceof ApiError && err.status === 404) onDeleted();
+        else setChatActionError(err.message);
+      })
       .finally(() => setChatAction(null));
   };
 
@@ -538,7 +543,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
           title="Stop all team workers and close unfinished pull requests; merged work stays merged"
           className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300/20 px-3 py-2 text-xs text-rose-200 hover:bg-rose-300/10 disabled:opacity-50"><Square size={13} />{thread.state === "stopping" ? "Retry Stop" : "Stop job"}</button>}
         {thread.deletable && <button onClick={deleteChat} disabled={chatAction !== null}
-          aria-label={thread.kind === "team" ? "Delete job" : thread.kind === "ticket" ? "Delete ticket thread" : "Delete chat"} className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300/20 px-3 py-2 text-xs text-rose-200 hover:bg-rose-300/10 disabled:opacity-50"><Trash2 size={14} />Delete</button>}
+          aria-label={thread.kind === "team" ? "Delete job" : thread.kind === "ticket" ? "Delete ticket thread" : "Delete chat"} className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300/20 px-3 py-2 text-xs text-rose-200 hover:bg-rose-300/10 disabled:opacity-50"><Trash2 size={14} />{chatAction === "delete" ? "Deleting…" : "Delete"}</button>}
       </header>
       {thread.live_usage && LIVE_STATES.includes(thread.state) && <LiveUsageBar usage={thread.live_usage} />}
       {loadError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{loadError}</div>}
