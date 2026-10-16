@@ -22,7 +22,10 @@ import socket
 import subprocess
 from pathlib import Path
 
+import re
+
 from . import beads, server_stub
+from . import settings as fleet_settings
 
 HOST = os.environ.get("BEADS_SERVER_HOST", "192.168.1.154")
 PORT = int(os.environ.get("BEADS_SERVER_PORT", "3307"))
@@ -38,15 +41,24 @@ EXCLUDED_LABELS = (FAILED_LABEL, HUMAN_LABEL, WAITING_LABEL)
 BLOCKED_BY_KEY = "fleet_blocked_by"
 # agent:<settings agent id> pins a bead, or every bead under an epic, to that agent (vap-nwzg.2).
 AGENT_LABEL = "agent:"
+# team:<name> hands a bead to a standing team (vap-nwzg.6). The roster is kept
+# under the key team.<name> in the database's bd kv store; <name> follows
+# Messenger's standing_team_id rule.
+TEAM_LABEL = "team:"
+TEAM_NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 PIN_DEPTH = 8  # parents followed looking for a pin; bd nests far less deeply
 # With .fleet.json beads.intake "marked" (vap-nwzg.3), only beads carrying one of
 # these marks, or under an open bead that does, are claimed.
 FLEET_LABEL = "fleet"
-MARK_REGEX = r"^(fleet|agent:.+)$"
+MARK_REGEX = r"^(fleet|agent:.+|team:.+)$"
 
 
 class Unreachable(RuntimeError):
     """The beads server is not accepting connections."""
+
+
+class MarkConflict(ValueError):
+    """One bead names both a team and an agent: no guess at which was meant."""
 
 
 def reachable(timeout=3.0):
@@ -140,12 +152,22 @@ def agent_label(labels):
     return None
 
 
-def pinned_agent(database, bead_id):
-    """The agent *bead_id* is pinned to: its own agent:<id> label, else its
-    nearest ancestor's (a child inherits its epic's pin), else None.
+def team_label(labels):
+    """The team a `team:<name>` label among *labels* names, or None. A name
+    Messenger would refuse is returned as is, for the caller to refuse."""
+    for label in labels or []:
+        if isinstance(label, str) and label.startswith(TEAM_LABEL) and len(label) > len(TEAM_LABEL):
+            return label[len(TEAM_LABEL):]
+    return None
+
+
+def handoff_mark(database, bead_id):
+    """("agent", id), ("team", name) or None: the mark on *bead_id*, else on
+    its nearest marked ancestor (a child inherits its epic's mark).
 
     Raises when a bead on the way up cannot be read or the chain is deeper
-    than PIN_DEPTH: guessing "no pin" would run the bead on another agent.
+    than PIN_DEPTH: guessing "no mark" would run the bead somewhere else.
+    MarkConflict when the nearest marked bead carries both kinds.
     """
     seen = set()
     while bead_id and bead_id not in seen:
@@ -155,11 +177,38 @@ def pinned_agent(database, bead_id):
         record = show(database, bead_id)
         if record is None:
             raise RuntimeError(f"cannot read {bead_id} to look for an agent pin")
-        found = agent_label(record.get("labels"))
-        if found:
-            return found
+        agent, team = agent_label(record.get("labels")), team_label(record.get("labels"))
+        if agent and team:
+            raise MarkConflict(f"{bead_id} is labelled both agent:{agent} and team:{team}")
+        if agent:
+            return "agent", agent
+        if team:
+            return "team", team
         bead_id = record.get("parent")
     return None
+
+
+def pinned_agent(database, bead_id):
+    """The agent *bead_id* is pinned to through handoff_mark, or None (no
+    mark, or a team's)."""
+    mark = handoff_mark(database, bead_id)
+    return mark[1] if mark and mark[0] == "agent" else None
+
+
+def team_roster(database, name, agent_ids):
+    """Team *name*'s roster from bd kv team.<name> as Messenger team JSON, or
+    None when no roster is stored. ValueError when *name* or the stored value
+    is not a valid team of *agent_ids*."""
+    if not TEAM_NAME.fullmatch(name):
+        raise ValueError(f"team name {name!r} must be a-z, 0-9 and -, starting with a letter, at most 32")
+    stored = run_json(database, ["kv", "list"])
+    raw = stored.get(f"team.{name}") if isinstance(stored, dict) else None
+    if raw is None:
+        return None
+    try:
+        return fleet_settings._team(json.loads(raw), set(agent_ids), f"team.{name}").to_json()
+    except ValueError as exc:  # SettingsError and JSONDecodeError are both ValueErrors
+        raise ValueError(f"bd kv team.{name} is not a valid team: {exc}") from exc
 
 
 def status(database, bead_id):

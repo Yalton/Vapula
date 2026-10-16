@@ -340,3 +340,15 @@ To watch deliveries on the controller: `sqlite3 ~/.local/state/fleet-messenger/m
 2. Optionally set `public_url` in `messenger.json` so job links are absolute.
 3. Mint a client with `python3 -m messenger.apitoken` (see above) and hand its token and callback secret to the client's operator.
 4. Restart `fleet-messenger.service` after editing `messenger.json`. Agents, models, the direct worker limit, the usage threshold and the local endpoint (`local_endpoint`, the llama.cpp server) live in `fleet-settings.json` and change from the Settings page without a restart. `contacts` and `max_direct_workers` in `messenger.json` are read only once, to write the first `fleet-settings.json`, and are ignored after that. A settings file written before the second local engine is upgraded once when Messenger starts: its old endpoint is replaced by the default `local_endpoint` and agents on `nemotron-lightning:128k` move to `ornith-1.5-q4`, the default local model; a local agent on `nemotron-lightning:128k` in a newer file moves too. The `local-small` tier is retired: a settings file that still has `local_small_endpoint` or a `local-small` agent (Pip) is upgraded once with both removed and a warning, and `tier:local-small` tickets run on `local`.
+5. For team handoff from the beads server (vap-nwzg.6), give the scanner its own client. Its contacts limit which agents a `team:<name>` roster may use, and its repos limit where team jobs can run:
+
+   ```bash
+   cd ~/agent-fleet/controller
+   python3 -m messenger.apitoken fleet-scanner --contact nova --contact forge --contact vector \
+       --contact clio --repo 'yalt/*' --max-open-jobs 10 | grep -o 'vap_[A-Za-z0-9_-]*' \
+       | head -1 > ~/agent-fleet/messenger-token
+   chmod 600 ~/agent-fleet/messenger-token
+   systemctl --user restart fleet-messenger.service
+   ```
+
+   The scanner reads the token from `~/agent-fleet/messenger-token` (`FLEET_MESSENGER_TOKEN_FILE`) and calls Messenger at `http://127.0.0.1:8800` (`FLEET_MESSENGER_URL`). Without the token, team beads stay claimed, and the scan journal says `waiting for Messenger` until the token is in place.

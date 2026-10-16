@@ -166,8 +166,9 @@ to Forge" instead of leaving the choice to the ladder.
 `.fleet.json` `beads.intake` chooses which ready beads the scanner claims:
 
 - `"all"` (the default) claims every ready bead, as before.
-- `"marked"` claims only handed-off beads: those labelled `fleet` or
-  `agent:<id>` (matched with `MARK_REGEX` `^(fleet|agent:.+)$`, so a lookalike
+- `"marked"` claims only handed-off beads: those labelled `fleet`,
+  `agent:<id>` or `team:<name>` (matched with `MARK_REGEX`
+  `^(fleet|agent:.+|team:.+)$`, so a lookalike
   such as `fleetish` does not count), and the ready descendants of an open bead
   so labelled. bd copies a parent's labels to children filed later. A child
   filed before its epic was marked has no label of its own, so it is claimed
@@ -177,9 +178,9 @@ Every attempt is still one atomic `bd ready --claim`. The scanner first tries th
 label filter, then each marked open parent in turn. Validation is strict: an
 unknown key under `beads`, or an `intake` other than `all` or `marked`, turns
 intake off with a journal line. It never falls back to `all`, because a typo
-must not hand the fleet beads the owner meant to keep. `team:<name>` is not a
-mark yet. It becomes one when team handoff (vap-nwzg.6) lands, so that a team
-bead is never worked as a single-agent run.
+must not hand the fleet beads the owner meant to keep. `team:<name>` became a
+mark with team handoff (vap-nwzg.6, `2026-10-16-team-handoff-design.md`): a
+team bead goes to a Messenger team job, never to a single-agent run.
 
 ### Worker task
 

@@ -43,7 +43,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, beads, broker_client, isolation, launch, maintenance, maintenance_view, merge, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
+from fleet import bead_work, beads, broker_client, isolation, launch, maintenance, maintenance_view, merge, messenger_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 
 # Configuration comes from the environment when present, so tests and the host
@@ -2490,7 +2490,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     blocked = usage.unavailable_tiers(used) + missing + pins_without_usage(used)
     exclude = (blocked
                + ["tier:claude", "tier:codex", "tier:local-coder", STUCK_LABEL,
-                  sync.WAITING_LABEL, sync.EDITED_LABEL, MAINTENANCE_WAIT_LABEL])
+                  sync.WAITING_LABEL, sync.EDITED_LABEL, MAINTENANCE_WAIT_LABEL, TEAM_MIRROR_LABEL])
     if dry_run:
         # Read-only: claiming here would leave beads in_progress with no worker
         # behind them, which is the opposite of what a dry run is for.
@@ -2852,17 +2852,292 @@ def park_if_blocked(repo, database, claimed, databases):
     return True
 
 
-def refuse_pinned_bead(repo, database, bead_id, pinned, agent):
-    """Hand a bead pinned to an unknown or archived agent to a human: it never
-    runs on another agent in that agent's place."""
-    why = "is archived" if agent is not None else "is not in the fleet settings"
-    reason = f"pinned agent {pinned} {why}"
-    server_beads.note(database, bead_id, f"Fleet did not start this bead: {reason}. Restore the agent or "
-                                         f"change the agent: label on the bead or its epic. {BEAD_REQUEUE_HINT}")
+def refuse_bead(repo, database, bead_id, reason, fix):
+    """Hand a claimed bead to a human with *reason* and what to *fix*: it is
+    never run somewhere its mark did not name."""
+    server_beads.note(database, bead_id, f"Fleet did not start this bead: {reason}. {fix} {BEAD_REQUEUE_HINT}")
     if not server_beads.release(database, bead_id, reason):
         print(f"  {repo} {bead_id}: unclaiming failed or fleet no longer held the claim", file=sys.stderr)
     server_beads.add_labels(database, bead_id, list(BEAD_GIVE_UP_LABELS))
     print(f"  {repo} {bead_id}: {reason}; handed back for a human")
+
+
+def refuse_pinned_bead(repo, database, bead_id, pinned, agent):
+    """Hand a bead pinned to an unknown or archived agent to a human: it never
+    runs on another agent in that agent's place."""
+    why = "is archived" if agent is not None else "is not in the fleet settings"
+    refuse_bead(repo, database, bead_id, f"pinned agent {pinned} {why}",
+                "Restore the agent or change the agent: label on the bead or its epic.")
+
+
+# Team handoff (vap-nwzg.6): a bead marked team:<name> becomes a team mirror
+# that no single worker runs; advance_team_jobs hands the mirrors of one
+# (repo, team) to one Messenger team job and settles them when it ends.
+TEAM_MIRROR_LABEL = "fleet:team"
+PHASE_TEAM = "team"
+TEAM_JOB_FAILED = {"failed", "stopped", "stopping"}  # stopping only ever ends in stopped
+TEAM_JOB_ENDED = TEAM_JOB_FAILED | {"merged"}
+TEAM_JOB_ATTENTION = {"stalled", "needs-you"}  # waiting on the owner: the bead is told
+TEAM_BEAD_TEXT = 3000  # most characters of one bead's task text in a team instruction
+TEAM_BEAD_TEXT_MIN = 300  # fewer, and the batch is cut instead
+TEAM_INSTRUCTION_ROOM = 19_000  # under Messenger's 20,000-character team instruction limit
+TEAM_CUT_NOTE = "\n[cut; read the bead for the rest]"
+
+
+def queue_team_bead(repo, database, claimed, team, index):
+    """Hold a claimed team-marked bead as a team mirror; return its id. The
+    mirror is claimed at once so nothing reads it as ready work."""
+    labels = [TEAM_MIRROR_LABEL, f"{server_beads.TEAM_LABEL}{team}"]
+    ref = bead_work.external_ref(repo, claimed["id"])
+    title = claimed.get("title") or claimed["id"]
+    body = bead_work.render_task(claimed)
+    now = datetime.now(timezone.utc).isoformat()
+    existing = index.get(ref)
+    if existing is not None and existing.get("status") != "closed":
+        if (existing.get("metadata") or {}).get("phase") == PHASE_TEAM and existing.get("status") == "open":
+            # Created last time but the mirror claim failed: claim it now.
+            beads.run(["update", existing["id"], "--claim"], actor=FLEET_ACTOR)
+        print(f"  {repo} {claimed['id']}: already queued as {existing['id']}; claim kept")
+        return existing["id"]
+    team_fields = {"phase": PHASE_TEAM, "team": team, "messenger_job": "", "team_ref": "", "team_noted": "",
+                   "bead_parent": claimed.get("parent") or "", "issue_title": title, "bead_intake_at": now}
+    if existing is None:
+        mirror = beads.create(title, body=body, external_ref=ref, labels=labels, metadata={
+            "repo": repo, "source_bead": claimed["id"], "source_database": database, **team_fields})
+    else:
+        mirror = existing["id"]
+        beads.reopen_closed(mirror)
+        beads.set_labels(mirror, labels)
+        beads.set_description(mirror, body)
+        # It may have been a worker's mirror before: no conversation, container
+        # or merge record of that run may make other passes treat it as theirs.
+        stale = {key: "" for key in existing.get("metadata") or {}
+                 if key not in ("repo", "source_bead", "source_database")}
+        beads.set_metadata(mirror, **{**stale, **team_fields})
+    beads.run(["update", mirror, "--claim"], actor=FLEET_ACTOR)
+    print(f"  {repo} {claimed['id']}: claimed from the beads server as {mirror} for team {team}")
+    return mirror
+
+
+def team_instruction(repo, team, mirrors, joining=False):
+    """What the lead is told about *mirrors*: every bead's id, epic and task,
+    each cut to fit Messenger's limit."""
+    headers = []
+    for mirror in team_order(mirrors):
+        metadata = mirror["metadata"]
+        epic = f" (epic {metadata['bead_parent']})" if metadata.get("bead_parent") else ""
+        headers.append((f"### {metadata['source_bead']}{epic}: {(mirror.get('title') or '')[:200]}\n\n",
+                        (mirror.get("description") or "").strip()))
+    if joining:
+        head = (f"The owner handed team {team} {len(mirrors)} more bead(s) for {repo}. Add them to "
+                "the plan with add_pieces, in dependency order, fitted around the work already "
+                "planned. Name the bead id in each piece's title.")
+    else:
+        head = (f"The owner handed team {team} these beads for {repo}. Beads with the same epic "
+                "belong together: plan them as that epic, in dependency order. Fit the loose beads "
+                "into the plan where they belong. Name the bead id in each piece's title, and "
+                "finish every bead listed.")
+    fixed = len(head) + sum(len(header) + len(TEAM_CUT_NOTE) + 2 for header, _ in headers)
+    room = max(TEAM_BEAD_TEXT_MIN, min(TEAM_BEAD_TEXT, (TEAM_INSTRUCTION_ROOM - fixed) // max(1, len(headers))))
+    parts = [header + (text if len(text) <= room else text[:room].rstrip() + TEAM_CUT_NOTE)
+             for header, text in headers]
+    return head + "\n\n" + "\n\n".join(parts)
+
+
+def team_order(mirrors):
+    """Epics together, then oldest intake first: the order beads are batched in."""
+    return sorted(mirrors, key=lambda row: (row["metadata"].get("bead_parent") or "~",
+                                            row["metadata"].get("bead_intake_at") or "",
+                                            row["metadata"]["source_bead"]))
+
+
+def team_batch(repo, team, mirrors, joining=False):
+    """(batch, instruction): as many of *mirrors* as fit one instruction; the
+    rest wait for the next scan, when they join the job as a message."""
+    batch = team_order(mirrors)
+    while True:
+        text = team_instruction(repo, team, batch, joining)
+        if len(text) <= TEAM_INSTRUCTION_ROOM or len(batch) == 1:
+            return batch, text
+        batch = batch[:max(1, len(batch) * TEAM_INSTRUCTION_ROOM // len(text))]
+
+
+def team_client_ref(database, team, mirrors):
+    """Messenger's idempotency key for one batch: a resend after a lost answer
+    finds the same job, while the same beads taken again after a failure
+    (a later intake time) start a new one."""
+    ids = ",".join(sorted(f"{mirror['metadata']['source_bead']}@{mirror['metadata'].get('bead_intake_at') or ''}"
+                          for mirror in mirrors))
+    return f"fleet-{database}-{team}-{hashlib.sha256(ids.encode()).hexdigest()[:16]}"
+
+
+def give_up_team_mirror(mirror, reason, fix):
+    """Hand a team mirror's bead back for a human, then close the mirror. The
+    bead_released flag makes a retry after a partial failure skip the server."""
+    metadata = mirror["metadata"]
+    database, bead_id, repo = metadata["source_database"], metadata["source_bead"], metadata["repo"]
+    if not metadata.get("bead_released"):
+        refuse_bead(repo, database, bead_id, reason, fix)
+        beads.set_metadata(mirror["id"], bead_give_up=reason, bead_released=1)
+    beads.close(mirror["id"])
+
+
+def finish_team_mirror(mirror, job):
+    """Close a merged team job's bead on the server, then its mirror."""
+    metadata = mirror["metadata"]
+    database, bead_id, repo = metadata["source_database"], metadata["source_bead"], metadata["repo"]
+    if not metadata.get("bead_closed"):
+        prs = [branch["pr_url"] for branch in job.get("branches") or [] if branch.get("pr_url")]
+        prs = prs or ([job["pr_url"]] if job.get("pr_url") else [])
+        server_beads.close(database, bead_id, f"Team job {job.get('url') or job['id']} merged"
+                                              + (f": {', '.join(prs)}" if prs else ""))
+        server_beads.note(database, bead_id, f"Closed with team job {job['id']}, which merged "
+                                             f"{len(prs)} pull request(s). The bead was one of several the "
+                                             "lead planned together: reopen it if those PRs do not cover it.")
+        beads.set_metadata(mirror["id"], bead_closed=1)
+    beads.close(mirror["id"])
+    print(f"  {repo} {bead_id}: team job {job['id']} merged; closed on the beads server")
+
+
+def read_team_job(job_id):
+    """The job body; a job Messenger no longer has reads as failed. Any other
+    refusal (a rotated token, a narrowed scope) waits rather than give up."""
+    try:
+        return messenger_client.job(job_id)
+    except messenger_client.Refused as exc:
+        if exc.status == 404:
+            return {"id": job_id, "state": "failed", "reason": exc.message}
+        raise messenger_client.Unavailable(str(exc)) from None
+
+
+def note_team_attention(mirror, job):
+    """Tell the bead once per episode that its team job needs the owner."""
+    metadata = mirror["metadata"]
+    episode = f"{job['state']}:{job.get('updated_at') or ''}"
+    if metadata.get("team_noted") == episode:
+        return
+    server_beads.note(metadata["source_database"], metadata["source_bead"],
+                      f"Team job {job['id']} is {job['state']}"
+                      + (f": {job['reason']}" if job.get("reason") else "")
+                      + f". Answer it in Messenger{': ' + job['url'] if job.get('url') else ''}.")
+    beads.set_metadata(mirror["id"], team_noted=episode)
+
+
+def start_team_job(repo, database, team, batch, instruction, ref):
+    """The new (or, for a resent *ref*, the earlier) job's id, or None when the
+    batch was handed to a human instead."""
+    known = {agent.id for agent in FLEET_SETTINGS.agents} if FLEET_SETTINGS is not None else set()
+    try:
+        roster = server_beads.team_roster(database, team, known)
+    except ValueError as exc:
+        roster, why = None, str(exc)
+    else:
+        why = f"no roster is stored for team {team} (bd kv team.{team})"
+    if roster is None:
+        for mirror in batch:
+            give_up_team_mirror(mirror, why, f"Store the team with fleet-handoff --team {team}.")
+        return None
+    try:
+        job, created = messenger_client.create_team_job(repo, instruction, roster, team, ref)
+    except messenger_client.Refused as exc:
+        if exc.status in (401, 403):
+            raise messenger_client.Unavailable(str(exc)) from None
+        for mirror in batch:
+            give_up_team_mirror(mirror, f"Messenger refused team {team}'s job: {exc.message}",
+                                "Fix the team or the scanner's job API client in messenger.json.")
+        return None
+    print(f"  {repo} team {team}: {'started' if created else 'found'} team job {job['id']} for "
+          f"{', '.join(m['metadata']['source_bead'] for m in batch)}")
+    return job["id"]
+
+
+def hand_to_team_job(mirrors, job_id, team):
+    for mirror in mirrors:
+        beads.set_metadata(mirror["id"], messenger_job=job_id)
+        server_beads.note(mirror["metadata"]["source_database"], mirror["metadata"]["source_bead"],
+                          f"Fleet handed this bead to team {team}, Messenger job {job_id}.")
+
+
+def advance_team(repo, database, team, mirrors, token):
+    """Settle the (repo, team) mirrors whose job ended, then hand the ones
+    without a job to the team's open job or to a new one."""
+    jobs, live = {}, None
+    for job_id in sorted({m["metadata"]["messenger_job"] for m in mirrors if m["metadata"].get("messenger_job")}):
+        jobs[job_id] = read_team_job(job_id)
+        if jobs[job_id].get("state") not in TEAM_JOB_ENDED:
+            live = job_id
+    for mirror in mirrors:
+        job = jobs.get(mirror["metadata"].get("messenger_job"))
+        if not job:
+            continue
+        if job.get("state") == "merged":
+            finish_team_mirror(mirror, job)
+        elif job.get("state") in TEAM_JOB_FAILED:
+            give_up_team_mirror(mirror, f"team job {job['id']} ended {job['state']}"
+                                + (f" ({job['reason']})" if job.get("reason") else ""),
+                                "Read the team job in Messenger.")
+        elif job.get("state") in TEAM_JOB_ATTENTION:
+            note_team_attention(mirror, job)
+    waiting = [m for m in mirrors if not m["metadata"].get("messenger_job")]
+    # A batch whose create was sent but never answered keeps its client_ref,
+    # so it is resent as is and finds the job it made, never a second one.
+    sent = {}
+    for mirror in waiting:
+        if mirror["metadata"].get("team_ref"):
+            sent.setdefault(mirror["metadata"]["team_ref"], []).append(mirror)
+    for ref, batch in sorted(sent.items()):
+        job_id = start_team_job(repo, database, team, batch, team_instruction(repo, team, batch), ref)
+        if job_id:
+            hand_to_team_job(batch, job_id, team)
+            live = job_id
+    fresh = [m for m in waiting if not m["metadata"].get("team_ref")]
+    if not fresh:
+        return
+    if live:
+        batch, text = team_batch(repo, team, fresh, joining=True)
+        try:
+            messenger_client.post_message(live, text)
+        except messenger_client.Refused as exc:
+            if exc.status != 409:
+                raise messenger_client.Unavailable(str(exc)) from None
+            print(f"  {repo} team {team}: job {live} has finished; starting another")
+        else:
+            print(f"  {repo} team {team}: handed {', '.join(m['metadata']['source_bead'] for m in batch)} "
+                  f"to running team job {live}")
+            hand_to_team_job(batch, live, team)
+            return
+    batch, text = team_batch(repo, team, fresh)
+    ref = team_client_ref(database, team, batch)
+    for mirror in batch:
+        beads.set_metadata(mirror["id"], team_ref=ref)
+    job_id = start_team_job(repo, database, team, batch, text, ref)
+    if job_id:
+        hand_to_team_job(batch, job_id, team)
+
+
+def advance_team_jobs(token):
+    """Once per scan: move every open team mirror along (vap-nwzg.6). Messenger
+    or the beads server being down only delays this to the next scan."""
+    groups = {}
+    for row in beads.list_all():
+        metadata = row.get("metadata") or {}
+        if row.get("status") == "in_progress" and metadata.get("phase") == PHASE_TEAM and bead_source(metadata):
+            groups.setdefault((metadata["repo"], metadata["source_database"], metadata.get("team") or ""),
+                              []).append(row)
+    if not groups:
+        return
+    if not server_beads.reachable():
+        print("beads server unreachable; team jobs wait for the next scan")
+        return
+    for (repo, database, team), mirrors in sorted(groups.items()):
+        try:
+            advance_team(repo, database, team, mirrors, token)
+        except ScanTimeout:
+            raise
+        except messenger_client.Unavailable as exc:
+            print(f"  {repo} team {team}: waiting for Messenger ({exc})", file=sys.stderr)
+        except Exception as exc:  # noqa: BLE001 - one team must not stop the others
+            print(f"  {repo} team {team}: team job step deferred ({one_line(exc, token)})", file=sys.stderr)
 
 
 def intake_repo_beads(repos, token, budget, used):
@@ -2922,7 +3197,18 @@ def intake_repo_beads(repos, token, budget, used):
                           "it stays claimed by fleet", file=sys.stderr)
                 break
             try:
-                pinned = server_beads.pinned_agent(database, claimed["id"])
+                mark = server_beads.handoff_mark(database, claimed["id"])
+            except server_beads.MarkConflict as exc:
+                try:
+                    refuse_bead(repo, database, claimed["id"], str(exc), "Keep one of the two labels.")
+                except Exception as refuse_exc:  # noqa: BLE001 - hand the claim back, then stop
+                    print(f"  {repo} {claimed['id']}: refusing it failed ({one_line(refuse_exc, token)})",
+                          file=sys.stderr)
+                    if not server_beads.release(database, claimed["id"], "refusing a conflicting mark failed"):
+                        print(f"  {repo} {claimed['id']}: handing the claim back failed, "
+                              "it stays claimed by fleet", file=sys.stderr)
+                    break
+                continue
             except Exception as exc:  # noqa: BLE001 - hand the claim back, then stop
                 print(f"  {repo} {claimed['id']}: agent pin lookup failed ({one_line(exc, token)})",
                       file=sys.stderr)
@@ -2930,6 +3216,19 @@ def intake_repo_beads(repos, token, budget, used):
                     print(f"  {repo} {claimed['id']}: handing the claim back failed, "
                           "it stays claimed by fleet", file=sys.stderr)
                 break
+            if mark and mark[0] == "team":
+                # No worker of the fleet's runs it, so it takes none of the budget.
+                try:
+                    queue_team_bead(repo, database, claimed, mark[1], index)
+                except Exception as exc:  # noqa: BLE001 - hand the claim back, then stop
+                    print(f"  {repo} {claimed['id']}: fleet queue write failed "
+                          f"({one_line(exc, token)})", file=sys.stderr)
+                    if not server_beads.release(database, claimed["id"], "fleet queue write failed"):
+                        print(f"  {repo} {claimed['id']}: handing the claim back failed, "
+                              "it stays claimed by fleet", file=sys.stderr)
+                    break
+                continue
+            pinned = mark[1] if mark else None
             if pinned:
                 agent = FLEET_SETTINGS.agent(pinned) if FLEET_SETTINGS is not None else None
                 if agent is None or agent.archived:
@@ -4929,6 +5228,14 @@ def _main():
         claimed, queue_failed = intake_and_dispatch_beads(repos, token, bot,
                                                           args.max_spawn - spawned, used)
         spawned += claimed
+    if not args.dry_run:
+        phase("team-jobs")
+        try:
+            advance_team_jobs(token)
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - team jobs must not stop the scan
+            print(f"team job step failed ({one_line(exc, token)})", file=sys.stderr)
 
     # A project with nothing left in the queue has finished its chain. One
     # review pull request for the whole thing, opened and left for a human.

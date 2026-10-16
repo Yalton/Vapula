@@ -267,6 +267,10 @@ By default the fleet takes every ready bead in the database. To hand off only so
 - `fleet`: hand off, and let the fleet choose the tier.
 - `agent:<id>`: hand off to that agent only. `controller/vapula agents` lists the ids.
 
+- `team:<name>`: hand off to a standing team. The team's roster is kept in the database's key-value store, for example `bd kv set team.reporting '{"lead":"nova","builders":["forge","vector"],"piece_reviewer":"clio","final_reviewer":"nova","max_parallel":2}'`. Each scan, the fleet gives the team's beads for one repository to a single Messenger team job, in epic mode. Beads that become ready while that job runs are sent to its lead to add to the plan. When the job merges, its beads are closed. If it fails or is stopped, they are handed back with `fleet:failed` and `human`. This needs the scanner's Messenger token, step 5 of "Deploying" in `controller/docs/job-api.md`. See `docs/superpowers/specs/2026-10-16-team-handoff-design.md`.
+
+A bead labelled both `agent:<id>` and `team:<name>` is handed to a human rather than guessed at.
+
 A misspelled key or value under `beads` turns intake off for the repo, and the scan journal says why. It never falls back to taking every bead. See "Agent pins" in `docs/superpowers/specs/2026-10-06-beads-server-sync-design.md` for how a pinned bead is run.
 
 Two behaviours to expect. If a bead's tier is blocked (for example frontier over its usage gate), the scanner claims it and releases it again on every scan while it stays blocked; that is normal, not a stuck claim. To retry a bead the fleet gave up on, remove its `human` and `fleet:failed` labels (and reopen it if it is closed).
