@@ -107,8 +107,9 @@ class OpenCodeRuntime:
         )
         client = worker.client()
         try:
+            # No wall-clock cap here: the engine's per-role limits decide (vap-53ck).
             harness = OpenCodeHarness(client, provider="fleet", model=model or self.model,
-                                      max_duration_seconds=1800)
+                                      max_duration_seconds=None)
             await harness.create_session()
             return RuntimeWorker(worker.container, worker.endpoint, worker.password, harness.session_id)
         except BaseException:
@@ -130,7 +131,7 @@ class OpenCodeRuntime:
         client = worker.client()
         # The model the attempt launched with, so a settings change never reaches a running job.
         harness = OpenCodeHarness(client, provider="fleet", model=attempt.get("model") or self.model,
-                                  max_duration_seconds=1800)
+                                  max_duration_seconds=None)
         if not await harness.resume_session(attempt["conversation"]):
             await client.aclose()
             raise RuntimeError("OpenCode session vanished before prompt submission")
