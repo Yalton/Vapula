@@ -18,6 +18,7 @@ import secrets
 import sys
 import threading
 import time
+from collections import Counter
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1016,6 +1017,7 @@ class App:
         except ValueError:
             return self._json(400, {"error": "invalid JSON"})
         routes = [
+            ("GET", r"/api/v1/agents", self._job_agents),
             ("GET", r"/api/v1/jobs", self._job_list),
             ("POST", r"/api/v1/jobs", self._job_create),
             ("GET", r"/api/v1/jobs/([A-Za-z0-9_.-]+)", self._job_get),
@@ -1121,6 +1123,39 @@ class App:
         rows = self.store.client_jobs(client.name, done={"": None, "true": True, "false": False}[done],
                                       limit=int(limit))
         return self._json(200, {"jobs": self._jobs(rows)})
+
+    def _job_agents(self, client, payload=None, query=None):
+        """The agents the client may submit to, in its token's order; ?archived=true adds archived ones.
+
+        available says whether a direct job given to the agent now would start rather than wait, and
+        waiting why not. It is a hint read without reserving anything: a local model's slots are
+        checked only when the job launches.
+        """
+        archived = ((query or {}).get("archived") or [""])[0]
+        if archived not in ("", "true", "false"):
+            return self._json(400, {"error": "archived must be true or false"})
+        limit = self.cfg.max_direct_workers
+        free = limit - self.engine.running_count()
+        running = Counter(t["contact"] for t in self.store.open_direct() if t["state"] in LIVE_STATES)
+        agents = []
+        for contact_id in client.contacts:
+            c = self.cfg.contact(contact_id)
+            if c is None or c.archived and archived != "true":
+                continue
+            if c.archived:
+                waiting = "archived"
+            elif "direct" not in c.modes:
+                waiting = "works tickets only"
+            elif free <= 0:
+                waiting = f"direct worker limit ({limit}) reached"
+            else:
+                provider, reason = self.engine.capacity.decide(c)
+                waiting = "" if provider is not None else reason
+            agents.append({"id": c.id, "name": c.name, "handle": c.handle or c.id, "tier": c.tier,
+                           "provider": c.provider, "engine": c.engine, "modes": list(c.modes),
+                           "archived": c.archived, "running": running[c.id], "available": not waiting,
+                           "waiting": waiting})
+        return self._json(200, {"agents": agents, "free_workers": max(free, 0)})
 
     def _job_get(self, client, job_id, payload=None, query=None):
         row = self._owned(client, job_id)
