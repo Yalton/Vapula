@@ -607,7 +607,7 @@ class ReviewTests(Planned):
         self.tick()
         self.assertIsNotNone(self.live("piece-review", "p1"))
 
-    def test_reviewer_is_independent_of_every_builder_in_quota_lineage(self):
+    def test_reviewer_notes_a_model_shared_with_any_builder_in_quota_lineage(self):
         self.built()
         first_builder = self.eng.team._attempts(self.thread(), "builder", "p1")[0]
         self.store.update_attempt(first_builder["id"], model="opus")
@@ -621,9 +621,10 @@ class ReviewTests(Planned):
         self.eng.team._start_review(self.thread(), self.store.piece(self.job, "p1"),
                                     self.store.team(self.thread()), self.cfg.settings())
         reviewer = self.live("piece-review", "p1")
-        self.assertEqual((reviewer["agent"], reviewer["provider"], reviewer["model"]),
-                         ("local", "local", "ornith-1.5-q4"))
-        self.assertNotIn(reviewer["model"], self.eng.team._builder_models(self.thread(), "p1"))
+        # vap-28n9: the chosen reviewer (Claude on opus) reviews; opus built part of the piece, so it is noted.
+        self.assertEqual((reviewer["agent"], reviewer["provider"], reviewer["model"]), ("claude", "claude", "opus"))
+        self.assertIn(reviewer["model"], self.eng.team._builder_models(self.thread(), "p1"))
+        self.assertIn("the builder's own model", self.store.attempt(reviewer["id"])["detail"])
 
     def test_approval_opens_a_pull_request_into_integration(self):
         self.built()
@@ -776,10 +777,11 @@ class ReviewTests(Planned):
         self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
         self.store.add_checkpoint(self.job, "team-changed")
         self.eng.team.tick()
-        # Codex built the piece, so another agent on another model reviews it, under its own name.
+        # vap-28n9: the owner's new reviewer reviews, even on the builder's own model.
         reviewer = self.live("piece-review", "p1")
-        self.assertEqual((reviewer["agent"], reviewer["model"]), ("local", "ornith-1.5-q4"))
-        self.assertIn("reviewed by Forge (@forge) instead of Vector", self.store.piece(self.job, "p1")["note"])
+        self.assertEqual(reviewer["agent"], "codex")
+        self.assertNotIn("instead of", self.store.piece(self.job, "p1")["note"])
+        self.assertIn("the builder's own model", self.store.piece(self.job, "p1")["note"])
 
     def test_no_replacement_reviewer_parks_after_first_failure(self):
         self.build_on_codex()  # the default final reviewer resolves to the same Claude model
@@ -908,7 +910,7 @@ class ReviewTests(Planned):
         self.review("p1", "approve")
         self.assertNotIn(first["id"], self.eng.team._review_progress)
 
-    def test_a_reviewer_on_the_builders_model_is_swapped_for_another_agent(self):
+    def test_a_reviewer_on_the_builders_model_reviews_as_chosen_with_a_note(self):
         raw = json.loads((self.root / "fleet.json").read_text())
         raw["team"]["piece_reviewer"] = "local"
         alternate = dict(raw["agents"][0])
@@ -920,17 +922,19 @@ class ReviewTests(Planned):
         self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
         self.built()
         reviewer = self.live("piece-review", "p1")
-        # The review runs as the substitute agent, so the task map and timeline name it.
-        self.assertEqual((reviewer["agent"], reviewer["model"]), ("alternate", "alternate-model"))
-        self.assertIn("reviewed by Alternate (@alternate) instead of Forge: same model as the builder",
-                      self.store.piece(self.job, "p1")["note"])
+        # vap-28n9: the owner's chosen reviewer is never swapped for another agent, even
+        # when one on a different model exists; the shared model is only noted.
+        self.assertEqual((reviewer["agent"], reviewer["model"]), ("local", "ornith-1.5-q4"))
+        note = self.store.piece(self.job, "p1")["note"]
+        self.assertNotIn("instead of", note)
+        self.assertIn("reviewed by Forge (@forge) on ornith-1.5-q4, the builder's own model", note)
         self.review("p1", "approve")
         self.assertEqual([(r["agent"], r["model"]) for r in self.store.reviews(self.job)],
-                         [("alternate", "alternate-model")])
+                         [("local", "ornith-1.5-q4")])
 
-    def local_reviewer(self, agents=(), final_reviewer=None, change=None):
+    def local_reviewer(self, agents=(), final_reviewer=None, change=None, reviewer="local"):
         raw = json.loads((self.root / "fleet.json").read_text())
-        raw["team"]["piece_reviewer"] = "local"
+        raw["team"]["piece_reviewer"] = reviewer
         raw["team"]["final_reviewer"] = final_reviewer or raw["team"]["final_reviewer"]
         for agent_id, model in agents:
             extra = dict(raw["agents"][0])
@@ -975,8 +979,9 @@ class ReviewTests(Planned):
                                         self.store.team(self.thread()), self.cfg.settings())
         return self.live("piece-review", "p1")
 
-    def test_an_archived_quota_substitute_hands_its_review_to_another_agent(self):
-        self.local_reviewer(agents=[("alternate", "alternate-model"), ("spare", "spare-model")])
+    def test_an_archived_quota_reviewer_hands_its_review_to_another_agent(self):
+        self.local_reviewer(agents=[("alternate", "alternate-model"), ("spare", "spare-model")],
+                            reviewer="alternate")
         self.built()
         self.assertEqual(self.live("piece-review", "p1")["agent"], "alternate")
         self.change_agent("alternate", archived=True)
@@ -984,22 +989,21 @@ class ReviewTests(Planned):
         self.assertEqual((resumed["agent"], resumed["model"]), ("spare", "spare-model"))
         self.assertIn("continuing review as spare (@spare)", self.store.piece(self.job, "p1")["note"])
 
-    def test_an_archived_quota_substitute_with_no_other_agent_waits_for_you(self):
-        self.local_reviewer(agents=[("alternate", "alternate-model")])
+    def test_an_archived_quota_reviewer_with_no_other_agent_waits_for_you(self):
+        self.local_reviewer(agents=[("alternate", "alternate-model")], reviewer="alternate")
         self.built()
         self.change_agent("alternate", archived=True)
         self.assertIsNone(self.resume_review_after_quota())
         self.assertEqual(self.thread()["state"], "needs-you")
         self.assertIn("cannot continue its review locally", self.thread()["reason"])
 
-    def test_a_quota_resume_on_the_builders_model_swaps_to_another_agent(self):
+    def test_a_quota_resume_on_the_builders_model_keeps_the_chosen_reviewer(self):
+        # vap-28n9: another agent on another model exists, but the chosen reviewer resumes.
         model = self.local_reviewer(agents=[("alternate", "alternate-model")])
         self.built()
-        first = self.live("piece-review", "p1")
-        self.store.update_attempt(first["id"], agent="local", model=model)  # it ran as the builder's agent
         resumed = self.resume_review_after_quota()
-        self.assertEqual((resumed["agent"], resumed["model"]), ("alternate", "alternate-model"))
-        self.assertEqual(self.store.attempt(resumed["id"])["detail"], "")
+        self.assertEqual((resumed["agent"], resumed["model"]), ("local", model))
+        self.assertIn("the builder's own model", self.store.attempt(resumed["id"])["detail"])
 
     def test_a_quota_resume_on_the_builders_model_with_no_other_agent_says_so(self):
         model = self.local_reviewer()
