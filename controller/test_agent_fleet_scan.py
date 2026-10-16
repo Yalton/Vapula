@@ -4573,8 +4573,9 @@ class BeadIntakeTests(unittest.TestCase):
                "assignee": "fleet"}
 
     def intake(self, claims, *, settings=None, reachable=True, index=None, blocked=(),
-               budget=2, missing=(), released=True, created=("fleet-9",)):
+               budget=2, missing=(), released=True, created=("fleet-9",), pinned=None, used=None):
         with patch.object(scan, "project_settings", return_value=settings or self.SETTINGS), \
+                patch.object(scan.server_beads, "pinned_agent", return_value=pinned), \
                 patch.object(scan.server_beads, "reachable", return_value=reachable), \
                 patch.object(scan.server_beads, "claim", side_effect=claims) as claim, \
                 patch.object(scan.server_beads, "release", return_value=released) as release, \
@@ -4584,7 +4585,7 @@ class BeadIntakeTests(unittest.TestCase):
                 patch.object(scan.usage, "unavailable_tiers", return_value=list(blocked)), \
                 patch.object(scan, "tiers_without_agent", return_value=list(missing)), \
                 patch("builtins.print") as printed:
-            count = scan.intake_repo_beads(["o/r"], "token", budget, {})
+            count = scan.intake_repo_beads(["o/r"], "token", budget, used or {})
         return count, claim, release, create, printed
 
     def test_a_ready_bead_becomes_a_mirror_in_the_fleet_queue(self):
@@ -4739,7 +4740,7 @@ class CrossDatabaseBlockerTests(unittest.TestCase):
         store, server = self.store, scan.server_beads
         shown = []
 
-        def claim(database):
+        def claim(database, marked=False):
             for (db, _), row in sorted(store.items()):
                 if db == database and row["status"] == "open" and not set(row["labels"]) & set(
                         server.EXCLUDED_LABELS):
@@ -5605,6 +5606,7 @@ class GiveUpRequeueTests(unittest.TestCase):
             scan.project_bead_status("token")
             self.assertEqual(store["fleet-9"]["status"], "closed")
             server.reset_mock(return_value=False, side_effect=False)
+            server.pinned_agent.return_value = None
             self.assertEqual(scan.intake_repo_beads(["o/r"], "token", 1, {}), 1)
             # The requeued run is not given up again on the next projection.
             scan.project_bead_status("token")
@@ -6919,6 +6921,200 @@ class RepoFailureIsolationTests(unittest.TestCase):
                 patch("sys.stderr", io.StringIO()):
             scan.project_issue_health(["gone/repo", "o/go"], "token")
         self.assertIn("/repos/o/go/labels?limit=100", calls)
+
+
+class AgentPinTests(unittest.TestCase):
+    """A bead labelled agent:<id>, or under an epic so labelled, runs on that agent only (vap-nwzg.2)."""
+
+    def setUp(self):
+        from fleet import settings as fleet_settings
+        from settings_fixture import sample
+        raw = sample()
+        raw["agents"].append({"id": "old", "name": "Old", "handle": "old", "avatar": "",
+                              "engine": {"runtime": "opencode", "provider": "local", "model": "ornith-1.5-q4"},
+                              "modes": ["direct"], "archived": True})
+        patcher = patch.object(scan, "FLEET_SETTINGS", fleet_settings.validate(raw))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def bead(agent, tier="local", **metadata):
+        row = mirror(**metadata)
+        row["labels"] = [f"tier:{tier}", f"agent:{agent}"]
+        return row
+
+    def test_the_pinned_agent_works_the_bead_even_without_tickets_mode(self):
+        self.assertEqual(scan.ticket_agent_for_tier("local", self.bead("local")).id, "local")
+        self.assertEqual(scan.ticket_agent_for_tier("claude", self.bead("claude", "frontier")).id, "claude")
+        self.assertEqual(scan.ticket_agent_for_tier("claude", mirror()).id, "frontier")  # unpinned: ticket agent
+        for gone in ("old", "nobody"):
+            with self.subTest(agent=gone):
+                self.assertIsNone(scan.ticket_agent_for_tier("local", self.bead(gone)))
+
+    def test_a_pinned_agents_engine_is_used_for_the_launch(self):
+        engine = scan.ticket_engine("claude", self.bead("claude", "frontier"))
+        self.assertEqual((engine.runtime, engine.provider, engine.model), ("claude-code", "claude", "opus"))
+        auto = scan.ticket_engine("codex", self.bead("frontier", "frontier"))
+        self.assertEqual((auto.provider, auto.model), ("codex", "gpt-5.6-terra"))
+        with self.assertRaisesRegex(RuntimeError, "pinned agent old is archived"):
+            scan.ticket_engine("local", self.bead("old"))
+
+    def test_a_pin_to_one_provider_waits_for_that_provider(self):
+        claude_out = {"claude": {"five_hour": 99, "seven_day": 99}, "codex": {"seven_day": 10}}
+        claude_ok = {"claude": {"five_hour": 10, "seven_day": 10}, "codex": {"seven_day": 10}}
+        self.assertIsNone(scan.launch_tier(self.bead("claude", "frontier"), "frontier", claude_out))
+        self.assertEqual(scan.launch_tier(self.bead("claude", "frontier"), "frontier", claude_ok), "claude")
+        self.assertEqual(scan.launch_tier(self.bead("codex", "frontier"), "frontier", claude_out), "codex")
+        self.assertEqual(scan.launch_tier(self.bead("frontier", "frontier"), "frontier", claude_out), "codex")
+        self.assertEqual(scan.launch_tier(self.bead("local"), "local", claude_out), "local")
+
+    def test_a_pinned_bead_never_escalates(self):
+        bead = self.bead("local", attempts_local=scan.MAX_ATTEMPTS_PER_TIER)
+        with patch.object(scan.beads, "set_labels") as set_labels, patch.object(scan, "set_phase") as phase, \
+                patch.object(scan, "report_work") as report, patch("builtins.print"):
+            scan.escalate(bead, {"ladder": ["local", "frontier"]}, "token")
+        set_labels.assert_called_once_with("fleet-9", ["tier:local", scan.STUCK_LABEL, "agent:local"])
+        self.assertEqual(phase.call_args.kwargs["stuck_reason"],
+                         f"failed {scan.MAX_ATTEMPTS_PER_TIER} times at pinned agent `local`")
+        self.assertTrue(report.call_args.kwargs["give_up"])
+
+    def test_waiting_on_a_missing_pinned_agent_says_so(self):
+        with patch.object(scan.beads, "set_metadata"), patch.object(scan.server_beads, "note") as note, \
+                patch.object(scan.view_registry, "record_alert"), patch("builtins.print"):
+            self.assertTrue(scan.wait_for_ticket_agent(self.bead("old"), "local"))
+            self.assertFalse(scan.wait_for_ticket_agent(self.bead("local"), "local"))
+        self.assertIn("pinned agent old is archived or not in the fleet settings", note.call_args.args[2])
+        self.assertIn("change the bead's agent: label", note.call_args.args[2])
+
+
+class PinnedIntakeTests(unittest.TestCase):
+    """Intake of pinned beads, on BeadIntakeTests' harness."""
+
+    SETTINGS, CLAIMED, intake = BeadIntakeTests.SETTINGS, BeadIntakeTests.CLAIMED, BeadIntakeTests.intake
+    setUp = AgentPinTests.setUp
+
+    def test_a_pinned_bead_is_queued_for_its_agent_ignoring_size(self):
+        count, _, release, create, _ = self.intake([self.CLAIMED, None], pinned="local")
+        self.assertEqual(count, 1)
+        release.assert_not_called()
+        self.assertEqual(create.call_args.kwargs["labels"], ["tier:local", "agent:local"])
+        _, _, _, create, _ = self.intake([{**self.CLAIMED, "labels": []}, None], pinned="claude",
+                                         used={"claude": {"five_hour": 10, "seven_day": 10}})
+        self.assertEqual(create.call_args.kwargs["labels"], ["tier:frontier", "agent:claude"])
+
+    def test_a_pin_to_an_archived_or_unknown_agent_goes_to_a_human(self):
+        for agent, why in (("old", "is archived"), ("nobody", "is not in the fleet settings")):
+            with self.subTest(agent=agent), patch.object(scan.server_beads, "note") as note, \
+                    patch.object(scan.server_beads, "add_labels") as add_labels:
+                count, claim, release, create, _ = self.intake([self.CLAIMED, None], pinned=agent)
+                self.assertEqual(count, 0)
+                create.assert_not_called()
+                self.assertEqual(claim.call_count, 2)  # the next ready bead is still taken
+                self.assertEqual(release.call_args.args[:3], ("vap", "vap-1", f"pinned agent {agent} {why}"))
+                add_labels.assert_called_once_with("vap", "vap-1", ["fleet:failed", "human"])
+                self.assertIn(f"pinned agent {agent} {why}", note.call_args.args[2])
+
+    def test_a_pinned_bead_whose_provider_is_out_of_usage_is_still_queued(self):
+        out = {"claude": {"five_hour": 99, "seven_day": 99}, "codex": {"seven_day": 10}}
+        count, _, release, create, _ = self.intake([self.CLAIMED, None], pinned="claude", used=out)
+        self.assertEqual(count, 1)
+        release.assert_not_called()
+        self.assertEqual(create.call_args.kwargs["labels"], ["tier:frontier", "agent:claude"])
+
+    def test_a_failed_pin_lookup_hands_the_claim_back(self):
+        with patch.object(scan.server_beads, "pinned_agent", side_effect=RuntimeError("bd down")), \
+                patch.object(scan.server_beads, "claim", side_effect=[self.CLAIMED, None]), \
+                patch.object(scan.server_beads, "release", return_value=True) as release, \
+                patch.object(scan.server_beads, "reachable", return_value=True), \
+                patch.object(scan.server_beads, "waiting", return_value=[]), \
+                patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.beads, "create") as create, \
+                patch.object(scan.usage, "unavailable_tiers", return_value=[]), \
+                patch("builtins.print"):
+            self.assertEqual(scan.intake_repo_beads(["o/r"], "token", 2, {}), 0)
+        create.assert_not_called()
+        self.assertEqual(release.call_args.args, ("vap", "vap-1", "agent pin lookup failed"))
+
+    def test_a_failed_refusal_hands_the_claim_back_and_stops(self):
+        with patch.object(scan.server_beads, "note", side_effect=RuntimeError("bd down")):
+            count, claim, release, create, _ = self.intake([self.CLAIMED, None], pinned="old")
+        self.assertEqual((count, claim.call_count), (0, 1))
+        self.assertEqual(release.call_args.args[2], "refusing its pin failed")
+
+    def test_marked_intake_asks_the_server_for_marked_beads_only(self):
+        settings = {**self.SETTINGS, "beads": {"database": "vap", "intake": "marked"}}
+        _, claim, _, _, _ = self.intake([self.CLAIMED, None], settings=settings, pinned="local")
+        self.assertEqual(claim.call_args_list[0].kwargs, {"marked": True})
+        _, claim, _, _, _ = self.intake([self.CLAIMED, None], pinned="local")
+        self.assertEqual(claim.call_args_list[0].kwargs, {"marked": False})
+
+    def test_a_pinned_bead_ignores_the_default_agents_tier_gates(self):
+        _, _, release, create, _ = self.intake([self.CLAIMED, None], pinned="local", blocked=["tier:frontier"])
+        release.assert_not_called()
+        self.assertEqual(create.call_args.kwargs["labels"], ["tier:local", "agent:local"])
+
+
+class PinnedDispatchTests(unittest.TestCase):
+    """Dispatch of a queued pinned bead: its own agent and provider, never the default ticket agent."""
+
+    def setUp(self):
+        empty_precheck(self)
+        AgentPinTests.setUp(self)
+
+    def dispatch(self, bead, used=None):
+        with patch.object(scan.beads, "ready_claim", side_effect=[bead, None]), \
+                patch.object(scan.beads, "reopen") as reopen, \
+                patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan.server_beads, "note"), patch.object(scan.view_registry, "record_alert"), \
+                patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
+                patch.object(scan, "project_settings", return_value={"integration_branch": "integration"}), \
+                patch.object(scan, "spawn", return_value=(worker("conv-1"), "/w", "base")) as spawn, \
+                patch("builtins.print"):
+            count = scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used=used or {})
+        return count, spawn, reopen, set_metadata
+
+    def bead(self, agent, tier="local"):
+        bead = DispatchTests._bead(self, 1)
+        bead["labels"] = [f"tier:{tier}", f"agent:{agent}"]
+        return bead
+
+    def test_the_pinned_bead_is_spawned_with_its_pin(self):
+        bead = self.bead("local")
+        count, spawn, reopen, _ = self.dispatch(bead)
+        self.assertEqual(count, 1)
+        self.assertIs(spawn.call_args.kwargs["bead"], bead)
+        reopen.assert_not_called()
+
+    def test_an_archived_pinned_agent_keeps_the_claim_waiting(self):
+        count, spawn, reopen, set_metadata = self.dispatch(self.bead("old"))
+        self.assertEqual(count, 0)
+        spawn.assert_not_called()
+        reopen.assert_not_called()
+        self.assertIn("pinned agent old", set_metadata.call_args.kwargs["agent_wait_reason"])
+
+    def test_pins_to_a_provider_out_of_usage_are_not_claimed(self):
+        out = {"claude": {"five_hour": 99, "seven_day": 99}, "codex": {"seven_day": 10}}
+        self.assertEqual(scan.pins_without_usage(out), ["agent:claude"])
+        with patch.object(scan.beads, "ready_claim", return_value=None) as claim, patch("builtins.print"):
+            scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used=out)
+        self.assertIn("agent:claude", claim.call_args.kwargs["exclude_labels"])
+        self.assertNotIn("agent:codex", claim.call_args.kwargs["exclude_labels"])
+
+    def test_usage_running_out_after_the_excludes_hands_the_claim_back(self):
+        out = {"claude": {"five_hour": 99, "seven_day": 99}, "codex": {"seven_day": 10}}
+        with patch.object(scan, "pins_without_usage", return_value=[]):
+            count, spawn, reopen, _ = self.dispatch(self.bead("claude", "frontier"), used=out)
+        self.assertEqual(count, 0)
+        spawn.assert_not_called()
+        reopen.assert_called_once_with("fleet-1")
+
+    def test_every_stuck_path_keeps_the_pin(self):
+        self.assertEqual(scan.stuck_labels(self.bead("local")), ["tier:local", scan.STUCK_LABEL, "agent:local"])
+        self.assertEqual(scan.stuck_labels(DispatchTests._bead(self, 1)), ["tier:local", scan.STUCK_LABEL])
+        source = Path(scan.__file__).read_text()
+        self.assertNotIn(", STUCK_LABEL])", source.replace("[*labels, STUCK_LABEL])", "")
+                         .replace('[*(bead.get("labels") or []), STUCK_LABEL])', ""))
 
 
 if __name__ == "__main__":

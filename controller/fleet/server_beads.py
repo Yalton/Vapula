@@ -36,6 +36,13 @@ HUMAN_LABEL = "human"
 WAITING_LABEL = "fleet:waiting"
 EXCLUDED_LABELS = (FAILED_LABEL, HUMAN_LABEL, WAITING_LABEL)
 BLOCKED_BY_KEY = "fleet_blocked_by"
+# agent:<settings agent id> pins a bead, or every bead under an epic, to that agent (vap-nwzg.2).
+AGENT_LABEL = "agent:"
+PIN_DEPTH = 8  # parents followed looking for a pin; bd nests far less deeply
+# With .fleet.json beads.intake "marked" (vap-nwzg.3), only beads carrying one of
+# these marks, or under an open bead that does, are claimed.
+FLEET_LABEL = "fleet"
+MARK_REGEX = r"^(fleet|agent:.+)$"
 
 
 class Unreachable(RuntimeError):
@@ -92,16 +99,29 @@ def run_json(database, args, *, actor=None):
     return json.loads(out) if out else []
 
 
-def claim(database):
+def claim(database, *, marked=False):
     """Atomically claim the first ready bead for the fleet, or None.
 
     `--claim` refuses `--assignee`; the claimant is the actor. Epics are
     containers, never a unit of work, so they are never claimed.
+
+    *marked* claims only handed-off beads: one labelled `fleet` or
+    `agent:<id>`, else a ready descendant of an open bead so labelled (an
+    epic handed off before its children were filed). Each try is its own
+    atomic `ready --claim`, so the filter never opens a race.
     """
-    return beads._first(run_json(
-        database, ["ready", "--claim", "--exclude-label", ",".join(EXCLUDED_LABELS),
-                   "--exclude-type", "epic"],
-        actor=ACTOR))
+    ready = ["ready", "--claim", "--exclude-label", ",".join(EXCLUDED_LABELS), "--exclude-type", "epic"]
+    if not marked:
+        return beads._first(run_json(database, ready, actor=ACTOR))
+    found = beads._first(run_json(database, ready + ["--label-regex", MARK_REGEX], actor=ACTOR))
+    if found:
+        return found
+    for parent in run_json(database, ["list", "--label-regex", MARK_REGEX, "--status", "open,in_progress",
+                                      "--limit", "0"]):
+        found = beads._first(run_json(database, ready + ["--parent", parent["id"]], actor=ACTOR))
+        if found:
+            return found
+    return None
 
 
 def show(database, bead_id):
@@ -110,6 +130,36 @@ def show(database, bead_id):
         return beads._first(run_json(database, ["show", bead_id]))
     except subprocess.CalledProcessError:
         return None
+
+
+def agent_label(labels):
+    """The agent id an `agent:<id>` label among *labels* names, or None."""
+    for label in labels or []:
+        if isinstance(label, str) and label.startswith(AGENT_LABEL) and len(label) > len(AGENT_LABEL):
+            return label[len(AGENT_LABEL):]
+    return None
+
+
+def pinned_agent(database, bead_id):
+    """The agent *bead_id* is pinned to: its own agent:<id> label, else its
+    nearest ancestor's (a child inherits its epic's pin), else None.
+
+    Raises when a bead on the way up cannot be read or the chain is deeper
+    than PIN_DEPTH: guessing "no pin" would run the bead on another agent.
+    """
+    seen = set()
+    while bead_id and bead_id not in seen:
+        if len(seen) >= PIN_DEPTH:
+            raise RuntimeError(f"more than {PIN_DEPTH} parents above the bead; pin unknown")
+        seen.add(bead_id)
+        record = show(database, bead_id)
+        if record is None:
+            raise RuntimeError(f"cannot read {bead_id} to look for an agent pin")
+        found = agent_label(record.get("labels"))
+        if found:
+            return found
+        bead_id = record.get("parent")
+    return None
 
 
 def status(database, bead_id):

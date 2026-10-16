@@ -88,11 +88,14 @@ DEFAULTS = {
     "broker_deadline_seconds": 7_200,
     # Bead intake from the shared beads server (vap-y6j.6): {"database": "<prefix>"}
     # opts the repo in; None leaves its beads to local run-beads sessions only.
+    # "intake": "marked" (vap-nwzg.3) takes only beads labelled fleet or
+    # agent:<id>, or under one so labelled; "all", the default, takes every ready bead.
     "beads": None,
 }
 
 VERIFY_TIMEOUT_RANGE = (60, 3600)
 BEADS_DATABASE = re.compile(r"^[a-z][a-z0-9_-]*$")
+BEADS_INTAKE = ("all", "marked")
 # Keys a .fleet.json may no longer set, each with where it lives now. Anyone who
 # can push a repository can edit its .fleet.json, so who may start work there
 # is decided on devhost, in fleet-settings.json (vap-7nvb).
@@ -133,15 +136,31 @@ def beads_database(settings):
     return (settings.get("beads") or {}).get("database")
 
 
+def beads_marked_only(settings):
+    """Whether bead intake takes only handed-off (marked) beads."""
+    return (settings.get("beads") or {}).get("intake") == "marked"
+
+
 def _beads_enrollment(repo, declared):
+    """The validated beads key, or None (intake off). Anything unexpected turns
+    intake off rather than falling back to "all": a typo must never hand the
+    fleet beads the owner meant to keep."""
     if declared is None:
         return None
     database = declared.get("database") if isinstance(declared, dict) else None
-    if isinstance(database, str) and BEADS_DATABASE.fullmatch(database):
-        return {"database": database}
-    print(f"{repo}: {CONFIG_PATH} beads.database must match "
-          f"{BEADS_DATABASE.pattern}; bead intake is off")
-    return None
+    if not (isinstance(database, str) and BEADS_DATABASE.fullmatch(database)):
+        print(f"{repo}: {CONFIG_PATH} beads.database must match "
+              f"{BEADS_DATABASE.pattern}; bead intake is off")
+        return None
+    unknown = sorted(str(key) for key in set(declared) - {"database", "intake"})
+    if unknown:
+        print(f"{repo}: {CONFIG_PATH} beads has unknown key {unknown[0]!r}; bead intake is off")
+        return None
+    intake = declared.get("intake", "all")
+    if intake not in BEADS_INTAKE:
+        print(f"{repo}: {CONFIG_PATH} beads.intake must be all or marked; bead intake is off")
+        return None
+    return {"database": database, "intake": intake}
 
 
 def enrollment_problem(fetch) -> str | None:

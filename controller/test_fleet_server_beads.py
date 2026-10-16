@@ -272,6 +272,25 @@ class CommandTests(ServerBeadsTestCase):
         args = fake.commands("ready")[0]
         self.assertEqual(args[args.index("--exclude-type") + 1], "epic")
 
+    def test_marked_claim_tries_marked_beads_then_each_marked_parents_descendants(self):
+        fake = self.bd(answers={"ready": "[]", "list": json.dumps([{"id": "vap-7"}, {"id": "vap-8"}])})
+        self.assertIsNone(server_beads.claim("vap", marked=True))
+        ready = fake.commands("ready")
+        self.assertEqual(len(ready), 3)
+        self.assertEqual(ready[0][ready[0].index("--label-regex") + 1], server_beads.MARK_REGEX)
+        self.assertEqual([r[r.index("--parent") + 1] for r in ready[1:]], ["vap-7", "vap-8"])
+        for args in ready:
+            self.assertIn("--claim", args)
+            self.assertEqual(args[args.index("--exclude-type") + 1], "epic")
+        listing = fake.commands("list")[0]
+        self.assertEqual(listing[listing.index("--status") + 1], "open,in_progress")
+        self.assertEqual(listing[listing.index("--limit") + 1], "0")
+
+    def test_a_marked_bead_is_claimed_without_listing_parents(self):
+        fake = self.bd(answers={"ready": json.dumps([{"id": "vap-1"}])})
+        self.assertEqual(server_beads.claim("vap", marked=True)["id"], "vap-1")
+        self.assertEqual(fake.commands("list"), [])
+
     def test_claim_returns_none_when_nothing_is_ready(self):
         self.bd(answers={"ready": "[]"})
         self.assertIsNone(server_beads.claim("vap"))
@@ -563,6 +582,24 @@ class RealServerTests(_RealServerCase):
             claimed = server_beads.claim("itest")
         self.assertEqual(claimed["title"], "Small task")
 
+    def test_marked_intake_claims_only_handed_off_beads(self):
+        """beads.intake "marked" (vap-nwzg.3): a fleet or agent:<id> label, or an open marked ancestor."""
+        def create(title, *args):
+            return server_beads.run("itest", ["create", title, "-p", "1", "--silent", *args]).strip()
+
+        with self.as_stub(0):
+            local = create("Kept for run-beads")
+            lookalike = create("Lookalike label", "-l", "fleetish")
+            early = create("Child filed before the epic was handed off")
+            epic = create("Handed-off epic", "-t", "epic")
+            server_beads.run("itest", ["update", early, "--parent", epic])
+            server_beads.run("itest", ["label", "add", epic, "fleet"])
+            pinned = create("Pinned", "-l", "agent:forge")
+            taken = [server_beads.claim("itest", marked=True) for _ in range(3)]
+            everything = server_beads.claim("itest")
+        self.assertEqual([row and row["id"] for row in taken], [pinned, early, None])
+        self.assertIn(everything["id"], {local, lookalike})  # "all" still takes the rest
+
     def test_a_lease_is_shared_by_every_client_of_the_server(self):
         # vap-ek2: the lease row lives in the server's dolt_ignore'd leases
         # table, so any fleet stub can keep a claim another stub took alive.
@@ -632,6 +669,43 @@ class RealPasswordServerTests(_RealServerCase):
                                         capture_output=True, text=True, check=True)
                 self.assertNotIn("deprecated", listed.stderr)
         self.assertIn("Through the credentials file", listed.stdout)
+
+
+class AgentPinTests(unittest.TestCase):
+    """agent:<id> pins (vap-nwzg.2): a bead's own label, else its nearest ancestor's."""
+
+    def pinned(self, rows, bead_id):
+        with patch.object(server_beads, "show", side_effect=lambda database, i: rows.get(i)) as show:
+            return server_beads.pinned_agent("vap", bead_id), show.call_count
+
+    def test_agent_label(self):
+        self.assertEqual(server_beads.agent_label(["size:l", "agent:forge", "agent:other"]), "forge")
+        for labels in (None, [], ["agent:"], ["tier:local"], [None, 3]):
+            with self.subTest(labels=labels):
+                self.assertIsNone(server_beads.agent_label(labels))
+
+    def test_a_beads_own_pin_wins_over_its_epics(self):
+        rows = {"vap-1.2": {"id": "vap-1.2", "labels": ["agent:clio"], "parent": "vap-1"},
+                "vap-1": {"id": "vap-1", "labels": ["agent:forge"]}}
+        self.assertEqual(self.pinned(rows, "vap-1.2"), ("clio", 1))
+
+    def test_a_child_inherits_the_nearest_ancestors_pin(self):
+        rows = {"vap-1.2.1": {"id": "vap-1.2.1", "labels": [], "parent": "vap-1.2"},
+                "vap-1.2": {"id": "vap-1.2", "parent": "vap-1"},
+                "vap-1": {"id": "vap-1", "labels": ["agent:forge"]}}
+        self.assertEqual(self.pinned(rows, "vap-1.2.1"), ("forge", 3))
+
+    def test_no_pin_or_a_cycle_is_none(self):
+        self.assertEqual(self.pinned({"vap-1": {"id": "vap-1", "labels": ["size:l"]}}, "vap-1"), (None, 1))
+        cycle = {"a": {"id": "a", "parent": "b"}, "b": {"id": "b", "parent": "a"}}
+        self.assertEqual(self.pinned(cycle, "a"), (None, 2))
+
+    def test_an_unreadable_bead_or_a_too_deep_chain_raises_rather_than_unpin(self):
+        with self.assertRaisesRegex(RuntimeError, "cannot read vap-gone"):
+            self.pinned({"vap-2": {"id": "vap-2", "parent": "vap-gone"}}, "vap-2")
+        chain = {f"b{i}": {"id": f"b{i}", "parent": f"b{i + 1}"} for i in range(20)}
+        with self.assertRaisesRegex(RuntimeError, "more than 8 parents"):
+            self.pinned(chain, "b0")
 
 
 if __name__ == "__main__":

@@ -173,9 +173,27 @@ class BeadsEnrollmentTests(unittest.TestCase):
 
     def test_a_valid_database_enrolls_the_repo(self):
         result, printed = self.config({"beads": {"database": "vap"}})
-        self.assertEqual(result["beads"], {"database": "vap"})
+        self.assertEqual(result["beads"], {"database": "vap", "intake": "all"})
         self.assertEqual(project.beads_database(result), "vap")
+        self.assertFalse(project.beads_marked_only(result))
         printed.assert_not_called()
+
+    def test_intake_marked_takes_only_handed_off_beads(self):
+        result, printed = self.config({"beads": {"database": "vap", "intake": "marked"}})
+        self.assertEqual(result["beads"], {"database": "vap", "intake": "marked"})
+        self.assertTrue(project.beads_marked_only(result))
+        printed.assert_not_called()
+
+    def test_a_bad_intake_or_unknown_key_turns_intake_off_never_to_all(self):
+        for declared, said in (({"database": "vap", "intake": "some"}, "beads.intake must be all or marked"),
+                               ({"database": "vap", "intake": True}, "beads.intake must be all or marked"),
+                               ({"database": "vap", "intake": None}, "beads.intake must be all or marked"),
+                               ({"database": "vap", "intak": "marked"}, "unknown key 'intak'")):
+            with self.subTest(declared=declared):
+                result, printed = self.config({"beads": declared})
+                self.assertIsNone(result["beads"])
+                self.assertIsNone(project.beads_database(result))
+                self.assertIn(said, printed.call_args.args[0])
 
     def test_no_beads_key_means_not_enrolled_and_no_warning(self):
         result, printed = self.config({"tier": "local"})
