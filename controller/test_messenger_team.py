@@ -1,6 +1,7 @@
 import contextlib
 import io
 import itertools
+import dataclasses
 import json
 import sqlite3
 import unittest
@@ -146,7 +147,9 @@ class TeamTokenTests(TeamCase):
         self.plan(piece("p1"))
         first = self.live("builder", "p1")
         started = datetime.fromisoformat(first["created_at"]).timestamp()
-        self.eng.clock = lambda: started + self.cfg.limit("builder_timeout_seconds") + 1
+        # Builders have no wall-clock limit unless messenger.json sets one (vap-53ck).
+        self.cfg._cfg = dataclasses.replace(self.cfg._cfg, team_limits=(("builder_timeout_seconds", 3600),))
+        self.eng.clock = lambda: started + 3601
         self.tick()
         self.assertEqual(self.store.attempt(first["id"])["status"], "TIMED_OUT")
         self.assertEqual(self.store.attempt(first["id"])["team_token_hash"], "")

@@ -485,9 +485,12 @@ class _TurnState:
 
 class OpenCodeHarness:
     def __init__(self, client: OpenCodeClient, *, provider: str, model: str,
-                 max_duration_seconds: float = 3600, inactivity_timeout_seconds: float = 60,
+                 max_duration_seconds: float | None = 3600, inactivity_timeout_seconds: float = 60,
                  push_grace_seconds: float = PUSH_GRACE_SECONDS) -> None:
-        if max_duration_seconds <= 0 or inactivity_timeout_seconds <= 0 or push_grace_seconds <= 0:
+        # max_duration_seconds None: a turn has no wall-clock cap, only the event stream's
+        # inactivity timeout (a prompt may still set its own cap).
+        if ((max_duration_seconds is not None and max_duration_seconds <= 0)
+                or inactivity_timeout_seconds <= 0 or push_grace_seconds <= 0):
             raise ValueError("OpenCode prompt budgets must be positive")
         self.client = client
         self.provider = provider
@@ -612,8 +615,10 @@ class OpenCodeHarness:
         turn = _TurnState(self.session_id)
         self._turn = turn
         self._unanswered_pushes = []
-        duration = min(prompt.max_duration_seconds or self.max_duration_seconds, self.max_duration_seconds)
-        stream = self.client.events(inactivity_timeout=min(duration, self.inactivity_timeout_seconds))
+        caps = [cap for cap in (prompt.max_duration_seconds, self.max_duration_seconds) if cap]
+        duration = min(caps) if caps else None
+        stream = self.client.events(inactivity_timeout=min(duration or self.inactivity_timeout_seconds,
+                                                           self.inactivity_timeout_seconds))
         user_id = OpenCodeIdentifier.ascending("message")
         # Taken before posting: after compaction, the turn's assistants are the
         # ones OpenCode created strictly after this instant.

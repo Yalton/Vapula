@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import os
 import sqlite3
@@ -243,11 +244,22 @@ class BuildTests(Planned):
         self.plan(piece("p1"))
         first = self.live("builder", "p1")
         started = datetime.fromisoformat(first["created_at"]).timestamp()
-        self.eng.clock = lambda: started + self.cfg.limit("builder_timeout_seconds") + 1
+        # Builders have no wall-clock limit unless messenger.json sets one (vap-53ck).
+        self.cfg._cfg = dataclasses.replace(self.cfg._cfg, team_limits=(("builder_timeout_seconds", 3600),))
+        self.eng.clock = lambda: started + 3601
         self.tick()
         self.assertEqual(self.store.attempt(first["id"])["status"], "TIMED_OUT")
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
         self.assertNotEqual(self.live("builder", "p1")["id"], first["id"])
+
+    def test_a_builder_has_no_wall_clock_limit_by_default(self):
+        self.plan(piece("p1"))
+        first = self.live("builder", "p1")
+        started = datetime.fromisoformat(first["created_at"]).timestamp()
+        self.eng.clock = lambda: started + 7 * 24 * 3600
+        self.tick()
+        self.assertEqual(self.store.attempt(first["id"])["status"], "")
+        self.assertEqual(self.live("builder", "p1")["id"], first["id"])
 
     def test_pieces_wait_for_fleet_slots(self):
         self.store.create_direct("local", "o/r", "something else")  # not running: no slot used

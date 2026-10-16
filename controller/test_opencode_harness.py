@@ -185,6 +185,25 @@ class HarnessTimingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("timed out", outcome.error)
         self.assertEqual(self.client.calls, ["post", "abort"])
 
+    async def test_no_wall_clock_cap_lets_a_long_turn_run(self):
+        # vap-53ck: Messenger's runtime passes None, so only the stream's inactivity timeout applies.
+        self.client.open_gate.set()
+        harness = OpenCodeHarness(self.client, provider="fleet", model="model", max_duration_seconds=None)
+        harness.session_id = "ses_1"
+        running = asyncio.create_task(harness.run_prompt(HarnessPrompt("m1", "prompt"), self._emit))
+        done, _ = await asyncio.wait({running}, timeout=0.2)
+        self.assertEqual(done, set())  # still running, never timed out
+        running.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await running
+
+    async def test_a_prompt_cap_still_applies_without_a_harness_cap(self):
+        self.client.open_gate.set()
+        harness = OpenCodeHarness(self.client, provider="fleet", model="model", max_duration_seconds=None)
+        harness.session_id = "ses_1"
+        outcome = await harness.run_prompt(HarnessPrompt("m1", "prompt", max_duration_seconds=0.05), self._emit)
+        self.assertIn("timed out", outcome.error)
+
     async def test_cancellation_after_post_aborts_server_execution(self):
         self.client.open_gate.set()
         running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "prompt"), self._emit))
