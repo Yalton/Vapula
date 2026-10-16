@@ -21,6 +21,11 @@ REAL_BD = native_bd()
 
 
 class RunJsonTests(unittest.TestCase):
+    def test_ready_can_request_the_entire_queue(self):
+        with patch.object(beads, "run_json", return_value=[]) as run:
+            self.assertEqual(beads.ready(limit=0), [])
+        self.assertEqual(run.call_args.args[0], ["ready", "--limit", "0"])
+
     def test_empty_output_is_an_empty_list_not_a_crash(self):
         with patch.object(beads, "run", return_value=""):
             self.assertEqual(beads.run_json(["list"]), [])

@@ -5790,6 +5790,7 @@ class MirrorPullPathTests(unittest.TestCase):
     def test_dry_run_dispatch_names_the_work(self):
         issue = {"id": "bead-1", "labels": ["tier:local"], "metadata": {"repo": "o/r", "issue": 4}}
         with patch.object(scan.beads, "ready", return_value=[mirror(status="open"), issue]), \
+                patch.object(scan.beads, "list_all", return_value=[]), \
                 patch.object(scan, "tiers_without_agent", return_value=[]), \
                 patch.object(scan.usage, "unavailable_tiers", return_value=[]), \
                 patch("builtins.print") as printed:

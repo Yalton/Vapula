@@ -28,7 +28,7 @@ class GiteaFixture:
     def __call__(self, path, token, method="GET", payload=None):
         self.calls.append((path, method, payload))
         if path == "/repos/mine/watchtower":
-            return {"default_branch": "main"}
+            return {"default_branch": "main", "clone_url": "https://repo.example.test/mine/watchtower.git"}
         if path == "/repos/mine/watchtower/branches/main":
             return {"commit": {"id": self.commit}, "protected": self.protected}
         if "/labels" in path:
@@ -291,6 +291,11 @@ class IntakeTests(unittest.TestCase):
                  "modules": [{"name": "example.test/lib", "version": "v1.2.3",
                               "indirect": False}]}
 
+    def setUp(self):
+        self.reachability_patch = patch.object(maintenance, "scan_reachability", return_value={})
+        self.reachability_patch.start()
+        self.addCleanup(self.reachability_patch.stop)
+
     def files(self, repo, path, token, ref=None):
         return {".fleet.json": self.POLICY, "go.mod": "module example.test/pilot\ngo 1.20\n",
                 "go.sum": ""}[path]
@@ -303,6 +308,44 @@ class IntakeTests(unittest.TestCase):
         if "/security-advisories?" in url:
             return []
         raise AssertionError(url)
+
+    def test_symbol_trace_ranks_older_reachable_advisory_ahead_of_newer_module_match(self):
+        stream = "\n".join(json.dumps(row) for row in [
+            {"config": {"scan_mode": "source", "scan_level": "symbol"}},
+            {"finding": {"osv": "GO-OLD", "trace": [{"module": "example.test/lib"}]}},
+            {"finding": {"osv": "GO-OLD", "trace": [
+                {"module": "example.test/lib", "package": "example.test/lib/pkg",
+                 "function": "Called"}]}},
+        ])
+        reachability = maintenance._reachability_from_json(stream)
+        self.assertEqual(reachability, {("GO-OLD", "example.test/lib"): 2})
+        def public(url, payload=None):
+            if url.endswith("/querybatch"):
+                return {"results": [{"vulns": [
+                    {"id": "GO-NEW", "modified": "2026-10-14T00:00:00Z"},
+                    {"id": "GO-OLD", "modified": "2025-01-01T00:00:00Z"}]}]}
+            return []
+        rows = maintenance.findings(self.INVENTORY, None, public, reachability)
+        self.assertEqual([row["id"] for row in rows], ["GO-OLD", "GO-NEW"])
+        self.assertEqual([row["reachability"] for row in rows], [2, 0])
+
+    def test_reachability_requires_pinned_checkout_and_symbol_scan(self):
+        self.reachability_patch.stop()
+        with patch.dict(os.environ, {"GITEA_URL": "https://repo.example.test"}), \
+                patch.object(maintenance.recovery, "prepare", return_value=(Path("/tmp/source"), "b" * 40)), \
+                patch.object(maintenance, "_govulncheck_source") as scan:
+            with self.assertRaisesRegex(ValueError, "source changed"):
+                maintenance.scan_reachability("https://repo.example.test/o/r.git", "a" * 40,
+                                              "secret")
+        scan.assert_not_called()
+        with patch.object(maintenance.recovery, "prepare") as checkout:
+            with self.assertRaisesRegex(ValueError, "trusted HTTPS"):
+                maintenance.scan_reachability("https://other.example.test/o/r.git", "a" * 40,
+                                              "secret")
+        checkout.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "source symbol analysis"):
+            maintenance._reachability_from_json(json.dumps({
+                "config": {"scan_mode": "source", "scan_level": "module"}}))
 
     def test_scan_creates_issue_then_replay_and_restart_do_not_duplicate(self):
         api = GiteaFixture()

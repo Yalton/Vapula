@@ -182,7 +182,7 @@ def bead_metadata_path(thread_repo, bead_seq):
 def _git(path, *args):
     """Git in a controller-owned repository (never a worker checkout); raises with its stderr."""
     try:
-        return subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True,
+        return subprocess.run(["git", "-c", "maintenance.auto=false", "-C", str(path), *args], capture_output=True, text=True,
                               check=True).stdout.strip()
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"git {args[0]} failed: {(exc.stderr or '')[-300:]}") from exc

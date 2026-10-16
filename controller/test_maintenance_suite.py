@@ -28,7 +28,8 @@ class GiteaFixture:
     def __call__(self, path, token, method="GET", payload=None):
         self.calls.append((path, method, payload))
         if path == "/repos/mine/watchtower":
-            return {"default_branch": "main"}
+            return {"default_branch": "main",
+                    "clone_url": "https://gitea.example/mine/watchtower.git"}
         if path == "/repos/mine/watchtower/branches/main":
             return {"commit": {"id": self.commit}, "protected": self.protected}
         if "/labels" in path:
@@ -257,6 +258,11 @@ class IntakeTests(unittest.TestCase):
     INVENTORY = {"go": "1.20", "toolchain": "", "gaps": [],
                  "modules": [{"name": "example.test/lib", "version": "v1.2.3",
                               "indirect": False}]}
+
+    def setUp(self):
+        self.reachability_patch = patch.object(maintenance, "scan_reachability", return_value={})
+        self.reachability_patch.start()
+        self.addCleanup(self.reachability_patch.stop)
 
     def files(self, repo, path, token, ref=None):
         return {".fleet.json": self.POLICY, "go.mod": "module example.test/pilot\ngo 1.20\n",

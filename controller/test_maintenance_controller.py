@@ -2,6 +2,7 @@
 
 import importlib.util
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -258,7 +259,7 @@ class MaintenanceConcurrencyTests(unittest.TestCase):
             _bead("n1", "mine/a", labels=["tier:local", self.W]),
             _bead("n2", "mine/a", labels=["tier:local", self.W])])
         self.assertEqual(busy, set())
-        self.assertEqual(removed, [("n1", self.W), ("n2", self.W)])
+        self.assertEqual(removed, [("n1", self.W)])
         self.assertEqual(added, [])
 
     def test_repositories_are_independent_and_plain_tickets_untouched(self):
@@ -320,7 +321,8 @@ class MaintenanceConcurrencyTests(unittest.TestCase):
                 patch.object(scanner, "tiers_without_agent", return_value=[]), \
                 patch.object(scanner.usage, "unavailable_tiers", return_value=[]), \
                 patch.object(scanner, "refuse_unmergeable_work"), \
-                patch.object(scanner.beads, "ready", return_value=[]), \
+                patch.object(scanner.beads, "ready", side_effect=lambda **kwargs: [
+                    row for row in queue.values() if row["status"] == "open"]), \
                 patch.object(scanner.beads, "ready_claim", side_effect=ready_claim), \
                 patch.object(scanner.beads, "add_label", side_effect=add_label), \
                 patch.object(scanner.beads, "remove_label", side_effect=remove_label), \
@@ -342,7 +344,7 @@ class MaintenanceConcurrencyTests(unittest.TestCase):
             _bead("b1", "mine/b", created="3"), _bead("t1", "mine/a", maintenance=False, created="4")])
         self.assertEqual(spawned, ["a1", "b1", "t1"])
         self.assertEqual(count, 3)
-        self.assertEqual(reopened, ["a2"])
+        self.assertEqual(reopened, [])
         self.assertIn(self.W, queue["a2"]["labels"])
 
     def test_busy_repository_launches_no_maintenance_but_still_runs_tickets(self):
@@ -358,6 +360,114 @@ class MaintenanceConcurrencyTests(unittest.TestCase):
             _bead("a2", "mine/a", created="2")])
         self.assertEqual(spawned, ["a2"])
 
+    def test_reopened_maintenance_gets_next_turn_before_fresh_sibling(self):
+        count, spawned, _, queue = self.run_dispatch([
+            _bead("fresh", "mine/a", created="1"),
+            _bead("retry", "mine/a", created="2", metadata={"attempts_local": 1})])
+        self.assertEqual((count, spawned), (1, ["retry"]))
+        self.assertIn(self.W, queue["fresh"]["labels"])
+
+    def test_security_assessment_runs_before_older_monthly_upkeep(self):
+        upkeep = _bead("upkeep", "mine/a", created="1")
+        upkeep["description"] = "<!-- maintenance-upkeep:mine/a:2026-10 -->"
+        advisory = _bead("advisory", "mine/a", created="2")
+        count, spawned, _, queue = self.run_dispatch([upkeep, advisory])
+        self.assertEqual((count, spawned), (1, ["advisory"]))
+        self.assertIn(self.W, queue["upkeep"]["labels"])
+
+    def test_synced_security_issue_precedes_upkeep_without_changing_tier(self):
+        rows = []
+        def create(title, *, body, external_ref, metadata, labels):
+            bead_id = f"b{len(rows) + 1}"
+            rows.append({"id": bead_id, "status": "open", "description": body,
+                         "priority": 2, "created_at": str(len(rows)), "labels": list(labels),
+                         "metadata": metadata})
+            return bead_id
+        issues = [
+            {"number": 6, "title": "Monthly upkeep",
+             "body": "<!-- maintenance-upkeep:mine/a:2026-10 -->",
+             "labels": ["agent", "tier:frontier"]},
+            {"number": 2, "title": "Assess vulnerability",
+             "body": "<!-- maintenance:abc -->", "labels": ["agent", "tier:frontier"]},
+        ]
+        with patch.object(scanner.beads, "create", side_effect=create):
+            scanner.sync.sync_repo("mine/a", issues, existing={})
+        count, spawned, _, queue = self.run_dispatch(rows)
+        self.assertEqual((count, spawned), (1, ["b2"]))
+        self.assertIn("tier:frontier", queue["b2"]["labels"])
+        self.assertIn(self.W, queue["b1"]["labels"])
+
+    def test_unavailable_retry_does_not_hold_fresh_sibling(self):
+        count, spawned, _, _ = self.run_dispatch([
+            _bead("retry", "mine/a", created="1", labels=["tier:claude"],
+                  metadata={"attempts_claude": 1}),
+            _bead("fresh", "mine/a", created="2")])
+        self.assertEqual((count, spawned), (1, ["fresh"]))
+
+    def test_dry_run_previews_busy_and_retry_gate_without_mutating_beads(self):
+        rows = [_bead("run", "mine/a", "in_progress"),
+                _bead("held", "mine/a", created="1"),
+                _bead("fresh", "mine/b", created="1"),
+                _bead("retry", "mine/b", created="2", metadata={"attempts_local": 1})]
+        rows[-1]["metadata"]["issue"] = 4
+        with patch.object(scanner, "provider_usage", return_value={}), \
+                patch.object(scanner, "tiers_without_agent", return_value=[]), \
+                patch.object(scanner.usage, "unavailable_tiers", return_value=[]), \
+                patch.object(scanner.beads, "list_all", return_value=rows), \
+                patch.object(scanner.beads, "ready", return_value=rows[1:]), \
+                patch.object(scanner.beads, "add_label") as add, \
+                patch.object(scanner.beads, "remove_label") as remove, \
+                patch.object(scanner.beads, "ready_claim") as claim, \
+                patch("builtins.print") as printed:
+            count = scanner.dispatch("token", "bot", 3, True, used={})
+        self.assertEqual(count, 1)
+        self.assertTrue(any("mine/b#4: would spawn" in str(call)
+                            for call in printed.call_args_list))
+        add.assert_not_called()
+        remove.assert_not_called()
+        claim.assert_not_called()
+
+    def test_dry_run_allows_only_one_fresh_upkeep_per_repository(self):
+        rows = [_bead("first", "mine/a", created="1"),
+                _bead("second", "mine/a", created="2")]
+        for row in rows:
+            row["description"] = "<!-- maintenance-upkeep:mine/a:2026-10 -->"
+        rows[1]["metadata"]["issue"] = 2
+        with patch.object(scanner, "provider_usage", return_value={}), \
+                patch.object(scanner, "tiers_without_agent", return_value=[]), \
+                patch.object(scanner.usage, "unavailable_tiers", return_value=[]), \
+                patch.object(scanner.beads, "list_all", return_value=rows), \
+                patch.object(scanner.beads, "ready", return_value=rows) as ready, \
+                patch("builtins.print") as printed:
+            count = scanner.dispatch("token", "bot", 3, True, used={})
+        self.assertEqual(count, 1)
+        self.assertTrue(any("mine/a#2: held" in str(call)
+                            for call in printed.call_args_list))
+        ready.assert_called_once_with(limit=0)
+
+    def test_long_held_maintenance_claim_alerts_once(self):
+        started = "2026-01-01T00:00:00Z"
+        row = _bead("run", "mine/a", "in_progress",
+                    metadata={"phase_started_at": started})
+        def save(_bead_id, **fields):
+            row["metadata"].update(fields)
+        with patch.object(scanner.beads, "list_all", return_value=[row]), \
+                patch.object(scanner.beads, "set_metadata", side_effect=save), \
+                patch.object(scanner.view_registry, "record_alert") as alert:
+            scanner.gate_maintenance_concurrency()
+            scanner.gate_maintenance_concurrency()
+        alert.assert_called_once()
+        self.assertIn("mine/a", alert.call_args.args[0])
+
+    def test_recent_retry_does_not_inherit_old_phase_alert_age(self):
+        row = _bead("run", "mine/a", "in_progress",
+                    metadata={"phase_started_at": "2026-01-01T00:00:00Z"})
+        row["started_at"] = scanner.datetime.now(scanner.timezone.utc).isoformat()
+        with patch.object(scanner.beads, "list_all", return_value=[row]), \
+                patch.object(scanner.view_registry, "record_alert") as alert:
+            scanner.gate_maintenance_concurrency()
+        alert.assert_not_called()
+
     def test_gate_failure_holds_maintenance_but_not_tickets(self):
         count, spawned, reopened, queue = self.run_dispatch([
             _bead("a1", "mine/a", created="1"), _bead("t1", "mine/b", maintenance=False, created="2")],
@@ -365,6 +475,48 @@ class MaintenanceConcurrencyTests(unittest.TestCase):
         self.assertEqual(spawned, ["t1"])
         self.assertEqual(reopened, ["a1"])
         self.assertIn(self.W, queue["a1"]["labels"])
+
+
+@unittest.skipUnless(shutil.which("bd"), "needs bd for the real claim queue")
+class RealMaintenanceClaimTests(unittest.TestCase):
+    def test_synced_advisory_claims_before_upkeep_in_real_bd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            subprocess.run([shutil.which("bd"), "init", "--prefix", "t",
+                            "--non-interactive", "--init-if-missing", "--stealth"],
+                           cwd=directory, check=True, capture_output=True, text=True)
+            issues = [
+                {"number": 6, "title": "Monthly upkeep",
+                 "body": "<!-- maintenance-upkeep:mine/a:2026-10 -->",
+                 "labels": ["agent", "tier:local"]},
+                {"number": 2, "title": "Assess vulnerability",
+                 "body": "<!-- maintenance:abc -->", "labels": ["agent", "tier:local"]},
+            ]
+            with patch.object(scanner.beads, "DB_DIR", Path(directory)), \
+                    patch.object(scanner.beads, "BD_BIN", shutil.which("bd")), \
+                    patch.object(scanner.maintenance_view, "suppressed_repos", return_value=set()):
+                ids = scanner.sync.sync_repo("mine/a", issues, existing={})
+                started = []
+                def spawn(_repo, issue, *_args, **_kwargs):
+                    started.append(issue["id"])
+                    return SimpleNamespace(conversation="c"), "/workspace", "sha"
+                with patch.object(scanner, "tiers_without_agent", return_value=[]), \
+                        patch.object(scanner.usage, "unavailable_tiers", return_value=[]), \
+                        patch.object(scanner, "refuse_unmergeable_work"), \
+                        patch.object(scanner, "work_task", side_effect=lambda bead, _token, bot=None: {
+                            "id": bead["id"], "title": bead["title"], "body": bead["description"]}), \
+                        patch.object(scanner, "project_settings", return_value={"integration_branch": "integration"}), \
+                        patch.object(scanner, "spawn", side_effect=spawn), \
+                        patch.object(scanner.isolation, "metadata", return_value={}), \
+                        patch("builtins.print"):
+                    self.assertEqual(scanner.dispatch("token", "bot", 1, False, used={}), 1)
+                advisory = ids["gitea-mine/a#2"]
+                upkeep = ids["gitea-mine/a#6"]
+                self.assertEqual(started, [advisory])
+                rows = {row["id"]: row for row in scanner.beads.list_all()}
+                self.assertEqual(rows[advisory]["status"], "in_progress")
+                self.assertIn(scanner.MAINTENANCE_WAIT_LABEL, rows[upkeep]["labels"])
+                self.assertIn("tier:local", rows[advisory]["labels"])
 
 
 if __name__ == "__main__":

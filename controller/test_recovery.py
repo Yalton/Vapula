@@ -536,6 +536,18 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(env["GIT_CONFIG_KEY_0"], "http.https://repo.example.test/.extraheader")
         self.assertNotIn("secret", env["GIT_CONFIG_KEY_0"])
 
+    def test_controller_git_disables_detached_maintenance_without_losing_auth(self):
+        with patch.dict(os.environ, {"GIT_CONFIG_VALUE_0": "true"}):
+            result = recovery._git(self.repo, "config", "--get", "maintenance.auto")
+        self.assertEqual(result.stdout.strip(), "false")
+        with patch.object(recovery.subprocess, "run", return_value=result) as run:
+            recovery._git(self.repo, "fetch", "origin", token="secret",
+                          remote_url="https://repo.example.test/org/project.git")
+        command = run.call_args.args[0]
+        self.assertEqual(command[:3], ["git", "-c", "maintenance.auto=false"])
+        self.assertEqual(run.call_args.kwargs["env"]["GIT_CONFIG_KEY_0"],
+                         "http.https://repo.example.test/.extraheader")
+
 
     def test_reference_checkout_can_be_made_non_writable(self):
         nested = self.repo / "nested"
