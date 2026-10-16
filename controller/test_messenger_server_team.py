@@ -93,7 +93,8 @@ class BlankRepositoryJobTests(TeamCase):
         self.assertEqual(self.live("lead")["role"], "lead")
         self.lead_says({"plan_epics": [{"id": "e1", "title": "Checker", "description": "probe targets",
                                           "acceptance": "checks work"}]},
-                       {"add_pieces": [piece("p1", repo=job["repo"])]})
+                       {"add_pieces": [piece("p1", repo=job["repo"])],
+                        "serial_reason": "This scoped checker is one atomic piece of work."})
         self.assertEqual(self.store.piece(self.job, "p1")["repo"], job["repo"])
         self.assertEqual(self.live("builder", "p1")["role"], "builder")
 

@@ -995,6 +995,8 @@ class TeamRunner:
                                      builders=team["builders"], readable=self._readable(job),
                                      piece_limit=self.e.cfg.limit("pieces"), approved=self._approved(job),
                                      epic_mode=bool(job["epic_mode"]), epics=self.store.epics(job["id"]),
+                                     parallel_pieces=team_rules.effective_parallel(
+                                         team, settings_doc.fleet.max_direct_workers),
                                      messages_left=self.e.cfg.limit("messages_per_job")
                                      - len(self.store.agent_messages(job["id"])), lead_sent=self._lead_sent(job))
         if problems:
