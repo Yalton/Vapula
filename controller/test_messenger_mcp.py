@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -108,7 +109,7 @@ class McpTests(unittest.TestCase):
     def test_tools_list_describes_every_tool_with_an_object_schema(self):
         tools = self.rpc("tools/list")["result"]["tools"]
         self.assertEqual([t["name"] for t in tools], ["submit_job", "job_status", "wait_for_job", "send_message",
-                                                      "stop_job", "list_my_jobs"])
+                                                      "stop_job", "list_agents", "list_my_jobs"])
         for tool in tools:
             self.assertEqual(tool["inputSchema"]["type"], "object")
             self.assertTrue(tool["description"])
@@ -472,6 +473,58 @@ class McpTests(unittest.TestCase):
         self.assertIn("limit must be 1-100", self.refused("list_my_jobs", limit=0))
         self.assertIn("done must be", self.refused("list_my_jobs", done="yes"))
 
+    def agents_config(self):
+        """The setUp contacts plus an archived one, all in the first token's scope, in reverse order."""
+        contacts = self.cfg.contacts + (Contact("old", "Old", "local", None, ("direct",), archived=True),)
+        self.app.cfg = Config(contacts, (), self.cfg.password_scrypt, 2,
+                              api_clients=(client(contacts=("old", "frontier", "claude", "local")),
+                                           client("other", OTHER_TOKEN, contacts=("local",))))
+        self.engine.running_count.return_value = 1
+        self.engine.capacity.decide.side_effect = lambda c: (
+            (c.tier, "") if c.tier == "local" else (None, "claude at 5h ~90% / 7d ~40% (gate 82%)"))
+
+    def test_list_agents_shows_only_the_tokens_contacts_without_archived_ones(self):
+        self.agents_config()
+        working = self.store.create_direct("local", "yalt/lab", "busy")
+        self.store.set_state(working, "running")
+        self.store.create_direct("local", "yalt/lab", "queued, not running")
+        listed = self.tool("list_agents")["structuredContent"]
+        self.assertEqual(listed["free_workers"], 1)
+        self.assertEqual([a["id"] for a in listed["agents"]], ["frontier", "claude", "local"])
+        by_id = {a["id"]: a for a in listed["agents"]}
+        self.assertEqual(by_id["local"], {
+            "id": "local", "name": "Local", "handle": "local", "tier": "local", "provider": None, "engine": "",
+            "modes": ["tickets", "direct"], "archived": False, "running": 1, "available": True, "waiting": ""})
+        self.assertEqual((by_id["claude"]["provider"], by_id["claude"]["available"], by_id["claude"]["waiting"]),
+                         ("claude", False, "claude at 5h ~90% / 7d ~40% (gate 82%)"))
+        self.assertEqual((by_id["frontier"]["available"], by_id["frontier"]["waiting"]),
+                         (False, "works tickets only"))
+        other = self.tool("list_agents", token=OTHER_TOKEN)["structuredContent"]["agents"]
+        self.assertEqual([a["id"] for a in other], ["local"])
+
+    def test_list_agents_includes_archived_ones_when_asked(self):
+        self.agents_config()
+        listed = self.tool("list_agents", include_archived=True)["structuredContent"]["agents"]
+        self.assertEqual([a["id"] for a in listed], ["old", "frontier", "claude", "local"])
+        self.assertEqual((listed[0]["archived"], listed[0]["available"], listed[0]["waiting"]),
+                         (True, False, "archived"))
+        self.assertIn("include_archived must be", self.refused("list_agents", include_archived="yes"))
+
+    def test_list_agents_says_when_every_worker_is_busy(self):
+        self.agents_config()
+        self.engine.running_count.return_value = 2
+        listed = self.tool("list_agents")["structuredContent"]
+        self.assertEqual(listed["free_workers"], 0)
+        local = next(a for a in listed["agents"] if a["id"] == "local")
+        self.assertEqual((local["available"], local["waiting"]), (False, "direct worker limit (2) reached"))
+        self.engine.capacity.decide.assert_not_called()  # no usage poll when no worker could start anyway
+
+    def test_the_agents_route_refuses_a_bad_archived_flag(self):
+        self.agents_config()
+        status, _, raw = self.app.handle("GET", "/api/v1/agents?archived=maybe",
+                                         {"Authorization": f"Bearer {TOKEN}"}, b"")
+        self.assertEqual((status, json.loads(raw)), (400, {"error": "archived must be true or false"}))
+
 
 class McpOverHttpTests(unittest.TestCase):
     """The endpoint through serve(), the way Claude Code reaches it."""
@@ -512,6 +565,59 @@ class McpOverHttpTests(unittest.TestCase):
                 post({"jsonrpc": "2.0", "id": 3, "method": "ping"}, token="vap_wrong")
             self.assertEqual(caught.exception.code, 401)
             caught.exception.close()
+
+
+class VapulaCliTests(unittest.TestCase):
+    """controller/vapula against a served Messenger, the way a shell on another machine runs it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        cfg = Config((Contact("local", "Local", "local", None, ("direct",), engine="OpenCode · local"),
+                      Contact("old", "Old", "local", None, ("direct",), archived=True)), (), "x:y", 2,
+                     api_clients=(client(contacts=("local", "old")),))
+        engine = MagicMock()
+        engine.running_count.return_value = 0
+        engine.capacity.decide.return_value = ("local", "")
+        app = server.App(cfg, Store(self.home / "m.db"), engine, wake=threading.Event(), ui_dir=None)
+        ready = []
+        threading.Thread(target=server.serve, args=(app, "127.0.0.1", 0, ready.append), daemon=True).start()
+        while not ready:
+            time.sleep(0.01)
+        self.addCleanup(ready[0].server_close)
+        self.addCleanup(ready[0].shutdown)
+        self.url = f"http://127.0.0.1:{ready[0].server_address[1]}"
+
+    def run_cli(self, *args, token=TOKEN):
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.home), "VAPULA_URL": self.url}
+        if token is not None:
+            env["VAPULA_TOKEN"] = token
+        return subprocess.run([sys.executable, str(Path(__file__).parent / "vapula"), *args], env=env,
+                              capture_output=True, text=True, timeout=30)
+
+    def test_agents_prints_a_table_and_json(self):
+        done = self.run_cli("agents")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = done.stdout.splitlines()
+        self.assertEqual(lines[0].split(), ["ID", "NAME", "TIER", "ENGINE", "RUNNING", "STATUS"])
+        self.assertEqual(lines[1].split(), ["local", "Local", "local", "OpenCode", "·", "local", "0", "available"])
+        self.assertNotIn("old", done.stdout)
+        self.assertIn("2 direct worker slot(s) free", done.stdout)
+        listed = json.loads(self.run_cli("agents", "--all", "--json").stdout)["agents"]
+        self.assertEqual([(a["id"], a["waiting"]) for a in listed], [("local", ""), ("old", "archived")])
+
+    def test_the_token_comes_from_the_config_file_and_errors_are_one_line(self):
+        token_file = self.home / ".config" / "vapula" / "token"
+        missing = self.run_cli("agents", token=None)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn(f"no job API token: set VAPULA_TOKEN or write it to {token_file}", missing.stderr)
+        token_file.parent.mkdir(parents=True)
+        token_file.write_text(TOKEN + "\n")
+        self.assertEqual(self.run_cli("agents", token=None).returncode, 0)
+        wrong = self.run_cli("agents", token="vap_wrong")
+        self.assertEqual((wrong.returncode, wrong.stdout), (1, ""))
+        self.assertIn("HTTP 401: a valid bearer token is required", wrong.stderr)
 
 
 TEAM = {"lead": "frontier", "builders": ["local"], "piece_reviewer": "local",

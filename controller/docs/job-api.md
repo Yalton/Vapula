@@ -171,6 +171,12 @@ Jobs from before PR history was kept list only the PR they had at upgrade time.
 
 Lists this client's own jobs, newest first, as `{"jobs": [<job body>, ...]}`. `?done=true` keeps only jobs that are done, `?done=false` only those that are not, and `?limit=` caps the count (1-100, default 20).
 
+### GET /api/v1/agents
+
+Lists the agents this client may name as `contact`, in its `contacts` order, as `{"agents": [...], "free_workers": n}`. Archived agents are left out unless `?archived=true`. Each agent has `id`, `name`, `handle`, `tier` (`local` or `frontier`), `provider` (a pinned frontier provider, or null), `engine` (a short label), `modes`, `archived`, `running` (its direct jobs working now), `available` and `waiting`. `available` is true when a direct job given to the agent now would start rather than wait; otherwise `waiting` says why: `archived`, `works tickets only`, the direct worker limit, or the frontier usage gate. It is a hint: a local model's free slots are checked only at launch. `free_workers` is how many more direct workers the fleet may start.
+
+From a shell, `controller/vapula agents` prints the same list as a table (`--all` adds archived agents, `--json` prints the body). It reads the token from `$VAPULA_TOKEN` or `~/.config/vapula/token` and Messenger's address from `$VAPULA_URL` (default `http://192.168.1.154:8800`). It needs only Python 3.9, so it runs on macOS as it is.
+
 ### POST /api/v1/jobs/{id}/messages
 
 Steers a job exactly as the owner's message box does. A running worker gets the message on the next engine tick. A finished or stalled job takes it as a follow-up and runs again.
@@ -224,6 +230,7 @@ Every tool calls the same code as the matching route, so its checks and results 
 | `wait_for_job` | GET /api/v1/jobs/{id} | `job_id`, `timeout_seconds` (default 60, at most 300) | The job body plus `timed_out` |
 | `send_message` | POST /api/v1/jobs/{id}/messages | `job_id`, `text` | `{"job_id", "result": "delivered" or "queued"}` |
 | `stop_job` | POST /api/v1/jobs/{id}/stop | `job_id` | The job body |
+| `list_agents` | GET /api/v1/agents | optional `include_archived` | `{"agents": [...], "free_workers": n}`, this token's agents only |
 | `list_my_jobs` | GET /api/v1/jobs | optional `done`, `limit` | `{"jobs": [...]}`, this token's jobs only |
 
 A `title` becomes the first line of the instruction, and the engine titles the PR with that line.
@@ -256,7 +263,7 @@ A `title` becomes the first line of the instruction, and the engine titles the P
    }
    ```
 
-   Claude Code expands `${VAPULA_TOKEN}` from its environment, so the token stays out of the file. Inside the session, `/mcp` should list `vapula` as connected with six tools.
+   Claude Code expands `${VAPULA_TOKEN}` from its environment, so the token stays out of the file. Inside the session, `/mcp` should list `vapula` as connected with seven tools.
 
 3. Check the endpoint by hand:
 

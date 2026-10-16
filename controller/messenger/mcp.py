@@ -46,7 +46,8 @@ INSTRUCTIONS = (
     "Submit coding jobs to the Vapula agent fleet and follow them to a merged pull request. "
     "submit_job queues one (pass a client_ref so a retry cannot queue it twice); wait_for_job blocks until it "
     "is done or needs input; job_status shows where the code went (branch, pr_url, pr_state). A stalled job "
-    "takes a send_message to continue. You see only the jobs this token submitted.")
+    "takes a send_message to continue. list_agents shows the agents you may name as contact. You see only the "
+    "jobs this token submitted.")
 
 _JOB_ID = {"type": "string", "description": "The job id submit_job returned, e.g. d-3f2a9c1b7e04"}
 TOOLS = [
@@ -105,6 +106,15 @@ TOOLS = [
                      "additionalProperties": False},
      "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True,
                      "openWorldHint": True}},
+    {"name": "list_agents", "title": "List fleet agents",
+     "description": "The agents this token may submit to (submit_job's contact), in its order: id, name, handle, "
+                    "tier (local or frontier), provider (a pinned frontier provider or null), engine, modes "
+                    "(direct, tickets), running (its direct jobs working now), and available: whether a direct "
+                    "job would start now rather than wait, with waiting saying why not. Archived agents are left "
+                    "out unless include_archived is true.",
+     "inputSchema": {"type": "object", "properties": {"include_archived": {"type": "boolean", "default": False}},
+                     "additionalProperties": False},
+     "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "list_my_jobs", "title": "List my jobs",
      "description": "This token's jobs, newest first. done: true for finished or stalled ones only, false for "
                     "those still in progress.",
@@ -391,6 +401,12 @@ class Server(Transport):
 
     def _stop_job(self, client, arguments):
         return self._route(self.app._job_stop(client, self._job_id(arguments), payload={}))[1]
+
+    def _list_agents(self, client, arguments):
+        archived = arguments.get("include_archived", False)
+        if not isinstance(archived, bool):
+            raise ToolError("include_archived must be true or false")
+        return self._route(self.app._job_agents(client, query={"archived": ["true" if archived else "false"]}))[1]
 
     def _list_my_jobs(self, client, arguments):
         query = {}
