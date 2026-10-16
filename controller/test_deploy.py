@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -187,6 +188,34 @@ def eyesol8_repo(root: Path) -> tuple[str, str]:
     return str(repo), rev.stdout.strip()
 
 
+_SNAPSHOT: tempfile.TemporaryDirectory | None = None
+
+
+def snapshot_source() -> Path:
+    """A committed copy of this checkout's controller files, made once per process.
+
+    deploy.sh hashes each file locally and again through the fake ssh. Run
+    against the live checkout, an edit landing between the two reads fails the
+    deploy with a checksum mismatch (vap-5jbb), so the fake deploys run here.
+    """
+    global _SNAPSHOT
+    if _SNAPSHOT is None:
+        _SNAPSHOT = tempfile.TemporaryDirectory()
+        root = Path(_SNAPSHOT.name) / "controller"
+        listed = subprocess.run(["git", "-C", str(SRC), "ls-files", "-co", "--exclude-standard", "-z", "."],
+                                check=True, capture_output=True, text=True).stdout.split("\0")
+        for relative in filter(None, listed):
+            source = SRC / relative
+            if source.is_file() and not source.is_symlink():
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, root / relative)
+        git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-qm", "snapshot"], check=True)
+    return Path(_SNAPSHOT.name) / "controller"
+
+
 class DeployTests(unittest.TestCase):
     def deploy(self, *, active="yes", before="a", after="b", workers="", direct="", icc="false",
                ok=True, script=None, timer="enabled active", docker_fails=False, scanning="no",
@@ -231,7 +260,7 @@ class DeployTests(unittest.TestCase):
             self.io_etc = Path(tmp) / "etc-systemd"
             self.io_files = {}
             env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_STATE": tmp,
-                   "FAKE_SRC": str(SRC), "FAKE_ACTIVE": active, "FAKE_BEFORE": before,
+                   "FAKE_SRC": str(snapshot_source()), "FAKE_ACTIVE": active, "FAKE_BEFORE": before,
                    "FAKE_AFTER": after, "FAKE_WORKERS": workers, "FAKE_DIRECT": direct,
                    "FAKE_ICC": icc, "FAKE_TIMER": timer,
                    "FAKE_DOCKER_FAIL": "1" if docker_fails else "", "FAKE_SCANNING": scanning,
@@ -240,7 +269,7 @@ class DeployTests(unittest.TestCase):
                    "FLEET_EYESOL8_REPO": eyesol8_url, "FLEET_EYESOL8_REV": eyesol8_rev or rev,
                    **({} if stamp is None else {"FAKE_STAMP": stamp}),
                    **beads_env, **io_env}
-            result = subprocess.run(["bash", str(script or SRC / "deploy.sh"), *args], env=env, text=True,
+            result = subprocess.run(["bash", str(script or snapshot_source() / "deploy.sh"), *args], env=env, text=True,
                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
             log_path = Path(tmp) / "log"
             log = log_path.read_text().splitlines() if log_path.exists() else []
@@ -1078,7 +1107,7 @@ class DeployStampTests(unittest.TestCase):
     index = staticmethod(DeployTests.index)
     def test_a_successful_deploy_stamps_the_commit_after_the_files_verify(self):
         _, log = self.deploy()
-        head = subprocess.run(["git", "-C", str(SRC), "rev-parse", "HEAD"], check=True,
+        head = subprocess.run(["git", "-C", str(snapshot_source()), "rev-parse", "HEAD"], check=True,
                               capture_output=True, text=True).stdout.strip()
         stamp = self.index(log, "DEPLOYED.json.tmp")
         self.assertIn(head, log[stamp])
