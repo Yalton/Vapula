@@ -121,6 +121,20 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "symlink"):
                 maintenance.read_outcome(directory)
 
+    def test_outcome_ignores_extra_keys_but_still_checks_required_ones(self):
+        # vap-10hf: workers add context keys such as component or cve.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, maintenance.OUTCOME_FILE)
+            path.write_text(json.dumps({"status": "not_applicable",
+                                        "evidence": "  Fix already present at the pinned version.  ",
+                                        "component": "golang.org/x/net", "cve": "CVE-1"}))
+            self.assertEqual(maintenance.read_outcome(directory),
+                             {"status": "not_applicable",
+                              "evidence": "Fix already present at the pinned version."})
+            path.write_text(json.dumps({"status": "not_applicable", "component": "x"}))
+            with self.assertRaisesRegex(ValueError, "invalid"):
+                maintenance.read_outcome(directory)
+
     def test_querybatch_pages_are_complete_before_matching(self):
         calls = []
         def public(url, payload=None):

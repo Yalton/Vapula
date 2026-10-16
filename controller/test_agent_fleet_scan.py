@@ -3051,6 +3051,28 @@ class UnchangedWorkerRetryTests(unittest.TestCase):
             self.assertFalse(Path(directory, scan.maintenance.OUTCOME_FILE).exists())
             self.assertFalse(Path(directory, scan.DISCOVERIES_FILE).exists())
 
+    def test_invalid_maintenance_outcome_requeues_instead_of_replaying(self):
+        # vap-10hf: a malformed outcome raised on every scan and never finished.
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, scan.maintenance.OUTCOME_FILE).write_text(json.dumps({
+                "status": "fixed", "evidence": "The worker claims a fix without a candidate."}))
+            bead = self._bead(candidate_workspace=directory, candidate_branch="fix/issue-12",
+                              starting_sha="base", maintenance_issue="yes",
+                              **worker_metadata(conversation="worker-12"))
+            with patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
+                 patch.object(scan.isolation, "stop_worker"), \
+                 patch.object(scan.recovery, "import_candidate", return_value=None), \
+                 patch("builtins.print"), \
+                 patch.object(scan.beads, "set_metadata") as metadata, \
+                 patch.object(scan.beads, "close") as close, \
+                 patch.object(scan, "requeue_unchanged_normal_worker", return_value=True) as retry:
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+            retry.assert_called_once_with(bead, "token")
+            close.assert_not_called()
+            self.assertFalse(any("maintenance_outcome_status" in c.kwargs
+                                 for c in metadata.call_args_list))
+            self.assertFalse(Path(directory, scan.maintenance.OUTCOME_FILE).exists())
+
     def test_normal_retry_uses_current_conversation_not_historical_repair(self):
         with tempfile.TemporaryDirectory() as directory:
             bead = self._bead(candidate_workspace=directory, candidate_branch="fix/issue-12",

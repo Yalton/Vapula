@@ -548,7 +548,8 @@ def read_outcome(workspace):
         if os.fstat(handle.fileno()).st_size > 8192:
             raise ValueError("maintenance outcome is too large")
         outcome = json.load(handle)
-    if (not isinstance(outcome, dict) or set(outcome) != {"status", "evidence"}
+    # Extra keys are ignored: only status and evidence leave this function.
+    if (not isinstance(outcome, dict) or not {"status", "evidence"} <= set(outcome)
             or outcome["status"] not in {"not_applicable", "unresolved"}
             or not isinstance(outcome["evidence"], str)
             or not 20 <= len(outcome["evidence"].strip()) <= 4000):
