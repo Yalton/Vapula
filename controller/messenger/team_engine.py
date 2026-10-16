@@ -72,7 +72,7 @@ def repo_dir(repo):
 
 def same_model_note(model, who=""):
     by = f"{who} on {model}" if who else model
-    return f"reviewed by {by}, the builder's own model: no other agent with a different model can review"
+    return f"reviewed by {by}, the builder's own model, as the team chose"
 
 
 def agent_label(settings_doc, agent_id):
@@ -511,8 +511,8 @@ class TeamRunner:
         """(agent, engine) of a fleet agent whose model is outside every author model, or None.
 
         Every model the fleet runs is an agent the owner can see, so only an existing, unarchived
-        local agent that takes direct tasks qualifies. A review on another model is preferred, not
-        required: callers then review with the team's reviewer on the builder's model.
+        local agent that takes direct tasks qualifies. Used only when the chosen reviewer cannot run
+        at all (a quota resume with no local engine); a working chosen reviewer is never replaced.
         """
         for agent in settings_doc.agents:
             if agent.archived or "direct" not in agent.modes \
@@ -1386,13 +1386,14 @@ class TeamRunner:
             reviewer = quota_prior["agent"] or reviewer
             # The same test as a swap's: an archived agent, or one that takes no direct tasks, never resumes.
             chosen = self._local_engine(settings_doc, reviewer)
-            if chosen is None or chosen.model in builder_models:
+            if chosen is not None and chosen.model in builder_models:
+                same_model = chosen.model  # the chosen reviewer resumes; a shared model is only noted
+            elif chosen is None:
+                # Another agent resumes only when the chosen one cannot run locally at all.
                 swap = self._independent_reviewer(builder_models, settings_doc)
                 if swap is not None:
                     substitute, chosen = swap
                     reviewer = substitute.id
-                elif chosen is not None:
-                    same_model = chosen.model
                 else:
                     reason = (f"piece {p['id']} cannot continue its review locally: "
                               f"{agent_label(settings_doc, reviewer)} is archived, takes no direct tasks or has "
@@ -1462,19 +1463,9 @@ class TeamRunner:
                           "change the team or retry")
                 self.store.update_piece(job["id"], p["id"], note=reason)
                 return self._needs_you(job, reason)
-            chosen_model = chosen.model
-            if chosen_model in builder_models:
-                swap = self._independent_reviewer(builder_models, settings_doc)
-                if swap is None:
-                    same_model = chosen_model
-                else:
-                    # The owner sees the substitute agent on the piece until its next state change,
-                    # and the attempt runs as that agent, so the task map and timeline name it.
-                    substitute, chosen = swap
-                    configured = settings_doc.agent(reviewer)
-                    note = (f"reviewed by {agent_label(settings_doc, substitute.id)} instead of "
-                            f"{configured.name if configured else reviewer}: same model as the builder")
-                    reviewer, provider = substitute.id, chosen.provider
+            # The owner's chosen reviewer always reviews (vap-28n9); a shared model is only noted.
+            if chosen.model in builder_models:
+                same_model = chosen.model
         settings = self._repo_settings(p["repo"])
         n = len(self._attempts(job, "piece-review", p["id"])) + 1
         detail, notice = "", None
