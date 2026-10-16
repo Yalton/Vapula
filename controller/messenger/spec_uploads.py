@@ -152,7 +152,8 @@ def publish(job, docs: dict[str, str], *, git, token: str, workspace_root: Path,
         if changed:
             subprocess.run(["git", "-C", str(checkout), "add", "-f", "--", *staged], check=True,
                            capture_output=True, text=True)
-            subprocess.run(["git", "-C", str(checkout), "-c", "user.name=Fleet Messenger",
+            subprocess.run(["git", "-C", str(checkout), "-c", "maintenance.auto=false",
+                            "-c", "user.name=Fleet Messenger",
                             "-c", "user.email=fleet-messenger@localhost", "commit", "-m",
                             f"docs: add team job {job['id']} specs"], check=True,
                            capture_output=True, text=True)

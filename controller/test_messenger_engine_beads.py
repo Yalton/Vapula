@@ -516,6 +516,11 @@ class BeadFixture:
         return git(self.repo, "log", "--format=%s").splitlines()
 
 class BeadTests(BeadFixture, unittest.TestCase):
+    def test_thread_git_disables_detached_maintenance(self):
+        with patch.dict(os.environ, {"GIT_CONFIG_VALUE_0": "true"}):
+            self.assertEqual(engine._git(self.repo, "config", "--get", "maintenance.auto"),
+                             "false")
+
     def test_two_beads_land_two_commits_in_order(self):
         first = self.run_bead({"calc.py": CALC, "tests/test_calc.py": TEST_CALC})
         self.assertEqual(first["workspace"], str(self.root / f"{self.tid}-1-bead1-1"))

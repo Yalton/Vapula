@@ -104,7 +104,7 @@ def _git(workspace: Path, *args: str, check: bool = True,
             remote_url = _git(workspace, "remote", "get-url", "origin").stdout.strip()
         env = _credential_env(token, remote_url)
     return subprocess.run(
-        ["git", "-C", str(workspace), *args], text=True, capture_output=True,
+        ["git", "-c", "maintenance.auto=false", "-C", str(workspace), *args], text=True, capture_output=True,
         check=check, env=env,
     )
 
@@ -276,7 +276,7 @@ def prepare(workdir: str | Path, clean_url: str, branch: str, *, token: str,
     parent.mkdir(parents=True, exist_ok=True)
     # Local clones hardlink Git objects by default. Worker write access would
     # then also grant write access to the controller's verified repository.
-    subprocess.run(["git", "clone", "--no-local", clean_url, str(workspace)], check=True,
+    subprocess.run(["git", "-c", "maintenance.auto=false", "clone", "--no-local", clean_url, str(workspace)], check=True,
                    capture_output=True, text=True,
                    env=_credential_env(token, clean_url))
     source_ref = source or f"origin/{branch}"
@@ -423,7 +423,7 @@ def is_ancestor(clean_url: str, ancestor: str, descendant_ref: str, *, token: st
     """
     with tempfile.TemporaryDirectory(prefix="fleet-ancestry-") as directory:
         workspace = Path(directory)
-        subprocess.run(["git", "init", "-q", str(workspace)], check=True,
+        subprocess.run(["git", "-c", "maintenance.auto=false", "init", "-q", str(workspace)], check=True,
                        capture_output=True, text=True)
         # Fetching a historical SHA can fail even when that SHA is simply no
         # longer reachable. Fetch the live branch first: transport failures

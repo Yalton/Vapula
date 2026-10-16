@@ -1,11 +1,12 @@
 import base64
 import io
 import json
+import os
 import subprocess
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from messenger import lead, server, spec_uploads
 from team_fixture import TEAM, TeamCase, piece
@@ -74,6 +75,25 @@ class ProductionPathTests(TeamCase):
         subprocess.run(["git", "--git-dir", str(self.remote), "symbolic-ref", "HEAD", "refs/heads/main"],
                        check=True, capture_output=True)
         self.git.clone_url.side_effect = lambda repo: str(self.remote)
+
+    def test_upload_commit_disables_automatic_git_maintenance_without_inherited_config(self):
+        real_run = subprocess.run
+        commits = []
+
+        def record_git(args, **kwargs):
+            if "commit" in args:
+                commits.append(args)
+            return real_run(args, **kwargs)
+
+        with patch.dict(os.environ, {"GIT_CONFIG_COUNT": "0"}), \
+                patch.object(spec_uploads.subprocess, "run", side_effect=record_git):
+            sha = spec_uploads.publish({"id": "j-test", "repo": "o/r"},
+                                       {"intro.md": "# Intro"}, git=self.git, token="T",
+                                       workspace_root=self.root / "ws",
+                                       integration_branch="integration")
+        self.assertTrue(sha)
+        self.assertEqual(len(commits), 1)
+        self.assertIn("maintenance.auto=false", commits[0])
 
     def test_api_upload_is_first_job_commit_and_lead_reads_it(self):
         app = server.App(self.cfg, self.store, self.eng, wake=MagicMock(), ui_dir=None,

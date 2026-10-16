@@ -2262,6 +2262,7 @@ def _held_tier(bead, blocked, token):
 
 
 MAINTENANCE_WAIT_LABEL = "maintenance-wait"
+MAINTENANCE_BUSY_ALERT_SECONDS = 6 * 60 * 60
 
 
 def _is_maintenance_bead(bead):
@@ -2270,7 +2271,48 @@ def _is_maintenance_bead(bead):
             or maintenance.is_maintenance_issue(bead.get("description")))
 
 
-def gate_maintenance_concurrency():
+def _is_security_maintenance_bead(bead):
+    return "<!-- maintenance:" in (bead.get("description") or "")
+
+
+def _maintenance_gate_state(rows, exclude_labels=(), eligible_ids=None):
+    """Compute busy repositories and preferred claim turns without changing Beads."""
+    def stuck(bead):
+        return STUCK_LABEL in (bead.get("labels") or []) or \
+            (bead.get("metadata") or {}).get("phase") == PHASE_STUCK
+
+    maintenance_rows = [bead for bead in rows
+                        if (bead.get("metadata") or {}).get("repo") and _is_maintenance_bead(bead)]
+    busy = {bead["metadata"]["repo"] for bead in maintenance_rows
+            if bead.get("status") == "in_progress" and not stuck(bead)}
+    busy |= maintenance_view.suppressed_repos()
+    contenders = {}
+    excluded = set(exclude_labels) - {MAINTENANCE_WAIT_LABEL}
+    for bead in maintenance_rows:
+        if (bead.get("status") != "open" or stuck(bead)
+                or bead.get("assignee") or
+                (eligible_ids is not None and bead["id"] not in eligible_ids) or
+                set(bead.get("labels") or []) & excluded):
+            continue
+        repo = bead["metadata"]["repo"]
+        if repo not in busy:
+            contenders.setdefault(repo, []).append(bead)
+    preferred = {repo: min(candidates, key=lambda bead: (
+        -bool(total_attempts(bead.get("metadata") or {})),
+        -_is_security_maintenance_bead(bead), bead.get("priority", 2),
+        bead.get("created_at") or "", bead["id"]))["id"]
+        for repo, candidates in contenders.items()
+        if any(total_attempts(bead.get("metadata") or {}) for bead in candidates)
+        or any(_is_security_maintenance_bead(bead) for bead in candidates)}
+    return maintenance_rows, busy, preferred
+
+
+def _maintenance_waits(bead, busy, preferred):
+    repo = bead["metadata"]["repo"]
+    return repo in busy or (repo in preferred and bead["id"] != preferred[repo])
+
+
+def gate_maintenance_concurrency(exclude_labels=(), eligible_ids=None):
     """Hold queued maintenance in repositories already running maintenance.
 
     Maintenance is unattended, slow, and shares one local model server, so a
@@ -2278,28 +2320,36 @@ def gate_maintenance_concurrency():
     progress (worker running, verifying, or publishing) every queued one in that
     repository waits. bd excludes by label, not by repository, so the wait is a
     label recomputed every scan: added in busy repositories, removed elsewhere.
-    Which queued bead goes next is left to bd's own claim order; dispatch's
-    post-claim guard admits at most one per repository per scan. Stuck beads
-    need a human and do not block the chain. Ordinary tickets are untouched.
+    A reopened bead with a failed attempt gets the next turn, then advisory
+    assessments precede routine upkeep. Dispatch's post-claim guard admits one per
+    scan. Stuck beads need a human and do not block the chain. Ordinary tickets
+    are untouched.
 
     Returns the set of busy repositories for that guard.
     """
-    def stuck(bead):
-        return STUCK_LABEL in (bead.get("labels") or []) or \
-            (bead.get("metadata") or {}).get("phase") == PHASE_STUCK
-
-    rows = [bead for bead in beads.list_all()
-            if (bead.get("metadata") or {}).get("repo") and _is_maintenance_bead(bead)]
-    busy = {bead["metadata"]["repo"] for bead in rows
-            if bead.get("status") == "in_progress" and not stuck(bead)}
-    busy |= maintenance_view.suppressed_repos()
+    rows, busy, preferred = _maintenance_gate_state(beads.list_all(), exclude_labels,
+                                                     eligible_ids)
     for bead in rows:
+        if bead.get("status") == "in_progress" and bead["metadata"]["repo"] in busy:
+            metadata = bead["metadata"]
+            started = bead.get("started_at") or metadata.get("phase_started_at")
+            if started and metadata.get("maintenance_busy_alerted_for") != started:
+                try:
+                    age = (datetime.now(timezone.utc) -
+                           datetime.fromisoformat(started.replace("Z", "+00:00"))).total_seconds()
+                except (ValueError, TypeError):
+                    age = 0
+                if age >= MAINTENANCE_BUSY_ALERT_SECONDS:
+                    view_registry.record_alert(
+                        f"{work_name(metadata)}: maintenance claim has held {metadata['repo']} "
+                        f"for over {MAINTENANCE_BUSY_ALERT_SECONDS // 3600} hours; inspect worker state")
+                    beads.set_metadata(bead["id"], maintenance_busy_alerted_for=started)
         if bead.get("status") != "open":
             continue
         waiting = MAINTENANCE_WAIT_LABEL in (bead.get("labels") or [])
-        if bead["metadata"]["repo"] in busy and not waiting:
+        if _maintenance_waits(bead, busy, preferred) and not waiting:
             beads.add_label(bead["id"], MAINTENANCE_WAIT_LABEL)
-        elif bead["metadata"]["repo"] not in busy and waiting:
+        elif not _maintenance_waits(bead, busy, preferred) and waiting:
             beads.remove_label(bead["id"], MAINTENANCE_WAIT_LABEL)
     return busy
 
@@ -2343,17 +2393,33 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     if dry_run:
         # Read-only: claiming here would leave beads in_progress with no worker
         # behind them, which is the opposite of what a dry run is for.
-        candidates = beads.ready()
+        candidates = beads.ready(limit=0)
+        try:
+            _, busy_maintenance, preferred = _maintenance_gate_state(
+                beads.list_all(), exclude, {bead["id"] for bead in candidates})
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - preview must not promise a launch
+            busy_maintenance, preferred = None, {}
+            print(f"  maintenance concurrency preview failed ({one_line(exc, token)})",
+                  file=sys.stderr)
         admitted = 0
         for bead in candidates:
             metadata = bead.get("metadata") or {}
-            if (any(label in exclude for label in bead.get("labels") or [])
+            maintenance_held = (_is_maintenance_bead(bead) and
+                                (busy_maintenance is None or
+                                 _maintenance_waits(bead, busy_maintenance, preferred)))
+            if (maintenance_held or
+                    any(label != MAINTENANCE_WAIT_LABEL and label in exclude
+                        for label in bead.get("labels") or [])
                     or (blocked and not has_tier_label(bead)
                         and _held_tier(bead, blocked, token))):
                 print(f"  {work_name(metadata)}: held by capacity/policy gate")
             elif admitted < max_spawn:
                 print(f"  {work_name(metadata)}: would spawn")
                 admitted += 1
+                if busy_maintenance is not None and _is_maintenance_bead(bead):
+                    busy_maintenance.add(metadata["repo"])
         return admitted
 
     # Capacity is decided before claiming, never after: an issue whose tier has
@@ -2379,7 +2445,8 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     # Fail closed: with no busy set, the post-claim guard holds every
     # maintenance claim this scan while ordinary tickets dispatch as usual.
     try:
-        busy_maintenance = gate_maintenance_concurrency()
+        eligible_ids = {bead["id"] for bead in beads.ready(limit=0)}
+        busy_maintenance = gate_maintenance_concurrency(exclude, eligible_ids)
     except ScanTimeout:
         raise
     except Exception as exc:  # noqa: BLE001 - reported, maintenance held this scan
