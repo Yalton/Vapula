@@ -262,6 +262,13 @@ Add `"beads": {"database": "<prefix>"}` to that repo's `.fleet.json` on its defa
 
 While the smoke bead runs, check the watchdog keeps its claim alive. `journalctl --user -u agent-fleet-watchdog -n 20` on devhost shows the watchdog runs succeeding, the fleet ops issue (`openhands-bot/agent-fleet-ops`) names no "fleet no longer holds" or "not heartbeated" problem, and 10 minutes after the claim `bd reclaim --older-than 6m --id <id>` on the laptop reports nothing to reclaim.
 
+By default the fleet takes every ready bead in the database. To hand off only some beads and keep working the rest yourself with run-beads, use `"beads": {"database": "<prefix>", "intake": "marked"}`. The fleet then claims only beads that carry one of these labels, or that sit under an open bead or epic that carries one:
+
+- `fleet`: hand off, and let the fleet choose the tier.
+- `agent:<id>`: hand off to that agent only. `controller/vapula agents` lists the ids.
+
+A misspelled key or value under `beads` turns intake off for the repo, and the scan journal says why. It never falls back to taking every bead. See "Agent pins" in `docs/superpowers/specs/2026-10-06-beads-server-sync-design.md` for how a pinned bead is run.
+
 Two behaviours to expect. If a bead's tier is blocked (for example frontier over its usage gate), the scanner claims it and releases it again on every scan while it stays blocked; that is normal, not a stuck claim. To retry a bead the fleet gave up on, remove its `human` and `fleet:failed` labels (and reopen it if it is closed).
 
 ### Step 7 (owner): backups

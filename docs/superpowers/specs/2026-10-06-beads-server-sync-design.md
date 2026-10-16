@@ -116,6 +116,71 @@ In order:
 2. `size:l` starts at the top of the project's ladder.
 3. Otherwise the bottom of the ladder.
 
+### Agent pins (vap-nwzg.2, 2026-10-16)
+
+A bead can name the agent that must work it, so the owner can say "give this
+to Forge" instead of leaving the choice to the ladder.
+
+- **Marker.** A label `agent:<id>`, where `<id>` is the fleet settings agent
+  id (the id `vapula agents` and the `list_agents` MCP tool show). It is a label
+  rather than metadata so that `bd show`, `bd list -l` and server-side filters
+  can see it.
+- **Epics.** A bead without its own pin takes the pin of its nearest ancestor
+  (`fleet.server_beads.pinned_agent`, following `parent` up to 8 levels). The
+  bead's own label wins. Epics are still never claimed. Each ready child is
+  claimed and run on its own, in the order bd's dependencies allow.
+- **Intake.** A pinned bead skips the tier choice above. It is queued on the
+  agent's tier: `local` for a local agent, otherwise `frontier`. The mirror
+  carries both `tier:<tier>` and `agent:<id>`. The ladder and `size:l` do not
+  apply, and neither does the project's ladder.
+- **The agent.** Every launch of the mirror (normal run, CI repair, conflict
+  repair, retained-candidate repair) runs on the pinned agent's engine, never
+  on the tier's default ticket agent. The pinned agent does not need the
+  `tickets` mode. A pin to an auto agent resolves claude or codex through the
+  usage gate as usual. A pin to a claude or codex agent waits for that provider
+  only.
+- **Unknown or archived agent.** At intake, the server bead gets a note and
+  `fleet:failed` plus `human`, and the claim is handed back. It never runs on
+  another agent in the pinned agent's place. If the agent is archived after
+  intake, the queued mirror keeps its claim and waits visibly
+  (`agent_wait_reason`, a note and an alert), the same way an unpinned ticket
+  waits for its ticket agent.
+- **At capacity.** A pinned bead is queued even when its agent's provider has
+  no usage left. The claim is held, and dispatch excludes `agent:<id>` for every
+  claude or codex agent whose provider is out of usage, so the mirror waits
+  without blocking other work.
+- **Lookup failures.** If the pin cannot be read (bd fails on the bead or a
+  parent, or the chain is deeper than 8), the claim is handed back for a later
+  scan. It is never queued as unpinned.
+- **Stuck mirrors keep the pin.** Every stuck path keeps the `agent:<id>` label,
+  so when a human removes `agent-stuck` the bead resumes on the same agent.
+- **No escalation.** A pinned bead that fails `MAX_ATTEMPTS_PER_TIER` times
+  is marked stuck for a human ("failed N times at pinned agent `<id>`"). It is
+  never promoted to another tier's agent.
+- **Known gap.** Dispatch still leaves a tier unclaimed when no default ticket
+  agent takes it (`tiers_without_agent`). In that case a bead pinned to an
+  agent on that tier also waits, until some agent takes that tier's tickets.
+
+### Marked-only intake (vap-nwzg.3, 2026-10-16)
+
+`.fleet.json` `beads.intake` chooses which ready beads the scanner claims:
+
+- `"all"` (the default) claims every ready bead, as before.
+- `"marked"` claims only handed-off beads: those labelled `fleet` or
+  `agent:<id>` (matched with `MARK_REGEX` `^(fleet|agent:.+)$`, so a lookalike
+  such as `fleetish` does not count), and the ready descendants of an open bead
+  so labelled. bd copies a parent's labels to children filed later. A child
+  filed before its epic was marked has no label of its own, so it is claimed
+  through the epic: `ready --claim --parent <marked id>`.
+
+Every attempt is still one atomic `bd ready --claim`. The scanner first tries the
+label filter, then each marked open parent in turn. Validation is strict: an
+unknown key under `beads`, or an `intake` other than `all` or `marked`, turns
+intake off with a journal line. It never falls back to `all`, because a typo
+must not hand the fleet beads the owner meant to keep. `team:<name>` is not a
+mark yet. It becomes one when team handoff (vap-nwzg.6) lands, so that a team
+bead is never worked as a single-agent run.
+
 ### Worker task
 
 - The task text is the bead's title, description, acceptance criteria and

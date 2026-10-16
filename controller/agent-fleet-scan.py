@@ -1088,19 +1088,23 @@ def escalate(bead, settings, token):
     attempts = int(metadata.get(attempts_key(tier)) or 0)
     if attempts < MAX_ATTEMPTS_PER_TIER:
         return
-    ladder = settings["ladder"]
+    # A pinned bead is its agent's to finish: it never moves to another tier's agent.
+    ladder = [tier] if pinned_agent_id(bead) else settings["ladder"]
     promoted = next_tier(tier, ladder)
     if promoted is None:
         # Keep the tier it died at: "stuck" alone loses the one fact that
         # explains why, and a re-read would treat it as an untried local issue.
-        beads.set_labels(bead["id"], [f"tier:{tier}", STUCK_LABEL])
+        pinned = pinned_agent_id(bead)
+        beads.set_labels(bead["id"], stuck_labels(bead, tier))
         # The caller has already written retry-pending; leaving it would read as
         # a retry the controller will run, not the human hand-off this is.
-        reason = f"failed {attempts} times at tier `{tier}`, the top of the ladder"
+        where = f"pinned agent `{pinned}`" if pinned else f"tier `{tier}`, the top of the ladder"
+        reason = f"failed {attempts} times at {where}"
         set_phase(bead, PHASE_STUCK, stuck_reason=reason)
-        report_work(bead, f"Failed {attempts} times at tier `{tier}`, the top of the "
-                          f"ladder. Stopping and leaving this for a human.", token, give_up=True)
-        print(f"  {work_name(metadata)}: stuck at the top of the ladder")
+        report_work(bead, f"Failed {attempts} times at {where}. Stopping and leaving this for a human.",
+                    token, give_up=True)
+        print(f"  {work_name(metadata)}: stuck " + (f"on pinned agent {pinned}" if pinned
+                                                     else "at the top of the ladder"))
         return
     promote(bead, promoted)
     report_work(bead, f"Failed {attempts} times at tier `{tier}`; escalating to `{promoted}`.", token)
@@ -1310,7 +1314,7 @@ def handle_unmergeable_pull(repo, pull, bead, token):
         print(f"  {repo}!{number}: conflicts with its base; rechecking next scan")
         return
     reason = f"pull request #{number} conflicts with {(pull.get('base') or {}).get('ref')}"
-    beads.set_labels(bead["id"], [f"tier:{current_tier(bead)}", STUCK_LABEL])
+    beads.set_labels(bead["id"], stuck_labels(bead))
     set_phase(bead, PHASE_STUCK, stuck_reason=reason, publication_state="merge-conflict")
     report_work(bead, f"Merging stopped: {reason}. Resolve the conflict on the branch, "
                       f"then remove the `{STUCK_LABEL}` label from the bead to resume.", token)
@@ -1400,7 +1404,7 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
                                                     f"after {attempts} conflict repair(s)", token)
                 continue
             tier = current_tier(bead)
-            resolved = usage.choose_provider(used) if tier == "frontier" else tier
+            resolved = launch_tier(bead, tier, used)
             if resolved is None:
                 print(f"  {work_name(metadata)}: frontier capacity unavailable; "
                       "bounded conflict repair remains queued")
@@ -1430,7 +1434,7 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
                     workspace, CONFLICT_PROMPT.format(repo=repo, work=work_label(metadata), pr=pr["number"],
                 head=head, base=base, conflict_paths=conflict_paths,
                 verify_command=settings["verify_command"]),
-                    resolved, settings, on_worker=names.append, on_launch=preparing, gitea_token=token,
+                    resolved, settings, on_worker=names.append, on_launch=preparing, gitea_token=token, bead=bead,
                     view={"repo": repo, "issue": issue, "title": metadata.get("issue_title", ""),
                           "bead": bead["id"], "source_bead": source_bead_id(metadata), "attempt": "merge-conflict"})
             except Exception as exc:  # noqa: BLE001 - preparing phase fences ambiguous launch
@@ -1897,7 +1901,7 @@ TERMINAL_STATUSES = {"FINISHED", "STOPPED", "PAUSED", "ERROR", "FAILED"}
 ISOLATED_WORKDIR = "/workspace"
 
 
-def record_view(worker, tier, broker_token, view, prompt="", prompt_at=None, gitea_token=""):
+def record_view(worker, tier, broker_token, view, prompt="", prompt_at=None, gitea_token="", bead=None):
     """Record a launched worker, and the prompt it was started on, in the view
     registry Fleet Messenger reads; never fails a launch. *gitea_token* is only
     redacted from the prompt, never recorded."""
@@ -1905,12 +1909,11 @@ def record_view(worker, tier, broker_token, view, prompt="", prompt_at=None, git
         try:
             public_tier = "frontier" if tier in usage.PROVIDERS else "local"
             started = {"prompt": prompt, "prompt_at": prompt_at} if prompt else {}
-            agent = ticket_agent_for_tier(tier)
+            agent = ticket_agent_for_tier(tier, bead)
             if FLEET_SETTINGS is not None and agent is None:
                 raise RuntimeError(f"no active settings agent takes {ticket_provider(tier)} tickets")
             identity = ({"agent_id": agent.id,
-                         "model": FLEET_SETTINGS.engine_for(
-                             agent, tier if ticket_provider(tier) == "frontier" else "local").model}
+                         "model": FLEET_SETTINGS.engine_for(agent, engine_provider(agent, tier)).model}
                         if agent is not None else {})
             view_registry.record(worker, tier=public_tier, broker_token=broker_token,
                                  gitea_token=gitea_token, **started, **identity, **view)
@@ -1948,10 +1951,58 @@ def ticket_provider(tier):
     return TICKET_PROVIDERS.get(tier, "local")
 
 
-def ticket_agent_for_tier(tier):
+def ticket_agent_for_tier(tier, bead=None):
+    """The settings agent that works *bead* on *tier*: the agent its agent:<id>
+    label pins (vap-nwzg.2), else the one taking that tier's tickets. A pinned
+    agent that is unknown or archived is None, never a stand-in."""
     if FLEET_SETTINGS is None:
         return None
+    pinned = pinned_agent_id(bead)
+    if pinned:
+        agent = FLEET_SETTINGS.agent(pinned)
+        return agent if agent is not None and not agent.archived else None
     return FLEET_SETTINGS.ticket_agent(ticket_provider(tier))
+
+
+def pinned_agent_id(bead):
+    return server_beads.agent_label((bead or {}).get("labels"))
+
+
+def pin_tier(agent):
+    """The fleet tier a bead pinned to *agent* is queued on."""
+    return "local" if agent.engine.provider in usage.LOCAL_TIERS else "frontier"
+
+
+def engine_provider(agent, tier):
+    """The provider to ask engine_for for *agent* launched on resolved *tier*:
+    an auto agent runs what the usage gate chose, any other its own provider."""
+    if agent.engine.runtime == "auto":
+        return tier if ticket_provider(tier) == "frontier" else "local"
+    return agent.engine.provider
+
+
+def pins_without_usage(used):
+    """agent:<id> labels of claude or codex agents whose provider has no usage
+    left: their pinned beads stay unclaimed rather than block the queue."""
+    if FLEET_SETTINGS is None:
+        return []
+    return [f"{server_beads.AGENT_LABEL}{agent.id}" for agent in FLEET_SETTINGS.agents
+            if agent.engine.provider in usage.PROVIDERS
+            and not usage.available(agent.engine.provider, (used or {}).get(agent.engine.provider))]
+
+
+def launch_tier(bead, tier, used):
+    """The concrete tier one launch of *bead* runs on, or None when its provider
+    has no usage left. Frontier resolves through the usage gate, except that a
+    bead pinned to a claude or codex agent waits for that provider only."""
+    if tier != "frontier":
+        return tier
+    pinned = pinned_agent_id(bead)
+    agent = FLEET_SETTINGS.agent(pinned) if pinned and FLEET_SETTINGS is not None else None
+    if agent is not None and agent.engine.provider in usage.PROVIDERS:
+        provider = agent.engine.provider
+        return provider if usage.available(provider, (used or {}).get(provider)) else None
+    return usage.choose_provider(used or {})
 
 
 def wait_for_ticket_agent(bead, tier, *, dry_run=False):
@@ -1966,12 +2017,14 @@ def wait_for_ticket_agent(bead, tier, *, dry_run=False):
     if FLEET_SETTINGS is None:
         return False
     provider = ticket_provider(tier)
-    if ticket_agent_for_tier(tier) is not None:
+    if ticket_agent_for_tier(tier, bead) is not None:
         if not dry_run and (bead.get("metadata") or {}).get("agent_wait_reason"):
             beads.set_metadata(bead["id"], agent_wait_reason="")
             bead.setdefault("metadata", {})["agent_wait_reason"] = ""
         return False
-    reason = f"Waiting: no active settings agent takes {provider} tickets."
+    pinned = pinned_agent_id(bead)
+    reason = (f"Waiting: pinned agent {pinned} is archived or not in the fleet settings." if pinned
+              else f"Waiting: no active settings agent takes {provider} tickets.")
     if dry_run:
         print(f"  {work_name(bead.get('metadata') or {})}: {reason} (dry run)")
         return True
@@ -1982,7 +2035,9 @@ def wait_for_ticket_agent(bead, tier, *, dry_run=False):
     source = bead_source(bead.get("metadata") or {})
     if source:
         try:
-            server_beads.note(source[0], source[1], reason + " Add or reactivate a ticket agent; the fleet will retry.")
+            server_beads.note(source[0], source[1], reason + (
+                " Restore the agent or change the bead's agent: label; the fleet will retry." if pinned
+                else " Add or reactivate a ticket agent; the fleet will retry."))
         except Exception as exc:  # noqa: BLE001 - keep the queue claim, report the visibility failure
             print(f"  {work_name(bead.get('metadata') or {})}: could not record agent wait on source bead ({exc})",
                   file=sys.stderr)
@@ -2007,8 +2062,8 @@ def load_fleet_settings():
     return FLEET_SETTINGS
 
 
-def ticket_engine(tier):
-    """The ticket agent's engine for a launch on *tier*; None for runtime defaults.
+def ticket_engine(tier, bead=None):
+    """The engine of the agent working *bead* for a launch on *tier*; None for runtime defaults.
 
     A missing agent is an explicit dispatch failure. Falling through to a
     runtime default would launch work without an agent that owns it.
@@ -2016,10 +2071,12 @@ def ticket_engine(tier):
     if FLEET_SETTINGS is None or tier == "frontier":
         return None
     provider = ticket_provider(tier)
-    agent = ticket_agent_for_tier(tier)
+    agent = ticket_agent_for_tier(tier, bead)
     if agent is None:
-        raise RuntimeError(f"no active settings agent takes {provider} tickets")
-    return FLEET_SETTINGS.engine_for(agent, tier if provider == "frontier" else provider)
+        pinned = pinned_agent_id(bead)
+        raise RuntimeError(f"pinned agent {pinned} is archived or not in the fleet settings" if pinned
+                           else f"no active settings agent takes {provider} tickets")
+    return FLEET_SETTINGS.engine_for(agent, engine_provider(agent, tier))
 
 
 def tiers_without_agent():
@@ -2031,7 +2088,7 @@ def tiers_without_agent():
 
 
 def start_isolated(workdir, prompt, tier, settings, on_launch=None, on_worker=None, view=None,
-                   gitea_token=""):
+                   gitea_token="", bead=None):
     """Launch one worker, minting a broker grant first for subscription tiers.
 
     No grant, no launch: a broker that is down or logged out fails the frontier
@@ -2047,15 +2104,16 @@ def start_isolated(workdir, prompt, tier, settings, on_launch=None, on_worker=No
     stop and revoke.
 
     *gitea_token* is the scan's Gitea token, redacted from the recorded prompt.
+    *bead* is the queue bead being worked; its agent:<id> label picks the agent.
     """
     name = isolation.new_worker_name()
-    engine = ticket_engine(tier)
+    engine = ticket_engine(tier, bead)
     extra = {"engine": engine} if engine is not None else {}
     # Taken before the launch, so the prompt sorts ahead of the worker's first event.
     prompt_at = view_registry.now()
     worker, token = launch.start(workdir, prompt, tier, settings=settings,
                                  name=name, on_worker=on_worker, on_launch=on_launch, **extra)
-    return record_view(worker, tier, token, view, prompt, prompt_at, gitea_token)
+    return record_view(worker, tier, token, view, prompt, prompt_at, gitea_token, bead)
 
 
 def one_line(exc, token):
@@ -2275,6 +2333,14 @@ def reconcile(token):
             print(f"could not reconcile {bead['id']} ({exc}); claim retained", file=sys.stderr)
 
 
+def stuck_labels(bead, tier=None):
+    """A stuck bead's labels: its tier, the stuck label, and its agent pin, so
+    a human's unstick resumes it on the same agent."""
+    pinned = pinned_agent_id(bead)
+    return [f"tier:{tier or current_tier(bead)}", STUCK_LABEL,
+            *([f"{server_beads.AGENT_LABEL}{pinned}"] if pinned else [])]
+
+
 def has_tier_label(bead):
     return any(str(l).startswith("tier:") for l in bead.get("labels") or [])
 
@@ -2421,7 +2487,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     missing = tiers_without_agent()
     for label in missing:
         print(f"  no settings agent takes {label.split(':', 1)[1]} tickets; left unclaimed")
-    blocked = usage.unavailable_tiers(used) + missing
+    blocked = usage.unavailable_tiers(used) + missing + pins_without_usage(used)
     exclude = (blocked
                + ["tier:claude", "tier:codex", "tier:local-coder", STUCK_LABEL,
                   sync.WAITING_LABEL, sync.EDITED_LABEL, MAINTENANCE_WAIT_LABEL])
@@ -2531,6 +2597,18 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                   f"({one_line(exc, token)}); bead reopened", file=sys.stderr)
             break
         metadata = bead.get("metadata") or {}
+        if pinned_agent_id(bead):
+            # The tier gates above know only the default ticket agents; a pin
+            # waits for its own agent and its own provider instead.
+            if wait_for_ticket_agent(bead, current_tier(bead)):
+                continue
+            if launch_tier(bead, current_tier(bead), used) is None:
+                # Usage ran out since the excludes were built. Handed back, then
+                # stop: the next claim would return this same bead.
+                beads.reopen(bead["id"])
+                print(f"  {work_name(metadata)}: pinned agent {pinned_agent_id(bead)} has no usage left; "
+                      "left unclaimed")
+                break
         repo, number = metadata["repo"], metadata.get("issue")
         source = bead_source(metadata)
         bead_id = source[1] if source else None
@@ -2564,7 +2642,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
             settings = project_settings(repo, token)
             worker, workspace, starting_sha = spawn(
                 repo, issue, bot, token, False, base=settings["integration_branch"],
-                tier=current_tier(bead), used=used,
+                tier=current_tier(bead), used=used, bead=bead,
                 on_worker=lambda name, bead_id=bead["id"]: beads.set_metadata(
                     bead_id, worker_container=name),
                 view={"repo": repo, "issue": number, "title": issue.get("title", ""),
@@ -2637,30 +2715,33 @@ def dispatch_safely(token, bot, max_spawn, dry_run, used=None):
         return 0, True
 
 
-def queue_repo_bead(repo, database, claimed, tier, index):
+def queue_repo_bead(repo, database, claimed, tier, index, agent=None):
     """Put a claimed repo bead in the fleet queue as a mirror bead; return its id.
 
     The mirror rides the queue's existing dispatch, escalation and merge
     machinery. A mirror still open or running is kept: its attempts must not
-    reset just because the server claim was taken again.
+    reset just because the server claim was taken again. *agent* is the
+    settings agent the bead is pinned to, carried as the mirror's agent:<id>.
     """
+    labels = [f"tier:{tier}", *([f"{server_beads.AGENT_LABEL}{agent}"] if agent else [])]
+    pinned = f", agent {agent}" if agent else ""
     ref = bead_work.external_ref(repo, claimed["id"])
     title = claimed.get("title") or claimed["id"]
     body = bead_work.render_task(claimed)
     now = datetime.now(timezone.utc).isoformat()
     existing = index.get(ref)
     if existing is None:
-        mirror = beads.create(title, body=body, external_ref=ref, labels=[f"tier:{tier}"], metadata={
+        mirror = beads.create(title, body=body, external_ref=ref, labels=labels, metadata={
             "repo": repo, "source_bead": claimed["id"], "source_database": database,
             "issue_title": title, "bead_intake_at": now})
-        print(f"  {repo} {claimed['id']}: claimed from the beads server as {mirror} (tier {tier})")
+        print(f"  {repo} {claimed['id']}: claimed from the beads server as {mirror} (tier {tier}{pinned})")
         return mirror
     if existing.get("status") != "closed":
         print(f"  {repo} {claimed['id']}: already queued as {existing['id']}; claim kept")
         return existing["id"]
     # Worked before (merged or given up) and made ready again by a human.
     beads.reopen_closed(existing["id"])
-    beads.set_labels(existing["id"], [f"tier:{tier}"])
+    beads.set_labels(existing["id"], labels)
     beads.set_description(existing["id"], body)
     beads.set_metadata(existing["id"], phase="queued", issue_title=title, bead_intake_at=now,
                        bead_give_up="", bead_released="", bead_closed="", bead_noted_pr="",
@@ -2669,7 +2750,7 @@ def queue_repo_bead(repo, database, claimed, tier, index):
                        stuck_reason="", conflict_finalize_failures=0,
                        candidate_commit="", publication_state="", merge_commit_sha="",
                        **{attempts_key(t): 0 for t in project.TIERS})
-    print(f"  {repo} {claimed['id']}: requeued as {existing['id']} (tier {tier})")
+    print(f"  {repo} {claimed['id']}: requeued as {existing['id']} (tier {tier}{pinned})")
     return existing["id"]
 
 
@@ -2771,6 +2852,19 @@ def park_if_blocked(repo, database, claimed, databases):
     return True
 
 
+def refuse_pinned_bead(repo, database, bead_id, pinned, agent):
+    """Hand a bead pinned to an unknown or archived agent to a human: it never
+    runs on another agent in that agent's place."""
+    why = "is archived" if agent is not None else "is not in the fleet settings"
+    reason = f"pinned agent {pinned} {why}"
+    server_beads.note(database, bead_id, f"Fleet did not start this bead: {reason}. Restore the agent or "
+                                         f"change the agent: label on the bead or its epic. {BEAD_REQUEUE_HINT}")
+    if not server_beads.release(database, bead_id, reason):
+        print(f"  {repo} {bead_id}: unclaiming failed or fleet no longer held the claim", file=sys.stderr)
+    server_beads.add_labels(database, bead_id, list(BEAD_GIVE_UP_LABELS))
+    print(f"  {repo} {bead_id}: {reason}; handed back for a human")
+
+
 def intake_repo_beads(repos, token, budget, used):
     """Claim ready repo beads from the shared server into the fleet queue.
 
@@ -2811,7 +2905,7 @@ def intake_repo_beads(repos, token, budget, used):
             continue
         while taken < budget:
             try:
-                claimed = server_beads.claim(database)
+                claimed = server_beads.claim(database, marked=project.beads_marked_only(settings))
             except Exception as exc:  # noqa: BLE001 - next repo, next scan
                 print(f"  {repo}: bead claim failed ({one_line(exc, token)})", file=sys.stderr)
                 break
@@ -2827,10 +2921,37 @@ def intake_repo_beads(repos, token, budget, used):
                     print(f"  {repo} {claimed['id']}: handing the claim back failed, "
                           "it stays claimed by fleet", file=sys.stderr)
                 break
-            tier = bead_work.choose_tier(claimed.get("labels"), ladder, start=settings.get("tier"))
-            if f"tier:{project.RETIRED_TIER}" in (claimed.get("labels") or []):
-                print(f"  {repo} {claimed['id']}: tier:{project.RETIRED_TIER} is retired; running on {tier}")
-            if f"tier:{tier}" in blocked:
+            try:
+                pinned = server_beads.pinned_agent(database, claimed["id"])
+            except Exception as exc:  # noqa: BLE001 - hand the claim back, then stop
+                print(f"  {repo} {claimed['id']}: agent pin lookup failed ({one_line(exc, token)})",
+                      file=sys.stderr)
+                if not server_beads.release(database, claimed["id"], "agent pin lookup failed"):
+                    print(f"  {repo} {claimed['id']}: handing the claim back failed, "
+                          "it stays claimed by fleet", file=sys.stderr)
+                break
+            if pinned:
+                agent = FLEET_SETTINGS.agent(pinned) if FLEET_SETTINGS is not None else None
+                if agent is None or agent.archived:
+                    try:
+                        refuse_pinned_bead(repo, database, claimed["id"], pinned, agent)
+                    except Exception as exc:  # noqa: BLE001 - hand the claim back, then stop
+                        print(f"  {repo} {claimed['id']}: refusing its pin failed ({one_line(exc, token)})",
+                              file=sys.stderr)
+                        if not server_beads.release(database, claimed["id"], "refusing its pin failed"):
+                            print(f"  {repo} {claimed['id']}: handing the claim back failed, "
+                                  "it stays claimed by fleet", file=sys.stderr)
+                        break
+                    continue
+                # Queued even without usage: the claim is held while dispatch
+                # leaves the mirror for its own agent's provider to free up.
+                tier, no_capacity = pin_tier(agent), False
+            else:
+                tier = bead_work.choose_tier(claimed.get("labels"), ladder, start=settings.get("tier"))
+                if f"tier:{project.RETIRED_TIER}" in (claimed.get("labels") or []):
+                    print(f"  {repo} {claimed['id']}: tier:{project.RETIRED_TIER} is retired; running on {tier}")
+                no_capacity = f"tier:{tier}" in blocked
+            if no_capacity:
                 if server_beads.release(database, claimed["id"], f"no fleet capacity for tier {tier}"):
                     print(f"  {repo} {claimed['id']}: no capacity for {tier}; claim handed back")
                 else:
@@ -2838,7 +2959,7 @@ def intake_repo_beads(repos, token, budget, used):
                           "back failed, it stays claimed by fleet", file=sys.stderr)
                 break
             try:
-                queue_repo_bead(repo, database, claimed, tier, index)
+                queue_repo_bead(repo, database, claimed, tier, index, agent=pinned)
             except Exception as exc:  # noqa: BLE001 - hand the claim back, then stop
                 print(f"  {repo} {claimed['id']}: fleet queue write failed "
                       f"({one_line(exc, token)})", file=sys.stderr)
@@ -3306,7 +3427,7 @@ def give_up_on_closed_bead_pull(repo, pull, index):
             or metadata.get("candidate_commit") != (pull.get("head") or {}).get("sha")):
         return False
     reason = f"pull request #{pull['number']} was closed without merging"
-    beads.set_labels(mirror["id"], [f"tier:{current_tier(mirror)}", STUCK_LABEL])
+    beads.set_labels(mirror["id"], stuck_labels(mirror))
     set_phase(mirror, PHASE_STUCK, stuck_reason=reason, bead_give_up=reason)
     print(f"  {repo} {bead_id}: {reason}; giving the bead back")
     return True
@@ -3482,7 +3603,7 @@ def mark_ci_stuck(bead, attempts, token):
     """Make exhausted CI repair durable and visible, rather than merely logging it."""
     metadata = bead.get("metadata") or {}
     tier = current_tier(bead)
-    beads.set_labels(bead["id"], [f"tier:{tier}", STUCK_LABEL])
+    beads.set_labels(bead["id"], stuck_labels(bead))
     set_phase(bead, PHASE_STUCK, ci_attempts=attempts,
               stuck_reason="CI remediation exhausted")
     report_work(bead, f"CI remediation exhausted after {attempts} local attempt(s); "
@@ -3732,7 +3853,7 @@ def ci_wait_stuck_reason(bead, pull, state, token):
 def mark_ci_wait_stuck(bead, token, reason):
     """Make a candidate that waits for CI which cannot arrive visible and durable."""
     metadata = bead.get("metadata") or {}
-    beads.set_labels(bead["id"], [f"tier:{current_tier(bead)}", STUCK_LABEL])
+    beads.set_labels(bead["id"], stuck_labels(bead))
     set_phase(bead, PHASE_STUCK, stuck_reason=reason, publication_state="ci-wait-stuck")
     report_work(bead, f"Waiting for CI stopped: {reason}. The merge gate requires green "
                       "checks. Add or fix the workflow (or the runner), then remove the "
@@ -3744,7 +3865,7 @@ def mark_ci_wait_stuck(bead, token, reason):
 def mark_repair_stuck(bead, token, reason):
     """Leave an exhausted or interrupted retained-candidate repair visible."""
     metadata = bead.get("metadata") or {}
-    beads.set_labels(bead["id"], [f"tier:{current_tier(bead)}", STUCK_LABEL])
+    beads.set_labels(bead["id"], stuck_labels(bead))
     set_phase(bead, PHASE_STUCK, repair_stuck_reason=reason,
               publication_state="repair-stuck")
     report_work(bead, f"Retained-candidate repair stopped: {reason}. "
@@ -3761,7 +3882,7 @@ def mark_test_tamper_stuck(bead, token, reason):
     ladder only to fake again. The candidate stays retained for inspection.
     """
     metadata = bead.get("metadata") or {}
-    beads.set_labels(bead["id"], [f"tier:{current_tier(bead)}", STUCK_LABEL])
+    beads.set_labels(bead["id"], stuck_labels(bead))
     set_phase(bead, PHASE_STUCK, stuck_reason=reason, publication_state="test-tamper",
               verification_result="tampered")
     report_work(bead, f"Not published: {reason}. Verification passed only because of this, "
@@ -4203,7 +4324,7 @@ Report the result. The controller will verify and publish the existing candidate
     used = None
     if tier == "frontier":
         used = provider_usage()
-        tier = usage.choose_provider(used)
+        tier = launch_tier(bead, tier, used)
         if tier is None:
             print(f"  {work_name(metadata)}: retained repair blocked; frontier usage unavailable")
             return None
@@ -4226,7 +4347,7 @@ Report the result. The controller will verify and publish the existing candidate
 
     try:
         worker = start_isolated(workspace, prompt, tier, settings, on_launch=preparing,
-                                on_worker=names.append, gitea_token=token,
+                                on_worker=names.append, gitea_token=token, bead=bead,
                                 view={"repo": metadata["repo"], "issue": metadata.get("issue"),
                                       "title": metadata.get("issue_title", ""),
                                       "bead": bead["id"], "source_bead": source_bead_id(metadata), "attempt": "repair"})
@@ -4359,7 +4480,7 @@ assert bead_work.LEARNED_FILE in LEARNED_STEP
 
 
 def spawn_ci_fix(repo, pr, status, bot, token, dry_run, *, tier="local", attempt=0,
-                 used=None, on_launch=None, on_worker=None, view=None, work=None):
+                 used=None, on_launch=None, on_worker=None, view=None, work=None, bead=None):
     number = pr["number"]
     branch = (pr.get("head") or {}).get("ref", "")
     base = (pr.get("base") or {}).get("ref", "master")
@@ -4374,7 +4495,7 @@ def spawn_ci_fix(repo, pr, status, bot, token, dry_run, *, tier="local", attempt
         return None
 
     # Resolve frontier once so the runtime and its broker grant agree.
-    resolved_tier = usage.choose_provider(used or {}) if tier == "frontier" else tier
+    resolved_tier = launch_tier(bead, tier, used)
     if not resolved_tier:
         raise RuntimeError("frontier usage unavailable for CI repair")
     # CI candidates begin at the failing PR's exact head, never at its base.
@@ -4388,7 +4509,7 @@ def spawn_ci_fix(repo, pr, status, bot, token, dry_run, *, tier="local", attempt
     )
     settings = project_settings(repo, token)
     return (start_isolated(workdir, prompt, resolved_tier, settings,
-                           on_launch=on_launch, on_worker=on_worker, view=view, gitea_token=token),
+                           on_launch=on_launch, on_worker=on_worker, view=view, gitea_token=token, bead=bead),
             workdir, starting_sha)
 
 
@@ -4450,7 +4571,7 @@ def provider_usage():
 
 
 def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
-          on_worker=None, view=None):
+          on_worker=None, view=None, bead=None):
     number = issue["number"]
     bead_id = issue.get("bead")
     workdir = work_workspace(repo, number, bead_id)
@@ -4494,11 +4615,9 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
     _, starting_sha = prepare_worker_workspace(workdir, repo, work_branch(number, bead_id), bot, token, base)
     # Resolve frontier to a concrete provider once: the agent configuration and
     # the proxy environment must agree on which vendor is being called.
-    resolved_tier = tier
-    if resolved_tier == "frontier":
-        resolved_tier = usage.choose_provider(used or {})
-        if resolved_tier is None:
-            raise RuntimeError("frontier usage unavailable")
+    resolved_tier = launch_tier(bead, tier, used)
+    if resolved_tier is None:
+        raise RuntimeError("frontier usage unavailable")
     # Spending an unmeasured provider's one blind run is what produces its first
     # usage figure. Record it here, where a worker is actually about to run, so
     # a scan that merely considered the provider does not burn the allowance.
@@ -4506,7 +4625,7 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
         # Direct polling has no blind-run bootstrap.
         pass
     return (start_isolated(workdir, prompt, resolved_tier, settings, on_worker=on_worker,
-                           view=view, gitea_token=token),
+                           view=view, gitea_token=token, bead=bead),
             workdir, starting_sha)
 
 
@@ -4557,7 +4676,7 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
                 continue
             tier = current_tier(bead)
             if tier == "frontier":
-                resolved = usage.choose_provider(used)
+                resolved = launch_tier(bead, tier, used)
                 if resolved is None:
                     print(f"  {work_name(bead.get('metadata') or {})}: CI repair blocked; frontier usage unavailable")
                     continue
@@ -4584,7 +4703,7 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
             try:
                 spawned_fix = spawn_ci_fix(repo, pr, status, bot, token, dry_run,
                                            tier=tier, attempt=attempts + 1, used=used,
-                                           work=work_label(metadata),
+                                           work=work_label(metadata), bead=bead,
                                       on_launch=record, on_worker=None if dry_run else name_worker,
                                            view=None if dry_run else {
                                                "repo": repo, "issue": issue_number,
