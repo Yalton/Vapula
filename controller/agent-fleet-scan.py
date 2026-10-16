@@ -3875,7 +3875,14 @@ def _finalize_terminal_candidate(bead, token):
                 outcome = {"status": metadata["maintenance_outcome_status"],
                            "evidence": metadata["maintenance_outcome_evidence"]}
             else:
-                outcome = maintenance.read_outcome(workspace)
+                try:
+                    outcome = maintenance.read_outcome(workspace)
+                except ValueError as exc:
+                    # Raising here would replay this finalize every scan; drop
+                    # the file and let the no-candidate path count a retry.
+                    print(f"  {work_name(metadata)}: ignored maintenance outcome ({exc})",
+                          file=sys.stderr)
+                    Path(workspace, maintenance.OUTCOME_FILE).unlink(missing_ok=True)
                 if outcome:
                     beads.set_metadata(bead["id"],
                                        maintenance_outcome_status=outcome["status"],
