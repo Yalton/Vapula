@@ -267,7 +267,13 @@ fleet-handoff --team reporting --lead nova --builder forge --builder vector \
 fleet-handoff --all --verify "go test ./..."                     # every ready bead
 ```
 
-Add `--dry-run` to see what would change. By hand: add `"beads": {"database": "<prefix>"}` to that repo's `.fleet.json` on its default branch. Check, end to end on a throwaway bead: `bd create "Fleet smoke: add a comment to README" -p 3` on a laptop, then the next scan journal shows `claimed from the beads server`, then `bd show <id>` on the laptop shows assignee `fleet`, a "Fleet opened pull request" note, and after merge `closed` with the PR URL as reason. Then label a second bead `tier:local-small` with an impossible task, wait for give-up, and confirm the `fleet:failed` and `human` labels and the note.
+Add `--dry-run` to see what would change. A coding agent can do the same through `Beads/bin/fleet-handoff-mcp`, a local stdio MCP server with the tools `list_agents` and `handoff_project`. `handoff_project` always runs the dry run and returns the plan; it changes things only when called again with `confirm: true`. It runs without a terminal, so `beads-migrate` cannot ask about local beads: enroll a new clone by hand first. Register it on the machine that holds the clone:
+
+```bash
+claude mcp add fleet-handoff -- /path/to/Vapula/Beads/bin/fleet-handoff-mcp
+```
+
+By hand: add `"beads": {"database": "<prefix>"}` to that repo's `.fleet.json` on its default branch. Check, end to end on a throwaway bead: `bd create "Fleet smoke: add a comment to README" -p 3` on a laptop, then the next scan journal shows `claimed from the beads server`, then `bd show <id>` on the laptop shows assignee `fleet`, a "Fleet opened pull request" note, and after merge `closed` with the PR URL as reason. Then label a second bead `tier:local-small` with an impossible task, wait for give-up, and confirm the `fleet:failed` and `human` labels and the note.
 
 While the smoke bead runs, check the watchdog keeps its claim alive. `journalctl --user -u agent-fleet-watchdog -n 20` on devhost shows the watchdog runs succeeding, the fleet ops issue (`openhands-bot/agent-fleet-ops`) names no "fleet no longer holds" or "not heartbeated" problem, and 10 minutes after the claim `bd reclaim --older-than 6m --id <id>` on the laptop reports nothing to reclaim.
 

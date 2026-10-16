@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""fleet-handoff-mcp: fleet-handoff as a local stdio MCP server for coding agents.
+
+Handing a project to the fleet touches the local clone and its credentials, so
+it runs on the owner's machine, beside the clone, not on devhost. Register it
+with a coding agent, for example Claude Code:
+
+    claude mcp add fleet-handoff -- /path/to/Vapula/Beads/bin/fleet-handoff-mcp
+
+Tools:
+
+- list_agents: the agents the job API token may use (the same list fleet-handoff
+  checks against).
+- handoff_project: runs fleet-handoff in a clone. It always runs a dry run and
+  returns the plan; only with confirm=true does it then run the handoff for real
+  (with --yes), which labels the beads and commits and pushes .fleet.json.
+
+Standard library only, Python 3.9+, macOS too.
+"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+BIN = Path(os.path.realpath(__file__)).parent
+HANDOFF = Path(os.environ.get("FLEET_HANDOFF_BIN") or BIN / "fleet-handoff")
+PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
+SERVER_INFO = {"name": "fleet-handoff", "title": "Vapula fleet handoff", "version": "1.0.0"}
+INSTRUCTIONS = ("Hands a local repository's beads to a Vapula fleet agent or team. Call list_agents to "
+                "pick an agent, then handoff_project without confirm to see the plan, show it to the "
+                "user, and call again with confirm=true only after they agree.")
+TIMEOUT = 600  # seconds; enrolling and migrating a clone can take a while
+STRINGS = {"type": "array", "items": {"type": "string"}}
+TOOLS = [
+    {"name": "list_agents",
+     "description": "The fleet agents this machine's job API token may use: id, name, tier, modes, archived.",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+     "annotations": {"readOnlyHint": True}},
+    {"name": "handoff_project",
+     "description": ("Hand a local clone's beads to a fleet agent or team. Without confirm it changes "
+                     "nothing and returns the plan. With confirm=true it runs the dry run again, then "
+                     "labels the beads, stores a team's roster and commits and pushes .fleet.json."),
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["path"], "properties": {
+         "path": {"type": "string", "description": "The clone's root directory"},
+         "agent": {"type": "string", "description": "Agent id (from list_agents) to pin the beads to"},
+         "team": {"type": "string", "description": "Standing team name, instead of agent"},
+         "lead": {"type": "string"}, "builders": STRINGS, "reviewer": {"type": "string"},
+         "final_reviewer": {"type": "string"}, "max_parallel": {"type": "integer", "minimum": 1, "maximum": 8},
+         "beads": {**STRINGS, "description": "Bead ids to hand off"},
+         "epics": {**STRINGS, "description": "Epic ids to hand off with all their children"},
+         "all": {"type": "boolean", "description": "Let the fleet take every ready bead"},
+         "verify": {"type": "string", "description": "The command that proves a change is good"},
+         "prefix": {"type": "string", "description": "Bead prefix to enroll, if not the clone's own"},
+         "confirm": {"type": "boolean", "description": "Make the changes (after the user saw the plan)"}}}},
+]
+
+
+class ToolError(Exception):
+    pass
+
+
+def _handoff_module():
+    loader = importlib.machinery.SourceFileLoader("fleet_handoff", str(HANDOFF))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def list_agents(_arguments):
+    module = _handoff_module()
+    try:
+        return {"agents": module.messenger_agents()}
+    except module.HandoffError as exc:
+        raise ToolError(str(exc)) from None
+
+
+def handoff_args(arguments):
+    """fleet-handoff's command line for *arguments*, without --dry-run or --yes."""
+    def text(key):
+        value = arguments.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ToolError(f"{key} must be a string")
+        return value
+
+    def texts(key):
+        value = arguments.get(key) or []
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ToolError(f"{key} must be a list of strings")
+        return value
+
+    args = []
+    for key, flag in (("agent", "--agent"), ("team", "--team"), ("lead", "--lead"), ("reviewer", "--reviewer"),
+                      ("final_reviewer", "--final-reviewer"), ("verify", "--verify"), ("prefix", "--prefix")):
+        if text(key) is not None:
+            args += [flag, text(key)]
+    for key, flag in (("builders", "--builder"), ("beads", "--bead"), ("epics", "--epic")):
+        for item in texts(key):
+            args += [flag, item]
+    if arguments.get("max_parallel") is not None:
+        if not isinstance(arguments["max_parallel"], int) or isinstance(arguments["max_parallel"], bool):
+            raise ToolError("max_parallel must be an integer")
+        args += ["--max-parallel", str(arguments["max_parallel"])]
+    if arguments.get("all") is True:
+        args.append("--all")
+    return args
+
+
+def _run(path, args):
+    try:
+        result = subprocess.run([sys.executable, str(HANDOFF), *args], cwd=path, text=True,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise ToolError(f"fleet-handoff took longer than {TIMEOUT} seconds") from None
+    return result.returncode, (result.stdout + result.stderr).strip()
+
+
+def handoff_project(arguments):
+    path = arguments.get("path")
+    if not isinstance(path, str) or not Path(path).expanduser().is_dir():
+        raise ToolError("path must be the clone's root directory")
+    path = str(Path(path).expanduser().resolve())
+    args = handoff_args(arguments)
+    code, plan = _run(path, [*args, "--dry-run"])
+    if code != 0:
+        raise ToolError(f"the dry run failed, so nothing was changed:\n{plan}")
+    if arguments.get("confirm") is not True:
+        return {"done": False, "plan": plan,
+                "next": "Show the plan to the user; call again with confirm=true if they agree."}
+    code, output = _run(path, [*args, "--yes"])
+    if code != 0:
+        raise ToolError(f"the handoff failed part way; rerunning it is safe:\n{output}")
+    return {"done": True, "plan": plan, "output": output}
+
+
+CALLS = {"list_agents": list_agents, "handoff_project": handoff_project}
+
+
+def call(name, arguments):
+    """A tools/call result: structured content mirrored as JSON text, or an isError text."""
+    try:
+        data = CALLS[name](arguments)
+    except ToolError as exc:
+        return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+    return {"content": [{"type": "text", "text": json.dumps(data, indent=2)}], "structuredContent": data,
+            "isError": False}
+
+
+def respond(message):
+    """The JSON-RPC answer to one *message*, or None for a notification."""
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
+    if "id" not in message:
+        return None
+    method, params, message_id = message.get("method"), message.get("params") or {}, message["id"]
+
+    def answer(result=None, error=None):
+        return {"jsonrpc": "2.0", "id": message_id, **({"error": error} if error else {"result": result})}
+
+    if method == "initialize":
+        asked = params.get("protocolVersion")
+        return answer({"protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
+                       "capabilities": {"tools": {"listChanged": False}}, "serverInfo": SERVER_INFO,
+                       "instructions": INSTRUCTIONS})
+    if method == "ping":
+        return answer({})
+    if method == "tools/list":
+        return answer({"tools": TOOLS})
+    if method == "tools/call":
+        name, arguments = params.get("name"), params.get("arguments") or {}
+        if name not in CALLS:
+            return answer(error={"code": -32602, "message": f"unknown tool: {name}"})
+        if not isinstance(arguments, dict):
+            return answer(error={"code": -32602, "message": "arguments must be an object"})
+        try:
+            return answer(call(name, arguments))
+        except Exception as exc:  # noqa: BLE001 - a bug in one tool is a JSON-RPC error, not a dead server
+            print(f"fleet-handoff-mcp: {name} failed ({type(exc).__name__}: {exc})", file=sys.stderr)
+            return answer(error={"code": -32603, "message": "internal error"})
+    return answer(error={"code": -32601, "message": f"method not found: {method}"})
+
+
+def main():
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            message = json.loads(line)
+        except ValueError:
+            reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+        else:
+            reply = respond(message)
+        if reply is not None:
+            sys.stdout.write(json.dumps(reply) + "\n")
+            sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
