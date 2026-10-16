@@ -62,7 +62,8 @@ def _action(raw):
     if len(kinds) != 1:
         raise ValueError(f"each action needs exactly one of: {', '.join(ACTIONS)}")
     kind = kinds[0]
-    extra = set(raw) - {kind, *(("why",) if kind in ("ask_repo", "cancel_pieces") else ())}
+    extra = set(raw) - {kind, *(("why",) if kind in ("ask_repo", "cancel_pieces") else ()),
+                        *(("serial_reason",) if kind == "add_pieces" else ())}
     if extra:
         raise ValueError(f"unexpected keys in {kind}: {sorted(extra)}")
     value = raw[kind]
@@ -75,7 +76,10 @@ def _action(raw):
     if kind == "add_pieces":
         if not isinstance(value, list) or not value:
             raise ValueError("add_pieces must be a non-empty list")
-        return {kind: [_piece(p, i) for i, p in enumerate(value, 1)]}
+        result = {kind: [_piece(p, i) for i, p in enumerate(value, 1)]}
+        if "serial_reason" in raw:
+            result["serial_reason"] = _text(raw["serial_reason"], 500, "serial_reason")
+        return result
     if kind == "plan_epics":
         if not isinstance(value, list) or not 1 <= len(value) <= 20:
             raise ValueError("plan_epics needs 1-20 ordered epics")
@@ -173,7 +177,7 @@ def _message_problem(to, states):
 
 
 def validate(actions, *, pieces, repos, builders, readable, piece_limit, approved,
-             epic_mode=False, epics=(), messages_left=None, lead_sent=()):
+             epic_mode=False, epics=(), parallel_pieces=1, messages_left=None, lead_sent=()):
     """Reasons to reject the whole batch (spec: Lead actions); [] when it may be applied.
     *messages_left* is how many more agent messages the job may store; None does not count them.
     *lead_sent* holds the (address, text) pairs the lead sent within the repeat window: the store
@@ -186,6 +190,10 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
     edges = {p["id"]: list(p["depends_on"]) for p in pieces}
     planned = [dict(e, id=e.get("id", e.get("epic_id"))) for e in epics]
     active_epic = next((e for e in planned if e["state"] != "merged"), None)
+    initial_epic_id = active_epic["id"] if active_epic else None
+    initial_epic_empty = not any(p.get("epic_id", "") == initial_epic_id for p in pieces)
+    applicable_piece_actions = []
+    prefix_snapshot = None
     approval_valid = approved
     review_seen = False
     for action in actions:
@@ -215,6 +223,8 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
                 states[new["id"]] = "pending"
                 piece_epics[new["id"]] = active_epic["id"] if epic_mode and active_epic else ""
                 edges[new["id"]] = new["depends_on"]
+            if prefix_snapshot is None:
+                applicable_piece_actions.append(action)
             if epic_mode:
                 approval_valid = False
             for new in action["add_pieces"]:
@@ -263,6 +273,9 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
                 sending += len(new)
                 sent |= new
         elif "read_repos" in action:
+            if prefix_snapshot is None:
+                # _apply stops at read_repos; later actions cannot fill a parallel plan.
+                prefix_snapshot = (active_epic, dict(states), dict(piece_epics), dict(edges))
             problems += [f"{r} cannot be read" for r in action["read_repos"] if not readable(r)]
         elif "final_review" in action:
             review_seen = True
@@ -281,6 +294,20 @@ def validate(actions, *, pieces, repos, builders, readable, piece_limit, approve
         problems.append(f"a job may have at most {piece_limit} unfinished pieces at once")
     elif _cycle(edges):
         problems.append("piece dependencies form a cycle")
+    if epic_mode and parallel_pieces > 1 and initial_epic_empty and applicable_piece_actions:
+        if prefix_snapshot is not None:
+            active_epic, states, piece_epics, edges = prefix_snapshot
+        # The first batch may create the epic and its pieces together.
+        initial_epic_id = active_epic["id"] if active_epic else None
+        added = {new["id"] for action in applicable_piece_actions for new in action["add_pieces"]}
+        ready = [pid for pid in added if piece_epics.get(pid) == initial_epic_id
+                 and states[pid] == "pending" and all(states.get(dep) == "merged" for dep in edges[pid])]
+        if len(ready) < min(2, parallel_pieces) and not any(
+                action.get("serial_reason") for action in applicable_piece_actions):
+            problems.append(
+                f"initial epic plan has only {len(ready)} ready piece(s) for {parallel_pieces} parallel slots; "
+                "add independent near-term pieces now, or give add_pieces a serial_reason naming the concrete "
+                "merged-code prerequisite or why the whole request fits one piece")
     return problems
 
 

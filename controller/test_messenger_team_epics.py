@@ -17,6 +17,11 @@ def epic(eid):
             "acceptance": f"{eid} works"}
 
 
+def scoped_piece(pid):
+    return {"add_pieces": [piece(pid)],
+            "serial_reason": "This scoped epic contains one atomic feature that one builder can complete."}
+
+
 class EpicTests(TeamCase):
     def setUp(self):
         super().setUp()
@@ -38,7 +43,7 @@ class EpicTests(TeamCase):
     def test_epics_advance_only_after_scoped_review_then_whole_job_review(self):
         self.tick()
         self.lead_says({"plan_epics": [epic("e1"), epic("e2")]},
-                       {"add_pieces": [piece("p1")]})
+                       scoped_piece("p1"))
         self.assertEqual(self.store.piece(self.job, "p1")["epic_id"], "e1")
         self.assertEqual(self.store.epics(self.job)[1]["state"], "pending")
         self.merge("p1")
@@ -47,7 +52,7 @@ class EpicTests(TeamCase):
         self.lead_says({"done": "Epic one complete"})
         self.assertEqual([e["state"] for e in self.store.epics(self.job)], ["merged", "active"])
         self.tick()
-        self.lead_says({"add_pieces": [piece("p2")]})
+        self.lead_says(scoped_piece("p2"))
         self.assertEqual(self.store.piece(self.job, "p2")["epic_id"], "e2")
         self.merge("p2")
         self.lead_says({"final_review": True})
@@ -62,7 +67,7 @@ class EpicTests(TeamCase):
 
     def test_new_piece_invalidates_epic_approval(self):
         self.tick()
-        self.lead_says({"plan_epics": [epic("e1")]}, {"add_pieces": [piece("p1")]})
+        self.lead_says({"plan_epics": [epic("e1")]}, scoped_piece("p1"))
         self.merge("p1")
         self.lead_says({"final_review": True})
         self.approve_review()
@@ -71,7 +76,7 @@ class EpicTests(TeamCase):
 
     def test_restart_after_last_epic_commit_retries_whole_job_review(self):
         self.tick()
-        self.lead_says({"plan_epics": [epic("e1")]}, {"add_pieces": [piece("p1")]})
+        self.lead_says({"plan_epics": [epic("e1")]}, scoped_piece("p1"))
         self.merge("p1")
         self.lead_says({"final_review": True})
         self.approve_review()
@@ -101,7 +106,7 @@ class EpicTests(TeamCase):
         self.eng.mirror.create_epic.return_value = "msg-epic"
         self.eng.mirror.create_piece.return_value = "msg-piece"
         self.tick()
-        self.lead_says({"plan_epics": [epic("e1")]}, {"add_pieces": [piece("p1")]})
+        self.lead_says({"plan_epics": [epic("e1")]}, scoped_piece("p1"))
         self.assertEqual(self.store.epics(self.job)[0]["bd_id"], "msg-epic")
         args = self.eng.mirror.create_piece.call_args
         self.assertEqual(args.args[2], "msg-epic")
@@ -113,7 +118,7 @@ class EpicTests(TeamCase):
         self.eng.mirror.create_epic.return_value = "msg-epic"
         self.eng.mirror.create_piece.return_value = "msg-piece"
         self.tick()
-        self.lead_says({"plan_epics": [epic("e1")]}, {"add_pieces": [piece("p1")]})
+        self.lead_says({"plan_epics": [epic("e1")]}, scoped_piece("p1"))
         self.store.update_piece(self.job, "p1", state="merged")
         self.eng.mirror.close.side_effect = [RuntimeError("bd down"), None]
         self.eng.team._reconcile_mirrors(force=True)
@@ -181,7 +186,7 @@ class EpicTests(TeamCase):
         state = json.loads((Path(attempt["workspace"]) / ".fleet-lead-state.json").read_text())
         self.assertEqual(state["team_context"][0]["summary"], "Earlier job delivered auth")
         self.finish("lead", files={".fleet-lead.json": {"actions": [
-            {"plan_epics": [epic("e1")]}, {"add_pieces": [piece("p1")]}]}})
+            {"plan_epics": [epic("e1")]}, scoped_piece("p1")]}})
         self.eng.team.tick()
         self.assertEqual(self.store.epics(self.job)[0]["state"], "active")
         self.assertEqual(self.store.piece(self.job, "p1")["epic_id"], "e1")
@@ -217,6 +222,14 @@ class EpicTests(TeamCase):
         self.assertIsNotNone(second)
         self.assertNotEqual(second["id"], first["id"])
         self.finish("lead", files={".fleet-lead.json": {"actions": [
+            {"say": "Core first; the sample and README follow after it merges."},
+            {"add_pieces": [piece("p1")]}]}})
+        self.tick()
+        self.assertEqual(self.store.pieces(self.job), [])
+        self.assertEqual(self.thread()["invalid_batches"], 1)
+        self.tick()
+        self.assertTrue(self.woke("initial epic plan has only 1 ready piece"))
+        self.finish("lead", files={".fleet-lead.json": {"actions": [
             {"add_pieces": [piece("p1"), piece("p2"), piece("p3")]}]}})
         self.tick()
         states = [p["state"] for p in self.store.pieces(self.job)]
@@ -224,9 +237,45 @@ class EpicTests(TeamCase):
         self.assertEqual(states.count("pending"), 1)
         self.assertEqual(self.thread()["state"], "running")
 
-    def test_combined_epic_and_pieces_do_not_start_an_extra_lead(self):
+    def test_genuine_serial_prerequisite_can_start_with_one_ready_piece(self):
+        self.tick()
+        self.lead_says({"plan_epics": [epic("e1")]},
+                       {"add_pieces": [piece("p1"), piece("p2", deps=["p1"])],
+                        "serial_reason": "p2 must import the generated module that p1 adds after merge."})
+        self.assertEqual([p["state"] for p in self.store.pieces(self.job)], ["building", "pending"])
+        self.assertEqual(self.thread()["invalid_batches"], 0)
+
+    def test_actions_after_read_repos_cannot_fill_initial_parallel_plan(self):
+        self.tick()
+        self.lead_says({"plan_epics": [epic("e1")]}, {"add_pieces": [piece("p1")]},
+                       {"read_repos": ["o/kit"]},
+                       {"add_pieces": [piece("p2")],
+                        "serial_reason": "A later action is dropped after read_repos."})
+        self.assertEqual(self.store.epics(self.job), [])
+        self.assertEqual(self.store.pieces(self.job), [])
+        self.assertEqual(self.thread()["invalid_batches"], 1)
+
+    def test_stuck_dependency_does_not_count_as_ready(self):
+        self.store.add_epics(self.job, [epic("e0")])
+        self.store.update_epic(self.job, "e0", state="merged")
+        self.store.add_pieces(self.job, [dict(piece("p0"), epic_id="e0")])
+        self.store.update_piece(self.job, "p0", state="stuck")
+        self.tick()
+        self.lead_says({"plan_epics": [epic("e1")]},
+                       {"add_pieces": [piece("p1", deps=["p0"]), piece("p2", deps=["p0"])]})
+        self.assertIsNone(self.store.piece(self.job, "p1"))
+        self.assertEqual(self.thread()["invalid_batches"], 1)
+
+    def test_one_worker_capacity_does_not_require_serial_reason(self):
+        self.store.set_team(self.job, dict(TEAM, max_parallel=1), ["o/r", "o/kit"])
         self.tick()
         self.lead_says({"plan_epics": [epic("e1")]}, {"add_pieces": [piece("p1")]})
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
+        self.assertEqual(self.thread()["invalid_batches"], 0)
+
+    def test_combined_epic_and_pieces_do_not_start_an_extra_lead(self):
+        self.tick()
+        self.lead_says({"plan_epics": [epic("e1")]}, scoped_piece("p1"))
         self.assertEqual(self.store.checkpoints(self.job), [])
         self.tick()
         self.assertIsNone(self.live("lead"))
@@ -252,7 +301,7 @@ class EpicTests(TeamCase):
 
     def test_owner_message_after_approval_check_prevents_epic_completion(self):
         self.tick()
-        self.lead_says({"plan_epics": [epic("e1")]}, {"add_pieces": [piece("p1")]})
+        self.lead_says({"plan_epics": [epic("e1")]}, scoped_piece("p1"))
         self.merge("p1")
         self.lead_says({"final_review": True})
         self.approve_review()
@@ -318,7 +367,7 @@ class EpicTests(TeamCase):
 
     def test_quota_review_restart_uses_fresh_checkout_after_scope_change(self):
         self.tick()
-        self.lead_says({"plan_epics": [epic("e1")]}, {"add_pieces": [piece("p1")]})
+        self.lead_says({"plan_epics": [epic("e1")]}, scoped_piece("p1"))
         self.eng.team._start_final(self.thread(), TEAM, self.cfg.settings())
         # The reviewer is launched while p1 is still building.
         prior = self.live("final-review")
