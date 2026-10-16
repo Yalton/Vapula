@@ -41,6 +41,9 @@ scan = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(scan)
 
 import fleet_test_guard  # noqa: E402  (needs the sys.path entry above)
+import settings_fixture  # noqa: E402
+# Every launch runs an agent's engine, as on devhost: the scan starts with the sample settings' agents.
+scan.FLEET_SETTINGS = scan.fleet_settings.validate(settings_fixture.sample())
 from real_bd import native_bd
 
 REAL_BD = native_bd()
@@ -2169,8 +2172,20 @@ class TierRuntimeTests(unittest.TestCase):
 
     def test_the_local_tier_runs_opencode_on_the_local_model(self):
         opencode, claude = self._launch("local")
-        self.assertEqual(opencode.call_args.kwargs, {"name": opencode.call_args.kwargs["name"]})
+        local = scan.FLEET_SETTINGS.engine_for(scan.FLEET_SETTINGS.agent("local"), "local")
+        self.assertEqual(opencode.call_args.kwargs, {"name": opencode.call_args.kwargs["name"],
+                                                     "model": local.model, "base_url": local.endpoint})
         claude.assert_not_called()
+
+    def test_without_fleet_settings_nothing_launches(self):
+        with patch.object(scan, "FLEET_SETTINGS", None), \
+                self.assertRaisesRegex(scan.launch.MissingAgentEngine, "without an agent"):
+            self._launch("local")
+
+    def test_an_agent_without_an_engine_for_the_tier_launches_nothing(self):
+        with patch.object(type(scan.FLEET_SETTINGS), "engine_for", return_value=None), \
+                self.assertRaisesRegex(scan.launch.MissingAgentEngine, "agent local has no engine for local"):
+            self._launch("local")
 
     def test_the_claude_tier_runs_claude_code(self):
         opencode, claude = self._launch("claude")
@@ -3302,7 +3317,7 @@ class BrokerLaunchTests(unittest.TestCase):
                 patch.object(scan.view_registry, "record") as record:
             scan.start_isolated("/w", "prompt", "local", self.SETTINGS, view=self.VIEW)
         record.assert_called_once_with(worker(), tier="local", broker_token="", gitea_token="", prompt="prompt",
-                                       prompt_at=ANY, **self.VIEW)
+                                       prompt_at=ANY, agent_id="local", model="ornith-1.5-q4", **self.VIEW)
 
     def test_launch_gives_the_view_the_gitea_token_for_redaction(self):
         with worker_start(return_value=worker()), \
@@ -7494,6 +7509,43 @@ class PinnedDispatchTests(unittest.TestCase):
         source = Path(scan.__file__).read_text()
         self.assertNotIn(", STUCK_LABEL])", source.replace("[*labels, STUCK_LABEL])", "")
                          .replace('[*(bead.get("labels") or []), STUCK_LABEL])', ""))
+
+
+
+class SurfacedRefusalTests(unittest.TestCase):
+    BEAD = {"id": "fleet-4", "metadata": {"repo": "o/r", "issue": 4, "source_database": "vap",
+                                          "source_bead": "vap-1"}}
+
+    def _report(self, helper, *reasons):
+        bead = copy.deepcopy(self.BEAD)
+        with patch.object(scan.beads, "reopen") as reopen, patch.object(scan.beads, "set_metadata") as stored, \
+                patch.object(scan.view_registry, "record_alert") as alert, \
+                patch.object(scan.server_beads, "note") as note, patch("sys.stderr"), patch("sys.stdout"):
+            for why in reasons:
+                helper(bead, why)
+                if stored.called:  # as the scan rereads the bead next time
+                    bead["metadata"].update(stored.call_args.kwargs)
+        return reopen, stored, alert, note
+
+    def test_a_launch_failure_reaches_the_view_and_the_source_bead_once_per_reason(self):
+        refused = "no active settings agent takes local tickets"
+        reopen, stored, alert, note = self._report(scan.launch_failed, refused, refused, "docker run failed")
+        self.assertEqual(reopen.call_count, 3)
+        self.assertEqual([c.kwargs for c in stored.call_args_list],
+                         [{"launch_failure": refused}, {"launch_failure": "docker run failed"}])
+        self.assertEqual(alert.call_count, 2)
+        self.assertIn(f"launch failed: {refused}", alert.call_args_list[0].args[0])
+        self.assertEqual(note.call_args_list[0].args[:2], ("vap", "vap-1"))
+        self.assertIn(refused, note.call_args_list[0].args[2])
+
+    def test_a_waiting_conflict_repair_is_reported_once(self):
+        why = "frontier capacity unavailable; the conflict repair waits for usage"
+        reopen, stored, alert, note = self._report(scan.conflict_repair_waits, why, why)
+        reopen.assert_not_called()
+        stored.assert_called_once_with("fleet-4", conflict_wait_reason=why)
+        alert.assert_called_once()
+        note.assert_called_once()
+        self.assertIn(why, note.call_args.args[2])
 
 
 if __name__ == "__main__":

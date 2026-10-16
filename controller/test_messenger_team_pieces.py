@@ -68,6 +68,14 @@ class BuildTests(Planned):
             self.eng.team._settle(self.thread())
         self.assertEqual(self.thread()["reason"], "waiting for builders: claude weekly usage ~85% (gate 70%)")
 
+    def test_a_lead_without_an_engine_waits_for_you(self):
+        with patch.object(self.eng.team, "_engine", return_value=None):
+            self.tick()
+        self.assertIsNone(self.live("lead"))
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("the lead cannot start", self.thread()["reason"])
+        self.assertIn("no worker runs on a model without an agent", self.thread()["reason"])
+
     def test_builder_without_configured_engine_parks_job_before_launch(self):
         self.plan(piece("p1"))
         first = self.live("builder", "p1")
@@ -1040,6 +1048,23 @@ class ReviewTests(Planned):
         self.assertIsNone(self.live("piece-review", "p1"))
         self.assertEqual(self.thread()["state"], "needs-you")
         self.assertIn("no review runs on a model without an agent", self.thread()["reason"])
+
+    def test_a_reviewer_whose_agent_goes_at_launch_waits_for_you_without_a_retry(self):
+        self.plan(piece("p1"))
+        self.finish("builder", "p1")
+        resolve, calls = self.eng.team._engine, []
+
+        def engine(agent, provider):  # chosen, then gone by the time the worker starts
+            calls.append(agent)
+            return resolve(agent, provider) if len(calls) == 1 else None
+
+        with patch.object(self.eng.team, "_engine", side_effect=engine):
+            self.tick()
+        self.assertIsNone(self.live("piece-review", "p1"))
+        self.assertEqual(self.thread()["state"], "needs-you")
+        self.assertIn("review cannot start", self.thread()["reason"])
+        self.assertIn("no review runs on a model without an agent", self.store.piece(self.job, "p1")["note"])
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "reviewing")
 
     def test_a_review_start_with_no_engine_records_no_attempt(self):
         self.built()

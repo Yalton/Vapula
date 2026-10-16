@@ -59,3 +59,46 @@ def write_settings(path, raw=None):
     fleet_settings._cache.pop(path, None)
     fleet_settings._errors.pop(path, None)
     return fleet_settings.save(fleet_settings.validate(dict(raw, version=0)), 0, path)
+
+
+def plain_engines():
+    """Each provider's engine on its runtime's default model, for tests that run a plain Config."""
+    from fleet import claude_worker, launch, opencode_worker
+    return {"local": fleet_settings.ResolvedEngine("opencode", "local", opencode_worker.MODEL, opencode_worker.BASE_URL),
+            "claude": fleet_settings.ResolvedEngine("claude-code", "claude", claude_worker.MODEL),
+            "codex": fleet_settings.ResolvedEngine("opencode", "codex", launch.CODEX_MODEL)}
+
+
+
+def _engine_config():
+    from messenger.config import Config
+
+    class EngineConfig(Config):
+        """A plain Config whose contacts resolve an engine, as LiveConfig's do.
+
+        The fleet never launches without an agent engine and a plain Config resolves none, so tests
+        that launch workers use this: every listed contact runs each provider on its default model.
+        """
+
+        def engine_for(self, contact_id, provider):
+            known = any(c.id == contact_id for c in self.contacts)
+            return plain_engines().get(provider) if known else None
+
+        def planner_engine(self, provider, contact_id=None):
+            return plain_engines().get(provider)
+
+    return EngineConfig
+
+
+EngineConfig = _engine_config()
+
+
+def tier_engine(tier):
+    """The plain engine a launch on *tier* runs (an unknown tier launches as local, as launch.start does)."""
+    return plain_engines()[tier if tier in ("claude", "codex") else "local"]
+
+
+def tier_models(tier):
+    """The model keyword arguments launch.start passes a runtime for tier_engine(*tier*)."""
+    engine = tier_engine(tier)
+    return {"model": engine.model, **({"base_url": engine.endpoint} if engine.provider == "local" else {})}

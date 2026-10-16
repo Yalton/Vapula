@@ -32,10 +32,14 @@ def writable_names(names):
     return names
 
 
+class MissingAgentEngine(RuntimeError):
+    """A launch with no agent engine: the fleet never runs a runtime's default model."""
+
+
 def _engine_args(tier, engine):
-    """The model (and, for a local provider, its endpoint) keyword arguments for one runtime; {} without an engine."""
+    """The model (and, for a local provider, its endpoint) keyword arguments for one runtime."""
     if engine is None:
-        return {}
+        raise MissingAgentEngine(f"no agent engine for {tier}; no worker runs on a model without an agent")
     known = tier in usage.PROVIDERS or tier in usage.LOCAL_TIERS
     provider = tier if known else "local"
     if engine.provider != provider:
@@ -45,18 +49,11 @@ def _engine_args(tier, engine):
     return {"model": engine.model}
 
 
-def launched_model(tier, engine=None):
-    """The model a launch on *tier* runs: the engine's, else the runtime's env default."""
+def launched_model(tier, engine):
+    """The model a launch on *tier* runs: its agent engine's."""
     if tier == "frontier":
         raise RuntimeError("tier:frontier must be resolved to a provider before launch")
-    if engine is not None:
-        return engine.model
-    from fleet import claude_worker, opencode_worker
-    if tier == "claude":
-        return claude_worker.MODEL
-    if tier == "codex":
-        return CODEX_MODEL
-    return opencode_worker.MODEL
+    return _engine_args(tier, engine)["model"]
 
 
 def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=None,
@@ -80,7 +77,7 @@ def start(workdir, prompt, tier, *, settings, name, on_worker=None, on_launch=No
 
     *engine*: the agent's fleet_settings.ResolvedEngine for this provider; its
     model (and, for local, its endpoint) replace the runtime's env defaults.
-    None launches exactly as before.
+    Without one the launch is refused (MissingAgentEngine).
 
     *team_token*: a team worker's bearer token for /team-mcp, passed to its
     configuration builder; never logged, and redacted from a failed launch's error.

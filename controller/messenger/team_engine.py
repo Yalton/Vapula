@@ -710,6 +710,9 @@ class TeamRunner:
         failed launch leaves them for the next attempt, and the previous attempt's go back to
         unread if it never had a turn (_release_unrun).
 
+        A start refused for want of an agent engine sets self.no_agent: retrying cannot help, so
+        callers hand it to the owner (needs-you) rather than count it as a failure.
+
         A *carry* attempt's files (a builder that stopped part way) are imported into the new
         checkout on top of its starting commit; self.carried says whether they held any change. A
         carry that cannot be imported is logged and the checkout starts clean.
@@ -727,7 +730,7 @@ class TeamRunner:
         attempt_id = name = team_token = None
         self.prepared, self.dropped = {}, {}
         self.inbox, self.team_tools = None, False
-        self.carried = False
+        self.carried = self.no_agent = False
         if role != "lead":
             self._release_unrun(job, role, piece_id)
         try:
@@ -737,8 +740,8 @@ class TeamRunner:
             if resolved is None:
                 kind = "review" if role in REVIEW_ROLES else "worker"
                 location = "local engine" if quota_prior is not None else f"engine for {provider}"
-                raise RuntimeError(f"agent {agent or '(none)'} has no {location}; "
-                                   f"no {kind} runs on a model without an agent")
+                raise launch.MissingAgentEngine(f"agent {agent or '(none)'} has no {location}; "
+                                                f"no {kind} runs on a model without an agent")
             model = resolved.model
             wait = self.e.local_slot_wait(provider, resolved)
             if wait:
@@ -808,6 +811,7 @@ class TeamRunner:
                                   use_opencode=use_opencode, resumable=False, read_only=read_only,
                                   writable=writable, team_token=team_token)
         except Exception as exc:  # noqa: BLE001 - the caller decides what a failed start means
+            self.no_agent = isinstance(exc, launch.MissingAgentEngine)
             if team_token and team_token in str(exc):  # the reason is stored and shown
                 exc = RuntimeError(str(exc).replace(team_token, "[redacted]"))
             if name is None:  # no container was named, so there is nothing to stop
@@ -969,6 +973,9 @@ class TeamRunner:
                 return
             if resuming:
                 self._needs_you(job, f"local fallback lead could not start: {problem}")
+                return
+            if self.no_agent:
+                self._needs_you(job, f"the lead cannot start: {problem}; change the team or retry")
                 return
             self._restore_lead(job, checkpoints, f"the lead could not start: {problem}")
             return
@@ -1284,7 +1291,7 @@ class TeamRunner:
             if problem == capacity_gate.LOCAL_SLOT_WAIT:
                 self.store.update_piece(job["id"], p["id"], note=f"waiting: {problem}")
                 return
-            if "no worker runs on a model without an agent" in problem:
+            if self.no_agent:
                 reason = f"piece {p['id']} cannot start: {problem}; change the team or retry"
                 self.store.update_piece(job["id"], p["id"], note=reason)
                 return self._needs_you(job, reason)
@@ -1497,6 +1504,10 @@ class TeamRunner:
             if problem == capacity_gate.LOCAL_SLOT_WAIT:
                 self.store.update_piece(job["id"], p["id"], note=f"waiting for the reviewer: {problem}")
                 return
+            if self.no_agent:
+                reason = f"piece {p['id']} review cannot start: {problem}; change the team or retry"
+                self.store.update_piece(job["id"], p["id"], note=reason)
+                return self._needs_you(job, reason)
             return self._reviewer_failed(job, p, team, settings_doc, f"the reviewer could not start: {problem}",
                                          chosen.model)
         if p["note"] != note and not same_model:
@@ -1891,6 +1902,9 @@ class TeamRunner:
                 return
             if resuming:
                 self._needs_you(job, f"local fallback final review could not start: {problem}")
+                return
+            if self.no_agent:
+                self._needs_you(job, f"the final review cannot start: {problem}; change the team or retry")
                 return
             self.store.add_checkpoint(job["id"], f"final-review-failed: {problem}")
             if job["state"] == "epic-final-pending":

@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
+from settings_fixture import tier_engine, tier_models
 from fleet import isolation, launch, opencode_config, opencode_worker
 from fleet.opencode_docker import OpenCodeDockerWorker
 from messenger import tickets, worker_events
@@ -187,17 +188,18 @@ class StartTests(unittest.TestCase):
 
     def test_launch_runs_local_on_opencode(self):
         with patch.object(opencode_worker, "start", return_value=WORKER) as start:
-            got, token = launch.start("/w", "p", "local", settings={}, name=WORKER.container)
+            got, token = launch.start("/w", "p", "local", settings={}, name=WORKER.container, engine=tier_engine("local"))
         self.assertEqual((got, token), (WORKER, ""))
-        start.assert_called_once_with("/w", "p", name=WORKER.container)
+        start.assert_called_once_with("/w", "p", name=WORKER.container, **tier_models("local"))
 
     def test_codex_on_opencode_gets_a_grant_and_passes_it_as_the_key(self):
         settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
         with patch("fleet.broker_client.register", return_value="tok") as register, \
              patch.object(opencode_worker, "start", return_value=WORKER) as start:
-            got, token = launch.start("/w", "p", "codex", settings=settings, name=WORKER.container)
+            got, token = launch.start("/w", "p", "codex", settings=settings, name=WORKER.container, engine=tier_engine("codex"))
         register.assert_called_once_with(WORKER.container, "codex", 10, 60)
-        start.assert_called_once_with("/w", "p", name=WORKER.container, provider="codex", token="tok")
+        start.assert_called_once_with("/w", "p", name=WORKER.container, provider="codex", token="tok",
+                                      **tier_models("codex"))
         self.assertEqual((got, token), (WORKER, "tok"))
 
     def test_a_failed_codex_opencode_launch_revokes_and_redacts(self):
@@ -206,7 +208,7 @@ class StartTests(unittest.TestCase):
              patch("fleet.broker_client.revoke") as revoke, \
              patch.object(opencode_worker, "start", side_effect=RuntimeError("config secret-tok")):
             with self.assertRaises(RuntimeError) as caught:
-                launch.start("/w", "p", "codex", settings=settings, name=WORKER.container)
+                launch.start("/w", "p", "codex", settings=settings, name=WORKER.container, engine=tier_engine("codex"))
         revoke.assert_called_once_with(WORKER.container)
         self.assertNotIn("secret-tok", str(caught.exception))
 
@@ -215,7 +217,7 @@ class StartTests(unittest.TestCase):
         with patch("fleet.broker_client.register", return_value="tok"), \
              patch.object(opencode_worker, "start") as start, \
              patch("fleet.claude_worker.start", return_value=WORKER):
-            launch.start("/w", "p", "claude", settings=settings, name=WORKER.container)
+            launch.start("/w", "p", "claude", settings=settings, name=WORKER.container, engine=tier_engine("claude"))
         start.assert_not_called()
 
 

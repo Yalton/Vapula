@@ -19,9 +19,10 @@ from fleet.isolation import Worker
 from fleet.settings import ResolvedEngine
 from messenger import engine
 from messenger.config import Config, Contact
+from settings_fixture import EngineConfig
 from messenger.store import Store
 
-CFG = Config((Contact("local", "Local", "local", None, ("direct",)),
+CFG = EngineConfig((Contact("local", "Local", "local", None, ("direct",)),
               Contact("claude", "Claude", "frontier", "claude", ("direct",))),
              ("o/r",), "x:y", 2)
 SETTINGS = {"integration_branch": "integration", "verify_command": "python -m unittest discover -s tests -v",
@@ -961,7 +962,7 @@ class SettingsPlanningTests(unittest.TestCase):
         self.assertEqual(self.store.current_attempt(self.tid)["model"], "qwen3-coder:30b")
         self.assertEqual(self.store.current_attempt(self.tid)["agent"], "local")
 
-    def test_live_settings_with_no_planner_agent_keep_thread_queued(self):
+    def test_live_settings_with_no_planner_agent_stall_the_thread_visibly(self):
         class Settings:
             def agent(self, _agent_id):
                 return None
@@ -976,7 +977,7 @@ class SettingsPlanningTests(unittest.TestCase):
         self.eng.cfg = LiveCfg(CFG.contacts, CFG.repos, CFG.password_scrypt, CFG.max_direct_workers)
         self.cap.decide.return_value = ("local", "")
         self.eng.step(self.store.thread(self.tid))
-        self.assertEqual(self.store.thread(self.tid)["state"], "queued")
+        self.assertEqual(self.store.thread(self.tid)["state"], "stalled")
         self.assertIn("no active agent resolves for local", self.store.thread(self.tid)["reason"])
         self.assertIsNone(self.store.current_attempt(self.tid))
         self.start.assert_not_called()

@@ -15,10 +15,11 @@ from fleet.isolation import Worker
 from fleet.settings import ResolvedEngine
 from messenger import capacity, engine
 from messenger.config import Config, Contact
+from settings_fixture import EngineConfig
 from messenger.opencode_runtime import RuntimeWorker
 from messenger.store import Store, now
 
-CFG = Config((Contact("local", "Local", "local", None, ("direct",)),
+CFG = EngineConfig((Contact("local", "Local", "local", None, ("direct",)),
               Contact("claude", "Claude", "frontier", "claude", ("direct",))),
              ("o/r",), "x:y", 1)
 SETTINGS = {"integration_branch": "integration", "verify_command": "make test",
@@ -89,7 +90,7 @@ class LaunchTests(unittest.TestCase):
         start.assert_called_once()
         self.assertEqual(self.store.thread(tid)["state"], "running")
 
-    def test_live_settings_without_an_active_agent_refuse_direct_launch(self):
+    def test_live_settings_without_an_active_agent_stall_the_direct_launch_visibly(self):
         class Settings:
             def agent(self, agent_id):
                 return None
@@ -102,12 +103,12 @@ class LaunchTests(unittest.TestCase):
         tid = self.store.create_direct("local", "o/r", "add a flag")
         _, start = self.launch(tid)
         start.assert_not_called()
-        self.assertEqual(self.store.thread(tid)["state"], "queued")
+        self.assertEqual(self.store.thread(tid)["state"], "stalled")
         self.assertIn("no active agent local", self.store.thread(tid)["reason"])
         self.assertIsNone(self.store.current_attempt(tid))
 
     def test_non_beaded_quota_handoff_uses_a_new_workspace(self):
-        self.eng.cfg = Config((Contact("auto", "Nova", "frontier", None, ("direct",),
+        self.eng.cfg = EngineConfig((Contact("auto", "Nova", "frontier", None, ("direct",),
                                        local_fallback=True),), ("o/r",), "x:y", 1)
         tid = self.store.create_direct("auto", "o/r", "finish task")
         old_workspace = self.eng.workspace_root / f"o-r-{tid}-1"
@@ -501,7 +502,8 @@ class DirectRuntimeTests(unittest.TestCase):
     def test_codex_launches_a_detached_opencode_worker_and_records_its_runtime(self):
         worker = Worker(self.NAME, "http://127.0.0.1:4100", "pw", "ses_1", "opencode")
         tid, oc, _ = self.launch("codex", opencode=worker)
-        self.assertEqual(oc.call_args.kwargs, {"name": self.NAME, "provider": "codex", "token": "grant"})
+        self.assertEqual(oc.call_args.kwargs, {"name": self.NAME, "provider": "codex", "token": "grant",
+                                              "model": launch_mod.CODEX_MODEL})
         attempt = self.store.current_attempt(tid)
         self.assertEqual((self.store.thread(tid)["state"], attempt["runtime"]), ("running", "opencode-worker"))
         self.assertEqual(self.eng.worker(attempt), worker)
@@ -657,11 +659,14 @@ class SettingsEngineTests(unittest.TestCase):
         self.assertEqual(start.call_args.kwargs["engine"], LOCAL_ENGINE)
         self.assertEqual(self.store.current_attempt(tid)["model"], "qwen3-coder:30b")
 
-    def test_without_settings_the_launch_is_unchanged_and_records_the_default(self):
-        from fleet import opencode_worker
-        tid, start = self.step(self.engine(CFG), "local", "local")
-        self.assertNotIn("engine", start.call_args.kwargs)
-        self.assertEqual(self.store.current_attempt(tid)["model"], opencode_worker.MODEL)
+    def test_without_an_agent_engine_nothing_runs_on_a_default_model(self):
+        tid, start = self.step(self.engine(Config(CFG.contacts, CFG.repos, CFG.password_scrypt,
+                                                  CFG.max_direct_workers)), "local", "local")
+        start.assert_not_called()
+        thread = self.store.thread(tid)
+        self.assertEqual(thread["state"], "stalled")
+        self.assertIn("no active agent local resolves for local", thread["reason"])
+        self.assertIsNone(self.store.current_attempt(tid))
 
     def test_a_claude_launch_records_the_claude_model(self):
         from fleet import claude_worker
@@ -677,11 +682,6 @@ class SettingsEngineTests(unittest.TestCase):
         self.assertEqual(runtime.launch.call_args.kwargs,
                          {"model": "qwen3-coder:30b", "base_url": "http://mlbox:11434/v1"})
         self.assertEqual(runtime.start_turn.call_args.args[0]["model"], "qwen3-coder:30b")
-        self.store.set_state(tid, "failed", "done")  # free the one direct worker slot
-        runtime.reset_mock()
-        tid, _ = self.step(self.engine(CFG, runtime), "local", "local")
-        self.assertEqual(runtime.launch.call_args.kwargs, {})
-        self.assertEqual(self.store.current_attempt(tid)["model"], "runtime-default")
 
     def test_every_direct_contact_plans_into_beads(self):
         eng = engine.Engine(self.store, SETTINGS_CFG, self.git, self.cap, workspace_root=self.root, token="T",

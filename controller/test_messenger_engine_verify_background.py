@@ -15,11 +15,12 @@ sys.path.insert(0, str(Path(__file__).parent))
 from fleet.recovery import Candidate, Verification
 from messenger import engine
 from messenger.config import Config, Contact
+from settings_fixture import EngineConfig
 from messenger.store import Store
 from test_messenger_engine_beads import CALC, TEST_CALC, BeadFixture, run_unittests
 from test_messenger_engine_beads import CFG as CFG_BEADS
 
-CFG = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y", 2)
+CFG = EngineConfig((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y", 2)
 SETTINGS = {"integration_branch": "integration", "verify_command": "make test"}
 WAIT = 10
 

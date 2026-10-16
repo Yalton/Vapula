@@ -16,13 +16,14 @@ import fleet_test_guard
 from fleet.isolation import Worker
 from messenger import engine
 from messenger.config import Config, Contact
+from settings_fixture import EngineConfig
 from messenger.store import Store
 
 # Reaping must never read the developer's real unconfirmed-container state.
 _STATE_TMP = tempfile.TemporaryDirectory()
 os.environ["FLEET_OPENCODE_UNCONFIRMED"] = os.path.join(_STATE_TMP.name, "opencode-unconfirmed.json")
 
-CFG = Config((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y", 2)
+CFG = EngineConfig((Contact("local", "Local", "local", None, ("direct",)),), ("o/r",), "x:y", 2)
 
 
 def setUpModule():
