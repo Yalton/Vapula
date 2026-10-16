@@ -564,7 +564,7 @@ class TeamRunner:
             return "ERROR"
         limit = self.e.cfg.limit(f"{attempt['role'].replace('-', '_')}_timeout_seconds")
         started = datetime.fromisoformat(attempt["created_at"]).timestamp()
-        if self.e.clock() - started >= limit:
+        if limit is not None and self.e.clock() - started >= limit:  # None: no wall-clock limit
             return "TIMED_OUT"
         if attempt["role"] == "piece-review":
             activity_at = self._review_activity_at(attempt)
@@ -647,7 +647,7 @@ class TeamRunner:
                 started = datetime.fromisoformat(attempt["created_at"]).timestamp()
                 activity_at = self._review_activity_at(attempt)
                 idle_limit = self.e.cfg.limit("piece_review_idle_timeout_seconds")
-                if self.e.clock() - started < limit and self.e.clock() - activity_at >= idle_limit:
+                if (limit is None or self.e.clock() - started < limit) and self.e.clock() - activity_at >= idle_limit:
                     return f"{who} timed out after {idle_limit} seconds without activity"
             return f"{who} timed out after {limit} seconds"
         why = f"{who} ended {status}"
