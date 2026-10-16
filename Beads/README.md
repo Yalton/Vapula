@@ -258,7 +258,22 @@ Check: with the fleet idle, `run-beads` on a test bead shows assignee = your act
 
 ### Step 6 (owner): enroll a repo for fleet intake
 
-Add `"beads": {"database": "<prefix>"}` to that repo's `.fleet.json` on its default branch. Check, end to end on a throwaway bead: `bd create "Fleet smoke: add a comment to README" -p 3` on a laptop, then the next scan journal shows `claimed from the beads server`, then `bd show <id>` on the laptop shows assignee `fleet`, a "Fleet opened pull request" note, and after merge `closed` with the PR URL as reason. Then label a second bead `tier:local-small` with an impossible task, wait for give-up, and confirm the `fleet:failed` and `human` labels and the note.
+The quick way is `Beads/bin/fleet-handoff`, run from the repo's clone on its clean, pushed default branch. It checks the agents against Messenger (it needs a job API token in `$VAPULA_TOKEN` or `~/.config/vapula/token`), enrolls the clone and offers its local beads with `beads-enroll` and `beads-migrate` if needed, labels the beads, and asks before it commits and pushes `.fleet.json`:
+
+```bash
+fleet-handoff --agent forge --epic vap-12 --verify "make test"   # one agent
+fleet-handoff --team reporting --lead nova --builder forge --builder vector \
+    --reviewer clio --bead vap-3 --bead vap-7                     # a standing team
+fleet-handoff --all --verify "go test ./..."                     # every ready bead
+```
+
+Add `--dry-run` to see what would change. A coding agent can do the same through `Beads/bin/fleet-handoff-mcp`, a local stdio MCP server with the tools `list_agents` and `handoff_project`. `handoff_project` always runs the dry run and returns the plan; it changes things only when called again with `confirm: true`. It runs without a terminal, so `beads-migrate` cannot ask about local beads: enroll a new clone by hand first. Register it on the machine that holds the clone:
+
+```bash
+claude mcp add fleet-handoff -- /path/to/Vapula/Beads/bin/fleet-handoff-mcp
+```
+
+By hand: add `"beads": {"database": "<prefix>"}` to that repo's `.fleet.json` on its default branch. Check, end to end on a throwaway bead: `bd create "Fleet smoke: add a comment to README" -p 3` on a laptop, then the next scan journal shows `claimed from the beads server`, then `bd show <id>` on the laptop shows assignee `fleet`, a "Fleet opened pull request" note, and after merge `closed` with the PR URL as reason. Then label a second bead `tier:local-small` with an impossible task, wait for give-up, and confirm the `fleet:failed` and `human` labels and the note.
 
 While the smoke bead runs, check the watchdog keeps its claim alive. `journalctl --user -u agent-fleet-watchdog -n 20` on devhost shows the watchdog runs succeeding, the fleet ops issue (`openhands-bot/agent-fleet-ops`) names no "fleet no longer holds" or "not heartbeated" problem, and 10 minutes after the claim `bd reclaim --older-than 6m --id <id>` on the laptop reports nothing to reclaim.
 
@@ -266,6 +281,10 @@ By default the fleet takes every ready bead in the database. To hand off only so
 
 - `fleet`: hand off, and let the fleet choose the tier.
 - `agent:<id>`: hand off to that agent only. `controller/vapula agents` lists the ids.
+
+- `team:<name>`: hand off to a standing team. The team's roster is kept in the database's key-value store, for example `bd kv set team.reporting '{"lead":"nova","builders":["forge","vector"],"piece_reviewer":"clio","final_reviewer":"nova","max_parallel":2}'`. Each scan, the fleet gives the team's beads for one repository to a single Messenger team job, in epic mode. Beads that become ready while that job runs are sent to its lead to add to the plan. When the job merges, its beads are closed. If it fails or is stopped, they are handed back with `fleet:failed` and `human`. This needs the scanner's Messenger token, step 5 of "Deploying" in `controller/docs/job-api.md`. See `docs/superpowers/specs/2026-10-16-team-handoff-design.md`.
+
+A bead labelled both `agent:<id>` and `team:<name>` is handed to a human rather than guessed at.
 
 A misspelled key or value under `beads` turns intake off for the repo, and the scan journal says why. It never falls back to taking every bead. See "Agent pins" in `docs/superpowers/specs/2026-10-06-beads-server-sync-design.md` for how a pinned bead is run.
 

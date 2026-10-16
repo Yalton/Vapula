@@ -4416,7 +4416,10 @@ class FleetSettingsTests(unittest.TestCase):
         with patch.object(scan.beads, "ready_claim", return_value=None) as claim, \
                 patch.object(scan, "refuse_unmergeable_work"), patch("builtins.print") as printed:
             scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used=LOW_USAGE)
-        self.assertIn("tier:frontier", claim.call_args.kwargs["exclude_labels"])
+        self.assertIn("tier:frontier", claim.call_args_list[0].kwargs["exclude_labels"])
+        # The second claim takes only pinned beads, which need no default ticket agent (vap-hfi5).
+        self.assertNotIn("tier:frontier", claim.call_args_list[1].kwargs["exclude_labels"])
+        self.assertEqual(claim.call_args_list[1].kwargs["label_pattern"], "agent:*")
         self.assertIn("no settings agent takes frontier tickets",
                       " ".join(str(c) for c in printed.call_args_list))
 
@@ -4466,7 +4469,7 @@ class FleetSettingsTests(unittest.TestCase):
         self.assertIn("tier:local", scan.tiers_without_agent())
 
     def _dispatch_claiming(self, claimed, settings):
-        claims = iter([claimed, None])
+        claims = iter([claimed, None, None])
         with patch.object(scan.beads, "ready_claim", side_effect=lambda **kw: next(claims)) as claim, \
                 patch.object(scan.beads, "set_labels") as set_labels, \
                 patch.object(scan.beads, "reopen") as reopen, \
@@ -4489,7 +4492,8 @@ class FleetSettingsTests(unittest.TestCase):
         spawn.assert_not_called()
         set_labels.assert_called_once_with("fleet-1", ["tier:local"])
         reopen.assert_called_once_with("fleet-1")
-        self.assertEqual(claim.call_count, 2)  # the retry runs, and bd now excludes the labelled bead
+        # The retry runs, and bd now excludes the labelled bead; then the pinned-only pass.
+        self.assertEqual(claim.call_count, 3)
 
     def test_an_unlabelled_bead_launches_at_the_repo_default_tier_when_that_has_an_agent(self):
         self._without_local_ticket_agent()
@@ -4573,9 +4577,12 @@ class BeadIntakeTests(unittest.TestCase):
                "assignee": "fleet"}
 
     def intake(self, claims, *, settings=None, reachable=True, index=None, blocked=(),
-               budget=2, missing=(), released=True, created=("fleet-9",), pinned=None, used=None):
+               budget=2, missing=(), released=True, created=("fleet-9",), pinned=None, used=None, mark=None,
+               mark_by=None):
+        mark = mark or (("agent", pinned) if pinned else None)
+        marks = {"side_effect": lambda database, bead_id: mark_by(bead_id)} if mark_by else {"return_value": mark}
         with patch.object(scan, "project_settings", return_value=settings or self.SETTINGS), \
-                patch.object(scan.server_beads, "pinned_agent", return_value=pinned), \
+                patch.object(scan.server_beads, "handoff_mark", **marks), \
                 patch.object(scan.server_beads, "reachable", return_value=reachable), \
                 patch.object(scan.server_beads, "claim", side_effect=claims) as claim, \
                 patch.object(scan.server_beads, "release", return_value=released) as release, \
@@ -4740,7 +4747,7 @@ class CrossDatabaseBlockerTests(unittest.TestCase):
         store, server = self.store, scan.server_beads
         shown = []
 
-        def claim(database, marked=False):
+        def claim(database, marked=False, pattern=None):
             for (db, _), row in sorted(store.items()):
                 if db == database and row["status"] == "open" and not set(row["labels"]) & set(
                         server.EXCLUDED_LABELS):
@@ -5606,7 +5613,7 @@ class GiveUpRequeueTests(unittest.TestCase):
             scan.project_bead_status("token")
             self.assertEqual(store["fleet-9"]["status"], "closed")
             server.reset_mock(return_value=False, side_effect=False)
-            server.pinned_agent.return_value = None
+            server.handoff_mark.return_value = None
             self.assertEqual(scan.intake_repo_beads(["o/r"], "token", 1, {}), 1)
             # The requeued run is not given up again on the next projection.
             scan.project_bead_status("token")
@@ -7022,7 +7029,7 @@ class PinnedIntakeTests(unittest.TestCase):
         self.assertEqual(create.call_args.kwargs["labels"], ["tier:frontier", "agent:claude"])
 
     def test_a_failed_pin_lookup_hands_the_claim_back(self):
-        with patch.object(scan.server_beads, "pinned_agent", side_effect=RuntimeError("bd down")), \
+        with patch.object(scan.server_beads, "handoff_mark", side_effect=RuntimeError("bd down")), \
                 patch.object(scan.server_beads, "claim", side_effect=[self.CLAIMED, None]), \
                 patch.object(scan.server_beads, "release", return_value=True) as release, \
                 patch.object(scan.server_beads, "reachable", return_value=True), \
@@ -7045,14 +7052,386 @@ class PinnedIntakeTests(unittest.TestCase):
     def test_marked_intake_asks_the_server_for_marked_beads_only(self):
         settings = {**self.SETTINGS, "beads": {"database": "vap", "intake": "marked"}}
         _, claim, _, _, _ = self.intake([self.CLAIMED, None], settings=settings, pinned="local")
-        self.assertEqual(claim.call_args_list[0].kwargs, {"marked": True})
+        self.assertEqual(claim.call_args_list[0].kwargs, {"marked": True, "pattern": None})
         _, claim, _, _, _ = self.intake([self.CLAIMED, None], pinned="local")
-        self.assertEqual(claim.call_args_list[0].kwargs, {"marked": False})
+        self.assertEqual(claim.call_args_list[0].kwargs, {"marked": False, "pattern": None})
+
+    def test_a_repo_with_no_ticket_agent_for_any_tier_still_takes_pinned_beads(self):
+        _, claim, _, create, said = self.intake([self.CLAIMED, None], pinned="local",
+                                                missing=("tier:local", "tier:frontier"))
+        self.assertEqual(claim.call_args_list[0].kwargs["pattern"], scan.server_beads.PINNED_REGEX)
+        self.assertEqual(create.call_args.kwargs["labels"], ["tier:local", "agent:local"])
+        self.assertIn("taking only pinned and team beads", " ".join(str(c) for c in said.call_args_list))
 
     def test_a_pinned_bead_ignores_the_default_agents_tier_gates(self):
         _, _, release, create, _ = self.intake([self.CLAIMED, None], pinned="local", blocked=["tier:frontier"])
         release.assert_not_called()
         self.assertEqual(create.call_args.kwargs["labels"], ["tier:local", "agent:local"])
+
+
+class TeamIntakeTests(unittest.TestCase):
+    """Intake of team:<name> beads (vap-nwzg.6): a claimed team mirror, never a worker's ticket."""
+
+    SETTINGS, CLAIMED, intake = BeadIntakeTests.SETTINGS, BeadIntakeTests.CLAIMED, BeadIntakeTests.intake
+
+    def test_a_team_bead_becomes_a_claimed_team_mirror_outside_the_budget(self):
+        claimed = {**BeadIntakeTests.CLAIMED, "parent": "vap-e"}
+        with patch.object(scan.beads, "run") as run, \
+                patch.object(scan.server_beads, "claim_team_children", return_value=[]) as children:
+            count, claim, release, create, _ = self.intake([claimed, None], mark=("team", "reporting"), budget=1)
+        children.assert_called_once_with("vap", "vap-e", "reporting")
+        self.assertEqual(count, 0)  # no worker of the fleet's runs it
+        self.assertEqual(claim.call_count, 2)
+        release.assert_not_called()
+        kwargs = create.call_args.kwargs
+        self.assertEqual(kwargs["labels"], ["fleet:team", "team:reporting"])
+        self.assertEqual({k: kwargs["metadata"][k] for k in ("phase", "team", "messenger_job", "bead_parent",
+                                                           "source_bead", "source_database", "repo")},
+                         {"phase": "team", "team": "reporting", "messenger_job": "", "bead_parent": "vap-e",
+                          "source_bead": "vap-1", "source_database": "vap", "repo": "o/r"})
+        run.assert_called_once_with(["update", "fleet-9", "--claim"], actor=scan.FLEET_ACTOR)
+
+    def test_a_team_epics_blocked_children_join_the_first_bead_up_front(self):
+        claimed = {**BeadIntakeTests.CLAIMED, "parent": "vap-e"}
+        later = {"id": "vap-2", "title": "Second", "description": "d", "parent": "vap-e", "blocked_by": ["vap-1"]}
+        with patch.object(scan.beads, "run"), \
+                patch.object(scan.server_beads, "claim_team_children", return_value=[later]) as children:
+            count, _, release, create, _ = self.intake([claimed, {**claimed}, None], mark=("team", "reporting"))
+        self.assertEqual(count, 0)
+        children.assert_called_once()  # once per epic per scan
+        release.assert_not_called()
+        queued = [c.kwargs["metadata"] for c in create.call_args_list]
+        self.assertEqual([(m["source_bead"], m["bead_blocked_by"]) for m in queued][:2],
+                         [("vap-1", ""), ("vap-2", "vap-1")])
+
+    def test_a_loose_team_bead_under_another_epic_claims_nothing_more(self):
+        claimed = {**BeadIntakeTests.CLAIMED, "parent": "vap-e"}
+        marks = {"vap-1": ("team", "reporting"), "vap-e": None}
+        with patch.object(scan.beads, "run"), \
+                patch.object(scan.server_beads, "claim_team_children") as children:
+            self.intake([claimed, None], mark=None, mark_by=marks.get)
+        children.assert_not_called()
+
+    def test_the_lead_is_told_what_each_epic_child_waits_on(self):
+        mirror = {"title": "Second", "description": "d", "metadata": {
+            "source_bead": "vap-2", "bead_parent": "vap-e", "bead_blocked_by": "vap-1,vap-3"}}
+        self.assertIn("### vap-2 (epic vap-e; after vap-1, vap-3): Second",
+                      scan.team_instruction("o/r", "reporting", [mirror]))
+
+    def test_a_bead_marked_for_both_a_team_and_an_agent_goes_to_a_human(self):
+        with patch.object(scan.server_beads, "note") as note, \
+                patch.object(scan.server_beads, "add_labels") as add_labels, \
+                patch.object(scan.server_beads, "handoff_mark",
+                             side_effect=scan.server_beads.MarkConflict("vap-1 is labelled both agent:x and team:y")), \
+                patch.object(scan.server_beads, "claim", side_effect=[BeadIntakeTests.CLAIMED, None]) as claim, \
+                patch.object(scan.server_beads, "release", return_value=True) as release, \
+                patch.object(scan.server_beads, "reachable", return_value=True), \
+                patch.object(scan.server_beads, "waiting", return_value=[]), \
+                patch.object(scan, "project_settings", return_value=BeadIntakeTests.SETTINGS), \
+                patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan.beads, "create") as create, \
+                patch.object(scan.usage, "unavailable_tiers", return_value=[]), \
+                patch("builtins.print"):
+            self.assertEqual(scan.intake_repo_beads(["o/r"], "token", 2, {}), 0)
+        self.assertEqual(claim.call_count, 2)  # refused, then intake moved on
+        create.assert_not_called()
+        self.assertIn("labelled both agent:x and team:y", note.call_args.args[2])
+        self.assertEqual(release.call_args.args[:2], ("vap", "vap-1"))
+        self.assertEqual(add_labels.call_args.args, ("vap", "vap-1", ["fleet:failed", "human"]))
+
+    def test_a_reused_mirror_drops_everything_its_last_run_left(self):
+        old = {"id": "fleet-9", "status": "closed", "metadata": {
+            "repo": "o/r", "source_bead": "vap-1", "source_database": "vap", "phase": "merged",
+            "worker_container": "c1", "local_conversation_id": "conv", "completion_pr": 4, "attempts_local": 2}}
+        ref = scan.bead_work.external_ref("o/r", "vap-1")
+        with patch.object(scan.beads, "run"), patch.object(scan.beads, "reopen_closed"), \
+                patch.object(scan.beads, "set_labels"), patch.object(scan.beads, "set_description"), \
+                patch.object(scan.beads, "set_metadata") as set_metadata, patch("builtins.print"):
+            scan.queue_team_bead("o/r", "vap", BeadIntakeTests.CLAIMED, "reporting", {ref: old})
+        fields = set_metadata.call_args.kwargs
+        for key in ("worker_container", "local_conversation_id", "completion_pr", "attempts_local"):
+            self.assertEqual(fields[key], "", key)
+        self.assertEqual((fields["phase"], fields["team"]), ("team", "reporting"))
+        self.assertNotIn("source_bead", fields)
+
+    def test_an_open_team_mirror_left_unclaimed_is_claimed_again(self):
+        open_mirror = {"id": "fleet-9", "status": "open", "metadata": {"phase": "team"}}
+        ref = scan.bead_work.external_ref("o/r", "vap-1")
+        with patch.object(scan.beads, "run") as run, patch("builtins.print"):
+            self.assertEqual(scan.queue_team_bead("o/r", "vap", BeadIntakeTests.CLAIMED, "reporting",
+                                                  {ref: open_mirror}), "fleet-9")
+        run.assert_called_once_with(["update", "fleet-9", "--claim"], actor=scan.FLEET_ACTOR)
+
+    def test_dispatch_never_claims_a_team_mirror(self):
+        import inspect
+        self.assertIn("TEAM_MIRROR_LABEL", inspect.getsource(scan.dispatch))
+
+    def test_marked_intake_counts_a_team_label_as_a_mark(self):
+        self.assertRegex("team:reporting", scan.server_beads.MARK_REGEX)
+        self.assertNotRegex("teamwork", scan.server_beads.MARK_REGEX)
+
+
+class TeamJobTests(unittest.TestCase):
+    """advance_team_jobs: one Messenger team job per (repo, team) batch, settled when it ends."""
+
+    ROSTER = {"lead": "frontier", "builders": ["local"], "piece_reviewer": "claude",
+              "final_reviewer": "frontier", "max_parallel": 2}
+
+    def setUp(self):
+        AgentPinTests.setUp(self)
+        self.store = {}
+        self.jobs = {}
+        self.server = []  # (verb, bead id, text or labels) written to the beads server
+
+    def mirror(self, bead_id, job="", team="reporting", parent="", status="in_progress", **metadata):
+        row = {"id": f"fleet-{bead_id}", "title": f"Title {bead_id}", "description": f"Do {bead_id}.",
+               "status": status, "labels": ["fleet:team", f"team:{team}"],
+               "metadata": {"repo": "o/r", "source_bead": bead_id, "source_database": "vap", "phase": "team",
+                            "team": team, "messenger_job": job, "bead_parent": parent,
+                            "bead_intake_at": "2026-10-16T00:00:00+00:00", **metadata}}
+        self.store[row["id"]] = row
+        return row
+
+    def advance(self, roster=ROSTER, create=None, message=None, job=None):
+        store = self.store
+
+        def set_metadata(bead_id, **fields):
+            store[bead_id]["metadata"].update(fields)
+
+        def close(bead_id):
+            store[bead_id]["status"] = "closed"
+
+        def fetch(job_id):
+            if isinstance(self.jobs.get(job_id), Exception):
+                raise self.jobs[job_id]
+            return self.jobs[job_id]
+
+        record = lambda verb: (lambda database, bead_id, *rest: self.server.append((verb, bead_id, *rest)) or True)
+        roster_call = (dict(side_effect=roster) if isinstance(roster, Exception) else dict(return_value=roster))
+        with patch.object(scan.beads, "list_all", side_effect=lambda: copy.deepcopy(list(store.values()))), \
+                patch.object(scan.beads, "set_metadata", side_effect=set_metadata), \
+                patch.object(scan.beads, "close", side_effect=close), \
+                patch.object(scan.server_beads, "reachable", return_value=True), \
+                patch.object(scan.server_beads, "close", side_effect=record("close")), \
+                patch.object(scan.server_beads, "note", side_effect=record("note")), \
+                patch.object(scan.server_beads, "release", side_effect=record("release")), \
+                patch.object(scan.server_beads, "add_labels", side_effect=record("labels")), \
+                patch.object(scan.server_beads, "team_roster", **roster_call) as team_roster, \
+                patch.object(scan.messenger_client, "job", side_effect=job or fetch), \
+                patch.object(scan.messenger_client, "create_team_job",
+                             **(create or dict(return_value=({"id": "t-new"}, True)))) as created, \
+                patch.object(scan.messenger_client, "post_message", **(message or {})) as posted, \
+                patch("builtins.print") as printed:
+            scan.advance_team_jobs("token")
+        self.printed = "\n".join(" ".join(map(str, c.args)) for c in printed.call_args_list)
+        return created, posted, team_roster
+
+    def verbs(self, bead_id):
+        return [entry[0] for entry in self.server if entry[1] == bead_id]
+
+    def test_beads_without_a_job_start_one_team_job_together(self):
+        self.mirror("vap-2", parent="vap-e")
+        self.mirror("vap-3")
+        created, posted, team_roster = self.advance()
+        posted.assert_not_called()
+        self.assertEqual(team_roster.call_args.args[:2], ("vap", "reporting"))
+        self.assertIn("frontier", team_roster.call_args.args[2])  # the fleet settings' agent ids
+        repo, instruction, team, standing, ref = created.call_args.args
+        self.assertEqual((repo, team, standing), ("o/r", self.ROSTER, "reporting"))
+        self.assertIn("### vap-2 (epic vap-e): Title vap-2\n\nDo vap-2.", instruction)
+        self.assertIn("### vap-3: Title vap-3", instruction)
+        self.assertRegex(ref, r"^fleet-vap-reporting-[0-9a-f]{16}$")
+        for bead in ("fleet-vap-2", "fleet-vap-3"):
+            self.assertEqual(self.store[bead]["metadata"]["messenger_job"], "t-new")
+            self.assertEqual(self.store[bead]["status"], "in_progress")
+        self.assertEqual(self.verbs("vap-2"), ["note"])
+
+    def test_the_same_beads_taken_again_later_get_a_new_client_ref(self):
+        first = [self.mirror("vap-2")]
+        again = [dict(first[0], metadata={**first[0]["metadata"], "bead_intake_at": "2026-10-17T00:00:00+00:00"})]
+        self.assertEqual(scan.team_client_ref("vap", "reporting", first),
+                         scan.team_client_ref("vap", "reporting", copy.deepcopy(first)))
+        self.assertNotEqual(scan.team_client_ref("vap", "reporting", first),
+                            scan.team_client_ref("vap", "reporting", again))
+
+    def test_new_beads_join_the_teams_running_job_through_the_lead(self):
+        self.jobs["t-1"] = {"id": "t-1", "state": "running"}
+        self.mirror("vap-2", job="t-1")
+        self.mirror("vap-4")
+        created, posted, _ = self.advance()
+        created.assert_not_called()
+        job_id, text = posted.call_args.args
+        self.assertEqual(job_id, "t-1")
+        self.assertIn("add_pieces", text)
+        self.assertIn("### vap-4", text)
+        self.assertNotIn("vap-2", text)
+        self.assertEqual(self.store["fleet-vap-4"]["metadata"]["messenger_job"], "t-1")
+
+    def test_a_job_that_refuses_more_beads_makes_way_for_a_new_one(self):
+        self.jobs["t-1"] = {"id": "t-1", "state": "final-review"}
+        self.mirror("vap-2", job="t-1")
+        self.mirror("vap-4")
+        created, posted, _ = self.advance(
+            message=dict(side_effect=scan.messenger_client.Refused(409, "this job has finished")))
+        posted.assert_called_once()
+        created.assert_called_once()
+        self.assertEqual(self.store["fleet-vap-4"]["metadata"]["messenger_job"], "t-new")
+        self.assertEqual(self.store["fleet-vap-2"]["metadata"]["messenger_job"], "t-1")
+
+    def test_a_merged_job_closes_its_beads_with_the_pull_requests(self):
+        self.jobs["t-1"] = {"id": "t-1", "state": "merged", "url": "http://m/?thread=t-1",
+                            "branches": [{"pr_url": "https://g/pulls/7"}, {"pr_url": None},
+                                         {"pr_url": "https://g/pulls/8"}]}
+        self.mirror("vap-2", job="t-1")
+        self.mirror("vap-4")
+        created, _, _ = self.advance()
+        closing = [entry for entry in self.server if entry[:2] == ("close", "vap-2")]
+        self.assertEqual(closing[0][2], "Team job http://m/?thread=t-1 merged: https://g/pulls/7, https://g/pulls/8")
+        self.assertEqual(self.store["fleet-vap-2"]["status"], "closed")
+        self.assertEqual(self.store["fleet-vap-2"]["metadata"]["bead_closed"], 1)
+        created.assert_called_once()  # the waiting bead starts the next job
+        self.assertIn("vap-4", created.call_args.args[1])
+        self.assertNotIn("vap-2", created.call_args.args[1])
+
+    def test_a_failed_or_vanished_job_hands_its_beads_to_a_human(self):
+        self.jobs["t-1"] = {"id": "t-1", "state": "stopped", "reason": "owner stopped it"}
+        self.jobs["t-2"] = scan.messenger_client.Refused(404, "no such job")
+        self.mirror("vap-2", job="t-1")
+        self.mirror("vap-3", job="t-2")
+        self.advance()
+        for bead, why in (("vap-2", "team job t-1 ended stopped (owner stopped it)"),
+                          ("vap-3", "team job t-2 ended failed (no such job)")):
+            self.assertEqual(self.verbs(bead), ["note", "release", "labels"])
+            self.assertIn(why, [e for e in self.server if e[:2] == ("note", bead)][0][2])
+            self.assertEqual(self.store[f"fleet-{bead}"]["status"], "closed")
+            self.assertEqual(self.store[f"fleet-{bead}"]["metadata"]["bead_released"], 1)
+
+    def test_a_stalled_job_keeps_its_beads_and_takes_new_ones(self):
+        self.jobs["t-1"] = {"id": "t-1", "state": "stalled", "reason": "CI keeps failing", "updated_at": "u1",
+                            "url": "http://m/t-1"}
+        self.mirror("vap-2", job="t-1")
+        self.mirror("vap-4")
+        _, posted, _ = self.advance()
+        self.assertEqual(posted.call_args.args[0], "t-1")  # a message restarts a stalled job
+        self.assertEqual(self.store["fleet-vap-2"]["status"], "in_progress")
+        self.assertEqual(self.server[0][:2], ("note", "vap-2"))
+        self.assertIn("Team job t-1 is stalled: CI keeps failing. Answer it in Messenger: http://m/t-1", self.server[0][2])
+
+    def test_a_job_needing_the_owner_is_noted_once_per_episode(self):
+        self.jobs["t-1"] = {"id": "t-1", "state": "needs-you", "updated_at": "u1"}
+        self.mirror("vap-2", job="t-1")
+        self.advance()
+        self.advance()
+        self.assertEqual(self.verbs("vap-2"), ["note"])
+        self.jobs["t-1"]["updated_at"] = "u2"
+        self.advance()
+        self.assertEqual(self.verbs("vap-2"), ["note", "note"])
+
+    def test_an_auth_refusal_waits_instead_of_giving_up(self):
+        self.jobs["t-1"] = scan.messenger_client.Refused(401, "invalid token")
+        self.mirror("vap-2", job="t-1")
+        self.advance()
+        self.assertEqual(self.server, [])
+        self.assertEqual(self.store["fleet-vap-2"]["status"], "in_progress")
+        self.store.clear()
+        self.mirror("vap-4")
+        self.advance(create=dict(side_effect=scan.messenger_client.Refused(403, "contact not allowed")))
+        self.assertEqual(self.server, [])
+        self.assertEqual(self.store["fleet-vap-4"]["status"], "in_progress")
+
+    def test_a_message_refused_for_another_reason_waits(self):
+        self.jobs["t-1"] = {"id": "t-1", "state": "running"}
+        self.mirror("vap-2", job="t-1")
+        self.mirror("vap-4")
+        created, _, _ = self.advance(message=dict(side_effect=scan.messenger_client.Refused(400, "too long")))
+        created.assert_not_called()
+        self.assertEqual(self.store["fleet-vap-4"]["metadata"]["messenger_job"], "")
+
+    def test_a_create_whose_answer_was_lost_is_resent_with_the_same_ref(self):
+        self.mirror("vap-2")
+        self.advance(create=dict(side_effect=scan.messenger_client.Unavailable("timed out")))
+        ref = self.store["fleet-vap-2"]["metadata"]["team_ref"]
+        self.assertTrue(ref)
+        self.mirror("vap-3")  # taken in the meantime
+        created, posted, _ = self.advance()
+        self.assertEqual(created.call_args_list[0].args[4], ref)
+        self.assertNotIn("vap-3", created.call_args_list[0].args[1])
+        posted.assert_called_once()  # vap-3 joins the job the resend found
+        self.assertIn("### vap-3", posted.call_args.args[1])
+        self.assertEqual({self.store[b]["metadata"]["messenger_job"] for b in ("fleet-vap-2", "fleet-vap-3")},
+                         {"t-new"})
+
+    def test_an_unclaimed_team_mirror_is_left_for_intake(self):
+        self.mirror("vap-2", status="open")
+        created, _, _ = self.advance()
+        created.assert_not_called()
+
+    def test_no_or_a_bad_roster_hands_the_waiting_beads_to_a_human(self):
+        for roster, said in ((None, "no roster is stored for team reporting"),
+                             (ValueError("bd kv team.reporting is not a valid team: team.reporting.lead"),
+                              "team.reporting.lead")):
+            with self.subTest(roster=roster):
+                self.store.clear()
+                self.server.clear()
+                self.mirror("vap-2")
+                created, _, _ = self.advance(roster=roster)
+                created.assert_not_called()
+                self.assertEqual(self.verbs("vap-2"), ["note", "release", "labels"])
+                self.assertIn(said, self.server[0][2])
+                self.assertIn("fleet-handoff --team reporting", self.server[0][2])
+
+    def test_a_refused_job_hands_the_beads_to_a_human(self):
+        self.mirror("vap-2")
+        self.advance(create=dict(side_effect=scan.messenger_client.Refused(400, "team.lead: no agent nova")))
+        self.assertIn("Messenger refused team reporting's job: team.lead: no agent nova", self.server[0][2])
+        self.assertEqual(self.store["fleet-vap-2"]["status"], "closed")
+
+    def test_messenger_down_changes_nothing(self):
+        self.jobs["t-1"] = scan.messenger_client.Unavailable("no Messenger token at x")
+        self.mirror("vap-2", job="t-1")
+        self.mirror("vap-4")
+        before = copy.deepcopy(self.store)
+        self.advance(create=dict(side_effect=scan.messenger_client.Unavailable("down")))
+        self.assertEqual(self.store, before)
+        self.assertEqual(self.server, [])
+        self.assertIn("waiting for Messenger", self.printed)
+
+    def test_a_hand_back_already_written_is_not_repeated(self):
+        self.jobs["t-1"] = {"id": "t-1", "state": "failed"}
+        self.mirror("vap-2", job="t-1", bead_released=1)
+        self.advance()
+        self.assertEqual(self.server, [])
+        self.assertEqual(self.store["fleet-vap-2"]["status"], "closed")
+
+    def test_teams_and_repos_get_separate_jobs(self):
+        self.mirror("vap-2")
+        self.mirror("vap-3", team="docs")
+        created, _, _ = self.advance()
+        self.assertEqual(sorted(call.args[3] for call in created.call_args_list), ["docs", "reporting"])
+
+    def test_a_batch_is_cut_to_fit_messengers_limit(self):
+        rows = [self.mirror(f"vap-{i:02}") for i in range(60)]
+        for row in rows:
+            row["description"] = "x" * 50_000
+            row["title"] = "t" * 500
+        batch, text = scan.team_batch("o/r", "reporting", rows)
+        self.assertLessEqual(len(text), 20_000)
+        self.assertLess(len(batch), 60)
+        self.assertGreater(len(batch), 10)
+        self.assertIn("[cut; read the bead for the rest]", text)
+        batch, text = scan.team_batch("o/r", "reporting", rows[:5])
+        self.assertEqual(len(batch), 5)
+        self.assertLessEqual(len(text), 20_000)
+
+    def test_the_rest_of_a_cut_batch_joins_the_job_next_scan(self):
+        for i in range(60):
+            self.mirror(f"vap-{i:02}")["description"] = "x" * 50_000
+        created, _, _ = self.advance()
+        handed = [b for b, row in self.store.items() if row["metadata"]["messenger_job"]]
+        self.assertTrue(0 < len(handed) < 60)
+        self.jobs["t-new"] = {"id": "t-new", "state": "running"}
+        _, posted, _ = self.advance()
+        self.assertTrue(posted.called)
 
 
 class PinnedDispatchTests(unittest.TestCase):

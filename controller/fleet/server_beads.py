@@ -22,7 +22,10 @@ import socket
 import subprocess
 from pathlib import Path
 
+import re
+
 from . import beads, server_stub
+from . import settings as fleet_settings
 
 HOST = os.environ.get("BEADS_SERVER_HOST", "192.168.1.154")
 PORT = int(os.environ.get("BEADS_SERVER_PORT", "3307"))
@@ -38,15 +41,26 @@ EXCLUDED_LABELS = (FAILED_LABEL, HUMAN_LABEL, WAITING_LABEL)
 BLOCKED_BY_KEY = "fleet_blocked_by"
 # agent:<settings agent id> pins a bead, or every bead under an epic, to that agent (vap-nwzg.2).
 AGENT_LABEL = "agent:"
+# team:<name> hands a bead to a standing team (vap-nwzg.6). The roster is kept
+# under the key team.<name> in the database's bd kv store; <name> follows
+# Messenger's standing_team_id rule.
+TEAM_LABEL = "team:"
+TEAM_NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 PIN_DEPTH = 8  # parents followed looking for a pin; bd nests far less deeply
 # With .fleet.json beads.intake "marked" (vap-nwzg.3), only beads carrying one of
 # these marks, or under an open bead that does, are claimed.
 FLEET_LABEL = "fleet"
-MARK_REGEX = r"^(fleet|agent:.+)$"
+MARK_REGEX = r"^(fleet|agent:.+|team:.+)$"
+# The marks that name who works a bead: such a bead needs no default ticket agent.
+PINNED_REGEX = r"^(agent:.+|team:.+)$"
 
 
 class Unreachable(RuntimeError):
     """The beads server is not accepting connections."""
+
+
+class MarkConflict(ValueError):
+    """One bead names both a team and an agent: no guess at which was meant."""
 
 
 def reachable(timeout=3.0):
@@ -99,7 +113,7 @@ def run_json(database, args, *, actor=None):
     return json.loads(out) if out else []
 
 
-def claim(database, *, marked=False):
+def claim(database, *, marked=False, pattern=None):
     """Atomically claim the first ready bead for the fleet, or None.
 
     `--claim` refuses `--assignee`; the claimant is the actor. Epics are
@@ -109,14 +123,18 @@ def claim(database, *, marked=False):
     `agent:<id>`, else a ready descendant of an open bead so labelled (an
     epic handed off before its children were filed). Each try is its own
     atomic `ready --claim`, so the filter never opens a race.
+
+    *pattern* replaces MARK_REGEX and applies whatever *marked* says: only
+    beads so labelled, or under an open bead so labelled.
     """
     ready = ["ready", "--claim", "--exclude-label", ",".join(EXCLUDED_LABELS), "--exclude-type", "epic"]
-    if not marked:
+    if not marked and not pattern:
         return beads._first(run_json(database, ready, actor=ACTOR))
-    found = beads._first(run_json(database, ready + ["--label-regex", MARK_REGEX], actor=ACTOR))
+    regex = pattern or MARK_REGEX
+    found = beads._first(run_json(database, ready + ["--label-regex", regex], actor=ACTOR))
     if found:
         return found
-    for parent in run_json(database, ["list", "--label-regex", MARK_REGEX, "--status", "open,in_progress",
+    for parent in run_json(database, ["list", "--label-regex", regex, "--status", "open,in_progress",
                                       "--limit", "0"]):
         found = beads._first(run_json(database, ready + ["--parent", parent["id"]], actor=ACTOR))
         if found:
@@ -140,12 +158,22 @@ def agent_label(labels):
     return None
 
 
-def pinned_agent(database, bead_id):
-    """The agent *bead_id* is pinned to: its own agent:<id> label, else its
-    nearest ancestor's (a child inherits its epic's pin), else None.
+def team_label(labels):
+    """The team a `team:<name>` label among *labels* names, or None. A name
+    Messenger would refuse is returned as is, for the caller to refuse."""
+    for label in labels or []:
+        if isinstance(label, str) and label.startswith(TEAM_LABEL) and len(label) > len(TEAM_LABEL):
+            return label[len(TEAM_LABEL):]
+    return None
+
+
+def handoff_mark(database, bead_id):
+    """("agent", id), ("team", name) or None: the mark on *bead_id*, else on
+    its nearest marked ancestor (a child inherits its epic's mark).
 
     Raises when a bead on the way up cannot be read or the chain is deeper
-    than PIN_DEPTH: guessing "no pin" would run the bead on another agent.
+    than PIN_DEPTH: guessing "no mark" would run the bead somewhere else.
+    MarkConflict when the nearest marked bead carries both kinds.
     """
     seen = set()
     while bead_id and bead_id not in seen:
@@ -155,11 +183,104 @@ def pinned_agent(database, bead_id):
         record = show(database, bead_id)
         if record is None:
             raise RuntimeError(f"cannot read {bead_id} to look for an agent pin")
-        found = agent_label(record.get("labels"))
-        if found:
-            return found
+        agent, team = agent_label(record.get("labels")), team_label(record.get("labels"))
+        if agent and team:
+            raise MarkConflict(f"{bead_id} is labelled both agent:{agent} and team:{team}")
+        if agent:
+            return "agent", agent
+        if team:
+            return "team", team
         bead_id = record.get("parent")
     return None
+
+
+def pinned_agent(database, bead_id):
+    """The agent *bead_id* is pinned to through handoff_mark, or None (no
+    mark, or a team's)."""
+    mark = handoff_mark(database, bead_id)
+    return mark[1] if mark and mark[0] == "agent" else None
+
+
+def team_roster(database, name, agent_ids):
+    """Team *name*'s roster from bd kv team.<name> as Messenger team JSON, or
+    None when no roster is stored. ValueError when *name* or the stored value
+    is not a valid team of *agent_ids*."""
+    if not TEAM_NAME.fullmatch(name):
+        raise ValueError(f"team name {name!r} must be a-z, 0-9 and -, starting with a letter, at most 32")
+    stored = run_json(database, ["kv", "list"])
+    raw = stored.get(f"team.{name}") if isinstance(stored, dict) else None
+    if raw is None:
+        return None
+    try:
+        return fleet_settings._team(json.loads(raw), set(agent_ids), f"team.{name}").to_json()
+    except ValueError as exc:  # SettingsError and JSONDecodeError are both ValueErrors
+        raise ValueError(f"bd kv team.{name} is not a valid team: {exc}") from exc
+
+
+# Dependency types that never hold a bead back.
+LINK_TYPES = ("parent-child", "related", "relates-to", "discovered-from", "duplicates", "supersedes")
+
+
+def blockers_of(row):
+    """The ids of the beads *row* depends on in a blocking way. `bd list` and
+    `bd show` spell a dependency differently; both are read."""
+    found = []
+    for dep in row.get("dependencies") or []:
+        if not isinstance(dep, dict):
+            continue
+        other = dep.get("depends_on_id") or dep.get("id")
+        kind = dep.get("type") or dep.get("dependency_type")
+        if other and other != row.get("id") and kind not in LINK_TYPES:
+            found.append(other)
+    return found
+
+
+def claim_team_children(database, epic, team):
+    """Claim *epic*'s open children handed to team *team*, blocked ones too,
+    so one team job can plan the whole epic (vap-nwzg.6.4); return their
+    records, each with `blocked_by` (its blockers among the epic's children).
+
+    A child is taken only when every blocker is closed, another child taken
+    here, or a child the fleet already holds. One blocked by open work outside
+    the epic is left for the next scan's ready claim. Each claim is its own
+    atomic `bd update --claim`, so a child someone else claims first is skipped.
+    """
+    rows = run_json(database, ["list", "--parent", epic, "--status", "open,in_progress", "--limit", "0"])
+    held = {row["id"] for row in rows if row.get("status") == "in_progress" and row.get("assignee") == ACTOR}
+    children = {row["id"] for row in rows}
+    wanted = {}
+    for row in rows:
+        labels = row.get("labels") or []
+        if (row.get("status") != "open" or row.get("assignee") or row.get("issue_type") == "epic"
+                or set(labels) & set(EXCLUDED_LABELS) or agent_label(labels)
+                or team_label(labels) not in (None, team)
+                or (row.get("metadata") or {}).get(BLOCKED_BY_KEY)):
+            continue
+        wanted[row["id"]] = row
+    closed = {}
+
+    def done(bead_id):
+        if bead_id not in closed:
+            closed[bead_id] = status(database, bead_id) == "closed" if bead_id not in children else False
+        return closed[bead_id]
+
+    changed = True
+    while changed:  # dropping one child can strand those that wait on it
+        changed = False
+        for bead_id, row in list(wanted.items()):
+            if not all(other in wanted or other in held or done(other) for other in blockers_of(row)):
+                del wanted[bead_id]
+                changed = True
+    taken = []
+    for bead_id, row in wanted.items():
+        try:
+            run(database, ["update", bead_id, "--claim"], actor=ACTOR)
+        except subprocess.CalledProcessError:
+            continue  # claimed by someone else since the list
+        record = show(database, bead_id) or row
+        record["blocked_by"] = [other for other in blockers_of(row) if other in children]
+        taken.append(record)
+    return taken
 
 
 def status(database, bead_id):

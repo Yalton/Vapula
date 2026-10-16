@@ -312,7 +312,7 @@ def ready(*, labels=None, exclude_labels=None, limit=None):
     return rows if isinstance(rows, list) else [rows]
 
 
-def ready_claim(*, actor, labels=None, exclude_labels=None):
+def ready_claim(*, actor, labels=None, exclude_labels=None, label_pattern=None):
     """Atomically claim the first ready bead, or None if there is none.
 
     This is the whole claiming mechanism. bd applies blocker-aware semantics and
@@ -324,6 +324,8 @@ def ready_claim(*, actor, labels=None, exclude_labels=None):
         args += ["--label", label]
     for label in exclude_labels or []:
         args += ["--exclude-label", label]
+    if label_pattern:
+        args += ["--label-pattern", label_pattern]  # a glob, e.g. agent:*
     return _first(run_json(args, actor=actor))
 
 

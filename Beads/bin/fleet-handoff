@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""fleet-handoff: hand a repository's beads to the fleet in one step.
+
+    fleet-handoff --agent forge --epic vap-12 --verify "make test"
+    fleet-handoff --team reporting --lead nova --builder forge --builder vector \\
+        --reviewer clio --bead vap-3 --bead vap-7
+    fleet-handoff --all --verify "go test ./..."      # every ready bead, fleet's choice
+
+Run in the clone's root, on its default branch, with nothing uncommitted or
+unpushed. In order, it:
+
+1. checks the agent, or every team member, against Messenger's agent list
+   (the job API token in $VAPULA_TOKEN or ~/.config/vapula/token; the
+   address in $VAPULA_URL, default devhost);
+2. enrolls the clone on the beads server with beads-enroll and offers the
+   local-only beads to beads-migrate, if the clone is not enrolled yet;
+3. labels each --bead and --epic agent:<id> or team:<name> (replacing any
+   other agent: or team: mark), and stores the team's roster in bd kv
+   team.<name>;
+4. writes .fleet.json's beads.database, beads.intake ("marked", or "all" with
+   --all; a repo already on "all" stays on it) and verify_command, shows the change, and asks before committing and
+   pushing it.
+
+Rerunning it changes nothing that is already right. --dry-run says what it
+would do and changes nothing. Standard library only, Python 3.9+, macOS too.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+BIN = Path(os.path.realpath(__file__)).parent
+DEFAULT_URL = "http://192.168.1.154:8800"  # devhost's Messenger
+TOKEN_FILE = Path("~/.config/vapula/token")
+CONFIG = ".fleet.json"
+PREFIX = re.compile(r"^[a-z][a-z0-9_-]*$")
+TEAM_NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+AGENT_ID = re.compile(r"^[a-z][a-z0-9-]{0,31}$")  # fleet settings ID
+MARKS = ("agent:", "team:")
+TEAM_PARALLEL = 8
+
+
+class HandoffError(Exception):
+    pass
+
+
+def run(args, *, check=True, capture=True, cwd=None):
+    result = subprocess.run(args, cwd=cwd, text=True, stdout=subprocess.PIPE if capture else None,
+                            stderr=subprocess.PIPE if capture else None)
+    if check and result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip() if capture else ""
+        raise HandoffError(f"{' '.join(args[:3])} failed" + (f": {detail}" if detail else ""))
+    return result
+
+
+def bd(*args):
+    return run([os.environ.get("BD_BIN", "bd"), *args]).stdout
+
+
+def bd_json(*args):
+    out = bd(*args, "--json").strip()
+    return json.loads(out) if out else None
+
+
+def ask(question, assume_yes):
+    if assume_yes:
+        return True
+    if not sys.stdin.isatty():
+        raise HandoffError(f"{question} needs an answer; rerun in a terminal or with --yes")
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
+# --- 1. the clone --------------------------------------------------------------
+
+def check_clone():
+    if run(["git", "rev-parse", "--show-toplevel"], check=False).stdout.strip() != os.getcwd():
+        raise HandoffError("run fleet-handoff in the root of the repository's clone")
+    if run(["git", "status", "--porcelain", "--", ".", ":!.beads"]).stdout.strip():
+        raise HandoffError("the clone has uncommitted changes; commit or stash them first")
+    branch = run(["git", "rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
+    head_ref = run(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], check=False).stdout.strip()
+    default = head_ref.split("/", 1)[1] if "/" in head_ref else None
+    if default and branch != default:
+        raise HandoffError(f"check out the default branch {default} first (on {branch})")
+    upstream = run(["git", "rev-parse", "@{u}"], check=False)
+    if upstream.returncode != 0:
+        raise HandoffError(f"branch {branch} has no upstream; push it first")
+    if upstream.stdout.strip() != run(["git", "rev-parse", "HEAD"]).stdout.strip():
+        raise HandoffError(f"branch {branch} and its upstream differ; pull or push first")
+    return branch
+
+
+# --- 2. Messenger's agents ------------------------------------------------------
+
+def messenger_agents():
+    token = os.environ.get("VAPULA_TOKEN", "").strip()
+    if not token:
+        try:
+            token = TOKEN_FILE.expanduser().read_text().strip()
+        except OSError:
+            token = ""
+    if not token:
+        raise HandoffError(f"no job API token: set VAPULA_TOKEN or write it to {TOKEN_FILE} "
+                           "(python3 -m messenger.apitoken on devhost mints one)")
+    url = os.environ.get("VAPULA_URL", DEFAULT_URL).rstrip("/") + "/api/v1/agents?archived=true"
+    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}",
+                                                   "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read())["agents"]
+    except urllib.error.HTTPError as exc:
+        raise HandoffError(f"Messenger refused the agent list ({exc.code})") from None
+    except (OSError, ValueError, KeyError) as exc:
+        raise HandoffError(f"cannot read Messenger's agents at {url} ({exc})") from None
+
+
+def agent_table(agents):
+    rows = [f"  {a['id']:<12} {a['name']:<14} {a.get('tier') or '':<9} {'/'.join(a.get('modes') or [])}"
+            + ("  (archived)" if a.get("archived") else "") for a in agents]
+    return "\n".join(["Agents this token may use:", *rows])
+
+
+def check_agents(wanted, agents, *, direct):
+    """Every id in *wanted* must be a live agent; a team's must take direct work."""
+    known = {a["id"]: a for a in agents}
+    problems = []
+    for agent_id in dict.fromkeys(wanted):
+        agent = known.get(agent_id)
+        if agent is None:
+            problems.append(f"no agent {agent_id}")
+        elif agent.get("archived"):
+            problems.append(f"{agent_id} is archived")
+        elif direct and "direct" not in (agent.get("modes") or []):
+            problems.append(f"{agent_id} does not take direct work, so it cannot be on a team")
+    if problems:
+        raise HandoffError("; ".join(problems) + "\n" + agent_table(agents))
+
+
+# --- 3. the beads server --------------------------------------------------------
+
+def enrolled_prefix():
+    try:
+        meta = json.loads(Path(".beads/metadata.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if meta.get("dolt_mode") == "server" and meta.get("dolt_database"):
+        return meta["dolt_database"]
+    return None
+
+
+def local_prefix():
+    try:
+        text = Path(".beads/config.yaml").read_text()
+    except OSError:
+        return None
+    found = re.search(r"^issue-prefix:\s*[\"']?([a-z][a-z0-9_-]*)", text, re.M)
+    return found.group(1) if found else None
+
+
+def enroll(prefix, dry_run):
+    current = enrolled_prefix()
+    if current:
+        if prefix and prefix != current:
+            raise HandoffError(f"the clone is enrolled as {current}, not {prefix}")
+        return current
+    prefix = prefix or local_prefix()
+    if not prefix or not PREFIX.fullmatch(prefix):
+        raise HandoffError("cannot tell the bead prefix; pass --prefix")
+    if dry_run:
+        print(f"would enroll the clone as {prefix} (beads-enroll), then offer local beads (beads-migrate)")
+        return prefix
+    run([str(BIN / "beads-enroll"), prefix], capture=False)
+    # Enrolling kept the embedded database aside; offer what only it has.
+    migrate = run([str(BIN / "beads-migrate"), "--compare", prefix], check=False, capture=False)
+    if migrate.returncode != 0:
+        raise HandoffError("beads-migrate failed; rerun it by hand, then rerun fleet-handoff")
+    return prefix
+
+
+def roster_from(args, stored):
+    flags = {"lead": args.lead, "builders": args.builder or None, "piece_reviewer": args.reviewer,
+             "final_reviewer": args.final_reviewer, "max_parallel": args.max_parallel}
+    if all(value is None for value in flags.values()):
+        if stored is None:
+            raise HandoffError(f"team {args.team} has no stored roster; give --lead, --builder and --reviewer")
+        return stored
+    base = dict(stored or {})
+    base.update({key: value for key, value in flags.items() if value is not None})
+    base.setdefault("final_reviewer", base.get("lead"))
+    base.setdefault("max_parallel", min(len(base.get("builders") or []) or 1, TEAM_PARALLEL))
+    missing = [key for key in ("lead", "builders", "piece_reviewer") if not base.get(key)]
+    if missing:
+        raise HandoffError(f"team {args.team} needs " + ", ".join(
+            {"lead": "--lead", "builders": "--builder", "piece_reviewer": "--reviewer"}[m] for m in missing))
+    if len(set(base["builders"])) != len(base["builders"]):
+        raise HandoffError("each --builder must be a different agent")
+    return {key: base[key] for key in ("lead", "builders", "piece_reviewer", "final_reviewer", "max_parallel")}
+
+
+def stored_roster(team):
+    stored = bd_json("kv", "list")
+    raw = stored.get(f"team.{team}") if isinstance(stored, dict) else None
+    try:
+        return json.loads(raw) if raw else None
+    except ValueError:
+        return None
+
+
+def mark_beads(ids, epics, mark, dry_run):
+    """Label each bead with *mark*, dropping any other agent:/team: mark first."""
+    for bead_id in [*ids, *epics]:
+        try:
+            row = bd_json("show", bead_id)
+        except HandoffError:
+            row = None
+        row = row[0] if isinstance(row, list) and row else row
+        if not isinstance(row, dict) or not row.get("id"):
+            raise HandoffError(f"no bead {bead_id}")
+        if bead_id in epics and row.get("issue_type") != "epic":
+            raise HandoffError(f"{bead_id} is a {row.get('issue_type')}, not an epic; use --bead")
+        if row.get("status") == "closed":
+            raise HandoffError(f"{bead_id} is closed")
+        labels = row.get("labels") or []
+        stale = [label for label in labels if label.startswith(MARKS) and label != mark]
+        if mark in labels and not stale:
+            print(f"{bead_id}: already {mark}")
+            continue
+        if dry_run:
+            print(f"would label {bead_id} {mark}" + (f" (dropping {', '.join(stale)})" if stale else ""))
+            continue
+        for label in stale:
+            bd("label", "remove", bead_id, label)
+        if mark not in labels:
+            bd("label", "add", bead_id, mark)
+        print(f"{bead_id}: {mark}" + (f" (dropped {', '.join(stale)})" if stale else ""))
+
+
+# --- 4. .fleet.json ----------------------------------------------------------------
+
+def updated_config(text, prefix, intake, verify):
+    try:
+        config = json.loads(text) if text.strip() else {}
+    except ValueError as exc:
+        raise HandoffError(f"{CONFIG} is not valid JSON ({exc})") from None
+    if not isinstance(config, dict):
+        raise HandoffError(f"{CONFIG} must be a JSON object")
+    if verify:
+        config["verify_command"] = verify
+    elif not isinstance(config.get("verify_command"), str) or not config["verify_command"].strip():
+        raise HandoffError(f"{CONFIG} has no verify_command; pass --verify with the command that proves "
+                           "a change is good (the fleet's default rarely fits)")
+    beads = config.get("beads") if isinstance(config.get("beads"), dict) else {}
+    # Handing off a few beads never narrows a repo that already gives the fleet everything.
+    intake = intake or ("all" if beads.get("intake") == "all" else "marked")
+    beads = {**beads, "database": prefix, "intake": intake}
+    if text.strip() and json.loads(text) == {**config, "beads": beads}:
+        return text  # the same settings, however the file is laid out
+    config["beads"] = beads
+    return json.dumps(config, indent=2) + "\n"
+
+
+def write_config(prefix, intake, verify, branch, dry_run, assume_yes):
+    path = Path(CONFIG)
+    before = path.read_text() if path.exists() else ""
+    after = updated_config(before, prefix, intake, verify)
+    if before == after:
+        print(f"{CONFIG} already says this")
+        return False
+    sys.stdout.writelines(difflib.unified_diff(before.splitlines(True), after.splitlines(True),
+                                               f"a/{CONFIG}", f"b/{CONFIG}"))
+    if dry_run:
+        print(f"would commit and push {CONFIG} to {branch}")
+        return False
+    if not ask(f"Commit {CONFIG} and push it to {branch}?", assume_yes):
+        print(f"{CONFIG} left unchanged")
+        return False
+    path.write_text(after)
+    run(["git", "add", CONFIG])
+    run(["git", "commit", "-m", f"chore: hand beads ({prefix}) to the fleet", "--", CONFIG])
+    run(["git", "push", "origin", f"HEAD:{branch}"])
+    print(f"pushed {CONFIG} to {branch}")
+    return True
+
+
+def parse(argv):
+    parser = argparse.ArgumentParser(prog="fleet-handoff", description=__doc__.split("\n\n")[0],
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    who = parser.add_mutually_exclusive_group()
+    who.add_argument("--agent", help="hand the beads to this agent (agent:<id>)")
+    who.add_argument("--team", help="hand the beads to this standing team (team:<name>)")
+    parser.add_argument("--bead", action="append", default=[], metavar="ID", help="a bead to hand off")
+    parser.add_argument("--epic", action="append", default=[], metavar="ID",
+                        help="an epic to hand off with all its children")
+    parser.add_argument("--all", action="store_true",
+                        help="let the fleet take every ready bead (beads.intake all), not just marked ones")
+    parser.add_argument("--prefix", help="the bead prefix to enroll (default: the clone's own)")
+    parser.add_argument("--verify", help="the command that proves a change is good (verify_command)")
+    parser.add_argument("--lead", help="team lead")
+    parser.add_argument("--builder", action="append", metavar="AGENT", help="team builder (repeat for more)")
+    parser.add_argument("--reviewer", help="team piece reviewer")
+    parser.add_argument("--final-reviewer", help="team final reviewer (default: the lead)")
+    parser.add_argument("--max-parallel", type=int, help=f"pieces built at once, 1-{TEAM_PARALLEL}")
+    parser.add_argument("--dry-run", action="store_true", help="say what would change; change nothing")
+    parser.add_argument("--yes", action="store_true", help="commit and push without asking")
+    args = parser.parse_args(argv)
+    roster_flags = [args.lead, args.builder, args.reviewer, args.final_reviewer, args.max_parallel]
+    if not args.team and any(flag is not None for flag in roster_flags):
+        parser.error("--lead, --builder, --reviewer, --final-reviewer and --max-parallel need --team")
+    if (args.bead or args.epic) and not (args.agent or args.team):
+        parser.error("--bead and --epic need --agent or --team")
+    if (args.agent or args.team) and not (args.bead or args.epic):
+        parser.error("--agent and --team need at least one --bead or --epic")
+    if not (args.bead or args.epic or args.all):
+        parser.error("say what to hand off: --bead, --epic or --all")
+    if args.agent and not AGENT_ID.fullmatch(args.agent):
+        parser.error("--agent must be an agent id such as forge")
+    if args.team and not TEAM_NAME.fullmatch(args.team):
+        parser.error("--team must be a-z, 0-9 and -, starting with a letter, at most 32 characters")
+    if args.max_parallel is not None and not 1 <= args.max_parallel <= TEAM_PARALLEL:
+        parser.error(f"--max-parallel must be 1-{TEAM_PARALLEL}")
+    if args.prefix and not PREFIX.fullmatch(args.prefix):
+        parser.error("--prefix must be a-z, 0-9, _ and -, starting with a letter")
+    return args
+
+
+def main(argv=None):
+    args = parse(argv)
+    try:
+        branch = check_clone()
+        roster = None
+        if args.agent or args.team:
+            agents = messenger_agents()
+            if args.agent:
+                check_agents([args.agent], agents, direct=False)
+        prefix = enroll(args.prefix, args.dry_run)
+        if args.team:
+            stored = stored_roster(args.team) if enrolled_prefix() else None
+            roster = roster_from(args, stored)
+            check_agents([roster["lead"], *roster["builders"], roster["piece_reviewer"],
+                          roster["final_reviewer"]], agents, direct=True)
+            if roster == stored:
+                print(f"team {args.team}: roster unchanged")
+            elif args.dry_run:
+                print(f"would store team {args.team}: {json.dumps(roster)}")
+            else:
+                bd("kv", "set", f"team.{args.team}", json.dumps(roster, separators=(",", ":")))
+                print(f"team {args.team}: {json.dumps(roster)}")
+        if args.agent or args.team:
+            mark = f"agent:{args.agent}" if args.agent else f"team:{args.team}"
+            mark_beads(args.bead, args.epic, mark, args.dry_run)
+        write_config(prefix, "all" if args.all else None, args.verify, branch, args.dry_run, args.yes)
+    except HandoffError as exc:
+        print(f"fleet-handoff: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

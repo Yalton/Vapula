@@ -708,5 +708,138 @@ class AgentPinTests(unittest.TestCase):
             self.pinned(chain, "b0")
 
 
+class TeamChildrenTests(unittest.TestCase):
+    """claim_team_children (vap-nwzg.6.4): a team epic's children, blocked ones too, claimed up front."""
+
+    @staticmethod
+    def child(bead_id, *after, **fields):
+        deps = [{"issue_id": bead_id, "depends_on_id": "vap-e", "type": "parent-child"}]
+        deps += [{"issue_id": bead_id, "depends_on_id": other, "type": "blocks"} for other in after]
+        return {"id": bead_id, "status": "open", "issue_type": "task", "labels": ["team:reporting"],
+                "dependencies": deps, **fields}
+
+    def claim(self, rows, statuses=None, taken_elsewhere=()):
+        claimed = []
+
+        def run(database, args, actor=None):
+            self.assertEqual((args[0], args[2], actor), ("update", "--claim", "fleet"))
+            if args[1] in taken_elsewhere:
+                raise subprocess.CalledProcessError(1, "bd")
+            claimed.append(args[1])
+
+        with patch.object(server_beads, "run_json", return_value=rows) as listed, \
+                patch.object(server_beads, "run", side_effect=run), \
+                patch.object(server_beads, "show", side_effect=lambda database, i: {"id": i, "full": True}), \
+                patch.object(server_beads, "status", side_effect=lambda database, i: (statuses or {}).get(i, "open")):
+            taken = server_beads.claim_team_children("vap", "vap-e", "reporting")
+        self.assertEqual(listed.call_args.args[1],
+                         ["list", "--parent", "vap-e", "--status", "open,in_progress", "--limit", "0"])
+        return claimed, taken
+
+    def test_blocked_children_are_claimed_with_what_they_wait_on(self):
+        rows = [self.child("vap-e.1"), self.child("vap-e.2", "vap-e.1"), self.child("vap-e.3", "vap-e.2", "vap-x")]
+        claimed, taken = self.claim(rows, statuses={"vap-x": "closed"})
+        self.assertEqual(claimed, ["vap-e.1", "vap-e.2", "vap-e.3"])
+        self.assertEqual([(t["id"], t["blocked_by"], t["full"]) for t in taken],
+                         [("vap-e.1", [], True), ("vap-e.2", ["vap-e.1"], True), ("vap-e.3", ["vap-e.2"], True)])
+
+    def test_open_work_outside_the_epic_holds_a_child_and_everything_after_it(self):
+        rows = [self.child("vap-e.1", "vap-x"), self.child("vap-e.2", "vap-e.1"), self.child("vap-e.3")]
+        self.assertEqual(self.claim(rows)[0], ["vap-e.3"])
+
+    def test_a_sibling_the_fleet_already_holds_counts_as_taken(self):
+        rows = [self.child("vap-e.1", status="in_progress", assignee="fleet"), self.child("vap-e.2", "vap-e.1"),
+                self.child("vap-e.3", status="in_progress", assignee="someone"), self.child("vap-e.4", "vap-e.3")]
+        self.assertEqual(self.claim(rows)[0], ["vap-e.2"])
+
+    def test_children_not_for_this_team_are_left_alone(self):
+        rows = [self.child("vap-e.1", labels=["agent:forge"]), self.child("vap-e.2", labels=["team:other"]),
+                self.child("vap-e.3", labels=["human"]), self.child("vap-e.4", assignee="someone"),
+                self.child("vap-e.5", issue_type="epic"), self.child("vap-e.6", labels=[]),
+                self.child("vap-e.7", metadata={server_beads.BLOCKED_BY_KEY: "ail-1"})]
+        self.assertEqual(self.claim(rows)[0], ["vap-e.6"])
+
+    def test_a_child_claimed_elsewhere_first_is_skipped(self):
+        claimed, taken = self.claim([self.child("vap-e.1"), self.child("vap-e.2")], taken_elsewhere={"vap-e.1"})
+        self.assertEqual(([t["id"] for t in taken]), ["vap-e.2"])
+
+    def test_blockers_of_reads_list_and_show_shapes(self):
+        row = {"id": "a", "dependencies": [
+            {"depends_on_id": "b", "type": "blocks"}, {"id": "c", "dependency_type": "blocks"},
+            {"id": "e", "dependency_type": "parent-child"}, {"depends_on_id": "r", "type": "related"}, "junk"]}
+        self.assertEqual(server_beads.blockers_of(row), ["b", "c"])
+
+
+class TeamMarkTests(unittest.TestCase):
+    """team:<name> marks and bd kv rosters (vap-nwzg.6)."""
+
+    def mark(self, rows, bead_id):
+        with patch.object(server_beads, "show", side_effect=lambda database, i: rows.get(i)):
+            return server_beads.handoff_mark("vap", bead_id)
+
+    def test_team_label(self):
+        self.assertEqual(server_beads.team_label(["size:l", "team:reporting", "team:other"]), "reporting")
+        for labels in (None, [], ["team:"], ["teamwork"], [None, 3]):
+            with self.subTest(labels=labels):
+                self.assertIsNone(server_beads.team_label(labels))
+
+    def test_the_nearest_mark_wins_whichever_kind_it_is(self):
+        rows = {"vap-1.2": {"id": "vap-1.2", "labels": ["team:reporting"], "parent": "vap-1"},
+                "vap-1": {"id": "vap-1", "labels": ["agent:forge"]},
+                "vap-3.1": {"id": "vap-3.1", "parent": "vap-3"},
+                "vap-3": {"id": "vap-3", "labels": ["team:reporting"]}}
+        self.assertEqual(self.mark(rows, "vap-1.2"), ("team", "reporting"))
+        self.assertEqual(self.mark(rows, "vap-3.1"), ("team", "reporting"))
+        rows["vap-1.2"]["labels"] = []
+        self.assertEqual(self.mark(rows, "vap-1.2"), ("agent", "forge"))
+
+    def test_a_team_mark_is_not_an_agent_pin(self):
+        rows = {"vap-1": {"id": "vap-1", "labels": ["team:reporting"]}}
+        with patch.object(server_beads, "show", side_effect=lambda database, i: rows.get(i)):
+            self.assertIsNone(server_beads.pinned_agent("vap", "vap-1"))
+
+    def test_both_kinds_on_one_bead_is_a_conflict(self):
+        rows = {"vap-1.1": {"id": "vap-1.1", "parent": "vap-1"},
+                "vap-1": {"id": "vap-1", "labels": ["agent:forge", "team:reporting"]}}
+        with self.assertRaisesRegex(server_beads.MarkConflict, "vap-1 is labelled both agent:forge and team:reporting"):
+            self.mark(rows, "vap-1.1")
+        with patch.object(server_beads, "show", side_effect=lambda database, i: rows.get(i)), \
+                self.assertRaises(server_beads.MarkConflict):
+            server_beads.pinned_agent("vap", "vap-1")
+
+    ROSTER = {"lead": "nova", "builders": ["forge", "vector"], "piece_reviewer": "clio",
+              "final_reviewer": "nova", "max_parallel": 2}
+    AGENTS = {"nova", "forge", "vector", "clio"}
+
+    def roster(self, stored, name="reporting"):
+        with patch.object(server_beads, "run_json", return_value=stored) as run_json:
+            result = server_beads.team_roster("vap", name, self.AGENTS)
+        self.assertEqual(run_json.call_args.args, ("vap", ["kv", "list"]))
+        return result
+
+    def test_a_stored_roster_comes_back_as_messenger_team_json(self):
+        stored = {"schema_version": 1, "team.reporting": json.dumps(self.ROSTER), "team.other": "x"}
+        self.assertEqual(self.roster(stored), self.ROSTER)
+
+    def test_no_stored_roster_is_none(self):
+        self.assertIsNone(self.roster({"schema_version": 1}))
+        self.assertIsNone(self.roster([]))  # bd prints nothing for an empty store
+
+    def test_a_bad_roster_raises_naming_the_field(self):
+        for value, said in (("not json", "team.reporting is not a valid team"),
+                            (json.dumps({**self.ROSTER, "lead": "ghost"}), "team.reporting.lead"),
+                            (json.dumps({**self.ROSTER, "max_parallel": 0}), "team.reporting.max_parallel"),
+                            (json.dumps({"lead": "nova"}), "team.reporting")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, said):
+                self.roster({"team.reporting": value})
+
+    def test_a_bad_team_name_is_refused_before_bd_runs(self):
+        for name in ("Reporting", "9x", "a b", "a" * 33, "../x"):
+            with self.subTest(name=name), patch.object(server_beads, "run_json") as run_json, \
+                    self.assertRaisesRegex(ValueError, "team name"):
+                server_beads.team_roster("vap", name, self.AGENTS)
+            run_json.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
