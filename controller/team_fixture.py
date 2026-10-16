@@ -67,6 +67,9 @@ class TeamCase(unittest.TestCase):
                              (Worker(kw["name"], "http://e", "k", "conv"), ""))
         faked_git = [
             patch("fleet.recovery.prepare", side_effect=_prepared),
+            # A stopped builder's files: none, so a retry starts from a plain checkout.
+            patch("fleet.recovery.import_candidate", side_effect=lambda source, workdir, *a, **kw:
+                  _prepared(workdir) and None),
             patch("fleet.recovery.commit", side_effect=lambda candidate, message: f"commit-{candidate.workspace.name}"),
             patch("fleet.recovery.push"),
             patch.object(engine.Engine, "gate", lambda eng, attempt, trusted, clone, settings, consume=None, **kwargs:

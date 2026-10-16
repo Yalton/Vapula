@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import html
 import secrets
+import shutil
 import sys
 import time
 from datetime import datetime
@@ -34,6 +35,8 @@ REVIEW_ROLES = {"piece-review", "final-review"}  # never run on a runtime defaul
 TURN_EVENTS = ("token", "text", "tool_call")
 EARLIER_LOOKBACK = 10_000  # earlier messages read for a prompt: all of them, to count those not shown
 EXHAUSTED = "budget exhausted"  # the credential broker's refusal once a worker's budget is spent
+# A builder that ended this way left unfinished work in its checkout; the next attempt starts from it.
+CARRY_STATUSES = {"ERROR", "TIMED_OUT", "interrupted"}
 PUSH_BACKOFF_SECONDS = 30  # after a failed urgent push, a job's next pushes wait this long
 REVIEW_PULL_BACKOFF = (60, 300, 1800)
 # A repository without CI workflows gets this commit status from the controller's own verify (vap-1gq0).
@@ -658,7 +661,20 @@ class TeamRunner:
             looped = self._loop_stopped(attempt)
             if looped:
                 return f"{why}: {looped}"
+            said = self._runtime_error(attempt)
+            if said:
+                return f"{why}: {said}"
         return why
+
+    def _runtime_error(self, attempt):
+        """The last error *attempt*'s runtime reported (an unsuccessful turn's or an error event's), or ""."""
+        said = ""
+        for event in self.store.attempt_events_saying(attempt, "error"):
+            if event.get("type") == "execution_complete" and not event.get("success"):
+                said = event.get("error") or said
+            elif event.get("type") == "error":
+                said = event.get("error") or event.get("text") or said
+        return self.e._clean(said, 300) if said else ""
 
     def _loop_stopped(self, attempt):
         """Why _worker_status ended *attempt* for looping ("repeated identical tool results" or
@@ -674,7 +690,7 @@ class TeamRunner:
 
     def _start(self, job, *, role, agent, provider, workdir, clone, source, branch, prompt, settings,
                piece_id="", resolved=None, read_only=False, writable=(), extra_repos=(), optional=(), files=None,
-               detail="", notice=None):
+               detail="", notice=None, carry=None):
         """Prepare a checkout (plus read-only *extra_repos* inside it) and start one worker.
 
         A *detail* is stored on the new attempt before anything can fail, and a *notice* event right
@@ -693,6 +709,10 @@ class TeamRunner:
         unread ones shown are marked delivered ("prompt") only once the worker has started, so a
         failed launch leaves them for the next attempt, and the previous attempt's go back to
         unread if it never had a turn (_release_unrun).
+
+        A *carry* attempt's files (a builder that stopped part way) are imported into the new
+        checkout on top of its starting commit; self.carried says whether they held any change. A
+        carry that cannot be imported is logged and the checkout starts clean.
         """
         use_opencode = (not read_only and provider in usage.LOCAL_TIERS and self.e.opencode_runtime is not None)
         quota_prior = self._quota_prior(job, role, piece_id)
@@ -707,6 +727,7 @@ class TeamRunner:
         attempt_id = name = team_token = None
         self.prepared, self.dropped = {}, {}
         self.inbox, self.team_tools = None, False
+        self.carried = False
         if role != "lead":
             self._release_unrun(job, role, piece_id)
         try:
@@ -748,7 +769,20 @@ class TeamRunner:
                                           starting_sha=quota_prior["starting_sha"])
                 sha = quota_prior["starting_sha"]
             else:
-                _, sha = recovery.prepare(workdir, clone, branch, token=self.e.token, source=source)
+                if carry is not None:
+                    try:
+                        self.carried = recovery.import_candidate(
+                            carry["workspace"], workdir, clone, branch, token=self.e.token,
+                            starting_sha=carry["starting_sha"]) is not None
+                        sha = carry["starting_sha"]
+                    except Exception as exc:  # noqa: BLE001 - the earlier work is lost, not the attempt
+                        print(f"messenger: {job['id']} attempt {attempt_id} could not take attempt {carry['id']}'s"
+                              f" files, starting clean ({type(exc).__name__}: {self.e._clean(exc, 200)})",
+                              file=sys.stderr)
+                        shutil.rmtree(workdir, ignore_errors=True)
+                        carry = None
+                if carry is None:
+                    _, sha = recovery.prepare(workdir, clone, branch, token=self.e.token, source=source)
             self.store.update_attempt(attempt_id, starting_sha=sha)
             if extra_repos:
                 fixture_root = Path(workdir) / ".fleet-repos"
@@ -767,7 +801,7 @@ class TeamRunner:
                     said = getattr(exc, "stderr", None) or ""
                     self.dropped[repo] = self.e._clean(f"{exc} {said}".strip(), 300)
             prompt = (prompt() if callable(prompt) else prompt) + handoff
-            for file_name, text in (() if quota_prior else (files or {}).items()):
+            for file_name, text in (() if quota_prior or self.carried else (files or {}).items()):
                 (Path(workdir) / file_name).write_text(text)
             # Team workers are one turn each: never resumed, so no Claude session is kept.
             worker = self.e.spawn(attempt_id, workdir, name, prompt, provider, resolved, settings,
@@ -1230,7 +1264,10 @@ class TeamRunner:
         notes = latest[-1]["notes"] if latest and latest[-1]["verdict"] == "changes" and p["review_rounds"] else []
         failure = p["last_failure"]
         merged = [m for m in self.store.pieces(job["id"]) if m["state"] == "merged"]
-        n = len(self._attempts(job, "builder", p["id"])) + 1
+        earlier = self._attempts(job, "builder", p["id"])
+        n = len(earlier) + 1
+        carry = earlier[-1] if earlier and earlier[-1]["status"] in CARRY_STATUSES and earlier[-1]["starting_sha"] \
+            and Path(earlier[-1]["workspace"]).is_dir() else None
         attempt_id, problem = self._start(
             job, role="builder", piece_id=p["id"], agent=p["builder"], provider=provider,
             workdir=self.e.workspace_root / f"{job['id']}-{p['id']}-build{n}", clone=clone, source=source,
@@ -1240,7 +1277,9 @@ class TeamRunner:
                 notes=notes, previous_failure=failure, inbox=self.inbox, team_tools=self.team_tools)
                    + ("\n\nRequired verification repositories are available under .fleet-repos/: "
                       + ", ".join(repo_dir(repo) for repo, _ in verify_repos) if verify_repos else "")
-                  + self._spec_hint(job, p["repo"]))
+                  + self._spec_hint(job, p["repo"])
+                  + (team_prompts.CARRIED_WORK if self.carried else ""),
+            carry=carry)
         if attempt_id is None:
             if problem == capacity_gate.LOCAL_SLOT_WAIT:
                 self.store.update_piece(job["id"], p["id"], note=f"waiting: {problem}")
@@ -1282,7 +1321,9 @@ class TeamRunner:
                 self.store.update_piece(job["id"], p["id"], note="frontier usage exhausted; continuing builder locally")
                 return
             if status != "FINISHED":
-                return self._piece_failed(job, p, self._ended(job, attempt, status, "the builder"))
+                detail = self._ended(job, attempt, status, "the builder")
+                self.store.update_attempt(attempt["id"], detail=detail)
+                return self._piece_failed(job, p, detail)
         settings = self._repo_settings(p["repo"])
         verify_repos = self._verify_repos(job, p, settings)
         trusted = Path(attempt["workspace"] + "-controller")

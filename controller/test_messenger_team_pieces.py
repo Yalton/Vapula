@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 from messenger import capacity, engine
 from fleet import launch, opencode_worker
 from messenger.store import now
-from team_fixture import SETTINGS, TeamCase, piece
+from team_fixture import SETTINGS, TeamCase, _prepared, piece
 
 ORIGINAL_WORKER_STATUS = engine.Engine.worker_status
 
@@ -20,6 +20,14 @@ class Planned(TeamCase):
     def plan(self, *new):
         self.tick()
         self.lead_says({"add_pieces": list(new)})
+
+    def next_builder(self, pid, after):
+        for _ in range(4):
+            attempt = self.live("builder", pid)
+            if attempt is not None and attempt["id"] != after["id"]:
+                return attempt
+            self.tick()
+        self.fail(f"no new builder for {pid}")
 
 
 class BuildTests(Planned):
@@ -150,6 +158,60 @@ class BuildTests(Planned):
         self.assertEqual(cloned, [primary])
         self.assertEqual((outside / "sentinel").read_text(), "keep")
         self.launch.assert_not_called()
+
+    def failed_builder(self, pid, error="prompt timed out", status="ERROR"):
+        """End *pid*'s live builder as OpenCode does when a turn fails, with *error* on its terminal event."""
+        attempt = self.live("builder", pid)
+        self.store.add_events(self.job, [{"id": f"end-{attempt['id']}", "type": "execution_complete",
+                                          "timestamp": now(), "success": False, "cancelled": False,
+                                          "error": error}], piece_id=pid, role="builder")
+        self.finish("builder", pid, status=status)
+        return attempt
+
+    def test_a_failed_builder_records_the_runtime_error_as_its_detail(self):
+        self.plan(piece("p1"))
+        first = self.failed_builder("p1")
+        self.tick()
+        why = "the builder ended ERROR: prompt timed out"
+        self.assertEqual(self.store.attempt(first["id"])["detail"], why)
+        self.assertIn("prompt timed out", self.launch.call_args.args[1])  # the retry is told why
+
+    def test_a_builder_retry_starts_from_the_files_the_stopped_attempt_left(self):
+        self.plan(piece("p1"))
+        first = self.failed_builder("p1")
+        imported = []
+
+        def import_candidate(worker_workdir, workdir, clean_url, branch, *, token, starting_sha):
+            imported.append((worker_workdir, clean_url, starting_sha))
+            _prepared(workdir)
+            return MagicMock()
+
+        with patch("fleet.recovery.import_candidate", side_effect=import_candidate):
+            self.tick()
+            retry = self.next_builder("p1", first)
+        self.assertEqual(imported, [(first["workspace"], "https://g/o/r.git", first["starting_sha"])])
+        self.assertEqual(retry["starting_sha"], first["starting_sha"])
+        self.assertIn("An earlier attempt at this piece stopped before it finished", self.launch.call_args.args[1])
+
+    def test_a_builder_retry_starts_clean_when_the_earlier_files_cannot_be_taken(self):
+        self.plan(piece("p1"))
+        first = self.failed_builder("p1")
+        with patch("fleet.recovery.import_candidate", side_effect=RuntimeError("candidate symlink points outside")), \
+                patch("sys.stderr"):
+            self.tick()
+            retry = self.next_builder("p1", first)
+        self.assertEqual(retry["starting_sha"], f"sha-{self.job}-p1-build2")
+        self.assertNotIn("An earlier attempt", self.launch.call_args.args[1])
+
+    def test_a_retry_after_a_finished_build_does_not_carry_its_files(self):
+        self.plan(piece("p1"))
+        first = self.live("builder", "p1")
+        self.store.update_attempt(first["id"], status="FINISHED", finished_at=now())
+        self.store.update_piece(self.job, "p1", state="pending", failures=1)
+        with patch("fleet.recovery.import_candidate") as import_candidate:
+            self.tick()
+            self.next_builder("p1", first)
+        import_candidate.assert_not_called()
 
     def test_a_verified_build_is_committed_and_reviewed_read_only(self):
         self.plan(piece("p1"))
@@ -294,14 +356,6 @@ class TeamMessageTests(Planned):
         self.store.add_events(self.job, [{"id": f"work-{attempt['id']}", "type": "token", "timestamp": now(),
                                           "content": "working on it"}],
                               piece_id=attempt["piece_id"], role=attempt["role"])
-
-    def next_builder(self, pid, after):
-        for _ in range(4):
-            attempt = self.live("builder", pid)
-            if attempt is not None and attempt["id"] != after["id"]:
-                return attempt
-            self.tick()
-        self.fail(f"no new builder for {pid}")
 
     def test_a_builder_that_dies_without_a_turn_hands_its_messages_on_as_unread(self):
         decide = self.waiting_piece()
