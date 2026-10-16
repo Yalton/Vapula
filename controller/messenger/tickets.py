@@ -8,12 +8,15 @@ polls the live ones for events.
 from __future__ import annotations
 
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 
 from fleet import isolation, view_registry
 from messenger import worker_events
 
 REQUIRED = ("container", "endpoint", "key", "conversation", "tier", "repo", "started_at")
+DEAD_GRACE_SECONDS = 10
+_missing_since = {}
 
 
 def sync(store, gitea_token=""):
@@ -41,6 +44,16 @@ def sync(store, gitea_token=""):
                 store.add_events(thread_id, [worker_events.prompt_event(
                     prompt_id, entry["prompt"], entry.get("prompt_at") or entry["started_at"],
                     (entry.get("broker_token"), entry.get("key"), gitea_token))])
+            if entry.get("result"):
+                # A transport error may have raced a controller stop before
+                # its intent was recorded. The verified outcome supersedes it.
+                store.remove_event(thread_id, f"worker-stopped-{entry['container']}")
+                store.add_events(thread_id, [{"id": f"controller-result-{entry['container']}",
+                                              "type": "error" if entry.get("result_failed") else "fleet.say",
+                                              "timestamp": entry.get("result_at"),
+                                              "error" if entry.get("result_failed") else "text":
+                                              entry["result"] if entry.get("result_failed")
+                                              else f"Controller: {entry['result']}"}])
         except Exception as exc:  # noqa: BLE001 - one bad entry must not hide the rest
             print(f"messenger: could not mirror {entry['container']} ({exc})", file=sys.stderr)
             continue
@@ -66,14 +79,29 @@ def settle_if_dead(store, thread_id, worker, error):
         print(f"messenger: could not inspect {worker.container} ({exc})", file=sys.stderr)
         return False
     if state in {"running", "created", "restarting", "paused"}:
+        _missing_since.pop(worker.container, None)
         return False
     if state not in {"", "exited", "dead"}:
         return False
-    view_registry.stopped(worker.container)
+    entry = view_registry.load().get(worker.container)
+    if isinstance(entry, dict) and (entry.get("stopped_at") or entry.get("stop_requested_at")):
+        _missing_since.pop(worker.container, None)
+        return True
+    first = _missing_since.setdefault(worker.container, time.monotonic())
+    if time.monotonic() - first < DEAD_GRACE_SECONDS:
+        return False
+    _missing_since.pop(worker.container, None)
+    if not view_registry.mark_unexpected_stop(worker.container):
+        return True
     store.add_events(thread_id, [{"id": f"worker-stopped-{worker.container}",
                                   "type": "error", "timestamp": view_registry.now(),
                                   "error": "Worker stopped before its final events could be read."}])
     return True
+
+
+def poll_succeeded(thread_id, worker):
+    if thread_id == f"t-{worker.container}":
+        _missing_since.pop(worker.container, None)
 
 
 def prune(days=7):

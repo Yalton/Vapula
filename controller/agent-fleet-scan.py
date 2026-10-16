@@ -43,7 +43,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, beads, broker_client, isolation, launch, maintenance, merge, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
+from fleet import bead_work, beads, broker_client, isolation, launch, maintenance, maintenance_view, merge, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 
 # Configuration comes from the environment when present, so tests and the host
@@ -488,6 +488,7 @@ def tracked_repos(token):
             break
         repos.extend(r["full_name"] for r in batch
                      if (r.get("permissions") or {}).get("push")
+                     and not r.get("empty")
                      and r["full_name"].split("/", 1)[0].lower() != MESSENGER_ORG.lower())
         if len(batch) < 50:
             break
@@ -1244,9 +1245,11 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
                 return False
             kind = metadata.get("maintenance_target_kind")
             if kind == "dependency":
-                passed, detail = maintenance.verify_dependency_candidate(
+                passed, detail = maintenance.verify_dependency_change(
                     workspace, {"id": metadata["maintenance_target_id"],
-                                "component": metadata["maintenance_target_component"]})
+                                "component": metadata["maintenance_target_component"]},
+                    metadata["starting_sha"],
+                    scope_base=f"origin/{settings['integration_branch']}")
             elif kind == "application":
                 passed, detail = maintenance.verify_application_candidate(
                     candidate, isolation.verify,
@@ -1353,7 +1356,13 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
     spawned = 0
     index = beads.index_by_external_ref()
     for repo in repos:
-        for pr in gitea(f"/repos/{repo}/pulls?state=open&limit=50", token) or []:
+        try:
+            pulls = gitea(f"/repos/{repo}/pulls?state=open&limit=50", token) or []
+        except Exception as exc:  # one missing repo must not prevent other repairs
+            print(f"  {repo}: conflict recovery lookup failed ({one_line(exc, token)})",
+                  file=sys.stderr)
+            continue
+        for pr in pulls:
             if spawned >= max_spawn:
                 return spawned
             if (pr.get("user") or {}).get("login") != bot or pr.get("mergeable") is not False:
@@ -1499,6 +1508,12 @@ def settle_merged_work(bead, token, repo, issue_number=None):
                 gitea(f"/repos/{repo}/issues/{issue_number}", token, "PATCH", {"state": "closed"})
         if bead.get("status") != "closed":
             beads.close(bead["id"])
+        if issue_number is not None and (bead.get("metadata") or {}).get("maintenance_issue") == "yes":
+            try:
+                maintenance_view.outcome(repo, issue_number, bead["id"], "merged")
+            except Exception as exc:  # projection failure must not undo the merge
+                print(f"  {repo}#{issue_number}: maintenance view unavailable ({one_line(exc, token)})",
+                      file=sys.stderr)
         return True
     except ScanTimeout:
         raise
@@ -1904,12 +1919,21 @@ def record_view(worker, tier, broker_token, view, prompt="", prompt_at=None, git
     return worker
 
 
-def note_view_stopped(container, usage):
+def note_view_stopped(container, usage, status=""):
     """Mark a worker stopped in the view registry; never fails a stop."""
     try:
-        view_registry.stopped(container, usage)
+        view_registry.stopped(container, usage, **({"status": status} if status else {}))
     except Exception as exc:  # noqa: BLE001 - visibility must not block a stop
         print(f"  fleet view: could not mark {container} stopped ({exc})", file=sys.stderr)
+
+
+def note_view_result(container, message, *, failed=False):
+    """Make a verified controller outcome visible without affecting publication."""
+    try:
+        if container in view_registry.load():
+            view_registry.result(container, message, failed=failed)
+    except Exception as exc:  # noqa: BLE001 - visibility must not undo a published candidate
+        print(f"  fleet view: could not record {container} result ({exc})", file=sys.stderr)
 
 
 # This run's fleet settings (load_fleet_settings). None only before a run has
@@ -2053,14 +2077,18 @@ def stop_worker(name):
     isolation.stop_worker(name)
 
 
-def stop_and_revoke(bead, worker):
+def stop_and_revoke(bead, worker, *, status=""):
     """Stop a worker and end its broker grant, recording what it spent."""
+    try:
+        view_registry.stopping(worker.container)
+    except Exception as exc:  # noqa: BLE001 - visibility must not block a stop
+        print(f"  fleet view: could not mark {worker.container} stopping ({exc})", file=sys.stderr)
     stop_error = None
     try:
         spent = launch.stop_and_revoke(worker.container, stop=stop_worker)
     except launch.StopFailed as exc:
         stop_error, spent = exc, exc.spent  # Record the spend, then fail the stop.
-    note_view_stopped(worker.container, spent)
+    note_view_stopped(worker.container, spent, status)
     if bead is not None and spent and spent.get("requests"):
         beads.set_metadata(bead["id"], broker_usage=spent)
     if stop_error:
@@ -2269,6 +2297,7 @@ def _held_tier(bead, blocked, token):
 
 
 MAINTENANCE_WAIT_LABEL = "maintenance-wait"
+MAINTENANCE_BUSY_ALERT_SECONDS = 6 * 60 * 60
 
 
 def _is_maintenance_bead(bead):
@@ -2277,7 +2306,48 @@ def _is_maintenance_bead(bead):
             or maintenance.is_maintenance_issue(bead.get("description")))
 
 
-def gate_maintenance_concurrency():
+def _is_security_maintenance_bead(bead):
+    return "<!-- maintenance:" in (bead.get("description") or "")
+
+
+def _maintenance_gate_state(rows, exclude_labels=(), eligible_ids=None):
+    """Compute busy repositories and preferred claim turns without changing Beads."""
+    def stuck(bead):
+        return STUCK_LABEL in (bead.get("labels") or []) or \
+            (bead.get("metadata") or {}).get("phase") == PHASE_STUCK
+
+    maintenance_rows = [bead for bead in rows
+                        if (bead.get("metadata") or {}).get("repo") and _is_maintenance_bead(bead)]
+    busy = {bead["metadata"]["repo"] for bead in maintenance_rows
+            if bead.get("status") == "in_progress" and not stuck(bead)}
+    busy |= maintenance_view.suppressed_repos()
+    contenders = {}
+    excluded = set(exclude_labels) - {MAINTENANCE_WAIT_LABEL}
+    for bead in maintenance_rows:
+        if (bead.get("status") != "open" or stuck(bead)
+                or bead.get("assignee") or
+                (eligible_ids is not None and bead["id"] not in eligible_ids) or
+                set(bead.get("labels") or []) & excluded):
+            continue
+        repo = bead["metadata"]["repo"]
+        if repo not in busy:
+            contenders.setdefault(repo, []).append(bead)
+    preferred = {repo: min(candidates, key=lambda bead: (
+        -bool(total_attempts(bead.get("metadata") or {})),
+        -_is_security_maintenance_bead(bead), bead.get("priority", 2),
+        bead.get("created_at") or "", bead["id"]))["id"]
+        for repo, candidates in contenders.items()
+        if any(total_attempts(bead.get("metadata") or {}) for bead in candidates)
+        or any(_is_security_maintenance_bead(bead) for bead in candidates)}
+    return maintenance_rows, busy, preferred
+
+
+def _maintenance_waits(bead, busy, preferred):
+    repo = bead["metadata"]["repo"]
+    return repo in busy or (repo in preferred and bead["id"] != preferred[repo])
+
+
+def gate_maintenance_concurrency(exclude_labels=(), eligible_ids=None):
     """Hold queued maintenance in repositories already running maintenance.
 
     Maintenance is unattended, slow, and shares one local model server, so a
@@ -2285,27 +2355,36 @@ def gate_maintenance_concurrency():
     progress (worker running, verifying, or publishing) every queued one in that
     repository waits. bd excludes by label, not by repository, so the wait is a
     label recomputed every scan: added in busy repositories, removed elsewhere.
-    Which queued bead goes next is left to bd's own claim order; dispatch's
-    post-claim guard admits at most one per repository per scan. Stuck beads
-    need a human and do not block the chain. Ordinary tickets are untouched.
+    A reopened bead with a failed attempt gets the next turn, then advisory
+    assessments precede routine upkeep. Dispatch's post-claim guard admits one per
+    scan. Stuck beads need a human and do not block the chain. Ordinary tickets
+    are untouched.
 
     Returns the set of busy repositories for that guard.
     """
-    def stuck(bead):
-        return STUCK_LABEL in (bead.get("labels") or []) or \
-            (bead.get("metadata") or {}).get("phase") == PHASE_STUCK
-
-    rows = [bead for bead in beads.list_all()
-            if (bead.get("metadata") or {}).get("repo") and _is_maintenance_bead(bead)]
-    busy = {bead["metadata"]["repo"] for bead in rows
-            if bead.get("status") == "in_progress" and not stuck(bead)}
+    rows, busy, preferred = _maintenance_gate_state(beads.list_all(), exclude_labels,
+                                                     eligible_ids)
     for bead in rows:
+        if bead.get("status") == "in_progress" and bead["metadata"]["repo"] in busy:
+            metadata = bead["metadata"]
+            started = bead.get("started_at") or metadata.get("phase_started_at")
+            if started and metadata.get("maintenance_busy_alerted_for") != started:
+                try:
+                    age = (datetime.now(timezone.utc) -
+                           datetime.fromisoformat(started.replace("Z", "+00:00"))).total_seconds()
+                except (ValueError, TypeError):
+                    age = 0
+                if age >= MAINTENANCE_BUSY_ALERT_SECONDS:
+                    view_registry.record_alert(
+                        f"{work_name(metadata)}: maintenance claim has held {metadata['repo']} "
+                        f"for over {MAINTENANCE_BUSY_ALERT_SECONDS // 3600} hours; inspect worker state")
+                    beads.set_metadata(bead["id"], maintenance_busy_alerted_for=started)
         if bead.get("status") != "open":
             continue
         waiting = MAINTENANCE_WAIT_LABEL in (bead.get("labels") or [])
-        if bead["metadata"]["repo"] in busy and not waiting:
+        if _maintenance_waits(bead, busy, preferred) and not waiting:
             beads.add_label(bead["id"], MAINTENANCE_WAIT_LABEL)
-        elif bead["metadata"]["repo"] not in busy and waiting:
+        elif not _maintenance_waits(bead, busy, preferred) and waiting:
             beads.remove_label(bead["id"], MAINTENANCE_WAIT_LABEL)
     return busy
 
@@ -2349,17 +2428,33 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     if dry_run:
         # Read-only: claiming here would leave beads in_progress with no worker
         # behind them, which is the opposite of what a dry run is for.
-        candidates = beads.ready()
+        candidates = beads.ready(limit=0)
+        try:
+            _, busy_maintenance, preferred = _maintenance_gate_state(
+                beads.list_all(), exclude, {bead["id"] for bead in candidates})
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - preview must not promise a launch
+            busy_maintenance, preferred = None, {}
+            print(f"  maintenance concurrency preview failed ({one_line(exc, token)})",
+                  file=sys.stderr)
         admitted = 0
         for bead in candidates:
             metadata = bead.get("metadata") or {}
-            if (any(label in exclude for label in bead.get("labels") or [])
+            maintenance_held = (_is_maintenance_bead(bead) and
+                                (busy_maintenance is None or
+                                 _maintenance_waits(bead, busy_maintenance, preferred)))
+            if (maintenance_held or
+                    any(label != MAINTENANCE_WAIT_LABEL and label in exclude
+                        for label in bead.get("labels") or [])
                     or (blocked and not has_tier_label(bead)
                         and _held_tier(bead, blocked, token))):
                 print(f"  {work_name(metadata)}: held by capacity/policy gate")
             elif admitted < max_spawn:
                 print(f"  {work_name(metadata)}: would spawn")
                 admitted += 1
+                if busy_maintenance is not None and _is_maintenance_bead(bead):
+                    busy_maintenance.add(metadata["repo"])
         return admitted
 
     # Capacity is decided before claiming, never after: an issue whose tier has
@@ -2385,7 +2480,8 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     # Fail closed: with no busy set, the post-claim guard holds every
     # maintenance claim this scan while ordinary tickets dispatch as usual.
     try:
-        busy_maintenance = gate_maintenance_concurrency()
+        eligible_ids = {bead["id"] for bead in beads.ready(limit=0)}
+        busy_maintenance = gate_maintenance_concurrency(exclude, eligible_ids)
     except ScanTimeout:
         raise
     except Exception as exc:  # noqa: BLE001 - reported, maintenance held this scan
@@ -2816,9 +2912,15 @@ def project_issue_health(repos, token):
              or STUCK_LABEL in (bead.get("labels") or [])}
     label_ids = {}
     for repo in repos:
-        label_ids[repo] = {label["name"]: label["id"] for label in
-                           (gitea(f"/repos/{repo}/labels?limit=100", token) or [])}
+        try:
+            label_ids[repo] = {label["name"]: label["id"] for label in
+                               (gitea(f"/repos/{repo}/labels?limit=100", token) or [])}
+        except Exception as exc:  # project reachable repositories independently
+            print(f"  {repo}: health labels unavailable ({one_line(exc, token)})",
+                  file=sys.stderr)
     for (repo, number), bead in by_issue.items():
+        if repo not in label_ids:
+            continue
         try:
             issue = gitea(f"/repos/{repo}/issues/{number}", token)
             if issue.get("state") != "open":
@@ -3746,8 +3848,14 @@ def _finalize_terminal_candidate(bead, token):
         return True
     if verify_deferred(bead, token):
         return True
-    stop_and_revoke(bead, worker)
+    stop_and_revoke(bead, worker, status=status)
     isolation.reclaim_candidate(workspace)
+
+    def repair(reason):
+        queue_retained_repair(bead, token, reason)
+        note_view_result(worker.container, f"Candidate needs repair: {one_line(reason, token)[:800]}",
+                         failed=True)
+
     try:
         # Repo-bead runs file child beads, never dispatched Gitea issues.
         refusal = None if bead_source(metadata) else discovery_refusal(bead)
@@ -3786,23 +3894,32 @@ def _finalize_terminal_candidate(bead, token):
                 maintenance.post_assessment(metadata["repo"], metadata["issue"],
                                             bead["id"], outcome, token, gitea)
                 beads.close(bead["id"])
+                try:
+                    maintenance_view.outcome(metadata["repo"], metadata["issue"], bead["id"],
+                                             outcome["status"], outcome["evidence"])
+                except Exception as exc:  # the Gitea assessment is already durable
+                    print(f"  {work_name(metadata)}: maintenance view unavailable ({one_line(exc, token)})",
+                          file=sys.stderr)
                 print(f"  {work_name(metadata)}: maintenance assessment; issue remains open")
+                note_view_result(worker.container, "Maintenance assessment recorded; issue remains open.")
                 return True
             # An unchanged normal worker has no candidate state to preserve.
             # Return it via a durable retry transition; changed-but-invalid
             # candidates still take the retained-candidate path below.
             if (metadata.get("attempt_kind") == "normal"
                     and metadata.get("phase") == PHASE_RUNNING and Path(workspace).is_dir()):
+                note_view_result(worker.container, "Worker ended without a candidate; work returned to queue.",
+                                 failed=True)
                 return requeue_unchanged_normal_worker(bead, token)
-            queue_retained_repair(bead, token, "no candidate")
+            repair("no candidate")
             return True
         if recovery.publication_rejected(candidate):
-            queue_retained_repair(bead, token, candidate.detail)
+            repair(candidate.detail)
             return True
         if outcome:
             beads.set_metadata(bead["id"], maintenance_outcome_status="",
                                maintenance_outcome_evidence="")
-            queue_retained_repair(bead, token, "maintenance outcome cannot accompany code changes")
+            repair("maintenance outcome cannot accompany code changes")
             return True
         set_phase(bead, PHASE_VERIFYING, candidate_head=candidate.head)
         settings = project_settings(metadata["repo"], token)
@@ -3810,7 +3927,7 @@ def _finalize_terminal_candidate(bead, token):
         verification = recovery.verify(candidate, settings["verify_command"],
                                        timeout_seconds=settings.get("verify_timeout_seconds"))
         if not verification.passed:
-            queue_retained_repair(bead, token, verification.detail)
+            repair(verification.detail)
             # A controller failure must never discard the only candidate by
             # reopening and preparing the same workspace for another worker.
             return True
@@ -3819,20 +3936,36 @@ def _finalize_terminal_candidate(bead, token):
         tampering = tamper.candidate_findings(candidate.workspace)
         if tampering:
             mark_test_tamper_stuck(bead, token, tamper.describe(tampering))
+            note_view_result(worker.container, "Candidate rejected: test tampering detected.", failed=True)
             return True
         maintenance_check = ""
         if metadata.get("maintenance_target_kind") == "dependency":
-            passed, maintenance_check = maintenance.verify_dependency_candidate(
+            passed, maintenance_check = maintenance.verify_dependency_change(
                 candidate.workspace, {"id": metadata["maintenance_target_id"],
-                                      "component": metadata["maintenance_target_component"]})
+                                      "component": metadata["maintenance_target_component"]},
+                metadata["starting_sha"])
             if not passed:
-                queue_retained_repair(bead, token, maintenance_check)
+                if normal and maintenance_check.startswith("already safe: "):
+                    assessment = {"status": "not_applicable", "evidence": maintenance_check}
+                    maintenance.post_assessment(metadata["repo"], metadata["issue"],
+                                                bead["id"], assessment, token, gitea)
+                    beads.close(bead["id"])
+                    try:
+                        maintenance_view.outcome(metadata["repo"], metadata["issue"], bead["id"],
+                                                 assessment["status"], assessment["evidence"])
+                    except Exception as exc:  # Gitea assessment is already durable
+                        print(f"  {work_name(metadata)}: maintenance view unavailable ({one_line(exc, token)})",
+                              file=sys.stderr)
+                    note_view_result(worker.container, "Starting dependency was already safe; "
+                                     "not-applicable assessment recorded for review.")
+                    return True
+                repair(maintenance_check)
                 return True
         elif metadata.get("maintenance_target_kind") == "application":
             passed, maintenance_check = maintenance.verify_application_candidate(
                 candidate, isolation.verify)
             if not passed:
-                queue_retained_repair(bead, token, maintenance_check)
+                repair(maintenance_check)
                 return True
             beads.set_metadata(bead["id"], maintenance_baseline_commit=candidate.head)
         if maintenance_check:
@@ -3850,6 +3983,7 @@ def _finalize_terminal_candidate(bead, token):
         set_phase(bead, PHASE_AWAITING_CI, candidate_commit=commit,
                   publication_state="pr-created" if not ci else "pushed")
         print(f"  {work_name(metadata)}: verified and published {commit[:12]}")
+        note_view_result(worker.container, "Candidate verified and published for CI review.")
         return True
     except Exception as exc:  # noqa: BLE001 - candidate metadata permits safe replay
         detail = str(exc).replace(token, "[redacted]")[-2000:]
@@ -4374,7 +4508,12 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
     spawned = 0
     bead_index = beads.index_by_external_ref()
     for repo in repos:
-        for pr, status in failing_bot_prs(repo, bot, token):
+        try:
+            failing = failing_bot_prs(repo, bot, token)
+        except Exception as exc:  # noqa: BLE001 - one repo must not abort every repo's CI repairs
+            print(f"  {repo}: CI remediation lookup failed ({one_line(exc, token)})", file=sys.stderr)
+            continue
+        for pr, status in failing:
             pr_number = pr["number"]
             issue_number = pull_issue_number(pr)
             ref = bead_pull_ref(repo, pr) or (sync.external_ref(repo, issue_number) if issue_number else None)
@@ -4478,6 +4617,77 @@ def scan_lock():
         yield
 
 
+def run_maintenance_discovery(repos, token, dry_run):
+    """Scan tracked repos independently and update Messenger maintenance state."""
+    maintenance_failed = False
+    try:
+        known_maintained = maintenance_view.list_repos()
+    except Exception:
+        known_maintained = {}
+    for repo in repos:
+        try:
+            view_row = known_maintained.get(repo) or {}
+            if view_row.get("suppressed") is True:
+                raw = fetch_file_for_preflight(repo, project.CONFIG_PATH, token)
+                if project.maintenance_policy(raw) is None:
+                    if not dry_run:
+                        maintenance_view.not_enrolled(repo)
+                elif view_row.get("status") in {"pending", "unenrolled", "setup-closed"}:
+                    pass  # verify branch protection and pinned policy before resuming work
+                else:
+                    number = view_row.get("unenroll_pr_number")
+                    pull = gitea(f"/repos/{repo}/pulls/{number}", token) if number else {}
+                    if pull.get("state") == "closed" and not (pull.get("merged") or pull.get("merged_at")):
+                        if not dry_run:
+                            maintenance_view.resume_after_closed_unenroll(repo)
+                    else:
+                        print(f"  {repo}: maintenance suppressed pending owner unenrollment")
+                        continue
+            result = maintenance.scan_repo(
+                repo, token, gitea, fetch_file_for_preflight,
+                STATE_DIR / "maintenance", dry_run=dry_run)
+            if not dry_run and result["status"] in {"scanned", "current"}:
+                try:
+                    if view_row.get("suppressed") is True and view_row.get("status") in {
+                            "pending", "unenrolled", "setup-closed"}:
+                        maintenance_view.activated(repo)
+                    maintenance_view.scan(repo, result)
+                except Exception as exc:  # UI projection does not change scan success
+                    detail = one_line(exc, token)
+                    print(f"  {repo}: maintenance view unavailable ({detail})", file=sys.stderr)
+                    try:
+                        view_registry.record_alert(f"{repo}: maintenance view unavailable ({detail})")
+                    except Exception:
+                        pass
+            if not dry_run and result["status"] == "not-enrolled" and repo in known_maintained:
+                row = known_maintained[repo]
+                setup_closed = False
+                if row.get("status") == "pending" and row.get("pr_number"):
+                    pull = gitea(f"/repos/{repo}/pulls/{row['pr_number']}", token) or {}
+                    setup_closed = pull.get("state") == "closed" and not (pull.get("merged") or pull.get("merged_at"))
+                maintenance_view.not_enrolled(repo, setup_closed=setup_closed)
+            if result["status"] == "scanned":
+                print(f"  {repo}: maintenance inventory {len(result['inventory']['modules'])} "
+                      f"module(s), {result['created']} candidate(s), "
+                      f"{result['deferred']} deferred")
+        except Exception as exc:  # one repository must not halt the others
+            maintenance_failed = True
+            detail = one_line(exc, token)
+            print(f"  {repo}: maintenance scan incomplete ({detail})", file=sys.stderr)
+            if not dry_run:
+                try:
+                    view_registry.record_alert(f"{repo}: maintenance scan incomplete ({detail})")
+                except Exception:
+                    pass
+                try:
+                    if repo in maintenance_view.list_repos():
+                        maintenance_view.scan(repo, {}, error=detail)
+                except Exception:
+                    pass
+
+    return maintenance_failed
+
+
 def _main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true",
@@ -4514,25 +4724,7 @@ def _main():
     print(f"bot {bot} tracks {len(repos)} repo(s): {', '.join(repos)}")
 
     phase("maintenance-discovery")
-    maintenance_failed = False
-    for repo in repos:
-        try:
-            result = maintenance.scan_repo(
-                repo, token, gitea, fetch_file_for_preflight,
-                STATE_DIR / "maintenance", dry_run=args.dry_run)
-            if result["status"] == "scanned":
-                print(f"  {repo}: maintenance inventory {len(result['inventory']['modules'])} "
-                      f"module(s), {result['created']} candidate(s), "
-                      f"{result['deferred']} deferred")
-        except Exception as exc:  # one repository must not halt the others
-            maintenance_failed = True
-            detail = one_line(exc, token)
-            print(f"  {repo}: maintenance scan incomplete ({detail})", file=sys.stderr)
-            if not args.dry_run:
-                try:
-                    view_registry.record_alert(f"{repo}: maintenance scan incomplete ({detail})")
-                except Exception:
-                    pass
+    maintenance_failed = run_maintenance_discovery(repos, token, args.dry_run)
 
     # Gitea is projected into Beads first, so the queue this scan dispatches from
     # reflects issues and dependencies as they are right now. Reconcile then hands

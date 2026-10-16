@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import sys
 import unittest
+import io
+import json
+import http.client
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from messenger import capacity
@@ -23,6 +28,48 @@ def auto_fallback():
 
 
 class CapacityTests(unittest.TestCase):
+    def test_local_slots_wait_then_admit_and_reserve_only_free_places_per_tick(self):
+        slots = [{"is_processing": True}, {"is_processing": True}]
+        cap = capacity.Capacity(slots=lambda model, endpoint: slots)
+        self.assertEqual(cap.local_wait("ornith-1.5-q4", "http://llmhost:8080/v1"),
+                         capacity.LOCAL_SLOT_WAIT)
+        slots[0]["is_processing"] = False
+        self.assertIsNone(cap.local_wait("ornith-1.5-q4", "http://llmhost:8080/v1"))
+        self.assertEqual(cap.local_wait("ornith-1.5-q4", "http://llmhost:8080/v1"),
+                         capacity.LOCAL_SLOT_WAIT)
+        cap.begin_tick()
+        self.assertIsNone(cap.local_wait("ornith-1.5-q4", "http://llmhost:8080/v1"))
+
+    def test_unreachable_slots_allow_launch_and_warn_once(self):
+        for error in (OSError("offline"), http.client.IncompleteRead(b"partial"),
+                      http.client.BadStatusLine("broken")):
+            with self.subTest(error=type(error).__name__):
+                def unavailable(_model, _endpoint):
+                    raise error
+
+                cap = capacity.Capacity(slots=unavailable)
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    self.assertIsNone(cap.local_wait("m", "http://llmhost:8080/v1"))
+                    self.assertIsNone(cap.local_wait("m", "http://llmhost:8080/v1"))
+                self.assertEqual(stderr.getvalue().count("local model slots unavailable"), 1)
+
+    def test_slot_query_uses_model_and_skips_openai_path(self):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps([{"id": 0, "is_processing": False}]).encode()
+
+        with patch.object(capacity.urllib.request, "urlopen", return_value=Response()) as request:
+            self.assertEqual(capacity.read_slots("ornith-1.5-q4", "http://llmhost:8080/v1"),
+                             [{"id": 0, "is_processing": False}])
+        request.assert_called_once_with("http://llmhost:8080/slots?model=ornith-1.5-q4", timeout=2)
+
     def test_local_needs_no_usage(self):
         cap = capacity.Capacity(status=lambda: (_ for _ in ()).throw(AssertionError("no call")))
         self.assertEqual(cap.decide(contact("local")), ("local", ""))

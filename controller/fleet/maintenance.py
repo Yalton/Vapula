@@ -6,7 +6,7 @@ the Gitea token; public advisory requests carry no repository credentials.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import base64
 import binascii
 import hashlib
@@ -21,13 +21,14 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from . import project
+from . import project, recovery
 
 OSV = "https://api.osv.dev/v1"
 GITHUB = "https://api.github.com"
 GO_IMAGE = ("golang:1.26.8-bookworm@sha256:"
             "dc9ad6c05acc7a88e5b71bde60a5fe3bd4b9f0db209011711b464107438a8107")
 MAX_NEW_ISSUES = 5
+GOVULNCHECK = "golang.org/x/vuln/cmd/govulncheck@v1.9.0"
 OUTCOME_FILE = ".fleet-maintenance-outcome.json"
 REGRESSION_FILE = ".fleet-maintenance-regression.json"
 _MODULE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~+/-]*$")
@@ -129,6 +130,71 @@ def go_inventory(go_mod, go_sum=None):
             "modules": modules, "gaps": gaps + ["actual deployed build toolchain is outside source inventory"]}
 
 
+def _govulncheck_source(workspace):
+    """Analyze pinned source in a credential-free container, with no host writes."""
+    docker = os.environ.get("FLEET_DOCKER", "docker")
+    name = "fleet-govulncheck-" + uuid.uuid4().hex[:12]
+    command = [
+        docker, "run", "--rm", "--name", name, "--network", "bridge",
+        "--user", f"10001:{os.getgid()}", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges", "--pids-limit", "128",
+        "--memory", "2g", "--cpus", "2",
+        "--mount", f"type=bind,src={workspace},dst=/workspace,readonly",
+        "--workdir", "/workspace", "--env", "HOME=/tmp", "--env", "GOWORK=off",
+        "--env", "GOTOOLCHAIN=local", "--env", "GOFLAGS=-mod=readonly",
+        "--env", "GOPROXY=https://proxy.golang.org",
+        "--env", "GOSUMDB=sum.golang.org", "--env", "GOCACHE=/tmp/go-cache",
+        "--env", "GOMODCACHE=/tmp/go-modules", GO_IMAGE,
+        "go", "run", GOVULNCHECK, "-json", "./...",
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+    finally:
+        subprocess.run([docker, "rm", "-f", name], capture_output=True, text=True,
+                       timeout=15, check=False)
+    if result.returncode:
+        raise ValueError(f"govulncheck could not analyze pinned source: {result.stderr[-300:]}")
+    return result.stdout
+
+
+def _reachability_from_json(output):
+    """Rank govulncheck's symbol traces above package and module findings."""
+    rows = _json_stream(output)
+    config = next((row["config"] for row in rows if isinstance(row, dict)
+                   and isinstance(row.get("config"), dict)), {})
+    if config.get("scan_mode") != "source" or config.get("scan_level") != "symbol":
+        raise ValueError("govulncheck did not report source symbol analysis")
+    levels = {}
+    for row in rows:
+        finding = row.get("finding") if isinstance(row, dict) else None
+        if not isinstance(finding, dict):
+            continue
+        trace = finding.get("trace") or []
+        frame = trace[0] if trace and isinstance(trace[0], dict) else {}
+        key = (finding.get("osv"), frame.get("module"))
+        if not all(isinstance(value, str) and value for value in key):
+            continue
+        level = 2 if frame.get("function") else 1 if frame.get("package") else 0
+        levels[key] = max(levels.get(key, 0), level)
+    return levels
+
+
+def scan_reachability(clone_url, commit, token):
+    """Pin a controller-owned checkout before inspecting calls, never a moving ref."""
+    configured = urllib.parse.urlsplit(os.environ.get("GITEA_URL", "https://gitea.example"))
+    parsed = urllib.parse.urlsplit(clone_url) if isinstance(clone_url, str) else None
+    if (parsed is None or parsed.scheme != "https" or parsed.netloc != configured.netloc
+            or parsed.username or parsed.password or parsed.query or parsed.fragment):
+        raise ValueError("maintenance repository has no trusted HTTPS clone URL")
+    with tempfile.TemporaryDirectory(prefix="fleet-govulncheck-source-") as directory:
+        Path(directory).chmod(0o770)
+        workspace, head = recovery.prepare(Path(directory) / "source", clone_url,
+                                           "maintenance-scan", token=token, source=commit)
+        if head.lower() != commit.lower():
+            raise ValueError("maintenance source changed during checkout")
+        return _reachability_from_json(_govulncheck_source(workspace))
+
+
 def _osv_matches(modules, fetch):
     matches = []
     for start in range(0, len(modules), 100):
@@ -183,17 +249,25 @@ def _upstream_advisories(upstream, fetch):
     raise ValueError("GitHub advisory pagination limit reached")
 
 
-def findings(inventory, upstream, fetch=public_json):
+def _rank_findings(found, reachability):
+    # Present called vulnerable symbols first when the per-scan issue cap is
+    # reached. A module-only version match remains a lead, not proof of use.
+    for row in found:
+        row["reachability"] = reachability.get((row["id"], row["component"]), 0)
+    return sorted(found, key=lambda row: (row["reachability"], row["modified"],
+                                          row["id"], row["component"]),
+                  reverse=True)
+
+
+def findings(inventory, upstream, fetch=public_json, reachability=None):
     """Return source-backed leads. Matching is evidence, not affectedness proof."""
     queries = list(inventory["modules"])
     queries.extend({**row, "name": row["original_name"]} for row in inventory["modules"]
                    if row.get("original_name") and row["original_name"] != row["name"])
     found = _osv_matches(queries, fetch)
-    found.extend(_upstream_advisories(upstream, fetch))
-    # A neglected fork can have a large historical backlog. Present recently
-    # revised evidence first when the per-scan issue cap is reached.
-    return sorted(found, key=lambda row: (row["modified"], row["id"], row["component"]),
-                  reverse=True)
+    if upstream:
+        found.extend(_upstream_advisories(upstream, fetch))
+    return _rank_findings(found, reachability or {})
 
 
 def _marker(repo, finding):
@@ -203,6 +277,8 @@ def _marker(repo, finding):
 
 def _context(finding):
     basis = "\0".join(str(finding[key]) for key in ("version", "modified"))
+    if finding.get("reachability"):
+        basis += "\0reachability:" + str(finding["reachability"])
     if finding["kind"] == "application":
         basis += "\0" + finding.get("source_commit", "unknown")
     return "<!-- maintenance-context:" + hashlib.sha256(basis.encode()).hexdigest() + " -->"
@@ -245,6 +321,48 @@ def verify_dependency_candidate(workspace, target, fetch=public_json):
     if any(row["id"] == target["id"] for row in active):
         return False, f"{target['id']} still affects resolved {target['component']}"
     return True, f"OSV no longer matches {target['id']} for resolved {target['component']}"
+
+
+def verify_dependency_change(workspace, target, starting_sha, fetch=public_json, *, scope_base=None):
+    """Accept a focused dependency fix only when the starting graph was affected.
+
+    Git runs only in the controller-owned checkout, never in the worker's tree.
+    A dependency assessment may add focused Go tests, but copied source trees,
+    nested modules, and hidden scratch directories need a repair before a PR.
+    """
+    root = Path(workspace)
+    # A refreshed PR may contain unrelated changes inherited from integration.
+    # The triple-dot diff selects only changes made on the PR side of that base.
+    scope = f"{scope_base}...HEAD" if scope_base else starting_sha
+    changed = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "-z",
+                              scope, "--"], capture_output=True, text=True)
+    if changed.returncode:
+        return False, "cannot compare dependency candidate with its starting commit"
+    base_mod = subprocess.run(["git", "-C", str(root), "show", f"{starting_sha}:go.mod"],
+                              capture_output=True, text=True)
+    if base_mod.returncode:
+        return False, "cannot read starting go.mod for dependency assessment"
+    base_sum = subprocess.run(["git", "-C", str(root), "show", f"{starting_sha}:go.sum"],
+                              capture_output=True, text=True)
+    with tempfile.TemporaryDirectory(prefix="fleet-maintenance-base-") as directory:
+        Path(directory, "go.mod").write_text(base_mod.stdout)
+        if base_sum.returncode == 0:
+            Path(directory, "go.sum").write_text(base_sum.stdout)
+        base_safe, base_detail = verify_dependency_candidate(directory, target, fetch)
+    if base_safe:
+        return False, (f"already safe: starting commit {starting_sha[:12]} resolved "
+                       f"{target['component']} without {target['id']}. {base_detail}")
+    if "has a replacement" in base_detail:
+        return False, "starting dependency has a replacement; assess applicability before publishing"
+    paths = [Path(name) for name in changed.stdout.split("\0") if name]
+    allowed = {Path("go.mod"), Path("go.sum"), Path(REGRESSION_FILE)}
+    unrelated = [str(path) for path in paths if path not in allowed and
+                 (not path.name.endswith("_test.go") or
+                  any(part.startswith(".") for part in path.parts))]
+    if len(paths) > 20 or unrelated:
+        names = ", ".join(unrelated[:5]) or f"{len(paths)} changed files"
+        return False, f"dependency candidate includes unrelated files: {names}"
+    return verify_dependency_candidate(root, target, fetch)
 
 
 def verify_application_candidate(candidate, verifier, baseline_commit=None):
@@ -343,7 +461,8 @@ def _agent_label(gitea, repo, token):
                  {"name": "agent", "color": "2da44e", "description": "Fleet work"})["id"]
 
 
-def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_ISSUES):
+def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_ISSUES,
+                     created_rows=None):
     """Create or refresh durable Gitea intake; closed records are deduped too."""
     if not rows:
         return 0
@@ -356,7 +475,8 @@ def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_I
         body = (f"Maintenance candidate from {row['source']}\n\n"
                 f"Observed component: `{row['component']}` at `{row['version']}`.\n"
                 f"Pinned source commit: `{row.get('source_commit', 'unknown')}`.\n"
-                f"Source updated: {row['modified'] or 'unknown'}.\n\n"
+                f"Source updated: {row['modified'] or 'unknown'}.\n"
+                f"Go source reachability: {('called symbol' if row.get('reachability') == 2 else 'imported package' if row.get('reachability') == 1 else 'module version only')}.\n\n"
                 "Establish applicability to this fork before claiming a fix. "
                 "If affected, provide a focused regression or resolved-dependency "
                 "check and report remaining risk. If not applicable or blocked, "
@@ -376,6 +496,12 @@ def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_I
             issue = gitea(f"/repos/{repo}/issues", token, "POST",
                           {"title": title, "body": body, "labels": [label]})
             existing.insert(0, issue)
+            if created_rows is not None:
+                created_rows.append({"number": issue["number"], "id": row["id"],
+                                     "component": row["component"], "version": row["version"],
+                                     "source": row["source"],
+                                     "reason": ("govulncheck called symbol" if row.get("reachability") == 2
+                                                else "version in advisory affected range")})
         created += 1
     return created
 
@@ -387,9 +513,9 @@ def pending_findings(repo, rows, token, gitea):
         _context(row) in (issue.get("body") or "") for issue in existing))
 
 
-def upkeep_issue(repo, month, token, gitea, *, dry_run=False):
-    """One bounded monthly source-upkeep task, without a second task database."""
-    marker = f"<!-- maintenance-upkeep:{repo}:{month} -->"
+def upkeep_issue(repo, period, token, gitea, *, dry_run=False, frequency="monthly"):
+    """One bounded source-upkeep task per configured period."""
+    marker = f"<!-- maintenance-upkeep:{repo}:{period} -->"
     existing = _issues(gitea, repo, token, "open") + _issues(gitea, repo, token, "closed")
     if any(marker in (row.get("body") or "") for row in existing):
         return False
@@ -397,7 +523,7 @@ def upkeep_issue(repo, month, token, gitea, *, dry_run=False):
         return True
     label = _agent_label(gitea, repo, token)
     gitea(f"/repos/{repo}/issues", token, "POST", {
-        "title": f"Monthly Go source upkeep ({month})",
+        "title": f"{frequency.capitalize()} Go source upkeep ({period})",
         "body": ("Choose one outdated Go toolchain or dependency component. "
                  "Research a compatible update, make a bounded change, verify "
                  "the project and report any Docker API behavior exercised. "
@@ -481,36 +607,57 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
     due = (previous.get("source_commit") != commit or previous.get("policy") != policy)
     if last:
         try:
-            due = due or (now - datetime.fromisoformat(last)).total_seconds() >= 86400
+            interval = 86400 if policy["security_scan"] == "daily" else 7 * 86400
+            due = due or (now - datetime.fromisoformat(last)).total_seconds() >= interval
         except (ValueError, TypeError):
             due = True
     else:
         due = True
-    month = now.strftime("%Y-%m")
-    upkeep_due = previous.get("last_upkeep_month") != month
+    interval = timedelta(days=1 if policy["security_scan"] == "daily" else 7)
+    try:
+        next_due = (datetime.fromisoformat(last) + interval).isoformat() if last else ""
+    except (TypeError, ValueError):
+        next_due = ""
+    period = (now.strftime("%Y-%m") if policy["upkeep_scan"] == "monthly"
+              else f"{now.isocalendar().year}-W{now.isocalendar().week:02d}")
+    last_upkeep = previous.get("last_upkeep_period", previous.get("last_upkeep_month"))
+    upkeep_due = last_upkeep != period
     if not due and not upkeep_due:
-        return {"status": "current", "inventory": previous.get("inventory")}
+        return {"status": "current", "inventory": previous.get("inventory"),
+                "last_scan": previous.get("last_security_scan", ""),
+                "next_scan": next_due,
+                "deferred": previous.get("deferred", 0)}
     result = {"status": "scanned", "inventory": previous.get("inventory"),
-              "created": 0, "upkeep_created": False, "deferred": previous.get("deferred", 0)}
+              "created": 0, "upkeep_created": False, "deferred": previous.get("deferred", 0),
+              "last_scan": last, "next_scan": next_due}
     if due:
         inventory = go_inventory(fetch_file(repo, "go.mod", token, ref=commit),
                                  fetch_file(repo, "go.sum", token, ref=commit))
         inventory["source_commit"] = commit
         result["inventory"] = inventory
         matches = findings(inventory, policy["upstream"], fetch_public)
+        if matches:
+            matches = _rank_findings(
+                matches, scan_reachability(repo_info.get("clone_url"), commit, token))
         for row in matches:
             row["source_commit"] = commit
-        result["created"] = publish_findings(repo, matches, token, gitea, dry_run=dry_run)
+        result["new_issues"] = []
+        result["created"] = publish_findings(repo, matches, token, gitea, dry_run=dry_run,
+                                              limit=policy["max_new_issues"],
+                                              created_rows=result["new_issues"])
         result["deferred"] = pending_findings(repo, matches, token, gitea) if not dry_run else max(
             0, len(matches) - result["created"])
         previous["last_security_scan"] = now.isoformat()
+        result["last_scan"] = now.isoformat()
+        result["next_scan"] = (now + interval).isoformat()
         previous["inventory"] = inventory
         previous["source_commit"] = commit
         previous["policy"] = policy
         previous["deferred"] = result["deferred"]
     if upkeep_due:
-        result["upkeep_created"] = upkeep_issue(repo, month, token, gitea, dry_run=dry_run)
-        previous["last_upkeep_month"] = month
+        result["upkeep_created"] = upkeep_issue(repo, period, token, gitea, dry_run=dry_run,
+                                                 frequency=policy["upkeep_scan"])
+        previous["last_upkeep_period"] = period
     if not dry_run:
         state_dir.mkdir(parents=True, exist_ok=True)
         temporary = state_path.with_suffix(".tmp")

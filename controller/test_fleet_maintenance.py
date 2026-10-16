@@ -28,7 +28,7 @@ class GiteaFixture:
     def __call__(self, path, token, method="GET", payload=None):
         self.calls.append((path, method, payload))
         if path == "/repos/mine/watchtower":
-            return {"default_branch": "main"}
+            return {"default_branch": "main", "clone_url": "https://repo.example.test/mine/watchtower.git"}
         if path == "/repos/mine/watchtower/branches/main":
             return {"commit": {"id": self.commit}, "protected": self.protected}
         if "/labels" in path:
@@ -50,6 +50,18 @@ class GiteaFixture:
 
 
 class PolicyTests(unittest.TestCase):
+    def test_owner_frequencies_issue_cap_and_optional_upstream_are_validated(self):
+        block = {"enabled": True, "ecosystems": ["go"], "security_scan": "weekly",
+                 "upkeep_scan": "weekly", "max_new_issues": 3}
+        policy = project.maintenance_policy(json.dumps({"maintenance": block}))
+        self.assertEqual((policy["upstream"], policy["security_scan"],
+                          policy["upkeep_scan"], policy["max_new_issues"]),
+                         (None, "weekly", "weekly", 3))
+        for key, invalid in (("security_scan", "hourly"), ("upkeep_scan", "daily"),
+                             ("max_new_issues", 0), ("max_new_issues", True)):
+            with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
+                project.maintenance_policy(json.dumps({"maintenance": {**block, key: invalid}}))
+
     def test_opt_in_is_strict_and_absence_does_nothing(self):
         self.assertIsNone(project.maintenance_policy(None))
         self.assertIsNone(project.maintenance_policy("{}"))
@@ -139,6 +151,55 @@ class PolicyTests(unittest.TestCase):
                                      "replacement": True, "version": "v1"}]
             self.assertFalse(maintenance.verify_dependency_candidate(
                 directory, target, patched)[0])
+
+    def test_dependency_candidate_rejects_already_safe_base_and_scratch_files(self):
+        target = {"id": "GO-2099-0001", "component": "example.test/lib"}
+
+        def inventory(go_mod, _go_sum=None):
+            version = "v0.2.0" if "v0.2.0" in go_mod else "v0.1.0"
+            return {"modules": [{"name": "example.test/lib", "version": version}]}
+
+        def osv(_url, payload=None):
+            return {"results": [{"vulns": ([{"id": target["id"]}]
+                    if query["version"] == "v0.1.0" else [])}
+                    for query in payload["queries"]]}
+
+        def candidate(base_version, candidate_version, extra, *, refresh=False):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                subprocess.run(["git", "init", "-q", str(root)], check=True)
+                subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.test"], check=True)
+                subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+                (root / "go.mod").write_text(f"module example.test/pilot\nrequire example.test/lib {base_version}\n")
+                (root / "go.sum").write_text("starting checksum\n")
+                subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(root), "commit", "-qm", "base"], check=True)
+                base = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+                if refresh:
+                    subprocess.run(["git", "-C", str(root), "switch", "-qc", "integration"], check=True)
+                    (root / "server.go").write_text("package pilot\n")
+                    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+                    subprocess.run(["git", "-C", str(root), "commit", "-qm", "upstream source"], check=True)
+                    subprocess.run(["git", "-C", str(root), "switch", "-qc", "candidate", base], check=True)
+                (root / "go.mod").write_text(f"module example.test/pilot\nrequire example.test/lib {candidate_version}\n")
+                (root / "go.sum").write_text("starting checksum\nextra checksum\n")
+                for name in extra:
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("package pilot\n")
+                subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+                if refresh:
+                    subprocess.run(["git", "-C", str(root), "commit", "-qm", "candidate fix"], check=True)
+                    subprocess.run(["git", "-C", str(root), "merge", "--no-edit", "-q", "integration"], check=True)
+                with patch.object(maintenance, "go_inventory", side_effect=inventory):
+                    return maintenance.verify_dependency_change(
+                        root, target, base, osv, **({"scope_base": "integration"} if refresh else {}))
+
+        self.assertIn("already safe", candidate("v0.2.0", "v0.2.0", [])[1])
+        self.assertTrue(candidate("v0.1.0", "v0.2.0", ["internal/lib_test.go"])[0])
+        self.assertIn("unrelated", candidate("v0.1.0", "v0.2.0", ["pbtest_full/main.go"])[1])
+        self.assertIn("unrelated", candidate("v0.1.0", "v0.2.0", [".oldcheck/debug_test.go"])[1])
+        self.assertTrue(candidate("v0.1.0", "v0.2.0", ["internal/lib_test.go"], refresh=True)[0])
 
     def test_application_regression_fails_on_old_source_and_passes_on_candidate(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -230,6 +291,11 @@ class IntakeTests(unittest.TestCase):
                  "modules": [{"name": "example.test/lib", "version": "v1.2.3",
                               "indirect": False}]}
 
+    def setUp(self):
+        self.reachability_patch = patch.object(maintenance, "scan_reachability", return_value={})
+        self.reachability_patch.start()
+        self.addCleanup(self.reachability_patch.stop)
+
     def files(self, repo, path, token, ref=None):
         return {".fleet.json": self.POLICY, "go.mod": "module example.test/pilot\ngo 1.20\n",
                 "go.sum": ""}[path]
@@ -242,6 +308,44 @@ class IntakeTests(unittest.TestCase):
         if "/security-advisories?" in url:
             return []
         raise AssertionError(url)
+
+    def test_symbol_trace_ranks_older_reachable_advisory_ahead_of_newer_module_match(self):
+        stream = "\n".join(json.dumps(row) for row in [
+            {"config": {"scan_mode": "source", "scan_level": "symbol"}},
+            {"finding": {"osv": "GO-OLD", "trace": [{"module": "example.test/lib"}]}},
+            {"finding": {"osv": "GO-OLD", "trace": [
+                {"module": "example.test/lib", "package": "example.test/lib/pkg",
+                 "function": "Called"}]}},
+        ])
+        reachability = maintenance._reachability_from_json(stream)
+        self.assertEqual(reachability, {("GO-OLD", "example.test/lib"): 2})
+        def public(url, payload=None):
+            if url.endswith("/querybatch"):
+                return {"results": [{"vulns": [
+                    {"id": "GO-NEW", "modified": "2026-10-14T00:00:00Z"},
+                    {"id": "GO-OLD", "modified": "2025-01-01T00:00:00Z"}]}]}
+            return []
+        rows = maintenance.findings(self.INVENTORY, None, public, reachability)
+        self.assertEqual([row["id"] for row in rows], ["GO-OLD", "GO-NEW"])
+        self.assertEqual([row["reachability"] for row in rows], [2, 0])
+
+    def test_reachability_requires_pinned_checkout_and_symbol_scan(self):
+        self.reachability_patch.stop()
+        with patch.dict(os.environ, {"GITEA_URL": "https://repo.example.test"}), \
+                patch.object(maintenance.recovery, "prepare", return_value=(Path("/tmp/source"), "b" * 40)), \
+                patch.object(maintenance, "_govulncheck_source") as scan:
+            with self.assertRaisesRegex(ValueError, "source changed"):
+                maintenance.scan_reachability("https://repo.example.test/o/r.git", "a" * 40,
+                                              "secret")
+        scan.assert_not_called()
+        with patch.object(maintenance.recovery, "prepare") as checkout:
+            with self.assertRaisesRegex(ValueError, "trusted HTTPS"):
+                maintenance.scan_reachability("https://other.example.test/o/r.git", "a" * 40,
+                                              "secret")
+        checkout.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "source symbol analysis"):
+            maintenance._reachability_from_json(json.dumps({
+                "config": {"scan_mode": "source", "scan_level": "module"}}))
 
     def test_scan_creates_issue_then_replay_and_restart_do_not_duplicate(self):
         api = GiteaFixture()
@@ -264,6 +368,38 @@ class IntakeTests(unittest.TestCase):
         self.assertIn("Pinned source commit: `" + "a" * 40 + "`", security["body"])
         self.assertEqual(maintenance.target_from_issue(security["body"])["component"],
                          "example.test/lib")
+
+    def test_weekly_scan_without_upstream_waits_a_week_and_caps_new_issues(self):
+        api = GiteaFixture()
+        policy = json.dumps({"maintenance": {"enabled": True, "ecosystems": ["go"],
+                                               "security_scan": "weekly", "upkeep_scan": "weekly",
+                                               "max_new_issues": 1}})
+        def files(repo, path, token, ref=None):
+            return policy if path == ".fleet.json" else self.files(repo, path, token, ref)
+        calls = []
+        def public(url, payload=None):
+            calls.append(url)
+            if url.endswith("/querybatch"):
+                return {"results": [{"vulns": [{"id": "GO-1", "modified": "2099-01-01T00:00:00Z"},
+                                               {"id": "GO-2", "modified": "2099-01-02T00:00:00Z"}]}]}
+            raise AssertionError("upstream advisory request was not configured")
+        now = datetime(2026, 10, 14, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(maintenance, "go_inventory", return_value=self.INVENTORY):
+            first = maintenance.scan_repo("mine/watchtower", "secret", api, files,
+                                          directory, now, fetch_public=public)
+            self.assertEqual((first["created"], first["deferred"]), (1, 1))
+            self.assertEqual(first["next_scan"], (now + timedelta(days=7)).isoformat())
+            self.assertEqual(len(first["new_issues"]), 1)
+            current = maintenance.scan_repo("mine/watchtower", "secret", api, files,
+                                            directory, now + timedelta(days=1), fetch_public=public)
+            self.assertEqual(current["status"], "current")
+            self.assertEqual(current["next_scan"], first["next_scan"])
+            week = maintenance.scan_repo("mine/watchtower", "secret", api, files,
+                                         directory, now + timedelta(days=7), fetch_public=public)
+            self.assertEqual(week["status"], "scanned")
+            self.assertTrue(any(issue["title"].startswith("Weekly Go source upkeep") for issue in api.issues))
+        self.assertTrue(all(url.endswith("/querybatch") for url in calls))
 
     def test_closed_finding_is_reassessed_only_when_context_changes(self):
         api = GiteaFixture()

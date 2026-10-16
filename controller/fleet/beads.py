@@ -299,9 +299,11 @@ def dep_remove(blocked_id, blocker_id):
     run_json(["dep", "remove", blocked_id, blocker_id])
 
 
-def ready(*, labels=None, exclude_labels=None):
+def ready(*, labels=None, exclude_labels=None, limit=None):
     """Ready work, read-only. Used by dry runs, which must not mutate the queue."""
     args = ["ready"]
+    if limit is not None:
+        args += ["--limit", str(limit)]
     for label in labels or []:
         args += ["--label", label]
     for label in exclude_labels or []:

@@ -50,6 +50,35 @@ test("a short prompt is shown whole, with nothing to unfold", async ({ page }) =
   await expect(prompt.getByRole("button")).toHaveCount(0);
 });
 
+test("an open ticket replaces a provisional stop error with the controller result", async ({ page }) => {
+  const id = "t-fleet-worker-prompted";
+  const error = { seq: 1, series: 0, bead_seq: 0, event: {
+    id: "worker-stopped-fleet-worker-prompted", type: "error", timestamp: "2026-10-15T15:26:34Z",
+    error: "Worker stopped before its final events could be read.",
+  } };
+  const result = { seq: 2, series: 0, bead_seq: 0, event: {
+    id: "controller-result-fleet-worker-prompted", type: "fleet.say", timestamp: "2026-10-15T15:28:18Z",
+    text: "Controller: Candidate verified and published for CI review.",
+  } };
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => { release = resolve; });
+  await page.route(`**/api/threads/${id}/events?*`, (route) => {
+    const after = Number(new URL(route.request().url()).searchParams.get("after") ?? 0);
+    return route.fulfill({ json: { items: after ? [] : [error], next: after || 1 } });
+  });
+  await page.route(`**/api/threads/${id}/stream?*`, async (route) => {
+    await ready;
+    await route.fulfill({ status: 200, contentType: "text/event-stream",
+      body: `data: ${JSON.stringify({ type: "event", ...result })}\n\n` });
+  });
+  await signIn(page);
+  await page.getByRole("button", { name: /#9 Add Public Holidays capability/ }).click();
+  await expect(page.getByText("Error: Worker stopped before its final events could be read.")).toBeVisible();
+  release();
+  await expect(page.getByText("Controller: Candidate verified and published for CI review.")).toBeVisible();
+  await expect(page.getByText("Error: Worker stopped before its final events could be read.")).toHaveCount(0);
+});
+
 const NOW = Date.parse("2026-10-12T12:00:00Z");
 const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
 

@@ -8,12 +8,30 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from fleet import recovery
-from messenger import agents, engine, lead, server, team_messages
+from messenger import agents, capacity, engine, lead, server, team_messages
 from messenger.config import ApiClient
 from team_fixture import SETTINGS, TEAM, TeamCase, piece
 
 
 class StartTests(TeamCase):
+    def test_local_lead_waits_for_slot_without_spending_a_run(self):
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["lead"] = "local"
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        busy = [True]
+        self.cap.local_wait.side_effect = lambda model, endpoint: (
+            capacity.LOCAL_SLOT_WAIT if busy[0] else None)
+        self.tick()
+        self.assertIsNone(self.live("lead"))
+        self.assertEqual(self.thread()["lead_runs"], 0)
+        self.assertIn(capacity.LOCAL_SLOT_WAIT, self.thread()["reason"])
+        self.assertEqual(self.store.attempts(self.job), [])
+        busy[0] = False
+        self.tick()
+        self.assertIsNotNone(self.live("lead"))
+        self.assertEqual(self.thread()["lead_runs"], 1)
+
     def test_lead_knows_one_builder_can_fill_parallel_worker_slots(self):
         raw = json.loads((self.root / "fleet.json").read_text())
         raw["team"]["builders"] = ["local"]
@@ -179,6 +197,20 @@ class ActionTests(TeamCase):
         self.tick()  # the rejection checkpoint wakes the lead again
         self.assertIsNotNone(self.live("lead"))
         self.assertTrue(self.woke("not one of this job's repositories"))
+
+    def test_malformed_json_reports_location_and_allows_corrected_batch(self):
+        self.tick()
+        self.finish("lead", files={".fleet-lead.json": '{"actions": []}]}'})
+        self.tick()
+        self.assertEqual(self.store.pieces(self.job), [])
+        self.assertEqual(self.thread()["invalid_batches"], 1)
+        self.tick()
+        self.assertIsNotNone(self.live("lead"))
+        self.assertTrue(self.woke("not valid JSON"))
+        self.assertTrue(self.woke("column"))
+        self.lead_says({"add_pieces": [piece("p1")]})
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
+        self.assertEqual(self.thread()["invalid_batches"], 0)
 
     def test_two_invalid_batches_in_a_row_need_you(self):
         self.tick()

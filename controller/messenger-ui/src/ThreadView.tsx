@@ -374,7 +374,12 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
     return () => clearInterval(t);
   }, [threadId, live]);
 
-  const displayEvents = useMemo(() => events.map((e) => ({ ...e, event: displayEvent(e.event) })), [events]);
+  const displayEvents = useMemo(() => {
+    const outcomes = new Set(events.map((item) => item.event.id).filter((id) => id.startsWith("controller-result-")));
+    return events.filter((item) => !item.event.id.startsWith("worker-stopped-") ||
+      !outcomes.has(`controller-result-${item.event.id.slice("worker-stopped-".length)}`))
+      .map((item) => ({ ...item, event: displayEvent(item.event) }));
+  }, [events]);
   const all = useMemo(() => displayEvents.map((e) => e.event), [displayEvents]);
   const { top: shown, children: subagents } = useMemo(() => nestChildren(latestSnapshots(displayEvents)), [displayEvents]);
   const visible = useMemo(() => {

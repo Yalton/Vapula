@@ -34,7 +34,8 @@ Then write .fleet-lead.json at the workspace root and finish:
   {{"read_repos": ["owner/name"]}}  - check those out read-only under .fleet-repos/ and run you again
   {{"ask_repo": "owner/name", "why": "..."}}  - ask the owner to add a repository pieces may change
   {{"add_pieces": [{{"id": "p1", "repo": "owner/name", "title": "...", "description": "...",
-                     "acceptance": "...", "builder": "agent id", "depends_on": []}}]}}
+                     "acceptance": "...", "builder": "agent id", "depends_on": []}}],
+    "serial_reason": "concrete prerequisite when the first epic plan has only one ready piece"}}
   {{"reassign": {{"p2": "agent id"}}}}  - a pending or stuck piece goes to another builder
   {{"cancel_pieces": ["p3"], "why": "..."}}
   {{"message": {{"to": "p2", "text": "...", "urgent": false}}}}  - message a teammate: a piece's builder (p2),
@@ -54,7 +55,13 @@ Rules:
   implementations it calls. Pieces without dependencies run at the same time. Add depends_on only
   where a piece truly needs another piece's merged code, not just because it was listed earlier.
   When a multi-piece plan is fully serial, explain the concrete prerequisite each dependency supplies
-  in the piece descriptions.
+  in the piece descriptions. For the first plan of an epic, include all known near-term tracks and
+  their dependencies together. Do not submit only a core piece while promising independent pieces
+  after it merges. If only one piece can start and limits.parallel_pieces is greater than one, supply
+  serial_reason on add_pieces: name the merged-code prerequisite blocking other tracks, or explain
+  why the entire request fits one piece. A general preference to build the core first is not enough.
+  Sample inputs and documentation can often use an agreed schema and command contract while core
+  code is built; put their final integration check in a later piece if needed.
 - Pieces may only change the job's repositories. Ask for another repository with ask_repo.
 - Give each piece to the cheapest builder that can do it well; move a stuck piece to a stronger builder or
   split it.
@@ -74,10 +81,16 @@ Rules:
 """
 
 EPIC_RULES = """
-This is a long-running epic job. Read the epics and team_context in .fleet-lead-state.json.
-First plan ordered epics with {"plan_epics": [{"id": "e1", "title": "...", "description": "...",
-"acceptance": "..."}, ...]}. You may add more epics after all existing ones merge if final review finds gaps.
-Only create pieces for the first epic whose state is not merged. Keep each piece small enough for one session.
+This job uses epic review. Read the epics and team_context in .fleet-lead-state.json.
+For one cohesive deliverable, plan one epic with parallel-ready pieces. Use multiple ordered epics only
+when the owner needs separate delivery or review milestones; epics cannot run at the same time. Put
+independent config, probing, storage, and documentation work in the same epic, with agreed interfaces
+and file ownership in their piece descriptions. Make integration pieces depend only on code they use.
+If there are no unfinished epics, plan them with {"plan_epics": [{"id": "e1", "title": "...",
+"description": "...", "acceptance": "..."}, ...]}. Add the first epic's pieces in the same actions batch
+when you can. You may add more epics after all existing ones merge if final review finds gaps.
+If an active epic already exists in the state, do not plan it again: add its pieces. Only create pieces
+for the first epic whose state is not merged. Keep each piece small enough for one session.
 When its pieces are complete, use {"final_review": true} to review that epic against its acceptance.
 After an approving epic review, use {"done": "epic summary"} to advance to the next epic.
 Once all epics have been reviewed, the system runs a whole-job final review. If it finds gaps,

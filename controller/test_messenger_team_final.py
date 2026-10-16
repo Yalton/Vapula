@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from fleet import settings as fleet_settings
+from messenger import capacity
 from team_fixture import TEAM, TeamCase, piece
 
 
@@ -108,6 +109,27 @@ class FinalTests(TeamCase):
         self.store.set_state(other, "merged", "")
         self.tick()
         self.assertEqual(self.thread()["state"], "final-review")
+
+    def test_local_final_review_waits_for_model_slot_and_retries_without_new_lead_run(self):
+        self.merged_one()
+        raw = json.loads((self.root / "fleet.json").read_text())
+        raw["team"]["final_reviewer"] = "local"
+        (self.root / "fleet.json").write_text(json.dumps(raw))
+        self.store.set_team(self.job, raw["team"], ["o/r", "o/kit"])
+        busy = [True]
+        self.cap.local_wait.side_effect = lambda model, endpoint: (
+            capacity.LOCAL_SLOT_WAIT if busy[0] else None)
+        self.lead_says({"final_review": True})
+        self.assertEqual(self.thread()["state"], "epic-final-pending")
+        self.assertIn(capacity.LOCAL_SLOT_WAIT, self.thread()["reason"])
+        self.assertEqual(self.thread()["final_rounds"], 0)
+        self.assertIsNone(self.live("final-review"))
+        lead_runs = self.thread()["lead_runs"]
+        busy[0] = False
+        self.tick()
+        self.assertEqual(self.thread()["state"], "final-review")
+        self.assertEqual(self.thread()["lead_runs"], lead_runs)
+        self.assertIsNotNone(self.live("final-review"))
         self.assertIsNotNone(self.live("final-review"))
 
     def test_pending_final_review_keeps_settling_its_own_workers(self):

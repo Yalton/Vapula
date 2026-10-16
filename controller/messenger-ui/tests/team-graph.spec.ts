@@ -230,6 +230,7 @@ test("the keyboard-focused piece stays lit when the pointer passes over another 
 
 test("hovering or choosing a piece lights its own arrows and dims the rest", async ({ page }) => {
   const graph = await openJob(page, /Ship the launcher/);
+  await page.mouse.move(0, 0);  // opening the job can leave the pointer over a piece
   expect(Object.values(await highlights(graph)).every((h) => h === "none")).toBe(true);
   await piece(graph, "l2").hover();
   expect(await highlights(graph)).toEqual({ "l1->l2": "on", "l2->l3": "on", "l3->@final": "dim", "l4->l5": "dim",

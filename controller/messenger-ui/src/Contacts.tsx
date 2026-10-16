@@ -1,11 +1,12 @@
 import { ReactNode, useEffect, useState } from "react";
-import { Archive, ChevronRight, Settings as SettingsIcon, Users } from "lucide-react";
+import { Archive, ChevronRight, Settings as SettingsIcon, ShieldCheck, Users } from "lucide-react";
 import { Contact } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 
-export function Contacts({ contacts, selected, onSelect, alerts, onSettings, onTeamJobs, teamActive = false }:
+export function Contacts({ contacts, selected, onSelect, alerts, onSettings, onTeamJobs, teamActive = false, onMaintained, maintainedActive = false }:
   { contacts: Contact[]; selected: Contact | null; onSelect: (c: Contact) => void; alerts?: ReactNode;
-    onSettings?: () => void; onTeamJobs?: () => void; teamActive?: boolean }) {
+    onSettings?: () => void; onTeamJobs?: () => void; teamActive?: boolean;
+    onMaintained?: () => void; maintainedActive?: boolean }) {
   const archived = contacts.filter((c) => c.archived);
   const [archiveOpen, setArchiveOpen] = useState(false);
   // A selected archived agent (e.g. from a deep link) must be visible in the list.
@@ -35,6 +36,12 @@ export function Contacts({ contacts, selected, onSelect, alerts, onSettings, onT
         <span className="block truncate text-sm font-semibold text-slate-100">Team jobs</span>
         <span className="block truncate text-xs text-slate-400">A lead and builders together</span>
       </span>
+    </button>}
+    {onMaintained && <button onClick={onMaintained} aria-current={maintainedActive ? "page" : undefined} aria-label="Maintained repos" title="Maintained repos"
+      className={`mb-4 flex w-full items-center gap-3 rounded-2xl px-2.5 py-2.5 text-left transition max-lg:justify-center max-lg:px-1.5 ${maintainedActive ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
+      <span className="flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-2xl bg-violet-400/15 text-violet-200 ring-1 ring-violet-300/20"><ShieldCheck size={20} aria-hidden="true" /></span>
+      <span className="min-w-0 max-lg:hidden"><span className="block truncate text-sm font-semibold text-slate-100">Maintained repos</span>
+        <span className="block truncate text-xs text-slate-400">Scans and enrollment</span></span>
     </button>}
     <div className="px-3 pb-3 text-[11px] font-semibold uppercase tracking-[.16em] text-slate-500 max-lg:hidden">Your agents</div>
     <div className="space-y-1.5">

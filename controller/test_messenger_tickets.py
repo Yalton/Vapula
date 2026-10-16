@@ -25,6 +25,7 @@ class TicketTests(unittest.TestCase):
         self.store = Store(Path(self.dir.name) / "m.db")
 
     def tearDown(self):
+        tickets._missing_since.clear()
         self.dir.cleanup()
 
     def test_sync_creates_threads_and_returns_live_workers(self):
@@ -56,15 +57,93 @@ class TicketTests(unittest.TestCase):
             view_registry._write({ENTRY["container"]: ENTRY})
             live = tickets.sync(self.store)
             with patch.object(worker_events, "fetch_events", side_effect=ConnectionError("refused")), \
-                 patch("fleet.isolation.container_state", return_value="exited") as state:
+                 patch("fleet.isolation.container_state", return_value="exited") as state, \
+                 patch.object(tickets.time, "monotonic", side_effect=[0, 0, 11, 11]):
                 worker_events.poll_once(self.store, live,
                                         on_error=lambda tid, worker, error:
                                         tickets.settle_if_dead(self.store, tid, worker, error))
-            state.assert_called_once_with(ENTRY["container"])
+                self.assertIsNone(view_registry.load()[ENTRY["container"]]["stopped_at"])
+                worker_events.poll_once(self.store, live,
+                                        on_error=lambda tid, worker, error:
+                                        tickets.settle_if_dead(self.store, tid, worker, error))
+            self.assertEqual(state.call_count, 2)
             self.assertIsNotNone(view_registry.load()[ENTRY["container"]]["stopped_at"])
             self.assertEqual(tickets.sync(self.store), [])
             self.assertEqual(self.store.thread("t-fleet-worker-1")["state"], "finished")
             self.assertEqual(len(self.store.events("t-fleet-worker-1")), 1)
+
+    def test_controller_stop_race_shows_verified_result_without_worker_error(self):
+        registry = Path(self.dir.name) / "registry.json"
+        with patch.dict("os.environ", {"FLEET_VIEW_REGISTRY": str(registry)}):
+            from fleet import view_registry
+            view_registry._write({ENTRY["container"]: ENTRY})
+            live = tickets.sync(self.store)
+            with patch.object(worker_events, "fetch_events", side_effect=ConnectionError("refused")), \
+                 patch("fleet.isolation.container_state", return_value=""):
+                worker_events.poll_once(self.store, live,
+                                        on_error=lambda tid, worker, error:
+                                        tickets.settle_if_dead(self.store, tid, worker, error))
+                view_registry.stopping(ENTRY["container"])
+                with patch.object(tickets.time, "monotonic", return_value=100):
+                    worker_events.poll_once(self.store, live,
+                                            on_error=lambda tid, worker, error:
+                                            tickets.settle_if_dead(self.store, tid, worker, error))
+            self.assertEqual(self.store.events("t-fleet-worker-1"), [])
+            view_registry.stopped(ENTRY["container"], status="FINISHED")
+            view_registry.result(ENTRY["container"], "Candidate verified and published for CI review.")
+            self.assertEqual(tickets.sync(self.store), [])
+            self.assertEqual(tickets.sync(self.store), [])
+            events = [item["event"] for item in self.store.events("t-fleet-worker-1")]
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["type"], "fleet.say")
+            self.assertIn("published", events[0]["text"])
+
+    def test_verified_result_replaces_a_racing_transport_error(self):
+        registry = Path(self.dir.name) / "registry.json"
+        with patch.dict("os.environ", {"FLEET_VIEW_REGISTRY": str(registry)}):
+            from fleet import view_registry
+            view_registry._write({ENTRY["container"]: ENTRY})
+            live = tickets.sync(self.store)
+            with patch.object(worker_events, "fetch_events", side_effect=ConnectionError("refused")), \
+                 patch("fleet.isolation.container_state", return_value=""), \
+                 patch.object(tickets.time, "monotonic", side_effect=[0, 0, 11, 11]):
+                for _ in range(2):
+                    worker_events.poll_once(self.store, live,
+                                            on_error=lambda tid, worker, error:
+                                            tickets.settle_if_dead(self.store, tid, worker, error))
+            self.assertEqual(self.store.events("t-fleet-worker-1")[0]["event"]["type"], "error")
+            view_registry.result(ENTRY["container"], "Candidate verified and published.")
+            tickets.sync(self.store)
+            events = [item["event"] for item in self.store.events("t-fleet-worker-1")]
+            self.assertEqual([event["type"] for event in events], ["fleet.say"])
+
+    def test_controller_failed_worker_shows_failure(self):
+        registry = Path(self.dir.name) / "registry.json"
+        with patch.dict("os.environ", {"FLEET_VIEW_REGISTRY": str(registry)}):
+            from fleet import view_registry
+            view_registry._write({ENTRY["container"]: ENTRY})
+            view_registry.stopped(ENTRY["container"], status="ERROR")
+            view_registry.result(ENTRY["container"], "Worker ended without a candidate.", failed=True)
+            self.assertEqual(tickets.sync(self.store), [])
+            events = [item["event"] for item in self.store.events("t-fleet-worker-1")]
+            self.assertEqual(events[0]["type"], "error")
+            self.assertIn("without a candidate", events[0]["error"])
+
+    def test_successful_poll_clears_an_earlier_missing_worker_observation(self):
+        registry = Path(self.dir.name) / "registry.json"
+        with patch.dict("os.environ", {"FLEET_VIEW_REGISTRY": str(registry)}):
+            from fleet import view_registry
+            view_registry._write({ENTRY["container"]: ENTRY})
+            live = tickets.sync(self.store)
+            with patch.object(worker_events, "fetch_events", side_effect=ConnectionError("refused")), \
+                 patch("fleet.isolation.container_state", return_value=""), \
+                 patch.object(tickets.time, "monotonic", return_value=0):
+                worker_events.poll_once(self.store, live, on_error=lambda tid, worker, error:
+                                        tickets.settle_if_dead(self.store, tid, worker, error))
+            self.assertIn(ENTRY["container"], tickets._missing_since)
+            with patch.object(worker_events, "fetch_events", return_value=[]):
+                worker_events.poll_once(self.store, live, on_success=tickets.poll_succeeded)
+            self.assertNotIn(ENTRY["container"], tickets._missing_since)
 
     def test_failed_poll_does_not_settle_a_running_worker_or_unknown_docker_state(self):
         registry = Path(self.dir.name) / "registry.json"

@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from fleet import launch as launch_mod
 from fleet.isolation import Worker
 from fleet.settings import ResolvedEngine
-from messenger import engine
+from messenger import capacity, engine
 from messenger.config import Config, Contact
 from messenger.opencode_runtime import RuntimeWorker
 from messenger.store import Store, now
@@ -73,6 +73,21 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual((attempt["container"], attempt["conversation"], attempt["starting_sha"]),
                          ("fleet-direct-0123456789abcdef", "conv", "sha0"))
         self.assertEqual((attempt["agent"], attempt["model"]), ("local", "ornith-1.5-q4"))
+
+    def test_local_thread_waits_without_an_attempt_then_launches_when_a_slot_frees(self):
+        slots = [{"is_processing": True}]
+        self.eng.cfg = SETTINGS_CFG
+        self.eng.capacity = capacity.Capacity(slots=lambda model, endpoint: slots)
+        tid = self.store.create_direct("local", "o/r", "add a flag")
+        self.eng.step(self.store.thread(tid))
+        thread = self.store.thread(tid)
+        self.assertEqual((thread["state"], thread["reason"], thread["held"]),
+                         ("queued", capacity.LOCAL_SLOT_WAIT, 1))
+        self.assertIsNone(self.store.current_attempt(tid))
+        slots[0]["is_processing"] = False
+        _, start = self.launch(tid)
+        start.assert_called_once()
+        self.assertEqual(self.store.thread(tid)["state"], "running")
 
     def test_live_settings_without_an_active_agent_refuse_direct_launch(self):
         class Settings:

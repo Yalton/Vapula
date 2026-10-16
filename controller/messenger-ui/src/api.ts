@@ -70,6 +70,16 @@ export type OwnerMessage = { text: string; created_at: string; delivered: boolea
 export type CachedEvent = { seq: number; series: number; bead_seq: number; piece_id: string; role: EventRole; origin?: "owner" | "controller"; event: { id: string; kind?: string; [k: string]: unknown } };
 /** time is when the alert was last seen; a repeat raises count and keeps first. */
 export type Alert = { text: string; time: string; first: string; count: number; repo: string | null; issue: number | null; thread: string | null; contact: string | null };
+export type MaintenanceEvent = { at: string; kind: "setup" | "scan" | "error" | "outcome" | "status"; text: string;
+  url?: string; modules?: number; created?: number; deferred?: number; upkeep_created?: boolean;
+  issue?: number; status?: string; evidence?: string;
+  new_issues?: { number: number; id: string; component: string; version: string; source: string; reason: string }[] };
+export type MaintainedRepo = { status: "pending" | "maintained" | "scan-failed" | "setup-closed" | "unenroll-pending" | "unenrolled"; pr_number?: number;
+  pr_url?: string; unenroll_pr_number?: number; unenroll_pr_url?: string; modules?: number; deferred?: number; last_scan?: string; next_scan?: string; events: MaintenanceEvent[] };
+export type MaintenancePreview = { repo: string; default_branch: string; ecosystem: "go";
+  upstream: string; enrolled: boolean };
+export type MaintenanceIssue = { number: number; title: string; url: string;
+  state: "open" | "pending-default" | "not-applicable" | "unresolved"; summary: string };
 export type MessageResult = { ok: true; result: "delivered" | "queued" };
 /** One entry per recipient of an owner's message to an agent (team_messages.send): "inbox" while a
  * worker holds the address, "next-run" for its next worker's prompt, "held" for a stuck piece. */
@@ -132,6 +142,17 @@ export const api = {
   login: (password: string) => call<{ ok: true }>("/login", { method: "POST", body: JSON.stringify({ password }) }),
   contacts: () => call<Contact[]>("/api/contacts"),
   alerts: () => call<Alert[]>("/api/alerts"),
+  maintenanceRepos: () => call<{ repos: Record<string, MaintainedRepo>; gitea_url: string }>("/api/maintenance/repos"),
+  maintenancePreview: (repo: string) => call<MaintenancePreview>(
+    `/api/maintenance/repos/preview?repo=${encodeURIComponent(repo)}`),
+  maintenanceIssues: (repo: string) => call<{ issues: MaintenanceIssue[] }>(
+    `/api/maintenance/repos/${repo.split("/").map(encodeURIComponent).join("/")}/issues`),
+  enrollMaintenance: (repo: string, settings: { upstream?: string; security_scan: "daily" | "weekly";
+    upkeep_scan: "weekly" | "monthly"; max_new_issues: number }) =>
+    call<{ repo: string; pr_number: number; pr_url: string }>("/api/maintenance/repos",
+      { method: "POST", body: JSON.stringify({ repo, settings }) }),
+  unenrollMaintenance: (repo: string) => call<{ repo: string; pr_number: number; pr_url: string }>(
+    `/api/maintenance/repos/${repo.split("/").map(encodeURIComponent).join("/")}`, { method: "DELETE" }),
   // The first-seen time, unlike the last-seen one, does not move when the alert repeats.
   dismissAlert: (alert: Pick<Alert, "text" | "first">) =>
     call<{ ok: true }>("/api/alerts/dismiss", { method: "POST", body: JSON.stringify({ text: alert.text, time: alert.first }) }),

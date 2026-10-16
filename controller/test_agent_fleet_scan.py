@@ -2331,6 +2331,28 @@ class EnrolledReposTests(unittest.TestCase):
 
 
 class TrackedReposTests(unittest.TestCase):
+    def test_empty_repo_is_not_tracked_even_with_bot_write_access(self):
+        listing = [
+            {"full_name": "owner/empty", "empty": True, "permissions": {"push": True}},
+            {"full_name": "owner/ready", "empty": False, "permissions": {"push": True}},
+        ]
+        with patch.object(scan, "gitea", return_value=listing):
+            self.assertEqual(scan.tracked_repos("t"), ["owner/ready"])
+
+    def test_ci_lookup_failure_does_not_skip_the_next_repository(self):
+        def failing(repo, _bot, _token):
+            if repo == "owner/broken":
+                raise RuntimeError("Gitea 404: empty repo")
+            return []
+
+        with patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan, "failing_bot_prs", side_effect=failing) as lookups, \
+                patch("builtins.print"):
+            self.assertEqual(scan.remediate_ci_failures(
+                ["owner/broken", "owner/ready"], "bot", "token", False, 1, {}), 0)
+        self.assertEqual([call.args[0] for call in lookups.call_args_list],
+                         ["owner/broken", "owner/ready"])
+
     def test_the_messenger_org_is_never_tracked(self):
         """Repositories the messenger creates land on their own main; the
         scanner must never treat them as fleet work, whatever the token sees."""
@@ -3365,11 +3387,14 @@ class BrokerLaunchTests(unittest.TestCase):
 class BrokerStopTests(unittest.TestCase):
     def test_stop_marks_the_view_stopped_with_usage(self):
         usage = {"input_tokens": 5, "output_tokens": 6, "requests": 2}
-        with patch.object(scan.isolation, "stop_worker"), \
+        order = []
+        with patch.object(scan.view_registry, "stopping", side_effect=lambda _: order.append("intent")), \
+                patch.object(scan.isolation, "stop_worker", side_effect=lambda _: order.append("stop")), \
                 patch.object(scan.broker_client, "revoke", return_value=usage), \
                 patch.object(scan.beads, "set_metadata"), \
                 patch.object(scan.view_registry, "stopped") as stopped:
             scan.stop_and_revoke({"id": "fleet-1"}, worker())
+        self.assertEqual(order, ["intent", "stop"])
         stopped.assert_called_once_with("fleet-test-worker", usage)
 
     def test_stop_with_the_broker_down_still_marks_the_view(self):
@@ -5020,7 +5045,7 @@ class BeadWorkerTests(unittest.TestCase):
         candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
         bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace="/projects/c",
                       candidate_branch="bead/vap-1", starting_sha="base", **worker_metadata())
-        with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+        with patch.object(scan, "worker_terminal_status", return_value="ERROR"), \
                 patch.object(scan.server_beads, "held", return_value=True), \
                 patch.object(scan, "stop_and_revoke"), \
                 patch.object(scan.isolation, "reclaim_candidate"), \
@@ -5034,6 +5059,7 @@ class BeadWorkerTests(unittest.TestCase):
                 patch.object(scan.recovery, "push"), \
                 patch.object(scan, "gitea", return_value=[]) as gitea, \
                 patch.object(scan.beads, "set_metadata") as set_metadata, \
+                patch.object(scan, "note_view_result") as result, \
                 patch("builtins.print"):
             self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
         self.assertEqual(commit.call_args.args[1], "Fix bead vap-1")
@@ -5043,6 +5069,45 @@ class BeadWorkerTests(unittest.TestCase):
         phases = [c.kwargs.get("phase") for c in set_metadata.call_args_list]
         self.assertEqual(phases[-1], scan.PHASE_AWAITING_CI)
         self.assertNotIn("recovery_result", set_metadata.call_args_list[-1].kwargs)
+        result.assert_called_once_with("fleet-test-worker", "Candidate verified and published for CI review.")
+
+    def test_already_safe_dependency_records_assessment_without_publishing(self):
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "base", True, "dirty")
+        bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", issue=29,
+                      source_bead="", source_database="", maintenance_issue="yes",
+                      maintenance_target_kind="dependency", maintenance_target_id="GO-2026-5970",
+                      maintenance_target_component="golang.org/x/text",
+                      candidate_workspace="/projects/c", candidate_branch="fix/issue-29",
+                      starting_sha="base", **worker_metadata())
+        with patch.object(scan, "worker_terminal_status", return_value="ERROR"), \
+                patch.object(scan.server_beads, "held", return_value=True), \
+                patch.object(scan, "stop_and_revoke"), \
+                patch.object(scan.isolation, "reclaim_candidate"), \
+                patch.object(scan, "ingest_discoveries", return_value=[]), \
+                patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
+                patch.object(scan.tamper, "candidate_findings", return_value=[]), \
+                patch.object(scan.maintenance, "verify_dependency_change",
+                             return_value=(False, "already safe: base graph had no advisory")), \
+                patch.object(scan.maintenance, "post_assessment") as assess, \
+                patch.object(scan.maintenance_view, "outcome") as view, \
+                patch.object(scan.beads, "close") as close, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan.recovery, "commit") as commit, \
+                patch.object(scan.recovery, "push") as push, \
+                patch.object(scan, "note_view_result") as result, \
+                patch("builtins.print"):
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+        assess.assert_called_once_with("o/r", 29, "fleet-9",
+                                       {"status": "not_applicable",
+                                        "evidence": "already safe: base graph had no advisory"},
+                                       "token", scan.gitea)
+        close.assert_called_once_with("fleet-9")
+        view.assert_called_once()
+        result.assert_called_once()
+        commit.assert_not_called()
+        push.assert_not_called()
 
     def test_finalize_never_commits_a_core_dump_the_worker_left(self):
         # A crashing browser in the worker wrote /workspace/core beside the real change.
@@ -5775,6 +5840,7 @@ class MirrorPullPathTests(unittest.TestCase):
     def test_dry_run_dispatch_names_the_work(self):
         issue = {"id": "bead-1", "labels": ["tier:local"], "metadata": {"repo": "o/r", "issue": 4}}
         with patch.object(scan.beads, "ready", return_value=[mirror(status="open"), issue]), \
+                patch.object(scan.beads, "list_all", return_value=[]), \
                 patch.object(scan, "tiers_without_agent", return_value=[]), \
                 patch.object(scan.usage, "unavailable_tiers", return_value=[]), \
                 patch("builtins.print") as printed:
@@ -6726,6 +6792,111 @@ class ScanPassListingTests(unittest.TestCase):
                        "--set-metadata", "preflight_blocked=no verify command",
                        "--set-metadata", "stuck_reason=no verify command", "--json"], held)
         self.assertEqual([args[0] for args in held].count("list"), quiet + 1)
+
+
+class MaintenancePauseTests(unittest.TestCase):
+    def test_unenroll_request_holds_queued_maintenance_before_dispatch(self):
+        queued = {"id": "fleet-1", "status": "open", "labels": [],
+                  "metadata": {"repo": "o/go", "maintenance_issue": "yes"}}
+        with patch.object(scan.beads, "list_all", return_value=[queued]), \
+                patch.object(scan.maintenance_view, "suppressed_repos", return_value={"o/go"}), \
+                patch.object(scan.beads, "add_label") as add_label:
+            busy = scan.gate_maintenance_concurrency()
+        self.assertEqual(busy, {"o/go"})
+        add_label.assert_called_once_with("fleet-1", scan.MAINTENANCE_WAIT_LABEL)
+
+    def test_merged_disable_pr_still_blocks_claimed_maintenance(self):
+        queued = {"id": "fleet-1", "status": "open", "labels": [],
+                  "metadata": {"repo": "o/go", "issue": 7, "maintenance_issue": "yes"}}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"FLEET_MAINTENANCE_VIEW": str(Path(directory) / "maintenance.json")}), \
+                patch.object(scan.beads, "list_all", return_value=[queued]), \
+                patch.object(scan.beads, "add_label") as add_label, \
+                patch.object(scan.beads, "reopen") as reopen:
+            scan.maintenance_view.suppress("o/go", {"number": 8})
+            scan.maintenance_view.not_enrolled("o/go")  # owner merged disable PR
+            busy = scan.gate_maintenance_concurrency()
+            self.assertFalse(scan.admit_maintenance_claim(queued, busy))
+        self.assertEqual(busy, {"o/go"})
+        reopen.assert_called_once_with("fleet-1")
+        self.assertEqual(add_label.call_count, 2)  # queue label and post-claim guard
+
+    def test_reactivation_failure_keeps_existing_work_held(self):
+        enabled = json.dumps({"maintenance": {"enabled": True, "ecosystems": ["go"]}})
+        for protected, pinned in ((False, enabled), (True, "{}")):
+            with self.subTest(protected=protected), tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(os.environ, {"FLEET_MAINTENANCE_VIEW": str(Path(directory) / "maintenance.json")}):
+                scan.maintenance_view.suppress("o/go", {"number": 8})
+                scan.maintenance_view.not_enrolled("o/go")
+                def file_at_ref(repo, path, token, ref=None):
+                    return pinned if ref else enabled
+                def api(path, token, method="GET", payload=None):
+                    if path == "/repos/o/go":
+                        return {"default_branch": "main"}
+                    if path == "/repos/o/go/branches/main":
+                        return {"protected": protected, "commit": {"id": "a" * 40}}
+                    raise AssertionError(path)
+                with patch.object(scan, "fetch_file_for_preflight", side_effect=file_at_ref), \
+                        patch.object(scan, "gitea", side_effect=api), \
+                        patch.object(scan.view_registry, "record_alert"), \
+                        patch("sys.stderr", io.StringIO()):
+                    self.assertTrue(scan.run_maintenance_discovery(["o/go"], "token", False))
+                self.assertIn("o/go", scan.maintenance_view.suppressed_repos())
+                self.assertEqual(scan.maintenance_view.list_repos()["o/go"]["status"], "unenrolled")
+
+    def test_verified_protected_opt_in_releases_maintenance_hold(self):
+        enabled = json.dumps({"maintenance": {"enabled": True, "ecosystems": ["go"]}})
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"FLEET_MAINTENANCE_VIEW": str(Path(directory) / "maintenance.json")}), \
+                patch.object(scan, "STATE_DIR", Path(directory)):
+            scan.maintenance_view.suppress("o/go", {"number": 8})
+            scan.maintenance_view.not_enrolled("o/go")
+            def file_at_ref(repo, path, token, ref=None):
+                return enabled if path == ".fleet.json" else "module o/go\n\ngo 1.20\n"
+            def api(path, token, method="GET", payload=None):
+                if path == "/repos/o/go":
+                    return {"default_branch": "main"}
+                if path == "/repos/o/go/branches/main":
+                    return {"protected": True, "commit": {"id": "a" * 40}}
+                raise AssertionError(path)
+            with patch.object(scan, "fetch_file_for_preflight", side_effect=file_at_ref), \
+                    patch.object(scan, "gitea", side_effect=api), \
+                    patch.object(scan.maintenance, "go_inventory", return_value={"modules": []}), \
+                    patch.object(scan.maintenance, "findings", return_value=[]), \
+                    patch.object(scan.maintenance, "pending_findings", return_value=0), \
+                    patch.object(scan.maintenance, "upkeep_issue", return_value=False):
+                self.assertFalse(scan.run_maintenance_discovery(["o/go"], "token", False))
+            self.assertNotIn("o/go", scan.maintenance_view.suppressed_repos())
+            self.assertEqual(scan.maintenance_view.list_repos()["o/go"]["status"], "maintained")
+
+
+class RepoFailureIsolationTests(unittest.TestCase):
+    def test_missing_repo_does_not_abort_conflict_recovery(self):
+        calls = []
+        def api(path, token, method="GET", payload=None):
+            calls.append(path)
+            if "/gone/" in path:
+                raise RuntimeError("Gitea 404")
+            return []
+        with patch.object(scan.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scan, "gitea", side_effect=api), \
+                patch("sys.stderr", io.StringIO()):
+            self.assertEqual(scan.recover_merge_conflicts(["gone/repo", "o/go"],
+                                                           "bot", "token", 1, {}), 0)
+        self.assertIn("/repos/o/go/pulls?state=open&limit=50", calls)
+
+    def test_missing_repo_does_not_abort_health_label_lookup(self):
+        calls = []
+        def api(path, token, method="GET", payload=None):
+            calls.append(path)
+            if "/gone/" in path:
+                raise RuntimeError("Gitea 404")
+            return []
+        with patch.object(scan.beads, "list_all", return_value=[]), \
+                patch.object(scan, "gitea", side_effect=api), \
+                patch("sys.stderr", io.StringIO()):
+            scan.project_issue_health(["gone/repo", "o/go"], "token")
+        self.assertIn("/repos/o/go/labels?limit=100", calls)
 
 
 if __name__ == "__main__":

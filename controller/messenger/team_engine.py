@@ -17,7 +17,7 @@ from pathlib import Path
 
 from fleet import isolation, launch, project, recovery, settings as fleet_settings, usage
 from fleet.opencode_config import team_mcp_url
-from messenger import engine as base
+from messenger import capacity as capacity_gate, engine as base
 from messenger import lead, pieces, plan, review, spec_uploads, team as team_rules, team_messages, team_prompts
 from messenger.store import FINAL, Store, agent_address, hash_team_token, now
 
@@ -719,6 +719,9 @@ class TeamRunner:
                 raise RuntimeError(f"agent {agent or '(none)'} has no {location}; "
                                    f"no {kind} runs on a model without an agent")
             model = resolved.model
+            wait = self.e.local_slot_wait(provider, resolved)
+            if wait:
+                return None, wait
             attempt_id = self.store.new_attempt(job["id"], branch, str(workdir), provider,
                                                 runtime="opencode" if use_opencode else "openhands", model=model,
                                                 piece_id=piece_id, role=role, agent=agent,
@@ -927,6 +930,9 @@ class TeamRunner:
             self._restore_lead(job, checkpoints, job["reason"])  # step() records why
             raise
         if attempt_id is None:
+            if problem == capacity_gate.LOCAL_SLOT_WAIT:
+                self._restore_lead(job, checkpoints, f"waiting for the lead: {problem}")
+                return
             if resuming:
                 self._needs_you(job, f"local fallback lead could not start: {problem}")
                 return
@@ -989,6 +995,8 @@ class TeamRunner:
                                      builders=team["builders"], readable=self._readable(job),
                                      piece_limit=self.e.cfg.limit("pieces"), approved=self._approved(job),
                                      epic_mode=bool(job["epic_mode"]), epics=self.store.epics(job["id"]),
+                                     parallel_pieces=team_rules.effective_parallel(
+                                         team, settings_doc.fleet.max_direct_workers),
                                      messages_left=self.e.cfg.limit("messages_per_job")
                                      - len(self.store.agent_messages(job["id"])), lead_sent=self._lead_sent(job))
         if problems:
@@ -1109,6 +1117,15 @@ class TeamRunner:
                 return
         job = self.store.thread(job["id"])
         if job["state"] not in FINAL | {"needs-you"}:
+            # A lead may submit the epic outline before its pieces. An accepted outline must
+            # wake the lead to fill the new active epic; otherwise _settle parks an empty job.
+            if any("plan_epics" in action for action in actions):
+                epic = self.store.active_epic(job["id"])
+                if (epic and not any(p["epic_id"] == epic["epic_id"]
+                                     for p in self.store.pieces(job["id"]))
+                        and not self.store.checkpoints(job["id"])
+                        and not any("ask_repo" in action for action in actions)):
+                    self.store.add_checkpoint(job["id"], "epic-start: plan pieces for the active epic")
             self._advance_pieces(job, team, settings_doc)
 
     def _lead_message(self, job, attempt, message):
@@ -1225,6 +1242,9 @@ class TeamRunner:
                       + ", ".join(repo_dir(repo) for repo, _ in verify_repos) if verify_repos else "")
                   + self._spec_hint(job, p["repo"]))
         if attempt_id is None:
+            if problem == capacity_gate.LOCAL_SLOT_WAIT:
+                self.store.update_piece(job["id"], p["id"], note=f"waiting: {problem}")
+                return
             if "no worker runs on a model without an agent" in problem:
                 reason = f"piece {p['id']} cannot start: {problem}; change the team or retry"
                 self.store.update_piece(job["id"], p["id"], note=reason)
@@ -1442,6 +1462,9 @@ class TeamRunner:
                                                                 job["id"], "builder", p["id"]))
                           + self._spec_hint(job, p["repo"]))
         if attempt_id is None:
+            if problem == capacity_gate.LOCAL_SLOT_WAIT:
+                self.store.update_piece(job["id"], p["id"], note=f"waiting for the reviewer: {problem}")
+                return
             return self._reviewer_failed(job, p, team, settings_doc, f"the reviewer could not start: {problem}",
                                          chosen.model)
         if p["note"] != note and not same_model:
@@ -1829,6 +1852,11 @@ class TeamRunner:
                 changed={r: recovery.changed_files(clones[r], ordered[r], "HEAD") for r in repos},
                 team_tools=self.team_tools) + self._spec_hint(job, repos[0]))
         if attempt_id is None:
+            if problem == capacity_gate.LOCAL_SLOT_WAIT:
+                # This pending state is also used when the fleet worker limit is full.
+                # It retries the final review on each tick without re-running the lead.
+                self.store.set_state(job["id"], "epic-final-pending", f"waiting for final review: {problem}")
+                return
             if resuming:
                 self._needs_you(job, f"local fallback final review could not start: {problem}")
                 return

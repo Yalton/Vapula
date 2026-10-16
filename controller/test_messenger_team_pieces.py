@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from messenger import engine
+from messenger import capacity, engine
 from fleet import launch, opencode_worker
 from messenger.store import now
 from team_fixture import SETTINGS, TeamCase, piece
@@ -22,6 +22,22 @@ class Planned(TeamCase):
 
 
 class BuildTests(Planned):
+    def test_local_builder_waits_without_attempt_or_failure_then_starts(self):
+        busy = [True]
+        self.cap.local_wait.side_effect = lambda model, endpoint: (
+            capacity.LOCAL_SLOT_WAIT if busy[0] else None)
+        self.plan(piece("p1"))
+        self.assertIsNone(self.live("builder", "p1"))
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "pending")
+        self.assertEqual(self.store.piece(self.job, "p1")["note"],
+                         f"waiting: {capacity.LOCAL_SLOT_WAIT}")
+        self.assertEqual(self.thread()["reason"], f"waiting for builders: {capacity.LOCAL_SLOT_WAIT}")
+        self.assertEqual(len(self.eng.team._attempts(self.thread(), "builder", "p1")), 0)
+        busy[0] = False
+        self.tick()
+        self.assertEqual(self.store.piece(self.job, "p1")["state"], "building")
+        self.assertIsNotNone(self.live("builder", "p1"))
+
     def test_usage_gate_wait_is_visible_on_job_and_clears_when_builder_starts(self):
         self.tick()
         with patch.object(self.cap, "decide", return_value=(None, "claude weekly usage 85% (gate 70%)")):
