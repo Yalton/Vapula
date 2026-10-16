@@ -4577,10 +4577,12 @@ class BeadIntakeTests(unittest.TestCase):
                "assignee": "fleet"}
 
     def intake(self, claims, *, settings=None, reachable=True, index=None, blocked=(),
-               budget=2, missing=(), released=True, created=("fleet-9",), pinned=None, used=None, mark=None):
+               budget=2, missing=(), released=True, created=("fleet-9",), pinned=None, used=None, mark=None,
+               mark_by=None):
         mark = mark or (("agent", pinned) if pinned else None)
+        marks = {"side_effect": lambda database, bead_id: mark_by(bead_id)} if mark_by else {"return_value": mark}
         with patch.object(scan, "project_settings", return_value=settings or self.SETTINGS), \
-                patch.object(scan.server_beads, "handoff_mark", return_value=mark), \
+                patch.object(scan.server_beads, "handoff_mark", **marks), \
                 patch.object(scan.server_beads, "reachable", return_value=reachable), \
                 patch.object(scan.server_beads, "claim", side_effect=claims) as claim, \
                 patch.object(scan.server_beads, "release", return_value=released) as release, \
@@ -7074,8 +7076,10 @@ class TeamIntakeTests(unittest.TestCase):
 
     def test_a_team_bead_becomes_a_claimed_team_mirror_outside_the_budget(self):
         claimed = {**BeadIntakeTests.CLAIMED, "parent": "vap-e"}
-        with patch.object(scan.beads, "run") as run:
+        with patch.object(scan.beads, "run") as run, \
+                patch.object(scan.server_beads, "claim_team_children", return_value=[]) as children:
             count, claim, release, create, _ = self.intake([claimed, None], mark=("team", "reporting"), budget=1)
+        children.assert_called_once_with("vap", "vap-e", "reporting")
         self.assertEqual(count, 0)  # no worker of the fleet's runs it
         self.assertEqual(claim.call_count, 2)
         release.assert_not_called()
@@ -7086,6 +7090,33 @@ class TeamIntakeTests(unittest.TestCase):
                          {"phase": "team", "team": "reporting", "messenger_job": "", "bead_parent": "vap-e",
                           "source_bead": "vap-1", "source_database": "vap", "repo": "o/r"})
         run.assert_called_once_with(["update", "fleet-9", "--claim"], actor=scan.FLEET_ACTOR)
+
+    def test_a_team_epics_blocked_children_join_the_first_bead_up_front(self):
+        claimed = {**BeadIntakeTests.CLAIMED, "parent": "vap-e"}
+        later = {"id": "vap-2", "title": "Second", "description": "d", "parent": "vap-e", "blocked_by": ["vap-1"]}
+        with patch.object(scan.beads, "run"), \
+                patch.object(scan.server_beads, "claim_team_children", return_value=[later]) as children:
+            count, _, release, create, _ = self.intake([claimed, {**claimed}, None], mark=("team", "reporting"))
+        self.assertEqual(count, 0)
+        children.assert_called_once()  # once per epic per scan
+        release.assert_not_called()
+        queued = [c.kwargs["metadata"] for c in create.call_args_list]
+        self.assertEqual([(m["source_bead"], m["bead_blocked_by"]) for m in queued][:2],
+                         [("vap-1", ""), ("vap-2", "vap-1")])
+
+    def test_a_loose_team_bead_under_another_epic_claims_nothing_more(self):
+        claimed = {**BeadIntakeTests.CLAIMED, "parent": "vap-e"}
+        marks = {"vap-1": ("team", "reporting"), "vap-e": None}
+        with patch.object(scan.beads, "run"), \
+                patch.object(scan.server_beads, "claim_team_children") as children:
+            self.intake([claimed, None], mark=None, mark_by=marks.get)
+        children.assert_not_called()
+
+    def test_the_lead_is_told_what_each_epic_child_waits_on(self):
+        mirror = {"title": "Second", "description": "d", "metadata": {
+            "source_bead": "vap-2", "bead_parent": "vap-e", "bead_blocked_by": "vap-1,vap-3"}}
+        self.assertIn("### vap-2 (epic vap-e; after vap-1, vap-3): Second",
+                      scan.team_instruction("o/r", "reporting", [mirror]))
 
     def test_a_bead_marked_for_both_a_team_and_an_agent_goes_to_a_human(self):
         with patch.object(scan.server_beads, "note") as note, \

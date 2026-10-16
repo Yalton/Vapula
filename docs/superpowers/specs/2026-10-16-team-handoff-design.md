@@ -63,6 +63,19 @@ Intake claims beads as it does today. After the claim,
 The roster is read when a job is created, not at intake, so a roster fixed
 between scans is picked up.
 
+When the claimed bead's parent epic is itself handed to the same team, intake
+also claims the epic's other open children up front, blocked ones included
+(`server_beads.claim_team_children`, vap-nwzg.6.4), once per epic per scan. The
+lead then plans the whole epic in one job. A child is taken only when each of
+its blockers is closed, taken in the same pass, or already held by the fleet.
+A child waiting on open work outside the epic, and everything after it, waits
+for an ordinary ready claim on a later scan. A child with its own `agent:` or
+other `team:` mark, a parked one, or one someone else holds is left alone. Each
+mirror records what it waits on among the epic's children (`bead_blocked_by`),
+and the instruction tells the lead (`after vap-e.1, vap-e.2`). These mirrors
+carry source metadata like any other, so the watchdog keeps their server
+claims alive while they wait.
+
 ### The team job
 
 Once per scan, after intake, the scanner groups open team mirrors by (repo,
@@ -128,11 +141,8 @@ team).
 
 ### Known limits
 
-- Only ready beads are claimed. An epic's children that are blocked by a
-  sibling become ready only after the job that holds the sibling merges, so a
-  deep epic runs as one team job per dependency layer. The standing team
-  carries context from one job to the next. vap-nwzg.6.4 covers claiming a team
-  epic's blocked children up front.
+- An epic child blocked by open work outside the epic still waits for that
+  work, and then joins the team's open job as a message or starts the next job.
 - A merged job closes every bead it held, including any the lead did not plan.
   The close note tells the owner to reopen a bead the PRs did not cover.
 

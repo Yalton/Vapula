@@ -2912,7 +2912,8 @@ def queue_team_bead(repo, database, claimed, team, index):
         print(f"  {repo} {claimed['id']}: already queued as {existing['id']}; claim kept")
         return existing["id"]
     team_fields = {"phase": PHASE_TEAM, "team": team, "messenger_job": "", "team_ref": "", "team_noted": "",
-                   "bead_parent": claimed.get("parent") or "", "issue_title": title, "bead_intake_at": now}
+                   "bead_parent": claimed.get("parent") or "", "issue_title": title, "bead_intake_at": now,
+                   "bead_blocked_by": ",".join(claimed.get("blocked_by") or [])}
     if existing is None:
         mirror = beads.create(title, body=body, external_ref=ref, labels=labels, metadata={
             "repo": repo, "source_bead": claimed["id"], "source_database": database, **team_fields})
@@ -2931,13 +2932,38 @@ def queue_team_bead(repo, database, claimed, team, index):
     return mirror
 
 
+def queue_team_epic(repo, database, epic, team, index, token):
+    """Queue the rest of team epic *epic* with the bead just taken from it, its
+    blocked children too, so the lead plans the whole epic in one job. False
+    when a queue write failed and intake for the repo should stop."""
+    try:
+        if server_beads.handoff_mark(database, epic) != ("team", team):
+            return True  # a loose team bead under someone else's epic
+        children = server_beads.claim_team_children(database, epic, team)
+    except Exception as exc:  # noqa: BLE001 - the children wait for their own ready claims
+        print(f"  {repo} {epic}: claiming the team epic's children failed ({one_line(exc, token)})",
+              file=sys.stderr)
+        return True
+    for child in children:
+        try:
+            queue_team_bead(repo, database, child, team, index)
+        except Exception as exc:  # noqa: BLE001 - hand the claim back, then stop
+            print(f"  {repo} {child['id']}: fleet queue write failed ({one_line(exc, token)})", file=sys.stderr)
+            if not server_beads.release(database, child["id"], "fleet queue write failed"):
+                print(f"  {repo} {child['id']}: handing the claim back failed, "
+                      "it stays claimed by fleet", file=sys.stderr)
+            return False
+    return True
+
+
 def team_instruction(repo, team, mirrors, joining=False):
     """What the lead is told about *mirrors*: every bead's id, epic and task,
     each cut to fit Messenger's limit."""
     headers = []
     for mirror in team_order(mirrors):
         metadata = mirror["metadata"]
-        epic = f" (epic {metadata['bead_parent']})" if metadata.get("bead_parent") else ""
+        after = f"; after {metadata['bead_blocked_by'].replace(',', ', ')}" if metadata.get("bead_blocked_by") else ""
+        epic = f" (epic {metadata['bead_parent']}{after})" if metadata.get("bead_parent") else ""
         headers.append((f"### {metadata['source_bead']}{epic}: {(mirror.get('title') or '')[:200]}\n\n",
                         (mirror.get("description") or "").strip()))
     if joining:
@@ -3192,6 +3218,7 @@ def intake_repo_beads(repos, token, budget, used):
         pattern = None if ladder else server_beads.PINNED_REGEX
         if not ladder:
             print(f"  {repo}: no settings agent takes any of its tiers; taking only pinned and team beads")
+        team_epics = set()  # epics whose children were claimed up front this scan
         while taken < budget:
             try:
                 claimed = server_beads.claim(database, marked=project.beads_marked_only(settings),
@@ -3242,6 +3269,11 @@ def intake_repo_beads(repos, token, budget, used):
                         print(f"  {repo} {claimed['id']}: handing the claim back failed, "
                               "it stays claimed by fleet", file=sys.stderr)
                     break
+                epic = claimed.get("parent")
+                if epic and epic not in team_epics:
+                    team_epics.add(epic)
+                    if not queue_team_epic(repo, database, epic, mark[1], index, token):
+                        break
                 continue
             pinned = mark[1] if mark else None
             if pinned:

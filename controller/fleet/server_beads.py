@@ -217,6 +217,72 @@ def team_roster(database, name, agent_ids):
         raise ValueError(f"bd kv team.{name} is not a valid team: {exc}") from exc
 
 
+# Dependency types that never hold a bead back.
+LINK_TYPES = ("parent-child", "related", "relates-to", "discovered-from", "duplicates", "supersedes")
+
+
+def blockers_of(row):
+    """The ids of the beads *row* depends on in a blocking way. `bd list` and
+    `bd show` spell a dependency differently; both are read."""
+    found = []
+    for dep in row.get("dependencies") or []:
+        if not isinstance(dep, dict):
+            continue
+        other = dep.get("depends_on_id") or dep.get("id")
+        kind = dep.get("type") or dep.get("dependency_type")
+        if other and other != row.get("id") and kind not in LINK_TYPES:
+            found.append(other)
+    return found
+
+
+def claim_team_children(database, epic, team):
+    """Claim *epic*'s open children handed to team *team*, blocked ones too,
+    so one team job can plan the whole epic (vap-nwzg.6.4); return their
+    records, each with `blocked_by` (its blockers among the epic's children).
+
+    A child is taken only when every blocker is closed, another child taken
+    here, or a child the fleet already holds. One blocked by open work outside
+    the epic is left for the next scan's ready claim. Each claim is its own
+    atomic `bd update --claim`, so a child someone else claims first is skipped.
+    """
+    rows = run_json(database, ["list", "--parent", epic, "--status", "open,in_progress", "--limit", "0"])
+    held = {row["id"] for row in rows if row.get("status") == "in_progress" and row.get("assignee") == ACTOR}
+    children = {row["id"] for row in rows}
+    wanted = {}
+    for row in rows:
+        labels = row.get("labels") or []
+        if (row.get("status") != "open" or row.get("assignee") or row.get("issue_type") == "epic"
+                or set(labels) & set(EXCLUDED_LABELS) or agent_label(labels)
+                or team_label(labels) not in (None, team)
+                or (row.get("metadata") or {}).get(BLOCKED_BY_KEY)):
+            continue
+        wanted[row["id"]] = row
+    closed = {}
+
+    def done(bead_id):
+        if bead_id not in closed:
+            closed[bead_id] = status(database, bead_id) == "closed" if bead_id not in children else False
+        return closed[bead_id]
+
+    changed = True
+    while changed:  # dropping one child can strand those that wait on it
+        changed = False
+        for bead_id, row in list(wanted.items()):
+            if not all(other in wanted or other in held or done(other) for other in blockers_of(row)):
+                del wanted[bead_id]
+                changed = True
+    taken = []
+    for bead_id, row in wanted.items():
+        try:
+            run(database, ["update", bead_id, "--claim"], actor=ACTOR)
+        except subprocess.CalledProcessError:
+            continue  # claimed by someone else since the list
+        record = show(database, bead_id) or row
+        record["blocked_by"] = [other for other in blockers_of(row) if other in children]
+        taken.append(record)
+    return taken
+
+
 def status(database, bead_id):
     return (beads._first(run_json(database, ["show", bead_id])) or {}).get("status")
 
