@@ -2555,9 +2555,21 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         print(f"  maintenance concurrency gate failed ({one_line(exc, token)}); "
               "holding maintenance this scan", file=sys.stderr)
 
+    # A tier no default ticket agent takes is excluded above, but a bead pinned
+    # to its own agent never needs one (vap-hfi5): once the ordinary claims run
+    # dry, pinned beads are claimed again without those tiers' excludes.
+    pin_exclude = [label for label in exclude if label not in missing]
+    pinned_pass = False
     spawned = 0
     while spawned < max_spawn:
-        bead = beads.ready_claim(actor=FLEET_ACTOR, exclude_labels=exclude)
+        if pinned_pass:
+            bead = beads.ready_claim(actor=FLEET_ACTOR, exclude_labels=pin_exclude,
+                                     label_pattern=f"{server_beads.AGENT_LABEL}*")
+        else:
+            bead = beads.ready_claim(actor=FLEET_ACTOR, exclude_labels=exclude)
+        if not bead and missing and not pinned_pass:
+            pinned_pass = True
+            continue
         if not bead:
             # "spawned 0" reads the same whether the queue is empty or every
             # ready bead is refused by the claim. Say which: a stale assignee
@@ -3175,12 +3187,15 @@ def intake_repo_beads(repos, token, budget, used):
     taken = 0
     for repo, database, settings in enrolled:
         ladder = [tier for tier in settings["ladder"] if f"tier:{tier}" not in missing]
+        # With no default ticket agent for any of its tiers, the repo still
+        # takes beads pinned to an agent or handed to a team (vap-hfi5).
+        pattern = None if ladder else server_beads.PINNED_REGEX
         if not ladder:
-            print(f"  {repo}: no settings agent takes any of its tiers; bead intake skipped")
-            continue
+            print(f"  {repo}: no settings agent takes any of its tiers; taking only pinned and team beads")
         while taken < budget:
             try:
-                claimed = server_beads.claim(database, marked=project.beads_marked_only(settings))
+                claimed = server_beads.claim(database, marked=project.beads_marked_only(settings),
+                                             pattern=pattern)
             except Exception as exc:  # noqa: BLE001 - next repo, next scan
                 print(f"  {repo}: bead claim failed ({one_line(exc, token)})", file=sys.stderr)
                 break

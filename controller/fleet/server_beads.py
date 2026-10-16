@@ -51,6 +51,8 @@ PIN_DEPTH = 8  # parents followed looking for a pin; bd nests far less deeply
 # these marks, or under an open bead that does, are claimed.
 FLEET_LABEL = "fleet"
 MARK_REGEX = r"^(fleet|agent:.+|team:.+)$"
+# The marks that name who works a bead: such a bead needs no default ticket agent.
+PINNED_REGEX = r"^(agent:.+|team:.+)$"
 
 
 class Unreachable(RuntimeError):
@@ -111,7 +113,7 @@ def run_json(database, args, *, actor=None):
     return json.loads(out) if out else []
 
 
-def claim(database, *, marked=False):
+def claim(database, *, marked=False, pattern=None):
     """Atomically claim the first ready bead for the fleet, or None.
 
     `--claim` refuses `--assignee`; the claimant is the actor. Epics are
@@ -121,14 +123,18 @@ def claim(database, *, marked=False):
     `agent:<id>`, else a ready descendant of an open bead so labelled (an
     epic handed off before its children were filed). Each try is its own
     atomic `ready --claim`, so the filter never opens a race.
+
+    *pattern* replaces MARK_REGEX and applies whatever *marked* says: only
+    beads so labelled, or under an open bead so labelled.
     """
     ready = ["ready", "--claim", "--exclude-label", ",".join(EXCLUDED_LABELS), "--exclude-type", "epic"]
-    if not marked:
+    if not marked and not pattern:
         return beads._first(run_json(database, ready, actor=ACTOR))
-    found = beads._first(run_json(database, ready + ["--label-regex", MARK_REGEX], actor=ACTOR))
+    regex = pattern or MARK_REGEX
+    found = beads._first(run_json(database, ready + ["--label-regex", regex], actor=ACTOR))
     if found:
         return found
-    for parent in run_json(database, ["list", "--label-regex", MARK_REGEX, "--status", "open,in_progress",
+    for parent in run_json(database, ["list", "--label-regex", regex, "--status", "open,in_progress",
                                       "--limit", "0"]):
         found = beads._first(run_json(database, ready + ["--parent", parent["id"]], actor=ACTOR))
         if found:

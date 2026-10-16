@@ -4416,7 +4416,10 @@ class FleetSettingsTests(unittest.TestCase):
         with patch.object(scan.beads, "ready_claim", return_value=None) as claim, \
                 patch.object(scan, "refuse_unmergeable_work"), patch("builtins.print") as printed:
             scan.dispatch("token", "bot", max_spawn=1, dry_run=False, used=LOW_USAGE)
-        self.assertIn("tier:frontier", claim.call_args.kwargs["exclude_labels"])
+        self.assertIn("tier:frontier", claim.call_args_list[0].kwargs["exclude_labels"])
+        # The second claim takes only pinned beads, which need no default ticket agent (vap-hfi5).
+        self.assertNotIn("tier:frontier", claim.call_args_list[1].kwargs["exclude_labels"])
+        self.assertEqual(claim.call_args_list[1].kwargs["label_pattern"], "agent:*")
         self.assertIn("no settings agent takes frontier tickets",
                       " ".join(str(c) for c in printed.call_args_list))
 
@@ -4466,7 +4469,7 @@ class FleetSettingsTests(unittest.TestCase):
         self.assertIn("tier:local", scan.tiers_without_agent())
 
     def _dispatch_claiming(self, claimed, settings):
-        claims = iter([claimed, None])
+        claims = iter([claimed, None, None])
         with patch.object(scan.beads, "ready_claim", side_effect=lambda **kw: next(claims)) as claim, \
                 patch.object(scan.beads, "set_labels") as set_labels, \
                 patch.object(scan.beads, "reopen") as reopen, \
@@ -4489,7 +4492,8 @@ class FleetSettingsTests(unittest.TestCase):
         spawn.assert_not_called()
         set_labels.assert_called_once_with("fleet-1", ["tier:local"])
         reopen.assert_called_once_with("fleet-1")
-        self.assertEqual(claim.call_count, 2)  # the retry runs, and bd now excludes the labelled bead
+        # The retry runs, and bd now excludes the labelled bead; then the pinned-only pass.
+        self.assertEqual(claim.call_count, 3)
 
     def test_an_unlabelled_bead_launches_at_the_repo_default_tier_when_that_has_an_agent(self):
         self._without_local_ticket_agent()
@@ -4741,7 +4745,7 @@ class CrossDatabaseBlockerTests(unittest.TestCase):
         store, server = self.store, scan.server_beads
         shown = []
 
-        def claim(database, marked=False):
+        def claim(database, marked=False, pattern=None):
             for (db, _), row in sorted(store.items()):
                 if db == database and row["status"] == "open" and not set(row["labels"]) & set(
                         server.EXCLUDED_LABELS):
@@ -7046,9 +7050,16 @@ class PinnedIntakeTests(unittest.TestCase):
     def test_marked_intake_asks_the_server_for_marked_beads_only(self):
         settings = {**self.SETTINGS, "beads": {"database": "vap", "intake": "marked"}}
         _, claim, _, _, _ = self.intake([self.CLAIMED, None], settings=settings, pinned="local")
-        self.assertEqual(claim.call_args_list[0].kwargs, {"marked": True})
+        self.assertEqual(claim.call_args_list[0].kwargs, {"marked": True, "pattern": None})
         _, claim, _, _, _ = self.intake([self.CLAIMED, None], pinned="local")
-        self.assertEqual(claim.call_args_list[0].kwargs, {"marked": False})
+        self.assertEqual(claim.call_args_list[0].kwargs, {"marked": False, "pattern": None})
+
+    def test_a_repo_with_no_ticket_agent_for_any_tier_still_takes_pinned_beads(self):
+        _, claim, _, create, said = self.intake([self.CLAIMED, None], pinned="local",
+                                                missing=("tier:local", "tier:frontier"))
+        self.assertEqual(claim.call_args_list[0].kwargs["pattern"], scan.server_beads.PINNED_REGEX)
+        self.assertEqual(create.call_args.kwargs["labels"], ["tier:local", "agent:local"])
+        self.assertIn("taking only pinned and team beads", " ".join(str(c) for c in said.call_args_list))
 
     def test_a_pinned_bead_ignores_the_default_agents_tier_gates(self):
         _, _, release, create, _ = self.intake([self.CLAIMED, None], pinned="local", blocked=["tier:frontier"])
