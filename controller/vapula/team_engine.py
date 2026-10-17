@@ -39,6 +39,7 @@ EXHAUSTED = "budget exhausted"  # the credential broker's refusal once a worker'
 CARRY_STATUSES = {"ERROR", "TIMED_OUT", "interrupted"}
 PUSH_BACKOFF_SECONDS = 30  # after a failed urgent push, a job's next pushes wait this long
 REVIEW_PULL_BACKOFF = (60, 300, 1800)
+MERGE_REVIEW_CI_WAIT = 24 * 3600  # merge_review gives up on CI that has not reported after this
 STREAMING_SECONDS = 60  # an OpenCode session that streamed this recently is not idle
 # A repository without CI workflows gets this commit status from the controller's own verify (vap-1gq0).
 FLEET_VERIFY_CONTEXT = "fleet/verify"
@@ -182,10 +183,12 @@ class TeamRunner:
         """Merge a merge_review job's review pull request when its head's CI is green; True once settled.
 
         The job is 'merged' only after its final review approved (set_state require_review), so the
-        review is already done here. Green: merge, pinned to the head whose checks were read, and
-        record review-pr-merged. Red, or no CI at all: record review-pr-not-merged and leave the pull
-        request for a person, for good. Pending: False, so the tick looks again. Each pull request is
-        decided at most once (its event id records the decision).
+        review is already done here. The integration branch is shared, so the pull request's head must
+        be the commit that final review checked out (reviewed_shas_json); any other head holds work it
+        never saw. Green: merge, pinned to that head, and record review-pr-merged. Red, a moved head,
+        no CI at all, or CI that has not finished MERGE_REVIEW_CI_WAIT after the job merged: record
+        review-pr-not-merged and leave the pull request for a person, for good. Pending: False, so
+        the tick looks again. Each pull request is decided at most once (its event id records it).
         """
         number = pull["number"]
         merged_id, left_id = f"review-pr-merged:{repo}:{number}", f"review-pr-not-merged:{repo}:{number}"
@@ -196,12 +199,18 @@ class TeamRunner:
             head = ((self.e.git.pull(repo, number) or {}).get("head") or {}).get("sha")
         if not head:
             return False
-        state = self.e.git.check_state(repo, head)
         url = pull.get("html_url") or ""
-        if state == "none" and not self.e.git.has_workflows(repo, head):
-            state, why = "red", "it has no CI to pass"
+        reviewed = json.loads(job.get("reviewed_shas_json") or "{}").get(repo)
+        if head != reviewed:
+            state, why = "red", "the integration branch moved after the final review"
         else:
-            why = "its CI failed"
+            state = self.e.git.check_state(repo, head)
+            if state == "none" and not self.e.git.has_workflows(repo, head):
+                state, why = "red", "it has no CI to pass"
+            elif state != "green" and state != "red" and self._ci_wait_over(job):
+                state, why = "red", f"CI did not report within {MERGE_REVIEW_CI_WAIT // 3600} hours"
+            else:
+                why = "its CI failed"
         if state == "green":
             if pull.get("mergeable") is False:
                 state, why = "red", "it does not merge cleanly"
@@ -214,6 +223,14 @@ class TeamRunner:
                                              f"{why}; it waits for you: {url}".strip())
             return True
         return False
+
+    def _ci_wait_over(self, job):
+        """True once MERGE_REVIEW_CI_WAIT has passed since the job reached merged (stored, so restarts count)."""
+        try:
+            merged = datetime.fromisoformat(job.get("merged_at") or "").timestamp()
+        except ValueError:
+            return False  # merged before merged_at existed: _review_pull_retry's backoff only
+        return self.e.clock() - merged > MERGE_REVIEW_CI_WAIT
 
     def _review_pull_failed(self, job, error):
         count = self._review_pull_failures.get(job["id"], 0)
@@ -860,6 +877,9 @@ class TeamRunner:
                     # git's own message says why (not found, no access); the exception text alone does not.
                     said = getattr(exc, "stderr", None) or ""
                     self.dropped[repo] = self.e._clean(f"{exc} {said}".strip(), 300)
+            if role == "final-review":  # what it reviews, so merge_review merges nothing it did not see
+                main = (Store.repos(job) or [job["repo"]])[0]
+                self.store.update_attempt(attempt_id, repo_shas_json=json.dumps({main: sha, **self.prepared}))
             prompt = (prompt() if callable(prompt) else prompt) + handoff
             for file_name, text in (() if quota_prior or self.carried else (files or {}).items()):
                 (Path(workdir) / file_name).write_text(text)
@@ -1199,7 +1219,8 @@ class TeamRunner:
                     return
                 try:
                     self.store.set_state(job["id"], "merged", "", require_review=True,
-                                         completion_summary=action["done"][:2000], review_pull="pending")
+                                         completion_summary=action["done"][:2000], review_pull="pending",
+                                         merged_at=now())
                 except ValueError as exc:
                     self.store.add_checkpoint(job["id"], f"recheck final approval: {exc}")
                     return
@@ -2001,6 +2022,7 @@ class TeamRunner:
                               job["final_rounds"], team["final_reviewer"], attempt["model"],
                               verdict["verdict"], verdict["gaps"], merged=merged,
                               scope_hash=attempt["review_scope_hash"])
+        self.store.set_reviewed_shas(job["id"], attempt.get("repo_shas_json") or "{}")
         self.store.add_checkpoint(job["id"], "epic-review-done" if epic else "final-review-done")
 
     # -- beads mirror: a view of the job, never a gate on it

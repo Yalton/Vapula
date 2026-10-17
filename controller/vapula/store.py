@@ -157,10 +157,10 @@ CREATE TABLE IF NOT EXISTS deleted_tickets (
   PRIMARY KEY (thread_id, started_at));
 """
 ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation", "starting_sha", "stage",
-                  "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent"}
+                  "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent", "repo_shas_json"}
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq",
                  "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent", "bd_closed",
-                 "stop_message_id", "completion_summary", "review_pull"}
+                 "stop_message_id", "completion_summary", "review_pull", "reviewed_shas_json", "merged_at"}
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 PIECE_FIELDS = {"builder", "state", "branch", "starting_sha", "commit_sha", "pr_number", "pr_url",
                 "review_rounds", "rebases", "failures", "note", "checkout", "bd_id", "bd_closed", "last_failure"}
@@ -187,13 +187,18 @@ MIGRATIONS = {
                 "review_pull": "TEXT NOT NULL DEFAULT ''",
                 # 1: the client asked Vapula to merge the review pull request after the final review
                 # approves and CI passes (job API merge_review, needs may_merge_review).
-                "merge_review": "INTEGER NOT NULL DEFAULT 0"},
+                "merge_review": "INTEGER NOT NULL DEFAULT 0",
+                # The integration commit, per repository, the latest final review checked out; merge_review
+                # merges only that commit. merged_at: when the job reached merged (merge_review's CI wait).
+                "reviewed_shas_json": "TEXT NOT NULL DEFAULT '{}'", "merged_at": "TEXT NOT NULL DEFAULT ''"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'",
                  # The model the attempt launched with; steering and resumes keep it.
                  "model": "TEXT NOT NULL DEFAULT ''",
                  # Actual team worker contact, including a substitute reviewer.
                  "agent": "TEXT NOT NULL DEFAULT ''",
+                 # A final review: {repo: integration commit it checked out}, for merge_review.
+                 "repo_shas_json": "TEXT NOT NULL DEFAULT '{}'",
                  # Team jobs: the piece and role (lead, builder, reviewer) the attempt works for.
                  "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''",
                  # The newest event seq when the attempt was created: its own events come after it.
@@ -856,6 +861,10 @@ class Store:
 
     def set_review_pull(self, thread_id, value):
         self._touch(thread_id, "review_pull = ?", (value,))
+
+    def set_reviewed_shas(self, thread_id, shas_json):
+        """The integration commits, by repository, the job's latest final review checked out."""
+        self._touch(thread_id, "reviewed_shas_json = ?", (shas_json or "{}",))
 
     def _bump_thread(self, db, thread_id):
         """Raises KeyError for a missing thread, rolling back the caller's writes with it."""
