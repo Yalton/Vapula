@@ -209,13 +209,22 @@ fi
 # A deferred Messenger restart keeps its original image digest in the live
 # process even if worker-image.env was replaced by an earlier deploy. Keep that
 # exact image tagged before replacing latest; fail before build if it is gone.
+# The Dockerfile pins every input, so unchanged inputs are a BuildKit cache hit,
+# not a rebuild. Each changed build leaves its old layers in the build cache,
+# though (22.7 GB by 2026-10-13 on devhost's slow disk), so a successful build
+# trims the cache, least recently used first, to BUILD_CACHE_MAX: room for the
+# current image's layers (5.4 GB) so the next build still hits them. A failed
+# prune only warns.
+BUILD_CACHE_MAX="${FLEET_BUILD_CACHE_MAX:-8GB}"
 ssh "$HOST" "PYTHONPATH=${DEST} python3 -m fleet.pin_worker_image"
 tar -C "$stage" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar -C /tmp -xf - \
   && image=\$(docker build -q -t fleet-worker:latest /tmp/worker-image) \
   && rm -rf /tmp/worker-image \
   && FLEET_AGENT_IMAGE=\$image PYTHONPATH=${DEST} python3 -m fleet.image_smoke \
   && umask 077 && mkdir -p \$HOME/.config/agent-fleet \
-  && echo FLEET_AGENT_IMAGE=\$image > \$HOME/.config/agent-fleet/worker-image.env"
+  && echo FLEET_AGENT_IMAGE=\$image > \$HOME/.config/agent-fleet/worker-image.env \
+  && { docker builder prune -f --max-used-space ${BUILD_CACHE_MAX} >/dev/null \
+       || echo 'could not prune the build cache' >&2; }"
 
 # Web search for OpenCode workers: SearXNG behind an HTTP MCP server
 # (search/compose.yml). The SearXNG secret is generated once on the host and

@@ -596,6 +596,13 @@ class DeployTests(unittest.TestCase):
         self.assertLess(log[build].index("python3 -m fleet.image_smoke"),
                         log[build].index("worker-image.env"))
 
+    def test_a_published_image_trims_the_build_cache(self):
+        _, log = self.deploy()
+        build = log[self.index(log, "docker build")]
+        self.assertIn("docker builder prune -f --max-used-space 8GB", build)
+        self.assertLess(build.index("worker-image.env"), build.index("docker builder prune"))
+        self.assertIn("|| echo 'could not prune the build cache' >&2", build)
+
     def test_missing_active_messenger_image_stops_before_build(self):
         result, log = self.deploy(pin_fails=True, ok=False)
         self.assertNotEqual(result.returncode, 0)
