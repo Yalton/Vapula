@@ -97,6 +97,10 @@ def scan(repo, result, *, error=""):
                      "modules": row["modules"], "created": result.get("created", 0),
                      "deferred": row["deferred"], "upkeep_created": bool(result.get("upkeep_created")),
                      "new_issues": result.get("new_issues", [])}
+            if result.get("upkeep_gaps"):
+                # A source that did not answer is surfaced, never shown as clean.
+                event["evidence"] = "Upkeep check incomplete:\n" + "\n".join(
+                    f"- {gap}" for gap in result["upkeep_gaps"])
         event["at"] = datetime.now(timezone.utc).isoformat()
         row["events"].append(event)
         row["events"] = row["events"][-MAX_EVENTS:]

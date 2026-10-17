@@ -145,6 +145,14 @@ class EnrollmentAPITests(unittest.TestCase):
         self.assertEqual(listed["modules"], 2)
         self.assertEqual(listed["events"][-1]["created"], 0)
 
+    def test_upkeep_gaps_are_shown_on_the_scan_event(self):
+        maintenance_view.scan("o/go", {"status": "scanned", "inventory": {"modules": []},
+                                        "created": 0, "deferred": 0,
+                                        "upkeep_gaps": ["eol did not answer: timeout"]})
+        event = self.call("GET", "/api/maintenance/repos")[1]["repos"]["o/go"]["events"][-1]
+        self.assertIn("Upkeep check incomplete", event["evidence"])
+        self.assertIn("eol did not answer: timeout", event["evidence"])
+
     def test_rejects_unprotected_and_unwritable_repos_before_writing(self):
         for field in ("protected", "push"):
             setattr(self.git, field, False)

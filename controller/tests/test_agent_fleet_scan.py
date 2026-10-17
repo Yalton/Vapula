@@ -5154,6 +5154,34 @@ class BeadWorkerTests(unittest.TestCase):
         commit.assert_not_called()
         push.assert_not_called()
 
+    def test_upkeep_candidate_without_a_controller_check_is_retained_not_published(self):
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "base", True, "dirty")
+        bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", issue=30,
+                      source_bead="", source_database="", maintenance_issue="yes",
+                      maintenance_target_kind="end_of_support", maintenance_target_id="v2.5.0",
+                      maintenance_target_component="example.test/kiloton",
+                      candidate_workspace="/projects/c", candidate_branch="fix/issue-30",
+                      starting_sha="base", **worker_metadata())
+        with patch.object(scan, "worker_terminal_status", return_value="ERROR"), \
+                patch.object(scan.server_beads, "held", return_value=True), \
+                patch.object(scan, "stop_and_revoke"), \
+                patch.object(scan.isolation, "reclaim_candidate"), \
+                patch.object(scan, "ingest_discoveries", return_value=[]), \
+                patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
+                patch.object(scan.tamper, "candidate_findings", return_value=[]), \
+                patch.object(scan, "mark_repair_stuck") as stuck, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan.recovery, "commit") as commit, \
+                patch.object(scan.recovery, "push") as push, \
+                patch.object(scan, "note_view_result"), \
+                patch("builtins.print"):
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+        self.assertIn("end-of-support", stuck.call_args.args[2])
+        commit.assert_not_called()
+        push.assert_not_called()
+
     def test_finalize_never_commits_a_core_dump_the_worker_left(self):
         # A crashing browser in the worker wrote /workspace/core beside the real change.
         elf_core = b"\x7fELF\x02\x01\x01" + bytes(9) + (4).to_bytes(2, "little") + bytes(46)

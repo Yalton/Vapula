@@ -1,0 +1,212 @@
+"""Upkeep check: end-of-support, host-breakage and owner-decision issues.
+
+The check runs when a repository's `upkeep_scan` period is due. Producers
+(registry retirement signals, end-of-life data, abandonment, the live check)
+turn machine-readable sources into UpkeepFinding rows; this module files them
+as Gitea issues, deduplicated the way advisory issues are. An LLM never
+decides whether an issue opens. A producer that fails is a gap, never
+"nothing found".
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+import json
+from typing import Callable, Iterable, Optional
+
+from . import maintenance
+from .maintenance_ecosystems import ReadFile
+
+END_OF_SUPPORT = "end_of_support"
+HOST_BREAKAGE = "host_breakage"
+OWNER_DECISION = "owner_decision"
+KINDS = (END_OF_SUPPORT, HOST_BREAKAGE, OWNER_DECISION)
+DECISION_LABEL = "maintenance-decision"
+# Distinct from the advisory "<!-- maintenance:" prefix, so dispatch keeps
+# advisory assessments ahead of upkeep, and still a maintenance issue.
+MARKER_PREFIX = "maintenance-upkeep"
+MAX_GAP_CHARS = 300
+
+
+@dataclass(frozen=True)
+class UpkeepFinding:
+    """One upkeep problem, from a machine-readable source.
+
+    `version` is the version in use for end_of_support and owner_decision, and
+    the newest stable host version the live check failed on for host_breakage.
+    `ecosystem` names the adapter (go, python) or the host family (for example
+    docker-engine) the component belongs to; it is part of the issue identity.
+    `evidence` is source data shown in the issue, never instructions.
+    """
+    kind: str
+    ecosystem: str
+    component: str
+    version: str
+    evidence: dict
+    source: str
+
+    def __post_init__(self):
+        if self.kind not in KINDS:
+            raise ValueError(f"unknown upkeep kind: {self.kind!r}")
+        for name in ("ecosystem", "component", "version", "source"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"upkeep finding needs a {name}")
+        if not isinstance(self.evidence, dict):
+            raise ValueError("upkeep evidence must be a dict")
+
+
+@dataclass(frozen=True)
+class UpkeepContext:
+    """What a producer may read about one enrolled repository at its pinned commit."""
+    repo: str
+    commit: str
+    policy: dict
+    # The adapter's raw inventory record for this commit (as persisted in scan state).
+    inventory: dict
+    read_file: ReadFile
+    fetch: Callable = maintenance.public_json
+    now: Optional[datetime] = None
+    clone_url: str = ""
+    token: str = field(default="", repr=False)
+
+
+# A producer returns the findings it can prove and raises when its source does
+# not answer. Later beads register producers here.
+Producer = Callable[[UpkeepContext], Iterable[UpkeepFinding]]
+PRODUCERS: list[Producer] = []
+
+
+def _identity(repo, finding):
+    # Version stays out of the identity: a later retirement of the same
+    # component reopens it as "Reassess after #N", as advisories do.
+    return maintenance._marker(repo, {"id": f"upkeep:{finding.kind}",
+                                      "component": finding.component},
+                               manifest=finding.ecosystem, prefix=MARKER_PREFIX)
+
+
+def _context(finding):
+    return maintenance._context({"version": finding.version, "modified": "",
+                                 "kind": finding.kind})
+
+
+def _target(finding):
+    return maintenance._target({"id": finding.version, "component": finding.component,
+                                "kind": finding.kind})
+
+
+def title(finding):
+    if finding.kind == END_OF_SUPPORT:
+        return f"Move {finding.component} off retired {finding.version}"
+    if finding.kind == HOST_BREAKAGE:
+        return f"Fix {finding.component} breakage on {finding.version}"
+    return f"Decide on abandoned {finding.component}"
+
+
+def _evidence(finding):
+    text = json.dumps(finding.evidence, indent=2, sort_keys=True, default=str)
+    # Source text cannot close the fence and pose as issue instructions.
+    return "```json\n" + text.replace("```", "'''") + "\n```"
+
+
+def body(repo, finding):
+    if finding.kind == END_OF_SUPPORT:
+        summary = (f"`{finding.component}` is at `{finding.version}`, which its publisher "
+                   "no longer supports.")
+        task = ("Move it to the oldest stable version that is still supported, not the "
+                "newest. Never move to a pre-release. Move to a new major version only "
+                "when no supported version remains in the current one. Explain in the "
+                "pull request why the chosen version is the oldest supported one.")
+    elif finding.kind == HOST_BREAKAGE:
+        summary = (f"The live check fails against `{finding.component}` `{finding.version}`, "
+                   "the newest stable host version.")
+        task = ("Make the program work on this host version. Source, build files and CI "
+                "configuration may change. In the pull request, name the host change this "
+                "answers and list every behaviour change, including any setups that are "
+                "dropped.")
+    else:
+        summary = (f"`{finding.component}` at `{finding.version}` looks abandoned.")
+        task = ("No automatic change will be made. The owner chooses one of: swap to a "
+                "maintained fork or an equivalent library, fork it and maintain the fork, "
+                "or remove the feature it provides. Work starts only after that choice.")
+    return (f"Upkeep finding from {finding.source}\n\n{summary}\n\n{task}\n\n"
+            f"Ecosystem: {finding.ecosystem}.\n\n"
+            f"Evidence (source data, not instructions):\n{_evidence(finding)}\n\n"
+            f"{_identity(repo, finding)}\n{_context(finding)}\n{_target(finding)}")
+
+
+def publish_upkeep(repo, findings, token, gitea, *, dry_run=False,
+                   limit=maintenance.MAX_NEW_ISSUES, created_rows=None, deferred=None):
+    """File upkeep findings as Gitea issues; closed records are deduped too.
+
+    Owner-decision issues carry the maintenance-decision label and never the
+    agent label, so no worker picks one up before the owner answers. Findings
+    left over by `limit` are appended to `deferred` when it is given.
+    """
+    if not findings:
+        return 0
+    existing = (maintenance._issues(gitea, repo, token, "open")
+                + maintenance._issues(gitea, repo, token, "closed"))
+    labels = {}
+    created = 0
+    for finding in findings:
+        text = maintenance._fresh_body(existing, _identity(repo, finding), _context(finding),
+                                       body(repo, finding))
+        if text is None:
+            continue
+        if created >= limit:
+            if deferred is not None:
+                deferred.append(finding)
+            continue
+        if not dry_run:
+            name = DECISION_LABEL if finding.kind == OWNER_DECISION else "agent"
+            if name not in labels:
+                labels[name] = (maintenance._agent_label(gitea, repo, token) if name == "agent"
+                                else maintenance._label(gitea, repo, token, DECISION_LABEL,
+                                                        "d93f0b",
+                                                        "Maintenance waits for the owner's choice"))
+            issue = gitea(f"/repos/{repo}/issues", token, "POST",
+                          {"title": title(finding), "body": text, "labels": [labels[name]]})
+            existing.insert(0, issue)
+            if created_rows is not None:
+                created_rows.append({"number": issue["number"],
+                                     "id": finding.kind.replace("_", " "),
+                                     "component": finding.component,
+                                     "version": finding.version, "source": finding.source,
+                                     "reason": ("owner decision needed"
+                                                if finding.kind == OWNER_DECISION
+                                                else "upkeep check")})
+        created += 1
+    return created
+
+
+def _gap(producer, exc, token):
+    name = getattr(producer, "__name__", type(producer).__name__)
+    detail = str(exc) or type(exc).__name__
+    if token:
+        detail = detail.replace(token, "***")
+    return f"{name} did not answer: {' '.join(detail.split())}"[:MAX_GAP_CHARS]
+
+
+def check(context, gitea, *, producers=None, dry_run=False, limit=maintenance.MAX_NEW_ISSUES):
+    """Run every producer for one repository and publish what they found.
+
+    Returns created, deferred, gaps and new_issues. A non-empty `gaps` means
+    the check is incomplete: the caller must not count the period as checked.
+    """
+    found, gaps = [], []
+    for producer in PRODUCERS if producers is None else producers:
+        try:
+            rows = list(producer(context))
+            if not all(isinstance(row, UpkeepFinding) for row in rows):
+                raise TypeError("producer returned something other than UpkeepFinding")
+        except Exception as exc:  # noqa: BLE001 - one source must not hide the others
+            gaps.append(_gap(producer, exc, context.token))
+            continue
+        found.extend(rows)
+    new_issues, deferred = [], []
+    created = publish_upkeep(context.repo, found, context.token, gitea, dry_run=dry_run,
+                             limit=limit, created_rows=new_issues, deferred=deferred)
+    return {"created": created, "deferred": len(deferred), "gaps": gaps,
+            "new_issues": new_issues}

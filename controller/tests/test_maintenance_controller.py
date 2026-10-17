@@ -175,6 +175,47 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertEqual(save.call_args.args, ("b1",))
         self.assertEqual(save.call_args.kwargs["candidate_commit"], head)
 
+    def test_refreshed_upkeep_head_fails_closed_without_raising(self):
+        old, head = "a" * 40, "b" * 40
+        bead = {"id": "b1", "status": "in_progress", "metadata": {
+            "repo": "mine/watchtower", "maintenance_issue": "yes",
+            "maintenance_target_kind": "host_breakage", "maintenance_target_id": "29.0.0",
+            "maintenance_target_component": "docker-engine",
+            "phase": scanner.PHASE_AWAITING_CI, "candidate_commit": old}}
+        pull = {"number": 7, "head": {"sha": head, "ref": "fix/issue-2"}}
+        with patch.object(scanner, "verify_deferred", return_value=False), \
+                patch.object(scanner, "project_settings", return_value={"verify_command": "go test ./..."}), \
+                patch.object(scanner, "extend_deadline_for_verify"), \
+                patch.object(scanner.recovery, "is_ancestor", return_value=True), \
+                patch.object(scanner.recovery, "prepare", side_effect=lambda path, *args, **kwargs: (path, head)), \
+                patch.object(scanner.recovery, "verify", return_value=scanner.recovery.Verification(True, "passed")), \
+                patch.object(scanner.tamper, "committed_findings", return_value=[]), \
+                patch.object(scanner, "gitea", return_value={"head": {"sha": head}}), \
+                patch.object(scanner.beads, "set_metadata") as save, \
+                patch("builtins.print") as printed:
+            self.assertFalse(scanner.reverify_refreshed_maintenance_head(
+                "mine/watchtower", pull, bead, "token"))
+        save.assert_not_called()
+        self.assertIn("host-breakage", str(printed.call_args_list))
+
+    def test_worker_prompt_carries_upkeep_instructions_by_target_kind(self):
+        from fleet import maintenance_upkeep
+        def body(kind):
+            return maintenance_upkeep.body("mine/a", maintenance_upkeep.UpkeepFinding(
+                kind, "go", "example.test/kiloton", "v2.5.0", {}, "go list"))
+        retired = scanner.maintenance_step(body("end_of_support"))
+        self.assertIn("oldest stable version that is still supported", retired)
+        self.assertIn("Never choose a pre-release", retired)
+        self.assertIn("Explain in your final report", retired)
+        self.assertNotIn(scanner.maintenance.REGRESSION_FILE, retired)
+        broken = scanner.maintenance_step(body("host_breakage"))
+        self.assertIn("list every behaviour change", broken)
+        self.assertIn("oldest supported host version", broken)
+        advisory = scanner.maintenance_step("<!-- maintenance:abc -->")
+        self.assertIn(scanner.maintenance.REGRESSION_FILE, advisory)
+        self.assertNotIn("pre-release", advisory)
+        self.assertEqual(scanner.maintenance_step("plain ticket"), "")
+
     def test_committed_test_tampering_blocks_refreshed_head(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

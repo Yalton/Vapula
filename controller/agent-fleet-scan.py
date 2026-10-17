@@ -1212,6 +1212,16 @@ def merge_ready_pulls(repo, branch, bot, token):
     return merged
 
 
+# Upkeep kinds whose fixes no controller check proves yet (retirement gone
+# from the resolved graph, live check at both ends). Their candidates fail
+# closed instead of publishing on verify_command alone.
+UNPROVEN_TARGET_KINDS = frozenset({"end_of_support", "host_breakage", "owner_decision"})
+
+
+def unproven_target(kind):
+    return f"no controller check proves {kind.replace('_', '-')} fixes yet"
+
+
 def reverify_refreshed_maintenance_head(repo, pull, bead, token):
     """Accept a base-refresh SHA only after repeating the source maintenance gates."""
     metadata = (bead or {}).get("metadata") or {}
@@ -1260,6 +1270,8 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
                     baseline_commit=metadata.get("maintenance_baseline_commit"))
             elif kind in (None, ""):
                 passed, detail = True, ""
+            elif kind in UNPROVEN_TARGET_KINDS:
+                passed, detail = False, unproven_target(kind)
             else:
                 raise RuntimeError(f"unknown maintenance target kind: {kind}")
             if not passed:
@@ -4482,6 +4494,11 @@ def _finalize_terminal_candidate(bead, token):
                 repair(maintenance_check)
                 return True
             beads.set_metadata(bead["id"], maintenance_baseline_commit=candidate.head)
+        elif metadata.get("maintenance_target_kind") in UNPROVEN_TARGET_KINDS:
+            mark_repair_stuck(bead, token, unproven_target(metadata["maintenance_target_kind"]))
+            note_view_result(worker.container, "Candidate retained: no controller check proves "
+                             "this upkeep fix yet.", failed=True)
+            return True
         if maintenance_check:
             beads.set_metadata(bead["id"], maintenance_check=maintenance_check)
             metadata = {**metadata, "maintenance_check": maintenance_check}
@@ -4582,6 +4599,9 @@ def _finalize_conflict_candidate(bead, token):
                 if not passed:
                     mark_repair_stuck(bead, token, detail)
                     return True
+            elif metadata.get("maintenance_target_kind") in UNPROVEN_TARGET_KINDS:
+                mark_repair_stuck(bead, token, unproven_target(metadata["maintenance_target_kind"]))
+                return True
             commit = recovery.commit_conflict(candidate, head, base,
                                               f"Resolve integration conflict for {subject}")
             set_phase(bead, PHASE_CONFLICT_VERIFYING, candidate_commit=commit,
@@ -4956,6 +4976,48 @@ def provider_usage():
     return used
 
 
+UPKEEP_STEPS = {
+    "end_of_support": (
+        "This issue reports a retired version. Move the component to the oldest "
+        "stable version that is still supported, not the newest: when the publisher "
+        "has release lines with published support, a version is supported while its "
+        "line is; otherwise it is supported unless it is itself retracted, yanked or "
+        "deprecated. Stay within the current major version when one exists, and move "
+        "to a new major version (including a Go /vN module path) only when no "
+        "supported version remains in it. Never choose a pre-release (alpha, beta, "
+        "rc). Change only dependency manifests, lockfiles and tests, and do not add "
+        "new direct dependencies. Explain in your final report why the chosen "
+        "version is the oldest supported one.\n"),
+    "host_breakage": (
+        "This issue reports that the program breaks on the newest stable version of a "
+        "host component. Make it work there while still working on the oldest "
+        "supported host version. Source, build files (Dockerfiles, toolchain "
+        "directives) and CI configuration may change. Dropping setups outside the "
+        "supported range is allowed. In your final report, name the host change this "
+        "answers and list every behaviour change, including any dropped setups.\n"),
+}
+
+
+def maintenance_step(body):
+    """Worker instructions for a maintenance issue, by its target kind."""
+    if not maintenance.is_maintenance_issue(body):
+        return ""
+    step = ("For this maintenance issue, establish whether the source is affected. "
+            "If you cannot produce a verified patch, make no source changes and write "
+            f"{maintenance.OUTCOME_FILE} in the workdir as JSON with exactly "
+            "{\"status\": \"not_applicable\" or \"unresolved\", "
+            "\"evidence\": \"at least 20 characters of concrete source-backed reasoning\"}. "
+            "Never call an uncertain finding fixed. " + MAINTENANCE_DISCOVERY_RULE + "\n")
+    kind = (maintenance.target_from_issue(body) or {}).get("kind")
+    if kind in UPKEEP_STEPS:
+        return step + UPKEEP_STEPS[kind]
+    return step + ("For an application security patch, add a focused regression check "
+                   "that fails against the starting source and passes after your change. "
+                   f"Write {maintenance.REGRESSION_FILE} with JSON keys `command`, `test_paths`, "
+                   "optional `fixture_paths`, `expected_failure`, and `evidence`. "
+                   "The old run must show the expected assertion failure.\n")
+
+
 def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
           on_worker=None, view=None, bead=None):
     number = issue["number"]
@@ -4980,19 +5042,7 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
         issue_title=issue.get("title", ""), issue_body=issue.get("body", ""),
         verify_command=settings.get("verify_command", "python -m unittest discover -s tests -v"),
         memory_step=memory_step, module_step=module_prompt(modules),
-        maintenance_step=(
-            "For this maintenance issue, establish whether the source is affected. "
-            "If you cannot produce a verified patch, make no source changes and write "
-            f"{maintenance.OUTCOME_FILE} in the workdir as JSON with exactly "
-            "{\"status\": \"not_applicable\" or \"unresolved\", "
-            "\"evidence\": \"at least 20 characters of concrete source-backed reasoning\"}. "
-            "Never call an uncertain finding fixed. " + MAINTENANCE_DISCOVERY_RULE + "\n"
-            "For an application security patch, add a focused regression check "
-            "that fails against the starting source and passes after your change. "
-            f"Write {maintenance.REGRESSION_FILE} with JSON keys `command`, `test_paths`, "
-            "optional `fixture_paths`, `expected_failure`, and `evidence`. "
-            "The old run must show the expected assertion failure.\n"
-            if maintenance.is_maintenance_issue(issue.get("body")) else ""),
+        maintenance_step=maintenance_step(issue.get("body")),
     )
     if dry_run:
         label = f"{repo} {bead_id}" if bead_id else f"{repo}#{number}"
@@ -5182,6 +5232,8 @@ def run_maintenance_discovery(repos, token, dry_run):
                 print(f"  {repo}: maintenance inventory {len(result['inventory']['modules'])} "
                       f"module(s), {result['created']} candidate(s), "
                       f"{result['deferred']} deferred")
+                for gap in result.get("upkeep_gaps") or ():
+                    print(f"  {repo}: upkeep check gap ({one_line(gap, token)})", file=sys.stderr)
         except Exception as exc:  # one repository must not halt the others
             maintenance_failed = True
             detail = one_line(exc, token)

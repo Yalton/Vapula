@@ -32,6 +32,9 @@ GITHUB = "https://api.github.com"
 MAX_NEW_ISSUES = 5
 OUTCOME_FILE = ".fleet-maintenance-outcome.json"
 REGRESSION_FILE = ".fleet-maintenance-regression.json"
+# Advisory targets, then the upkeep kinds filed by maintenance_upkeep.
+TARGET_KINDS = frozenset({"dependency", "application",
+                          "end_of_support", "host_breakage", "owner_decision"})
 
 
 def public_json(url, payload=None):
@@ -136,11 +139,11 @@ def findings(inventory, upstream, fetch=public_json, reachability=None, ecosyste
     return _rank_findings(found, reachability or {})
 
 
-def _marker(repo, finding, manifest="go.mod"):
+def _marker(repo, finding, manifest="go.mod", prefix="maintenance"):
     # The manifest name is part of each issue's identity; Go keeps go.mod so
     # issues created before adapters existed still deduplicate.
     key = f"{repo}\0{finding['id']}\0{finding['component']}\0{manifest}"
-    return "<!-- maintenance:" + hashlib.sha256(key.encode()).hexdigest() + " -->"
+    return f"<!-- {prefix}:" + hashlib.sha256(key.encode()).hexdigest() + " -->"
 
 
 def _context(finding):
@@ -167,7 +170,7 @@ def target_from_issue(body):
     except (ValueError, TypeError, binascii.Error):
         return None
     if (not isinstance(value, dict) or set(value) != {"id", "component", "kind"}
-            or value["kind"] not in {"dependency", "application"}):
+            or value["kind"] not in TARGET_KINDS):
         return None
     return value
 
@@ -360,13 +363,30 @@ def _issues(gitea, repo, token, state):
     raise ValueError("maintenance issue pagination limit reached")
 
 
-def _agent_label(gitea, repo, token):
+def _label(gitea, repo, token, name, color, description):
     labels = gitea(f"/repos/{repo}/labels?limit=100", token) or []
-    found = next((row["id"] for row in labels if row.get("name") == "agent"), None)
+    found = next((row["id"] for row in labels if row.get("name") == name), None)
     if found is not None:
         return found
     return gitea(f"/repos/{repo}/labels", token, "POST",
-                 {"name": "agent", "color": "2da44e", "description": "Fleet work"})["id"]
+                 {"name": name, "color": color, "description": description})["id"]
+
+
+def _agent_label(gitea, repo, token):
+    return _label(gitea, repo, token, "agent", "2da44e", "Fleet work")
+
+
+def _fresh_body(existing, marker, context, body):
+    """Return the body to file, or None when this identity and context exist."""
+    if any(marker in (issue.get("body") or "") and context in (issue.get("body") or "")
+           for issue in existing):
+        return None
+    prior = next((issue for issue in existing if marker in (issue.get("body") or "")), None)
+    if prior:
+        # Beads never reopens a completed projection, even if its Gitea
+        # issue remains open after an unresolved or no-patch assessment.
+        return f"Reassess after #{prior['number']}.\n\n" + body
+    return body
 
 
 def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_ISSUES,
@@ -391,14 +411,9 @@ def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_I
                 "check and report remaining risk. If not applicable or blocked, "
                 "record the evidence as a maintenance outcome.\n\n"
                 f"{marker}\n{context}\n{_target(row)}")
-        if any(marker in (issue.get("body") or "") and context in (issue.get("body") or "")
-               for issue in existing):
+        body = _fresh_body(existing, marker, context, body)
+        if body is None:
             continue
-        prior = next((issue for issue in existing if marker in (issue.get("body") or "")), None)
-        if prior:
-            # Beads never reopens a completed projection, even if its Gitea
-            # issue remains open after an unresolved or no-patch assessment.
-            body = f"Reassess after #{prior['number']}.\n\n" + body
         if created >= limit:
             break
         if not dry_run:
@@ -551,8 +566,24 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
         previous["policy"] = policy
         previous["deferred"] = result["deferred"]
     if upkeep_due:
-        # The period only paces later upkeep checks; it never files an issue itself.
-        previous["last_upkeep_period"] = period
+        from . import maintenance_upkeep  # imports this module
+        upkeep = maintenance_upkeep.check(
+            maintenance_upkeep.UpkeepContext(
+                repo=repo, commit=commit, policy=policy, inventory=result["inventory"] or {},
+                read_file=lambda name: fetch_file(repo, name, token, ref=commit),
+                fetch=fetch_public, now=now, clone_url=repo_info.get("clone_url") or "",
+                token=token),
+            gitea, dry_run=dry_run,
+            # Advisories and upkeep share the per-scan issue cap.
+            limit=max(0, policy["max_new_issues"] - result["created"]))
+        result["upkeep_created"] = upkeep["created"] > 0
+        result["upkeep_gaps"] = upkeep["gaps"]
+        result.setdefault("new_issues", []).extend(upkeep["new_issues"])
+        result["upkeep_deferred"] = upkeep["deferred"]
+        # A source that did not answer leaves the period unchecked, so the next
+        # scan retries it instead of treating the gap as "nothing found".
+        if not upkeep["gaps"]:
+            previous["last_upkeep_period"] = period
     if not dry_run:
         state_dir.mkdir(parents=True, exist_ok=True)
         temporary = state_path.with_suffix(".tmp")
