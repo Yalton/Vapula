@@ -15,7 +15,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-SRC = Path(__file__).parent
+SRC = Path(__file__).resolve().parents[1]
+UNITS = SRC / "systemd"
+SCRIPTS = SRC / "scripts"
 FAKE_SSH = textwrap.dedent("""\
     #!/usr/bin/env python3
     import hashlib, os, sys
@@ -45,11 +47,19 @@ FAKE_SSH = textwrap.dedent("""\
     if "beads-dolt.service" in command and "FAKE_BEADS_HOME" in os.environ:
         # The beads install runs as real shell against fake sudo/systemctl, so
         # which running units it restarts is the script's own decision.
-        import subprocess
-        command = (command.replace("/tmp/fleet-deploy.ABCDEFGHIJ", os.environ["FAKE_SRC"])
+        import shutil, subprocess, tempfile
+        # deploy.sh scp'd these from systemd/ and scripts/ into one stage dir.
+        stage = tempfile.mkdtemp()
+        for name in ("beads-dolt.service", "beads-backup.service", "beads-backup.timer"):
+            shutil.copy(os.path.join(os.environ["FAKE_SRC"], "systemd", name), stage)
+        for name in ("beads-firewall.sh", "beads-backup.sh"):
+            shutil.copy(os.path.join(os.environ["FAKE_SRC"], "scripts", name), stage)
+        command = (command.replace("/tmp/fleet-deploy.ABCDEFGHIJ", stage)
                    .replace("/usr/local/bin/dolt", "/bin/sh"))
         env = {**os.environ, "HOME": os.environ["FAKE_BEADS_HOME"]}
-        sys.exit(subprocess.run(["bash", "-c", command], env=env).returncode)
+        code = subprocess.run(["bash", "-c", command], env=env).returncode
+        shutil.rmtree(stage)
+        sys.exit(code)
     if "io-accounting:" in command:
         if "FAKE_IO_ETC" not in os.environ:
             print(os.environ.get("FAKE_IO_STATE", "io-accounting: unchanged"))
@@ -245,7 +255,7 @@ class DeployTests(unittest.TestCase):
                 for d in (units, home / ".local/bin", home / "beads-server", Path(tmp) / "sbin"):
                     d.mkdir(parents=True)
                 for unit, (_, same) in beads.items():
-                    (units / unit).write_text((SRC / unit).read_text() if same else "old\n")
+                    (units / unit).write_text((UNITS / unit).read_text() if same else "old\n")
                 (Path(tmp) / "sbin" / "sudo").write_text(FAKE_SUDO)
                 (Path(tmp) / "sbin" / "sudo").chmod(0o755)
                 beads_env = {"FAKE_BEADS_HOME": str(home),
@@ -359,7 +369,7 @@ class DeployTests(unittest.TestCase):
                      "--port 3307", "--remotesapi-port 50051"):
             self.assertIn(part, start)
         self.assertNotIn("0.0.0.0", start)
-        self.assertNotIn("password", (SRC / "beads-dolt.service").read_text().lower())
+        self.assertNotIn("password", (UNITS / "beads-dolt.service").read_text().lower())
 
     def test_backups_run_nightly_and_catch_up(self):
         timer = self.unit_values("beads-backup.timer")
@@ -375,7 +385,7 @@ class DeployTests(unittest.TestCase):
                             f'case "$1" in -C) exit {check_rc} ;; esac\nexit 0\n')
             fake.chmod(0o755)
             env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}
-            subprocess.run(["sh", str(SRC / "beads-firewall.sh")], env=env, check=True)
+            subprocess.run(["sh", str(SCRIPTS / "beads-firewall.sh")], env=env, check=True)
             return log.read_text().splitlines()
 
     NETWORK_ID = "5f7a67ecd1267bf1fdea5cc3e419abfe092e4d0af5301217b6f4bae33d38f6fb"
@@ -410,7 +420,7 @@ class DeployTests(unittest.TestCase):
                 (tmp / "net" / name).mkdir(parents=True)
             env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "FAKE_RULES": str(state),
                    "FAKE_LOG": str(tmp / "iptables.log"), "FLEET_SYS_NET": str(tmp / "net")}
-            result = subprocess.run(["sh", str(SRC / "vapula-firewall.sh"), *args], env=env,
+            result = subprocess.run(["sh", str(SCRIPTS / "vapula-firewall.sh"), *args], env=env,
                                     capture_output=True, text=True)
             chains = json.loads(state.read_text())
             log = (tmp / "iptables.log").read_text().splitlines() if (tmp / "iptables.log").exists() else []
@@ -857,7 +867,7 @@ class DeployTests(unittest.TestCase):
         self.assertIn("vapula restart pending", result.stderr)
 
     def test_broker_unit_is_sandboxed_without_needing_user_namespaces(self):
-        unit = (SRC / "fleet-broker.service").read_text()
+        unit = (UNITS / "fleet-broker.service").read_text()
         settings = dict(line.split("=", 1) for line in unit.splitlines()
                         if "=" in line and not line.startswith("#"))
         for key in ("NoNewPrivileges", "LockPersonality", "RestrictRealtime", "RestrictSUIDSGID"):
@@ -874,7 +884,7 @@ class DeployTests(unittest.TestCase):
     @staticmethod
     def unit_values(name):
         values = {}
-        for line in (SRC / name).read_text().splitlines():
+        for line in (UNITS / name).read_text().splitlines():
             if "=" in line and not line.startswith("#"):
                 key, value = line.split("=", 1)
                 values.setdefault(key, []).append(value)
@@ -991,7 +1001,7 @@ class DeployTests(unittest.TestCase):
 
     def test_units_leave_models_endpoint_and_threshold_to_the_settings(self):
         for unit in ("vapula.service", "agent-fleet-scan.service"):
-            text = (SRC / unit).read_text()
+            text = (UNITS / unit).read_text()
             for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL", "FLEET_OPENCODE_BASE_URL",
                          "FLEET_USAGE_THRESHOLD"):
                 self.assertNotIn(name, text, f"{unit} sets {name}; fleet-settings.json owns it")
@@ -1014,7 +1024,7 @@ class DeployTests(unittest.TestCase):
         for unit in ("vapula.service", "agent-fleet-scan.service"):
             with self.subTest(unit):
                 self.assertIn("EnvironmentFile=-%h/.config/agent-fleet/search.env",
-                              (SRC / unit).read_text())
+                              (UNITS / unit).read_text())
 
     def test_the_catalog_answers_before_its_url_is_handed_to_workers(self):
         _, log = self.deploy()
@@ -1027,7 +1037,7 @@ class DeployTests(unittest.TestCase):
         for unit in ("vapula.service", "agent-fleet-scan.service"):
             with self.subTest(unit):
                 self.assertIn("EnvironmentFile=-%h/.config/agent-fleet/catalog.env",
-                              (SRC / unit).read_text())
+                              (UNITS / unit).read_text())
 
     def test_search_uses_the_webbox_searxng_and_mcp_listens_only_where_workers_reach_it(self):
         compose = (SRC / "search/compose.yml").read_text()
@@ -1037,7 +1047,7 @@ class DeployTests(unittest.TestCase):
         self.assertNotIn("0.0.0.0:", compose.replace("MCP_HTTP_HOST=0.0.0.0", ""))
 
     def test_vapula_unit_is_a_plain_lan_service_without_test_overrides(self):
-        unit = (SRC / "vapula.service").read_text()
+        unit = (UNITS / "vapula.service").read_text()
         self.assertNotIn("VAPULA_SKIP_WRITE_CHECK", unit)
         self.assertIn("VAPULA_PORT=8800", unit)
         self.assertIn("Restart=on-failure", unit)

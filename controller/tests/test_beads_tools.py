@@ -20,7 +20,7 @@ from real_bd import native_bd
 
 REAL_BD = native_bd()
 
-BIN = Path(__file__).resolve().parents[1] / "bin"
+BIN = Path(__file__).resolve().parents[2] / "bin"
 FAKE_BD = textwrap.dedent("""\
     #!/bin/sh
     echo "$*" >> "$FAKE_LOG"

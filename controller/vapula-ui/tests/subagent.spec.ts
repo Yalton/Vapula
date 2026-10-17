@@ -1,6 +1,6 @@
 import { expect, test } from "./fixtures";
 
-// "Seeded subagent task" replays the real capture in fixtures/opencode/task-tool through
+// "Seeded subagent task" replays the real capture in controller/tests/fixtures/opencode/task-tool through
 // the harness translator (scripts/playwright-backend.py): the agent delegates with the
 // task tool, and the subagent runs glob, grep and write in its own session.
 test("a Task subagent's tool calls nest, collapsed, under the task call", async ({ page }) => {

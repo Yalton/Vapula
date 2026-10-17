@@ -4,7 +4,7 @@ import os
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parent / "vapula-ui" / "scripts" / "scratch_root.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "vapula-ui" / "scripts" / "scratch_root.py"
 spec = importlib.util.spec_from_file_location("scratch_root", SCRIPT)
 scratch_root = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scratch_root)

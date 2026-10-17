@@ -95,7 +95,7 @@ class PinnedOpenCodeTests(unittest.TestCase):
         """covers_pushes encodes how this OpenCode release's run loop answers queued users. A new
         pin must re-check prompt.ts runLoop (and the real-worker push probes) before changing
         PUSH_COVERAGE_OPENCODE_VERSION."""
-        dockerfile = (Path(__file__).parent / "worker-image" / "Dockerfile").read_text()
+        dockerfile = (Path(__file__).resolve().parents[1] / "worker-image" / "Dockerfile").read_text()
         pins = re.findall(r"opencode-ai@([0-9][0-9.]*)", dockerfile)
         self.assertEqual(len(pins), 1, f"expected one opencode-ai pin in worker-image/Dockerfile, found {pins}")
         self.assertEqual(pins[0], PUSH_COVERAGE_OPENCODE_VERSION,

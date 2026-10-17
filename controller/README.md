@@ -22,15 +22,17 @@ this directory. The running instance, its commands and gotchas are in
 | `catalog/` | Read-only Gitea catalog for the search-first skill |
 | `search/` | SearXNG behind an MCP server, for worker web search |
 | `worker-image/Dockerfile` | `python:3.13-slim-trixie` + Node 22 + `opencode-ai` + `@anthropic-ai/claude-code` |
-| `*.service`, `*.timer`, `systemd/`, `*-firewall.sh`, `beads-backup.sh` | Host units, drop-ins and scripts that `deploy.sh` installs |
+| `systemd/` | Host units and systemd drop-ins that `deploy.sh` installs |
+| `scripts/` | Host scripts that `deploy.sh` installs: the Vapula and beads firewalls, the beads backup |
+| `tests/` | The test suite, its fixtures and `conftest.py` |
 
 ## Testing and deploying
 
 Tests run from this directory:
 
 ```bash
-python3 -m unittest discover -q
-python3 -m pytest -q -p no:cacheprovider
+python3 -m unittest discover -q -s tests
+python3 -m pytest tests -q -p no:cacheprovider
 ```
 
 CI (`.gitea/workflows/ci.yml`) runs the pytest suite here. The Vapula UI

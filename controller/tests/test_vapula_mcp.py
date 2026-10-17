@@ -593,7 +593,7 @@ class VapulaCliTests(unittest.TestCase):
         env = {"PATH": "/usr/bin:/bin", "HOME": str(self.home), "VAPULA_URL": self.url}
         if token is not None:
             env["VAPULA_TOKEN"] = token
-        return subprocess.run([sys.executable, str(Path(__file__).parents[1] / "bin" / "vapula"), *args], env=env,
+        return subprocess.run([sys.executable, str(Path(__file__).resolve().parents[2] / "bin" / "vapula"), *args], env=env,
                               capture_output=True, text=True, timeout=30)
 
     def test_agents_prints_a_table_and_json(self):

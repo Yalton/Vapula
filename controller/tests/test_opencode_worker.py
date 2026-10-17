@@ -261,7 +261,7 @@ class ConfigTests(unittest.TestCase):
     def test_without_env_the_local_defaults_are_the_new_server_and_ornith(self):
         env = {k: v for k, v in os.environ.items() if k not in ("FLEET_OPENCODE_MODEL", "FLEET_OPENCODE_BASE_URL")}
         code = "from fleet import opencode_worker as w\nprint(w.MODEL, w.BASE_URL)"
-        out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parent, env=env,
+        out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], env=env,
                              capture_output=True, text=True, check=True).stdout.split()
         self.assertEqual(out, ["ornith-1.5-q4", "http://192.168.1.174:8080/v1"])
 

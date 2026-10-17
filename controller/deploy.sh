@@ -182,7 +182,7 @@ ssh "$HOST" "sudo python3 -m py_compile ${remote_files}"
 # Vapula's unit runs it before every start, and it creates a missing
 # network the same way. `network` only creates it; the port rules that keep
 # workers off Vapula's port 8800 are applied when Vapula restarts below.
-scp "$SRC/vapula-firewall.sh" "$HOST:$remote_stage/"
+scp "$SRC/scripts/vapula-firewall.sh" "$HOST:$remote_stage/"
 ssh "$HOST" "sudo install -m 0755 -o root -g root '$remote_stage/vapula-firewall.sh' /usr/local/sbin/vapula-firewall \
   && sudo /usr/local/sbin/vapula-firewall network"
 # An existing network is never recreated (workers may be attached), so prove
@@ -252,7 +252,7 @@ tar -C "$SRC" -cf - search | ssh "$HOST" "mkdir -p \$HOME/agent-fleet && rm -rf 
 # It holds no state, so it is restarted on every deploy. catalog.env hands its
 # URL to the scanner and Vapula only once it answers, so a failed start
 # leaves workers without the catalog rather than with a dead URL.
-scp "$SRC/fleet-catalog.service" "$HOST:/tmp/fleet-catalog.service"
+scp "$SRC/systemd/fleet-catalog.service" "$HOST:/tmp/fleet-catalog.service"
 ssh "$HOST" "install -m 0644 /tmp/fleet-catalog.service \$HOME/.config/systemd/user/fleet-catalog.service \
   && rm -f /tmp/fleet-catalog.service \
   && systemctl --user daemon-reload \
@@ -266,7 +266,7 @@ ssh "$HOST" "install -m 0644 /tmp/fleet-catalog.service \$HOME/.config/systemd/u
 
 # The broker must be up before the scan timer can ask it for grants. enable
 # --now starts it on first install and is a no-op while it already runs.
-scp "$SRC/fleet-broker.service" "$HOST:/tmp/fleet-broker.service"
+scp "$SRC/systemd/fleet-broker.service" "$HOST:/tmp/fleet-broker.service"
 # The unit's ReadWritePaths must exist before it starts.
 ssh "$HOST" "mkdir -p -m 0700 \$HOME/agent-fleet/broker \
   && install -m 0644 /tmp/fleet-broker.service \$HOME/.config/systemd/user/fleet-broker.service \
@@ -334,8 +334,8 @@ ssh "$HOST" "unit=\$HOME/.config/systemd/user/fleet-view.service; \
 # and installed dolt; until then the units are installed and left stopped.
 # enable --now leaves a running unit alone, so one whose file this deploy
 # changes is restarted; beads-backup.service is a oneshot the timer re-reads.
-scp "$SRC/beads-firewall.sh" "$SRC/beads-backup.sh" "$SRC/beads-dolt.service" \
-  "$SRC/beads-backup.service" "$SRC/beads-backup.timer" "$HOST:$remote_stage/"
+scp "$SRC/scripts/beads-firewall.sh" "$SRC/scripts/beads-backup.sh" "$SRC/systemd/beads-dolt.service" \
+  "$SRC/systemd/beads-backup.service" "$SRC/systemd/beads-backup.timer" "$HOST:$remote_stage/"
 beads_state="$(ssh "$HOST" "changed=; for u in beads-dolt.service beads-backup.timer; do \
     systemctl --user is-active --quiet \$u && ! cmp -s '$remote_stage/'\$u \$HOME/.config/systemd/user/\$u \
       && changed=\"\$changed \$u\"; done; \
@@ -380,8 +380,8 @@ ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fle
 # Keep the host timer and the deployed scanner in lockstep.  The unit runs the
 # scanner on the host from the controller directory against host-owned Beads
 # state. Restored last, to its pre-deploy state: image and broker exist.
-scp "$SRC/agent-fleet-scan.service" "$HOST:/tmp/agent-fleet-scan.service"
-scp "$SRC/agent-fleet-scan.timer" "$HOST:/tmp/agent-fleet-scan.timer"
+scp "$SRC/systemd/agent-fleet-scan.service" "$HOST:/tmp/agent-fleet-scan.service"
+scp "$SRC/systemd/agent-fleet-scan.timer" "$HOST:/tmp/agent-fleet-scan.timer"
 ssh "$HOST" "install -m 0644 /tmp/agent-fleet-scan.service \$HOME/.config/systemd/user/agent-fleet-scan.service \
   && install -m 0644 /tmp/agent-fleet-scan.timer \$HOME/.config/systemd/user/agent-fleet-scan.timer \
   && rm -f /tmp/agent-fleet-scan.service /tmp/agent-fleet-scan.timer \
@@ -390,8 +390,8 @@ ssh "$HOST" "install -m 0644 /tmp/agent-fleet-scan.service \$HOME/.config/system
 if [ "$scan_timer_state" != new ] && [ "${scan_timer_state#* }" = inactive ]; then
   echo "scan timer was stopped before this deploy; left stopped" >&2
 fi
-scp "$SRC/agent-fleet-watchdog.service" "$HOST:/tmp/agent-fleet-watchdog.service"
-scp "$SRC/agent-fleet-watchdog.timer" "$HOST:/tmp/agent-fleet-watchdog.timer"
+scp "$SRC/systemd/agent-fleet-watchdog.service" "$HOST:/tmp/agent-fleet-watchdog.service"
+scp "$SRC/systemd/agent-fleet-watchdog.timer" "$HOST:/tmp/agent-fleet-watchdog.timer"
 ssh "$HOST" "mkdir -p \$HOME/.local/state/agent-fleet \
  && install -m 0644 /tmp/agent-fleet-watchdog.service \$HOME/.config/systemd/user/agent-fleet-watchdog.service \
  && install -m 0644 /tmp/agent-fleet-watchdog.timer \$HOME/.config/systemd/user/agent-fleet-watchdog.timer \
@@ -411,7 +411,7 @@ ssh "$HOST" "mkdir -p \$HOME/.local/state/agent-fleet \
 (cd "$SRC/vapula-ui" && npm ci && npm run build)
 tar -C "$SRC/vapula-ui/dist" -cf - . | ssh "$HOST" "rm -rf \$HOME/agent-fleet/vapula-ui \
   && mkdir -p \$HOME/agent-fleet/vapula-ui && tar -C \$HOME/agent-fleet/vapula-ui -xf -"
-scp "$SRC/vapula.service" "$HOST:/tmp/vapula.service"
+scp "$SRC/systemd/vapula.service" "$HOST:/tmp/vapula.service"
 # Before vap-oek8.3 Vapula ran as fleet-messenger.service with its config in
 # ~/.config/agent-fleet/messenger.json and its database in
 # ~/.local/state/fleet-messenger. While that unit is installed, vapula.service

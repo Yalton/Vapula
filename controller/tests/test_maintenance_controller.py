@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
-spec = importlib.util.spec_from_file_location("live_fleet_scan", Path(__file__).with_name("agent-fleet-scan.py"))
+spec = importlib.util.spec_from_file_location("live_fleet_scan", Path(__file__).resolve().parents[1] / "agent-fleet-scan.py")
 scanner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scanner)
 

@@ -11,7 +11,7 @@ import textwrap
 import unittest
 from pathlib import Path
 
-SERVER = Path(__file__).resolve().parent.parent / "bin" / "fleet-handoff-mcp"
+SERVER = Path(__file__).resolve().parents[2] / "bin" / "fleet-handoff-mcp"
 
 # Logs each run's argv and cwd; fails a dry run when STUB_FAIL_DRY is set, the real run on STUB_FAIL_REAL.
 STUB = textwrap.dedent("""\

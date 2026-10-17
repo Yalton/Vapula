@@ -34,7 +34,7 @@ atexit.register(shutil.rmtree, _VIEW_TMP, True)
 os.environ["FLEET_VIEW_REGISTRY"] = os.path.join(_VIEW_TMP, "registry.json")
 os.environ["FLEET_OPENCODE_UNCONFIRMED"] = os.path.join(_VIEW_TMP, "opencode-unconfirmed.json")
 
-MODULE_PATH = Path(__file__).with_name("agent-fleet-scan.py")
+MODULE_PATH = Path(__file__).resolve().parents[1] / "agent-fleet-scan.py"
 SPEC = importlib.util.spec_from_file_location("agent_fleet_scan", MODULE_PATH)
 assert SPEC and SPEC.loader
 scan = importlib.util.module_from_spec(SPEC)
@@ -6690,7 +6690,7 @@ class ScannerVerifyDeadlineTests(unittest.TestCase):
 
     def test_the_longest_scan_fits_inside_the_watchdog_stale_limit(self):
         spec = importlib.util.spec_from_file_location(
-            "agent_fleet_watchdog", Path(__file__).with_name("agent-fleet-watchdog.py"))
+            "agent_fleet_watchdog", Path(__file__).resolve().parents[1] / "agent-fleet-watchdog.py")
         watchdog = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(watchdog)
         longest = (scan.SCAN_DEADLINE_SECONDS + scan.project.VERIFY_TIMEOUT_RANGE[1]

@@ -33,4 +33,4 @@ jobs:
           FLEET_AGENT_IMAGE: ci-has-no-fleet-worker-image
         # One worker per test module (loadfile), so module-level setup and
         # patches stay in one process.
-        run: python -m pytest -n 4 --dist loadfile -q -p no:cacheprovider --durations=10
+        run: python -m pytest tests -n 4 --dist loadfile -q -p no:cacheprovider --durations=10

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).parent / "beads-backup.sh"
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "beads-backup.sh"
 URL = "git@gitea.example:yalt/beads-backup.git"
 FAKE_DOLT = """#!/bin/sh
 echo "PW=${DOLT_CLI_PASSWORD:-} $*" >> "$FAKE_LOG"
