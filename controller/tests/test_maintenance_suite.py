@@ -285,13 +285,13 @@ class IntakeTests(unittest.TestCase):
             first = maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                           directory, now, fetch_public=self.public)
             self.assertEqual(first["created"], 1)
-            self.assertTrue(first["upkeep_created"])
-            self.assertEqual(len(api.issues), 2)
+            self.assertFalse(first["upkeep_created"])
+            self.assertEqual(len(api.issues), 1)
             second = maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                            directory, now + timedelta(days=1),
                                            fetch_public=self.public)
             self.assertEqual(second["created"], 0)
-            self.assertEqual(len(api.issues), 2)
+            self.assertEqual(len(api.issues), 1)
         security = api.issues[0]
         self.assertIn("GO-2099-0001", security["body"])
         self.assertIn("Establish applicability", security["body"])

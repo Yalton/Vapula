@@ -135,8 +135,7 @@ class EnrollmentAPITests(unittest.TestCase):
         def api(path, token, method="GET", payload=None):
             return self.git.request(path, method, payload)
         with patch.object(maintenance_go, "go_inventory", return_value={"modules": [{"name": "a", "version": "v1"}, {"name": "b", "version": "v1"}]}), \
-                patch.object(maintenance, "findings", return_value=[]), \
-                patch.object(maintenance, "upkeep_issue", return_value=False):
+                patch.object(maintenance, "findings", return_value=[]):
             result = maintenance.scan_repo("o/go", "secret", api, file_at_commit,
                                            Path(self.tmp.name) / "scan")
         self.assertEqual(result["status"], "scanned")

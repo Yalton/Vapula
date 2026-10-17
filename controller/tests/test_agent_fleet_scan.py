@@ -6909,8 +6909,7 @@ class MaintenancePauseTests(unittest.TestCase):
                     patch.object(scan, "gitea", side_effect=api), \
                     patch("fleet.maintenance_go.go_inventory", return_value={"modules": []}), \
                     patch.object(scan.maintenance, "findings", return_value=[]), \
-                    patch.object(scan.maintenance, "pending_findings", return_value=0), \
-                    patch.object(scan.maintenance, "upkeep_issue", return_value=False):
+                    patch.object(scan.maintenance, "pending_findings", return_value=0):
                 self.assertFalse(scan.run_maintenance_discovery(["o/go"], "token", False))
             self.assertNotIn("o/go", scan.maintenance_view.suppressed_repos())
             self.assertEqual(scan.maintenance_view.list_repos()["o/go"]["status"], "maintained")

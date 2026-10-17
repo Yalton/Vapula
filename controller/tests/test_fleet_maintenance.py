@@ -383,19 +383,33 @@ class IntakeTests(unittest.TestCase):
             first = maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                           directory, now, fetch_public=self.public)
             self.assertEqual(first["created"], 1)
-            self.assertTrue(first["upkeep_created"])
-            self.assertEqual(len(api.issues), 2)
+            self.assertFalse(first["upkeep_created"])
+            self.assertEqual(len(api.issues), 1)
             second = maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                            directory, now + timedelta(days=1),
                                            fetch_public=self.public)
             self.assertEqual(second["created"], 0)
-            self.assertEqual(len(api.issues), 2)
+            self.assertEqual(len(api.issues), 1)
         security = api.issues[0]
         self.assertIn("GO-2099-0001", security["body"])
         self.assertIn("Establish applicability", security["body"])
         self.assertIn("Pinned source commit: `" + "a" * 40 + "`", security["body"])
         self.assertEqual(maintenance.target_from_issue(security["body"])["component"],
                          "example.test/lib")
+
+    def test_upkeep_marker_is_still_recognised_but_never_created(self):
+        for body in ("x <!-- maintenance-upkeep:mine/watchtower:2026-10 -->", "<!-- maintenance:abc -->"):
+            self.assertTrue(maintenance.is_maintenance_issue(body))
+        self.assertFalse(hasattr(maintenance, "upkeep_issue"))
+        api = GiteaFixture()
+        now = datetime(2026, 10, 14, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(maintenance_go, "go_inventory", return_value=self.INVENTORY):
+            maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
+                                  directory, now, fetch_public=self.public)
+            state = json.loads(next(Path(directory).rglob("*.json")).read_text())
+        self.assertEqual(state["last_upkeep_period"], "2026-10")
+        self.assertFalse(any("upkeep" in (i.get("body") or "") for i in api.issues))
 
     def test_weekly_scan_without_upstream_waits_a_week_and_caps_new_issues(self):
         api = GiteaFixture()
@@ -426,7 +440,7 @@ class IntakeTests(unittest.TestCase):
             week = maintenance.scan_repo("mine/watchtower", "secret", api, files,
                                          directory, now + timedelta(days=7), fetch_public=public)
             self.assertEqual(week["status"], "scanned")
-            self.assertTrue(any(issue["title"].startswith("Weekly Go source upkeep") for issue in api.issues))
+            self.assertFalse(any("source upkeep" in issue["title"] for issue in api.issues))
         self.assertTrue(all(url.endswith("/querybatch") for url in calls))
 
     def test_closed_finding_is_reassessed_only_when_context_changes(self):

@@ -396,26 +396,6 @@ def pending_findings(repo, rows, token, gitea, *, ecosystem="go"):
         _context(row) in (issue.get("body") or "") for issue in existing))
 
 
-def upkeep_issue(repo, period, token, gitea, *, dry_run=False, frequency="monthly"):
-    """One bounded source-upkeep task per configured period."""
-    marker = f"<!-- maintenance-upkeep:{repo}:{period} -->"
-    existing = _issues(gitea, repo, token, "open") + _issues(gitea, repo, token, "closed")
-    if any(marker in (row.get("body") or "") for row in existing):
-        return False
-    if dry_run:
-        return True
-    label = _agent_label(gitea, repo, token)
-    gitea(f"/repos/{repo}/issues", token, "POST", {
-        "title": f"{frequency.capitalize()} Go source upkeep ({period})",
-        "body": ("Choose one outdated Go toolchain or dependency component. "
-                 "Research a compatible update, make a bounded change, verify "
-                 "the project and report any Docker API behavior exercised. "
-                 "If no safe update exists, record an unresolved maintenance outcome.\n\n" + marker),
-        "labels": [label],
-    })
-    return True
-
-
 def is_maintenance_issue(body):
     return "<!-- maintenance:" in (body or "") or "<!-- maintenance-upkeep:" in (body or "")
 
@@ -544,8 +524,7 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
         previous["policy"] = policy
         previous["deferred"] = result["deferred"]
     if upkeep_due:
-        result["upkeep_created"] = upkeep_issue(repo, period, token, gitea, dry_run=dry_run,
-                                                 frequency=policy["upkeep_scan"])
+        # The period only paces later upkeep checks; it never files an issue itself.
         previous["last_upkeep_period"] = period
     if not dry_run:
         state_dir.mkdir(parents=True, exist_ok=True)
