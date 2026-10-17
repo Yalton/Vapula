@@ -599,7 +599,9 @@ class DeployTests(unittest.TestCase):
     def test_a_published_image_trims_the_build_cache(self):
         _, log = self.deploy()
         build = log[self.index(log, "docker build")]
-        self.assertIn("docker builder prune -f --all --max-used-space 8GB", build)
+        # An age keeps every record the build that just ran used; a size cap did not.
+        self.assertIn("docker builder prune -f --all --filter until=168h", build)
+        self.assertNotIn("max-used-space", build)
         self.assertEqual(build.count("docker builder prune"), 3)
         # Dangling images hold the cache records they came from, so they go first.
         self.assertLess(build.index("worker-image.env"), build.index("docker image prune -f"))
