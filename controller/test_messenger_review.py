@@ -82,6 +82,22 @@ class PromptTests(unittest.TestCase):
         for needle in ("curl", "FLEET_CATALOG_URL", "git diff"):
             self.assertNotIn(needle, text)
 
+    def test_the_lead_and_builder_are_told_what_ci_runs(self):
+        lead = team_prompts.lead_prompt(main_repo="o/r", other_repos=[], ci_commands=["python -m pytest -q"])
+        self.assertIn("o/r's CI runs these from the repository root", lead)
+        self.assertIn("  python -m pytest -q\n", lead)
+        self.assertIn("must not clash", lead)
+        self.assertNotIn("CI runs", team_prompts.lead_prompt(main_repo="o/r", other_repos=[]))
+        build = team_prompts.builder_prompt(request="Add co-op", piece=self.PIECE, merged=[], verify_command="make test",
+                                            notes=[], previous_failure="",
+                                            ci_commands=["make test", "python -m pytest -q"])
+        self.assertIn("run them with: make test\nThe repository's CI runs these", build)
+        self.assertIn("  python -m pytest -q", build)
+        self.assertNotIn("  make test", build)  # already the verify command
+        plain = team_prompts.builder_prompt(request="Add co-op", piece=self.PIECE, merged=[], verify_command="make test",
+                                            notes=[], previous_failure="", ci_commands=["make test"])
+        self.assertNotIn("CI runs", plain)
+
     def test_builder_prompt_carries_the_piece_and_review_notes(self):
         text = team_prompts.builder_prompt(request="Add co-op", piece=self.PIECE,
                                            merged=[{"title": "Sync", "pr_url": "u1"}],

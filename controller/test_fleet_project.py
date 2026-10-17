@@ -260,3 +260,32 @@ class TrustedLabelerConfigTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CiCommandsTests(unittest.TestCase):
+    def checkout(self, files):
+        import tempfile
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        for name, text in files.items():
+            path = Path(temp.name) / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        return temp.name
+
+    def test_run_steps_are_read_without_install_steps(self):
+        root = self.checkout({".gitea/workflows/ci.yml": (
+            "jobs:\n  test:\n    steps:\n      - uses: actions/checkout@v4\n"
+            "      - run: python -m pip install pytest\n      - run: python -m pytest -q\n"
+            "      - name: lint\n        run: \"ruff check .\"\n"
+            "      - run: |\n          npm ci\n          npm test\n\n          make docs\n"
+            "      - run: python -m pytest -q\n")})
+        self.assertEqual(project.ci_commands(root), ["python -m pytest -q", "ruff check .", "npm test", "make docs"])
+
+    def test_github_workflows_count_and_other_files_do_not(self):
+        root = self.checkout({".github/workflows/test.yaml": "steps:\n  - run: cargo test\n",
+                              ".github/workflows/notes.md": "run: rm -rf /\n"})
+        self.assertEqual(project.ci_commands(root), ["cargo test"])
+
+    def test_no_workflows_means_no_commands(self):
+        self.assertEqual(project.ci_commands(self.checkout({"README.md": "run: x\n"})), [])
