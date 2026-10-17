@@ -16,7 +16,7 @@ import unittest
 import pytest
 
 import git_quiet  # noqa: F401  (importing turns off git auto-maintenance, see git_quiet.py)
-from messenger.store import Store
+from vapula.store import Store
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -29,7 +29,7 @@ def _unittest_module_cleanups():
 def _test_stores_skip_fsync():
     connect = Store._connect
 
-    @functools.wraps(connect)  # test_messenger_store unwraps it to check the production setting
+    @functools.wraps(connect)  # test_vapula_store unwraps it to check the production setting
     def without_fsync(self):
         db = connect(self)
         db.execute("PRAGMA synchronous=OFF")

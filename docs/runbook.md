@@ -17,7 +17,7 @@ mlbox through Headroom, was retired on 2026-10-12.)
 | | |
 |---|---|
 | Host | devhost, 192.168.1.154, Debian 12, 8 vCPU, 15 GiB RAM, Docker 29.4.3 |
-| UI | Vapula, <http://192.168.1.154:8800>, user unit `fleet-messenger`, password set with `python3 -m messenger.passwd` |
+| UI | Vapula, <http://192.168.1.154:8800>, user unit `fleet-messenger`, password set with `python3 -m vapula.passwd` |
 | Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (every 15 min, `--max-spawn 1`) |
 | Broker | `fleet-broker` user unit, 172.17.0.1:8790; sole holder of the frontier logins |
 | Workers | `fleet-worker:latest`, built from `controller/worker-image/Dockerfile`; containers `fleet-worker-*`, verifiers `fleet-verifier-*` |
@@ -52,7 +52,7 @@ units to it through `~/.config/agent-fleet/worker-image.env`.
 | `~/.config/systemd/user/headroom-proxy.service.d/passthrough.conf` | `docs/headroom-devhost/headroom-proxy-passthrough.conf` |
 | `~/.config/systemd/user/headroom-loopback.{socket,service}` | `docs/headroom-devhost/` |
 | `~/agent-fleet/search/` | `controller/search/` (`compose.yml`, `settings.yml`) |
-| `~/agent-fleet/controller/` | `controller/` (scanner, `fleet/`, `broker/`, `messenger/`) |
+| `~/agent-fleet/controller/` | `controller/` (scanner, `fleet/`, `broker/`, `vapula/`) |
 | `~/.config/systemd/user/{agent-fleet-scan,agent-fleet-watchdog,fleet-broker,fleet-messenger}.*` | `controller/*.service`, `*.timer` |
 
 ## Verified, with the numbers
@@ -184,7 +184,7 @@ longer apply; the scanner reads its Gitea token on stdin from
 ## Security
 
 Vapula listens on `0.0.0.0:8800` across the LAN behind a password
-(`python3 -m messenger.passwd`). Workers never hold a subscription credential:
+(`python3 -m vapula.passwd`). Workers never hold a subscription credential:
 the broker issues each frontier worker a grant that is revoked when it stops.
 Workers see only their own checkout and cannot reach each other.
 

@@ -4,7 +4,7 @@ Vapula takes coding jobs from other services over HTTP and reports back when the
 
 The same API is also an MCP server at `POST /mcp`, so a Claude Code session on another machine can submit and follow jobs as tools. See [MCP server](#mcp-server).
 
-Code: `messenger/server.py` (routes), `messenger/mcp.py` (the MCP endpoint), `messenger/jobs.py` (the job body), `messenger/callbacks.py` (signed delivery), `messenger/apitoken.py` (tokens). Tests: `test_messenger_jobapi.py`, `test_messenger_mcp.py`, `test_messenger_callbacks.py`.
+Code: `vapula/server.py` (routes), `vapula/mcp.py` (the MCP endpoint), `vapula/jobs.py` (the job body), `vapula/callbacks.py` (signed delivery), `vapula/apitoken.py` (tokens). Tests: `test_vapula_jobapi.py`, `test_vapula_mcp.py`, `test_vapula_callbacks.py`.
 
 ## Clients and tokens
 
@@ -46,16 +46,16 @@ Mint, rotate and revoke tokens with the CLI. Run it on the controller host from 
 ```bash
 cd ~/agent-fleet/controller
 # new client: needs --contact and --repo (or --may-create-repo)
-python3 -m messenger.apitoken ancilla --contact local --contact claude \
+python3 -m vapula.apitoken ancilla --contact local --contact claude \
     --repo 'yalt/*' --callback-host ancilla.lan
 # change the open-job cap (kept across rotations like the other scopes)
-python3 -m messenger.apitoken ancilla --max-open-jobs 20
+python3 -m vapula.apitoken ancilla --max-open-jobs 20
 # rotate the token (scopes are kept unless you pass new ones)
-python3 -m messenger.apitoken ancilla
+python3 -m vapula.apitoken ancilla
 # rotate the callback secret as well
-python3 -m messenger.apitoken ancilla --rotate-secret
+python3 -m vapula.apitoken ancilla --rotate-secret
 # remove the client
-python3 -m messenger.apitoken ancilla --revoke
+python3 -m vapula.apitoken ancilla --revoke
 systemctl --user restart fleet-messenger.service   # config is read at startup
 ```
 
@@ -175,7 +175,7 @@ Lists this client's own jobs, newest first, as `{"jobs": [<job body>, ...]}`. `?
 
 Lists the agents this client may name as `contact`, in its `contacts` order, as `{"agents": [...], "free_workers": n}`. Archived agents are left out unless `?archived=true`. Each agent has `id`, `name`, `handle`, `tier` (`local` or `frontier`), `provider` (a pinned frontier provider, or null), `engine` (a short label), `modes`, `archived`, `running` (its direct jobs working now), `available` and `waiting`. `available` is true when a direct job given to the agent now would start rather than wait; otherwise `waiting` says why: `archived`, `works tickets only`, the direct worker limit, or the frontier usage gate. It is a hint: a local model's free slots are checked only at launch. `free_workers` is how many more direct workers the fleet may start.
 
-From a shell, `controller/vapula agents` prints the same list as a table (`--all` adds archived agents, `--json` prints the body). It reads the token from `$VAPULA_TOKEN` or `~/.config/vapula/token` and Vapula's address from `$VAPULA_URL` (default `http://192.168.1.154:8800`). It needs only Python 3.9, so it runs on macOS as it is.
+From a shell, `bin/vapula agents` prints the same list as a table (`--all` adds archived agents, `--json` prints the body). It reads the token from `$VAPULA_TOKEN` or `~/.config/vapula/token` and Vapula's address from `$VAPULA_URL` (default `http://192.168.1.154:8800`). It needs only Python 3.9, so it runs on macOS as it is.
 
 ### POST /api/v1/jobs/{id}/messages
 
@@ -243,7 +243,7 @@ A `title` becomes the first line of the instruction, and the engine titles the P
 
    ```bash
    cd ~/agent-fleet/controller
-   python3 -m messenger.apitoken ancilla --contact local --contact claude --repo 'yalt/*'
+   python3 -m vapula.apitoken ancilla --contact local --contact claude --repo 'yalt/*'
    systemctl --user restart fleet-messenger.service
    ```
 
@@ -338,13 +338,13 @@ To watch deliveries on the controller: `sqlite3 ~/.local/state/fleet-messenger/m
 
 1. Deploy as usual. On first start, the store adds the new thread columns and the `callbacks` and `pulls` tables, and copies each thread's current PR into `pulls`. No manual migration is needed.
 2. Optionally set `public_url` in `messenger.json` so job links are absolute.
-3. Mint a client with `python3 -m messenger.apitoken` (see above) and hand its token and callback secret to the client's operator.
+3. Mint a client with `python3 -m vapula.apitoken` (see above) and hand its token and callback secret to the client's operator.
 4. Restart `fleet-messenger.service` after editing `messenger.json`. Agents, models, the direct worker limit, the usage threshold and the local endpoint (`local_endpoint`, the llama.cpp server) live in `fleet-settings.json` and change from the Settings page without a restart. `contacts` and `max_direct_workers` in `messenger.json` are read only once, to write the first `fleet-settings.json`, and are ignored after that. A settings file written before the second local engine is upgraded once when Vapula starts: its old endpoint is replaced by the default `local_endpoint` and agents on `nemotron-lightning:128k` move to `ornith-1.5-q4`, the default local model; a local agent on `nemotron-lightning:128k` in a newer file moves too. The `local-small` tier is retired: a settings file that still has `local_small_endpoint` or a `local-small` agent (Pip) is upgraded once with both removed and a warning, and `tier:local-small` tickets run on `local`.
 5. For team handoff from the beads server (vap-nwzg.6), give the scanner its own client. Its contacts limit which agents a `team:<name>` roster may use, and its repos limit where team jobs can run:
 
    ```bash
    cd ~/agent-fleet/controller
-   python3 -m messenger.apitoken fleet-scanner --contact nova --contact forge --contact vector \
+   python3 -m vapula.apitoken fleet-scanner --contact nova --contact forge --contact vector \
        --contact clio --repo 'yalt/*' --max-open-jobs 10 | grep -o 'vap_[A-Za-z0-9_-]*' \
        | head -1 > ~/agent-fleet/messenger-token
    chmod 600 ~/agent-fleet/messenger-token

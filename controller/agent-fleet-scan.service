@@ -20,7 +20,7 @@ EnvironmentFile=-%h/.config/agent-fleet/worker-image.env
 EnvironmentFile=-%h/.config/agent-fleet/search.env
 # Written by deploy.sh once the read-only Gitea catalog answers (fleet-catalog.service).
 EnvironmentFile=-%h/.config/agent-fleet/catalog.env
-# The messenger venv carries httpx for the OpenCode client; deploy.sh builds it.
+# Vapula venv carries httpx for the OpenCode client; deploy.sh builds it.
 ExecStart=/bin/sh -c 'exec %h/agent-fleet/messenger-venv/bin/python -u %h/agent-fleet/controller/agent-fleet-scan.py --max-spawn 1 --token-stdin < %h/.config/agent-fleet/gitea-token'
 # No ProtectSystem=/PrivateTmp= here (vap-djn): in a user unit they imply a
 # user namespace (PrivateUsers), where setuid sudo cannot gain root, and

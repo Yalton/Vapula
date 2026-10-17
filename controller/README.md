@@ -13,7 +13,7 @@ this directory. The running instance, its commands and gotchas are in
 |---|---|
 | `agent-fleet-scan.py` | Scanner: claims `agent` issues, launches and reconciles workers (user timer, every 15 min) |
 | `agent-fleet-watchdog.py` | Watchdog: renews fleet claims on the beads server and reports scanner and ticket stalls to a Gitea ops issue (user timer, every 5 min) |
-| `messenger/`, `messenger-ui/` | Vapula, the UI at devhost:8800; its job API is in `docs/job-api.md` |
+| `vapula/`, `vapula-ui/` | Vapula, the UI at devhost:8800; its job API is in `docs/job-api.md` |
 | `fleet/launch.py` | The one launch contract the scanner and Vapula share |
 | `fleet/opencode_worker.py`, `fleet/claude_worker.py` | OpenCode workers (local and codex tiers) and headless Claude Code workers (claude tier) |
 | `fleet/isolation.py` | Hardened worker and networkless verifier containers |
@@ -34,7 +34,7 @@ python3 -m pytest -q -p no:cacheprovider
 ```
 
 CI (`.gitea/workflows/ci.yml`) runs the pytest suite here. The Vapula UI
-builds with `npm ci && npm run build` in `messenger-ui/`.
+builds with `npm ci && npm run build` in `vapula-ui/`.
 
 Deploy only after review and tests: `bash controller/deploy.sh`. It ships the
 git-tracked modules only, so commit first.

@@ -1,0 +1,253 @@
+/** An agent from the fleet settings. handle, avatar (a URL or "") and engine (a short label) come from the server. */
+export type Contact = {
+  id: string; name: string; tier: string; provider: string | null; modes: string[];
+  handle?: string; avatar?: string; engine?: string;
+  /** An auto/frontier agent may actually run this local model when frontier capacity is exhausted. */
+  fallback_model?: string;
+  engine_model?: string;
+  /** Archived agents are listed only so their threads stay reachable. */
+  archived?: boolean;
+};
+export type Thread = {
+  id: string; kind: "direct" | "ticket" | "team"; contact: string | null; repo: string; title: string | null;
+  issue: number | null;
+  instruction: string | null; state: string; reason: string; pr_number: number | null; pr_url: string | null;
+  followups: number; repo_created: boolean; created_at: string; updated_at: string; readonly: boolean;
+  planner: string; bead_seq: number; beads: Bead[]; bead_plans?: BeadPlan[];
+  /** The job API client that submitted this thread; null for the owner's own. */
+  api_client?: string | null;
+  messages?: OwnerMessage[]; live_usage?: LiveUsage | null;
+  /** While a worker is busy on the thread: its liveness for the working indicator; null otherwise. */
+  activity?: Activity | null;
+  /** The model the current attempt launched with; "" before the first launch. */
+  model?: string;
+  /** How far the current attempt's publishing got: "launched" (checking), "committed", "pushed", "pr"; "" before a launch. */
+  stage?: string;
+  /** The command checking the work, while publishing has yet to commit it; "" otherwise or when unknown. */
+  verify_command?: string;
+  /** Thread detail only: finished, with nothing still running, so the owner may delete it. */
+  deletable?: boolean;
+  /** The repository's Gitea page; null when the server knows no Gitea URL or there is no repository yet. */
+  repo_url?: string | null;
+  /** Team jobs only: the job's own team, its repositories, pieces and reviews, and the lead's progress. */
+  team?: Team; repos?: string[]; pieces?: Piece[]; reviews?: Review[]; lead_runs?: number; final_rounds?: number;
+  team_attempts?: TeamAttempt[];
+  epic_mode?: boolean; standing_team_id?: string; epics?: Epic[]; team_context?: TeamContext[]; final_approved?: boolean;
+  /** The team jobs list only: how many of the job's pieces there are and how many have merged. */
+  pieces_total?: number; pieces_merged?: number;
+};
+export type Team = { lead: string; builders: string[]; piece_reviewer: string; final_reviewer: string; max_parallel: number };
+export type TeamAttempt = { role: "lead" | "builder" | "piece-review" | "final-review"; piece_id: string;
+  agent: string; provider: string; model: string; status: string; created_at: string };
+export type PieceState = "pending" | "building" | "reviewing" | "publishing" | "awaiting-ci" | "merged" | "stuck" | "cancelled";
+export type Piece = {
+  id: string; repo: string; title: string; description: string; acceptance: string; builder: string;
+  depends_on: string[]; state: PieceState; note: string; branch: string; pr_number: number | null; pr_url: string; epic_id?: string;
+  review_rounds: number; rebases: number;
+  /** When the piece entered its current state; "" for pieces from before the server recorded it. */
+  state_changed_at?: string;
+  /** The agent its latest builder attempt ran as; "" before one recorded it. */
+  builder_agent?: string;
+  /** Its review attempts that started, oldest first: each one's agent (a same-model swap reviews as another
+   * agent than the team's piece reviewer) and the event seq its own events come after. */
+  review_attempts?: { event_seq: number; agent: string }[];
+};
+export type Review = {
+  piece_id: string; kind: "piece" | "final" | "epic"; round: number; agent: string; model: string; verdict: string; notes: string[];
+};
+export type Epic = { epic_id: string; title: string; description: string; acceptance: string; state: string; ordinal: number; approved?: boolean };
+export type TeamContext = { job_id: string; repos: string[]; summary: string; at: string };
+export type StandingTeam = { id: string; team: Team; context_count: number };
+export type EventRole = "" | "lead" | "builder" | "piece-review" | "final-review";
+/** The running worker's broker grant so far (frontier workers only). */
+export type LiveUsage = { provider: string | null; input_tokens: number; output_tokens: number; requests: number; denied: number; budget: number; active: number };
+/** The newest worker event's time (null before the first) and the tool still running, if any. */
+export type Activity = { last_event_at: string | null; tool: string | null };
+export type Bead = { seq: number; title: string; state: string; note: string };
+export type BeadPlan = { series: number; beads: Bead[] };
+export type OwnerMessage = { text: string; created_at: string; delivered: boolean };
+/** piece_id and role tag a team job's events; both are "" elsewhere. */
+export type CachedEvent = { seq: number; series: number; bead_seq: number; piece_id: string; role: EventRole; origin?: "owner" | "controller"; event: { id: string; kind?: string; [k: string]: unknown } };
+/** time is when the alert was last seen; a repeat raises count and keeps first. */
+export type Alert = { text: string; time: string; first: string; count: number; repo: string | null; issue: number | null; thread: string | null; contact: string | null };
+export type MaintenanceEvent = { at: string; kind: "setup" | "scan" | "error" | "outcome" | "status"; text: string;
+  url?: string; modules?: number; created?: number; deferred?: number; upkeep_created?: boolean;
+  issue?: number; status?: string; evidence?: string;
+  new_issues?: { number: number; id: string; component: string; version: string; source: string; reason: string }[] };
+export type MaintainedRepo = { status: "pending" | "maintained" | "scan-failed" | "setup-closed" | "unenroll-pending" | "unenrolled"; pr_number?: number;
+  pr_url?: string; unenroll_pr_number?: number; unenroll_pr_url?: string; modules?: number; deferred?: number; last_scan?: string; next_scan?: string; events: MaintenanceEvent[] };
+export type MaintenancePreview = { repo: string; default_branch: string; ecosystem: "go";
+  upstream: string; enrolled: boolean };
+export type MaintenanceIssue = { number: number; title: string; url: string;
+  state: "open" | "pending-default" | "not-applicable" | "unresolved"; summary: string };
+export type MessageResult = { ok: true; result: "delivered" | "queued" };
+/** One entry per recipient of an owner's message to an agent (team_messages.send): "inbox" while a
+ * worker holds the address, "next-run" for its next worker's prompt, "held" for a stuck piece. */
+export type AgentMessageResult = { ok: true; messages: { id: number; to: string; delivery: "inbox" | "next-run" | "held" }[];
+  skipped: { to: string; reason: string }[] };
+
+/** The local engine: the llama.cpp server at fleet.local_endpoint. */
+export type LocalProvider = "local";
+export type EngineSettings = {
+  runtime: "opencode" | "claude-code" | "auto"; provider: LocalProvider | "claude" | "codex" | "frontier";
+  model?: string; models?: { claude: string; codex: string };
+  fallback_model?: string;
+};
+export type AgentSettings = {
+  id: string; name: string; handle: string; avatar: string; engine: EngineSettings; modes: string[]; archived: boolean;
+};
+export type FleetLimits = {
+  max_direct_workers: number; usage_threshold: number; local_endpoint: string;
+  /** Extra Gitea logins whose `agent` label the scanner accepts; edited in the file, kept by a UI save. */
+  trusted_labelers?: string[];
+  /** Extra logins trusted on one repository, keyed "owner/repo"; edited in the file, kept by a UI save. */
+  repo_trusted_labelers?: Record<string, string[]>;
+};
+/** The settings document; its version rides inside and is also sent at the top level of a save. */
+export type FleetSettings = { version: number; agents: AgentSettings[]; fleet: FleetLimits; team: Team | null };
+/** What the server enforces on a team job (LIMITS in vapula/server.py), sent beside the settings. */
+export type TeamLimits = { repos: number; builders: number; max_parallel: number; instruction_length: number };
+/** Used until GET /api/settings answers, or when it carries no limits (a server from before they were sent). */
+export const DEFAULT_TEAM_LIMITS: TeamLimits = { repos: 5, builders: 8, max_parallel: 8, instruction_length: 20000 };
+type SettingsReply = { settings: FleetSettings; version: number; limits?: { team?: Partial<TeamLimits> } };
+export type ModelOption = { id: string; name: string };
+export type ModelsReply = { models: ModelOption[]; error: string };
+export type AvatarReply = { avatar: string; version: number };
+
+/** A refused request: *field* names the bad value (400), *version* is the file's current one (409). */
+export class ApiError extends Error {
+  status: number;
+  field: string;
+  version: number | null;
+  constructor(message: string, status: number, field = "", version: number | null = null) {
+    super(message);
+    this.status = status;
+    this.field = field;
+    this.version = version;
+  }
+}
+
+async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, { credentials: "same-origin", headers: { "Content-Type": "application/json" }, ...init });
+  if (res.status === 401) throw new Error("login");
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new ApiError(body.error ?? `HTTP ${res.status}`, res.status, typeof body.field === "string" ? body.field : "",
+      typeof body.version === "number" ? body.version : null);
+  }
+  return body as T;
+}
+
+export const api = {
+  login: (password: string) => call<{ ok: true }>("/login", { method: "POST", body: JSON.stringify({ password }) }),
+  contacts: () => call<Contact[]>("/api/contacts"),
+  alerts: () => call<Alert[]>("/api/alerts"),
+  maintenanceRepos: () => call<{ repos: Record<string, MaintainedRepo>; gitea_url: string }>("/api/maintenance/repos"),
+  maintenancePreview: (repo: string) => call<MaintenancePreview>(
+    `/api/maintenance/repos/preview?repo=${encodeURIComponent(repo)}`),
+  maintenanceIssues: (repo: string) => call<{ issues: MaintenanceIssue[] }>(
+    `/api/maintenance/repos/${repo.split("/").map(encodeURIComponent).join("/")}/issues`),
+  enrollMaintenance: (repo: string, settings: { upstream?: string; security_scan: "daily" | "weekly";
+    upkeep_scan: "weekly" | "monthly"; max_new_issues: number }) =>
+    call<{ repo: string; pr_number: number; pr_url: string }>("/api/maintenance/repos",
+      { method: "POST", body: JSON.stringify({ repo, settings }) }),
+  unenrollMaintenance: (repo: string) => call<{ repo: string; pr_number: number; pr_url: string }>(
+    `/api/maintenance/repos/${repo.split("/").map(encodeURIComponent).join("/")}`, { method: "DELETE" }),
+  // The first-seen time, unlike the last-seen one, does not move when the alert repeats.
+  dismissAlert: (alert: Pick<Alert, "text" | "first">) =>
+    call<{ ok: true }>("/api/alerts/dismiss", { method: "POST", body: JSON.stringify({ text: alert.text, time: alert.first }) }),
+  dismissAllAlerts: () => call<{ ok: true }>("/api/alerts/dismiss", { method: "POST", body: JSON.stringify({ all: true }) }),
+  threads: (contact: string) => call<Thread[]>(`/api/contacts/${contact}/threads`),
+  thread: (id: string) => call<Thread>(`/api/threads/${id}`),
+  events: (id: string, after = 0) => call<{ items: CachedEvent[]; next: number }>(`/api/threads/${id}/events?after=${after}`),
+  create: (contact: string, repo: string, instruction: string) =>
+    call<Thread>(`/api/contacts/${contact}/threads`, { method: "POST", body: JSON.stringify({ repo, instruction }) }),
+  message: (id: string, text: string) =>
+    call<MessageResult>(`/api/threads/${id}/messages`, { method: "POST", body: JSON.stringify({ text }) }),
+  // A team job's agent by address (p2, reviewer:p2, final-reviewer, builders); the lead takes message().
+  agentMessage: (id: string, to: string, text: string, urgent: boolean) =>
+    call<AgentMessageResult>(`/api/threads/${id}/agent-messages`, { method: "POST", body: JSON.stringify({ to, text, urgent }) }),
+  retry: (id: string) => call(`/api/threads/${id}/retry`, { method: "POST", body: "{}" }),
+  stop: (id: string) => call<Thread>(`/api/threads/${id}/stop`, { method: "POST", body: "{}" }),
+  deleteThread: (id: string) => call<{ ok: true }>(`/api/threads/${id}`, { method: "DELETE" }),
+  settings: () => settingsReply().then((reply) => reply.settings),
+  // warnings: models the credential broker would refuse; the save went through regardless.
+  saveSettings: (settings: FleetSettings) =>
+    call<{ settings: FleetSettings; version: number; warnings?: { field: string; message: string }[] }>("/api/settings",
+      { method: "PUT", body: JSON.stringify({ settings, version: settings.version }) }).then((reply) => ({
+      settings: reply.settings, warnings: (reply.warnings ?? []).map((w) => w.message) })),
+  // The server answers 204 with no body; call() reads that as {}.
+  deleteAgent: (id: string) => call<Record<string, never>>(`/api/agents/${id}`, { method: "DELETE" }),
+  models: (provider: LocalProvider | "claude" | "codex" = "local") => call<ModelsReply>(`/api/models?provider=${provider}`),
+  uploadAvatar: (id: string, image: string) =>
+    call<AvatarReply>(`/api/agents/${id}/avatar`, { method: "POST", body: JSON.stringify({ image }) }),
+};
+
+// The limits are fixed by the server's code, so the first reply's serve the page for its lifetime.
+let knownLimits: Promise<TeamLimits> | null = null;
+function settingsReply() {
+  const reply = call<SettingsReply>("/api/settings");
+  knownLimits = reply.then((r) => ({ ...DEFAULT_TEAM_LIMITS, ...r.limits?.team }),
+    () => { knownLimits = null; return DEFAULT_TEAM_LIMITS; });
+  return reply;
+}
+/** The server's team limits, from the last settings read or a fresh one; today's defaults if it fails. */
+export function teamLimits(): Promise<TeamLimits> {
+  if (!knownLimits) settingsReply().catch(() => undefined);
+  return knownLimits!;
+}
+
+// A null team asks the server for the saved default team.
+export type SpecUpload = { name: string; content_b64: string };
+export const createTeamJob = (instruction: string, repos: string[], team: Team | null, standingTeamId = "main", specUploads: SpecUpload[] = []) =>
+  call<{ thread: Thread; spec_upload_note?: string }>("/api/threads", { method: "POST", body: JSON.stringify({ kind: "team", instruction, repos, team, epic_mode: true, standing_team_id: standingTeamId, ...(specUploads.length ? { spec_uploads: specUploads } : {}) }) });
+export const resolveRepository = (name: string) =>
+  call<{ matches: string[]; create_target: string | null }>(`/api/repositories/resolve?q=${encodeURIComponent(name)}`);
+export const createRepository = (name: string) =>
+  call<{ repo: string }>("/api/repositories", { method: "POST", body: JSON.stringify({ name }) });
+export const teamJobs = () => call<{ threads: Thread[] }>("/api/threads?kind=team");
+export const standingTeams = () => call<StandingTeam[]>("/api/standing-teams");
+export const changeTeam = (id: string, team: Team, repos: string[]) =>
+  call<{ thread: Thread }>(`/api/threads/${id}/team`, { method: "PUT", body: JSON.stringify({ team, repos }) });
+
+export const isAuthLost = (err: unknown) => err instanceof Error && err.message === "login";
+
+export function stream(
+  id: string, after: number,
+  onEvent: (e: CachedEvent) => void, onThread: (t: Thread) => void,
+  onConnection: (connected: boolean) => void = () => {},
+) {
+  // Firefox sometimes gives up on an EventSource for good (readyState CLOSED,
+  // no automatic retry). Reopen it ourselves from the last event we saw.
+  let last = after;
+  let source: EventSource | null = null;
+  let retry: ReturnType<typeof setTimeout> | null = null;
+  let stopped = false;
+  const open = () => {
+    source = new EventSource(`/api/threads/${id}/stream?after=${last}`);
+    source.onopen = () => onConnection(true);
+    source.onerror = () => {
+      onConnection(false);
+      if (source && source.readyState === EventSource.CLOSED && !stopped && retry === null) {
+        retry = setTimeout(() => { retry = null; if (!stopped) open(); }, 3000);
+      }
+    };
+    source.onmessage = (msg) => {
+      let data: { type?: string; seq?: number; series?: number; bead_seq?: number; piece_id?: string; role?: EventRole; event?: CachedEvent["event"]; thread?: Thread };
+      try { data = JSON.parse(msg.data); } catch { return; }  // ignore bad frames
+      onConnection(true);
+      if (data.type === "event" && data.event && typeof data.seq === "number") {
+        last = Math.max(last, data.seq);
+        onEvent({ seq: data.seq, series: data.series ?? 0, bead_seq: data.bead_seq ?? 0,
+          piece_id: data.piece_id ?? "", role: data.role ?? "", event: data.event });
+      }
+      if (data.type === "thread" && data.thread) onThread(data.thread);
+    };
+  };
+  open();
+  return () => {
+    stopped = true;
+    if (retry !== null) clearTimeout(retry);
+    source?.close();
+  };
+}

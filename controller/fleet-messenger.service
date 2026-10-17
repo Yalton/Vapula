@@ -25,7 +25,7 @@ EnvironmentFile=-%h/.config/agent-fleet/search.env
 EnvironmentFile=-%h/.config/agent-fleet/catalog.env
 # The firewall comes first: without it a fleet worker could reach port 8800.
 ExecStartPre=/usr/bin/sudo -n /usr/local/sbin/messenger-firewall
-ExecStart=%h/agent-fleet/messenger-venv/bin/python -u -m messenger
+ExecStart=%h/agent-fleet/messenger-venv/bin/python -u -m vapula
 # No ProtectSystem=/PrivateTmp= here (vap-djn): in a user unit they imply a
 # user namespace (PrivateUsers), where setuid sudo cannot gain root, and
 # fleet/isolation.py and fleet/recovery.py need `sudo chown` to reclaim

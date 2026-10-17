@@ -70,7 +70,7 @@ fi
 files=("agent-fleet-scan.py" "agent-fleet-watchdog.py")
 while IFS= read -r module; do
   files+=("$module")
-done < <(git -C "$SRC" ls-files -- 'fleet/*.py' 'broker/*.py' 'catalog/*.py' 'messenger/*.py' | sort)
+done < <(git -C "$SRC" ls-files -- 'fleet/*.py' 'broker/*.py' 'catalog/*.py' 'vapula/*.py' | sort)
 
 # Everything the running broker executes. A deploy restarts the broker only if
 # one of these changed, because a restart drops every in-flight grant.
@@ -126,10 +126,10 @@ cleanup_stage() {
 trap cleanup_stage EXIT
 tar -C "$SRC" -cf - "${files[@]}" | ssh "$HOST" "cat > '$remote_stage/controller.tar'"
 
-ssh "$HOST" "sudo mkdir -p ${DEST}/fleet ${DEST}/broker ${DEST}/catalog ${DEST}/messenger \
+ssh "$HOST" "sudo mkdir -p ${DEST}/fleet ${DEST}/broker ${DEST}/catalog ${DEST}/vapula \
 && sudo tar -C ${DEST} -xf '$remote_stage/controller.tar' \
 && rm -f '$remote_stage/controller.tar' \
-&& sudo chown -R yalt:yalt ${DEST}/agent-fleet-scan.py ${DEST}/fleet ${DEST}/broker ${DEST}/catalog ${DEST}/messenger \
+&& sudo chown -R yalt:yalt ${DEST}/agent-fleet-scan.py ${DEST}/fleet ${DEST}/broker ${DEST}/catalog ${DEST}/vapula \
 && sudo chmod 755 ${DEST}/agent-fleet-scan.py"
 
 # Seed host-owned Beads state once.  The legacy ~/.openhands copy is retained
@@ -372,7 +372,7 @@ esac
 
 # The scanner and Vapula share one venv: OpenCode workers need httpx.
 # It must exist before the scan timer runs the scanner from it.
-scp "$SRC/messenger-requirements.txt" "$HOST:/tmp/fleet-messenger-requirements.txt"
+scp "$SRC/vapula-requirements.txt" "$HOST:/tmp/fleet-messenger-requirements.txt"
 ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fleet/messenger-venv \
   && uv pip install --python \$HOME/agent-fleet/messenger-venv/bin/python -r /tmp/fleet-messenger-requirements.txt \
   && rm -f /tmp/fleet-messenger-requirements.txt"
@@ -408,8 +408,8 @@ ssh "$HOST" "mkdir -p \$HOME/.local/state/agent-fleet \
 # each deploy replaces. On first start Vapula writes
 # ~/.config/agent-fleet/fleet-settings.json from messenger.json and the
 # bundled portraits; after that the settings page owns agents and models.
-(cd "$SRC/messenger-ui" && npm ci && npm run build)
-tar -C "$SRC/messenger-ui/dist" -cf - . | ssh "$HOST" "rm -rf \$HOME/agent-fleet/messenger-ui \
+(cd "$SRC/vapula-ui" && npm ci && npm run build)
+tar -C "$SRC/vapula-ui/dist" -cf - . | ssh "$HOST" "rm -rf \$HOME/agent-fleet/messenger-ui \
   && mkdir -p \$HOME/agent-fleet/messenger-ui && tar -C \$HOME/agent-fleet/messenger-ui -xf -"
 scp "$SRC/fleet-messenger.service" "$HOST:/tmp/fleet-messenger.service"
 messenger_state="$(ssh "$HOST" "install -d -m 0755 \$HOME/agent-fleet/avatars \
@@ -431,6 +431,10 @@ if [[ "$messenger_state" == *"messenger: enabled"* ]]; then
     ssh "$HOST" "sudo /usr/local/sbin/messenger-firewall && systemctl --user restart fleet-messenger.service"
     messenger_restarted=yes
     echo "messenger restarted"
+    # The package was called messenger before vap-oek8.2. Its old copy goes
+    # only once the restarted service runs from vapula/: a running Vapula
+    # still imports from it lazily.
+    ssh "$HOST" "sudo rm -rf ${DEST}/messenger ${DEST}/fleet/messenger_client.py"
   else
     echo "messenger restart pending: direct workers are running and would be interrupted." >&2
     # Name each blocker and say whether Vapula's store knows it. Vapula
@@ -440,7 +444,7 @@ if [[ "$messenger_state" == *"messenger: enabled"* ]]; then
     names="$(tr -s '[:space:]' ' ' <<<"$direct_workers")"
     report=""
     if [ "$direct_workers" != unknown ] && [[ "$names" =~ ^[A-Za-z0-9_.\ -]+$ ]]; then
-      report="$(ssh "$HOST" "PYTHONPATH=${DEST} python3 -m messenger.direct_containers ${names}")" || report=""
+      report="$(ssh "$HOST" "PYTHONPATH=${DEST} python3 -m vapula.direct_containers ${names}")" || report=""
     fi
     if [ -n "$report" ]; then
       sed 's/^/  /' <<<"$report" >&2

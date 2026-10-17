@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).parent))
 from settings_fixture import tier_engine, tier_models
 from fleet import claude_worker, isolation, launch
-from messenger import worker_events
+from vapula import worker_events
 
 WORKER = isolation.Worker("fleet-worker-0123456789abcdef", claude_worker.ENDPOINT, claude_worker.KEY,
                           "3f1c2c55-0000-4000-8000-000000000000", isolation.CLAUDE_CODE)
@@ -339,7 +339,7 @@ class LaunchTests(unittest.TestCase):
         start.assert_called_once_with("/w", "p", name=WORKER.container, token="tok", state=Path("/s"),
                                       **tier_models("claude"))
 
-    def test_messenger_refuses_to_steer_claude_code_mid_turn(self):
+    def test_vapula_refuses_to_steer_claude_code_mid_turn(self):
         with self.assertRaises(RuntimeError):
             worker_events.send_message(WORKER, "more")
 
@@ -391,7 +391,7 @@ class EventTests(unittest.TestCase):
         self.assertEqual(lines, [(STAMP, '{"type": "system"}')])
         self.assertIn("--since", run.call_args.args[0])
 
-    def test_messenger_reads_claude_code_ticket_workers_from_docker(self):
+    def test_vapula_reads_claude_code_ticket_workers_from_docker(self):
         with patch.object(claude_worker, "fetch_events", return_value=[{"id": "e"}]) as fetch:
             self.assertEqual(worker_events.fetch_events(WORKER, "since"), [{"id": "e"}])
         self.assertEqual(fetch.call_args.args, (WORKER, "since"))

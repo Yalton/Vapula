@@ -1,6 +1,6 @@
 """Capture a live OpenCode turn (SSE + message dumps) from a local-tier worker.
 
-Run on devhost with PYTHONPATH=~/agent-fleet/controller and the messenger venv.
+Run on devhost with PYTHONPATH=~/agent-fleet/controller and Vapula venv.
 usage: capture.py <workspace> <outdir> <context_tokens> <output_tokens> <prompt-file> [max_seconds]
 """
 import asyncio, json, os, secrets, sys, time

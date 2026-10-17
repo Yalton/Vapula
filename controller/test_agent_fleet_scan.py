@@ -2369,7 +2369,7 @@ class TrackedReposTests(unittest.TestCase):
                          ["owner/broken", "owner/ready"])
 
     def test_the_messenger_org_is_never_tracked(self):
-        """Repositories the messenger creates land on their own main; the
+        """Repositories Vapula creates land on their own main; the
         scanner must never treat them as fleet work, whatever the token sees."""
         listing = [{"full_name": name, "permissions": {"push": True}}
                    for name in ("owner/game", "fleet/x", "Fleet/y", "fleetwood/z")]
@@ -7232,10 +7232,10 @@ class TeamJobTests(unittest.TestCase):
                 patch.object(scan.server_beads, "release", side_effect=record("release")), \
                 patch.object(scan.server_beads, "add_labels", side_effect=record("labels")), \
                 patch.object(scan.server_beads, "team_roster", **roster_call) as team_roster, \
-                patch.object(scan.messenger_client, "job", side_effect=job or fetch), \
-                patch.object(scan.messenger_client, "create_team_job",
+                patch.object(scan.vapula_client, "job", side_effect=job or fetch), \
+                patch.object(scan.vapula_client, "create_team_job",
                              **(create or dict(return_value=({"id": "t-new"}, True)))) as created, \
-                patch.object(scan.messenger_client, "post_message", **(message or {})) as posted, \
+                patch.object(scan.vapula_client, "post_message", **(message or {})) as posted, \
                 patch("builtins.print") as printed:
             scan.advance_team_jobs("token")
         self.printed = "\n".join(" ".join(map(str, c.args)) for c in printed.call_args_list)
@@ -7287,7 +7287,7 @@ class TeamJobTests(unittest.TestCase):
         self.mirror("vap-2", job="t-1")
         self.mirror("vap-4")
         created, posted, _ = self.advance(
-            message=dict(side_effect=scan.messenger_client.Refused(409, "this job has finished")))
+            message=dict(side_effect=scan.vapula_client.Refused(409, "this job has finished")))
         posted.assert_called_once()
         created.assert_called_once()
         self.assertEqual(self.store["fleet-vap-4"]["metadata"]["messenger_job"], "t-new")
@@ -7310,7 +7310,7 @@ class TeamJobTests(unittest.TestCase):
 
     def test_a_failed_or_vanished_job_hands_its_beads_to_a_human(self):
         self.jobs["t-1"] = {"id": "t-1", "state": "stopped", "reason": "owner stopped it"}
-        self.jobs["t-2"] = scan.messenger_client.Refused(404, "no such job")
+        self.jobs["t-2"] = scan.vapula_client.Refused(404, "no such job")
         self.mirror("vap-2", job="t-1")
         self.mirror("vap-3", job="t-2")
         self.advance()
@@ -7343,14 +7343,14 @@ class TeamJobTests(unittest.TestCase):
         self.assertEqual(self.verbs("vap-2"), ["note", "note"])
 
     def test_an_auth_refusal_waits_instead_of_giving_up(self):
-        self.jobs["t-1"] = scan.messenger_client.Refused(401, "invalid token")
+        self.jobs["t-1"] = scan.vapula_client.Refused(401, "invalid token")
         self.mirror("vap-2", job="t-1")
         self.advance()
         self.assertEqual(self.server, [])
         self.assertEqual(self.store["fleet-vap-2"]["status"], "in_progress")
         self.store.clear()
         self.mirror("vap-4")
-        self.advance(create=dict(side_effect=scan.messenger_client.Refused(403, "contact not allowed")))
+        self.advance(create=dict(side_effect=scan.vapula_client.Refused(403, "contact not allowed")))
         self.assertEqual(self.server, [])
         self.assertEqual(self.store["fleet-vap-4"]["status"], "in_progress")
 
@@ -7358,13 +7358,13 @@ class TeamJobTests(unittest.TestCase):
         self.jobs["t-1"] = {"id": "t-1", "state": "running"}
         self.mirror("vap-2", job="t-1")
         self.mirror("vap-4")
-        created, _, _ = self.advance(message=dict(side_effect=scan.messenger_client.Refused(400, "too long")))
+        created, _, _ = self.advance(message=dict(side_effect=scan.vapula_client.Refused(400, "too long")))
         created.assert_not_called()
         self.assertEqual(self.store["fleet-vap-4"]["metadata"]["messenger_job"], "")
 
     def test_a_create_whose_answer_was_lost_is_resent_with_the_same_ref(self):
         self.mirror("vap-2")
-        self.advance(create=dict(side_effect=scan.messenger_client.Unavailable("timed out")))
+        self.advance(create=dict(side_effect=scan.vapula_client.Unavailable("timed out")))
         ref = self.store["fleet-vap-2"]["metadata"]["team_ref"]
         self.assertTrue(ref)
         self.mirror("vap-3")  # taken in the meantime
@@ -7397,16 +7397,16 @@ class TeamJobTests(unittest.TestCase):
 
     def test_a_refused_job_hands_the_beads_to_a_human(self):
         self.mirror("vap-2")
-        self.advance(create=dict(side_effect=scan.messenger_client.Refused(400, "team.lead: no agent nova")))
+        self.advance(create=dict(side_effect=scan.vapula_client.Refused(400, "team.lead: no agent nova")))
         self.assertIn("Vapula refused team reporting's job: team.lead: no agent nova", self.server[0][2])
         self.assertEqual(self.store["fleet-vap-2"]["status"], "closed")
 
-    def test_messenger_down_changes_nothing(self):
-        self.jobs["t-1"] = scan.messenger_client.Unavailable("no Vapula token at x")
+    def test_vapula_down_changes_nothing(self):
+        self.jobs["t-1"] = scan.vapula_client.Unavailable("no Vapula token at x")
         self.mirror("vap-2", job="t-1")
         self.mirror("vap-4")
         before = copy.deepcopy(self.store)
-        self.advance(create=dict(side_effect=scan.messenger_client.Unavailable("down")))
+        self.advance(create=dict(side_effect=scan.vapula_client.Unavailable("down")))
         self.assertEqual(self.store, before)
         self.assertEqual(self.server, [])
         self.assertIn("waiting for Vapula", self.printed)
