@@ -14,7 +14,7 @@ def token_file() -> Path:
     """The owner's read:repository token, or the scanner bot's until one is installed.
 
     The owner's token reads every repository the owner has, new ones included;
-    the bot's reads only those it was granted (devhost-agents-runbook.md).
+    the bot's reads only those it was granted (docs/runbook.md).
     """
     configured = os.environ.get("FLEET_CATALOG_TOKEN_FILE")
     if configured:

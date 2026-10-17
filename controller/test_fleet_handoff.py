@@ -1,4 +1,4 @@
-"""Beads/bin/fleet-handoff (vap-nwzg.4) against a fake bd, a fake Messenger and a real git remote."""
+"""bin/fleet-handoff (vap-nwzg.4) against a fake bd, a fake Messenger and a real git remote."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import threading
 import unittest
 from pathlib import Path
 
-HANDOFF = Path(__file__).resolve().parent.parent / "Beads" / "bin" / "fleet-handoff"
+HANDOFF = Path(__file__).resolve().parent.parent / "bin" / "fleet-handoff"
 
 # A bd that keeps beads, labels and kv in $FAKE_BD_STATE and logs every call.
 FAKE_BD = textwrap.dedent("""\

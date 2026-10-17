@@ -12,13 +12,13 @@ and development methodology.
 
 | | Layer | Status |
 |---|---|---|
-| [HANDOFF.md](HANDOFF.md) | **Resume here.** Current state, credentials, what is in flight, open items | current |
-| [devhost-agents-runbook.md](devhost-agents-runbook.md) | **Start here.** The running deployment: what is up, routine commands, gotchas | operational |
-| [agent-fleet-design.md](agent-fleet-design.md) | Multiple agent fleets tracking many repos, claiming issues without collision | built; local, codex and claude tiers |
+| [docs/runbook.md](docs/runbook.md) | **Start here.** The running deployment: what is up, routine commands, gotchas | operational |
+| [docs/design.md](docs/design.md) | Multiple agent fleets tracking many repos, claiming issues without collision | built; local, codex and claude tiers |
 | [controller/](controller/) | Fleet controller: scanner, Fleet Messenger, broker, worker image (moved from `OpenHands/devhost/`; Canvas retired 2026-10-04) | running |
-| [Headroom/](Headroom/) | Context compression proxy | running, compression disabled — see below |
-| [Context7/](Context7/) | Documentation retrieval | **tabled** — hosted service, 1,000 free calls/month, spends context |
-| [Beads/](Beads/) | Persistent task graph | wired in as per-repo agent memory (read-only) |
+| [bin/](bin/) | Workstation tools: `beads-enroll`, `beads-doctor`, `beads-migrate`, `fleet-handoff`, `fleet-handoff-mcp` | in use |
+| [docs/headroom.md](docs/headroom.md) | Context compression proxy | running, compression disabled — see below |
+| [docs/context7.md](docs/context7.md) | Documentation retrieval | **tabled** — hosted service, 1,000 free calls/month, spends context |
+| [docs/beads.md](docs/beads.md) | Persistent task graph | the fleet's queue and per-repo agent memory |
 | [docs/superpowers/specs/](docs/superpowers/specs/) | Design records | — |
 
 ## What is actually running
@@ -118,14 +118,14 @@ compress-better; so far only the second half has been measured, and it lost.
 **Documentation retrieval — Context7.** Assessed and deferred. It is a hosted
 service — self-hosting exists only on the Enterprise tier — the free tier allows
 1,000 API calls a month, and it spends context rather than saving it. See
-[Context7/](Context7/).
+[docs/context7.md](docs/context7.md).
 
 **Persistent task state — Beads.** Installed on devhost and verified. Its atomic
 claim is the primitive the fleet's claim protocol had to work around: two actors
 racing one issue, and the second is refused by name. `bd ready` also understands
 blocked work, which the scanner does not. Not yet wired into the fleet, because
 that forces a decision about whether Gitea or Beads is the source of truth. See
-[Beads/](Beads/).
+[docs/beads.md](docs/beads.md).
 
 **Methodology — Superpowers.** Installed as a plugin on devhost, alongside the
 skills and configuration copied from the workstation.

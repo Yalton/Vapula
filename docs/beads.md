@@ -36,7 +36,7 @@ solves a problem this stack already hit and worked around.
 in-progress in one operation. The fleet scanner currently claims work by PATCHing
 a Gitea issue's assignee and then reading it back, because Gitea's PATCH is
 last-writer-wins with no compare-and-set. That read-back is a mitigation, not a
-fix, and `agent-fleet-design.md` avoids the residual race by giving each fleet a
+fix, and `design.md` avoids the residual race by giving each fleet a
 disjoint set of repositories. An atomic claim would make that partition an
 optimisation rather than a correctness requirement, and would let several fleets
 work one repository safely.
@@ -258,7 +258,7 @@ Check: with the fleet idle, `run-beads` on a test bead shows assignee = your act
 
 ### Step 6 (owner): enroll a repo for fleet intake
 
-The quick way is `Beads/bin/fleet-handoff`, run from the repo's clone on its clean, pushed default branch. It checks the agents against Messenger (it needs a job API token in `$VAPULA_TOKEN` or `~/.config/vapula/token`), enrolls the clone and offers its local beads with `beads-enroll` and `beads-migrate` if needed, labels the beads, and asks before it commits and pushes `.fleet.json`:
+The quick way is `bin/fleet-handoff`, run from the repo's clone on its clean, pushed default branch. It checks the agents against Messenger (it needs a job API token in `$VAPULA_TOKEN` or `~/.config/vapula/token`), enrolls the clone and offers its local beads with `beads-enroll` and `beads-migrate` if needed, labels the beads, and asks before it commits and pushes `.fleet.json`:
 
 ```bash
 fleet-handoff --agent forge --epic vap-12 --verify "make test"   # one agent
@@ -267,10 +267,10 @@ fleet-handoff --team reporting --lead nova --builder forge --builder vector \
 fleet-handoff --all --verify "go test ./..."                     # every ready bead
 ```
 
-Add `--dry-run` to see what would change. A coding agent can do the same through `Beads/bin/fleet-handoff-mcp`, a local stdio MCP server with the tools `list_agents` and `handoff_project`. `handoff_project` always runs the dry run and returns the plan; it changes things only when called again with `confirm: true`. It runs without a terminal, so `beads-migrate` cannot ask about local beads: enroll a new clone by hand first. Register it on the machine that holds the clone:
+Add `--dry-run` to see what would change. A coding agent can do the same through `bin/fleet-handoff-mcp`, a local stdio MCP server with the tools `list_agents` and `handoff_project`. `handoff_project` always runs the dry run and returns the plan; it changes things only when called again with `confirm: true`. It runs without a terminal, so `beads-migrate` cannot ask about local beads: enroll a new clone by hand first. Register it on the machine that holds the clone:
 
 ```bash
-claude mcp add fleet-handoff -- /path/to/Vapula/Beads/bin/fleet-handoff-mcp
+claude mcp add fleet-handoff -- /path/to/Vapula/bin/fleet-handoff-mcp
 ```
 
 By hand: add `"beads": {"database": "<prefix>"}` to that repo's `.fleet.json` on its default branch. Check, end to end on a throwaway bead: `bd create "Fleet smoke: add a comment to README" -p 3` on a laptop, then the next scan journal shows `claimed from the beads server`, then `bd show <id>` on the laptop shows assignee `fleet`, a "Fleet opened pull request" note, and after merge `closed` with the PR URL as reason. Then label a second bead `tier:local-small` with an impossible task, wait for give-up, and confirm the `fleet:failed` and `human` labels and the note.

@@ -4,8 +4,8 @@ The fleet controller running on devhost (192.168.1.154): the scanner, Fleet
 Messenger, the credential broker, the Gitea catalog and the worker image.
 `deploy.sh` ships it to `~/agent-fleet/controller` on devhost, the same name as
 this directory. The running instance, its commands and gotchas are in
-[devhost-agents-runbook.md](../devhost-agents-runbook.md); the design is in
-[agent-fleet-design.md](../agent-fleet-design.md).
+[docs/runbook.md](../docs/runbook.md); the design is in
+[docs/design.md](../docs/design.md).
 
 ## What is here
 
@@ -17,7 +17,7 @@ this directory. The running instance, its commands and gotchas are in
 | `fleet/launch.py` | The one launch contract the scanner and Messenger share |
 | `fleet/opencode_worker.py`, `fleet/claude_worker.py` | OpenCode workers (local and codex tiers) and headless Claude Code workers (claude tier) |
 | `fleet/isolation.py` | Hardened worker and networkless verifier containers |
-| `fleet/server_stub.py` | Beads server stub writer, shared with `Beads/bin/beads-enroll`, `beads-doctor` and `beads-migrate` |
+| `fleet/server_stub.py` | Beads server stub writer, shared with `bin/beads-enroll`, `beads-doctor` and `beads-migrate` |
 | `broker/` | Credential broker: holds the subscription logins, issues per-worker grants |
 | `catalog/` | Read-only Gitea catalog for the search-first skill |
 | `search/` | SearXNG behind an MCP server, for worker web search |

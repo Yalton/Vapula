@@ -4,7 +4,7 @@ Status: built. The local, codex and claude tiers all run on devhost (the opt-in
 `local-small` Nemotron tier was retired on 2026-10-12). This began
 as a design written around OpenHands Agent Canvas; Canvas was retired on
 2026-10-04 (PRs #8, #9 and #19), and the sections below say where the design
-changed. The running deployment is in `devhost-agents-runbook.md`.
+changed. The running deployment is in `runbook.md`.
 
 ## What this is for
 
@@ -545,6 +545,6 @@ Revisit auto-merge only with a track record to point at.
 
 ## Related
 
-- `devhost-agents-runbook.md` — the running deployment, its gotchas and commands.
+- `runbook.md` — the running deployment, its gotchas and commands.
 - `docs/superpowers/specs/2026-09-09-devhost-openhands-headroom-design.md` — why
   the stack is shaped the way it is.

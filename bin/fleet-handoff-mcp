@@ -5,7 +5,7 @@ Handing a project to the fleet touches the local clone and its credentials, so
 it runs on the owner's machine, beside the clone, not on devhost. Register it
 with a coding agent, for example Claude Code:
 
-    claude mcp add fleet-handoff -- /path/to/Vapula/Beads/bin/fleet-handoff-mcp
+    claude mcp add fleet-handoff -- /path/to/Vapula/bin/fleet-handoff-mcp
 
 Tools:
 

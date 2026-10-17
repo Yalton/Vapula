@@ -1,7 +1,7 @@
 """A server-mode .beads workspace for one database on the shared beads server.
 
 Shared by fleet.server_beads (the scanner's stubs on devhost) and
-Beads/bin/beads-enroll (workstation clones, through the command line below),
+bin/beads-enroll (workstation clones, through the command line below),
 so both attach to the server the same way. Standard library only, and no
 package imports: beads-enroll runs this file directly.
 
