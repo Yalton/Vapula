@@ -982,7 +982,6 @@ class IssueSnapshotTests(unittest.TestCase):
                 patch("builtins.print") as printed:
             count = scan.dispatch("token", self.BOT, max_spawn=1, dry_run=False)
         self.printed = " ".join(str(c.args[0]) for c in printed.call_args_list)
-        import sys as _s; print(self.printed, file=_s.stderr)
         self.claim, self.set_metadata, self.reopen, self.add_label, self.spawn = \
             claim, set_metadata, reopen, add_label, spawn
         return count
@@ -1153,7 +1152,6 @@ class IssueSnapshotTests(unittest.TestCase):
                 patch("builtins.print") as printed:
             kept = scan.trusted_new_issues(self.REPO, [issue], existing, self.BOT, "token")
         self.printed = " ".join(str(c.args[0]) for c in printed.call_args_list)
-        import sys as _s; print(self.printed, file=_s.stderr)
         self.set_text, self.remove_label, self.set_metadata = set_text, remove_label, set_metadata
         self.assertEqual([i["number"] for i in kept], [1])  # never dropped: no descope
         return existing
@@ -1272,7 +1270,6 @@ class IssueSnapshotTests(unittest.TestCase):
                 patch("builtins.print") as printed:
             kept = scan.trusted_new_issues(self.REPO, [dict(self.live)], {}, self.BOT, "token")
         self.printed = " ".join(str(c.args[0]) for c in printed.call_args_list)
-        import sys as _s; print(self.printed, file=_s.stderr)
         return kept
 
     def test_a_new_pickup_carries_its_trusted_label_event_into_the_projection(self):
