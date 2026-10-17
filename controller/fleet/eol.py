@@ -88,16 +88,19 @@ class EolClient:
                     best = row
         return best
 
-    def supported_cycles(self, product, today):
-        """Cycle rows still supported on `today`, oldest first."""
-        return [row for row in self.cycles(product) if not retired(row, today)]
+    def supported_cycles(self, product, today, released_only=True):
+        """Cycle rows still supported on `today`, oldest first.
+
+        A cycle whose release date is after `today` is a pre-release and is left
+        out unless `released_only` is False.
+        """
+        return [row for row in self.cycles(product) if not retired(row, today)
+                and (not released_only or _released(row, today))]
 
     def newest_stable(self, product, today=None):
         """The newest released, supported cycle row (`latest` is its newest release), or None."""
-        today = today or date.today()
-        released = [row for row in self.supported_cycles(product, today)
-                    if _released(row, today)]
-        return released[-1] if released else None
+        supported = self.supported_cycles(product, today or date.today())
+        return supported[-1] if supported else None
 
 
 _CLIENTS: dict[Callable, EolClient] = {}

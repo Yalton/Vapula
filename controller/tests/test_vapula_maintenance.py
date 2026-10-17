@@ -156,6 +156,12 @@ class EnrollmentAPITests(unittest.TestCase):
         event = self.call("GET", "/api/maintenance/repos")[1]["repos"]["o/go"]["events"][-1]
         self.assertIn("Upkeep check incomplete", event["evidence"])
         self.assertIn("eol did not answer: timeout", event["evidence"])
+        maintenance_view.scan("o/go", {"status": "scanned", "inventory": {"modules": []},
+                                        "created": 0, "deferred": 0, "upkeep_incomplete": False,
+                                        "upkeep_gaps": ["host note: scratch"]})
+        event = self.call("GET", "/api/maintenance/repos")[1]["repos"]["o/go"]["events"][-1]
+        self.assertIn("Upkeep notes:\n- host note: scratch", event["evidence"])
+        self.assertNotIn("incomplete", event["evidence"])
 
     def test_rejects_unprotected_and_unwritable_repos_before_writing(self):
         for field in ("protected", "push"):

@@ -607,11 +607,14 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
             limit=max(0, policy["max_new_issues"] - result["created"]))
         result["upkeep_created"] = upkeep["created"] > 0
         result["upkeep_gaps"] = upkeep["gaps"]
+        result["upkeep_incomplete"] = upkeep["incomplete"]
         result.setdefault("new_issues", []).extend(upkeep["new_issues"])
         result["upkeep_deferred"] = upkeep["deferred"]
         # A source that did not answer leaves the period unchecked, so the next
         # scan retries it instead of treating the gap as "nothing found".
-        if not upkeep["gaps"]:
+        # Notes about what the repository declares cannot change at this
+        # commit, so retrying them would only repeat them.
+        if not upkeep["incomplete"]:
             previous["last_upkeep_period"] = period
     if not dry_run:
         state_dir.mkdir(parents=True, exist_ok=True)

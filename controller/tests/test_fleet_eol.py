@@ -34,8 +34,15 @@ class RecordedEndoflife:
         return json.loads(path.read_text())
 
 
+def clear_clients(case):
+    """No cached endoflife.date answer leaks between tests."""
+    eol._CLIENTS.clear()
+    case.addCleanup(eol._CLIENTS.clear)
+
+
 class EolClientTests(unittest.TestCase):
     def setUp(self):
+        clear_clients(self)
         self.fetch = RecordedEndoflife()
         self.client = eol.EolClient(self.fetch)
 
@@ -59,6 +66,12 @@ class EolClientTests(unittest.TestCase):
         # Docker Engine support is per line, not monotonic: 25.0 outlives 26.x.
         docker = [row["cycle"] for row in self.client.supported_cycles("docker-engine", TODAY)]
         self.assertEqual(docker, ["25.0", "29"])
+
+    def test_unreleased_cycles_are_not_supported_targets(self):
+        before = date(2026, 10, 8)  # python 3.15 is released on 2026-10-09
+        self.assertEqual(self.client.supported_cycles("python", before)[-1]["cycle"], "3.14")
+        self.assertEqual(self.client.supported_cycles(
+            "python", before, released_only=False)[-1]["cycle"], "3.15")
 
     def test_retired_reads_booleans_and_dates(self):
         self.assertFalse(eol.retired({"cycle": "1", "eol": False}, TODAY))
@@ -165,14 +178,14 @@ class DockerfileTests(unittest.TestCase):
             "FROM gcr.io/distroless/static:nonroot\n"
             "FROM golang:alpine\n", path="docker/Dockerfile.build")
         self.assertEqual(found, [])
-        self.assertEqual(len(gaps), 5)
+        # scratch is an empty image: no component and no gap.
+        self.assertEqual(len(gaps), 4)
         for gap in gaps:
             self.assertIn("docker/Dockerfile.build", gap)
         self.assertIn("${BASE}", gaps[0])
-        self.assertIn("scratch", gaps[1])
-        self.assertIn("digest", gaps[2])
-        self.assertIn("gcr.io/distroless/static", gaps[3])
-        self.assertIn("golang:alpine", gaps[4])
+        self.assertIn("digest", gaps[1])
+        self.assertIn("gcr.io/distroless/static", gaps[2])
+        self.assertIn("golang:alpine", gaps[3])
 
     def test_tag_with_digest_uses_the_tag(self):
         found, gaps = self.parse("FROM alpine:3.18@sha256:" + "b" * 64 + "\n")
@@ -251,6 +264,9 @@ class HostComponentsTests(unittest.TestCase):
 class HostEndOfSupportTests(unittest.TestCase):
     NOW = datetime(2026, 10, 14, tzinfo=timezone.utc)
 
+    def setUp(self):
+        clear_clients(self)
+
     def context(self, files, fetch=None, listing=None):
         return maintenance_upkeep.UpkeepContext(
             "mine/watchtower", "a" * 40, {"ecosystem": "go"}, {}, files.get,
@@ -286,6 +302,8 @@ class HostEndOfSupportTests(unittest.TestCase):
         self.assertEqual(findings[0].evidence["oldest_supported_after"], "3.11")
         self.assertEqual(len(gaps), 1)
         self.assertIn("debian", gaps[0].detail)
+        # What the repository declares cannot change at this commit.
+        self.assertFalse(gaps[0].blocks_period)
 
     def test_supported_components_file_nothing_and_cycles_merge_sources(self):
         files = {"Dockerfile": "FROM golang:1.22-alpine3.21\nFROM golang:1.22.5 AS b\n",
@@ -301,10 +319,14 @@ class HostEndOfSupportTests(unittest.TestCase):
                  "go.mod": "module x\ngo 1.2\n"}
         rows = maintenance_host.host_end_of_support(self.context(files, fetch))
         findings = [r for r in rows if isinstance(r, maintenance_upkeep.UpkeepFinding)]
-        gaps = [r.detail for r in rows if isinstance(r, maintenance_upkeep.UpkeepGap)]
+        gaps = {r.detail: r.blocks_period for r in rows
+                if isinstance(r, maintenance_upkeep.UpkeepGap)}
         self.assertEqual([f.component for f in findings], ["docker-image:alpine"])
         self.assertEqual(len(gaps), 3)
-        self.assertTrue(any("python" in gap and "unavailable" in gap for gap in gaps))
+        # Only the feed failure blocks the period; missing cycles are notes.
+        self.assertEqual([gap for gap, blocks in gaps.items() if blocks],
+                         ["endoflife.date python did not answer for Dockerfile: "
+                          "python feed unavailable"])
         self.assertTrue(any("debian" in gap and "3.0" in gap for gap in gaps))
         self.assertTrue(any("go 1.2" in gap for gap in gaps))
         # One failed product is fetched once, not once per use.
@@ -319,8 +341,21 @@ class HostEndOfSupportTests(unittest.TestCase):
         self.assertEqual(result["created"], 1)
         self.assertEqual(api.issues[0]["title"], "Move docker-image:python off retired 3.9")
         self.assertEqual(len(result["gaps"]), 1)
-        self.assertTrue(result["gaps"][0].startswith("host_end_of_support gap: "))
+        self.assertTrue(result["gaps"][0].startswith("host_end_of_support note: "))
         self.assertIn("debian", result["gaps"][0])
+        self.assertFalse(result["incomplete"])
+
+    def test_floating_major_tag_is_a_note(self):
+        rows = maintenance_host.host_end_of_support(self.context({"Dockerfile": "FROM python:3\n"}))
+        self.assertEqual([(r.blocks_period, "python 3" in r.detail) for r in rows],
+                         [(False, True)])
+
+    def test_targets_never_name_a_pre_release(self):
+        context = maintenance_upkeep.UpkeepContext(
+            "mine/watchtower", "a" * 40, {}, {}, {"Dockerfile": "FROM python:3.9\n"}.get,
+            fetch=RecordedEndoflife(), now=datetime(2026, 10, 8, tzinfo=timezone.utc))
+        rows = maintenance_host.host_end_of_support(context)
+        self.assertEqual(rows[0].evidence["newest_supported"], "3.14")
 
     def test_repository_without_host_files_is_clean(self):
         fetch = RecordedEndoflife()

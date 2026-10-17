@@ -52,6 +52,8 @@ class HostComponent:
 @dataclass
 class HostInventory:
     components: list[HostComponent] = field(default_factory=list)
+    # What the repository declares but cannot be read exactly. It cannot change
+    # at the same commit, so these are notes: they never block the period.
     gaps: list[str] = field(default_factory=list)
 
 
@@ -93,7 +95,7 @@ def image_components(image, source, declaration=""):
     if "$" in image:
         return [], [f"{source}: base image {image} is set by a build argument"]
     if image == "scratch":
-        return [], [f"{source}: base image scratch has no published end of life"]
+        return [], []  # an empty image: nothing in it can reach end of life
     reference, _, digest = image.partition("@")
     name, tag = reference, ""
     if ":" in reference.rsplit("/", 1)[-1]:
@@ -226,12 +228,14 @@ def host_components(read_file: ReadFile, list_files: Optional[ListFiles] = None)
 
 
 def end_of_support(components, client, today: date):
-    """UpkeepFindings for retired cycles in use, and gaps for what endoflife.date cannot answer.
+    """UpkeepFindings for retired cycles in use, plus gaps and notes.
 
     One finding per component and cycle; every place that uses it is evidence.
+    `gaps` are feed failures (retry next scan); `notes` are declared versions
+    endoflife.date has no cycle for, which cannot change at the same commit.
     """
     from .maintenance_upkeep import END_OF_SUPPORT, UpkeepFinding
-    groups, gaps = {}, []
+    groups, gaps, notes = {}, [], []
     for row in components:
         try:
             cycle = client.cycle(row.product, row.version)
@@ -239,7 +243,7 @@ def end_of_support(components, client, today: date):
             gaps.append(f"endoflife.date {row.product} did not answer for {row.source}: {exc}")
             continue
         if cycle is None:
-            gaps.append(f"no endoflife.date cycle for {row.product} {row.version} "
+            notes.append(f"no endoflife.date cycle for {row.product} {row.version} "
                         f"({row.source})")
             continue
         groups.setdefault((row.component, row.product, cycle["cycle"]), (cycle, []))[1].append(row)
@@ -263,7 +267,7 @@ def end_of_support(components, client, today: date):
         }
         found.append(UpkeepFinding(END_OF_SUPPORT, product, component, name, evidence,
                                    eol.SOURCE))
-    return found, gaps
+    return found, gaps, notes
 
 
 def host_end_of_support(context):
@@ -271,5 +275,7 @@ def host_end_of_support(context):
     from .maintenance_upkeep import UpkeepGap
     inventory = host_components(context.read_file, context.list_files)
     today = context.now.date() if context.now else date.today()
-    findings, gaps = end_of_support(inventory.components, eol.client(context.fetch), today)
-    return [*findings, *(UpkeepGap(gap) for gap in inventory.gaps + gaps)]
+    findings, gaps, notes = end_of_support(inventory.components, eol.client(context.fetch),
+                                           today)
+    return [*findings, *(UpkeepGap(gap) for gap in gaps),
+            *(UpkeepGap(note, blocks_period=False) for note in inventory.gaps + notes)]

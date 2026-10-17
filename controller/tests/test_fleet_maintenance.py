@@ -8,6 +8,7 @@ import sys
 import tempfile
 import shutil
 import unittest
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -765,6 +766,39 @@ class UpkeepTests(unittest.TestCase):
                                   directory, self.NOW, fetch_public=self.public)
         self.assertEqual(seen, [["Dockerfile"], ["docker/Dockerfile.ci"], None])
 
+    def test_declared_host_gaps_still_record_the_period(self):
+        from fleet import eol
+        from test_fleet_eol import RecordedEndoflife
+        eol._CLIENTS.clear()
+        self.addCleanup(eol._CLIENTS.clear)
+        recorded = RecordedEndoflife()
+        def public(url, payload=None):
+            return self.public(url, payload) if "endoflife" not in url else recorded(url)
+        for dockerfile, notes in (("FROM scratch\n", 0), ("FROM python:3.12-slim\n", 1)):
+            api = GiteaFixture()
+            fixture = api.__call__
+            def gitea(path, token, method="GET", payload=None):
+                if path == f"/repos/mine/watchtower/contents?ref={'a' * 40}":
+                    return [{"type": "file", "path": "Dockerfile"}]
+                if path.startswith("/repos/mine/watchtower/contents/"):
+                    cause = urllib.error.HTTPError(path, 404, "x", {}, None)
+                    raise RuntimeError(f"GET {path} -> 404") from cause
+                return fixture(path, token, method, payload)
+            files = {".fleet.json": self.POLICY, "go.sum": "", "Dockerfile": dockerfile,
+                     "go.mod": "module example.test/pilot\ngo 1.26\n"}
+            with tempfile.TemporaryDirectory() as directory, \
+                    patch.object(maintenance_upkeep, "PRODUCERS",
+                                 [maintenance_host.host_end_of_support]):
+                result = maintenance.scan_repo(
+                    "mine/watchtower", "secret", gitea,
+                    lambda repo, path, token, ref=None: files.get(path), directory, self.NOW,
+                    fetch_public=public)
+                state = json.loads(next(Path(directory).rglob("*.json")).read_text())
+            self.assertEqual(len(result["upkeep_gaps"]), notes, dockerfile)
+            self.assertFalse(result["upkeep_incomplete"])
+            self.assertEqual(state["last_upkeep_period"], "2026-W42", dockerfile)
+            self.assertEqual(api.issues, [])
+
     def test_failed_producer_is_a_gap_and_the_period_is_retried(self):
         api = GiteaFixture()
         def broken(context):
@@ -784,6 +818,21 @@ class UpkeepTests(unittest.TestCase):
         self.assertEqual(retry["status"], "scanned")
         self.assertEqual(retry["upkeep_gaps"], [])
         self.assertEqual(state["last_upkeep_period"], "2026-W42")
+
+    def test_only_blocking_gaps_make_the_check_incomplete(self):
+        api = GiteaFixture()
+        context = maintenance_upkeep.UpkeepContext("mine/watchtower", "a" * 40, {}, {},
+                                                   lambda name: None)
+        def declared(context):
+            return [maintenance_upkeep.UpkeepGap("unknown image", blocks_period=False)]
+        def feed(context):
+            return [maintenance_upkeep.UpkeepGap("feed timed out")]
+        result = maintenance_upkeep.check(context, api, producers=[declared])
+        self.assertEqual((result["gaps"], result["incomplete"]),
+                         (["declared note: unknown image"], False))
+        result = maintenance_upkeep.check(context, api, producers=[declared, feed])
+        self.assertEqual(result["gaps"][1], "feed gap: feed timed out")
+        self.assertTrue(result["incomplete"])
 
     def test_wrong_producer_output_is_a_gap(self):
         api = GiteaFixture()

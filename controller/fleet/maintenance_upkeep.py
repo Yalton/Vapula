@@ -62,10 +62,13 @@ class UpkeepGap:
     """Part of a producer's source that did not answer or could not be read.
 
     A producer returns these beside its findings when only part of its input
-    is unreadable, so the rest still publishes. Any gap leaves the period
-    unchecked, exactly like a producer that raised.
+    is unreadable, so the rest still publishes. A gap that blocks the period
+    (a feed or file that did not answer) leaves it unchecked, exactly like a
+    producer that raised. One that cannot change at the same commit (what the
+    repository declares) sets blocks_period=False and is shown as a note.
     """
     detail: str
+    blocks_period: bool = True
 
 
 @dataclass(frozen=True)
@@ -217,10 +220,11 @@ def _gap(producer, exc, token, verb="did not answer"):
 def check(context, gitea, *, producers=None, dry_run=False, limit=maintenance.MAX_NEW_ISSUES):
     """Run every producer for one repository and publish what they found.
 
-    Returns created, deferred, gaps and new_issues. A non-empty `gaps` means
-    the check is incomplete: the caller must not count the period as checked.
+    Returns created, deferred, gaps, incomplete and new_issues. `gaps` lists
+    every gap and note; `incomplete` is True when any of them blocks the
+    period, and then the caller must not count the period as checked.
     """
-    found, gaps = [], []
+    found, gaps, incomplete = [], [], False
     for producer in PRODUCERS if producers is None else producers:
         try:
             rows = list(producer(context))
@@ -228,15 +232,19 @@ def check(context, gitea, *, producers=None, dry_run=False, limit=maintenance.MA
                 raise TypeError("producer returned something other than UpkeepFinding")
         except Exception as exc:  # noqa: BLE001 - one source must not hide the others
             gaps.append(_gap(producer, exc, context.token))
+            incomplete = True
             continue
         found.extend(row for row in rows if isinstance(row, UpkeepFinding))
-        gaps.extend(_gap(producer, row.detail, context.token, "gap")
-                    for row in rows if isinstance(row, UpkeepGap))
+        for row in rows:
+            if isinstance(row, UpkeepGap):
+                gaps.append(_gap(producer, row.detail, context.token,
+                                 "gap" if row.blocks_period else "note"))
+                incomplete = incomplete or row.blocks_period
     new_issues, deferred = [], []
     created = publish_upkeep(context.repo, found, context.token, gitea, dry_run=dry_run,
                              limit=limit, created_rows=new_issues, deferred=deferred)
     return {"created": created, "deferred": len(deferred), "gaps": gaps,
-            "new_issues": new_issues}
+            "incomplete": incomplete, "new_issues": new_issues}
 
 
 # Host components are not language-specific: every enrolled repository runs it.
