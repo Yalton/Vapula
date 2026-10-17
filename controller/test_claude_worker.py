@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
+from settings_fixture import tier_engine, tier_models
 from fleet import claude_worker, isolation, launch
 from messenger import worker_events
 
@@ -324,9 +325,9 @@ class LaunchTests(unittest.TestCase):
         settings = {"broker_budget": 10, "broker_deadline_seconds": 60}
         with patch("fleet.broker_client.register", return_value="tok") as register, \
              patch.object(claude_worker, "start", return_value=WORKER) as start:
-            got, token = launch.start("/w", "p", "claude", settings=settings, name=WORKER.container)
+            got, token = launch.start("/w", "p", "claude", settings=settings, name=WORKER.container, engine=tier_engine("claude"))
         register.assert_called_once_with(WORKER.container, "claude", 10, 60)
-        start.assert_called_once_with("/w", "p", name=WORKER.container, token="tok")
+        start.assert_called_once_with("/w", "p", name=WORKER.container, token="tok", **tier_models("claude"))
         self.assertEqual((got, token), (WORKER, "tok"))
 
     def test_launch_passes_a_claude_state_directory_through(self):
@@ -334,8 +335,9 @@ class LaunchTests(unittest.TestCase):
         with patch("fleet.broker_client.register", return_value="tok"), \
              patch.object(claude_worker, "start", return_value=WORKER) as start:
             launch.start("/w", "p", "claude", settings=settings,
-                         name=WORKER.container, claude_state=Path("/s"))
-        start.assert_called_once_with("/w", "p", name=WORKER.container, token="tok", state=Path("/s"))
+                         name=WORKER.container, claude_state=Path("/s"), engine=tier_engine("claude"))
+        start.assert_called_once_with("/w", "p", name=WORKER.container, token="tok", state=Path("/s"),
+                                      **tier_models("claude"))
 
     def test_messenger_refuses_to_steer_claude_code_mid_turn(self):
         with self.assertRaises(RuntimeError):

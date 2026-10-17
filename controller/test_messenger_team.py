@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from fleet import launch, settings as fleet_settings
 from messenger import team
+from settings_fixture import tier_engine
 from messenger.store import hash_team_token
 from settings_fixture import sample
 from team_fixture import SETTINGS, TeamCase, piece
@@ -122,11 +123,12 @@ class TeamTokenTests(TeamCase):
         workdir = self.root / "ws" / "w1"
         workdir.mkdir(parents=True)
         aid = self.store.new_attempt(self.job, "team/x", str(workdir), "claude", role="builder", piece_id="p1")
-        self.eng.spawn(aid, workdir, "fleet-direct-a", f"do it; your token is {token}", "claude", None,
-                       SETTINGS, use_opencode=False, team_token=token)
+        self.eng.spawn(aid, workdir, "fleet-direct-a", f"do it; your token is {token}", "claude",
+                       tier_engine("claude"), SETTINGS, use_opencode=False, team_token=token)
         self.assertEqual(self.launch.call_args.kwargs["team_token"], token)
         other = self.store.new_attempt(self.job, "team/y", str(workdir), "claude", role="builder", piece_id="p2")
-        self.eng.spawn(other, workdir, "fleet-direct-b", "do it", "claude", None, SETTINGS, use_opencode=False)
+        self.eng.spawn(other, workdir, "fleet-direct-b", "do it", "claude", tier_engine("claude"), SETTINGS,
+                       use_opencode=False)
         self.assertNotIn("team_token", self.launch.call_args.kwargs)
         texts = [e["event"]["text"] for e in self.store.events(self.job) if e["event"]["type"] == "fleet.prompt"]
         self.assertEqual(texts[0], "do it; your token is [redacted]")

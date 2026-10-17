@@ -595,27 +595,23 @@ class Engine:
             if previous and previous["bead_seq"] != n:
                 previous_failure = ""  # another bead's (or the planner's) outcome
         use_opencode = provider in usage.LOCAL_TIERS and self.opencode_runtime is not None
-        # The agent's engine from the fleet settings (None: the runtime defaults).
+        # The agent's engine from the fleet settings. Without one nothing runs: the owner sees why and
+        # retries once the agent is back (a runtime's default model never stands in for an agent).
         live_agent, live_settings = self._live_agent(agent)
+        resolved, refused = None, ""
         if live_settings and live_agent is None:
-            self.store.set_state(thread["id"], "queued", f"no active agent {agent} is available to launch this task")
-            return
-        try:
-            resolved = self.cfg.engine_for(agent, provider)
-        except ValueError as exc:
-            if live_settings:
-                self.store.set_state(thread["id"], "queued", f"agent {agent} cannot run {provider}: {exc}")
-                return
-            raise
-        if live_settings and resolved is None:
-            self.store.set_state(thread["id"], "queued", f"no active agent {agent} resolves for {provider}")
-            return
-        if resolved is not None:
-            model = resolved.model
-        elif use_opencode:
-            model = self.opencode_runtime.model
+            refused = f"no active agent {agent} is available to launch this task"
         else:
-            model = launch.launched_model(provider)
+            try:
+                resolved = self.cfg.engine_for(agent, provider)
+            except ValueError as exc:
+                refused = f"agent {agent} cannot run {provider}: {exc}"
+            if resolved is None and not refused:
+                refused = f"no active agent {agent} resolves for {provider}"
+        if refused:
+            self.store.set_state(thread["id"], "stalled", f"{refused}; restore the agent, then retry")
+            return
+        model = resolved.model
         wait = self.local_slot_wait(provider, resolved)
         if wait:
             self._wait(thread, wait)
@@ -815,9 +811,9 @@ class Engine:
         planner = provider or "local"
         resolved = self.cfg.planner_engine(planner, thread["contact"])
         planner_agent = self._planner_agent(planner, thread["contact"], resolved)
-        if callable(getattr(self.cfg, "settings", None)) and not planner_agent:
-            self.store.set_state(thread["id"], "queued",
-                                 f"planner could not start: no active agent resolves for {planner}")
+        if resolved is None or (callable(getattr(self.cfg, "settings", None)) and not planner_agent):
+            self.store.set_state(thread["id"], "stalled", f"planner could not start: no active agent resolves "
+                                                          f"for {planner}; restore one, then retry")
             return
         wait = self.local_slot_wait(planner, resolved)
         if wait:
@@ -1013,8 +1009,11 @@ class Engine:
         Other workers get none."""
         # Taken before the launch, so the prompt sorts ahead of the worker's first event.
         prompt_at = now()
+        if resolved is None:
+            raise launch.MissingAgentEngine(f"no agent engine for {provider}; no worker runs on a model "
+                                            "without an agent")
         if use_opencode:
-            models = {"model": resolved.model, "base_url": resolved.endpoint} if resolved else {}
+            models = {"model": resolved.model, "base_url": resolved.endpoint}
             if team_token:  # passed only when set, so other launches call the runtime as before
                 models["team_token"] = team_token
             worker = self.opencode_runtime.launch(str(workdir), name, **models)
@@ -1031,8 +1030,7 @@ class Engine:
                 from fleet import claude_worker
                 claude_state = claude_worker.ensure_state_dir(claude_worker.state_dir(workdir))
             options["claude_state"] = claude_state
-        if resolved is not None:
-            options["engine"] = resolved
+        options["engine"] = resolved
         if team_token:
             options["team_token"] = team_token
         worker, token = launch.start(str(workdir), prompt, provider, settings=settings, name=name,

@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
+from settings_fixture import tier_engine, tier_models
 from fleet import isolation, launch
 from fleet.settings import ResolvedEngine
 
@@ -21,16 +22,26 @@ class LaunchTests(unittest.TestCase):
                 launch.start("/w", "x", "frontier", settings={}, name="fleet-direct-0123456789abcdef")
         register.assert_not_called()
 
+    def test_a_launch_without_an_agent_engine_is_refused_before_anything_runs(self):
+        with patch("fleet.broker_client.register") as register, patch("fleet.opencode_worker.start") as opencode, \
+                patch("fleet.claude_worker.start") as claude:
+            for tier in ("local", "codex", "claude"):
+                with self.subTest(tier=tier), self.assertRaisesRegex(launch.MissingAgentEngine, "without an agent"):
+                    launch.start("/w", "p", tier, settings={}, name="fleet-direct-0123456789abcdef")
+        register.assert_not_called()
+        opencode.assert_not_called()
+        claude.assert_not_called()
+
     def test_local_start_mints_no_grant_and_runs_opencode(self):
         worker = isolation.Worker("fleet-direct-0123456789abcdef", "http://e", "k", "c", isolation.OPENCODE)
         for tier in ("local", "nonsense"):
             with self.subTest(tier=tier), \
                  patch("fleet.opencode_worker.start", return_value=worker) as start, \
                  patch("fleet.broker_client.register") as register:
-                got, token = launch.start("/w", "p", tier, settings={}, name=worker.container)
+                got, token = launch.start("/w", "p", tier, settings={}, name=worker.container, engine=tier_engine(tier))
             register.assert_not_called()
             self.assertEqual((got, token), (worker, ""))
-            start.assert_called_once_with("/w", "p", name=worker.container)
+            start.assert_called_once_with("/w", "p", name=worker.container, **tier_models(tier))
 
     def test_claude_start_runs_claude_code_with_its_grant(self):
         worker = isolation.Worker("fleet-direct-0123456789abcdef", "docker:logs", "none", "c",
@@ -39,9 +50,9 @@ class LaunchTests(unittest.TestCase):
         with patch("fleet.broker_client.register", return_value="tok") as register, \
              patch("fleet.claude_worker.start", return_value=worker) as start, \
              patch("fleet.opencode_worker.start") as opencode:
-            got, token = launch.start("/w", "p", "claude", settings=settings, name=worker.container)
+            got, token = launch.start("/w", "p", "claude", settings=settings, name=worker.container, engine=tier_engine("claude"))
         register.assert_called_once_with(worker.container, "claude", 10, 60)
-        start.assert_called_once_with("/w", "p", name=worker.container, token="tok")
+        start.assert_called_once_with("/w", "p", name=worker.container, token="tok", **tier_models("claude"))
         opencode.assert_not_called()
         self.assertEqual((got, token), (worker, "tok"))
 
@@ -54,21 +65,22 @@ class LaunchTests(unittest.TestCase):
              patch("fleet.broker_client.register", return_value="tok"):
             for tier in ("local", "codex", "claude"):
                 launch.start("/w", "p", tier, settings=settings, name=local.container,
-                             read_only=True, writable=[".fleet-plan.json"])
-        self.assertEqual(opencode.call_args_list[0].kwargs, {"name": local.container, **limits})
+                             read_only=True, writable=[".fleet-plan.json"], engine=tier_engine(tier))
+        self.assertEqual(opencode.call_args_list[0].kwargs, {"name": local.container, **tier_models("local"), **limits})
         self.assertEqual(opencode.call_args_list[1].kwargs,
-                         {"name": local.container, "provider": "codex", "token": "tok", **limits})
-        self.assertEqual(claude.call_args.kwargs, {"name": local.container, "token": "tok", **limits})
+                         {"name": local.container, "provider": "codex", "token": "tok", **tier_models("codex"), **limits})
+        self.assertEqual(claude.call_args.kwargs, {"name": local.container, "token": "tok", **tier_models("claude"),
+                                                   **limits})
 
     def test_writable_files_need_read_only_and_plain_names(self):
         with patch("fleet.opencode_worker.start") as start:
             with self.assertRaises(ValueError):
                 launch.start("/w", "p", "local", settings={}, name="fleet-direct-0123456789abcdef",
-                             writable=(".fleet-plan.json",))
+                             writable=(".fleet-plan.json",), engine=tier_engine("local"))
             for bad in ("sub/plan.json", "*", "../x", "..", "/etc/passwd", "a b", ""):
                 with self.subTest(name=bad), self.assertRaises(ValueError):
                     launch.start("/w", "p", "local", settings={}, name="fleet-direct-0123456789abcdef",
-                                 read_only=True, writable=(bad,))
+                                 read_only=True, writable=(bad,), engine=tier_engine("local"))
         start.assert_not_called()
 
     def test_failed_start_revokes_and_redacts_token(self):
@@ -77,7 +89,7 @@ class LaunchTests(unittest.TestCase):
              patch("fleet.broker_client.revoke") as revoke, \
              patch("fleet.opencode_worker.start", side_effect=RuntimeError("argv secret-tok")):
             with self.assertRaises(RuntimeError) as caught:
-                launch.start("/w", "p", "codex", settings=settings, name="fleet-direct-0123456789abcdef")
+                launch.start("/w", "p", "codex", settings=settings, name="fleet-direct-0123456789abcdef", engine=tier_engine("codex"))
         revoke.assert_called_once_with("fleet-direct-0123456789abcdef")
         self.assertNotIn("secret-tok", str(caught.exception))
 
@@ -88,8 +100,8 @@ class LaunchTests(unittest.TestCase):
              patch("fleet.claude_worker.start", return_value=local) as claude, \
              patch("fleet.broker_client.register", return_value="tok"):
             for tier in ("local", "codex", "claude"):
-                launch.start("/w", "p", tier, settings=settings, name=local.container, team_token="team-secret")
-            launch.start("/w", "p", "claude", settings=settings, name=local.container)
+                launch.start("/w", "p", tier, settings=settings, name=local.container, team_token="team-secret", engine=tier_engine(tier))
+            launch.start("/w", "p", "claude", settings=settings, name=local.container, engine=tier_engine("claude"))
         self.assertEqual([c.kwargs["team_token"] for c in opencode.call_args_list], ["team-secret"] * 2)
         self.assertEqual(claude.call_args_list[0].kwargs["team_token"], "team-secret")
         self.assertNotIn("team_token", claude.call_args_list[1].kwargs)
@@ -103,7 +115,7 @@ class LaunchTests(unittest.TestCase):
                  patch("fleet.opencode_worker.start", side_effect=RuntimeError("argv team-secret grant-tok")):
                 with self.assertRaises(RuntimeError) as caught:
                     launch.start("/w", "p", tier, settings=settings, name="fleet-direct-0123456789abcdef",
-                                 team_token="team-secret")
+                                 team_token="team-secret", engine=tier_engine(tier))
             self.assertNotIn("team-secret", str(caught.exception))
             if tier == "codex":  # a local worker has no grant to leak
                 self.assertNotIn("grant-tok", str(caught.exception))
@@ -211,15 +223,14 @@ class LaunchTests(unittest.TestCase):
         register.assert_not_called()
         start.assert_not_called()
 
-    def test_launched_model_names_the_engine_or_the_default(self):
-        from fleet import claude_worker, opencode_worker
-        self.assertEqual(launch.launched_model("local"), opencode_worker.MODEL)
-        self.assertEqual(launch.launched_model("claude"), claude_worker.MODEL)
-        self.assertEqual(launch.launched_model("codex"), launch.CODEX_MODEL)
+    def test_launched_model_names_the_engine_and_never_a_default(self):
+        for tier in ("local", "claude", "codex"):
+            with self.subTest(tier=tier), self.assertRaisesRegex(launch.MissingAgentEngine, "without an agent"):
+                launch.launched_model(tier, None)
         self.assertEqual(launch.launched_model("local", ResolvedEngine("opencode", "local", "m", "http://h/v1")),
                          "m")
         with self.assertRaisesRegex(RuntimeError, "must be resolved to a provider"):
-            launch.launched_model("frontier")
+            launch.launched_model("frontier", tier_engine("claude"))
 
 
 if __name__ == "__main__":

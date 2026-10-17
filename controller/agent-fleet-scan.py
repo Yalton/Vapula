@@ -1406,8 +1406,7 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
             tier = current_tier(bead)
             resolved = launch_tier(bead, tier, used)
             if resolved is None:
-                print(f"  {work_name(metadata)}: frontier capacity unavailable; "
-                      "bounded conflict repair remains queued")
+                conflict_repair_waits(bead, "frontier capacity unavailable; the conflict repair waits for usage")
                 continue
             if wait_for_ticket_agent(bead, resolved):
                 continue
@@ -1438,8 +1437,7 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
                     view={"repo": repo, "issue": issue, "title": metadata.get("issue_title", ""),
                           "bead": bead["id"], "source_bead": source_bead_id(metadata), "attempt": "merge-conflict"})
             except Exception as exc:  # noqa: BLE001 - preparing phase fences ambiguous launch
-                print(f"  {work_name(metadata)}: conflict launch deferred ({one_line(exc, token)})",
-                      file=sys.stderr)
+                conflict_repair_waits(bead, f"the conflict repair could not start ({one_line(exc, token)})")
                 continue
             set_phase(bead, PHASE_CONFLICT_RUNNING,
                       **isolation.metadata(worker, "conflict_conversation_id"),
@@ -2068,15 +2066,21 @@ def ticket_engine(tier, bead=None):
     A missing agent is an explicit dispatch failure. Falling through to a
     runtime default would launch work without an agent that owns it.
     """
-    if FLEET_SETTINGS is None or tier == "frontier":
-        return None
+    if tier == "frontier":
+        return None  # launch.start refuses a tier not yet resolved to a provider
+    if FLEET_SETTINGS is None:
+        raise launch.MissingAgentEngine("no fleet settings are loaded; no worker runs on a model without an agent")
     provider = ticket_provider(tier)
     agent = ticket_agent_for_tier(tier, bead)
     if agent is None:
         pinned = pinned_agent_id(bead)
-        raise RuntimeError(f"pinned agent {pinned} is archived or not in the fleet settings" if pinned
-                           else f"no active settings agent takes {provider} tickets")
-    return FLEET_SETTINGS.engine_for(agent, engine_provider(agent, tier))
+        raise launch.MissingAgentEngine(f"pinned agent {pinned} is archived or not in the fleet settings" if pinned
+                                        else f"no active settings agent takes {provider} tickets")
+    engine = FLEET_SETTINGS.engine_for(agent, engine_provider(agent, tier))
+    if engine is None:
+        raise launch.MissingAgentEngine(f"agent {agent.id} has no engine for {provider}; "
+                                        "no worker runs on a model without an agent")
+    return engine
 
 
 def tiers_without_agent():
@@ -2108,12 +2112,50 @@ def start_isolated(workdir, prompt, tier, settings, on_launch=None, on_worker=No
     """
     name = isolation.new_worker_name()
     engine = ticket_engine(tier, bead)
-    extra = {"engine": engine} if engine is not None else {}
     # Taken before the launch, so the prompt sorts ahead of the worker's first event.
     prompt_at = view_registry.now()
     worker, token = launch.start(workdir, prompt, tier, settings=settings,
-                                 name=name, on_worker=on_worker, on_launch=on_launch, **extra)
+                                 name=name, on_worker=on_worker, on_launch=on_launch, engine=engine)
     return record_view(worker, tier, token, view, prompt, prompt_at, gitea_token, bead)
+
+
+def conflict_repair_waits(bead, why):
+    """Say once (per reason) in the view and on the source bead that a conflict repair is waiting."""
+    metadata = bead.get("metadata") or {}
+    print(f"  {work_name(metadata)}: {why}")
+    if metadata.get("conflict_wait_reason") == why:
+        return
+    try:
+        beads.set_metadata(bead["id"], conflict_wait_reason=why)
+        view_registry.record_alert(f"{work_name(metadata)}: {why}")
+        source = bead_source(metadata)
+        if source:
+            server_beads.note(source[0], source[1], f"Fleet's merge conflict repair is waiting: {why}.")
+    except Exception as exc:  # noqa: BLE001 - the repair stays queued; the report is best effort
+        print(f"  {work_name(metadata)}: could not report the waiting repair ({exc})", file=sys.stderr)
+
+
+def launch_failed(bead, why):
+    """Hand back a bead whose launch failed, and say why where the owner looks.
+
+    A refusal that repeats every scan (no agent for the tier, a broken image)
+    would otherwise only reach the scan log: the reason goes to the view's
+    alerts and the source bead's notes once, until it changes.
+    """
+    metadata = bead.get("metadata") or {}
+    beads.reopen(bead["id"])
+    print(f"  {work_name(metadata)}: launch failed ({why}); bead reopened", file=sys.stderr)
+    if metadata.get("launch_failure") == why:
+        return
+    try:
+        beads.set_metadata(bead["id"], launch_failure=why)
+        view_registry.record_alert(f"{work_name(metadata)}: launch failed: {why}")
+        source = bead_source(metadata)
+        if source:
+            server_beads.note(source[0], source[1], f"Fleet could not start this bead: {why}. "
+                                                    "The fleet retries it each scan.")
+    except Exception as exc:  # noqa: BLE001 - the bead is reopened; the report is best effort
+        print(f"  {work_name(metadata)}: could not report the launch failure ({exc})", file=sys.stderr)
 
 
 def one_line(exc, token):
@@ -2641,15 +2683,14 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         except ScanTimeout:
             raise
         except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
-            beads.reopen(bead["id"])
-            print(f"  {work_name(metadata)}: launch failed ({exc}); bead reopened", file=sys.stderr)
+            launch_failed(bead, one_line(exc, token))
             break
         try:
             # A new attempt must not inherit lines a failed attempt learned:
             # finalize only overwrites them when this attempt writes the file.
             beads.set_metadata(bead["id"], phase="preparing", attempt_kind="normal",
                                candidate_workspace=work_workspace(repo, number, bead_id),
-                               candidate_branch=branch, publication_state="preparing",
+                               candidate_branch=branch, publication_state="preparing", launch_failure="",
                                **({"learned": ""} if source else {}))
             settings = project_settings(repo, token)
             worker, workspace, starting_sha = spawn(
@@ -2662,8 +2703,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         except ScanTimeout:
             raise
         except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
-            beads.reopen(bead["id"])
-            print(f"  {work_name(metadata)}: launch failed ({exc}); bead reopened", file=sys.stderr)
+            launch_failed(bead, one_line(exc, token))
             # A reopened bead is immediately eligible again.  Retrying it in
             # this loop would spin forever on a persistent launch failure;
             # leave the durable retry to the next controller cycle.
