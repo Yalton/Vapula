@@ -867,6 +867,10 @@ class IssueEdited(Exception):
     """The issue's text no longer matches what a trusted label approved."""
 
 
+class AssessmentWithdrawn(Exception):
+    """An owner-decision issue was edited so it no longer names an owner decision."""
+
+
 def _event_id(value):
     try:
         return int(value)
@@ -2681,6 +2685,10 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         branch = work_branch(number, bead_id)
         try:
             issue = work_task(bead, token, bot=bot)
+        except AssessmentWithdrawn as exc:
+            beads.close(bead["id"])
+            print(f"  {work_name(metadata)}: assessment withdrawn ({exc}); bead closed")
+            continue
         except IssueEdited as exc:
             # Not a launch failure: the bead leaves dispatch until a trusted
             # re-label, so the next ready bead may still launch this scan.
@@ -3700,6 +3708,8 @@ def work_task(bead, token, check_live=True, bot=None):
             "body": body}
     if not check_live:
         return task
+    if is_decision_assessment(bead):
+        return decision_assessment_task(bead, token)
     held = sync.snapshot_digest(title, body)
     recorded = metadata.get(sync.SNAPSHOT_KEY)
     if recorded and recorded != held:
@@ -3711,6 +3721,36 @@ def work_task(bead, token, check_live=True, bot=None):
         event = legacy_trusted_label(metadata["repo"], metadata["issue"], live, bot, token)
         beads.set_metadata(bead["id"], **{sync.SNAPSHOT_KEY: held,
                                           sync.SNAPSHOT_EVENT_KEY: event})
+    return {**live, "number": metadata["issue"], "title": title, "body": body}
+
+
+def is_decision_assessment(bead):
+    """True for a no-code assessment queued for an owner-decision issue."""
+    return ((bead.get("metadata") or {}).get("upkeep_assessment") == "yes"
+            or str(bead.get("external_ref") or "").startswith("upkeep-assessment-"))
+
+
+def decision_assessment_task(bead, token):
+    """The owner-decision issue as it reads now, re-snapshotted if it changed.
+
+    The issue never had the agent label, so there is no label to re-apply and
+    an edit is not held: whatever the owner added is more evidence for the
+    assessment. An edit that removes the owner-decision target withdraws it
+    (AssessmentWithdrawn), since the text would no longer ask for a no-code run.
+    """
+    metadata = bead.get("metadata") or {}
+    live = gitea(f"/repos/{metadata['repo']}/issues/{metadata['issue']}", token) or {}
+    title, body = live.get("title") or "", live.get("body") or ""
+    if (maintenance.target_from_issue(body) or {}).get("kind") != "owner_decision":
+        raise AssessmentWithdrawn("the issue no longer names an owner decision")
+    digest = sync.snapshot_digest(title, body)
+    if (digest != metadata.get(sync.SNAPSHOT_KEY)
+            or digest != sync.snapshot_digest(bead.get("title"), bead.get("description"))):
+        beads.set_text(bead["id"], title, body, **{sync.SNAPSHOT_KEY: digest})
+        bead.update(title=title, description=body)
+        metadata[sync.SNAPSHOT_KEY] = digest
+        print(f"  {work_name(metadata)}: issue edited before its assessment; "
+              "re-snapshotted, not held")
     return {**live, "number": metadata["issue"], "title": title, "body": body}
 
 
@@ -4446,6 +4486,10 @@ def _finalize_terminal_candidate(bead, token):
         if outcome:
             beads.set_metadata(bead["id"], maintenance_outcome_status="",
                                maintenance_outcome_evidence="")
+            if metadata.get("maintenance_target_kind") == "owner_decision":
+                # A repair cannot make an owner-decision change publishable.
+                mark_repair_stuck(bead, token, unproven_target("owner_decision"))
+                return True
             repair("maintenance outcome cannot accompany code changes")
             return True
         set_phase(bead, PHASE_VERIFYING, candidate_head=candidate.head)
@@ -5218,8 +5262,9 @@ def queue_decision_assessments(repo, new_issues, token):
     queued here instead, as an ordinary maintenance bead for that issue. Its
     reference is not a gitea- one, so sync never closes it as descoped. The
     controller wrote the issue text, so it is snapshotted as a trusted pickup
-    would be; an edit before launch holds it like any other issue. Returns the
-    created bead ids.
+    would be. An edit before launch is not held (there is no agent label to
+    re-apply): launch re-snapshots the new text (decision_assessment_task).
+    Returns the created bead ids.
     """
     numbers = [row["number"] for row in new_issues or ()
                if row.get("kind") == "owner_decision" and row.get("number") is not None]
@@ -5240,6 +5285,7 @@ def queue_decision_assessments(repo, new_issues, token):
         created.append(beads.create(title, body=body, external_ref=ref,
                                     labels=[f"tier:{tier}"], metadata={
                                         "repo": repo, "issue": number,
+                                        "upkeep_assessment": "yes",
                                         sync.SNAPSHOT_KEY: sync.snapshot_digest(title, body)}))
     return created
 

@@ -266,6 +266,7 @@ class MaintenanceControllerTests(unittest.TestCase):
             scanner.sync.external_ref("mine/watchtower", "")))
         metadata = call.kwargs["metadata"]
         self.assertEqual((metadata["repo"], metadata["issue"]), ("mine/watchtower", 7))
+        self.assertEqual(metadata["upkeep_assessment"], "yes")
         # The controller wrote the text, so it is snapshotted like a trusted pickup.
         self.assertEqual(metadata[scanner.sync.SNAPSHOT_KEY],
                          scanner.sync.snapshot_digest(issue["title"], issue["body"]))

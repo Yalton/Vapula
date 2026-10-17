@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from contextlib import nullcontext
 from pathlib import Path
@@ -981,6 +982,7 @@ class IssueSnapshotTests(unittest.TestCase):
                 patch("builtins.print") as printed:
             count = scan.dispatch("token", self.BOT, max_spawn=1, dry_run=False)
         self.printed = " ".join(str(c.args[0]) for c in printed.call_args_list)
+        import sys as _s; print(self.printed, file=_s.stderr)
         self.claim, self.set_metadata, self.reopen, self.add_label, self.spawn = \
             claim, set_metadata, reopen, add_label, spawn
         return count
@@ -1026,6 +1028,56 @@ class IssueSnapshotTests(unittest.TestCase):
         self.assertTrue(payload["body"].startswith(scan.EDITED_MARKER.format(digest=digest)))
         self.assertIn("re-applies the `agent` label", payload["body"])
         self.assertIn("edited after", self.printed)
+
+    def decision_bead(self):
+        from fleet import maintenance_upkeep
+        finding = maintenance_upkeep.UpkeepFinding(
+            "owner_decision", "go", "github.com/containrrr/shoutrrr", "v0.8.0",
+            {"archived": True}, "GitHub repository API")
+        title = maintenance_upkeep.title(finding)
+        body = maintenance_upkeep.body(self.REPO, finding)
+        self.live.update(title=title, body=body)
+        bead = self.bead(title=title, body=body, upkeep_assessment="yes")
+        bead["external_ref"] = f"upkeep-assessment-{self.REPO}#1"
+        # A maintenance bead: the concurrency gate (real bd) sees nothing busy.
+        gate = patch.object(scan, "gate_maintenance_concurrency", return_value=set())
+        gate.start()
+        self.addCleanup(gate.stop)
+        return bead
+
+    def test_an_edited_owner_decision_assessment_is_resnapshotted_not_held(self):
+        bead = self.decision_bead()
+        self.live["body"] += "\n\nOwner: we only use the Discord notifier."
+        with patch.object(scan.beads, "set_text") as set_text:
+            self.assertEqual(self.dispatch(bead), 1)
+        issue = self.spawn.call_args.args[1]
+        self.assertTrue(issue["body"].endswith("we only use the Discord notifier."))
+        set_text.assert_called_once()
+        self.assertEqual(set_text.call_args.args[1:], (self.live["title"], self.live["body"]))
+        self.assertEqual(set_text.call_args.kwargs[scan.sync.SNAPSHOT_KEY],
+                         scan.sync.snapshot_digest(self.live["title"], self.live["body"]))
+        self.add_label.assert_not_called()
+        self.reopen.assert_not_called()
+        self.assertEqual(self.posted, [])
+        self.assertNotIn(scan.sync.HOLD_REASON_KEY, self.metadata_written())
+
+    def test_an_unedited_assessment_launches_without_a_resnapshot(self):
+        with patch.object(scan.beads, "set_text") as set_text:
+            self.assertEqual(self.dispatch(self.decision_bead()), 1)
+        set_text.assert_not_called()
+        self.assertEqual(self.posted, [])
+
+    def test_an_assessment_whose_issue_lost_its_decision_target_is_closed(self):
+        bead = self.decision_bead()
+        self.live["body"] = "Never mind."
+        with patch.object(scan.beads, "close") as close, \
+                patch.object(scan.beads, "set_text") as set_text:
+            self.assertEqual(self.dispatch(bead), 0)
+        close.assert_called_once_with("fleet-1")
+        set_text.assert_not_called()
+        self.spawn.assert_not_called()
+        self.add_label.assert_not_called()
+        self.assertEqual(self.posted, [])
 
     def test_the_edit_notice_is_posted_once_per_snapshot(self):
         self.live["title"] = "Add X and Y"
@@ -1101,6 +1153,7 @@ class IssueSnapshotTests(unittest.TestCase):
                 patch("builtins.print") as printed:
             kept = scan.trusted_new_issues(self.REPO, [issue], existing, self.BOT, "token")
         self.printed = " ".join(str(c.args[0]) for c in printed.call_args_list)
+        import sys as _s; print(self.printed, file=_s.stderr)
         self.set_text, self.remove_label, self.set_metadata = set_text, remove_label, set_metadata
         self.assertEqual([i["number"] for i in kept], [1])  # never dropped: no descope
         return existing
@@ -1219,6 +1272,7 @@ class IssueSnapshotTests(unittest.TestCase):
                 patch("builtins.print") as printed:
             kept = scan.trusted_new_issues(self.REPO, [dict(self.live)], {}, self.BOT, "token")
         self.printed = " ".join(str(c.args[0]) for c in printed.call_args_list)
+        import sys as _s; print(self.printed, file=_s.stderr)
         return kept
 
     def test_a_new_pickup_carries_its_trusted_label_event_into_the_projection(self):
@@ -3098,6 +3152,28 @@ class UnchangedWorkerRetryTests(unittest.TestCase):
             close.assert_called_once_with("fleet-unchanged")
             self.assertIn("Maintenance assessment: Recommendation", comments[0]["body"])
             self.assertIn("nicholas-fedor", comments[0]["body"])
+
+    def test_owner_decision_outcome_with_changes_goes_straight_to_stuck(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, scan.maintenance.OUTCOME_FILE).write_text(json.dumps({
+                "status": "recommendation", "evidence": "Swap to a maintained fork of it."}))
+            bead = self._bead(candidate_workspace=directory, candidate_branch="fix/issue-12",
+                              starting_sha="base", maintenance_issue="yes",
+                              maintenance_target_kind="owner_decision",
+                              **worker_metadata(conversation="worker-12"))
+            candidate = SimpleNamespace(head="c" * 40, workspace=directory, detail="")
+            with patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
+                 patch.object(scan.isolation, "stop_worker"), \
+                 patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                 patch.object(scan.recovery, "publication_rejected", return_value=False), \
+                 patch("builtins.print"), \
+                 patch.object(scan.beads, "set_metadata"), \
+                 patch.object(scan, "queue_retained_repair") as repair, \
+                 patch.object(scan, "mark_repair_stuck") as stuck:
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+            repair.assert_not_called()
+            stuck.assert_called_once()
+            self.assertIn("owner-decision", stuck.call_args.args[2])
 
     def test_invalid_maintenance_outcome_requeues_instead_of_replaying(self):
         # vap-10hf: a malformed outcome raised on every scan and never finished.
