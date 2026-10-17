@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 import os
@@ -202,6 +203,13 @@ class OpenCodeRuntime:
         if session.task and session.task.done():
             return "ERROR"  # Crash before durable settlement.
         return None
+
+    def seconds_since_activity(self, attempt) -> float | None:
+        """How long ago this attempt's OpenCode session last showed work (a streamed part, reasoning
+        included, or a busy status), or None when it has not or the session is gone."""
+        session = self._sessions.get(attempt["container"])
+        at = session.harness.last_activity_at if session is not None else None
+        return None if at is None else max(0.0, time.monotonic() - at)
 
     def interrupted_by_restart(self, attempt) -> bool:
         """An unfinished local turn whose in-process session disappeared on restart."""

@@ -562,6 +562,15 @@ class RuntimeModelTests(unittest.TestCase):
     async def _install_test_session(self, session):
         self.runtime._sessions["test-push"] = session
 
+    def test_seconds_since_activity_reads_the_live_harness(self):
+        _, attempt, _, session = self._push_setup(AsyncMock(return_value=True))
+        session.harness.last_activity_at = None
+        self.assertIsNone(self.runtime.seconds_since_activity(attempt))
+        session.harness.last_activity_at = time.monotonic() - 30
+        self.assertGreaterEqual(self.runtime.seconds_since_activity(attempt), 30)
+        self.assertLess(self.runtime.seconds_since_activity(attempt), 60)
+        self.assertIsNone(self.runtime.seconds_since_activity(dict(attempt, container="gone")))
+
     def test_urgent_push_marks_delivered_only_after_live_harness_accepts(self):
         thread_id, attempt, message_id, session = self._push_setup(AsyncMock(return_value=False))
         self.assertFalse(self.runtime.push_urgent(attempt, message_id, "urgent", wait=5))
