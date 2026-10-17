@@ -12,6 +12,8 @@ import re
 import tomllib
 from urllib.parse import urlsplit
 
+from . import maintenance_ecosystems
+
 CONFIG_PATH = ".fleet.json"
 
 
@@ -44,8 +46,14 @@ def maintenance_policy(raw):
         if (url.scheme != "https" or url.netloc != "github.com" or url.query or
                 url.fragment or len(path) != 2 or not all(path)):
             raise ValueError("maintenance.upstream must be a GitHub repository URL")
-    if policy.get("ecosystems") != ["go"]:
-        raise ValueError("maintenance currently supports only the Go ecosystem")
+    ecosystems = policy.get("ecosystems")
+    # One adapter per repository: the scan state and issue identity record a
+    # single ecosystem.
+    if (not isinstance(ecosystems, list) or len(ecosystems) != 1
+            or not isinstance(ecosystems[0], str)
+            or ecosystems[0] not in maintenance_ecosystems.ECOSYSTEMS):
+        raise ValueError("maintenance.ecosystems must name one supported ecosystem: "
+                         + ", ".join(sorted(maintenance_ecosystems.ECOSYSTEMS)))
     security = policy.get("security_scan", "daily")
     upkeep = policy.get("upkeep_scan", "monthly")
     cap = policy.get("max_new_issues", 5)
@@ -56,7 +64,7 @@ def maintenance_policy(raw):
     if type(cap) is not int or not 1 <= cap <= 20:
         raise ValueError("maintenance.max_new_issues must be between 1 and 20")
     return {"upstream": f"{path[0]}/{path[1]}" if upstream else None,
-            "ecosystem": "go", "security_scan": security, "upkeep_scan": upkeep,
+            "ecosystem": ecosystems[0], "security_scan": security, "upkeep_scan": upkeep,
             "max_new_issues": cap}
 
 # Every ticket tier, cheapest first; unlabelled tickets start at "tier".

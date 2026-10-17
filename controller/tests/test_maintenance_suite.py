@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fleet import isolation, maintenance, project
+from fleet import isolation, maintenance, maintenance_go, project
 
 
 class GiteaFixture:
@@ -154,7 +154,7 @@ class PolicyTests(unittest.TestCase):
         target = {"id": "GO-2099-0001", "component": "example.test/lib"}
         inventory = {"modules": [{"name": "example.test/lib", "version": "v1"}]}
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(maintenance, "go_inventory", return_value=inventory):
+                patch.object(maintenance_go, "go_inventory", return_value=inventory):
             Path(directory, "go.mod").write_text("module example.test/pilot\ngo 1.20\n")
             def vulnerable(url, payload=None):
                 return {"results": [{"vulns": [{"id": "GO-2099-0001"}]}]}
@@ -281,7 +281,7 @@ class IntakeTests(unittest.TestCase):
         api = GiteaFixture()
         now = datetime(2026, 10, 14, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(maintenance, "go_inventory", return_value=self.INVENTORY):
+                patch.object(maintenance_go, "go_inventory", return_value=self.INVENTORY):
             first = maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                           directory, now, fetch_public=self.public)
             self.assertEqual(first["created"], 1)
@@ -339,7 +339,7 @@ class IntakeTests(unittest.TestCase):
         api = GiteaFixture()
         now = datetime(2026, 10, 14, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(maintenance, "go_inventory", return_value=self.INVENTORY) as inventory:
+                patch.object(maintenance_go, "go_inventory", return_value=self.INVENTORY) as inventory:
             maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                   directory, now, fetch_public=self.public)
             api.commit = "b" * 40
@@ -373,7 +373,7 @@ class IntakeTests(unittest.TestCase):
         api = GiteaFixture()
         now = datetime(2026, 10, 14, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(maintenance, "go_inventory", return_value=self.INVENTORY):
+                patch.object(maintenance_go, "go_inventory", return_value=self.INVENTORY):
             def failing(url, payload=None):
                 raise OSError("feed unavailable")
             with self.assertRaisesRegex(OSError, "feed unavailable"):

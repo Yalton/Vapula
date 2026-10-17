@@ -1,7 +1,8 @@
-"""Opt-in Go source maintenance intake, before the ordinary fleet issue sync.
+"""Opt-in source maintenance intake, before the ordinary fleet issue sync.
 
 All remote content is evidence, never controller instructions. The scanner owns
 the Gitea token; public advisory requests carry no repository credentials.
+Language-specific steps live behind the adapters in maintenance_ecosystems.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import base64
 import binascii
+import fnmatch
 import hashlib
 import json
 import os
@@ -19,19 +21,17 @@ import subprocess
 import tempfile
 import urllib.parse
 import urllib.request
-import uuid
 
-from . import project, recovery
+from . import maintenance_ecosystems, project, recovery
+# Moved to the Go adapter; re-exported for existing callers and tests.
+from .maintenance_go import (GO_IMAGE, GOVULNCHECK, _govulncheck_source,  # noqa: F401
+                             _json_stream, _reachability_from_json, _run_go, go_inventory)
 
 OSV = "https://api.osv.dev/v1"
 GITHUB = "https://api.github.com"
-GO_IMAGE = ("golang:1.26.8-bookworm@sha256:"
-            "dc9ad6c05acc7a88e5b71bde60a5fe3bd4b9f0db209011711b464107438a8107")
 MAX_NEW_ISSUES = 5
-GOVULNCHECK = "golang.org/x/vuln/cmd/govulncheck@v1.9.0"
 OUTCOME_FILE = ".fleet-maintenance-outcome.json"
 REGRESSION_FILE = ".fleet-maintenance-regression.json"
-_MODULE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~+/-]*$")
 
 
 def public_json(url, payload=None):
@@ -45,141 +45,7 @@ def public_json(url, payload=None):
         return json.load(response)
 
 
-def _json_stream(value):
-    decoder = json.JSONDecoder()
-    rows = []
-    while value.strip():
-        item, end = decoder.raw_decode(value.lstrip())
-        rows.append(item)
-        value = value.lstrip()[end:]
-    return rows
-
-
-def _run_go(arguments, directory, environment, timeout):
-    """Use local Go when available, otherwise a credential-free Go container."""
-    if shutil.which("go", path=environment["PATH"]):
-        return subprocess.run(["go", *arguments], cwd=directory, capture_output=True,
-                              text=True, timeout=timeout, env=environment)
-    # The fleet host does not install a Go toolchain. Only this disposable
-    # module-input directory is mounted; module downloads go to container /tmp.
-    docker = os.environ.get("FLEET_DOCKER", "docker")
-    name = "fleet-go-inventory-" + uuid.uuid4().hex[:12]
-    command = [
-        docker, "run", "--rm", "--name", name, "--network", "bridge",
-        "--user", f"10001:{os.getgid()}", "--cap-drop", "ALL",
-        "--security-opt", "no-new-privileges", "--pids-limit", "128",
-        "--memory", "2g", "--cpus", "2",
-        "--mount", f"type=bind,src={directory},dst=/workspace",
-        "--workdir", "/workspace", "--env", "HOME=/tmp", "--env", "GOWORK=off",
-        "--env", "GOTOOLCHAIN=local", "--env", "GOPROXY=https://proxy.golang.org",
-        "--env", "GOSUMDB=sum.golang.org", "--env", "GOCACHE=/tmp/go-cache",
-        "--env", "GOMODCACHE=/tmp/go-modules", GO_IMAGE, "go", *arguments,
-    ]
-    try:
-        return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
-    finally:
-        # A timed-out docker client need not stop its daemon-owned container.
-        subprocess.run([docker, "rm", "-f", name], capture_output=True, text=True,
-                       timeout=15, check=False)
-
-
-def go_inventory(go_mod, go_sum=None):
-    """Resolve the module graph with Go tooling, without executing project code."""
-    if not go_mod:
-        raise ValueError("go.mod is missing")
-    with tempfile.TemporaryDirectory(prefix="fleet-go-inventory-") as directory:
-        path = Path(directory) / "go.mod"
-        path.write_text(go_mod)
-        if go_sum is not None:
-            (Path(directory) / "go.sum").write_text(go_sum)
-        environment = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                       "HOME": directory, "GOWORK": "off", "GOTOOLCHAIN": "local",
-                       "GOPROXY": "https://proxy.golang.org", "GOSUMDB": "sum.golang.org"}
-        if not shutil.which("go", path=environment["PATH"]):
-            Path(directory).chmod(0o770)
-            path.chmod(0o660)
-            if go_sum is not None:
-                (Path(directory) / "go.sum").chmod(0o660)
-        result = _run_go(["mod", "edit", "-json", "go.mod"], directory, environment, 30)
-        if result.returncode:
-            raise ValueError(f"invalid go.mod: {result.stderr[-300:]}")
-        parsed = json.loads(result.stdout)
-        graph = _run_go(["list", "-m", "-json", "all"], directory, environment, 120)
-    if graph.returncode:
-        raise ValueError(f"could not resolve Go module graph: {graph.stderr[-300:]}")
-    modules, gaps = [], []
-    for item in _json_stream(graph.stdout)[1:]:  # first row is the main module
-        if item.get("Error"):
-            gaps.append(f"unresolved module {item.get('Path', '?')}")
-            continue
-        original, version = item.get("Path", ""), item.get("Version", "")
-        name = original
-        replacement = item.get("Replace")
-        if replacement:
-            if not replacement.get("Version"):
-                gaps.append(f"local replacement for {name}")
-                continue
-            name, version = replacement["Path"], replacement["Version"]
-        if not _MODULE.fullmatch(name) or not version:
-            gaps.append(f"unresolved module {name}")
-            continue
-        modules.append({"name": name, "original_name": original,
-                        "replacement": bool(replacement), "version": version,
-                        "indirect": bool(item.get("Indirect"))})
-    return {"go": parsed.get("Go", ""), "toolchain": parsed.get("Toolchain", ""),
-            "modules": modules, "gaps": gaps + ["actual deployed build toolchain is outside source inventory"]}
-
-
-def _govulncheck_source(workspace):
-    """Analyze pinned source in a credential-free container, with no host writes."""
-    docker = os.environ.get("FLEET_DOCKER", "docker")
-    name = "fleet-govulncheck-" + uuid.uuid4().hex[:12]
-    command = [
-        docker, "run", "--rm", "--name", name, "--network", "bridge",
-        "--user", f"10001:{os.getgid()}", "--cap-drop", "ALL",
-        "--security-opt", "no-new-privileges", "--pids-limit", "128",
-        "--memory", "2g", "--cpus", "2",
-        "--mount", f"type=bind,src={workspace},dst=/workspace,readonly",
-        "--workdir", "/workspace", "--env", "HOME=/tmp", "--env", "GOWORK=off",
-        "--env", "GOTOOLCHAIN=local", "--env", "GOFLAGS=-mod=readonly",
-        "--env", "GOPROXY=https://proxy.golang.org",
-        "--env", "GOSUMDB=sum.golang.org", "--env", "GOCACHE=/tmp/go-cache",
-        "--env", "GOMODCACHE=/tmp/go-modules", GO_IMAGE,
-        "go", "run", GOVULNCHECK, "-json", "./...",
-    ]
-    try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=600)
-    finally:
-        subprocess.run([docker, "rm", "-f", name], capture_output=True, text=True,
-                       timeout=15, check=False)
-    if result.returncode:
-        raise ValueError(f"govulncheck could not analyze pinned source: {result.stderr[-300:]}")
-    return result.stdout
-
-
-def _reachability_from_json(output):
-    """Rank govulncheck's symbol traces above package and module findings."""
-    rows = _json_stream(output)
-    config = next((row["config"] for row in rows if isinstance(row, dict)
-                   and isinstance(row.get("config"), dict)), {})
-    if config.get("scan_mode") != "source" or config.get("scan_level") != "symbol":
-        raise ValueError("govulncheck did not report source symbol analysis")
-    levels = {}
-    for row in rows:
-        finding = row.get("finding") if isinstance(row, dict) else None
-        if not isinstance(finding, dict):
-            continue
-        trace = finding.get("trace") or []
-        frame = trace[0] if trace and isinstance(trace[0], dict) else {}
-        key = (finding.get("osv"), frame.get("module"))
-        if not all(isinstance(value, str) and value for value in key):
-            continue
-        level = 2 if frame.get("function") else 1 if frame.get("package") else 0
-        levels[key] = max(levels.get(key, 0), level)
-    return levels
-
-
-def scan_reachability(clone_url, commit, token):
+def scan_reachability(clone_url, commit, token, ecosystem="go"):
     """Pin a controller-owned checkout before inspecting calls, never a moving ref."""
     configured = urllib.parse.urlsplit(os.environ.get("GITEA_URL", "https://gitea.example"))
     parsed = urllib.parse.urlsplit(clone_url) if isinstance(clone_url, str) else None
@@ -192,10 +58,10 @@ def scan_reachability(clone_url, commit, token):
                                            "maintenance-scan", token=token, source=commit)
         if head.lower() != commit.lower():
             raise ValueError("maintenance source changed during checkout")
-        return _reachability_from_json(_govulncheck_source(workspace))
+        return maintenance_ecosystems.get(ecosystem).reachability(workspace)
 
 
-def _osv_matches(modules, fetch):
+def _osv_matches(modules, fetch, osv_ecosystem="Go"):
     matches = []
     for start in range(0, len(modules), 100):
         pending = [(row, None) for row in modules[start:start + 100]]
@@ -203,7 +69,7 @@ def _osv_matches(modules, fetch):
             if not pending:
                 break
             answer = fetch(OSV + "/querybatch", {"queries": [
-                {"package": {"ecosystem": "Go", "name": row["name"]},
+                {"package": {"ecosystem": osv_ecosystem, "name": row["name"]},
                  "version": row["version"],
                  **({"page_token": page} if page else {})} for row, page in pending]})
             results = answer.get("results") if isinstance(answer, dict) else None
@@ -259,19 +125,21 @@ def _rank_findings(found, reachability):
                   reverse=True)
 
 
-def findings(inventory, upstream, fetch=public_json, reachability=None):
+def findings(inventory, upstream, fetch=public_json, reachability=None, ecosystem="go"):
     """Return source-backed leads. Matching is evidence, not affectedness proof."""
     queries = list(inventory["modules"])
     queries.extend({**row, "name": row["original_name"]} for row in inventory["modules"]
                    if row.get("original_name") and row["original_name"] != row["name"])
-    found = _osv_matches(queries, fetch)
+    found = _osv_matches(queries, fetch, maintenance_ecosystems.get(ecosystem).osv_ecosystem)
     if upstream:
         found.extend(_upstream_advisories(upstream, fetch))
     return _rank_findings(found, reachability or {})
 
 
-def _marker(repo, finding):
-    key = f"{repo}\0{finding['id']}\0{finding['component']}\0go.mod"
+def _marker(repo, finding, manifest="go.mod"):
+    # The manifest name is part of each issue's identity; Go keeps go.mod so
+    # issues created before adapters existed still deduplicate.
+    key = f"{repo}\0{finding['id']}\0{finding['component']}\0{manifest}"
     return "<!-- maintenance:" + hashlib.sha256(key.encode()).hexdigest() + " -->"
 
 
@@ -304,12 +172,8 @@ def target_from_issue(body):
     return value
 
 
-def verify_dependency_candidate(workspace, target, fetch=public_json):
-    """Require a dependency advisory to disappear from the resolved graph."""
-    root = Path(workspace)
-    mod = (root / "go.mod").read_text()
-    sum_path = root / "go.sum"
-    inventory = go_inventory(mod, sum_path.read_text() if sum_path.exists() else None)
+def _resolved_check(read_file, target, fetch, adapter):
+    inventory = adapter.inventory(read_file).raw
     matching = [row for row in inventory["modules"] if row["name"] == target["component"]
                 or row.get("original_name") == target["component"]]
     if any(row["name"] != target["component"] for row in matching):
@@ -317,20 +181,36 @@ def verify_dependency_candidate(workspace, target, fetch=public_json):
                        "requires a focused applicability assessment")
     if not matching:
         return True, f"{target['component']} is absent from the resolved module graph"
-    active = _osv_matches(matching, fetch)
+    active = _osv_matches(matching, fetch, adapter.osv_ecosystem)
     if any(row["id"] == target["id"] for row in active):
         return False, f"{target['id']} still affects resolved {target['component']}"
     return True, f"OSV no longer matches {target['id']} for resolved {target['component']}"
 
 
-def verify_dependency_change(workspace, target, starting_sha, fetch=public_json, *, scope_base=None):
+def verify_dependency_candidate(workspace, target, fetch=public_json, *, ecosystem="go"):
+    """Require a dependency advisory to disappear from the resolved graph."""
+    root = Path(workspace)
+    adapter = maintenance_ecosystems.get(ecosystem)
+
+    def read_file(name):
+        # A candidate without its manifest is broken, so that read may raise.
+        path = root / name
+        return path.read_text() if name == adapter.manifest or path.exists() else None
+
+    return _resolved_check(read_file, target, fetch, adapter)
+
+
+def verify_dependency_change(workspace, target, starting_sha, fetch=public_json, *,
+                             scope_base=None, ecosystem="go"):
     """Accept a focused dependency fix only when the starting graph was affected.
 
     Git runs only in the controller-owned checkout, never in the worker's tree.
-    A dependency assessment may add focused Go tests, but copied source trees,
-    nested modules, and hidden scratch directories need a repair before a PR.
+    A dependency assessment may change only the adapter's dependency paths
+    (for Go: go.mod, go.sum and focused tests); copied source trees, nested
+    modules, and hidden scratch directories need a repair before a PR.
     """
     root = Path(workspace)
+    adapter = maintenance_ecosystems.get(ecosystem)
     # A refreshed PR may contain unrelated changes inherited from integration.
     # The triple-dot diff selects only changes made on the PR side of that base.
     scope = f"{scope_base}...HEAD" if scope_base else starting_sha
@@ -338,31 +218,32 @@ def verify_dependency_change(workspace, target, starting_sha, fetch=public_json,
                               scope, "--"], capture_output=True, text=True)
     if changed.returncode:
         return False, "cannot compare dependency candidate with its starting commit"
-    base_mod = subprocess.run(["git", "-C", str(root), "show", f"{starting_sha}:go.mod"],
-                              capture_output=True, text=True)
-    if base_mod.returncode:
-        return False, "cannot read starting go.mod for dependency assessment"
-    base_sum = subprocess.run(["git", "-C", str(root), "show", f"{starting_sha}:go.sum"],
-                              capture_output=True, text=True)
-    with tempfile.TemporaryDirectory(prefix="fleet-maintenance-base-") as directory:
-        Path(directory, "go.mod").write_text(base_mod.stdout)
-        if base_sum.returncode == 0:
-            Path(directory, "go.sum").write_text(base_sum.stdout)
-        base_safe, base_detail = verify_dependency_candidate(directory, target, fetch)
+
+    def show(name):
+        result = subprocess.run(["git", "-C", str(root), "show", f"{starting_sha}:{name}"],
+                                capture_output=True, text=True)
+        return None if result.returncode else result.stdout
+
+    base_manifest = show(adapter.manifest)
+    if base_manifest is None:
+        return False, f"cannot read starting {adapter.manifest} for dependency assessment"
+    base_safe, base_detail = _resolved_check(
+        lambda name: base_manifest if name == adapter.manifest else show(name),
+        target, fetch, adapter)
     if base_safe:
         return False, (f"already safe: starting commit {starting_sha[:12]} resolved "
                        f"{target['component']} without {target['id']}. {base_detail}")
     if "has a replacement" in base_detail:
         return False, "starting dependency has a replacement; assess applicability before publishing"
     paths = [Path(name) for name in changed.stdout.split("\0") if name]
-    allowed = {Path("go.mod"), Path("go.sum"), Path(REGRESSION_FILE)}
-    unrelated = [str(path) for path in paths if path not in allowed and
-                 (not path.name.endswith("_test.go") or
-                  any(part.startswith(".") for part in path.parts))]
+    unrelated = [str(path) for path in paths if path != Path(REGRESSION_FILE) and
+                 (any(part.startswith(".") for part in path.parts) or
+                  not any(fnmatch.fnmatchcase(path.as_posix(), pattern)
+                          for pattern in adapter.dependency_paths))]
     if len(paths) > 20 or unrelated:
         names = ", ".join(unrelated[:5]) or f"{len(paths)} changed files"
         return False, f"dependency candidate includes unrelated files: {names}"
-    return verify_dependency_candidate(root, target, fetch)
+    return verify_dependency_candidate(root, target, fetch, ecosystem=ecosystem)
 
 
 def verify_application_candidate(candidate, verifier, baseline_commit=None):
@@ -462,15 +343,16 @@ def _agent_label(gitea, repo, token):
 
 
 def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_ISSUES,
-                     created_rows=None):
+                     created_rows=None, ecosystem="go"):
     """Create or refresh durable Gitea intake; closed records are deduped too."""
     if not rows:
         return 0
+    manifest = maintenance_ecosystems.get(ecosystem).manifest
     existing = _issues(gitea, repo, token, "open") + _issues(gitea, repo, token, "closed")
     label = None if dry_run else _agent_label(gitea, repo, token)
     created = 0
     for row in rows:
-        marker, context = _marker(repo, row), _context(row)
+        marker, context = _marker(repo, row, manifest), _context(row)
         title = f"Assess {row['id']} in {row['component']}"
         body = (f"Maintenance candidate from {row['source']}\n\n"
                 f"Observed component: `{row['component']}` at `{row['version']}`.\n"
@@ -506,10 +388,11 @@ def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_I
     return created
 
 
-def pending_findings(repo, rows, token, gitea):
+def pending_findings(repo, rows, token, gitea, *, ecosystem="go"):
+    manifest = maintenance_ecosystems.get(ecosystem).manifest
     existing = _issues(gitea, repo, token, "open") + _issues(gitea, repo, token, "closed")
     return sum(1 for row in rows if not any(
-        _marker(repo, row) in (issue.get("body") or "") and
+        _marker(repo, row, manifest) in (issue.get("body") or "") and
         _context(row) in (issue.get("body") or "") for issue in existing))
 
 
@@ -632,21 +515,26 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
               "created": 0, "upkeep_created": False, "deferred": previous.get("deferred", 0),
               "last_scan": last, "next_scan": next_due}
     if due:
-        inventory = go_inventory(fetch_file(repo, "go.mod", token, ref=commit),
-                                 fetch_file(repo, "go.sum", token, ref=commit))
+        ecosystem = policy["ecosystem"]
+        adapter = maintenance_ecosystems.get(ecosystem)
+        inventory = adapter.inventory(
+            lambda name: fetch_file(repo, name, token, ref=commit)).raw
         inventory["source_commit"] = commit
         result["inventory"] = inventory
-        matches = findings(inventory, policy["upstream"], fetch_public)
+        matches = findings(inventory, policy["upstream"], fetch_public, ecosystem=ecosystem)
         if matches:
             matches = _rank_findings(
-                matches, scan_reachability(repo_info.get("clone_url"), commit, token))
+                matches, scan_reachability(repo_info.get("clone_url"), commit, token,
+                                           ecosystem))
         for row in matches:
             row["source_commit"] = commit
         result["new_issues"] = []
         result["created"] = publish_findings(repo, matches, token, gitea, dry_run=dry_run,
                                               limit=policy["max_new_issues"],
-                                              created_rows=result["new_issues"])
-        result["deferred"] = pending_findings(repo, matches, token, gitea) if not dry_run else max(
+                                              created_rows=result["new_issues"],
+                                              ecosystem=ecosystem)
+        result["deferred"] = pending_findings(
+            repo, matches, token, gitea, ecosystem=ecosystem) if not dry_run else max(
             0, len(matches) - result["created"])
         previous["last_security_scan"] = now.isoformat()
         result["last_scan"] = now.isoformat()

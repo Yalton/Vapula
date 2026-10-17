@@ -6907,7 +6907,7 @@ class MaintenancePauseTests(unittest.TestCase):
                 raise AssertionError(path)
             with patch.object(scan, "fetch_file_for_preflight", side_effect=file_at_ref), \
                     patch.object(scan, "gitea", side_effect=api), \
-                    patch.object(scan.maintenance, "go_inventory", return_value={"modules": []}), \
+                    patch("fleet.maintenance_go.go_inventory", return_value={"modules": []}), \
                     patch.object(scan.maintenance, "findings", return_value=[]), \
                     patch.object(scan.maintenance, "pending_findings", return_value=0), \
                     patch.object(scan.maintenance, "upkeep_issue", return_value=False):

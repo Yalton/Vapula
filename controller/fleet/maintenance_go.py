@@ -1,0 +1,179 @@
+"""Go adapter for repository maintenance.
+
+Go resolves its module graph with Go tooling and ranks findings with
+govulncheck symbol traces. Neither step executes project code on the host.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import uuid
+
+from .maintenance_ecosystems import ECOSYSTEMS, Component, Inventory
+
+GO_IMAGE = ("golang:1.26.8-bookworm@sha256:"
+            "dc9ad6c05acc7a88e5b71bde60a5fe3bd4b9f0db209011711b464107438a8107")
+GOVULNCHECK = "golang.org/x/vuln/cmd/govulncheck@v1.9.0"
+_MODULE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~+/-]*$")
+
+
+def _json_stream(value):
+    decoder = json.JSONDecoder()
+    rows = []
+    while value.strip():
+        item, end = decoder.raw_decode(value.lstrip())
+        rows.append(item)
+        value = value.lstrip()[end:]
+    return rows
+
+
+def _run_go(arguments, directory, environment, timeout):
+    """Use local Go when available, otherwise a credential-free Go container."""
+    if shutil.which("go", path=environment["PATH"]):
+        return subprocess.run(["go", *arguments], cwd=directory, capture_output=True,
+                              text=True, timeout=timeout, env=environment)
+    # The fleet host does not install a Go toolchain. Only this disposable
+    # module-input directory is mounted; module downloads go to container /tmp.
+    docker = os.environ.get("FLEET_DOCKER", "docker")
+    name = "fleet-go-inventory-" + uuid.uuid4().hex[:12]
+    command = [
+        docker, "run", "--rm", "--name", name, "--network", "bridge",
+        "--user", f"10001:{os.getgid()}", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges", "--pids-limit", "128",
+        "--memory", "2g", "--cpus", "2",
+        "--mount", f"type=bind,src={directory},dst=/workspace",
+        "--workdir", "/workspace", "--env", "HOME=/tmp", "--env", "GOWORK=off",
+        "--env", "GOTOOLCHAIN=local", "--env", "GOPROXY=https://proxy.golang.org",
+        "--env", "GOSUMDB=sum.golang.org", "--env", "GOCACHE=/tmp/go-cache",
+        "--env", "GOMODCACHE=/tmp/go-modules", GO_IMAGE, "go", *arguments,
+    ]
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    finally:
+        # A timed-out docker client need not stop its daemon-owned container.
+        subprocess.run([docker, "rm", "-f", name], capture_output=True, text=True,
+                       timeout=15, check=False)
+
+
+def go_inventory(go_mod, go_sum=None):
+    """Resolve the module graph with Go tooling, without executing project code."""
+    if not go_mod:
+        raise ValueError("go.mod is missing")
+    with tempfile.TemporaryDirectory(prefix="fleet-go-inventory-") as directory:
+        path = Path(directory) / "go.mod"
+        path.write_text(go_mod)
+        if go_sum is not None:
+            (Path(directory) / "go.sum").write_text(go_sum)
+        environment = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                       "HOME": directory, "GOWORK": "off", "GOTOOLCHAIN": "local",
+                       "GOPROXY": "https://proxy.golang.org", "GOSUMDB": "sum.golang.org"}
+        if not shutil.which("go", path=environment["PATH"]):
+            Path(directory).chmod(0o770)
+            path.chmod(0o660)
+            if go_sum is not None:
+                (Path(directory) / "go.sum").chmod(0o660)
+        result = _run_go(["mod", "edit", "-json", "go.mod"], directory, environment, 30)
+        if result.returncode:
+            raise ValueError(f"invalid go.mod: {result.stderr[-300:]}")
+        parsed = json.loads(result.stdout)
+        graph = _run_go(["list", "-m", "-json", "all"], directory, environment, 120)
+    if graph.returncode:
+        raise ValueError(f"could not resolve Go module graph: {graph.stderr[-300:]}")
+    modules, gaps = [], []
+    for item in _json_stream(graph.stdout)[1:]:  # first row is the main module
+        if item.get("Error"):
+            gaps.append(f"unresolved module {item.get('Path', '?')}")
+            continue
+        original, version = item.get("Path", ""), item.get("Version", "")
+        name = original
+        replacement = item.get("Replace")
+        if replacement:
+            if not replacement.get("Version"):
+                gaps.append(f"local replacement for {name}")
+                continue
+            name, version = replacement["Path"], replacement["Version"]
+        if not _MODULE.fullmatch(name) or not version:
+            gaps.append(f"unresolved module {name}")
+            continue
+        modules.append({"name": name, "original_name": original,
+                        "replacement": bool(replacement), "version": version,
+                        "indirect": bool(item.get("Indirect"))})
+    return {"go": parsed.get("Go", ""), "toolchain": parsed.get("Toolchain", ""),
+            "modules": modules, "gaps": gaps + ["actual deployed build toolchain is outside source inventory"]}
+
+
+def _govulncheck_source(workspace):
+    """Analyze pinned source in a credential-free container, with no host writes."""
+    docker = os.environ.get("FLEET_DOCKER", "docker")
+    name = "fleet-govulncheck-" + uuid.uuid4().hex[:12]
+    command = [
+        docker, "run", "--rm", "--name", name, "--network", "bridge",
+        "--user", f"10001:{os.getgid()}", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges", "--pids-limit", "128",
+        "--memory", "2g", "--cpus", "2",
+        "--mount", f"type=bind,src={workspace},dst=/workspace,readonly",
+        "--workdir", "/workspace", "--env", "HOME=/tmp", "--env", "GOWORK=off",
+        "--env", "GOTOOLCHAIN=local", "--env", "GOFLAGS=-mod=readonly",
+        "--env", "GOPROXY=https://proxy.golang.org",
+        "--env", "GOSUMDB=sum.golang.org", "--env", "GOCACHE=/tmp/go-cache",
+        "--env", "GOMODCACHE=/tmp/go-modules", GO_IMAGE,
+        "go", "run", GOVULNCHECK, "-json", "./...",
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+    finally:
+        subprocess.run([docker, "rm", "-f", name], capture_output=True, text=True,
+                       timeout=15, check=False)
+    if result.returncode:
+        raise ValueError(f"govulncheck could not analyze pinned source: {result.stderr[-300:]}")
+    return result.stdout
+
+
+def _reachability_from_json(output):
+    """Rank govulncheck's symbol traces above package and module findings."""
+    rows = _json_stream(output)
+    config = next((row["config"] for row in rows if isinstance(row, dict)
+                   and isinstance(row.get("config"), dict)), {})
+    if config.get("scan_mode") != "source" or config.get("scan_level") != "symbol":
+        raise ValueError("govulncheck did not report source symbol analysis")
+    levels = {}
+    for row in rows:
+        finding = row.get("finding") if isinstance(row, dict) else None
+        if not isinstance(finding, dict):
+            continue
+        trace = finding.get("trace") or []
+        frame = trace[0] if trace and isinstance(trace[0], dict) else {}
+        key = (finding.get("osv"), frame.get("module"))
+        if not all(isinstance(value, str) and value for value in key):
+            continue
+        level = 2 if frame.get("function") else 1 if frame.get("package") else 0
+        levels[key] = max(levels.get(key, 0), level)
+    return levels
+
+
+class GoEcosystem:
+    name = "go"
+    osv_ecosystem = "Go"
+    # A dependency assessment may add focused Go tests; the core still refuses
+    # anything under a hidden directory.
+    dependency_paths = ("go.mod", "go.sum", "*_test.go")
+    manifest = "go.mod"
+
+    def inventory(self, read_file):
+        raw = go_inventory(read_file("go.mod"), read_file("go.sum"))
+        components = [Component(name=row["name"], version=row["version"],
+                                direct=not row.get("indirect"), test_only=False)
+                      for row in raw.get("modules", [])]
+        return Inventory(components=components, gaps=list(raw.get("gaps", [])), raw=raw)
+
+    def reachability(self, workspace):
+        return _reachability_from_json(_govulncheck_source(workspace))
+
+
+ECOSYSTEMS[GoEcosystem.name] = GoEcosystem()

@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fleet import project
+from fleet import maintenance_ecosystems, project
 
 
 class ConfigTests(unittest.TestCase):
@@ -102,6 +102,30 @@ class EnrollmentTests(unittest.TestCase):
         self.assertIn("valid JSON", project.enrollment_problem(self.fetch({".fleet.json": "{"})))
         self.assertIn("non-empty", project.enrollment_problem(
             self.fetch({".fleet.json": json.dumps({"verify_command": ""})})))
+
+
+class MaintenanceEcosystemTests(unittest.TestCase):
+    @staticmethod
+    def policy(ecosystems):
+        return json.dumps({"maintenance": {"enabled": True, "ecosystems": ecosystems}})
+
+    def test_a_registered_ecosystem_is_accepted(self):
+        self.assertIn("go", maintenance_ecosystems.ECOSYSTEMS)
+        self.assertEqual(project.maintenance_policy(self.policy(["go"]))["ecosystem"], "go")
+
+    def test_an_ecosystem_with_an_adapter_is_accepted(self):
+        adapter = object()
+        with patch.dict(maintenance_ecosystems.ECOSYSTEMS, {"python": adapter}):
+            self.assertEqual(project.maintenance_policy(self.policy(["python"]))["ecosystem"],
+                             "python")
+            self.assertIs(maintenance_ecosystems.get("python"), adapter)
+
+    def test_unknown_or_malformed_ecosystems_are_rejected(self):
+        for ecosystems in (["cobol"], [], ["go", "go"], "go", [["go"]], None):
+            with self.subTest(ecosystems=ecosystems), self.assertRaises(ValueError):
+                project.maintenance_policy(self.policy(ecosystems))
+        with self.assertRaises(KeyError):
+            maintenance_ecosystems.get("cobol")
 
 
 class ReusableModuleConfigTests(unittest.TestCase):

@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fleet import isolation, maintenance, project
+from fleet import isolation, maintenance, maintenance_ecosystems, maintenance_go, project
 
 
 class GiteaFixture:
@@ -135,6 +135,20 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid"):
                 maintenance.read_outcome(directory)
 
+    def test_go_adapter_reads_pinned_manifests_into_neutral_components(self):
+        raw = {"go": "1.20", "toolchain": "", "gaps": ["gap"],
+               "modules": [{"name": "example.test/lib", "version": "v1", "indirect": True}]}
+        files = {"go.mod": "module example.test/pilot\n", "go.sum": None}
+        adapter = maintenance_ecosystems.get("go")
+        with patch.object(maintenance_go, "go_inventory", return_value=raw) as inventory:
+            result = adapter.inventory(files.get)
+        inventory.assert_called_once_with("module example.test/pilot\n", None)
+        self.assertIs(result.raw, raw)
+        self.assertEqual(result.gaps, ["gap"])
+        self.assertEqual(result.components, [maintenance_ecosystems.Component(
+            name="example.test/lib", version="v1", direct=False, test_only=False)])
+        self.assertEqual((adapter.osv_ecosystem, adapter.manifest), ("Go", "go.mod"))
+
     def test_querybatch_pages_are_complete_before_matching(self):
         calls = []
         def public(url, payload=None):
@@ -151,7 +165,7 @@ class PolicyTests(unittest.TestCase):
         target = {"id": "GO-2099-0001", "component": "example.test/lib"}
         inventory = {"modules": [{"name": "example.test/lib", "version": "v1"}]}
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(maintenance, "go_inventory", return_value=inventory):
+                patch.object(maintenance_go, "go_inventory", return_value=inventory):
             Path(directory, "go.mod").write_text("module example.test/pilot\ngo 1.20\n")
             def vulnerable(url, payload=None):
                 return {"results": [{"vulns": [{"id": "GO-2099-0001"}]}]}
@@ -205,7 +219,7 @@ class PolicyTests(unittest.TestCase):
                 if refresh:
                     subprocess.run(["git", "-C", str(root), "commit", "-qm", "candidate fix"], check=True)
                     subprocess.run(["git", "-C", str(root), "merge", "--no-edit", "-q", "integration"], check=True)
-                with patch.object(maintenance, "go_inventory", side_effect=inventory):
+                with patch.object(maintenance_go, "go_inventory", side_effect=inventory):
                     return maintenance.verify_dependency_change(
                         root, target, base, osv, **({"scope_base": "integration"} if refresh else {}))
 
@@ -365,7 +379,7 @@ class IntakeTests(unittest.TestCase):
         api = GiteaFixture()
         now = datetime(2026, 10, 14, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(maintenance, "go_inventory", return_value=self.INVENTORY):
+                patch.object(maintenance_go, "go_inventory", return_value=self.INVENTORY):
             first = maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                           directory, now, fetch_public=self.public)
             self.assertEqual(first["created"], 1)
@@ -399,7 +413,7 @@ class IntakeTests(unittest.TestCase):
             raise AssertionError("upstream advisory request was not configured")
         now = datetime(2026, 10, 14, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(maintenance, "go_inventory", return_value=self.INVENTORY):
+                patch.object(maintenance_go, "go_inventory", return_value=self.INVENTORY):
             first = maintenance.scan_repo("mine/watchtower", "secret", api, files,
                                           directory, now, fetch_public=public)
             self.assertEqual((first["created"], first["deferred"]), (1, 1))
@@ -455,7 +469,7 @@ class IntakeTests(unittest.TestCase):
         api = GiteaFixture()
         now = datetime(2026, 10, 14, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(maintenance, "go_inventory", return_value=self.INVENTORY) as inventory:
+                patch.object(maintenance_go, "go_inventory", return_value=self.INVENTORY) as inventory:
             maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                   directory, now, fetch_public=self.public)
             api.commit = "b" * 40
@@ -489,7 +503,7 @@ class IntakeTests(unittest.TestCase):
         api = GiteaFixture()
         now = datetime(2026, 10, 14, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(maintenance, "go_inventory", return_value=self.INVENTORY):
+                patch.object(maintenance_go, "go_inventory", return_value=self.INVENTORY):
             def failing(url, payload=None):
                 raise OSError("feed unavailable")
             with self.assertRaisesRegex(OSError, "feed unavailable"):
