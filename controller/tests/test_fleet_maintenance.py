@@ -772,7 +772,8 @@ class UpkeepTests(unittest.TestCase):
         {"Path": "example.test/gone", "Version": "v1.0.0", "Error": {"Err": "x"}}])
 
     def retirement(self, policy=None, listing=None, returncode=0):
-        files = {"go.mod": "module example.test/pilot\ngo 1.20\n", "go.sum": ""}
+        files = {"go.mod": "module example.test/pilot\ngo 1.20\n"
+                           "require github.com/containrrr/shoutrrr v0.8.0\n", "go.sum": ""}
         context = maintenance_upkeep.UpkeepContext(
             "mine/watchtower", "a" * 40, policy if policy is not None else {"ecosystem": "go"},
             {"modules": []}, files.get)
@@ -791,6 +792,44 @@ class UpkeepTests(unittest.TestCase):
         self.assertEqual(rows[0].evidence, {"retracted": ["published too early"]})
         self.assertEqual(rows[1].evidence, {"deprecated": "no longer maintained"})
         self.assertEqual({r.source for r in rows}, {"go list -m -u -retracted"})
+
+    def test_deprecated_indirect_module_is_logged_not_filed(self):
+        listing = "\n".join(json.dumps(row) for row in [
+            {"Path": "example.test/pilot", "Main": True},
+            {"Path": "github.com/golang/protobuf", "Version": "v1.5.3",
+             "Deprecated": "use google.golang.org/protobuf"},
+            {"Path": "example.test/kiloton", "Version": "v2.5.0",
+             "Retracted": ["bad"], "Deprecated": "old"}])
+        inventory = {"modules": [
+            {"name": "github.com/golang/protobuf", "indirect": True},
+            {"name": "example.test/kiloton", "indirect": True}]}
+        context = maintenance_upkeep.UpkeepContext(
+            "mine/watchtower", "a" * 40, {"ecosystem": "go"}, inventory,
+            {"go.mod": "module x\n", "go.sum": ""}.get)
+        done = subprocess.CompletedProcess([], 0, listing, "")
+        with patch.object(maintenance_go, "_run_go", return_value=done), \
+                self.assertLogs(maintenance_go.log, "INFO") as logs:
+            rows = maintenance_upkeep.registry_retirement(context)
+        # Retracted still files for an indirect module; deprecated does not.
+        self.assertEqual([(r.kind, r.component) for r in rows],
+                         [("end_of_support", "example.test/kiloton")])
+        self.assertIn("github.com/golang/protobuf", logs.output[0])
+
+    def test_deprecated_direct_module_without_inventory_uses_go_mod(self):
+        context = maintenance_upkeep.UpkeepContext(
+            "mine/watchtower", "a" * 40, {"ecosystem": "go"}, {},
+            {"go.mod": "module x\nrequire github.com/containrrr/shoutrrr v0.8.0\n"
+                       "require github.com/golang/protobuf v1.5.3 // indirect\n"}.get)
+        listing = "\n".join(json.dumps(row) for row in [
+            {"Path": "x", "Main": True},
+            {"Path": "github.com/containrrr/shoutrrr", "Version": "v0.8.0", "Deprecated": "gone"},
+            {"Path": "github.com/golang/protobuf", "Version": "v1.5.3", "Deprecated": "gone"}])
+        done = subprocess.CompletedProcess([], 0, listing, "")
+        with patch.object(maintenance_go, "_run_go", return_value=done), \
+                self.assertLogs(maintenance_go.log, "INFO"):
+            rows = maintenance_upkeep.registry_retirement(context)
+        self.assertEqual([(r.kind, r.component) for r in rows],
+                         [("owner_decision", "github.com/containrrr/shoutrrr")])
 
     def test_retirement_skips_other_ecosystems(self):
         rows, run = self.retirement(policy={"ecosystem": "python"})

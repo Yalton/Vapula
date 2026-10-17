@@ -7,6 +7,7 @@ govulncheck symbol traces. Neither step executes project code on the host.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -20,6 +21,7 @@ from .maintenance_ecosystems import ECOSYSTEMS, Component, DependencyGrowth, Inv
 GO_IMAGE = ("golang:1.26.8-bookworm@sha256:"
             "dc9ad6c05acc7a88e5b71bde60a5fe3bd4b9f0db209011711b464107438a8107")
 GOVULNCHECK = "golang.org/x/vuln/cmd/govulncheck@v1.9.0"
+log = logging.getLogger(__name__)
 _MODULE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~+/-]*$")
 
 
@@ -225,7 +227,8 @@ class GoEcosystem:
         Asks the Go module proxy (`go list -m -u -retracted -json all`) in the
         same pinned container as the inventory. A retracted version in use is
         end of support; a module-level deprecation retires the whole project,
-        so it is an owner decision. Raises when Go cannot answer.
+        so it is an owner decision, but only for direct modules (indirect
+        deprecations are logged). Raises when Go cannot answer.
         """
         from .maintenance_upkeep import END_OF_SUPPORT, OWNER_DECISION, UpkeepFinding
         go_mod = read_file("go.mod")
@@ -249,8 +252,10 @@ class GoEcosystem:
                              directory, environment, 180)
         if result.returncode:
             raise ValueError(f"could not list Go module retirement: {result.stderr[-300:]}")
-        known = {row.get("name") for row in (inventory or {}).get("modules", [])
-                 if isinstance(row, dict)}
+        rows = [row for row in (inventory or {}).get("modules", []) if isinstance(row, dict)]
+        known = {row.get("name") for row in rows}
+        direct = _go_requires(go_mod)
+        direct.update({row["name"]: not row.get("indirect") for row in rows if row.get("name")})
         found = []
         for item in _json_stream(result.stdout)[1:]:  # first row is the main module
             name, version = item.get("Path", ""), item.get("Version", "")
@@ -264,6 +269,12 @@ class GoEcosystem:
                 found.append(UpkeepFinding(END_OF_SUPPORT, self.name, name, version,
                                            {"retracted": retracted}, source))
             if isinstance(item.get("Deprecated"), str) and item["Deprecated"].strip():
+                if not direct.get(name):
+                    # The owner cannot swap a dependency's dependency, and the
+                    # upkeep seam has no side channel, so this is logged only.
+                    log.info("deprecated indirect Go module %s %s not filed: %s",
+                             name, version, " ".join(item["Deprecated"].split())[:200])
+                    continue
                 found.append(UpkeepFinding(OWNER_DECISION, self.name, name, version,
                                            {"deprecated": item["Deprecated"]}, source))
         return found
