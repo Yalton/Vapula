@@ -219,6 +219,55 @@ class GoEcosystem:
                       for row in raw.get("modules", [])]
         return Inventory(components=components, gaps=list(raw.get("gaps", [])), raw=raw)
 
+    def retirement(self, read_file, inventory=None):
+        """UpkeepFindings for retracted versions and deprecated modules in use.
+
+        Asks the Go module proxy (`go list -m -u -retracted -json all`) in the
+        same pinned container as the inventory. A retracted version in use is
+        end of support; a module-level deprecation retires the whole project,
+        so it is an owner decision. Raises when Go cannot answer.
+        """
+        from .maintenance_upkeep import END_OF_SUPPORT, OWNER_DECISION, UpkeepFinding
+        go_mod = read_file("go.mod")
+        if not go_mod:
+            raise ValueError("go.mod is missing")
+        go_sum = read_file("go.sum")
+        source = "go list -m -u -retracted"
+        with tempfile.TemporaryDirectory(prefix="fleet-go-retirement-") as directory:
+            (Path(directory) / "go.mod").write_text(go_mod)
+            if go_sum is not None:
+                (Path(directory) / "go.sum").write_text(go_sum)
+            environment = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                           "HOME": directory, "GOWORK": "off", "GOTOOLCHAIN": "local",
+                           "GOPROXY": "https://proxy.golang.org", "GOSUMDB": "sum.golang.org"}
+            if not shutil.which("go", path=environment["PATH"]):
+                Path(directory).chmod(0o770)
+                for name in ("go.mod", "go.sum"):
+                    if (Path(directory) / name).exists():
+                        (Path(directory) / name).chmod(0o660)
+            result = _run_go(["list", "-m", "-u", "-retracted", "-json", "all"],
+                             directory, environment, 180)
+        if result.returncode:
+            raise ValueError(f"could not list Go module retirement: {result.stderr[-300:]}")
+        known = {row.get("name") for row in (inventory or {}).get("modules", [])
+                 if isinstance(row, dict)}
+        found = []
+        for item in _json_stream(result.stdout)[1:]:  # first row is the main module
+            name, version = item.get("Path", ""), item.get("Version", "")
+            replacement = item.get("Replace") or {}
+            if replacement.get("Version"):
+                name, version = replacement.get("Path", name), replacement["Version"]
+            if item.get("Error") or not name or not version or (known and name not in known):
+                continue
+            retracted = [str(note) for note in item.get("Retracted") or []]
+            if retracted:
+                found.append(UpkeepFinding(END_OF_SUPPORT, self.name, name, version,
+                                           {"retracted": retracted}, source))
+            if isinstance(item.get("Deprecated"), str) and item["Deprecated"].strip():
+                found.append(UpkeepFinding(OWNER_DECISION, self.name, name, version,
+                                           {"deprecated": item["Deprecated"]}, source))
+        return found
+
     def dependency_growth(self, read_before, read_after, changed):
         """Compare go.mod requires before and after the candidate.
 

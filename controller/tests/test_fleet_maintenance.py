@@ -762,6 +762,51 @@ class UpkeepTests(unittest.TestCase):
         self.assertEqual(result["created"], 0)
         self.assertIn("UpkeepFinding", result["gaps"][0])
 
+    GO_LIST = "\n".join(json.dumps(row) for row in [
+        {"Path": "example.test/pilot", "Main": True},
+        {"Path": "example.test/kiloton", "Version": "v2.5.0",
+         "Retracted": ["published too early"]},
+        {"Path": "github.com/containrrr/shoutrrr", "Version": "v0.8.0",
+         "Deprecated": "no longer maintained"},
+        {"Path": "example.test/clean", "Version": "v1.0.0"},
+        {"Path": "example.test/gone", "Version": "v1.0.0", "Error": {"Err": "x"}}])
+
+    def retirement(self, policy=None, listing=None, returncode=0):
+        files = {"go.mod": "module example.test/pilot\ngo 1.20\n", "go.sum": ""}
+        context = maintenance_upkeep.UpkeepContext(
+            "mine/watchtower", "a" * 40, policy if policy is not None else {"ecosystem": "go"},
+            {"modules": []}, files.get)
+        done = subprocess.CompletedProcess([], returncode, listing or self.GO_LIST, "boom")
+        with patch.object(maintenance_go, "_run_go", return_value=done) as run:
+            return maintenance_upkeep.registry_retirement(context), run
+
+    def test_registered_go_retirement_files_retracted_and_deprecated(self):
+        self.assertIn(maintenance_upkeep.registry_retirement, maintenance_upkeep.PRODUCERS)
+        rows, run = self.retirement()
+        self.assertEqual(run.call_args.args[0],
+                         ["list", "-m", "-u", "-retracted", "-json", "all"])
+        self.assertEqual([(r.kind, r.component, r.version) for r in rows],
+                         [("end_of_support", "example.test/kiloton", "v2.5.0"),
+                          ("owner_decision", "github.com/containrrr/shoutrrr", "v0.8.0")])
+        self.assertEqual(rows[0].evidence, {"retracted": ["published too early"]})
+        self.assertEqual(rows[1].evidence, {"deprecated": "no longer maintained"})
+        self.assertEqual({r.source for r in rows}, {"go list -m -u -retracted"})
+
+    def test_retirement_skips_other_ecosystems(self):
+        rows, run = self.retirement(policy={"ecosystem": "python"})
+        self.assertEqual(rows, [])
+        run.assert_not_called()
+
+    def test_go_that_cannot_answer_is_a_gap_not_clean(self):
+        api = GiteaFixture()
+        context = maintenance_upkeep.UpkeepContext(
+            "mine/watchtower", "a" * 40, {"ecosystem": "go"}, {}, lambda name: "module x\n")
+        done = subprocess.CompletedProcess([], 1, "", "proxy down")
+        with patch.object(maintenance_go, "_run_go", return_value=done):
+            result = maintenance_upkeep.check(context, api)
+        self.assertEqual(result["created"], 0)
+        self.assertIn("registry_retirement did not answer", result["gaps"][0])
+
     def test_no_producers_publish_nothing(self):
         api = GiteaFixture()
         with tempfile.TemporaryDirectory() as directory:

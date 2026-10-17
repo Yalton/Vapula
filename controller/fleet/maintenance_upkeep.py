@@ -15,7 +15,7 @@ from datetime import datetime
 import json
 from typing import Callable, Iterable, Optional
 
-from . import maintenance
+from . import maintenance, maintenance_ecosystems
 from .maintenance_ecosystems import ReadFile
 
 END_OF_SUPPORT = "end_of_support"
@@ -76,6 +76,16 @@ class UpkeepContext:
 # not answer. Later beads register producers here.
 Producer = Callable[[UpkeepContext], Iterable[UpkeepFinding]]
 PRODUCERS: list[Producer] = []
+
+
+def registry_retirement(context):
+    """The repository ecosystem's own retirement signals (Go: retracted, deprecated)."""
+    adapter = maintenance_ecosystems.ECOSYSTEMS.get(context.policy.get("ecosystem"))
+    retirement = getattr(adapter, "retirement", None)
+    return retirement(context.read_file, context.inventory) if retirement else []
+
+
+PRODUCERS.append(registry_retirement)
 
 
 def _identity(repo, finding):
