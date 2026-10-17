@@ -38,7 +38,7 @@ class LoginTests(unittest.TestCase):
     def test_login_clis_are_pinned_and_claude_matches_the_worker_image(self):
         for package in (login.CLAUDE_CLI, login.CODEX_CLI):
             self.assertRegex(package, r"^@[a-z-]+/[a-z-]+@\d+\.\d+\.\d+$")
-        dockerfile = (Path(__file__).parent / "worker-image" / "Dockerfile").read_text()
+        dockerfile = (Path(__file__).resolve().parents[1] / "worker-image" / "Dockerfile").read_text()
         self.assertIn(login.CLAUDE_CLI, dockerfile)
 
     def test_install_moves_a_valid_claude_login_privately(self):

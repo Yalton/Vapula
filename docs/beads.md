@@ -205,7 +205,7 @@ Claims and leases (verified with bd 1.3.0 against a scratch server, vap-ek2):
 
 ### Step 1: suite and docs
 
-`cd controller && python3 -m unittest discover -q` must report OK.
+`cd controller && python3 -m unittest discover -q -s tests` must report OK.
 
 ### Step 2 (owner): devhost prerequisites
 

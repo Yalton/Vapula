@@ -194,7 +194,7 @@ on loopback) only.
 Workers cannot reach Vapula's port 8800 at any host address; they get their
 own listener on `172.17.0.1:8801`, which only the `fleet-workers` bridge may
 reach. `vapula-firewall` (`/usr/local/sbin`, from
-`controller/vapula-firewall.sh`) puts the rules in an `iptables` chain
+`controller/scripts/vapula-firewall.sh`) puts the rules in an `iptables` chain
 `VAPULA-A` or `-B`, jumped to from one `INPUT` rule commented
 `vapula`. Check them with
 `sudo iptables -S INPUT | grep vapula` and

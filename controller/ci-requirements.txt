@@ -1,4 +1,4 @@
 # CI only: run the unittest suite in parallel, one module per worker.
-# Locally, `python3 -m unittest discover` needs none of this.
+# Locally, `python3 -m unittest discover -s tests` needs none of this.
 pytest==9.1.1
 pytest-xdist==3.8.0

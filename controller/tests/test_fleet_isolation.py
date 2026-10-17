@@ -78,10 +78,10 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(isolation.from_metadata(values, "conversation_id"), worker)
 
     def test_the_default_image_is_the_one_deploy_builds(self):
-        source = (Path(__file__).parent / "fleet" / "isolation.py").read_text()
+        source = (Path(__file__).resolve().parents[1] / "fleet" / "isolation.py").read_text()
         self.assertIn('os.environ.get("FLEET_AGENT_IMAGE", "fleet-worker:latest")', source)
         self.assertIn("docker build -q -t fleet-worker:latest",
-                      (Path(__file__).parent / "deploy.sh").read_text())
+                      (Path(__file__).resolve().parents[1] / "deploy.sh").read_text())
 
     @patch("fleet.isolation.subprocess.run")
     def test_verifier_is_networkless_and_receives_a_snapshot(self, run):

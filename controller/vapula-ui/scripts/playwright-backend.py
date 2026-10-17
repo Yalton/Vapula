@@ -100,11 +100,11 @@ store.add_events(seeded, [
      "activated_skills": [], "extended_content": []},
 ])
 # A finished OpenCode turn that delegated to a Task subagent: the real capture in
-# fixtures/opencode/task-tool, replayed through the harness translator.
+# tests/fixtures/opencode/task-tool, replayed through the harness translator.
 from fleet.harness_contract import stable_event_id  # noqa: E402
 from fleet.opencode_harness import OpenCodeEventTranslator  # noqa: E402
 
-task_fixture = devhost / "fixtures" / "opencode" / "task-tool"
+task_fixture = devhost / "tests" / "fixtures" / "opencode" / "task-tool"
 task_meta = json.loads((task_fixture / "meta.json").read_text())
 translator = OpenCodeEventTranslator(task_meta["session"], task_meta["prompt_user_id"], "subagent-turn",
                                      prompt_started_epoch_ms=task_meta["prompt_started_epoch_ms"])
@@ -189,7 +189,7 @@ store.set_state(epic_job, "needs-you", "whole-job review found gaps")
 # A team job that needs you, for the job view: two pieces, a lead and a builder event.
 # needs-you with no checkpoint, so the engine leaves it alone until a retry, message or team change.
 TEAM = {"lead": "frontier", "builders": ["local", "codex"], "piece_reviewer": "claude",
-        "final_reviewer": "frontier", "max_parallel": 3}  # TEAM in team_fixture.py
+        "final_reviewer": "frontier", "max_parallel": 3}  # TEAM in tests/team_fixture.py
 coop = store.create_team("yalt/agent-integration-lab", "Add co-op mode\nwith a lobby", dict(TEAM),
                          ["yalt/agent-integration-lab"])
 store.add_pieces(coop, [

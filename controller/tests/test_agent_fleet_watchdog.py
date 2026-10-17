@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 
 SPEC = importlib.util.spec_from_file_location(
-    "agent_fleet_watchdog", Path(__file__).with_name("agent-fleet-watchdog.py"))
+    "agent_fleet_watchdog", Path(__file__).resolve().parents[1] / "agent-fleet-watchdog.py")
 assert SPEC and SPEC.loader
 watchdog = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(watchdog)
