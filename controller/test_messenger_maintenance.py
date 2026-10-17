@@ -1,4 +1,4 @@
-"""Owner enrollment through Messenger's API and a protected-branch PR."""
+"""Owner enrollment through Vapula's API and a protected-branch PR."""
 
 from __future__ import annotations
 

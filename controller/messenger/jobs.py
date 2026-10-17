@@ -16,7 +16,7 @@ CALLBACK_URL_LIMIT = 2048
 
 
 def thread_link(public_url, row):
-    """The Messenger UI address that opens *row*; relative when public_url is unset."""
+    """The Vapula UI address that opens *row*; relative when public_url is unset."""
     if row.get("kind") == "team":
         return f"{public_url}/?pane=team&thread={quote(row['id'], safe='')}"
     return (f"{public_url}/?contact={quote(row.get('contact') or '', safe='')}"

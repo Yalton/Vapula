@@ -1,4 +1,4 @@
-"""Real OpenCode worker, Messenger event store, and confirmed cleanup.
+"""Real OpenCode worker, Vapula event store, and confirmed cleanup.
 
 The live OpenCodeRuntimeTests run only when FLEET_TEST_OPENCODE_IMAGE (a built
 worker image) and FLEET_TEST_OLLAMA_URL (an OpenAI-compatible model endpoint)
@@ -292,7 +292,7 @@ class OpenCodeRuntimeTests(unittest.TestCase):
             store = Store(Path(temp) / "messenger.db")
             thread_id = store.create_direct("local", "lab/repo", "Reply READY")
             attempt_id = store.new_attempt(thread_id, "main", str(workspace), "local", runtime="opencode")
-            # A separate Messenger store may reap its own fleet-direct-* names
+            # A separate Vapula store may reap its own fleet-direct-* names
             # on this shared Docker daemon. Give the isolated test its own name.
             name = "fleet-opencode-test-" + secrets.token_hex(8)
             store.update_attempt(attempt_id, container=name)

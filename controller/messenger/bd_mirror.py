@@ -61,7 +61,7 @@ class BeadsMirror:
         self._cache = None  # A new batch starts from what the workspace holds now.
         self.db_dir.mkdir(parents=True, exist_ok=True)
         # bd discovers workspaces through Git. An ancestor can have a different
-        # workspace, so establish a boundary at the Messenger-owned directory.
+        # workspace, so establish a boundary at the Vapula-owned directory.
         if not (self.db_dir / ".git").exists():
             subprocess.run(["git", "init", "-q", str(self.db_dir)],
                            capture_output=True, text=True, timeout=self.init_timeout, check=True)

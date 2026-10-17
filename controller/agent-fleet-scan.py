@@ -52,7 +52,7 @@ GITEA = os.environ.get("GITEA_URL", "https://gitea.example")
 TOKEN_FILE = Path.home() / ".config" / "agent-fleet" / "gitea-token"
 WORKSPACE_ROOT = Path(os.environ.get("FLEET_WORKSPACE_ROOT", "/projects"))
 LABEL = "agent"
-# Fleet Messenger's own org: its repositories land on main without review, so
+# Vapula's own org: its repositories land on main without review, so
 # they are never fleet work even when the scanner's token can see them.
 MESSENGER_ORG = os.environ.get("FLEET_MESSENGER_ORG", "fleet")
 DISCOVERIES_FILE = ".fleet-discoveries.json"
@@ -971,7 +971,7 @@ def has_open_pr(repo, number, token):
 
 
 def is_direct_pull(pull):
-    """Whether Fleet Messenger owns this pull request (its ``direct/`` branch).
+    """Whether Vapula owns this pull request (its ``direct/`` branch).
 
     Such a pull request belongs to no issue or bead, whatever its body quotes:
     the scanner merges it when green and otherwise leaves it alone.
@@ -1901,7 +1901,7 @@ ISOLATED_WORKDIR = "/workspace"
 
 def record_view(worker, tier, broker_token, view, prompt="", prompt_at=None, gitea_token="", bead=None):
     """Record a launched worker, and the prompt it was started on, in the view
-    registry Fleet Messenger reads; never fails a launch. *gitea_token* is only
+    registry Vapula reads; never fails a launch. *gitea_token* is only
     redacted from the prompt, never recorded."""
     if view is not None:
         try:
@@ -2050,7 +2050,7 @@ def wait_for_ticket_agent(bead, tier, *, dry_run=False):
 def load_fleet_settings():
     """Read the fleet settings once for this run; never writes them.
 
-    Before Messenger has created the file the migration is used in memory.
+    Before Vapula has created the file the migration is used in memory.
     Settings that are invalid with no last-good copy raise SettingsError:
     the run must not dispatch on guessed defaults.
     """
@@ -2924,7 +2924,7 @@ def refuse_pinned_bead(repo, database, bead_id, pinned, agent):
 
 # Team handoff (vap-nwzg.6): a bead marked team:<name> becomes a team mirror
 # that no single worker runs; advance_team_jobs hands the mirrors of one
-# (repo, team) to one Messenger team job and settles them when it ends.
+# (repo, team) to one Vapula team job and settles them when it ends.
 TEAM_MIRROR_LABEL = "fleet:team"
 PHASE_TEAM = "team"
 TEAM_JOB_FAILED = {"failed", "stopped", "stopping"}  # stopping only ever ends in stopped
@@ -2932,7 +2932,7 @@ TEAM_JOB_ENDED = TEAM_JOB_FAILED | {"merged"}
 TEAM_JOB_ATTENTION = {"stalled", "needs-you"}  # waiting on the owner: the bead is told
 TEAM_BEAD_TEXT = 3000  # most characters of one bead's task text in a team instruction
 TEAM_BEAD_TEXT_MIN = 300  # fewer, and the batch is cut instead
-TEAM_INSTRUCTION_ROOM = 19_000  # under Messenger's 20,000-character team instruction limit
+TEAM_INSTRUCTION_ROOM = 19_000  # under Vapula's 20,000-character team instruction limit
 TEAM_CUT_NOTE = "\n[cut; read the bead for the rest]"
 
 
@@ -2998,7 +2998,7 @@ def queue_team_epic(repo, database, epic, team, index, token):
 
 def team_instruction(repo, team, mirrors, joining=False):
     """What the lead is told about *mirrors*: every bead's id, epic and task,
-    each cut to fit Messenger's limit."""
+    each cut to fit Vapula's limit."""
     headers = []
     for mirror in team_order(mirrors):
         metadata = mirror["metadata"]
@@ -3041,7 +3041,7 @@ def team_batch(repo, team, mirrors, joining=False):
 
 
 def team_client_ref(database, team, mirrors):
-    """Messenger's idempotency key for one batch: a resend after a lost answer
+    """Vapula's idempotency key for one batch: a resend after a lost answer
     finds the same job, while the same beads taken again after a failure
     (a later intake time) start a new one."""
     ids = ",".join(sorted(f"{mirror['metadata']['source_bead']}@{mirror['metadata'].get('bead_intake_at') or ''}"
@@ -3078,7 +3078,7 @@ def finish_team_mirror(mirror, job):
 
 
 def read_team_job(job_id):
-    """The job body; a job Messenger no longer has reads as failed. Any other
+    """The job body; a job Vapula no longer has reads as failed. Any other
     refusal (a rotated token, a narrowed scope) waits rather than give up."""
     try:
         return messenger_client.job(job_id)
@@ -3097,7 +3097,7 @@ def note_team_attention(mirror, job):
     server_beads.note(metadata["source_database"], metadata["source_bead"],
                       f"Team job {job['id']} is {job['state']}"
                       + (f": {job['reason']}" if job.get("reason") else "")
-                      + f". Answer it in Messenger{': ' + job['url'] if job.get('url') else ''}.")
+                      + f". Answer it in Vapula{': ' + job['url'] if job.get('url') else ''}.")
     beads.set_metadata(mirror["id"], team_noted=episode)
 
 
@@ -3121,7 +3121,7 @@ def start_team_job(repo, database, team, batch, instruction, ref):
         if exc.status in (401, 403):
             raise messenger_client.Unavailable(str(exc)) from None
         for mirror in batch:
-            give_up_team_mirror(mirror, f"Messenger refused team {team}'s job: {exc.message}",
+            give_up_team_mirror(mirror, f"Vapula refused team {team}'s job: {exc.message}",
                                 "Fix the team or the scanner's job API client in messenger.json.")
         return None
     print(f"  {repo} team {team}: {'started' if created else 'found'} team job {job['id']} for "
@@ -3133,7 +3133,7 @@ def hand_to_team_job(mirrors, job_id, team):
     for mirror in mirrors:
         beads.set_metadata(mirror["id"], messenger_job=job_id)
         server_beads.note(mirror["metadata"]["source_database"], mirror["metadata"]["source_bead"],
-                          f"Fleet handed this bead to team {team}, Messenger job {job_id}.")
+                          f"Fleet handed this bead to team {team}, Vapula job {job_id}.")
 
 
 def advance_team(repo, database, team, mirrors, token):
@@ -3153,7 +3153,7 @@ def advance_team(repo, database, team, mirrors, token):
         elif job.get("state") in TEAM_JOB_FAILED:
             give_up_team_mirror(mirror, f"team job {job['id']} ended {job['state']}"
                                 + (f" ({job['reason']})" if job.get("reason") else ""),
-                                "Read the team job in Messenger.")
+                                "Read the team job in Vapula.")
         elif job.get("state") in TEAM_JOB_ATTENTION:
             note_team_attention(mirror, job)
     waiting = [m for m in mirrors if not m["metadata"].get("messenger_job")]
@@ -3194,7 +3194,7 @@ def advance_team(repo, database, team, mirrors, token):
 
 
 def advance_team_jobs(token):
-    """Once per scan: move every open team mirror along (vap-nwzg.6). Messenger
+    """Once per scan: move every open team mirror along (vap-nwzg.6). Vapula
     or the beads server being down only delays this to the next scan."""
     groups = {}
     for row in beads.list_all():
@@ -3213,7 +3213,7 @@ def advance_team_jobs(token):
         except ScanTimeout:
             raise
         except messenger_client.Unavailable as exc:
-            print(f"  {repo} team {team}: waiting for Messenger ({exc})", file=sys.stderr)
+            print(f"  {repo} team {team}: waiting for Vapula ({exc})", file=sys.stderr)
         except Exception as exc:  # noqa: BLE001 - one team must not stop the others
             print(f"  {repo} team {team}: team job step deferred ({one_line(exc, token)})", file=sys.stderr)
 
@@ -3651,7 +3651,7 @@ def work_label(metadata):
 
 
 def source_bead_id(metadata):
-    """The repo bead a queue entry mirrors, for Messenger; "" for an issue."""
+    """The repo bead a queue entry mirrors, for Vapula; "" for an issue."""
     return (bead_source(metadata) or ("", ""))[1]
 
 
@@ -5130,7 +5130,7 @@ def scan_lock():
 
 
 def run_maintenance_discovery(repos, token, dry_run):
-    """Scan tracked repos independently and update Messenger maintenance state."""
+    """Scan tracked repos independently and update Vapula maintenance state."""
     maintenance_failed = False
     try:
         known_maintained = maintenance_view.list_repos()

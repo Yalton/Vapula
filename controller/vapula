@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""vapula: the job API from a shell, on any machine that can reach Messenger.
+"""vapula: the job API from a shell, on any machine that can reach Vapula.
 
     vapula agents [--all] [--json]    the agents this token may submit to
 
 The token is a job API client's (python3 -m messenger.apitoken on the
 controller; see docs/job-api.md), read from $VAPULA_TOKEN or, failing that,
-~/.config/vapula/token. Messenger's address is $VAPULA_URL, default
+~/.config/vapula/token. Vapula's address is $VAPULA_URL, default
 http://192.168.1.154:8800 (devhost). Standard library only, Python 3.9+, so
 it runs on macOS as it is.
 """

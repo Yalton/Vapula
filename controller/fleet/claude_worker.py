@@ -4,7 +4,7 @@ The Claude subscription serves only Claude Code, so this tier cannot share
 OpenCode. The worker container's main process is `claude -p`, writing
 stream-json to its stdout; Docker keeps that log after the process exits, so a
 later scan reads the outcome from the container's exit and its final result
-line, and Messenger reads activity from the same log. The broker grant reaches
+line, and Vapula reads activity from the same log. The broker grant reaches
 Claude Code as ANTHROPIC_AUTH_TOKEN.
 """
 
@@ -303,7 +303,7 @@ def terminal_status(worker: isolation.Worker) -> str | None:
 
 
 def _activities(message: dict, session: str):
-    """Claude Code stream-json as the activity events Messenger shows for OpenCode."""
+    """Claude Code stream-json as the activity events Vapula shows for OpenCode."""
     kind = message.get("type")
     content = (message.get("message") or {}).get("content")
     if kind == "assistant" and isinstance(content, list):

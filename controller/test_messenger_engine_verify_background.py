@@ -219,7 +219,7 @@ class DirectBackgroundTests(unittest.TestCase):
     def test_restart_during_a_verify_verifies_again_and_publishes_once(self):
         verifier = Gated()
         self.start_verifying(verifier)
-        # Messenger restarts: the new process has no memory of the running verify.
+        # Vapula restarts: the new process has no memory of the running verify.
         restarted = self.engine()
         restarted.recover()
         again = Gated()

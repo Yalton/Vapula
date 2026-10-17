@@ -4,7 +4,7 @@ Adapted from the Open Inspect harness seam:
 https://github.com/ColeMurray/background-agents/blob/1fdbd907c03fa6e9531f1896b8eb242ddef5fe25/packages/sandbox-runtime/src/sandbox_runtime/harness/base.py
 
 The harness emits activity; the controller owns the one terminal event. This
-keeps a restarted worker from reporting two completed turns to Messenger.
+keeps a restarted worker from reporting two completed turns to Vapula.
 See OPEN_INSPECT_LICENSE.txt for the upstream MIT notice.
 """
 

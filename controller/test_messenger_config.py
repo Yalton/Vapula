@@ -1,4 +1,4 @@
-"""Messenger configuration: contacts, allowlist, and the login hash."""
+"""Vapula configuration: contacts, allowlist, and the login hash."""
 
 from __future__ import annotations
 

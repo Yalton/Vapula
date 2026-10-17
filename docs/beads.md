@@ -258,7 +258,7 @@ Check: with the fleet idle, `run-beads` on a test bead shows assignee = your act
 
 ### Step 6 (owner): enroll a repo for fleet intake
 
-The quick way is `bin/fleet-handoff`, run from the repo's clone on its clean, pushed default branch. It checks the agents against Messenger (it needs a job API token in `$VAPULA_TOKEN` or `~/.config/vapula/token`), enrolls the clone and offers its local beads with `beads-enroll` and `beads-migrate` if needed, labels the beads, and asks before it commits and pushes `.fleet.json`:
+The quick way is `bin/fleet-handoff`, run from the repo's clone on its clean, pushed default branch. It checks the agents against Vapula (it needs a job API token in `$VAPULA_TOKEN` or `~/.config/vapula/token`), enrolls the clone and offers its local beads with `beads-enroll` and `beads-migrate` if needed, labels the beads, and asks before it commits and pushes `.fleet.json`:
 
 ```bash
 fleet-handoff --agent forge --epic vap-12 --verify "make test"   # one agent
@@ -282,7 +282,7 @@ By default the fleet takes every ready bead in the database. To hand off only so
 - `fleet`: hand off, and let the fleet choose the tier.
 - `agent:<id>`: hand off to that agent only. `controller/vapula agents` lists the ids.
 
-- `team:<name>`: hand off to a standing team. The team's roster is kept in the database's key-value store, for example `bd kv set team.reporting '{"lead":"nova","builders":["forge","vector"],"piece_reviewer":"clio","final_reviewer":"nova","max_parallel":2}'`. Each scan, the fleet gives the team's beads for one repository to a single Messenger team job, in epic mode. Beads that become ready while that job runs are sent to its lead to add to the plan. When the job merges, its beads are closed. If it fails or is stopped, they are handed back with `fleet:failed` and `human`. This needs the scanner's Messenger token, step 5 of "Deploying" in `controller/docs/job-api.md`. See `docs/superpowers/specs/2026-10-16-team-handoff-design.md`.
+- `team:<name>`: hand off to a standing team. The team's roster is kept in the database's key-value store, for example `bd kv set team.reporting '{"lead":"nova","builders":["forge","vector"],"piece_reviewer":"clio","final_reviewer":"nova","max_parallel":2}'`. Each scan, the fleet gives the team's beads for one repository to a single Vapula team job, in epic mode. Beads that become ready while that job runs are sent to its lead to add to the plan. When the job merges, its beads are closed. If it fails or is stopped, they are handed back with `fleet:failed` and `human`. This needs the scanner's Vapula token, step 5 of "Deploying" in `controller/docs/job-api.md`. See `docs/superpowers/specs/2026-10-16-team-handoff-design.md`.
 
 A bead labelled both `agent:<id>` and `team:<name>` is handed to a human rather than guessed at.
 

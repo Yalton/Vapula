@@ -64,7 +64,7 @@ class TeamStopTests(TeamCase):
                                      {"state": "closed", "merged": False}]
         self.assertEqual(self.stop()[0], 200)
         self.git.close_pull.assert_called_once_with(
-            "o/r", 9, f"Fleet Messenger job {self.job} was stopped by its owner.")
+            "o/r", 9, f"Vapula job {self.job} was stopped by its owner.")
         self.assertEqual(self.store.piece(self.job, "p1")["state"], "cancelled")
         self.assertEqual(self.thread()["state"], "stopped")
 

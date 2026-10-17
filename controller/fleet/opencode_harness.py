@@ -87,7 +87,7 @@ def part_activity(part: dict[str, Any], message_id: str,
     """One OpenCode message part as an activity and its content-addressed source ID.
 
     A part is re-sent as it grows, so the source ID covers its content: each
-    new version is a new activity, and Messenger shows the latest per part.
+    new version is a new activity, and Vapula shows the latest per part.
     *extra* fields (a child's parentCallId, a task's childSessionId) are part
     of that content.
     """

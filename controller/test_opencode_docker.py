@@ -94,7 +94,7 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[redacted]", detail)
 
     async def test_failed_run_keeps_the_daemon_reason_within_the_stored_detail(self):
-        # Messenger stores the last 500 characters of a launch error (Engine._clean).
+        # Vapula stores the last 500 characters of a launch error (Engine._clean).
         # Docker's reason sits after any pull chatter and before its help line, so a
         # long stderr must still leave "exited 125" and the reason inside that tail.
         chatter = "".join(f"layer{i:02d}: Waiting\n" for i in range(60))

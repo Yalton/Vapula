@@ -5,7 +5,7 @@ were retired on 2026-10-04** (PRs #8, #9 and #19); sections below that describe
 Canvas behaviour are kept, marked as history, because the measurements in them
 still apply.
 
-The fleet now runs without Canvas. A scanner and Fleet Messenger launch
+The fleet now runs without Canvas. A scanner and Vapula launch
 disposable worker containers through one contract (`controller/fleet/launch.py`);
 local work goes to the llama.cpp server (`ornith-1.5-q4`), and frontier
 work goes to the Claude and ChatGPT subscriptions through a credential broker,
@@ -17,7 +17,7 @@ mlbox through Headroom, was retired on 2026-10-12.)
 | | |
 |---|---|
 | Host | devhost, 192.168.1.154, Debian 12, 8 vCPU, 15 GiB RAM, Docker 29.4.3 |
-| UI | Fleet Messenger, <http://192.168.1.154:8800>, user unit `fleet-messenger`, password set with `python3 -m messenger.passwd` |
+| UI | Vapula, <http://192.168.1.154:8800>, user unit `fleet-messenger`, password set with `python3 -m messenger.passwd` |
 | Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (every 15 min, `--max-spawn 1`) |
 | Broker | `fleet-broker` user unit, 172.17.0.1:8790; sole holder of the frontier logins |
 | Workers | `fleet-worker:latest`, built from `controller/worker-image/Dockerfile`; containers `fleet-worker-*`, verifiers `fleet-verifier-*` |
@@ -27,7 +27,7 @@ mlbox through Headroom, was retired on 2026-10-12.)
 | Models | ollama 0.32.12 on mlbox, 192.168.1.210, RTX 4090 24 GiB |
 
 ```
-Fleet Messenger (devhost:8800)    agent-fleet-scan.timer
+Vapula (devhost:8800)    agent-fleet-scan.timer
               \                    /
                fleet/launch.py  (one worker container per task)
                  |-- local tier:        OpenCode --> llama.cpp (192.168.1.174:8080) --> ornith-1.5-q4
@@ -183,7 +183,7 @@ longer apply; the scanner reads its Gitea token on stdin from
 
 ## Security
 
-Fleet Messenger listens on `0.0.0.0:8800` across the LAN behind a password
+Vapula listens on `0.0.0.0:8800` across the LAN behind a password
 (`python3 -m messenger.passwd`). Workers never hold a subscription credential:
 the broker issues each frontier worker a grant that is revoked when it stops.
 Workers see only their own checkout and cannot reach each other.
@@ -191,7 +191,7 @@ Workers see only their own checkout and cannot reach each other.
 The proxy and broker are not LAN-exposed; they listen on docker0 (and the proxy
 on loopback) only.
 
-Workers cannot reach Messenger's port 8800 at any host address; they get their
+Workers cannot reach Vapula's port 8800 at any host address; they get their
 own listener on `172.17.0.1:8801`, which only the `fleet-workers` bridge may
 reach. `messenger-firewall` (`/usr/local/sbin`, from
 `controller/messenger-firewall.sh`) puts the rules in an `iptables` chain
@@ -205,17 +205,17 @@ reach. `messenger-firewall` (`/usr/local/sbin`, from
   which works because yalt has `NOPASSWD: ALL` sudo on devhost
   (`/etc/sudoers.d/99-yalt-nopasswd`). No sudoers entry is installed for it.
   If that sudo rule ever narrows, it must keep allowing that command.
-- At boot Messenger starts with the other user units (linger). The scan timer
+- At boot Vapula starts with the other user units (linger). The scan timer
   fires 5 minutes after boot (`OnBootSec=5min`), and `agent-fleet-scan.service`
   is ordered `After=fleet-messenger.service`, so a scan that fires while
-  Messenger is still starting waits for it. That is ordering only: if
-  Messenger fails to start (its `ExecStartPre` included), scans still run and
-  their workers can reach 8800 until Messenger starts. Messenger launches its
+  Vapula is still starting waits for it. That is ordering only: if
+  Vapula fails to start (its `ExecStartPre` included), scans still run and
+  their workers can reach 8800 until Vapula starts. Vapula launches its
   own workers only after `ExecStartPre` has run.
 - A missing `fleet-workers` network is created by the script with the same
   flags `deploy.sh` uses (the script is where they live), so a reboot that
-  loses it does not stop Messenger.
-- `deploy.sh` reapplies the rules only together with a Messenger restart, so a
+  loses it does not stop Vapula.
+- `deploy.sh` reapplies the rules only together with a Vapula restart, so a
   deploy that defers the restart for running workers does not change what
   they can reach mid-job.
 
@@ -227,7 +227,7 @@ login.
 ## Agent backends
 
 A bead carries `tier:local` or `tier:frontier`. Frontier resolves at launch to
-whichever subscription has more room (`fleet/usage.py`). Messenger's planner
+whichever subscription has more room (`fleet/usage.py`). Vapula's planner
 sets no tier: every bead of a direct task runs on that thread's agent. Two
 failures on a tier escalate to the next (`local`, then `frontier`), and failing
 at the top marks the ticket `agent-stuck`.
@@ -238,7 +238,7 @@ scanner no longer creates the label, and an issue carrying it gets a
 `tier:local` bead, with a line in the scan log. A bead, discovery or
 `.fleet.json` tier or ladder that names `local-small` runs on `local`. A
 `fleet-settings.json` that still has `fleet.local_small_endpoint` or a
-local-small agent loads with both removed and a warning; Messenger saves the
+local-small agent loads with both removed and a warning; Vapula saves the
 result as the next version (and its `.last-good` copy) the first time it reads it.
 
 A `tier:*` label added to an issue after its bead was synced takes effect only
@@ -265,7 +265,7 @@ profiles, adapters and mounts are gone.
 
 ### Web search
 
-OpenCode workers (local, and Messenger's direct workers) search
+OpenCode workers (local, and Vapula's direct workers) search
 the web through a self-hosted SearXNG, never OpenCode's built-in `websearch`,
 which calls the hosted Exa service (`OPENCODE_ENABLE_EXA`; it has returned
 HTTP 402). `deploy.sh` starts `search/compose.yml` as Compose project
@@ -277,7 +277,7 @@ the broker and Headroom. The SearXNG secret is generated once into
 
 Only after `docker compose up --wait` succeeds does the deploy write
 `FLEET_SEARXNG_MCP_URL` to `~/.config/agent-fleet/search.env`, which the scanner
-and Messenger units load. `fleet/opencode_config.py` then adds a remote MCP
+and Vapula units load. `fleet/opencode_config.py` then adds a remote MCP
 entry named `searxng` (tools `searxng_*`) to every local OpenCode config; with
 the variable unset there is no entry and workers simply have no search.
 `webfetch` stays enabled. Read-only workers deny `searxng_*` along with
@@ -321,7 +321,7 @@ can push to.
 
 `deploy.sh` restarts the service and writes `FLEET_CATALOG_URL` to
 `~/.config/agent-fleet/catalog.env` only once `/health` answers. The scanner
-and Messenger load that file, and both worker types get the variable. Checks:
+and Vapula load that file, and both worker types get the variable. Checks:
 
 ```bash
 systemctl --user status fleet-catalog.service
@@ -709,7 +709,7 @@ them:
 ```
 
 A bad entry (not a list of Gitea logins, a key that is not `owner/repo`, the
-same repository twice) makes the file invalid: Messenger refuses the save and
+same repository twice) makes the file invalid: Vapula refuses the save and
 the scanner falls back to the last good copy, as for any other settings error.
 
 A repository's own `.fleet.json` can no longer add labelers, because anyone
@@ -781,10 +781,10 @@ API-backed fleet has no such ceiling.
 ## Team jobs
 
 A team job lets several agents work one request across up to five
-repositories. In the Messenger, open Team jobs, then New team job, describe the
+repositories. In Vapula, open Team jobs, then New team job, describe the
 request and pick the repositories. A lead agent splits the request into
 pieces; builders build them; a piece reviewer checks each one; a final reviewer
-checks the whole. Everything runs through the same Messenger as chats and
+checks the whole. Everything runs through the same Vapula as chats and
 direct tasks, so the usual usage gating and the fleet worker limit apply.
 
 ### The team
@@ -851,7 +851,7 @@ twice in a round, the piece is approved without review and its note says so.
 The caps live in `messenger.json` under `"team"`, an object of positive
 integers. They let a job run for days while it keeps making progress: they
 bound unfinished work and stalls, not the job's lifetime. Any key you leave out
-keeps its default. A bad key or value stops the Messenger starting with a
+keeps its default. A bad key or value stops Vapula starting with a
 config error that lists the valid names. The service reads the file at start,
 so restart `fleet-messenger` after a change.
 
@@ -891,7 +891,7 @@ named `<job>-lead<n>`, `<job>-<piece>-build<n>`, `<job>-<piece>-review<n>` and
   the checkpoints that woke it and the limits left. The lead writes
   `.fleet-lead.json`, a list of actions (`say`, `read_repos`, `ask_repo`,
   `add_pieces`, `reassign`, `cancel_pieces`, `final_review`, `done`). The
-  Messenger validates the whole batch and removes the file; an invalid batch is
+  Vapula validates the whole batch and removes the file; an invalid batch is
   refused whole and the lead is told why. `done` is refused unless a final
   review approved after the last merge. The first repository is the workspace
   itself; the job's other repositories, and any the lead asked to read with
@@ -908,19 +908,19 @@ named `<job>-lead<n>`, `<job>-<piece>-build<n>`, `<job>-<piece>-review<n>` and
 Each repository has an integration branch (`integration` unless its settings
 say otherwise), created from the default branch when the job first needs it.
 A piece's builder works on its own branch cut from that branch. After the
-piece reviewer approves, the Messenger pushes the branch and opens a pull
+piece reviewer approves, Vapula pushes the branch and opens a pull
 request into the integration branch, then waits for CI. A green PR is merged
-by the Messenger (or by the scanner, which may get there first). A PR whose
+by Vapula (or by the scanner, which may get there first). A PR whose
 merge conflicts is closed and the piece rebuilt on the new integration branch,
 once; a second conflict sticks it. Nothing reaches the default branch from a
 team job; merging integration into it is yours. When the job finishes, the
-Messenger opens a pull request from each repository's integration branch into
+Vapula opens a pull request from each repository's integration branch into
 its default branch, if the integration branch is ahead, listing the job's
 epics, pieces and their pull requests with the completion summary. An open one
 (the scanner's, or an earlier job's) is reused and its description replaced.
 The finished job's message links them, the job's header the job repository's
 one; the fleet never merges them.
-If Gitea fails, the Messenger retries every minute until it opens.
+If Gitea fails, Vapula retries every minute until it opens.
 
 ### Reading a stuck piece
 
@@ -952,9 +952,9 @@ request is refused naming the field. A team job counts toward the client's
 ### Beads mirror
 
 Each team job gets an epic, and each piece a child bead with its dependencies,
-in the Messenger's own bd workspace (`~/agent-fleet/beads/messenger`, or
+in Vapula's own bd workspace (`~/agent-fleet/beads/messenger`, or
 `FLEET_MESSENGER_BEADS_DIR`), closed as pieces merge or are cancelled and when
-the job is done. It is a view only. If `bd` fails, the Messenger logs
+the job is done. It is a view only. If `bd` fails, Vapula logs
 `beads mirror failed` and the job carries on, so a missing mirror never means a
 lost piece.
 

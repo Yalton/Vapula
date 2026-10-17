@@ -1,4 +1,4 @@
-"""bin/fleet-handoff (vap-nwzg.4) against a fake bd, a fake Messenger and a real git remote."""
+"""bin/fleet-handoff (vap-nwzg.4) against a fake bd, a fake Vapula and a real git remote."""
 
 from __future__ import annotations
 

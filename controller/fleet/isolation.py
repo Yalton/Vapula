@@ -125,7 +125,7 @@ def _run(args: list[str], *, env: dict[str, str] | None = None,
                           env={**os.environ, **env} if env else None, **kwargs)
 
 
-# Messenger stores the last 500 characters of a launch error as the attempt
+# Vapula stores the last 500 characters of a launch error as the attempt
 # detail (engine._clean), after a "docker run exited N: " prefix.
 LAUNCH_DIAGNOSTIC_LIMIT = 400
 _DOCKER_HELP = re.compile(r"^(Run|See) 'docker \w+ --help'.*$", re.MULTILINE)

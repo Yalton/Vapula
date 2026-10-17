@@ -1,4 +1,4 @@
-"""Service-owned OpenCode sessions for Local Messenger execution attempts."""
+"""Service-owned OpenCode sessions for Local Vapula execution attempts."""
 
 from __future__ import annotations
 

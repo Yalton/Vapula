@@ -14,7 +14,7 @@ and development methodology.
 |---|---|---|
 | [docs/runbook.md](docs/runbook.md) | **Start here.** The running deployment: what is up, routine commands, gotchas | operational |
 | [docs/design.md](docs/design.md) | Multiple agent fleets tracking many repos, claiming issues without collision | built; local, codex and claude tiers |
-| [controller/](controller/) | Fleet controller: scanner, Fleet Messenger, broker, worker image (moved from `OpenHands/devhost/`; Canvas retired 2026-10-04) | running |
+| [controller/](controller/) | Fleet controller: scanner, Vapula, broker, worker image (moved from `OpenHands/devhost/`; Canvas retired 2026-10-04) | running |
 | [bin/](bin/) | Workstation tools: `beads-enroll`, `beads-doctor`, `beads-migrate`, `fleet-handoff`, `fleet-handoff-mcp` | in use |
 | [docs/headroom.md](docs/headroom.md) | Context compression proxy | running, compression disabled — see below |
 | [docs/context7.md](docs/context7.md) | Documentation retrieval | **tabled** — hosted service, 1,000 free calls/month, spends context |
@@ -26,7 +26,7 @@ and development methodology.
 ```text
                         DEVELOPER
                             |
-     Fleet Messenger (devhost:8800)    agent-fleet-scan.timer
+          Vapula (devhost:8800)    agent-fleet-scan.timer
                      \                  /
                   fleet/launch.py (one worker container per task)
               +-------------+-------------+

@@ -1,4 +1,4 @@
-"""Fleet Messenger HTTP: login, JSON API, server-sent events, the UI, and the job API.
+"""Vapula HTTP: login, JSON API, server-sent events, the UI, and the job API.
 
 `App.handle` is a pure function of the request so it is tested without
 sockets; `serve` adapts it to http.server and adds the streaming route.
@@ -439,7 +439,7 @@ class App:
             if self.engine.git.repo_exists(target):
                 return self._json(409, {"error": f"{target} already exists. Search again."})
             created = self.engine.git.create_org_repo(self.cfg.new_repo_org, name,
-                                                      "Created for a Fleet Messenger team job")
+                                                      "Created for a Vapula team job")
         except GiteaError as exc:
             if exc.status in {409, 422}:
                 return self._json(409, {"error": "Repository name is already in use. Search again."})

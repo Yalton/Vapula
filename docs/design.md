@@ -91,7 +91,7 @@ checkout and branch under `~/openhands/projects/<owner>-<repo>-issue-<n>`. They
 share nothing, so nothing needs to be coordinated between them. Workers are
 detached, so they outlive the scan that started them; later scans read their
 outcome, verify the result in a networkless verifier container and open the
-pull request. Fleet Messenger launches direct tasks through the same contract.
+pull request. Vapula launches direct tasks through the same contract.
 
 The verifier runs the repository's `.fleet.json` `verify_command` (default
 `python -m unittest discover -s tests -v`) in the worker image with no network.
@@ -128,9 +128,9 @@ set on both units. When an extended deadline expires, the scan's timeout error
 states the limit it exceeded.
 
 The image includes pytest-xdist, so `pytest -n` can run a suite in parallel.
-When Messenger verifies a repository it created (in its gate and in its
+When Vapula verifies a repository it created (in its gate and in its
 per-bead publish), it uses the fleet default limit. That repository's
-`.fleet.json` was written by an agent, so Messenger ignores its verify command
+`.fleet.json` was written by an agent, so Vapula ignores its verify command
 and limit. The scanner does not do this reset. Scanner tickets use the
 repository's own `.fleet.json`, including its `verify_command`.
 
@@ -166,7 +166,7 @@ worth paying for.
 
 A bead carries a tier label: `tier:local` or `tier:frontier`. Frontier
 resolves at launch to whichever subscription has more room (`fleet/usage.py`).
-Workers file discoveries as `local` or `frontier` (the default). Messenger's
+Workers file discoveries as `local` or `frontier` (the default). Vapula's
 planner sets no tier. Unlabelled tickets start at the repository's
 `.fleet.json` tier, which defaults to `local`.
 
@@ -250,7 +250,7 @@ Polling costs latency measured in minutes, which for issue triage is nothing.
 (This investigation was of the OpenHands Automation Server, retired with
 Canvas.)
 
-Agents on other machines skip the issue and the timer altogether. Messenger's
+Agents on other machines skip the issue and the timer altogether. Vapula's
 job API (`controller/docs/job-api.md`) takes a job straight away under a
 per-client token, and the same API is an MCP server at `POST /mcp` on port
 8800, so a Claude Code session can submit a job, wait for it, and read back
@@ -262,7 +262,7 @@ collide with the scanner.
 The scanner runs on the devhost host from the user timer `agent-fleet-scan.timer`
 every 15 minutes, as deterministic Python; no language model decides who owns
 which issue. Its log is the `agent-fleet-scan` unit's journal, and Fleet
-Messenger at devhost:8800 shows workers and their activity.
+Vapula at devhost:8800 shows workers and their activity.
 
 History: from 2026-09-10 until the Canvas retirement the scan ran as a Canvas
 automation whose prompt ran one command, so its runs appeared on the Canvas
@@ -538,7 +538,7 @@ Revisit auto-merge only with a track record to point at.
 1. Local fleet across two or more repositories, proving claim, fan-out and
    non-collision with free tokens. Done.
 2. Stale-claim reaping and the `agent-stuck` path. Done.
-3. Credential handling: the broker. Done; Fleet Messenger, behind a password,
+3. Credential handling: the broker. Done; Vapula, behind a password,
    replaced the Canvas UI.
 4. Frontier tiers (codex through OpenCode, claude through the Claude Code CLI).
    Running.

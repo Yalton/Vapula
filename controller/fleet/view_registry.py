@@ -1,7 +1,7 @@
-"""Controller-only registry of worker attempts, read by Fleet Messenger.
+"""Controller-only registry of worker attempts, read by Vapula.
 
 The scanner records each worker it launches and marks it stopped; Fleet
-Messenger reads this file to find workers and their tickets.  It holds worker
+Vapula reads this file to find workers and their tickets.  It holds worker
 keys and broker tokens, so it lives 0600 under the controller's home and is
 never written anywhere a worker can read.
 """
@@ -53,7 +53,7 @@ def _write(entries: dict[str, dict]) -> None:
 
 @contextmanager
 def _update():
-    """Read-modify-write under a lock shared by the scanner and Fleet Messenger."""
+    """Read-modify-write under a lock shared by the scanner and Vapula."""
     target = path()
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with open(target.with_name(f".{target.name}.lock"), "a") as lock:
@@ -63,13 +63,13 @@ def _update():
         _write(entries)
 
 
-# The kickoff prompt Fleet Messenger shows as a ticket thread's first message.
+# The kickoff prompt Vapula shows as a ticket thread's first message.
 # Issue bodies and CI logs can be long; the worker had the whole prompt anyway.
 PROMPT_LIMIT = 100_000
 
 
 def redact_prompt(text: object, secrets=()) -> str:
-    """A worker's kickoff prompt as Fleet Messenger may show it.
+    """A worker's kickoff prompt as Vapula may show it.
 
     The prompts carry no credentials by design; this is the backstop. Each
     known secret (a broker grant, a worker key, the Gitea token) is replaced,
@@ -121,7 +121,7 @@ def stopped(container: str, usage: dict | None = None, *, status: str = "") -> N
 
 
 def stopping(container: str) -> None:
-    """Fence Messenger's dead-worker inference before Docker removal starts."""
+    """Fence Vapula's dead-worker inference before Docker removal starts."""
     with _update() as entries:
         entry = entries.get(container)
         if entry is not None:
@@ -164,7 +164,7 @@ def _expired(entry: object, before: datetime) -> bool:
 
 def prune(before: datetime) -> list[str]:
     """Drop attempts that stopped before *before*; return their container names."""
-    # Fleet Messenger calls this regularly: take the lock and rewrite only when
+    # Vapula calls this regularly: take the lock and rewrite only when
     # there is something to drop.
     if not any(_expired(entry, before) for entry in load().values()):
         return []

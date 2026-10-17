@@ -541,7 +541,7 @@ class DeployTests(unittest.TestCase):
     def test_a_worker_that_reaches_8800_fails_the_deploy(self):
         result, _ = self.deploy(ports=self.PORTS_OPEN_8800, ok=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("fleet workers can reach Messenger's port 8800", result.stderr)
+        self.assertIn("fleet workers can reach Vapula's port 8800", result.stderr)
         self.assertNotIn("deploy OK", result.stdout)
 
     def test_a_probe_that_cannot_run_or_misses_an_address_fails_the_deploy(self):
@@ -550,18 +550,18 @@ class DeployTests(unittest.TestCase):
                 for direct in ("", "abc123"):
                     result, _ = self.deploy(ports=ports, direct=direct, ok=False)
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("could not check whether fleet workers reach Messenger's port 8800",
+                    self.assertIn("could not check whether fleet workers reach Vapula's port 8800",
                                   result.stderr)
 
     def test_a_restarted_messenger_without_the_worker_listener_fails_the_deploy(self):
         result, _ = self.deploy(ports=PORTS_BLOCKED.replace("8801 open", "8801 closed"), ok=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("cannot reach Messenger's worker listener on 172.17.0.1:8801", result.stderr)
+        self.assertIn("cannot reach Vapula's worker listener on 172.17.0.1:8801", result.stderr)
 
     def test_a_pending_messenger_restart_only_reports_the_ports(self):
         result, log = self.deploy(direct="abc123", ports=self.PORTS_OPEN_8800)
         self.assertIn("$(seq 1);", log[self.index(log, "--network fleet-workers")])
-        self.assertIn("applies at Messenger's next start", result.stderr)
+        self.assertIn("applies at Vapula's next start", result.stderr)
         self.assertIn("8801 is not up yet", result.stderr)
         self.assertIn("deploy OK", result.stdout)
 

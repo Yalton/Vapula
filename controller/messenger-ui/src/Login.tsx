@@ -19,7 +19,7 @@ export function Login({ onDone }: { onDone: () => void }) {
       <div className="w-full max-w-md">
         <div className="mb-8 flex items-center gap-3">
           <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-violet-400/15 text-xl font-bold text-violet-200 ring-1 ring-violet-300/20">✦</div>
-          <div><div className="text-lg font-semibold tracking-tight">Fleet Messenger</div>
+          <div><div className="text-lg font-semibold tracking-tight">Vapula</div>
             <div className="text-xs uppercase tracking-[.2em] text-slate-400">Your agent workspace</div></div>
         </div>
         <form onSubmit={submit} className="rounded-3xl border border-white/10 bg-(--surface-sidebar)/90 p-7 shadow-2xl shadow-black/30 backdrop-blur sm:p-9">

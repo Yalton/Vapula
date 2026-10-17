@@ -1,4 +1,4 @@
-"""Messenger configuration: who the contacts are, where new repositories go, the owner's login hash, and the job API's clients. Hand-edited (clients via messenger.apitoken); any invalid field refuses startup."""
+"""Vapula configuration: who the contacts are, where new repositories go, the owner's login hash, and the job API's clients. Hand-edited (clients via messenger.apitoken); any invalid field refuses startup."""
 
 from __future__ import annotations
 
@@ -114,7 +114,7 @@ class Config:
     max_direct_workers: int
     new_repo_org: str = "fleet"
     api_clients: tuple[ApiClient, ...] = ()
-    public_url: str = ""  # the Messenger's own address, for links handed to API clients
+    public_url: str = ""  # Vapula's own address, for links handed to API clients
     team_limits: tuple = ()
     # Browser origins besides public_url's that /mcp accepts (messenger.mcp); requests without one always pass.
     mcp_origins: tuple[str, ...] = ()
