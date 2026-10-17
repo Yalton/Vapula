@@ -17,6 +17,9 @@ from broker.proxy import MODEL_PREFIXES, upstream_headers
 from fleet.subscription import redact
 
 MODELS_PATH = "/v1/models?limit=100"
+# The list the Codex CLI reads with a ChatGPT login. The backend hides models
+# from clients older than they need, so the version is any current one.
+CODEX_MODELS_URL = "https://chatgpt.com/backend-api/codex/models?client_version=1.0.0"
 MODELS_TIMEOUT = 10
 MAX_LISTING = 1_000_000  # bytes; a model list is a few KB
 
@@ -24,21 +27,28 @@ MAX_LISTING = 1_000_000  # bytes; a model list is a few KB
 def list_models(provider, credentials, upstream) -> dict:
     """The vendor's model list for *provider*, trimmed to what the proxy allows.
 
+    Claude's comes through the upstream (Anthropic's /v1/models); codex's
+    straight from the ChatGPT backend, which Headroom does not route.
     Only ids and display names leave here: never headers, tokens or the raw reply.
     """
-    if provider != "claude":
-        return {"ok": False, "error": "models are only listed for claude"}
-    target = urlsplit(upstream or "")
+    if provider not in ("claude", "codex"):
+        return {"ok": False, "error": "models are only listed for claude and codex"}
+    if provider == "codex":
+        target = urlsplit(CODEX_MODELS_URL)
+        path = target.path + (f"?{target.query}" if target.query else "")
+    else:
+        target, path = urlsplit(upstream or ""), MODELS_PATH
     if not target.hostname:
         return {"ok": False, "error": "no upstream configured"}
     connect = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
 
     def get():
         headers, sent = upstream_headers(credentials, provider)
-        headers["anthropic-version"] = "2023-06-01"
+        if provider == "claude":
+            headers["anthropic-version"] = "2023-06-01"
         connection = connect(target.hostname, target.port, timeout=MODELS_TIMEOUT)
         try:
-            connection.request("GET", MODELS_PATH, headers=headers)
+            connection.request("GET", path, headers=headers)
             response = connection.getresponse()
             return response.status, response.read(MAX_LISTING + 1), sent
         finally:
@@ -53,11 +63,14 @@ def list_models(provider, credentials, upstream) -> dict:
     if len(body) > MAX_LISTING:
         return {"ok": False, "error": "model list reply too large"}
     try:
-        items = json.loads(body).get("data")
+        items = json.loads(body).get("data" if provider == "claude" else "models")
     except (ValueError, AttributeError):
         items = None
     if not isinstance(items, list):
         return {"ok": False, "error": "no model list in the reply"}
+    if provider == "codex":  # {slug, display_name, visibility}; "hide" marks models the CLI keeps off its picker
+        items = [dict(item, id=item.get("slug")) for item in items
+                 if isinstance(item, dict) and item.get("visibility") == "list"]
     models = [{"id": item["id"], "name": item["display_name"] if isinstance(item.get("display_name"), str)
                and item["display_name"] else item["id"]}
               for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)

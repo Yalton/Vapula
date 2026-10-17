@@ -355,11 +355,15 @@ if os.fork() == 0:
                     "worker": LIVE_WORKER, "provider": "claude", "input_tokens": 12000 * calls,
                     "output_tokens": 3400, "requests": 9, "denied": 0, "budget": 500000, "active": 1}}}
             elif request.get("op") == "models" and request.get("provider") == "claude":
-                # The messenger adds the alias entries ("Latest Opus (now Claude Opus 5.5)") and the codex list itself.
+                # The messenger adds the alias entries ("Latest Opus (now Claude Opus 5.5)") itself.
                 reply = {"ok": True, "models": [
                     {"id": "claude-opus-5-5", "name": "Claude Opus 5.5"},
                     {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"},
                     {"id": "claude-haiku-4-5-20251001", "name": "Claude Haiku 4.5"}]}
+            elif request.get("op") == "models" and request.get("provider") == "codex":
+                reply = {"ok": True, "models": [
+                    {"id": "gpt-6-sol", "name": "GPT-6-Sol"},
+                    {"id": "gpt-5.6-terra", "name": "GPT-5.6-Terra"}]}
             else:
                 reply = {"ok": False, "error": "unknown op"}
             client.sendall(json.dumps(reply).encode() + b"\n")

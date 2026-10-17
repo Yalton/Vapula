@@ -101,11 +101,14 @@ def config(provider: str = "local", token: str | None = None, *, read_only: bool
     if provider == "codex":
         if not token:
             raise ValueError("a codex worker needs a broker grant")
-        name = f"openai/{model or launch.CODEX_MODEL}"
+        model_id = model or launch.CODEX_MODEL
+        name = f"openai/{model_id}"
         content = json.dumps({
             "model": name, "small_model": name,
+            # Declared, so a model newer than OpenCode's bundled catalog still resolves (vap-a677).
             "provider": {"openai": {"options": {"baseURL": f"{broker_client.BROKER_URL}/v1",
-                                                "apiKey": token}}},
+                                                "apiKey": token},
+                                    "models": {model_id: {}}}},
             "permission": headless_permission(),
             "mcp": {**mcp_servers(), **team_mcp(team_token)},
         })

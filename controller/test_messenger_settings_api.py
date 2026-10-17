@@ -117,16 +117,20 @@ class ReadAndSaveTests(SettingsApiCase):
         raw = self.settings()
         self.assertEqual(self.put(raw)[1]["warnings"], [])  # the shipped models, aliases included, are fine
         raw = self.settings()
-        raw["agents"][2]["engine"]["model"] = "gpt-6"
+        raw["agents"][2]["engine"]["model"] = "o4-mini"
         raw["agents"][3]["engine"]["models"] = {"claude": "claude-opus-9", "codex": "o3"}
         raw["agents"][0]["engine"]["model"] = "anything-local"  # the broker never sees local models
         status, body = self.put(raw)
         self.assertEqual(status, 200)
-        self.assertEqual(body["settings"]["agents"][2]["engine"]["model"], "gpt-6")  # saved regardless
+        self.assertEqual(body["settings"]["agents"][2]["engine"]["model"], "o4-mini")  # saved regardless
         self.assertEqual([w["field"] for w in body["warnings"]],
                          ["agents.2.engine.model", "agents.3.engine.models.codex"])
-        self.assertIn("gpt-6", body["warnings"][0]["message"])
-        self.assertIn("gpt-5", body["warnings"][0]["message"])
+        self.assertIn("o4-mini", body["warnings"][0]["message"])
+        self.assertIn("gpt-*", body["warnings"][0]["message"])
+        raw = self.settings()
+        raw["agents"][2]["engine"]["model"] = "gpt-6-sol"  # a newer generation passes (vap-a677)
+        raw["agents"][3]["engine"]["models"] = {"claude": "opus", "codex": "gpt-6.1-sol"}
+        self.assertEqual(self.put(raw)[1]["warnings"], [])
 
     def test_archived_agents_are_not_warned_about(self):
         raw = self.settings()
@@ -356,16 +360,26 @@ class ModelsAndContactsTests(SettingsApiCase):
         self.call("GET", "/api/models?provider=claude")
         self.assertEqual(len(calls), 2)
 
-    def test_codex_models_are_the_fixed_list(self):
-        self.assertEqual(self.call("GET", "/api/models?provider=codex"),
-                         (200, {"models": [{"id": "gpt-5.6-terra", "name": "GPT-5.6 Terra"}], "error": ""}))
+    def test_codex_models_come_from_the_broker_without_aliases_and_are_cached(self):
+        calls = []
+
+        def fetch(provider):
+            calls.append(provider)
+            return [{"id": "gpt-6-sol", "name": "GPT-6-Sol"}, {"id": "gpt-5.6-terra", "name": "GPT-5.6-Terra"}]
+        self.app.frontier_models = models.FrontierModels(fetch=fetch)
+        expected = (200, {"models": [{"id": "gpt-6-sol", "name": "GPT-6-Sol"},
+                                     {"id": "gpt-5.6-terra", "name": "GPT-5.6-Terra"}], "error": ""})
+        self.assertEqual(self.call("GET", "/api/models?provider=codex"), expected)
+        self.assertEqual(self.call("GET", "/api/models?provider=codex"), expected)
+        self.assertEqual(calls, ["codex"])
 
     def test_contact_labels_use_cached_display_names_and_never_wait_for_the_network(self):
         calls = []
 
         def fetch(provider):
             calls.append(provider)
-            return [{"id": "claude-opus-5-5", "name": "Claude Opus 5.5"}]
+            return ([{"id": "claude-opus-5-5", "name": "Claude Opus 5.5"}] if provider == "claude"
+                    else [{"id": "gpt-5.6-terra", "name": "GPT-5.6-Terra"}])
         self.app.frontier_models = models.FrontierModels(fetch=fetch)
         self.app.cfg.model_label = self.app.frontier_models.label
         self.app.frontier_models.warm = lambda: None  # no background thread here
@@ -374,7 +388,9 @@ class ModelsAndContactsTests(SettingsApiCase):
         self.assertEqual(calls, [])
         self.call("GET", "/api/models?provider=claude")
         self.assertEqual(labels()["claude"], "Claude Code · claude · Opus 5.5 (latest)")
-        self.assertEqual(labels()["frontier"], "Auto · frontier · Opus 5.5 (latest) / GPT-5.6 Terra")
+        self.assertEqual(labels()["frontier"], "Auto · frontier · Opus 5.5 (latest) / gpt-5.6-terra")
+        self.call("GET", "/api/models?provider=codex")
+        self.assertEqual(labels()["frontier"], "Auto · frontier · Opus 5.5 (latest) / GPT-5.6-Terra")
 
     def test_a_normally_built_app_labels_contacts_from_its_own_warmed_cache(self):
         fake = lambda request, socket_path=None, timeout=10: {"models": [{"id": "claude-opus-5-5", "name": "Claude Opus 5.5"}]}
@@ -454,7 +470,7 @@ class FrontierModelsRaceTests(unittest.TestCase):
         deadline = time.monotonic() + 5
         while frontier._warming and time.monotonic() < deadline:
             time.sleep(0.01)
-        self.assertEqual(calls, ["claude"])
+        self.assertEqual(calls.count("claude"), 1)  # warm() then lists codex as well
         self.assertEqual(len(results), 2)
         self.assertEqual(results[0], results[1])
 
@@ -477,7 +493,7 @@ class FrontierModelsRaceTests(unittest.TestCase):
             frontier.warm()
         with patch.object(broker_client, "SOCKET", Path("/second.sock")), patch.object(broker_client, "call", fake_call):
             started[0]()
-        self.assertEqual(seen, [Path("/first.sock")])
+        self.assertEqual(seen, [Path("/first.sock")] * 2)  # the claude and codex lists
 
 
 class ModelListTests(unittest.TestCase):

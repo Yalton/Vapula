@@ -12,6 +12,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from broker import admin, grants
@@ -101,6 +102,14 @@ LISTING = {"data": [
     {"id": "claude-haiku-4-5-20251001"},
     {"id": "gpt-5.6-terra", "display_name": "GPT"},
 ]}
+# The ChatGPT backend's codex listing (vap-a677): only "list" models are offered.
+CODEX_LISTING = {"models": [
+    {"slug": "gpt-6.1-sol", "display_name": "GPT-6.1-Sol", "visibility": "list"},
+    {"slug": "gpt-reserve", "display_name": "GPT-Reserve", "visibility": "hide"},
+    {"slug": "gpt-5.6-terra", "display_name": "GPT-5.6-Terra", "visibility": "list"},
+    {"slug": "codex-auto-review", "display_name": "Codex Auto Review", "visibility": "list"},
+    {"slug": "gpt-5.6-luna", "visibility": "list"},
+]}
 
 
 class ModelsCredentials(FakeCredentials):
@@ -124,7 +133,8 @@ class ModelsOpTests(unittest.TestCase):
             def do_GET(self):
                 test.seen.append((self.path, dict(self.headers)))
                 status = test.statuses.pop(0) if len(test.statuses) > 1 else test.statuses[0]
-                payload = json.dumps(test.reply if status == 200 else
+                reply = CODEX_LISTING if self.path.startswith("/backend-api/codex/") else test.reply
+                payload = json.dumps(reply if status == 200 else
                                      {"error": f"bad Bearer {TOKEN}"}).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(payload)))
@@ -145,8 +155,9 @@ class ModelsOpTests(unittest.TestCase):
         self.creds = ModelsCredentials()
 
     def models(self, provider="claude", upstream=None, creds=None):
-        return admin.handle({"op": "models", "provider": provider}, self.table, creds or self.creds,
-                            upstream or self.url)
+        with patch.object(admin, "CODEX_MODELS_URL", f"{self.url}/backend-api/codex/models?client_version=1.0.0"):
+            return admin.handle({"op": "models", "provider": provider}, self.table, creds or self.creds,
+                                upstream or self.url)
 
     def test_lists_allowed_claude_models_in_order_with_injected_credentials(self):
         reply = self.models()
@@ -162,10 +173,26 @@ class ModelsOpTests(unittest.TestCase):
         self.assertEqual(headers["anthropic-beta"], "oauth-2025-04-20")
         self.assertNotIn(TOKEN, json.dumps(reply))
 
-    def test_only_claude_is_listed(self):
-        for provider in ("codex", "frontier", None):
+    def test_only_claude_and_codex_are_listed(self):
+        for provider in ("frontier", "local", None):
             self.assertEqual(self.models(provider)["ok"], False)
         self.assertEqual(self.seen, [])
+
+    def test_lists_visible_codex_models_from_the_chatgpt_backend(self):
+        reply = self.models("codex")
+        self.assertEqual(reply, {"ok": True, "models": [
+            {"id": "gpt-6.1-sol", "name": "GPT-6.1-Sol"},
+            {"id": "gpt-5.6-terra", "name": "GPT-5.6-Terra"},
+            {"id": "gpt-5.6-luna", "name": "gpt-5.6-luna"}]})
+        path, headers = self.seen[0]
+        self.assertEqual(path, "/backend-api/codex/models?client_version=1.0.0")
+        self.assertEqual(headers["Authorization"], f"Bearer {TOKEN}")
+        self.assertNotIn(TOKEN, json.dumps(reply))
+
+    def test_a_codex_401_refreshes_once_and_retries(self):
+        self.statuses = [401, 200]
+        self.assertTrue(self.models("codex")["ok"])
+        self.assertEqual(self.creds.refreshed, [TOKEN])
 
     def test_a_401_refreshes_once_and_retries(self):
         self.statuses = [401, 200]

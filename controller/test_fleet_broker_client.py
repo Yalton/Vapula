@@ -55,8 +55,8 @@ class ClientTests(unittest.TestCase):
     def test_models_round_trip_and_refusal(self):
         with patch.object(admin, "list_models", lambda p, c, u: {"ok": True, "models": [{"id": "a", "name": "A"}]}):
             self.assertEqual(broker_client.models(), [{"id": "a", "name": "A"}])
-        with self.assertRaisesRegex(RuntimeError, "only listed for claude"):
-            broker_client.models("codex")
+        with self.assertRaisesRegex(RuntimeError, "only listed for claude and codex"):
+            broker_client.models("local")
 
     def test_missing_socket_is_broker_unavailable(self):
         with patch.object(broker_client, "SOCKET", Path(self.tempdir.name) / "missing.sock"):
