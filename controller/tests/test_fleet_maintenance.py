@@ -447,6 +447,74 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in rows], ["GO-OLD", "GO-NEW"])
         self.assertEqual([row["reachability"] for row in rows], [2, 0])
 
+    @staticmethod
+    def govulncheck_stream(*findings, osv_symbols=("Called",)):
+        imports = {"path": "example.test/lib/pkg"}
+        if osv_symbols:
+            imports["symbols"] = list(osv_symbols)
+        rows = [{"config": {"scan_mode": "source", "scan_level": "symbol"}},
+                {"osv": {"id": "GO-1", "affected": [{"ecosystem_specific": {"imports": [imports]}}]}}]
+        rows.extend({"finding": {"osv": "GO-1", "trace": trace}} for trace in findings)
+        return "\n".join(json.dumps(row) for row in rows)
+
+    MODULE = [{"module": "example.test/lib"}]
+    PACKAGE = [{"module": "example.test/lib", "package": "example.test/lib/pkg"}]
+    SYMBOL = [{"module": "example.test/lib", "package": "example.test/lib/pkg", "function": "Called"},
+              {"module": "example.test/pilot", "package": "main", "function": "run"}]
+
+    def test_reachability_carries_level_trace_and_unlisted_symbols(self):
+        key = ("GO-1", "example.test/lib")
+        module = maintenance._reachability_from_json(self.govulncheck_stream(self.MODULE))[key]
+        self.assertEqual((int(module), module.trace), (0, ""))
+        package = maintenance._reachability_from_json(self.govulncheck_stream(self.PACKAGE))[key]
+        self.assertEqual((int(package), package.trace), (1, "example.test/lib/pkg"))
+        symbol = maintenance._reachability_from_json(
+            self.govulncheck_stream(self.MODULE, self.SYMBOL))[key]
+        self.assertEqual(int(symbol), 2)
+        self.assertEqual(symbol.trace, "example.test/lib/pkg.Called <- main.run")
+        self.assertFalse(symbol.unlisted_symbols)
+        unlisted = maintenance._reachability_from_json(
+            self.govulncheck_stream(self.SYMBOL, osv_symbols=()))[key]
+        self.assertTrue(unlisted.unlisted_symbols)
+
+    def issue_body(self, stream, ecosystem="go"):
+        reach = maintenance._reachability_from_json(stream)
+        row = {"id": "GO-1", "component": "example.test/lib", "version": "v1.2.3",
+               "source": "https://osv.dev/vulnerability/GO-1", "kind": "dependency",
+               "modified": "2099-01-01T00:00:00Z", "source_commit": "a" * 40}
+        maintenance._rank_findings([row], reach)
+        api = GiteaFixture()
+        maintenance.publish_findings("mine/watchtower", [row], "secret", api, ecosystem=ecosystem)
+        return api.issues[0]["body"], row
+
+    def test_issue_states_module_package_and_symbol_levels(self):
+        module, _ = self.issue_body(self.govulncheck_stream(self.MODULE))
+        self.assertIn("module level only", module)
+        self.assertNotIn("Trace", module)
+        package, _ = self.issue_body(self.govulncheck_stream(self.PACKAGE))
+        self.assertIn("package level", package)
+        self.assertIn("Trace (vulnerable symbol first): `example.test/lib/pkg`", package)
+        symbol, row = self.issue_body(self.govulncheck_stream(self.SYMBOL))
+        self.assertIn("Go source reachability: symbol level", symbol)
+        self.assertIn("`example.test/lib/pkg.Called <- main.run`", symbol)
+        self.assertNotIn("lists no vulnerable symbols", symbol)
+        unlisted, _ = self.issue_body(self.govulncheck_stream(self.SYMBOL, osv_symbols=()))
+        self.assertIn("lists no vulnerable symbols", unlisted)
+
+    def test_reachability_text_is_ecosystem_aware_and_skips_application_rows(self):
+        body, row = self.issue_body(self.govulncheck_stream(self.SYMBOL), ecosystem="go")
+        other = maintenance._reachability_text(row, "npm")
+        self.assertTrue(other.startswith("Source reachability:"))
+        self.assertEqual(maintenance._reachability_text({**row, "kind": "application"}), "")
+
+    def test_level_changes_context_the_same_way_as_before(self):
+        # Only a rise from module level adds to the context hash, as it already did.
+        _, module = self.issue_body(self.govulncheck_stream(self.MODULE))
+        _, none = self.issue_body(self.govulncheck_stream(self.MODULE))
+        self.assertEqual(maintenance._context(module), maintenance._context(none))
+        _, package = self.issue_body(self.govulncheck_stream(self.PACKAGE))
+        self.assertNotEqual(maintenance._context(module), maintenance._context(package))
+
     def test_reachability_requires_pinned_checkout_and_symbol_scan(self):
         self.reachability_patch.stop()
         with patch.dict(os.environ, {"GITEA_URL": "https://repo.example.test"}), \

@@ -390,6 +390,27 @@ def _fresh_body(existing, marker, context, body):
     return body
 
 
+def _reachability_text(row, ecosystem="go"):
+    """Issue lines saying how far the vulnerable code reaches into this source."""
+    if row.get("kind") != "dependency":
+        return ""
+    reach = row.get("reachability") or 0
+    level = int(reach)
+    what = {2: "symbol level: a vulnerable function is called",
+            1: "package level: the vulnerable package is imported, no call to a "
+               "vulnerable function was found",
+            0: "module level only: the module is in the build but govulncheck found no "
+               "import of its vulnerable packages"}[level]
+    prefix = "Go source" if ecosystem == "go" else "Source"
+    lines = [f"{prefix} reachability: {what}."]
+    if getattr(reach, "trace", ""):
+        lines.append(f"Trace (vulnerable symbol first): `{reach.trace}`.")
+    if getattr(reach, "unlisted_symbols", False):
+        lines.append("The advisory lists no vulnerable symbols, so any use of the "
+                     "package counts as a hit.")
+    return "\n".join(lines) + "\n"
+
+
 def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_ISSUES,
                      created_rows=None, ecosystem="go"):
     """Create or refresh durable Gitea intake; closed records are deduped too."""
@@ -406,7 +427,7 @@ def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_I
                 f"Observed component: `{row['component']}` at `{row['version']}`.\n"
                 f"Pinned source commit: `{row.get('source_commit', 'unknown')}`.\n"
                 f"Source updated: {row['modified'] or 'unknown'}.\n"
-                f"Go source reachability: {('called symbol' if row.get('reachability') == 2 else 'imported package' if row.get('reachability') == 1 else 'module version only')}.\n\n"
+                f"{_reachability_text(row, ecosystem)}\n"
                 "Establish applicability to this fork before claiming a fix. "
                 "If affected, provide a focused regression or resolved-dependency "
                 "check and report remaining risk. If not applicable or blocked, "

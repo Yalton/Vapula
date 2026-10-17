@@ -216,6 +216,18 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertNotIn("pre-release", advisory)
         self.assertEqual(scanner.maintenance_step("plain ticket"), "")
 
+    def test_advisory_prompt_sets_reachability_rules(self):
+        step = scanner.maintenance_step("<!-- maintenance:abc -->")
+        for text in ("Module level only", "not_applicable", "lists no symbols",
+                     "write out whether this program can reach",
+                     "Do not default to unresolved", "golang.org/x/net/idna",
+                     "not to go.mod"):
+            self.assertIn(text, step)
+        target = scanner.maintenance._target({"id": "GHSA-1", "component": "application",
+                                              "kind": "application"})
+        self.assertNotIn("Module level only", scanner.maintenance_step(
+            "<!-- maintenance:abc -->\n" + target))
+
     def test_owner_decision_worker_posts_a_recommendation_without_changes(self):
         from fleet import maintenance_upkeep
         body = maintenance_upkeep.body("mine/a", maintenance_upkeep.UpkeepFinding(

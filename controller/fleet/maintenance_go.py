@@ -17,7 +17,7 @@ import tempfile
 import urllib.error
 import uuid
 
-from .maintenance_ecosystems import ECOSYSTEMS, Component, DependencyGrowth, Inventory
+from .maintenance_ecosystems import ECOSYSTEMS, Component, DependencyGrowth, Inventory, Reach
 
 GO_IMAGE = ("golang:1.26.8-bookworm@sha256:"
             "dc9ad6c05acc7a88e5b71bde60a5fe3bd4b9f0db209011711b464107438a8107")
@@ -139,6 +139,30 @@ def _govulncheck_source(workspace):
     return result.stdout
 
 
+def _frame_name(frame):
+    name = ".".join(part for part in (frame.get("package"), frame.get("function"))
+                    if isinstance(part, str) and part)
+    return name or str(frame.get("module") or "?")
+
+
+def _short_trace(trace):
+    """Vulnerable symbol first, then the caller chain, shortened to its ends."""
+    names = [_frame_name(frame) for frame in trace if isinstance(frame, dict)]
+    if len(names) > 4:
+        names = names[:2] + ["..."] + names[-1:]
+    return " <- ".join(names)
+
+
+def _unlisted_symbols(osvs, osv_id, package):
+    """True when the OSV entry lists the package with no symbols (all of it matches)."""
+    for affected in (osvs.get(osv_id) or {}).get("affected") or []:
+        specific = affected.get("ecosystem_specific") if isinstance(affected, dict) else None
+        for imported in (specific or {}).get("imports") or []:
+            if isinstance(imported, dict) and imported.get("path") == package:
+                return not imported.get("symbols")
+    return False
+
+
 def _reachability_from_json(output):
     """Rank govulncheck's symbol traces above package and module findings."""
     rows = _json_stream(output)
@@ -146,6 +170,8 @@ def _reachability_from_json(output):
                    and isinstance(row.get("config"), dict)), {})
     if config.get("scan_mode") != "source" or config.get("scan_level") != "symbol":
         raise ValueError("govulncheck did not report source symbol analysis")
+    osvs = {row["osv"]["id"]: row["osv"] for row in rows if isinstance(row, dict)
+            and isinstance(row.get("osv"), dict) and isinstance(row["osv"].get("id"), str)}
     levels = {}
     for row in rows:
         finding = row.get("finding") if isinstance(row, dict) else None
@@ -157,7 +183,10 @@ def _reachability_from_json(output):
         if not all(isinstance(value, str) and value for value in key):
             continue
         level = 2 if frame.get("function") else 1 if frame.get("package") else 0
-        levels[key] = max(levels.get(key, 0), level)
+        if key not in levels or level > int(levels[key]):
+            levels[key] = Reach(
+                level, _short_trace(trace) if level else "",
+                level == 2 and _unlisted_symbols(osvs, key[0], frame.get("package")))
     return levels
 
 

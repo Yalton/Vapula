@@ -70,6 +70,24 @@ class Ecosystem(Protocol):
     def reachability(self, workspace: Path) -> dict[tuple[str, str], int]: ...
 
 
+class Reach(int):
+    """A reachability level (0 module, 1 package, 2 symbol) that carries its evidence.
+
+    It compares and sorts as the plain integer, so ranking and issue context
+    keep working on levels alone. `trace` is a short call path from the
+    vulnerable symbol outward; `unlisted_symbols` is True when the advisory
+    names no symbols, so every use of the package matches.
+    """
+
+    trace: str
+    unlisted_symbols: bool
+
+    def __new__(cls, level, trace="", unlisted_symbols=False):
+        reach = super().__new__(cls, level)
+        reach.trace, reach.unlisted_symbols = trace, unlisted_symbols
+        return reach
+
+
 ECOSYSTEMS: dict[str, Ecosystem] = {}
 
 

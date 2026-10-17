@@ -5068,6 +5068,22 @@ OWNER_DECISION_STEP = (
     + MAINTENANCE_DISCOVERY_RULE + "\n")
 
 
+REACHABILITY_RULES = (
+    "The issue states govulncheck's reachability level for this dependency. "
+    "Module level only means govulncheck found no import of the vulnerable code: "
+    "write the not_applicable outcome and give that as the reason. Package level "
+    "means the package is imported but no vulnerable function is called; check "
+    "the trace and decide from the code. Symbol level with a note that the "
+    "advisory lists no symbols means every use of the package matches, so the "
+    "hit proves little: write out whether this program can reach the vulnerable "
+    "code path (for example a server-side bug that a client library never "
+    "executes) and record that argument as not_applicable or as affected. Do not "
+    "default to unresolved for lack of a symbol list. A package the Go toolchain "
+    "vendors itself (such as golang.org/x/net/idna inside the standard library) "
+    "is tied to the Go toolchain version, not to go.mod; say so, and judge it by "
+    "the toolchain version, not by the module requirement.\n")
+
+
 def maintenance_step(body):
     """Worker instructions for a maintenance issue, by its target kind."""
     if not maintenance.is_maintenance_issue(body):
@@ -5083,6 +5099,8 @@ def maintenance_step(body):
     kind = (maintenance.target_from_issue(body) or {}).get("kind")
     if kind in UPKEEP_STEPS:
         return step + UPKEEP_STEPS[kind]
+    if kind != "application":
+        step += REACHABILITY_RULES
     return step + ("For an application security patch, add a focused regression check "
                    "that fails against the starting source and passes after your change. "
                    f"Write {maintenance.REGRESSION_FILE} with JSON keys `command`, `test_paths`, "
