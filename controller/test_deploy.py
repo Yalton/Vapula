@@ -933,10 +933,8 @@ class DeployTests(unittest.TestCase):
     def test_web_search_is_started_before_its_url_is_handed_to_workers(self):
         _, log = self.deploy()
         up = self.index(log, "docker compose -p fleet-search")
-        self.assertIn("up -d --wait", log[up])
-        # The secret is generated once on the host and never shipped.
-        self.assertIn("searxng.env", log[up])
-        self.assertLess(log[up].index("up -d --wait"), log[up].index("search.env"))
+        self.assertIn("up -d --wait --remove-orphans", log[up])  # drops the old local SearXNG
+        self.assertLess(log[up].index("up -d --wait"), log[up].index("FLEET_SEARXNG_MCP_URL"))
         self.assertLess(up, self.index(log, "enable --now agent-fleet-scan.timer"))
         self.assertLess(up, self.index(log, "enable fleet-messenger.service"))
         for unit in ("fleet-messenger.service", "agent-fleet-scan.service"):
@@ -957,10 +955,10 @@ class DeployTests(unittest.TestCase):
                 self.assertIn("EnvironmentFile=-%h/.config/agent-fleet/catalog.env",
                               (SRC / unit).read_text())
 
-    def test_searxng_answers_json_and_mcp_listens_only_where_workers_reach_it(self):
-        settings = (SRC / "search/settings.yml").read_text()
-        self.assertIn("- json", settings)
+    def test_search_uses_the_webbox_searxng_and_mcp_listens_only_where_workers_reach_it(self):
         compose = (SRC / "search/compose.yml").read_text()
+        self.assertIn("SEARXNG_URL=${FLEET_SEARXNG_URL:-http://192.168.1.112:7070}", compose)
+        self.assertNotIn("searxng/searxng", compose)  # no local SearXNG (vap-z8ug)
         self.assertIn('"172.17.0.1:8791:8080"', compose)
         self.assertNotIn("0.0.0.0:", compose.replace("MCP_HTTP_HOST=0.0.0.0", ""))
 

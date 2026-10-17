@@ -1,32 +1,15 @@
-# Web search for OpenCode workers: SearXNG behind mcp-searxng's Streamable
-# HTTP server (https://github.com/ihor-sokoliuk/mcp-searxng). deploy.sh runs it
-# as project fleet-search. Workers reach the MCP server at
-# http://172.17.0.1:8791/mcp, the Docker bridge address the broker and
-# Headroom also listen on; SearXNG itself is published to loopback only, for
-# checks from the host.
+# Web search for OpenCode workers: mcp-searxng's Streamable HTTP server
+# (https://github.com/ihor-sokoliuk/mcp-searxng) in front of the homelab's
+# SearXNG on webbox. deploy.sh runs it as project fleet-search. Workers reach
+# the MCP server at http://172.17.0.1:8791/mcp, the Docker bridge address the
+# broker and Headroom also listen on.
 services:
-  searxng:
-    image: docker.io/searxng/searxng:2026.10.4-d48c4b555
-    restart: unless-stopped
-    env_file: ${HOME}/.config/agent-fleet/searxng.env
-    environment:
-      - FORCE_OWNERSHIP=false  # settings.yml is mounted read-only
-    volumes:
-      - ./settings.yml:/etc/searxng/settings.yml:ro
-      - searxng-cache:/var/cache/searxng
-    ports:
-      - "127.0.0.1:8888:8080"
-
   mcp:
     image: docker.io/isokoliuk/mcp-searxng:2.5.1
     restart: unless-stopped
-    depends_on: [searxng]
     environment:
-      - SEARXNG_URL=http://searxng:8080
+      - SEARXNG_URL=${FLEET_SEARXNG_URL:-http://192.168.1.112:7070}
       - MCP_HTTP_PORT=8080
       - MCP_HTTP_HOST=0.0.0.0
     ports:
       - "172.17.0.1:8791:8080"
-
-volumes:
-  searxng-cache:
