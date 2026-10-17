@@ -2,7 +2,7 @@
 
 Beads labelled team:<name> run as one Vapula team job, so the scanner is a
 job API client like any other: its own bearer token, scoped by its contacts
-and repos in messenger.json (mint it with vapula.apitoken). Vapula runs
+and repos in config.json (mint it with vapula.apitoken). Vapula runs
 on the same host, so the default URL is loopback.
 """
 
@@ -14,9 +14,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-URL = os.environ.get("FLEET_MESSENGER_URL", "http://127.0.0.1:8800")
-TOKEN_FILE = Path(os.environ.get("FLEET_MESSENGER_TOKEN_FILE",
-                                 str(Path.home() / "agent-fleet" / "messenger-token")))
+URL = os.environ.get("VAPULA_URL", "http://127.0.0.1:8800")
+TOKEN_FILE = Path(os.environ.get("VAPULA_TOKEN_FILE",
+                                 str(Path.home() / "agent-fleet" / "vapula-token")))
 TIMEOUT = 30
 
 

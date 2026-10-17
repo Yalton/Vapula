@@ -24,20 +24,20 @@ from settings_fixture import sample, with_pip, write_settings
 
 
 class LiveSettingsCase(unittest.TestCase):
-    """A temp settings file (the sample's four agents) and a messenger.json without contacts."""
+    """A temp settings file (the sample's four agents) and a config.json without contacts."""
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         root = Path(self.dir.name)
         self.path = root / "fleet-settings.json"
-        self.messenger = root / "messenger.json"
+        self.messenger = root / "config.json"
         self.messenger.write_text(json.dumps({"password_scrypt": config.hash_password("pw"),
                                               "repos": ["o/r"], "max_direct_workers": 9}))
         env = patch.dict(os.environ, {"FLEET_SETTINGS": str(self.path),
-                                      "FLEET_MESSENGER_CONFIG": str(self.messenger),
+                                      "VAPULA_CONFIG": str(self.messenger),
                                       "FLEET_AVATARS_DIR": str(root / "avatars"),
-                                      "FLEET_MESSENGER_UI": str(root / "ui"),
+                                      "VAPULA_UI": str(root / "ui"),
                                       "FLEET_VIEW_REGISTRY": str(root / "view" / "registry.json")})
         env.start()
         self.addCleanup(env.stop)
@@ -90,7 +90,7 @@ class LiveConfigTests(LiveSettingsCase):
 
     def test_contacts_limits_and_owner_fields(self):
         self.assertEqual([c.id for c in self.cfg.contacts], ["local", "claude", "codex", "frontier"])
-        self.assertEqual(self.cfg.max_direct_workers, 2)  # the settings', not messenger.json's 9
+        self.assertEqual(self.cfg.max_direct_workers, 2)  # the settings', not config.json's 9
         self.assertEqual(self.cfg.usage_threshold(), 70.0)
         self.assertEqual(self.cfg.repos, ("o/r",))
         self.assertTrue(config.check_password(self.cfg.password_scrypt, "pw"))

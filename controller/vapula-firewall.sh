@@ -9,21 +9,24 @@
 # Only the fleet-workers bridge loses 8800, not every Docker bridge.
 #
 # The rules live in their own chain, jumped to from one INPUT rule tagged
-# "fleet-messenger". A changed bridge (the network was recreated) is handled
-# by building the other of two chains, switching the jump to it, and then
+# "vapula". A changed bridge (the network was recreated) is handled by
+# building the other of two chains, switching the jump to it, and then
 # removing every other tagged INPUT rule, so the port is never open between.
+# Rules and chains from before the rename (tag fleet-messenger, chains
+# FLEET-MESSENGER-A/B) are removed the same way.
 #
-# `messenger-firewall network` only makes sure fleet-workers exists; it is the
+# `vapula-firewall network` only makes sure fleet-workers exists; it is the
 # one place the network's flags are written. Idempotent; run by deploy.sh and
-# before every start of fleet-messenger.service, so a reboot cannot open the
+# before every start of vapula.service, so a reboot cannot open the
 # port. Fails, and so stops Vapula starting, if the bridge cannot be found.
 set -eu
 NET=fleet-workers
-TAG=fleet-messenger
+TAG=vapula
+OLD_TAG=fleet-messenger  # before vap-oek8.3
 SYS_NET="${FLEET_SYS_NET:-/sys/class/net}"  # tests only: sudo resets the environment
 
 fail() {
-  echo "messenger-firewall: $*" >&2
+  echo "vapula-firewall: $*" >&2
   exit 1
 }
 
@@ -55,11 +58,11 @@ rules() {
     "-i br-+ -p tcp --dport 8801 -j DROP"
 }
 tagged() {
-  iptables -S INPUT | tr -d '"' | grep -e "--comment $TAG " || true
+  iptables -S INPUT | tr -d '"' | grep -e "--comment $TAG " -e "--comment $OLD_TAG " || true
 }
 
 active=""
-for chain in FLEET-MESSENGER-A FLEET-MESSENGER-B; do
+for chain in VAPULA-A VAPULA-B; do
   # shellcheck disable=SC2046
   iptables -C INPUT $(jump "$chain") 2>/dev/null && active="$chain"
 done
@@ -75,8 +78,8 @@ EOF
   [ "$current" = yes ] && exit 0
 fi
 
-new=FLEET-MESSENGER-A
-[ "$active" = FLEET-MESSENGER-A ] && new=FLEET-MESSENGER-B
+new=VAPULA-A
+[ "$active" = VAPULA-A ] && new=VAPULA-B
 iptables -N "$new" 2>/dev/null || iptables -F "$new"
 while read -r rule; do
   # shellcheck disable=SC2086
@@ -93,7 +96,7 @@ tagged | grep -v -e "-j $new\$" | while read -r line; do
   shift 2  # "-A INPUT"
   iptables -D INPUT "$@"
 done
-for chain in FLEET-MESSENGER-A FLEET-MESSENGER-B; do
+for chain in VAPULA-A VAPULA-B FLEET-MESSENGER-A FLEET-MESSENGER-B; do
   [ "$chain" = "$new" ] && continue
   if iptables -S "$chain" >/dev/null 2>&1; then
     iptables -F "$chain"

@@ -1,9 +1,9 @@
 [Unit]
 Description=Scan tracked Gitea repos and start one agent per unclaimed issue
 Documentation=file:///opt/vapula/docs/design.md
-# After Vapula, whose ExecStartPre applies messenger-firewall: at boot no
+# After Vapula, whose ExecStartPre applies vapula-firewall: at boot no
 # scan launches a worker before workers are kept off Vapula's port 8800.
-After=fleet-messenger.service
+After=vapula.service
 
 [Service]
 Type=oneshot
@@ -21,7 +21,7 @@ EnvironmentFile=-%h/.config/agent-fleet/search.env
 # Written by deploy.sh once the read-only Gitea catalog answers (fleet-catalog.service).
 EnvironmentFile=-%h/.config/agent-fleet/catalog.env
 # Vapula venv carries httpx for the OpenCode client; deploy.sh builds it.
-ExecStart=/bin/sh -c 'exec %h/agent-fleet/messenger-venv/bin/python -u %h/agent-fleet/controller/agent-fleet-scan.py --max-spawn 1 --token-stdin < %h/.config/agent-fleet/gitea-token'
+ExecStart=/bin/sh -c 'exec %h/agent-fleet/vapula-venv/bin/python -u %h/agent-fleet/controller/agent-fleet-scan.py --max-spawn 1 --token-stdin < %h/.config/agent-fleet/gitea-token'
 # No ProtectSystem=/PrivateTmp= here (vap-djn): in a user unit they imply a
 # user namespace (PrivateUsers), where setuid sudo cannot gain root, and
 # fleet/isolation.py and fleet/recovery.py need `sudo chown` to reclaim

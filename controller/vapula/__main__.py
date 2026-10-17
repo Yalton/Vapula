@@ -29,9 +29,9 @@ def _loop(name, interval, wake, body, clean=str):
 
 
 def can_write_override(client):
-    """FLEET_MESSENGER_SKIP_WRITE_CHECK=1 is TEST-ONLY (Playwright run with a dummy
+    """VAPULA_SKIP_WRITE_CHECK=1 is TEST-ONLY (Playwright run with a dummy
     Gitea token): it skips the Gitea write-permission check. Off by default."""
-    if os.environ.get("FLEET_MESSENGER_SKIP_WRITE_CHECK") == "1":
+    if os.environ.get("VAPULA_SKIP_WRITE_CHECK") == "1":
         print("vapula: WARNING write check disabled (test only)", file=sys.stderr)
         return lambda repo: True
     return client.can_write
@@ -46,20 +46,20 @@ def team_workers(store, eng):
             if attempt["key"] and attempt["runtime"] != "opencode"]
 
 
-def load_config(settings_path=None, messenger_config=None):
-    """messenger.json wrapped in the live fleet settings (created from today's config on first run)."""
+def load_config(settings_path=None, vapula_config=None):
+    """config.json wrapped in the live fleet settings (created from today's config on first run)."""
     try:
-        settings = fleet_settings.current(settings_path, messenger_config=messenger_config)
+        settings = fleet_settings.current(settings_path, vapula_config=vapula_config)
     except fleet_settings.SettingsError as exc:
         raise SystemExit(f"vapula: no usable fleet settings ({exc})") from None
-    cfg = config.load(messenger_config, agent_ids={agent.id for agent in settings.agents})
+    cfg = config.load(vapula_config, agent_ids={agent.id for agent in settings.agents})
     return agents.LiveConfig(cfg, settings_path)
 
 
 def start_worker_listener(routes):
     """Serve the worker-facing paths on FLEET_TEAM_MCP_HOST:FLEET_TEAM_MCP_PORT in a daemon thread.
 
-    Workers are firewalled off the main port (messenger-firewall.sh) and reach
+    Workers are firewalled off the main port (vapula-firewall.sh) and reach
     only this listener. `routes` is read per request, so paths may be added
     once the app exists. A bind failure is logged and Vapula runs on
     without it (None): the owner keeps port 8800, and a restart loop would
@@ -87,8 +87,8 @@ def main():
     token_file = Path(os.environ.get("FLEET_GITEA_TOKEN_FILE")
                       or Path.home() / ".config/agent-fleet/gitea-token")
     token = token_file.read_text().strip()
-    store = Store(Path(os.environ.get("FLEET_MESSENGER_DB")
-                       or Path.home() / ".local/state/fleet-messenger/messenger.db"))
+    store = Store(Path(os.environ.get("VAPULA_DB")
+                       or Path.home() / ".local/state/vapula/vapula.db"))
     gitea_url = os.environ.get("GITEA_URL", "https://gitea.example")
     client = gitea.Client(gitea_url, token)
     wake = threading.Event()
@@ -107,7 +107,7 @@ def main():
 
 def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
     """Recover, start the loops, and serve the owner's port until it stops."""
-    mirror = BeadsMirror(Path(os.environ.get("FLEET_MESSENGER_BEADS_DIR")
+    mirror = BeadsMirror(Path(os.environ.get("VAPULA_BEADS_DIR")
                               or Path.home() / "agent-fleet/beads/messenger"),
                          bd_bin=os.environ.get("BD_BIN", "bd"))
     eng = engine.Engine(store, cfg, client, capacity.Capacity(threshold=cfg.usage_threshold),
@@ -145,11 +145,11 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
     # Job callbacks on their own loop: a slow receiver never delays the engine.
     deliverer = callbacks.Deliverer(store, cfg, gitea_url=gitea_url)
     threading.Thread(target=_loop, args=("callbacks", 5, None, deliverer.run_once, eng._clean), daemon=True).start()
-    app = server.App(cfg, store, eng, wake=wake, ui_dir=os.environ.get("FLEET_MESSENGER_UI"),
+    app = server.App(cfg, store, eng, wake=wake, ui_dir=os.environ.get("VAPULA_UI"),
                      can_write=can_write_override(client), gitea_url=gitea_url,
                      model_list=models.ModelList())
-    server.serve(app, os.environ.get("FLEET_MESSENGER_HOST", "0.0.0.0"),
-                 int(os.environ.get("FLEET_MESSENGER_PORT", "8800")))
+    server.serve(app, os.environ.get("VAPULA_HOST", "0.0.0.0"),
+                 int(os.environ.get("VAPULA_PORT", "8800")))
 
 
 if __name__ == "__main__":

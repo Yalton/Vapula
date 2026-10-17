@@ -27,7 +27,7 @@ class ScratchRootTests(unittest.TestCase):
         self.assertLessEqual(len(str(root)), 48)
 
     def test_env_override_wins(self):
-        env = {"MESSENGER_UI_TEST_ROOT": "/tmp/x/pw", "MESSENGER_UI_TEST_PORT": "8981"}
+        env = {"VAPULA_UI_TEST_ROOT": "/tmp/x/pw", "VAPULA_UI_TEST_PORT": "8981"}
         self.assertEqual(scratch_root.resolve(env, "/src/one"), (Path("/tmp/x/pw"), "8981"))
         root, port = scratch_root.resolve({}, "/src/one")
         self.assertEqual(port, "8899")

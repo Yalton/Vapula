@@ -4,7 +4,7 @@ LiveConfig wraps Vapula.json Config. Agents, the direct worker
 limit, the usage threshold and every agent's engine come from
 fleet.settings.current() on each read, so a saved change applies to the
 next task without a restart. Everything else (password, repos, API
-clients) is messenger.json's.
+clients) is config.json's.
 """
 
 from __future__ import annotations

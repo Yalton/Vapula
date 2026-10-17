@@ -17,12 +17,12 @@ mlbox through Headroom, was retired on 2026-10-12.)
 | | |
 |---|---|
 | Host | devhost, 192.168.1.154, Debian 12, 8 vCPU, 15 GiB RAM, Docker 29.4.3 |
-| UI | Vapula, <http://192.168.1.154:8800>, user unit `fleet-messenger`, password set with `python3 -m vapula.passwd` |
+| UI | Vapula, <http://192.168.1.154:8800>, user unit `vapula`, password set with `python3 -m vapula.passwd` |
 | Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (every 15 min, `--max-spawn 1`) |
 | Broker | `fleet-broker` user unit, 172.17.0.1:8790; sole holder of the frontier logins |
 | Workers | `fleet-worker:latest`, built from `controller/worker-image/Dockerfile`; containers `fleet-worker-*`, verifiers `fleet-verifier-*` |
 | Proxy | headroom 0.37.0, uv tool, systemd user unit `headroom-proxy` |
-| Web search | Compose project `fleet-search`: SearXNG (127.0.0.1:8888) behind mcp-searxng, MCP at 172.17.0.1:8791/mcp |
+| Web search | Compose project `fleet-search`: mcp-searxng in front of the homelab SearXNG on webbox (192.168.1.112:7070), MCP at 172.17.0.1:8791/mcp |
 | Gitea catalog | `fleet-catalog.service`, read-only Gitea search for workers at 172.17.0.1:8792 |
 | Models | ollama 0.32.12 on mlbox, 192.168.1.210, RTX 4090 24 GiB |
 
@@ -51,9 +51,9 @@ units to it through `~/.config/agent-fleet/worker-image.env`.
 | `~/.config/systemd/user/headroom-proxy.service` | `docs/headroom-devhost/headroom-proxy.service` |
 | `~/.config/systemd/user/headroom-proxy.service.d/passthrough.conf` | `docs/headroom-devhost/headroom-proxy-passthrough.conf` |
 | `~/.config/systemd/user/headroom-loopback.{socket,service}` | `docs/headroom-devhost/` |
-| `~/agent-fleet/search/` | `controller/search/` (`compose.yml`, `settings.yml`) |
+| `~/agent-fleet/search/` | `controller/search/` (`compose.yml`) |
 | `~/agent-fleet/controller/` | `controller/` (scanner, `fleet/`, `broker/`, `vapula/`) |
-| `~/.config/systemd/user/{agent-fleet-scan,agent-fleet-watchdog,fleet-broker,fleet-messenger}.*` | `controller/*.service`, `*.timer` |
+| `~/.config/systemd/user/{agent-fleet-scan,agent-fleet-watchdog,fleet-broker,vapula}.*` | `controller/*.service`, `*.timer` |
 
 ## Verified, with the numbers
 
@@ -139,7 +139,7 @@ journalctl --user -u headroom-proxy -f
 # fleet
 systemctl --user list-timers agent-fleet-scan.timer
 journalctl --user -u agent-fleet-scan -f             # one scan per run
-systemctl --user status fleet-messenger fleet-broker
+systemctl --user status vapula fleet-broker
 docker ps --filter name=fleet-worker-                # running workers
 cd ~/agent-fleet/controller && python3 -m broker.login claude   # or codex
 
@@ -193,21 +193,21 @@ on loopback) only.
 
 Workers cannot reach Vapula's port 8800 at any host address; they get their
 own listener on `172.17.0.1:8801`, which only the `fleet-workers` bridge may
-reach. `messenger-firewall` (`/usr/local/sbin`, from
-`controller/messenger-firewall.sh`) puts the rules in an `iptables` chain
-`FLEET-MESSENGER-A` or `-B`, jumped to from one `INPUT` rule commented
-`fleet-messenger`. Check them with
-`sudo iptables -S INPUT | grep fleet-messenger` and
-`sudo iptables -S FLEET-MESSENGER-A` (or `-B`).
+reach. `vapula-firewall` (`/usr/local/sbin`, from
+`controller/vapula-firewall.sh`) puts the rules in an `iptables` chain
+`VAPULA-A` or `-B`, jumped to from one `INPUT` rule commented
+`vapula`. Check them with
+`sudo iptables -S INPUT | grep vapula` and
+`sudo iptables -S VAPULA-A` (or `-B`).
 
-- The rules are not saved across reboots. `fleet-messenger.service` reapplies
-  them in `ExecStartPre=/usr/bin/sudo -n /usr/local/sbin/messenger-firewall`,
+- The rules are not saved across reboots. `vapula.service` reapplies
+  them in `ExecStartPre=/usr/bin/sudo -n /usr/local/sbin/vapula-firewall`,
   which works because yalt has `NOPASSWD: ALL` sudo on devhost
   (`/etc/sudoers.d/99-yalt-nopasswd`). No sudoers entry is installed for it.
   If that sudo rule ever narrows, it must keep allowing that command.
 - At boot Vapula starts with the other user units (linger). The scan timer
   fires 5 minutes after boot (`OnBootSec=5min`), and `agent-fleet-scan.service`
-  is ordered `After=fleet-messenger.service`, so a scan that fires while
+  is ordered `After=vapula.service`, so a scan that fires while
   Vapula is still starting waits for it. That is ordering only: if
   Vapula fails to start (its `ExecStartPre` included), scans still run and
   their workers can reach 8800 until Vapula starts. Vapula launches its
@@ -266,14 +266,15 @@ profiles, adapters and mounts are gone.
 ### Web search
 
 OpenCode workers (local, and Vapula's direct workers) search
-the web through a self-hosted SearXNG, never OpenCode's built-in `websearch`,
+the web through the homelab's SearXNG, never OpenCode's built-in `websearch`,
 which calls the hosted Exa service (`OPENCODE_ENABLE_EXA`; it has returned
 HTTP 402). `deploy.sh` starts `search/compose.yml` as Compose project
-`fleet-search`: SearXNG with JSON output enabled, and
+`fleet-search`:
 [mcp-searxng](https://github.com/ihor-sokoliuk/mcp-searxng) serving Streamable
 HTTP at `http://172.17.0.1:8791/mcp`, the bridge address workers already use for
-the broker and Headroom. The SearXNG secret is generated once into
-`~/.config/agent-fleet/searxng.env`.
+the broker and Headroom. It queries the SearXNG on webbox
+(`http://192.168.1.112:7070`, JSON output enabled), the default of `SEARXNG_URL` in
+`search/compose.yml`.
 
 Only after `docker compose up --wait` succeeds does the deploy write
 `FLEET_SEARXNG_MCP_URL` to `~/.config/agent-fleet/search.env`, which the scanner
@@ -284,12 +285,12 @@ the variable unset there is no entry and workers simply have no search.
 `webfetch` and `websearch`. Checks on the host:
 
 ```bash
-curl -s 'http://127.0.0.1:8888/search?q=searxng&format=json' | jq '.results | length'
+curl -s 'http://192.168.1.112:7070/search?q=searxng&format=json' | jq '.results | length'
 curl -s http://172.17.0.1:8791/health
 ```
 
 To turn search off without a redeploy: remove `search.env`, restart
-`fleet-messenger` (the scanner reads it on its next run), then
+`vapula` (the scanner reads it on its next run), then
 `docker compose -p fleet-search down`.
 
 ### Gitea catalog (reusable repositories)
@@ -815,7 +816,7 @@ no other reviewer can replace it, the retry falls back once to the builder's
 own local agent, unless the failed review already ran on its model; a second
 failure waits for you. To avoid same-model reviews, add a local agent on
 another model in Fleet settings. A leftover `review_models` key in
-`messenger.json` is ignored.
+`config.json` is ignored.
 
 ### States
 
@@ -848,12 +849,12 @@ twice in a round, the piece is approved without review and its note says so.
 
 ### Limits
 
-The caps live in `messenger.json` under `"team"`, an object of positive
+The caps live in `config.json` under `"team"`, an object of positive
 integers. They let a job run for days while it keeps making progress: they
 bound unfinished work and stalls, not the job's lifetime. Any key you leave out
 keeps its default. A bad key or value stops Vapula starting with a
 config error that lists the valid names. The service reads the file at start,
-so restart `fleet-messenger` after a change.
+so restart `vapula` after a change.
 
 | Key | Default | What it caps |
 |---|---|---|
@@ -953,7 +954,7 @@ request is refused naming the field. A team job counts toward the client's
 
 Each team job gets an epic, and each piece a child bead with its dependencies,
 in Vapula's own bd workspace (`~/agent-fleet/beads/messenger`, or
-`FLEET_MESSENGER_BEADS_DIR`), closed as pieces merge or are cancelled and when
+`VAPULA_BEADS_DIR`), closed as pieces merge or are cancelled and when
 the job is done. It is a view only. If `bd` fails, Vapula logs
 `beads mirror failed` and the job carries on, so a missing mirror never means a
 lost piece.

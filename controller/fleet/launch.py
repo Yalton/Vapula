@@ -1,4 +1,4 @@
-"""One launch contract for fleet workers, shared by the scanner and the messenger.
+"""One launch contract for fleet workers, shared by the scanner and Vapula.
 
 A frontier worker never holds a credential: it gets a per-worker broker grant
 that is revoked whenever the worker stops. A failed launch revokes its grant

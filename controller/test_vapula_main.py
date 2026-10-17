@@ -19,14 +19,14 @@ class SkipWriteCheckTests(unittest.TestCase):
     def test_defaults_off(self):
         client = MagicMock()
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("FLEET_MESSENGER_SKIP_WRITE_CHECK", None)
+            os.environ.pop("VAPULA_SKIP_WRITE_CHECK", None)
             self.assertEqual(entry.can_write_override(client), client.can_write)
 
     def test_only_exact_one_enables(self):
         client = MagicMock()
-        with patch.dict(os.environ, {"FLEET_MESSENGER_SKIP_WRITE_CHECK": "true"}):
+        with patch.dict(os.environ, {"VAPULA_SKIP_WRITE_CHECK": "true"}):
             self.assertEqual(entry.can_write_override(client), client.can_write)
-        with patch.dict(os.environ, {"FLEET_MESSENGER_SKIP_WRITE_CHECK": "1"}):
+        with patch.dict(os.environ, {"VAPULA_SKIP_WRITE_CHECK": "1"}):
             self.assertTrue(entry.can_write_override(client)("any/repo"))
 
 
@@ -84,7 +84,7 @@ class WorkerListenerTests(unittest.TestCase):
             with open(token, "w") as f:
                 f.write("t\n")
             with patch.dict(os.environ, {"FLEET_GITEA_TOKEN_FILE": token,
-                                         "FLEET_MESSENGER_DB": os.path.join(tmp, "m.db")}), \
+                                         "VAPULA_DB": os.path.join(tmp, "m.db")}), \
                     patch.object(entry, "load_config"), patch.object(entry, "Store"), \
                     patch.object(entry.gitea, "Client"), \
                     patch.object(entry, "OpenCodeRuntime", return_value=runtime), \

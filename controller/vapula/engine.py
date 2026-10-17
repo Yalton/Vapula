@@ -1251,7 +1251,7 @@ class Engine:
 
         A fresh container under the same name, grant and checkout resumes the
         session from its controller-owned state directory. Without the grant
-        (a messenger restart) or on any failure, the finished turn is published
+        (a Vapula restart) or on any failure, the finished turn is published
         and the messages stay pending, becoming a follow-up task as before.
         """
         from fleet import claude_worker

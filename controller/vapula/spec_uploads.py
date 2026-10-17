@@ -154,7 +154,7 @@ def publish(job, docs: dict[str, str], *, git, token: str, workspace_root: Path,
                            capture_output=True, text=True)
             subprocess.run(["git", "-C", str(checkout), "-c", "maintenance.auto=false",
                             "-c", "user.name=Vapula",
-                            "-c", "user.email=fleet-messenger@localhost", "commit", "-m",
+                            "-c", "user.email=vapula@localhost", "commit", "-m",
                             f"docs: add team job {job['id']} specs"], check=True,
                            capture_output=True, text=True)
             recovery.push(checkout, integration_branch, token=token)

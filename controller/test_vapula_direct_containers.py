@@ -47,7 +47,7 @@ class DirectContainerReportTests(unittest.TestCase):
 
     def test_main_prints_one_tab_separated_line_per_name(self):
         out = io.StringIO()
-        with patch.dict(os.environ, {"FLEET_MESSENGER_DB": str(self.db)}), redirect_stdout(out):
+        with patch.dict(os.environ, {"VAPULA_DB": str(self.db)}), redirect_stdout(out):
             self.assertEqual(direct_containers.main(["fleet-direct-done", "fleet-direct-legacy"]), 0)
         self.assertEqual(out.getvalue().splitlines(),
                          ["fleet-direct-done\tfinished", "fleet-direct-legacy\tunrecorded"])

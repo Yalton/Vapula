@@ -1,4 +1,4 @@
-"""Mirror messenger plans into a messenger-owned bd workspace, separate from the scanner's."""
+"""Mirror Vapula plans into a Vapula-owned bd workspace, separate from the scanner's."""
 
 from __future__ import annotations
 

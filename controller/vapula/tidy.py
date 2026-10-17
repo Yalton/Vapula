@@ -1,7 +1,7 @@
 """Tidy a direct-task candidate before publication, and say why one was refused.
 
 Local models often leave whitespace-only lines and trailing spaces, which
-`git diff --check` rejects. For messenger work the controller strips them from
+`git diff --check` rejects. For Vapula work the controller strips them from
 the files the agent added or changed, in its own trusted checkout, instead of
 throwing away otherwise good work. Markdown is left alone (two trailing spaces
 are a line break there), as are binary files and links. Ticket work through the

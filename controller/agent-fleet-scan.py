@@ -54,7 +54,7 @@ WORKSPACE_ROOT = Path(os.environ.get("FLEET_WORKSPACE_ROOT", "/projects"))
 LABEL = "agent"
 # Vapula's own org: its repositories land on main without review, so
 # they are never fleet work even when the scanner's token can see them.
-MESSENGER_ORG = os.environ.get("FLEET_MESSENGER_ORG", "fleet")
+VAPULA_ORG = os.environ.get("VAPULA_ORG", "fleet")
 DISCOVERIES_FILE = ".fleet-discoveries.json"
 
 # One RTX 4090 runs one 30B model at a time; ollama serialises the rest. Spawning
@@ -489,7 +489,7 @@ def tracked_repos(token):
         repos.extend(r["full_name"] for r in batch
                      if (r.get("permissions") or {}).get("push")
                      and not r.get("empty")
-                     and r["full_name"].split("/", 1)[0].lower() != MESSENGER_ORG.lower())
+                     and r["full_name"].split("/", 1)[0].lower() != VAPULA_ORG.lower())
         if len(batch) < 50:
             break
         page += 1
@@ -3122,7 +3122,7 @@ def start_team_job(repo, database, team, batch, instruction, ref):
             raise vapula_client.Unavailable(str(exc)) from None
         for mirror in batch:
             give_up_team_mirror(mirror, f"Vapula refused team {team}'s job: {exc.message}",
-                                "Fix the team or the scanner's job API client in messenger.json.")
+                                "Fix the team or the scanner's job API client in Vapula's config.json.")
         return None
     print(f"  {repo} team {team}: {'started' if created else 'found'} team job {job['id']} for "
           f"{', '.join(m['metadata']['source_bead'] for m in batch)}")

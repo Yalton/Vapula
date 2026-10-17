@@ -24,7 +24,7 @@ SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 SECRET = re.compile(r"^[!-~]{32,256}$")
 HOST = re.compile(r"^[a-z0-9.-]+(:[0-9]{1,5})?$")
 TOKEN_PREFIX = "vap_"
-# Defaults for the team-job caps; messenger.json's "team" object overrides them one by one.
+# Defaults for the team-job caps; config.json's "team" object overrides them one by one.
 # worker_budget None leaves a frontier worker the fleet's own broker budget (fleet.project).
 # builder_timeout_seconds None puts no wall-clock limit on a builder: a long piece may take
 # hours, and a stuck one is caught by the runtime's inactivity checks instead.
@@ -42,7 +42,7 @@ TEAM_LIMITS = {"pieces": 12, "lead_runs": 25, "invalid_batches": 2, "review_roun
                "message_chars": 4000, "messages_per_attempt": 12, "message_interval_seconds": 10,
                "messages_per_job": 300, "pair_exchanges": 6, "agent_wakes": 4, "repeat_window_seconds": 600,
                "lead_tool_messages": 8, "team_tool_refusals": 20}
-# message_chars' ceiling, whatever messenger.json says: one message stays under one inbox read's
+# message_chars' ceiling, whatever config.json says: one message stays under one inbox read's
 # 16 KB (store.INBOX_BYTES), which the store also enforces in bytes.
 MAX_MESSAGE_CHARS = 16000
 TEAM_ALIASES = {"budget": "worker_budget"}  # the old name of a key, still accepted
@@ -60,7 +60,7 @@ class Contact:
     tier: str
     provider: str | None
     modes: tuple[str, ...]
-    # From the fleet settings (vapula.agents.contact); empty for a messenger.json contact.
+    # From the fleet settings (vapula.agents.contact); empty for a config.json contact.
     handle: str = ""
     avatar: str = ""
     engine: str = ""  # a short label, e.g. "OpenCode · local · qwen3-coder:30b"
@@ -80,7 +80,7 @@ class ApiClient:
     repos: tuple[str, ...]  # owner/name globs
     may_create_repo: bool = False
     callback_hosts: tuple[str, ...] = ()  # host or host:port; empty: no callbacks
-    # Signs callbacks, so it is kept as is (messenger.json is 0600); never in a repr.
+    # Signs callbacks, so it is kept as is (config.json is 0600); never in a repr.
     callback_secret: str = field(default="", repr=False)
     # Jobs not yet done (queued through awaiting-ci) the client may have at once;
     # bounds what a leaked or looping token can queue.
@@ -154,8 +154,8 @@ class Config:
 
 
 def default_path() -> Path:
-    return Path(os.environ.get("FLEET_MESSENGER_CONFIG")
-                or Path.home() / ".config/agent-fleet/messenger.json")
+    return Path(os.environ.get("VAPULA_CONFIG")
+                or Path.home() / ".config/vapula/config.json")
 
 
 def _contact(raw) -> Contact:
@@ -207,7 +207,7 @@ def _api_client(raw, contact_ids) -> ApiClient:
 
 
 def load(path: Path | None = None, *, agent_ids=None) -> Config:
-    """messenger.json. With *agent_ids* (the fleet settings' agents) its contacts and
+    """config.json. With *agent_ids* (the fleet settings' agents) its contacts and
     max_direct_workers are superseded and skipped; API client contacts must be agents."""
     path = path or default_path()
     try:

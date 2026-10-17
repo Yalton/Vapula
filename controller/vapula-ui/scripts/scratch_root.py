@@ -16,7 +16,7 @@ def default_root(port, checkout):
 
 
 def resolve(env, checkout):
-    """(root, port) from MESSENGER_UI_TEST_ROOT / MESSENGER_UI_TEST_PORT, else the defaults."""
-    port = env.get("MESSENGER_UI_TEST_PORT") or DEFAULT_PORT
-    root = env.get("MESSENGER_UI_TEST_ROOT")
+    """(root, port) from VAPULA_UI_TEST_ROOT / VAPULA_UI_TEST_PORT, else the defaults."""
+    port = env.get("VAPULA_UI_TEST_PORT") or DEFAULT_PORT
+    root = env.get("VAPULA_UI_TEST_ROOT")
     return (Path(root) if root else default_root(port, checkout)), port

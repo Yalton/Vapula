@@ -352,7 +352,7 @@ MESSENGER_JSON = {
 
 
 class FileCase(unittest.TestCase):
-    """A temp settings path, messenger.json, UI portraits and avatars directory, and no model env."""
+    """A temp settings path, config.json, UI portraits and avatars directory, and no model env."""
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -364,10 +364,10 @@ class FileCase(unittest.TestCase):
         for name in ("forge", "clio", "vector", "nova"):
             (self.ui / "avatars" / f"{name}.webp").write_bytes(f"portrait-{name}".encode())
         self.avatars = root / "avatars"
-        (root / "messenger.json").write_text(json.dumps(MESSENGER_JSON))
+        (root / "config.json").write_text(json.dumps(MESSENGER_JSON))
         env = patch.dict(os.environ, {"FLEET_SETTINGS": str(self.path),
-                                      "FLEET_MESSENGER_CONFIG": str(root / "messenger.json"),
-                                      "FLEET_MESSENGER_UI": str(self.ui),
+                                      "VAPULA_CONFIG": str(root / "config.json"),
+                                      "VAPULA_UI": str(self.ui),
                                       "FLEET_AVATARS_DIR": str(self.avatars)})
         env.start()
         self.addCleanup(env.stop)
@@ -402,7 +402,7 @@ class FileTests(FileCase):
         self.assertEqual((self.avatars / forge).stat().st_mode & 0o777, 0o644)
 
     def test_migration_reads_model_env_and_defaults_without_messenger_json(self):
-        os.environ["FLEET_MESSENGER_CONFIG"] = str(Path(self.dir.name) / "missing.json")
+        os.environ["VAPULA_CONFIG"] = str(Path(self.dir.name) / "missing.json")
         os.environ["FLEET_OPENCODE_MODEL"] = "qwen3-coder:30b"
         os.environ["FLEET_OPENCODE_BASE_URL"] = "http://llmhost:8080/v1/"
         settings = fleet_settings.validate(fleet_settings.migrate(copy_avatars=False))
@@ -414,7 +414,7 @@ class FileTests(FileCase):
 
     def test_migration_adds_a_ticket_agent_a_tier_would_otherwise_lose(self):
         only_direct = dict(MESSENGER_JSON, contacts=[MESSENGER_JSON["contacts"][1]])
-        (Path(self.dir.name) / "messenger.json").write_text(json.dumps(only_direct))
+        (Path(self.dir.name) / "config.json").write_text(json.dumps(only_direct))
         settings = fleet_settings.validate(fleet_settings.migrate(copy_avatars=False))
         self.assertEqual(settings.ticket_agent("local").id, "local")
         self.assertEqual(settings.ticket_agent("frontier").id, "frontier")

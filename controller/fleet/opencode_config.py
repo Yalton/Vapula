@@ -61,7 +61,7 @@ def search_mcp() -> dict:
 
 
 # Vapula's /team-mcp endpoint, which carries a team job's messages between
-# its workers. fleet-messenger.service sets the URL; unset, or for a worker
+# its workers. vapula.service sets the URL; unset, or for a worker
 # without a team token, there is no team entry at all.
 TEAM_MCP_ENV = "FLEET_TEAM_MCP_URL"
 TEAM_MCP_NAME = "team"  # OpenCode names its tools team_<tool>; Claude Code mcp__team__<tool>
