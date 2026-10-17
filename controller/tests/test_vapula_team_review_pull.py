@@ -1,6 +1,8 @@
 """A finished team job opens its integration -> default-branch pull request for the owner (vap-ziwm)."""
 
+import json
 import unittest
+from datetime import datetime
 from unittest.mock import MagicMock, patch
 
 from vapula import gitea
@@ -201,6 +203,131 @@ class ReviewPullTests(TeamCase):
         self.assertEqual(sum("Review and merge: o/r #7" in s for s in self.said()), 1)
 
 
+class MergeReviewTests(TeamCase):
+    """merge_review: Vapula merges the review pull request after the final review and green CI."""
+    finish_job = ReviewPullTests.finish_job
+
+    def setUp(self):
+        super().setUp()
+        self.head = None  # None: the integration commit the final review checked out
+        self.git.review_pull.side_effect = lambda repo, **kw: (
+            {"number": 41, "html_url": "https://g/o/r/pulls/41", "head": {"sha": self.head or self.reviewed()}}
+            if repo == "o/r" else None)
+        self.on_default = True  # False: the integration branch holds commits the default branch lacks
+        self.git.on_default.side_effect = lambda repo, sha: self.on_default
+
+    def reviewed(self):
+        return json.loads(self.thread()["reviewed_shas_json"]).get("o/r", "")
+
+    def review_merges(self):
+        return [c for c in self.git.merge.call_args_list if c.args[:2] == ("o/r", 41)]
+
+    def ids(self):
+        return [e["event"]["id"] for e in self.store.events(self.job)]
+
+    def later(self, seconds):
+        clock = self.eng.clock()
+        self.eng.clock = lambda: clock + seconds
+        self.eng.team.tick()
+
+    def test_merge_review_merges_after_final_review_and_green_ci(self):
+        self.store._touch(self.job, "merge_review = ?", (1,))
+        self.git.check_state.side_effect = lambda repo, sha: "green"
+        self.finish_job()
+        job = self.thread()
+        self.assertEqual((job["state"], job["review_pull"]), ("merged", "done"))
+        self.assertEqual(len(self.review_merges()), 1)
+        reviewed = self.reviewed()
+        self.assertTrue(reviewed)
+        self.assertEqual(json.loads(self.thread()["reviewed_shas_json"]).keys(), {"o/r", "o/kit"})
+        self.assertEqual(self.review_merges()[0].kwargs, {"head": reviewed})
+        self.git.check_state.assert_any_call("o/r", reviewed)
+        self.assertIn("review-pr-merged:o/r:41", self.ids())
+        self.later(4000)
+        self.later(8000)
+        self.assertEqual(len(self.review_merges()), 1)  # at most once
+
+    def test_merge_review_waits_for_ci(self):
+        self.store._touch(self.job, "merge_review = ?", (1,))
+        state = ["pending"]
+        self.git.check_state.side_effect = lambda repo, sha: state[0]
+        self.finish_job()
+        self.assertEqual(self.thread()["review_pull"], "pending")
+        self.assertEqual(self.review_merges(), [])
+        self.later(61)
+        self.assertEqual(self.thread()["review_pull"], "pending")
+        self.assertEqual(self.review_merges(), [])
+        state[0] = "red"
+        self.later(200)
+        self.assertEqual(self.review_merges(), [])
+        self.assertIn("review-pr-not-merged:o/r:41", self.ids())
+        self.assertEqual(self.thread()["review_pull"], "done")
+        state[0] = "green"  # a re-run that passes later is still left for a person
+        self.store.set_review_pull(self.job, "pending")
+        self.later(4000)
+        self.assertEqual(self.review_merges(), [])
+
+    def test_merge_review_leaves_a_moved_integration_branch_for_a_person(self):
+        self.store._touch(self.job, "merge_review = ?", (1,))
+        self.git.check_state.side_effect = lambda repo, sha: "green"
+        self.head = "another-jobs-commit"  # the shared integration branch moved after the final review
+        self.finish_job()
+        self.assertEqual(self.review_merges(), [])
+        self.assertIn("review-pr-not-merged:o/r:41", self.ids())
+        said = [e["event"]["text"] for e in self.store.events(self.job)
+                if e["event"]["id"] == "review-pr-not-merged:o/r:41"]
+        self.assertIn("the integration branch moved after the final review", said[0])
+        self.assertEqual(self.thread()["review_pull"], "done")
+
+    def test_merge_review_leaves_earlier_unreviewed_integration_work_for_a_person(self):
+        self.store._touch(self.job, "merge_review = ?", (1,))
+        self.git.check_state.side_effect = lambda repo, sha: "green"
+        self.on_default = False  # a direct job merged into integration before this job's base
+        self.finish_job()
+        base = json.loads(self.thread()["bases_json"])["o/r"]
+        self.assertTrue(base)
+        self.git.on_default.assert_any_call("o/r", base)
+        self.assertEqual(self.review_merges(), [])
+        said = [e["event"]["text"] for e in self.store.events(self.job)
+                if e["event"]["id"] == "review-pr-not-merged:o/r:41"]
+        self.assertTrue(said and "the integration branch holds work this job's review did not cover" in said[0],
+                        said)
+        self.assertEqual(self.thread()["review_pull"], "done")
+
+    def test_merge_review_stops_waiting_when_ci_does_not_report_in_a_day(self):
+        self.store._touch(self.job, "merge_review = ?", (1,))
+        self.git.check_state.side_effect = lambda repo, sha: "pending"
+        self.finish_job()
+        merged_at = datetime.fromisoformat(self.thread()["merged_at"]).timestamp()
+        self.eng.clock = lambda: merged_at + 23 * 3600
+        self.eng.team.tick()
+        self.assertEqual(self.thread()["review_pull"], "pending")
+        self.eng.clock = lambda: merged_at + 24 * 3600 + 1
+        self.eng.team.tick()
+        self.assertEqual(self.review_merges(), [])
+        said = [e["event"]["text"] for e in self.store.events(self.job)
+                if e["event"]["id"] == "review-pr-not-merged:o/r:41"]
+        self.assertTrue(said and "CI did not report" in said[0], said)
+        self.assertEqual(self.thread()["review_pull"], "done")
+
+    def test_merge_review_leaves_a_repository_without_ci_for_a_person(self):
+        self.store._touch(self.job, "merge_review = ?", (1,))
+        self.git.check_state.side_effect = lambda repo, sha: "none"
+        self.git.has_workflows.return_value = False
+        self.finish_job()
+        self.assertEqual(self.review_merges(), [])
+        self.assertIn("review-pr-not-merged:o/r:41", self.ids())
+        self.assertEqual(self.thread()["review_pull"], "done")
+
+    def test_without_merge_review_never_merges(self):
+        self.git.check_state.side_effect = lambda repo, sha: "green"
+        self.finish_job()
+        self.assertEqual(self.thread()["review_pull"], "done")
+        self.assertEqual(self.review_merges(), [])
+        self.assertEqual(self.git.merge.call_count, self.piece_merge_calls)
+        self.assertNotIn("review-pr-merged:o/r:41", self.ids())
+
+
 class ClientReviewPullTests(unittest.TestCase):
     def client(self, routes):
         c = gitea.Client("https://g", "T")
@@ -263,6 +390,15 @@ class ClientReviewPullTests(unittest.TestCase):
             ("GET", "/repos/o/r/compare/main...integration"): lambda _: {"total_commits": 0},
         })
         self.assertIsNone(c.review_pull("o/r", head="integration", title=str, body="b"))
+
+    def test_on_default_is_true_only_when_the_default_branch_holds_the_commit(self):
+        for ahead, expected in ((0, True), (3, False)):
+            c = self.client({
+                ("GET", "/repos/o/r"): lambda _: {"default_branch": "main"},
+                ("GET", "/repos/o/r/compare/main...abc123"): lambda _, n=ahead: {"total_commits": n},
+            })
+            self.assertIs(c.on_default("o/r", "abc123"), expected)
+        self.assertIs(self.client({}).on_default("o/r", ""), False)
 
     def test_compare_404_does_not_create_a_pull_request(self):
         c = self.client({

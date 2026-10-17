@@ -157,10 +157,10 @@ CREATE TABLE IF NOT EXISTS deleted_tickets (
   PRIMARY KEY (thread_id, started_at));
 """
 ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation", "starting_sha", "stage",
-                  "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent"}
+                  "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent", "repo_shas_json"}
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq",
                  "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent", "bd_closed",
-                 "stop_message_id", "completion_summary", "review_pull"}
+                 "stop_message_id", "completion_summary", "review_pull", "reviewed_shas_json", "merged_at"}
 BEAD_FIELDS = {"bd_id", "state", "commit_sha", "note"}
 PIECE_FIELDS = {"builder", "state", "branch", "starting_sha", "commit_sha", "pr_number", "pr_url",
                 "review_rounds", "rebases", "failures", "note", "checkout", "bd_id", "bd_closed", "last_failure"}
@@ -184,13 +184,21 @@ MIGRATIONS = {
                 "context_json": "TEXT NOT NULL DEFAULT '[]'", "completion_summary": "TEXT NOT NULL DEFAULT ''",
                 # A finished team job's integration -> default-branch review pull requests (vap-ziwm):
                 # '' never asked (jobs from before), 'pending' until opened or found unneeded, then 'done'.
-                "review_pull": "TEXT NOT NULL DEFAULT ''"},
+                "review_pull": "TEXT NOT NULL DEFAULT ''",
+                # 1: the client asked Vapula to merge the review pull request after the final review
+                # approves and CI passes (job API merge_review, needs may_merge_review).
+                "merge_review": "INTEGER NOT NULL DEFAULT 0",
+                # The integration commit, per repository, the latest final review checked out; merge_review
+                # merges only that commit. merged_at: when the job reached merged (merge_review's CI wait).
+                "reviewed_shas_json": "TEXT NOT NULL DEFAULT '{}'", "merged_at": "TEXT NOT NULL DEFAULT ''"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'",
                  # The model the attempt launched with; steering and resumes keep it.
                  "model": "TEXT NOT NULL DEFAULT ''",
                  # Actual team worker contact, including a substitute reviewer.
                  "agent": "TEXT NOT NULL DEFAULT ''",
+                 # A final review: {repo: integration commit it checked out}, for merge_review.
+                 "repo_shas_json": "TEXT NOT NULL DEFAULT '{}'",
                  # Team jobs: the piece and role (lead, builder, reviewer) the attempt works for.
                  "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''",
                  # The newest event seq when the attempt was created: its own events come after it.
@@ -854,6 +862,10 @@ class Store:
     def set_review_pull(self, thread_id, value):
         self._touch(thread_id, "review_pull = ?", (value,))
 
+    def set_reviewed_shas(self, thread_id, shas_json):
+        """The integration commits, by repository, the job's latest final review checked out."""
+        self._touch(thread_id, "reviewed_shas_json = ?", (shas_json or "{}",))
+
     def _bump_thread(self, db, thread_id):
         """Raises KeyError for a missing thread, rolling back the caller's writes with it."""
         if db.execute("UPDATE threads SET version = ?, updated_at = ? WHERE id = ?",
@@ -874,7 +886,7 @@ class Store:
 
     def create_team_job(self, repo, instruction, team, repos, *, api_client="", client_ref="", callback_url="",
                         max_open=None, epic_mode=False, standing_team_id="", spec_uploads_json="",
-                        spec_upload_note=""):
+                        spec_upload_note="", merge_review=False):
         """(id, True) for a new team job. For an API client: (existing id, False) when
         it already has a job under *client_ref*; JobLimit when it has *max_open* jobs
         that are not done."""
@@ -900,10 +912,10 @@ class Store:
                            (team_key, json.dumps(team), json.dumps(context), stamp))
             db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, team_json, "
                        "repos_json, api_client, client_ref, callback_url, epic_mode, standing_team_id, "
-                       "context_json, created_at, updated_at, version) "
-                       "VALUES (?, 'team', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       "merge_review, context_json, created_at, updated_at, version) "
+                       "VALUES (?, 'team', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (tid, team["lead"], repo, instruction, json.dumps(team), json.dumps(repos),
-                        api_client, client_ref, callback_url, int(epic_mode), standing_team_id,
+                        api_client, client_ref, callback_url, int(epic_mode), standing_team_id, int(merge_review),
                         json.dumps(context), stamp, stamp, version))
             if spec_uploads_json:
                 db.execute("INSERT INTO team_specs (thread_id, docs_json, note) VALUES (?, ?, ?)",

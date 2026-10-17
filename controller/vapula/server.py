@@ -1055,6 +1055,11 @@ class App:
         contact_id, ref = payload.get("contact"), payload.get("client_ref", "")
         callback = payload.get("callback_url", "")
         team_job = payload.get("kind") == "team"  # a team job names repos and a team, not a contact
+        merge_review = payload.get("merge_review", False)
+        if not isinstance(merge_review, bool):
+            return self._json(400, {"error": "merge_review must be true or false"})
+        if merge_review and not (team_job and client.may_merge_review):
+            return self._json(403, {"error": "merge_review needs a team job and may_merge_review"})
         if not team_job and not isinstance(contact_id, str):
             return self._json(400, {"error": "contact must be a string"})
         if not isinstance(ref, str) or len(ref) > jobs.CLIENT_REF_LIMIT or not ref.isprintable():
@@ -1071,7 +1076,7 @@ class App:
         if callback and not client.callback_secret:
             return self._json(400, {"error": "this client has no callback secret; mint one with vapula.apitoken"})
         if team_job:
-            return self._job_create_team(client, payload, ref, callback)
+            return self._job_create_team(client, payload, ref, callback, merge_review)
         new_repo, repo = payload.get("new_repo", False), payload.get("repo")
         if not isinstance(new_repo, bool):
             return self._json(400, {"error": "new_repo must be true or false"})
@@ -1093,14 +1098,15 @@ class App:
             self.wake.set()
         return self._json(201 if created else 200, self._job(self.store.thread(tid)))
 
-    def _job_create_team(self, client, payload, ref, callback):
+    def _job_create_team(self, client, payload, ref, callback, merge_review=False):
         instruction, repos, chosen = self._team_input(payload, scope=client)
         epic_mode, standing_team_id = self._orchestration_input(payload)
         try:
             tid, created = self.store.create_team_job(repos[0], instruction, chosen, repos, api_client=client.name,
                                                       client_ref=ref, callback_url=callback,
                                                       max_open=client.max_open_jobs, epic_mode=epic_mode,
-                                                      standing_team_id=standing_team_id)
+                                                      standing_team_id=standing_team_id,
+                                                      merge_review=merge_review)
         except JobLimit as exc:
             return self._job_limit(exc)
         if created:

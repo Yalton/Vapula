@@ -167,6 +167,18 @@ class Client:
         return self.request(f"/repos/{repo}/pulls", "POST",
                             {"title": title, "body": body, "head": head, "base": default})
 
+    def on_default(self, repo, sha):
+        """True when *sha* is the default branch's head or one of its ancestors.
+
+        Gitea's three-dot compare lists the commits of *sha* that the default branch lacks; none
+        means the default branch already holds it. An empty *sha* is never on it.
+        """
+        if not sha:
+            return False
+        default = self.request(f"/repos/{repo}")["default_branch"]
+        comparison = self.request(f"/repos/{repo}/compare/{default}...{sha}") or {}
+        return not comparison.get("total_commits")
+
     def open_pull(self, repo, *, head, base, title, body):
         for pull in self.request(f"/repos/{repo}/pulls?state=open&limit=50") or []:
             if ((pull.get("head") or {}).get("ref") == head
