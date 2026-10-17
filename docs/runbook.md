@@ -47,10 +47,10 @@ units to it through `~/.config/agent-fleet/worker-image.env`.
 
 | Installed path on devhost | Repo copy |
 |---|---|
-| `~/.config/headroom/proxy.env` | `Headroom/devhost/proxy.env` |
-| `~/.config/systemd/user/headroom-proxy.service` | `Headroom/devhost/headroom-proxy.service` |
-| `~/.config/systemd/user/headroom-proxy.service.d/passthrough.conf` | `Headroom/devhost/headroom-proxy-passthrough.conf` |
-| `~/.config/systemd/user/headroom-loopback.{socket,service}` | `Headroom/devhost/` |
+| `~/.config/headroom/proxy.env` | `docs/headroom-devhost/proxy.env` |
+| `~/.config/systemd/user/headroom-proxy.service` | `docs/headroom-devhost/headroom-proxy.service` |
+| `~/.config/systemd/user/headroom-proxy.service.d/passthrough.conf` | `docs/headroom-devhost/headroom-proxy-passthrough.conf` |
+| `~/.config/systemd/user/headroom-loopback.{socket,service}` | `docs/headroom-devhost/` |
 | `~/agent-fleet/search/` | `controller/search/` (`compose.yml`, `settings.yml`) |
 | `~/agent-fleet/controller/` | `controller/` (scanner, `fleet/`, `broker/`, `messenger/`) |
 | `~/.config/systemd/user/{agent-fleet-scan,agent-fleet-watchdog,fleet-broker,fleet-messenger}.*` | `controller/*.service`, `*.timer` |
@@ -641,7 +641,7 @@ key, not available inside worker containers.
 `agent-fleet-scan.py` finds unclaimed issues across every repository the bot
 collaborates on, claims them, and starts one worker per issue through
 `fleet/launch.py`. The architecture and its reasoning are in
-[agent-fleet-design.md](agent-fleet-design.md).
+[design.md](design.md).
 
 It runs from the user timer `agent-fleet-scan.timer` (every 15 minutes) as
 `~/agent-fleet/controller/agent-fleet-scan.py --max-spawn 1 --token-stdin`.
@@ -766,7 +766,7 @@ sweep; if one turns up, close its bead by hand or remove its `agent` label.
 The shared beads server intake is not covered: a repository enrolled for bead
 intake runs whatever ready beads its database holds, so write access to that
 database is the trust boundary there. Design and limits:
-[agent-fleet-design.md](agent-fleet-design.md#who-may-start-work-trusted-labelers).
+[design.md](design.md#who-may-start-work-trusted-labelers).
 
 The claim is the Gitea assignment. A second scan while agents are running skips
 everything already assigned, which was verified by running the scan twice back to

@@ -57,7 +57,7 @@ else
 fi
 
 here="$(real_dir "${BASH_SOURCE[0]}")"
-server_stub="${BEADS_SERVER_STUB:-$here/../../controller/fleet/server_stub.py}"
+server_stub="${BEADS_SERVER_STUB:-$here/../controller/fleet/server_stub.py}"
 if [ ! -f "$server_stub" ]; then
   echo "server_stub.py: missing at $server_stub (this checkout predates it; git pull)"
 elif ! command -v python3 >/dev/null 2>&1; then

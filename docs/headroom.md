@@ -124,8 +124,8 @@ user unit rather than a session-scoped `wrap`, and an OpenAI-compatible upstream
 rather than Anthropic.
 
 Full detail, routine commands and gotchas are in
-[devhost-agents-runbook.md](../devhost-agents-runbook.md). The files installed
-there have repo copies in [devhost/](devhost/).
+[runbook.md](runbook.md). The files installed
+there have repo copies in [devhost/](headroom-devhost/).
 
 **Compression is now disabled there**, and the reason is worth reading before
 enabling `token` mode in front of any coding agent.
