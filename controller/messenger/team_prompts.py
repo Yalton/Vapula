@@ -106,7 +106,7 @@ Your piece: {title}
 
 Done when: {acceptance}
 {merged}{notes}{failure}{team}
-Work in this checkout. Add or update tests for your change and run them with: {verify_command}
+Work in this checkout. Add or update tests for your change and run them with: {verify_command}{ci}
 Do not commit or push. Do not ask questions; decide, and write any assumption to .fleet-assumptions.md.
 If the piece is already done in this checkout, write {{"done_already": true, "why": "..."}} to .fleet-bead.json.
 """
@@ -264,15 +264,36 @@ def _first_line(text, limit=200):
     return (text.strip().splitlines() or [""])[0][:limit]
 
 
-def lead_prompt(*, main_repo, other_repos, epic_mode=False):
+LEAD_CI = """
+{main_repo}'s CI runs these from the repository root on every pull request, and a piece merges only when
+they pass:
+{commands}Write each piece's acceptance so it holds under these commands, not only under a narrower command
+for the piece's own directory: for example, a new test file must not clash with an existing one of the
+same name when CI collects every test from the root.
+"""
+
+
+def lead_prompt(*, main_repo, other_repos, epic_mode=False, ci_commands=()):
+    """*ci_commands* are what the main repository's CI runs (project.ci_commands of the lead's checkout)."""
     others = "".join(f"\n{repo} is checked out read-only under .fleet-repos/{repo.replace('/', '__')}/."
                      for repo in other_repos)
-    return LEAD_PROMPT.format(main_repo=main_repo, others=others) + (EPIC_RULES if epic_mode else "")
+    ci = LEAD_CI.format(main_repo=main_repo, commands="".join(f"  {c}\n" for c in ci_commands)) if ci_commands else ""
+    return LEAD_PROMPT.format(main_repo=main_repo, others=others) + ci + (EPIC_RULES if epic_mode else "")
+
+
+def ci_section(commands, verify_command=""):
+    """What the repository's CI runs (project.ci_commands), beyond *verify_command*, for a prompt."""
+    shown = [c for c in commands if c != verify_command]
+    if not shown:
+        return ""
+    return ("\nThe repository's CI runs these from the repository root on every pull request; run them too and"
+            " make sure they pass, including tests outside your piece:\n" + "".join(f"  {c}\n" for c in shown))
 
 
 def builder_prompt(*, request, piece, merged, verify_command, notes, previous_failure, inbox=None,
-                   team_tools=False):
-    """*inbox* is Store.inbox's result for this attempt; *team_tools* says its team MCP entry is configured."""
+                   team_tools=False, ci_commands=()):
+    """*inbox* is Store.inbox's result for this attempt; *team_tools* says its team MCP entry is configured;
+    *ci_commands* are what the repository's CI runs (project.ci_commands of the checkout)."""
     done = "".join(f"- {m['title']} ({m.get('pr_url') or 'merged'})\n" for m in merged)
     return BUILDER_PROMPT.format(
         repo=piece["repo"], request_line=_first_line(request), title=piece["title"],
@@ -281,7 +302,8 @@ def builder_prompt(*, request, piece, merged, verify_command, notes, previous_fa
         notes=("\nThe reviewer asked for these changes:\n" + "".join(f"- {n}\n" for n in notes)
                + DISPUTE) if notes else "",
         failure=PREVIOUS_FAILURE.format(reason=previous_failure[:500]) if previous_failure else "",
-        team=team_section(inbox, team_tools, builder=True), verify_command=verify_command)
+        team=team_section(inbox, team_tools, builder=True), verify_command=verify_command,
+        ci=ci_section(ci_commands, verify_command).rstrip("\n"))
 
 
 # Appended to a builder's prompt when its checkout holds the files an earlier attempt left.

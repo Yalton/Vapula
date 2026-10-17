@@ -123,6 +123,20 @@ class BuildTests(Planned):
         self.assertIn("build p1", prompt)
         self.assertIn("p1 works", prompt)
 
+    def test_the_builder_and_lead_prompts_name_the_checkouts_ci_commands(self):
+        def prepare(workdir, *args, **kwargs):
+            _prepared(workdir)
+            ci = Path(workdir) / ".gitea/workflows/ci.yml"
+            ci.parent.mkdir(parents=True, exist_ok=True)
+            ci.write_text("steps:\n  - run: python -m pytest -q\n")
+            return Path(workdir), f"sha-{Path(workdir).name}"
+
+        with patch("fleet.recovery.prepare", side_effect=prepare):
+            self.tick()
+            self.assertIn("  python -m pytest -q", self.launch.call_args.args[1])  # the lead's
+            self.lead_says({"add_pieces": [piece("p1")]})
+        self.assertIn("The repository's CI runs these", self.launch.call_args.args[1])  # the builder's
+
     def test_declared_sibling_repo_is_prepared_for_builder_and_verifier(self):
         self.git.settings.side_effect = lambda repo: dict(SETTINGS, verify_repos=["o/kit"] if repo == "o/r" else [])
         self.plan(piece("p1"))

@@ -923,9 +923,10 @@ class TeamRunner:
         extra = [(r, repo_settings[r]["integration_branch"]) for r in repos[1:]]
         extra += [(r, "origin/HEAD") for r in readable]
         clone = self.e.git.clone_url(main)
-        prompt = lambda: team_prompts.lead_prompt(  # noqa: E731 - built after unclonable readable repos drop
+        # Built once the checkout (workdir, set below) exists and unclonable readable repos drop.
+        prompt = lambda: team_prompts.lead_prompt(  # noqa: E731
             main_repo=main, other_repos=repos[1:] + [r for r in readable if r not in self.dropped],
-            epic_mode=bool(job["epic_mode"]))
+            epic_mode=bool(job["epic_mode"]), ci_commands=project.ci_commands(workdir))
         messages = [m["text"] for m in self.store.messages(job["id"])]
         builders = team_rules.builder_order(team, settings_doc)
         resuming = self._quota_prior(job, "lead") is not None
@@ -1275,13 +1276,15 @@ class TeamRunner:
         n = len(earlier) + 1
         carry = earlier[-1] if earlier and earlier[-1]["status"] in CARRY_STATUSES and earlier[-1]["starting_sha"] \
             and Path(earlier[-1]["workspace"]).is_dir() else None
+        workdir = self.e.workspace_root / f"{job['id']}-{p['id']}-build{n}"
         attempt_id, problem = self._start(
             job, role="builder", piece_id=p["id"], agent=p["builder"], provider=provider,
-            workdir=self.e.workspace_root / f"{job['id']}-{p['id']}-build{n}", clone=clone, source=source,
+            workdir=workdir, clone=clone, source=source,
             branch=branch, settings=settings, extra_repos=self._spec_read_repos(job, p, verify_repos),
             prompt=lambda: team_prompts.builder_prompt(
                 request=job["instruction"], piece=p, merged=merged, verify_command=settings["verify_command"],
-                notes=notes, previous_failure=failure, inbox=self.inbox, team_tools=self.team_tools)
+                notes=notes, previous_failure=failure, inbox=self.inbox, team_tools=self.team_tools,
+                ci_commands=project.ci_commands(workdir))
                    + ("\n\nRequired verification repositories are available under .fleet-repos/: "
                       + ", ".join(repo_dir(repo) for repo, _ in verify_repos) if verify_repos else "")
                   + self._spec_hint(job, p["repo"])

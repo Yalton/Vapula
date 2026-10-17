@@ -257,3 +257,53 @@ def config(repo, fetch):
     merged["verify_timeout_seconds"] = _verify_timeout(repo, merged["verify_timeout_seconds"])
     merged["beads"] = _beads_enrollment(repo, merged["beads"])
     return merged
+
+
+WORKFLOW_DIRS = (".gitea/workflows", ".github/workflows")
+# A CI step that only installs tools says nothing about whether a change passes.
+_INSTALL = re.compile(r"^\s*(?:sudo\s+)?(?:python3?\s+-m\s+)?(?:pip3?|npm|yarn|pnpm|apt-get|apt|brew|gem|uv\s+pip)"
+                      r"\s+(?:install|ci|add|update)\b")
+_RUN = re.compile(r"^(\s*)(?:-\s+)?run:\s*(.*)$")
+MAX_CI_COMMANDS = 10
+
+
+def ci_commands(root):
+    """The shell commands a checkout's CI workflows run, install steps left out, in file order.
+
+    A plain line scan of `run:` steps (inline, or a `|`/`>` block), not a YAML parser: the
+    commands are shown to agents as what CI will run, never executed by the controller. A
+    workflow that cannot be read is skipped.
+    """
+    from pathlib import Path
+    commands = []
+    for directory in WORKFLOW_DIRS:
+        folder = Path(root) / directory
+        if not folder.is_dir() or folder.is_symlink():
+            continue
+        for path in sorted(folder.iterdir()):
+            if path.suffix not in (".yml", ".yaml") or path.is_symlink() or not path.is_file():
+                continue
+            try:
+                lines = path.read_text(errors="replace").splitlines()
+            except OSError:
+                continue
+            i = 0
+            while i < len(lines):
+                found = _RUN.match(lines[i])
+                i += 1
+                if not found:
+                    continue
+                indent, value = len(found.group(1)), found.group(2).strip()
+                if value[:1] in ("|", ">"):
+                    while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > indent):
+                        commands.append(lines[i].strip())
+                        i += 1
+                else:
+                    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                        value = value[1:-1]
+                    commands.append(value)
+    kept = []
+    for command in commands:
+        if command and not command.startswith("#") and not _INSTALL.match(command) and command not in kept:
+            kept.append(command[:200])
+    return kept[:MAX_CI_COMMANDS]
