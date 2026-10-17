@@ -1,4 +1,4 @@
-"""Size tool-call events before they enter the Messenger delivery path.
+"""Size tool-call events before they enter Vapula delivery path.
 
 Adapted from background-agents at commit 1fdbd907c03fa6e9531f1896b8eb242ddef5fe25.
 See OPEN_INSPECT_LICENSE.txt for the upstream MIT notice.

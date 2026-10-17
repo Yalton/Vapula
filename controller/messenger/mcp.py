@@ -1,11 +1,11 @@
-"""The job API as an MCP server: POST /mcp on Messenger's own port, for agents on other machines.
+"""The job API as an MCP server: POST /mcp on Vapula's own port, for agents on other machines.
 
 Streamable HTTP transport, stateless and JSON only: every POST carries one
 JSON-RPC message and gets one application/json reply (202 and no body for a
 notification), so there is no Mcp-Session-Id and no SSE stream; GET and DELETE
 get 405, which the spec allows. Written by hand rather than with the `mcp` SDK:
 the SDK is ASGI (Starlette, uvicorn, pydantic) and would need its own server
-beside Messenger's http.server, while the five methods used here are a few
+beside Vapula's http.server, while the five methods used here are a few
 dozen lines.
 
 Auth is the job API's: a client's bearer token, the same scopes, and every
@@ -596,7 +596,7 @@ class TeamServer(Transport):
                 raise ToolError(f"this job already has {INBOX_WAITS_PER_JOB} read_inbox waits running; "
                                 f"call read_inbox without wait_seconds, or wait later")
             if self.waits[keys[2]] >= INBOX_WAITS:
-                raise ToolError(f"Messenger already has {INBOX_WAITS} read_inbox waits running; "
+                raise ToolError(f"Vapula already has {INBOX_WAITS} read_inbox waits running; "
                                 f"call read_inbox without wait_seconds, or wait later")
             for key in keys:
                 self.waits[key] += 1

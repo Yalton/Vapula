@@ -1,4 +1,4 @@
-"""Team jobs over the Messenger HTTP API, tested through App.handle without sockets."""
+"""Team jobs over Vapula HTTP API, tested through App.handle without sockets."""
 
 from __future__ import annotations
 

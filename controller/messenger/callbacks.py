@@ -10,7 +10,7 @@ the engine. Each POST is signed like Ancilla-Suite's Paimon webhooks:
 Delivery is at least once (a crash mid-POST repeats it); X-Vapula-Event-Id
 names the state change, so a receiver drops repeats by it. A failed POST is
 retried after 30 s, 2 min, 10 min, then hourly, and given up a day after the
-change, with a Messenger alert.
+change, with a Vapula alert.
 """
 
 from __future__ import annotations
@@ -111,7 +111,7 @@ class Deliverer:
         timestamp = str(int(self.clock()))
         headers = {
             "Content-Type": "application/json",
-            "User-Agent": "Vapula-Messenger",
+            "User-Agent": "Vapula",
             "X-Vapula-Event": row["event"],
             "X-Vapula-Event-Id": row["event_id"],
             "X-Vapula-Timestamp": timestamp,

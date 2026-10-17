@@ -1,6 +1,6 @@
-"""Small shared projection of maintenance activity for Fleet Messenger.
+"""Small shared projection of maintenance activity for Vapula.
 
-The scanner remains the writer of scan results. Messenger records an owner's
+The scanner remains the writer of scan results. Vapula records an owner's
 enrollment or unenrollment request; the protected default branch remains the
 authority for whether maintenance is enabled.
 """

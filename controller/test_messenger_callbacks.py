@@ -187,7 +187,7 @@ class DelivererTests(unittest.TestCase):
                                      "acceptance": "", "builder": "local", "depends_on": []}])
         self.store.update_piece(tid, "p1", branch="team/p1")
         self.store.set_state(tid, "failed", "boom")
-        with closing(self.store._connect()) as db, db:  # as an older Messenger queued it
+        with closing(self.store._connect()) as db, db:  # as an older Vapula queued it
             snapshot = json.loads(db.execute("SELECT snapshot FROM callbacks WHERE thread_id = ?", (tid,))
                                   .fetchone()[0])
             snapshot.pop("pieces")

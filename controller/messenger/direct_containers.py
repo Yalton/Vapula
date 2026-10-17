@@ -1,18 +1,18 @@
-"""Say what Messenger's store knows about each running fleet-direct container.
+"""Say what Vapula's store knows about each running fleet-direct container.
 
-deploy.sh defers a Messenger restart while any fleet-direct-* container runs.
-Messenger reaps only containers its store recorded and finished (Docker is
+deploy.sh defers a Vapula restart while any fleet-direct-* container runs.
+Vapula reaps only containers its store recorded and finished (Docker is
 shared), so a container started before names were recorded, or by a
-Messenger that crashed before recording it, blocks restarts forever. This
+Vapula that crashed before recording it, blocks restarts forever. This
 report tells the operator which containers are which, so an unrecorded one
 can be removed by hand instead of waited on. It never stops anything.
 
 Usage on devhost: PYTHONPATH=~/agent-fleet/controller python3 -m messenger.direct_containers NAME...
 Prints one "NAME<TAB>STATE" line per name, STATE being:
   live        an unfinished attempt owns it: a real direct task, wait for it
-  finished    its attempt is over: the running Messenger reaps it within a minute
+  finished    its attempt is over: the running Vapula reaps it within a minute
   unrecorded  the store never named it: not reaped; remove it by hand if no
-              Messenger thread or debugging session still needs it
+              Vapula thread or debugging session still needs it
 """
 
 from __future__ import annotations

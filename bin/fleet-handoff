@@ -9,7 +9,7 @@
 Run in the clone's root, on its default branch, with nothing uncommitted or
 unpushed. In order, it:
 
-1. checks the agent, or every team member, against Messenger's agent list
+1. checks the agent, or every team member, against Vapula's agent list
    (the job API token in $VAPULA_TOKEN or ~/.config/vapula/token; the
    address in $VAPULA_URL, default devhost);
 2. enrolls the clone on the beads server with beads-enroll and offers the
@@ -40,7 +40,7 @@ import urllib.request
 from pathlib import Path
 
 BIN = Path(os.path.realpath(__file__)).parent
-DEFAULT_URL = "http://192.168.1.154:8800"  # devhost's Messenger
+DEFAULT_URL = "http://192.168.1.154:8800"  # devhost's Vapula
 TOKEN_FILE = Path("~/.config/vapula/token")
 CONFIG = ".fleet.json"
 PREFIX = re.compile(r"^[a-z][a-z0-9_-]*$")
@@ -100,7 +100,7 @@ def check_clone():
     return branch
 
 
-# --- 2. Messenger's agents ------------------------------------------------------
+# --- 2. Vapula's agents ------------------------------------------------------
 
 def messenger_agents():
     token = os.environ.get("VAPULA_TOKEN", "").strip()
@@ -119,9 +119,9 @@ def messenger_agents():
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.loads(response.read())["agents"]
     except urllib.error.HTTPError as exc:
-        raise HandoffError(f"Messenger refused the agent list ({exc.code})") from None
+        raise HandoffError(f"Vapula refused the agent list ({exc.code})") from None
     except (OSError, ValueError, KeyError) as exc:
-        raise HandoffError(f"cannot read Messenger's agents at {url} ({exc})") from None
+        raise HandoffError(f"cannot read Vapula's agents at {url} ({exc})") from None
 
 
 def agent_table(agents):

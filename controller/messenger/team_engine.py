@@ -87,7 +87,7 @@ def agent_label(settings_doc, agent_id):
 def piece_pr_body(job, p, assumptions):
     body = (f"{base.neutralize(p['title'])}\n\n{base.neutralize(p['description'])}\n\n"
             f"**Done when:** {base.neutralize(p['acceptance'])}\n\n"
-            f"Part of Fleet Messenger team job {job['id']}, piece {p['id']}.")
+            f"Part of Vapula team job {job['id']}, piece {p['id']}.")
     if assumptions:
         body += f"\n\n**Assumptions**\n\n{base.neutralize(assumptions)}"
     return body
@@ -190,7 +190,7 @@ class TeamRunner:
     def _review_pull_body(self, job, repo):
         """The job in one page: its request, epics and pieces with their pull requests, and the summary."""
         rows = [p for p in self.store.pieces(job["id"]) if p["repo"] == repo]
-        lines = [f"Fleet Messenger team job {job['id']} finished. Review the integration branch and merge "
+        lines = [f"Vapula team job {job['id']} finished. Review the integration branch and merge "
                  f"it when satisfied; the fleet never merges this pull request.", "",
                  "**Request:**", review_body_quote((job['instruction'] or '').strip()[:1000])]
 
@@ -1390,7 +1390,7 @@ class TeamRunner:
 
     def _stuck(self, job, p, reason):
         self._forget_conflict(job, p)
-        self._close_open_pull(job, p, f"Fleet Messenger piece {p['id']} of job {job['id']} is stuck: {reason}")
+        self._close_open_pull(job, p, f"Vapula piece {p['id']} of job {job['id']} is stuck: {reason}")
         self.store.update_piece(job["id"], p["id"], state="stuck", note=reason[:1000])
         self._wake(job, f"piece-stuck:{p['id']}")
 
@@ -1620,7 +1620,7 @@ class TeamRunner:
             if p["rebases"] >= 1:
                 return self._stuck(job, p, f"pull request #{number} conflicted again after a rebuild")
             return self._rebuild(job, p, team, f"Conflicts with {repo}'s integration branch; "
-                                               f"Fleet Messenger rebuilds piece {p['id']} of job {job['id']}.",
+                                               f"Vapula rebuilds piece {p['id']} of job {job['id']}.",
                                  "rebuilding on the new integration after a merge conflict")
         self.e._unmergeable.pop(key["id"], None)
         held_head, refused = self._merge_refusals.get((job["id"], p["id"]), ("", 0))
@@ -1686,7 +1686,7 @@ class TeamRunner:
         """A no-CI piece whose branch changed outside the fleet waits for the owner; a retry rebuilds it."""
         if self._parked or self.store.thread(job["id"])["state"] == "needs-you":
             return
-        self._rebuild(job, p, team, f"The branch of piece {p['id']} changed outside Fleet Messenger, so the "
+        self._rebuild(job, p, team, f"The branch of piece {p['id']} changed outside Vapula, so the "
                                     f"fleet never verified its head; the owner retried and the piece is rebuilt.",
                       "rebuilding: the branch changed outside the fleet",
                       last_failure=f"pull request #{number}'s branch changed outside the fleet (head {head[:12]}); "
@@ -1794,7 +1794,7 @@ class TeamRunner:
         for p in self.store.pieces(job["id"]):
             self._forget_conflict(job, p)
             if p["state"] != "merged":
-                self._close_open_pull(job, p, f"Fleet Messenger job {job['id']} finished without this piece.")
+                self._close_open_pull(job, p, f"Vapula job {job['id']} finished without this piece.")
             if p["state"] in pieces.ACTIVE:
                 self.store.update_piece(job["id"], p["id"], state="cancelled", note=why[:1000])
         if failures:
@@ -1802,7 +1802,7 @@ class TeamRunner:
 
     def stop_pulls(self, job):
         """Retain merged pieces and close every unfinished piece's merge path."""
-        why = f"Fleet Messenger job {job['id']} was stopped by its owner."
+        why = f"Vapula job {job['id']} was stopped by its owner."
         failures = []
         for p in self.store.pieces(job["id"]):
             if p["state"] == "merged":

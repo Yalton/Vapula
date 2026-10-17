@@ -57,7 +57,7 @@ def unconfirmed_path() -> Path:
 def _unconfirmed_names():
     """{name: first noted epoch}, rewritten atomically if the caller changes it.
 
-    The scanner and Messenger share the file, so a sibling lock serializes them.
+    The scanner and Vapula share the file, so a sibling lock serializes them.
     """
     path = unconfirmed_path()
     path.parent.mkdir(parents=True, exist_ok=True)

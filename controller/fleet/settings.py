@@ -1,6 +1,6 @@
 """Fleet settings: the agents, their engines and three fleet limits, in one owner-edited file.
 
-Messenger writes it (from its settings page); Messenger and the scanner read
+Vapula writes it (from its settings page); Vapula and the scanner read
 it. It holds no secrets: the owner password and API clients stay in
 messenger.json, credentials with the broker.
 """
@@ -841,7 +841,7 @@ def _disk_version(path):
 def save(new, expected_version, path=None) -> Settings:
     """Validate *new*, check the file is still *expected_version*, write it as expected_version + 1.
 
-    Messenger is the only writer; the lock and the version check together
+    Vapula is the only writer; the lock and the version check together
     keep two saves from silently overwriting each other.
     """
     path = Path(path or default_path())

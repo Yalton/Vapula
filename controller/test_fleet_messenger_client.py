@@ -1,4 +1,4 @@
-"""fleet.messenger_client against a real Messenger App served on a socket (vap-nwzg.6)."""
+"""fleet.messenger_client against a real Vapula App served on a socket (vap-nwzg.6)."""
 
 from __future__ import annotations
 
@@ -104,7 +104,7 @@ class MessengerClientTests(unittest.TestCase):
 
     def test_no_token_or_no_messenger_is_unavailable_not_refused(self):
         self.token.unlink()
-        with self.assertRaisesRegex(messenger_client.Unavailable, "no Messenger token"):
+        with self.assertRaisesRegex(messenger_client.Unavailable, "no Vapula token"):
             messenger_client.job("t-1")
         self.token.write_text("  \n")
         with self.assertRaisesRegex(messenger_client.Unavailable, "is empty"):

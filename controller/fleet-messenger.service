@@ -1,5 +1,5 @@
 [Unit]
-Description=Fleet Messenger: contacts, direct tasks, and live agent threads
+Description=Vapula: contacts, direct tasks, and live agent threads
 After=fleet-broker.service
 
 [Service]

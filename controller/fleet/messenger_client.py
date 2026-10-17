@@ -1,8 +1,8 @@
-"""The scanner's side of Messenger's job API, for team handoff (vap-nwzg.6).
+"""The scanner's side of Vapula's job API, for team handoff (vap-nwzg.6).
 
-Beads labelled team:<name> run as one Messenger team job, so the scanner is a
+Beads labelled team:<name> run as one Vapula team job, so the scanner is a
 job API client like any other: its own bearer token, scoped by its contacts
-and repos in messenger.json (mint it with messenger.apitoken). Messenger runs
+and repos in messenger.json (mint it with messenger.apitoken). Vapula runs
 on the same host, so the default URL is loopback.
 """
 
@@ -21,14 +21,14 @@ TIMEOUT = 30
 
 
 class Unavailable(RuntimeError):
-    """No token, or Messenger did not answer: wait and try again next scan."""
+    """No token, or Vapula did not answer: wait and try again next scan."""
 
 
 class Refused(RuntimeError):
-    """Messenger answered 4xx: the request itself is wrong and will stay wrong."""
+    """Vapula answered 4xx: the request itself is wrong and will stay wrong."""
 
     def __init__(self, status, message):
-        super().__init__(f"Messenger refused ({status}): {message}")
+        super().__init__(f"Vapula refused ({status}): {message}")
         self.status, self.message = status, message
 
 
@@ -36,9 +36,9 @@ def _token():
     try:
         token = TOKEN_FILE.read_text().strip()
     except OSError as exc:
-        raise Unavailable(f"no Messenger token at {TOKEN_FILE} ({exc.__class__.__name__})") from None
+        raise Unavailable(f"no Vapula token at {TOKEN_FILE} ({exc.__class__.__name__})") from None
     if not token:
-        raise Unavailable(f"Messenger token file {TOKEN_FILE} is empty")
+        raise Unavailable(f"Vapula token file {TOKEN_FILE} is empty")
     return token
 
 
@@ -60,9 +60,9 @@ def call(method, path, body=None):
                 message = exc.reason
         if 400 <= exc.code < 500 and exc.code not in (408, 429):
             raise Refused(exc.code, message) from None
-        raise Unavailable(f"Messenger answered {exc.code}: {message}") from None
+        raise Unavailable(f"Vapula answered {exc.code}: {message}") from None
     except (OSError, ValueError) as exc:  # URLError is an OSError; ValueError: a body that is not JSON
-        raise Unavailable(f"Messenger unreachable at {URL} ({exc.__class__.__name__}: {exc})") from None
+        raise Unavailable(f"Vapula unreachable at {URL} ({exc.__class__.__name__}: {exc})") from None
 
 
 def create_team_job(repo, instruction, team, standing_team_id, client_ref):

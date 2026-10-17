@@ -1,4 +1,4 @@
-"""Messenger's live view of the fleet settings: agents as contacts, limits and engines.
+"""Vapula's live view of the fleet settings: agents as contacts, limits and engines.
 
 LiveConfig wraps the messenger.json Config. Agents, the direct worker
 limit, the usage threshold and every agent's engine come from

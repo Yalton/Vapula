@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy the fleet controller (scanner, watchdog, broker, Messenger) to devhost.
+# Deploy the fleet controller (scanner, watchdog, broker, Vapula) to devhost.
 set -euo pipefail
 
 HOST="${FLEET_HOST:-yalt@192.168.1.154}"
@@ -179,9 +179,9 @@ ssh "$HOST" "sudo python3 -m py_compile ${remote_files}"
 # worker can never reach another's server. Created idempotently before
 # the image build, and so before the scan timer can launch a worker on it.
 # messenger-firewall (vap-ggvs.15) is the one place its flags are written:
-# Messenger's unit runs it before every start, and it creates a missing
+# Vapula's unit runs it before every start, and it creates a missing
 # network the same way. `network` only creates it; the port rules that keep
-# workers off Messenger's port 8800 are applied when Messenger restarts below.
+# workers off Vapula's port 8800 are applied when Vapula restarts below.
 scp "$SRC/messenger-firewall.sh" "$HOST:$remote_stage/"
 ssh "$HOST" "sudo install -m 0755 -o root -g root '$remote_stage/messenger-firewall.sh' /usr/local/sbin/messenger-firewall \
   && sudo /usr/local/sbin/messenger-firewall network"
@@ -206,7 +206,7 @@ fi
 
 # Workers must run the pinned image the controller was tested against. Built
 # before the broker and the scan timer, so no scan launches a stale image.
-# A deferred Messenger restart keeps its original image digest in the live
+# A deferred Vapula restart keeps its original image digest in the live
 # process even if worker-image.env was replaced by an earlier deploy. Keep that
 # exact image tagged before replacing latest; fail before build if it is gone.
 # The Dockerfile pins every input, so unchanged inputs are a BuildKit cache hit,
@@ -236,7 +236,7 @@ tar -C "$stage" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && ta
 # Web search for OpenCode workers: an HTTP MCP server (search/compose.yml) in
 # front of the homelab SearXNG on webbox. --remove-orphans drops the local
 # SearXNG this project used to run, and its old secret goes with it.
-# search.env hands the MCP URL to the scanner and Messenger only once the
+# search.env hands the MCP URL to the scanner and Vapula only once the
 # server is up, so a failed start leaves workers without search rather than
 # pointed at a dead server, and does not stop the controller deploy.
 tar -C "$SRC" -cf - search | ssh "$HOST" "mkdir -p \$HOME/agent-fleet && rm -rf \$HOME/agent-fleet/search \
@@ -250,7 +250,7 @@ tar -C "$SRC" -cf - search | ssh "$HOST" "mkdir -p \$HOME/agent-fleet && rm -rf 
 
 # The read-only Gitea catalog for the search-first skill (catalog/server.py).
 # It holds no state, so it is restarted on every deploy. catalog.env hands its
-# URL to the scanner and Messenger only once it answers, so a failed start
+# URL to the scanner and Vapula only once it answers, so a failed start
 # leaves workers without the catalog rather than with a dead URL.
 scp "$SRC/fleet-catalog.service" "$HOST:/tmp/fleet-catalog.service"
 ssh "$HOST" "install -m 0644 /tmp/fleet-catalog.service \$HOME/.config/systemd/user/fleet-catalog.service \
@@ -314,7 +314,7 @@ ssh "$HOST" "dir=\$HOME/agent-fleet/skills; \
   elif git clone --quiet ${SKILLS_REPO} \$dir; then echo \"skills: cloned \$(git -C \$dir rev-parse --short HEAD)\"; \
   else echo 'skills: could not clone ${SKILLS_REPO}; workers start without fleet skills' >&2; fi"
 
-# The worker registry Fleet Messenger reads holds worker keys and stays
+# The worker registry Vapula reads holds worker keys and stays
 # controller-only.
 ssh "$HOST" "sudo install -d -o \$(id -u) -g \$(id -g) -m 0700 \$HOME/agent-fleet/view"
 
@@ -370,7 +370,7 @@ case "$io_state" in
   *) echo "could not install the IO accounting drop-ins: ${io_state:-no output}" >&2; exit 1 ;;
 esac
 
-# The scanner and Messenger share one venv: OpenCode workers need httpx.
+# The scanner and Vapula share one venv: OpenCode workers need httpx.
 # It must exist before the scan timer runs the scanner from it.
 scp "$SRC/messenger-requirements.txt" "$HOST:/tmp/fleet-messenger-requirements.txt"
 ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fleet/messenger-venv \
@@ -399,13 +399,13 @@ ssh "$HOST" "mkdir -p \$HOME/.local/state/agent-fleet \
  && systemctl --user daemon-reload \
  && systemctl --user enable --now agent-fleet-watchdog.timer"
 
-# Fleet Messenger. The UI is built here, never on the host, and only dist/ is
+# Vapula. The UI is built here, never on the host, and only dist/ is
 # shipped. The unit starts only once ~/.config/agent-fleet/messenger.json
 # exists: contacts and password hashes are the owner's to create. Unfinished
-# OpenCode turns cannot resume after a Messenger restart, so the restart waits
+# OpenCode turns cannot resume after a Vapula restart, so the restart waits
 # while any direct worker runs, and also when that cannot be checked.
 # Agent pictures live in ~/agent-fleet/avatars, outside the UI directory that
-# each deploy replaces. On first start Messenger writes
+# each deploy replaces. On first start Vapula writes
 # ~/.config/agent-fleet/fleet-settings.json from messenger.json and the
 # bundled portraits; after that the settings page owns agents and models.
 (cd "$SRC/messenger-ui" && npm ci && npm run build)
@@ -427,13 +427,13 @@ if [[ "$messenger_state" == *"messenger: enabled"* ]]; then
   if [ -z "$direct_workers" ]; then
     # The port rules change what workers can reach, so they are applied with
     # the restart and never under a running job; the unit's ExecStartPre
-    # applies them again before Messenger can launch a worker.
+    # applies them again before Vapula can launch a worker.
     ssh "$HOST" "sudo /usr/local/sbin/messenger-firewall && systemctl --user restart fleet-messenger.service"
     messenger_restarted=yes
     echo "messenger restarted"
   else
     echo "messenger restart pending: direct workers are running and would be interrupted." >&2
-    # Name each blocker and say whether Messenger's store knows it. Messenger
+    # Name each blocker and say whether Vapula's store knows it. Vapula
     # reaps only containers it recorded (Docker is shared), so an unrecorded
     # one (started before names were recorded, or lost in a crash) would
     # block every restart; it is reported, never removed, here.
@@ -445,7 +445,7 @@ if [[ "$messenger_state" == *"messenger: enabled"* ]]; then
     if [ -n "$report" ]; then
       sed 's/^/  /' <<<"$report" >&2
       if grep -q 'unrecorded$' <<<"$report"; then
-        echo "  'unrecorded' containers are never reaped by Messenger. If no one still needs one:" >&2
+        echo "  'unrecorded' containers are never reaped by Vapula. If no one still needs one:" >&2
         echo "    ssh ${HOST} docker rm --force --volumes NAME" >&2
       fi
     elif [ "$direct_workers" != unknown ]; then
@@ -459,7 +459,7 @@ fi
 # worker connects. 8800 must not answer on docker0, the fleet-workers gateway
 # or devhost's LAN address (each is resolved on devhost), and a probe that cannot
 # run or reports less than all three fails the deploy. 8801 must answer once
-# a Messenger restarted by this deploy has bound it. While the restart is
+# a Vapula restarted by this deploy has bound it. While the restart is
 # pending the rules may not be applied yet, so both are only reported then.
 tries=1
 [ "$messenger_restarted" = yes ] && tries=30
@@ -474,22 +474,22 @@ ports="$(ssh "$HOST" "lan=\$(ip -4 route get 1.1.1.1 | grep -o 'src [0-9.]*' | c
 blocked="$(grep -cE '^[0-9.]+:8800 blocked$' <<<"$ports" || true)"
 open="$(grep -cE '^[0-9.]+:8800 open$' <<<"$ports" || true)"
 if [ "$((blocked + open))" -ne 3 ]; then
-  echo "could not check whether fleet workers reach Messenger's port 8800: ${ports:-no output}" >&2
+  echo "could not check whether fleet workers reach Vapula's port 8800: ${ports:-no output}" >&2
   exit 1
 fi
 if [ "$open" -gt 0 ]; then
   if [ "$messenger_restarted" = yes ]; then
-    echo "fleet workers can reach Messenger's port 8800: $(tr '\n' ' ' <<<"$ports")" >&2
+    echo "fleet workers can reach Vapula's port 8800: $(tr '\n' ' ' <<<"$ports")" >&2
     exit 1
   fi
-  echo "fleet workers still reach Messenger's port 8800; messenger-firewall applies at Messenger's next start" >&2
+  echo "fleet workers still reach Vapula's port 8800; messenger-firewall applies at Vapula's next start" >&2
 fi
 if [[ "$ports" != *"8801 open"* ]]; then
   if [ "$messenger_restarted" = yes ]; then
-    echo "fleet workers cannot reach Messenger's worker listener on 172.17.0.1:8801" >&2
+    echo "fleet workers cannot reach Vapula's worker listener on 172.17.0.1:8801" >&2
     exit 1
   fi
-  echo "worker listener 172.17.0.1:8801 is not up yet; it starts with Messenger's next restart" >&2
+  echo "worker listener 172.17.0.1:8801 is not up yet; it starts with Vapula's next restart" >&2
 fi
 echo "worker ports: $(tr '\n' ' ' <<<"$ports")"
 echo "deploy OK"

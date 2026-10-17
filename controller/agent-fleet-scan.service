@@ -1,8 +1,8 @@
 [Unit]
 Description=Scan tracked Gitea repos and start one agent per unclaimed issue
 Documentation=file:///opt/vapula/docs/design.md
-# After Messenger, whose ExecStartPre applies messenger-firewall: at boot no
-# scan launches a worker before workers are kept off Messenger's port 8800.
+# After Vapula, whose ExecStartPre applies messenger-firewall: at boot no
+# scan launches a worker before workers are kept off Vapula's port 8800.
 After=fleet-messenger.service
 
 [Service]

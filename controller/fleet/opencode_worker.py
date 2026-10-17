@@ -1,7 +1,7 @@
 """Scanner-owned OpenCode workers that keep running after the scan exits.
 
 The scanner is a short timer job, so it cannot hold a prompt open the way
-Messenger's runtime does. It starts the worker, submits the issue prompt
+Vapula's runtime does. It starts the worker, submits the issue prompt
 without waiting, and later scans read the outcome back from the worker's
 OpenCode server. OpenCode lists a session in /session/status only while it is
 busy; once idle, the last assistant reply says whether the turn finished or
@@ -319,7 +319,7 @@ def _prompt_for(info: dict, prompts: dict[str, int | None]) -> str:
 
 
 def fetch_events(worker: isolation.Worker, timeout: float = 4) -> list[dict]:
-    """The session's activity so far, in the shape Messenger stores for OpenCode.
+    """The session's activity so far, in the shape Vapula stores for OpenCode.
 
     Each poll rereads the whole session; the store keeps one row per event ID,
     and a part's ID changes only when its content does. A compaction summary

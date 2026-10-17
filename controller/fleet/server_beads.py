@@ -43,7 +43,7 @@ BLOCKED_BY_KEY = "fleet_blocked_by"
 AGENT_LABEL = "agent:"
 # team:<name> hands a bead to a standing team (vap-nwzg.6). The roster is kept
 # under the key team.<name> in the database's bd kv store; <name> follows
-# Messenger's standing_team_id rule.
+# Vapula's standing_team_id rule.
 TEAM_LABEL = "team:"
 TEAM_NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 PIN_DEPTH = 8  # parents followed looking for a pin; bd nests far less deeply
@@ -160,7 +160,7 @@ def agent_label(labels):
 
 def team_label(labels):
     """The team a `team:<name>` label among *labels* names, or None. A name
-    Messenger would refuse is returned as is, for the caller to refuse."""
+    Vapula would refuse is returned as is, for the caller to refuse."""
     for label in labels or []:
         if isinstance(label, str) and label.startswith(TEAM_LABEL) and len(label) > len(TEAM_LABEL):
             return label[len(TEAM_LABEL):]
@@ -202,7 +202,7 @@ def pinned_agent(database, bead_id):
 
 
 def team_roster(database, name, agent_ids):
-    """Team *name*'s roster from bd kv team.<name> as Messenger team JSON, or
+    """Team *name*'s roster from bd kv team.<name> as Vapula team JSON, or
     None when no roster is stored. ValueError when *name* or the stored value
     is not a valid team of *agent_ids*."""
     if not TEAM_NAME.fullmatch(name):

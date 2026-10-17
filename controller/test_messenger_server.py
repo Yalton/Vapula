@@ -1,4 +1,4 @@
-"""Messenger HTTP API, tested through App.handle without sockets."""
+"""Vapula HTTP API, tested through App.handle without sockets."""
 
 from __future__ import annotations
 

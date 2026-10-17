@@ -1,4 +1,4 @@
-"""The deploy pins the live Messenger image, including after a prior deferred deploy."""
+"""The deploy pins the live Vapula image, including after a prior deferred deploy."""
 
 import subprocess
 import tempfile

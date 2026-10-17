@@ -60,7 +60,7 @@ def search_mcp() -> dict:
     return {SEARCH_MCP_NAME: {"type": "remote", "url": url, "oauth": False, "enabled": True}}
 
 
-# Messenger's /team-mcp endpoint, which carries a team job's messages between
+# Vapula's /team-mcp endpoint, which carries a team job's messages between
 # its workers. fleet-messenger.service sets the URL; unset, or for a worker
 # without a team token, there is no team entry at all.
 TEAM_MCP_ENV = "FLEET_TEAM_MCP_URL"

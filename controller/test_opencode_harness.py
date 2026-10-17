@@ -186,7 +186,7 @@ class HarnessTimingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.calls, ["post", "abort"])
 
     async def test_no_wall_clock_cap_lets_a_long_turn_run(self):
-        # vap-53ck: Messenger's runtime passes None, so only the stream's inactivity timeout applies.
+        # vap-53ck: Vapula's runtime passes None, so only the stream's inactivity timeout applies.
         self.client.open_gate.set()
         harness = OpenCodeHarness(self.client, provider="fleet", model="model", max_duration_seconds=None)
         harness.session_id = "ses_1"

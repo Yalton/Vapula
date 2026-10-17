@@ -1,6 +1,6 @@
 # Vapula job API
 
-Fleet Messenger takes coding jobs from other services over HTTP and reports back when they finish. A job is an ordinary direct thread. It shows in the Messenger UI under its contact, marked "via <client>", and the owner can steer or retry it like any other thread.
+Vapula takes coding jobs from other services over HTTP and reports back when they finish. A job is an ordinary direct thread. It shows in the Vapula UI under its contact, marked "via <client>", and the owner can steer or retry it like any other thread.
 
 The same API is also an MCP server at `POST /mcp`, so a Claude Code session on another machine can submit and follow jobs as tools. See [MCP server](#mcp-server).
 
@@ -32,13 +32,13 @@ Each client is an entry in `~/.config/agent-fleet/messenger.json` under `api_cli
 | --- | --- |
 | `name` | 1-40 of `a-z`, `0-9`, `-`. Shown on the thread in the UI. |
 | `token_sha256` | SHA-256 of the bearer token. The token itself is never stored. |
-| `callback_secret` | HMAC key for callbacks. Stored as-is because Messenger signs with it, so the file stays 0600. A client without one cannot name a `callback_url`. |
-| `contacts` | Agent ids the client may submit to, from `~/.config/agent-fleet/fleet-settings.json` (the Settings page shows each agent; its id is fixed when the agent is created). Any other id reads as 404. Messenger refuses to start when a client names an id the settings do not have. |
+| `callback_secret` | HMAC key for callbacks. Stored as-is because Vapula signs with it, so the file stays 0600. A client without one cannot name a `callback_url`. |
+| `contacts` | Agent ids the client may submit to, from `~/.config/agent-fleet/fleet-settings.json` (the Settings page shows each agent; its id is fixed when the agent is created). Any other id reads as 404. Vapula refuses to start when a client names an id the settings do not have. |
 | `repos` | `owner/name` globs (`fnmatch`, case-sensitive) the client may work in. |
 | `may_create_repo` | Whether `new_repo: true` is allowed. Default false. |
 | `callback_hosts` | Required for callbacks. A callback URL's host must be one of these: either a bare `host` (any port) or `host:port`. When empty, the client cannot use `callback_url`; this allowlist is the SSRF control. |
 | `max_open_jobs` | Optional positive integer, default 10. How many of the client's jobs may be not done (any state but `merged`, `stalled` or `failed`) at once. A POST past the cap gets 429. This bounds what a leaked or looping token can queue. |
-| `public_url` | Top-level and optional. The Messenger address used to build each job's `url`. Without it, `url` is a relative path. Its origin is also the one browser origin `/mcp` accepts by default. |
+| `public_url` | Top-level and optional. Vapula address used to build each job's `url`. Without it, `url` is a relative path. Its origin is also the one browser origin `/mcp` accepts by default. |
 | `mcp_origins` | Top-level and optional. Further browser origins (`scheme://host[:port]`) that `/mcp` accepts, such as `http://localhost:6274` for the MCP Inspector. Requests without an `Origin` header, which is what Claude Code sends, always pass. |
 
 Mint, rotate and revoke tokens with the CLI. Run it on the controller host from the controller directory:
@@ -151,15 +151,15 @@ curl -sS http://devhost:8800/api/v1/jobs/d-3f2a9c1b7e04 -H "Authorization: Beare
 }
 ```
 
-`repo` is null until a `new_repo` job has created its repository. `url` opens the thread in the Messenger UI (after login).
+`repo` is null until a `new_repo` job has created its repository. `url` opens the thread in the Vapula UI (after login).
 
 Each run of a job is a series: the first is series 0, and every follow-up message or retry that needs a fresh branch starts the next one.
 
 - `pr_number` and `pr_url` belong to the current series only. They go back to null when a follow-up starts and stay null until that series opens its own pull request. A series that stalls before opening one leaves them null.
 - `prs` lists every pull request the job has opened, oldest series first, so earlier PRs stay linkable after a follow-up. Each entry has `series`, `pr_number`, `pr_url` (null if Gitea gave no link), and `state`:
-  - `open`: not merged or closed yet, as far as Messenger knows.
+  - `open`: not merged or closed yet, as far as Vapula knows.
   - `merged`: merged into the integration branch.
-  - `closed`: closed unmerged, either on Gitea or because a retry replaced it with a new series. Messenger closes the replaced PR on Gitea on a best-effort basis.
+  - `closed`: closed unmerged, either on Gitea or because a retry replaced it with a new series. Vapula closes the replaced PR on Gitea on a best-effort basis.
 - A job on a repository it created itself pushes straight to main and opens no pull requests, so its `prs` stays empty.
 - `pr_state` is the current PR's `state` from `prs` (`open`, `merged` or `closed`), or null when `pr_number` is.
 - `branch` is the branch the current series pushes to, taken from its latest attempt: `direct/<id>` for series 0, `direct/<id>-<n+1>` for series n, or `main` for a created repository. It is null before the series' first launch and for team jobs, whose pieces each have a branch.
@@ -175,7 +175,7 @@ Lists this client's own jobs, newest first, as `{"jobs": [<job body>, ...]}`. `?
 
 Lists the agents this client may name as `contact`, in its `contacts` order, as `{"agents": [...], "free_workers": n}`. Archived agents are left out unless `?archived=true`. Each agent has `id`, `name`, `handle`, `tier` (`local` or `frontier`), `provider` (a pinned frontier provider, or null), `engine` (a short label), `modes`, `archived`, `running` (its direct jobs working now), `available` and `waiting`. `available` is true when a direct job given to the agent now would start rather than wait; otherwise `waiting` says why: `archived`, `works tickets only`, the direct worker limit, or the frontier usage gate. It is a hint: a local model's free slots are checked only at launch. `free_workers` is how many more direct workers the fleet may start.
 
-From a shell, `controller/vapula agents` prints the same list as a table (`--all` adds archived agents, `--json` prints the body). It reads the token from `$VAPULA_TOKEN` or `~/.config/vapula/token` and Messenger's address from `$VAPULA_URL` (default `http://192.168.1.154:8800`). It needs only Python 3.9, so it runs on macOS as it is.
+From a shell, `controller/vapula agents` prints the same list as a table (`--all` adds archived agents, `--json` prints the body). It reads the token from `$VAPULA_TOKEN` or `~/.config/vapula/token` and Vapula's address from `$VAPULA_URL` (default `http://192.168.1.154:8800`). It needs only Python 3.9, so it runs on macOS as it is.
 
 ### POST /api/v1/jobs/{id}/messages
 
@@ -214,7 +214,7 @@ Direct jobs and team jobs can enter `stopped` after Stop. Team jobs may temporar
 
 ## MCP server
 
-`POST /mcp` on Messenger's own port (8800) speaks the [Model Context Protocol](https://modelcontextprotocol.io/specification/2025-11-25) over the Streamable HTTP transport. There is no new service or port.
+`POST /mcp` on Vapula's own port (8800) speaks the [Model Context Protocol](https://modelcontextprotocol.io/specification/2025-11-25) over the Streamable HTTP transport. There is no new service or port.
 
 - **Transport.** Stateless and JSON only. Each POST carries one JSON-RPC 2.0 message and gets one `application/json` reply, or `202 Accepted` with no body for a notification. There are no sessions (`Mcp-Session-Id`) and no SSE stream, so `GET` and `DELETE` get 405. Batches are refused, as the spec has dropped them. Supported protocol versions are `2025-11-25`, `2025-06-18` and `2025-03-26`. `initialize` echoes the client's version when it is one of these, and otherwise answers with the newest. A request whose `MCP-Protocol-Version` header names another version gets 400.
 - **Auth.** The same bearer token and scopes as `/api/v1/`. A missing or wrong token gets 401 with `WWW-Authenticate: Bearer`, before the body is read as JSON-RPC.
@@ -239,7 +239,7 @@ A `title` becomes the first line of the instruction, and the engine titles the P
 
 ### Client setup
 
-1. On devhost, mint a token for the client (see [Clients and tokens](#clients-and-tokens)) and restart Messenger:
+1. On devhost, mint a token for the client (see [Clients and tokens](#clients-and-tokens)) and restart Vapula:
 
    ```bash
    cd ~/agent-fleet/controller
@@ -277,7 +277,7 @@ The token travels in clear text over plain HTTP on the LAN, as it does for `/api
 
 ## Callbacks
 
-When a job with a `callback_url` enters `merged` or `failed` (event `job.finished`) or `stalled` (event `job.stalled`), Messenger POSTs:
+When a job with a `callback_url` enters `merged` or `failed` (event `job.finished`) or `stalled` (event `job.stalled`), Vapula POSTs:
 
 ```json
 {"event": "job.finished", "job": { ...the GET body, as of that change... }, "delivered_at": "2026-10-04T10:30:02+00:00"}
@@ -296,8 +296,8 @@ Delivery rules:
 
 - Each state change produces one event. A job that stalls, is steered, and then merges sends `job.stalled` and then `job.finished`.
 - Delivery is at least once: a crash during a POST repeats it. Drop repeats by `X-Vapula-Event-Id`.
-- Any 2xx response counts as delivered. Anything else fails the attempt, including timeouts (10 s), connection errors, and 3xx (redirects are not followed). A failed attempt is retried after 30 s, 2 min and 10 min, then hourly. Messenger gives up a day after the change and raises a Messenger alert.
-- Before each attempt, Messenger checks again that the client exists, still has a secret, and still allows the host. If any of these fails, delivery is given up at once with an alert.
+- Any 2xx response counts as delivered. Anything else fails the attempt, including timeouts (10 s), connection errors, and 3xx (redirects are not followed). A failed attempt is retried after 30 s, 2 min and 10 min, then hourly. Vapula gives up a day after the change and raises a Vapula alert.
+- Before each attempt, Vapula checks again that the client exists, still has a secret, and still allows the host. If any of these fails, delivery is given up at once with an alert.
 - Delivery runs on its own loop and never delays the engine.
 
 Verify the signature against the raw body bytes before parsing them. Reject old timestamps (for example, more than 5 minutes off) to block replays.
@@ -339,7 +339,7 @@ To watch deliveries on the controller: `sqlite3 ~/.local/state/fleet-messenger/m
 1. Deploy as usual. On first start, the store adds the new thread columns and the `callbacks` and `pulls` tables, and copies each thread's current PR into `pulls`. No manual migration is needed.
 2. Optionally set `public_url` in `messenger.json` so job links are absolute.
 3. Mint a client with `python3 -m messenger.apitoken` (see above) and hand its token and callback secret to the client's operator.
-4. Restart `fleet-messenger.service` after editing `messenger.json`. Agents, models, the direct worker limit, the usage threshold and the local endpoint (`local_endpoint`, the llama.cpp server) live in `fleet-settings.json` and change from the Settings page without a restart. `contacts` and `max_direct_workers` in `messenger.json` are read only once, to write the first `fleet-settings.json`, and are ignored after that. A settings file written before the second local engine is upgraded once when Messenger starts: its old endpoint is replaced by the default `local_endpoint` and agents on `nemotron-lightning:128k` move to `ornith-1.5-q4`, the default local model; a local agent on `nemotron-lightning:128k` in a newer file moves too. The `local-small` tier is retired: a settings file that still has `local_small_endpoint` or a `local-small` agent (Pip) is upgraded once with both removed and a warning, and `tier:local-small` tickets run on `local`.
+4. Restart `fleet-messenger.service` after editing `messenger.json`. Agents, models, the direct worker limit, the usage threshold and the local endpoint (`local_endpoint`, the llama.cpp server) live in `fleet-settings.json` and change from the Settings page without a restart. `contacts` and `max_direct_workers` in `messenger.json` are read only once, to write the first `fleet-settings.json`, and are ignored after that. A settings file written before the second local engine is upgraded once when Vapula starts: its old endpoint is replaced by the default `local_endpoint` and agents on `nemotron-lightning:128k` move to `ornith-1.5-q4`, the default local model; a local agent on `nemotron-lightning:128k` in a newer file moves too. The `local-small` tier is retired: a settings file that still has `local_small_endpoint` or a `local-small` agent (Pip) is upgraded once with both removed and a warning, and `tier:local-small` tickets run on `local`.
 5. For team handoff from the beads server (vap-nwzg.6), give the scanner its own client. Its contacts limit which agents a `team:<name>` roster may use, and its repos limit where team jobs can run:
 
    ```bash
@@ -351,4 +351,4 @@ To watch deliveries on the controller: `sqlite3 ~/.local/state/fleet-messenger/m
    systemctl --user restart fleet-messenger.service
    ```
 
-   The scanner reads the token from `~/agent-fleet/messenger-token` (`FLEET_MESSENGER_TOKEN_FILE`) and calls Messenger at `http://127.0.0.1:8800` (`FLEET_MESSENGER_URL`). Without the token, team beads stay claimed, and the scan journal says `waiting for Messenger` until the token is in place.
+   The scanner reads the token from `~/agent-fleet/messenger-token` (`FLEET_MESSENGER_TOKEN_FILE`) and calls Vapula at `http://127.0.0.1:8800` (`FLEET_MESSENGER_URL`). Without the token, team beads stay claimed, and the scan journal says `waiting for Vapula` until the token is in place.

@@ -146,7 +146,7 @@ class PublishTests(unittest.TestCase):
         self.assertLessEqual(len(text), engine.ASSUMPTION_LIMIT + 200)
         self.assertTrue(all(line.startswith(">") for line in text.splitlines() if line))
         body = engine.pr_body(self.store.thread(self.tid), text)
-        self.assertIn("Requested in Fleet Messenger thread", body)
+        self.assertIn("Requested in Vapula thread", body)
 
     def test_pr_body_cannot_reference_issues_or_mention_users(self):
         self.store.set_state(self.tid, "queued")
@@ -157,7 +157,7 @@ class PublishTests(unittest.TestCase):
             self.assertNotIn(needle, body)
         self.assertIn("#\u200b7", body)
         self.assertIn("@\u200balice", body)
-        self.assertIn("Requested in Fleet Messenger thread", body)
+        self.assertIn("Requested in Vapula thread", body)
         self.assertNotIn("#7", engine.pr_title(thread))
 
     def test_directory_at_assumptions_path_is_removed(self):

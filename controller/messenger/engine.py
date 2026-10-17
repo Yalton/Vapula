@@ -53,7 +53,7 @@ GIT_NETWORK_SIGNS = ("Could not resolve host", "Failed to connect", "Connection 
                      "Operation timed out", "Connection reset", "unable to access", "RPC failed",
                      "early EOF", "returned error: 50", "remote end hung up")
 # attempts.runtime for a worker from fleet.launch, by the worker's own runtime.
-# "opencode" already names Messenger's in-process runtime, hence "opencode-worker".
+# "opencode" already names Vapula's in-process runtime, hence "opencode-worker".
 ATTEMPT_RUNTIMES = {isolation.LEGACY: "openhands", isolation.OPENCODE: "opencode-worker",
                     isolation.CLAUDE_CODE: "claude-code"}
 WORKER_RUNTIMES = {name: runtime for runtime, name in ATTEMPT_RUNTIMES.items()}
@@ -112,7 +112,7 @@ def _quote(text):
 def pr_body(thread, assumptions, messages=()):
     """*messages*: the owner's messages given to the run, which may have
     changed what it built, so a reviewer sees more than the original task."""
-    parts = [f"Requested in Fleet Messenger thread `{thread['id']}`.", "", "**Task**", "",
+    parts = [f"Requested in Vapula thread `{thread['id']}`.", "", "**Task**", "",
              _quote(thread["instruction"]), ""]
     if messages:
         parts += ["**Messages from the owner during the run**", "",
@@ -1775,7 +1775,7 @@ class Engine:
             return
         try:
             self.git.close_pull(thread["repo"], thread["pr_number"],
-                                f"Superseded by a new attempt in Fleet Messenger thread {thread['id']}.")
+                                f"Superseded by a new attempt in Vapula thread {thread['id']}.")
         except Exception as exc:  # noqa: BLE001 - never block the requeue
             print(f"messenger: {thread['id']} could not close pull request #{thread['pr_number']}: "
                   f"{self._clean(exc)}", file=sys.stderr)

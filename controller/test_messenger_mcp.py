@@ -1,4 +1,4 @@
-"""The MCP endpoint (/mcp): transport, auth, Origin, and each tool against a test Messenger."""
+"""The MCP endpoint (/mcp): transport, auth, Origin, and each tool against a test Vapula."""
 
 from __future__ import annotations
 
@@ -568,7 +568,7 @@ class McpOverHttpTests(unittest.TestCase):
 
 
 class VapulaCliTests(unittest.TestCase):
-    """controller/vapula against a served Messenger, the way a shell on another machine runs it."""
+    """controller/vapula against a served Vapula, the way a shell on another machine runs it."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -869,7 +869,7 @@ class TeamMcpTests(unittest.TestCase):
         self.assertLess(mcp.INBOX_WAITS, server.WORKER_CONNECTIONS)  # sends always find a connection
         self.team.waits[("all",)] = mcp.INBOX_WAITS  # every job's waits together
         refused = self.refused(self.b_p1, "read_inbox", wait_seconds=30)
-        self.assertIn("Messenger already has 16 read_inbox waits running", refused["error"])
+        self.assertIn("Vapula already has 16 read_inbox waits running", refused["error"])
         self.team.waits[("all",)] = 1
         self.ok(self.a_lead, "send_to_agent", to="p1", text="done")
         reader.join(10)

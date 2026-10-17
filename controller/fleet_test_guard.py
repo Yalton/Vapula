@@ -1,6 +1,6 @@
 """Keep unit tests away from the host's real docker daemon and credential broker.
 
-Scanner and Messenger flows stop workers through ``isolation.stop_worker``
+Scanner and Vapula flows stop workers through ``isolation.stop_worker``
 (``docker rm --force``) and revoke grants over the broker's admin socket. A
 test that forgets to patch either would act on the developer's real host, so
 test modules that drive those flows call ``install``:

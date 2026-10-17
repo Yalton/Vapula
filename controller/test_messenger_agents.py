@@ -1,4 +1,4 @@
-"""Messenger's live view of the fleet settings: contacts, limits, engines and startup."""
+"""Vapula's live view of the fleet settings: contacts, limits, engines and startup."""
 
 from __future__ import annotations
 

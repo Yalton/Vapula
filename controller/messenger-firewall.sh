@@ -1,5 +1,5 @@
 #!/bin/sh
-# Keep fleet workers off Messenger's main port 8800 (vap-ggvs.15): the owner's
+# Keep fleet workers off Vapula's main port 8800 (vap-ggvs.15): the owner's
 # UI, thread routes, job API and /mcp. Workers get their own listener on
 # 172.17.0.1:8801, which in turn only the fleet-workers bridge may reach.
 #
@@ -16,7 +16,7 @@
 # `messenger-firewall network` only makes sure fleet-workers exists; it is the
 # one place the network's flags are written. Idempotent; run by deploy.sh and
 # before every start of fleet-messenger.service, so a reboot cannot open the
-# port. Fails, and so stops Messenger starting, if the bridge cannot be found.
+# port. Fails, and so stops Vapula starting, if the bridge cannot be found.
 set -eu
 NET=fleet-workers
 TAG=fleet-messenger

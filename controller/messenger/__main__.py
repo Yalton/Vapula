@@ -1,4 +1,4 @@
-"""python3 -m messenger — the Fleet Messenger service."""
+"""python3 -m messenger — the Vapula service."""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ def start_worker_listener(routes):
 
     Workers are firewalled off the main port (messenger-firewall.sh) and reach
     only this listener. `routes` is read per request, so paths may be added
-    once the app exists. A bind failure is logged and Messenger runs on
+    once the app exists. A bind failure is logged and Vapula runs on
     without it (None): the owner keeps port 8800, and a restart loop would
     rerun recovery every few seconds. deploy.sh's port check reports it."""
     host = os.environ.get("FLEET_TEAM_MCP_HOST", "172.17.0.1")

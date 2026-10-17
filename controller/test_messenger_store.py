@@ -1,4 +1,4 @@
-"""Messenger SQLite store."""
+"""Vapula SQLite store."""
 
 from __future__ import annotations
 

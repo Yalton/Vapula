@@ -1938,7 +1938,7 @@ class MergeReadyPullsTests(unittest.TestCase):
 
 
 class DirectPullTests(unittest.TestCase):
-    """Fleet Messenger owns direct/ pull requests; the scanner only merges them."""
+    """Vapula owns direct/ pull requests; the scanner only merges them."""
 
     def _direct(self, **extra):
         return {"number": 9, "user": {"login": "openhands-bot"},
@@ -7187,7 +7187,7 @@ class TeamIntakeTests(unittest.TestCase):
 
 
 class TeamJobTests(unittest.TestCase):
-    """advance_team_jobs: one Messenger team job per (repo, team) batch, settled when it ends."""
+    """advance_team_jobs: one Vapula team job per (repo, team) batch, settled when it ends."""
 
     ROSTER = {"lead": "frontier", "builders": ["local"], "piece_reviewer": "claude",
               "final_reviewer": "frontier", "max_parallel": 2}
@@ -7330,7 +7330,7 @@ class TeamJobTests(unittest.TestCase):
         self.assertEqual(posted.call_args.args[0], "t-1")  # a message restarts a stalled job
         self.assertEqual(self.store["fleet-vap-2"]["status"], "in_progress")
         self.assertEqual(self.server[0][:2], ("note", "vap-2"))
-        self.assertIn("Team job t-1 is stalled: CI keeps failing. Answer it in Messenger: http://m/t-1", self.server[0][2])
+        self.assertIn("Team job t-1 is stalled: CI keeps failing. Answer it in Vapula: http://m/t-1", self.server[0][2])
 
     def test_a_job_needing_the_owner_is_noted_once_per_episode(self):
         self.jobs["t-1"] = {"id": "t-1", "state": "needs-you", "updated_at": "u1"}
@@ -7398,18 +7398,18 @@ class TeamJobTests(unittest.TestCase):
     def test_a_refused_job_hands_the_beads_to_a_human(self):
         self.mirror("vap-2")
         self.advance(create=dict(side_effect=scan.messenger_client.Refused(400, "team.lead: no agent nova")))
-        self.assertIn("Messenger refused team reporting's job: team.lead: no agent nova", self.server[0][2])
+        self.assertIn("Vapula refused team reporting's job: team.lead: no agent nova", self.server[0][2])
         self.assertEqual(self.store["fleet-vap-2"]["status"], "closed")
 
     def test_messenger_down_changes_nothing(self):
-        self.jobs["t-1"] = scan.messenger_client.Unavailable("no Messenger token at x")
+        self.jobs["t-1"] = scan.messenger_client.Unavailable("no Vapula token at x")
         self.mirror("vap-2", job="t-1")
         self.mirror("vap-4")
         before = copy.deepcopy(self.store)
         self.advance(create=dict(side_effect=scan.messenger_client.Unavailable("down")))
         self.assertEqual(self.store, before)
         self.assertEqual(self.server, [])
-        self.assertIn("waiting for Messenger", self.printed)
+        self.assertIn("waiting for Vapula", self.printed)
 
     def test_a_hand_back_already_written_is_not_repeated(self):
         self.jobs["t-1"] = {"id": "t-1", "state": "failed"}
