@@ -233,16 +233,16 @@ tar -C "$stage" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && ta
   && { { docker image prune -f >/dev/null && ${PRUNE_CACHE} && ${PRUNE_CACHE} && ${PRUNE_CACHE}; } \
        || echo 'could not prune the build cache' >&2; }"
 
-# Web search for OpenCode workers: SearXNG behind an HTTP MCP server
-# (search/compose.yml). The SearXNG secret is generated once on the host and
-# never shipped. search.env hands the MCP URL to the scanner and Messenger only
-# once the stack is up, so a failed start leaves workers without search rather
-# than pointed at a dead server, and does not stop the controller deploy.
-tar -C "$SRC" -cf - search | ssh "$HOST" "mkdir -p \$HOME/agent-fleet && tar -C \$HOME/agent-fleet -xf - \
-  && umask 077 && mkdir -p \$HOME/.config/agent-fleet \
-  && { [ -s \$HOME/.config/agent-fleet/searxng.env ] || echo SEARXNG_SECRET=\$(python3 -c 'import secrets; print(secrets.token_hex(32))') \
-       > \$HOME/.config/agent-fleet/searxng.env; } \
-  && if docker compose -p fleet-search -f \$HOME/agent-fleet/search/compose.yml up -d --wait; then \
+# Web search for OpenCode workers: an HTTP MCP server (search/compose.yml) in
+# front of the homelab SearXNG on webbox. --remove-orphans drops the local
+# SearXNG this project used to run, and its old secret goes with it.
+# search.env hands the MCP URL to the scanner and Messenger only once the
+# server is up, so a failed start leaves workers without search rather than
+# pointed at a dead server, and does not stop the controller deploy.
+tar -C "$SRC" -cf - search | ssh "$HOST" "mkdir -p \$HOME/agent-fleet && rm -rf \$HOME/agent-fleet/search \
+  && tar -C \$HOME/agent-fleet -xf - \
+  && umask 077 && mkdir -p \$HOME/.config/agent-fleet && rm -f \$HOME/.config/agent-fleet/searxng.env \
+  && if docker compose -p fleet-search -f \$HOME/agent-fleet/search/compose.yml up -d --wait --remove-orphans; then \
        echo FLEET_SEARXNG_MCP_URL=http://172.17.0.1:8791/mcp > \$HOME/.config/agent-fleet/search.env \
        && echo 'search: up'; \
      else rm -f \$HOME/.config/agent-fleet/search.env; \
