@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 
-PIN = "fleet-worker:messenger-active"
+PIN = "fleet-worker:vapula-active"
 
 
 def pin_active_image(*, proc_root=Path("/proc"), run=subprocess.run):
@@ -17,13 +17,13 @@ def pin_active_image(*, proc_root=Path("/proc"), run=subprocess.run):
     worker-image.env can already name a newer image when a prior deploy left
     Vapula running, so the process environment is the source of truth.
     """
-    active = run(["systemctl", "--user", "is-active", "--quiet", "fleet-messenger.service"])
+    active = run(["systemctl", "--user", "is-active", "--quiet", "vapula.service"])
     if active.returncode in (3, 4):  # inactive or not installed yet
         return None
     if active.returncode:
         raise RuntimeError(f"cannot determine whether Vapula is active (systemctl exit {active.returncode})")
     shown = run(["systemctl", "--user", "show", "-p", "MainPID", "--value",
-                 "fleet-messenger.service"], capture_output=True, text=True, check=True)
+                 "vapula.service"], capture_output=True, text=True, check=True)
     pid = shown.stdout.strip()
     if not pid.isdecimal() or int(pid) == 0:
         raise RuntimeError("active Vapula has no readable MainPID")

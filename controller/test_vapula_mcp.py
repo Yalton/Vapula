@@ -192,7 +192,7 @@ class McpTests(unittest.TestCase):
         self.rpc("ping")  # no Origin at all still passes
 
     def test_mcp_origins_config(self):
-        path = Path(self.dir.name) / "messenger.json"
+        path = Path(self.dir.name) / "config.json"
         base = {"contacts": [{"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["direct"]}],
                 "password_scrypt": config.hash_password("pw")}
         path.write_text(json.dumps({**base, "mcp_origins": ["http://LocalHost:6274/"]}))

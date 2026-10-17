@@ -1463,7 +1463,7 @@ class Store:
 
         *limits* is the Config (its limit() is read) or a mapping overriding TEAM_LIMITS by name.
         The Store holds no Config, so a caller that passes neither gets the defaults, not the
-        owner's messenger.json values: callers pass their Config."""
+        owner's config.json values: callers pass their Config."""
         limit = self._agent_limits(limits)
         if to_role not in AGENT_ROLES or bool(to_piece) != (to_role in {"builder", "piece-review"}):
             raise ValueError(f"not an agent address: {to_role!r} {to_piece!r}")

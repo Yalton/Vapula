@@ -47,7 +47,7 @@ class MessengerClientTests(unittest.TestCase):
             time.sleep(0.01)
         self.addCleanup(ready[0].server_close)
         self.addCleanup(ready[0].shutdown)
-        self.token = root / "messenger-token"
+        self.token = root / "vapula-token"
         self.token.write_text(TOKEN + "\n")
         for name, value in (("URL", f"http://127.0.0.1:{ready[0].server_address[1]}"),
                             ("TOKEN_FILE", self.token)):

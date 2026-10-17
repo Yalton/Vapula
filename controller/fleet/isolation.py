@@ -290,7 +290,7 @@ def container_state(container: str) -> str:
 
 
 def new_direct_name() -> str:
-    """Name a messenger-owned worker; the scanner never lists this prefix."""
+    """Name a Vapula-owned worker; the scanner never lists this prefix."""
     return _name("direct")
 
 

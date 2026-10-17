@@ -1,6 +1,6 @@
 """Test-only: write the scratch config for the Playwright run, then exec the backend.
 
-MESSENGER_UI_TEST_ROOT (scratch dir) and MESSENGER_UI_TEST_PORT let suites run side by side; the
+VAPULA_UI_TEST_ROOT (scratch dir) and VAPULA_UI_TEST_PORT let suites run side by side; the
 default root is already unique per checkout and port (see scratch_root.py).
 """
 import json, os, shutil, socket, sys
@@ -16,7 +16,7 @@ root.mkdir(parents=True, exist_ok=True)
 sys.path.insert(0, str(devhost))
 from vapula import config  # noqa: E402
 
-(root / "messenger.json").write_text(json.dumps({
+(root / "config.json").write_text(json.dumps({
     "contacts": [
         {"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["tickets", "direct"]},
         {"id": "claude", "name": "Claude", "tier": "frontier", "provider": "claude", "modes": ["direct"]},
@@ -27,7 +27,7 @@ from vapula import config  # noqa: E402
     "max_direct_workers": 1,
     "password_scrypt": config.hash_password("pw"),
 }))
-# Fleet settings: migrated afresh from messenger.json on every run (portraits copied
+# Fleet settings: migrated afresh from config.json on every run (portraits copied
 # from dist/avatars), with today's default models whatever the developer's env says.
 settings_file = root / "fleet-settings.json"
 for stale in (settings_file, settings_file.with_name(settings_file.name + ".last-good")):
@@ -36,7 +36,7 @@ shutil.rmtree(root / "avatars", ignore_errors=True)
 for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL", "FLEET_OPENCODE_BASE_URL", "FLEET_USAGE_THRESHOLD"):
     os.environ.pop(name, None)
 (root / "token").write_text("dummy-token\n")
-(root / "messenger.db").unlink(missing_ok=True)
+(root / "vapula.db").unlink(missing_ok=True)
 (root / "ws").mkdir(exist_ok=True)
 
 # Pre-seed the store (agent-server event shapes) so the UI tests exercise the real renderer.
@@ -44,7 +44,7 @@ from vapula.store import Store  # noqa: E402
 
 TS = "2026-10-01T10:00:0%dZ"
 text = lambda t: [{"type": "text", "text": t}]
-store = Store(root / "messenger.db")
+store = Store(root / "vapula.db")
 seeded = store.create_direct("local", "yalt/agent-integration-lab", "Seeded direct task")
 store.set_state(seeded, "stalled", "seeded stall reason")
 store.mark_delivered(store.add_message(seeded, "seeded-delivered-message"),
@@ -418,14 +418,14 @@ if args[:1] == ["inspect"]:
 fake_docker.chmod(0o755)
 
 os.environ.update({
-    "FLEET_MESSENGER_CONFIG": str(root / "messenger.json"),
-    "FLEET_MESSENGER_DB": str(root / "messenger.db"),
+    "VAPULA_CONFIG": str(root / "config.json"),
+    "VAPULA_DB": str(root / "vapula.db"),
     "FLEET_GITEA_TOKEN_FILE": str(root / "token"),
     "FLEET_WORKSPACE_ROOT": str(root / "ws"),
-    "FLEET_MESSENGER_UI": str(here / "dist"),
-    "FLEET_MESSENGER_HOST": "127.0.0.1",
-    "FLEET_MESSENGER_PORT": port,
-    "FLEET_MESSENGER_SKIP_WRITE_CHECK": "1",   # test only: dummy token cannot reach Gitea
+    "VAPULA_UI": str(here / "dist"),
+    "VAPULA_HOST": "127.0.0.1",
+    "VAPULA_PORT": port,
+    "VAPULA_SKIP_WRITE_CHECK": "1",   # test only: dummy token cannot reach Gitea
     "GITEA_URL": "http://127.0.0.1:1",
     "FLEET_DOCKER": str(fake_docker),
     "FLEET_SETTINGS": str(settings_file),

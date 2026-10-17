@@ -2386,7 +2386,7 @@ class TrackedReposTests(unittest.TestCase):
             self.assertEqual(scan.tracked_repos("t"), ["owner/game"])
 
     def test_the_org_name_follows_the_environment_default(self):
-        self.assertEqual(scan.MESSENGER_ORG, os.environ.get("FLEET_MESSENGER_ORG", "fleet"))
+        self.assertEqual(scan.VAPULA_ORG, os.environ.get("VAPULA_ORG", "fleet"))
 
 
 class UnclaimableDiagnosticTests(unittest.TestCase):
@@ -4321,12 +4321,12 @@ class FleetSettingsTests(unittest.TestCase):
         self.avatars = root / "avatars"
         (root / "ui" / "avatars").mkdir(parents=True)
         (root / "ui" / "avatars" / "forge.webp").write_bytes(b"portrait")
-        (root / "messenger.json").write_text(json.dumps({"contacts": [
+        (root / "config.json").write_text(json.dumps({"contacts": [
             {"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["tickets", "direct"]},
             {"id": "frontier", "name": "Frontier", "tier": "frontier", "provider": None, "modes": ["tickets"]}]}))
         env = patch.dict(os.environ, {"FLEET_SETTINGS": str(self.path),
-                                      "FLEET_MESSENGER_CONFIG": str(root / "messenger.json"),
-                                      "FLEET_MESSENGER_UI": str(root / "ui"),
+                                      "VAPULA_CONFIG": str(root / "config.json"),
+                                      "VAPULA_UI": str(root / "ui"),
                                       "FLEET_AVATARS_DIR": str(self.avatars)})
         env.start()
         self.addCleanup(env.stop)

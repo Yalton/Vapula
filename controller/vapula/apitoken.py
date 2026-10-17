@@ -2,10 +2,10 @@
 
 A new client needs --contact and --repo (or --may-create-repo). Running it
 for an existing client replaces its token and keeps its scopes unless new
-ones are given. The token is printed once; messenger.json keeps only its
+ones are given. The token is printed once; config.json keeps only its
 SHA-256. A new client also gets a callback signing secret, printed once and
-kept in messenger.json (it must sign); --rotate-secret replaces it.
-Restart fleet-messenger to apply.
+kept in config.json (it must sign); --rotate-secret replaces it.
+Restart vapula.service to apply.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ def _save(path, data):
 
 
 def _agent_ids():
-    """The settings' agent ids once the settings file exists; None (messenger.json contacts) before."""
+    """The settings' agent ids once the settings file exists; None (config.json contacts) before."""
     if not fleet_settings.default_path().exists():
         return None
     return {agent.id for agent in fleet_settings.current(create=False).agents}
@@ -57,7 +57,7 @@ def main(argv=None, path=None) -> None:
             raise SystemExit(f"no api client {args.name}; nothing changed")
         clients.remove(entry)
         _save(path, data)
-        print(f"revoked {args.name} in {path}; restart fleet-messenger to apply")
+        print(f"revoked {args.name} in {path}; restart vapula.service to apply")
         return
     if entry is None:
         if not args.contact or not (args.repo or args.may_create_repo):
@@ -86,7 +86,7 @@ def main(argv=None, path=None) -> None:
     finally:
         probe.unlink(missing_ok=True)
     _save(path, data)
-    print(f"updated {args.name} in {path}; restart fleet-messenger to apply")
+    print(f"updated {args.name} in {path}; restart vapula.service to apply")
     if secret:
         print("callback secret (shown once; verifies X-Vapula-Signature-256):")
         print(secret)

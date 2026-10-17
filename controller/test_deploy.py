@@ -76,8 +76,15 @@ FAKE_SSH = textwrap.dedent("""\
         print(os.environ.get("FAKE_BD_VERSION", "bd version 1.3.0 (f45b249ce)"))
     elif "-m fleet.pin_worker_image" in command:
         sys.exit(1 if os.environ.get("FAKE_PIN_FAIL") == "yes" else 0)
-    elif "enable fleet-messenger.service" in command:
-        print("messenger: enabled")
+    elif "install -m 0644 /tmp/vapula.service" in command:
+        print("vapula: migrate" if "FAKE_MIGRATE_HOME" in os.environ else "vapula: enabled")
+    elif "disable --now fleet-messenger.service" in command:
+        # The one-time move runs as real shell against a fake home, so what it
+        # moves and removes is its own decision.
+        import subprocess
+        env = {**os.environ, "HOME": os.environ["FAKE_MIGRATE_HOME"],
+               "PATH": f"{os.environ['FAKE_MIGRATE_BIN']}:{os.environ['PATH']}"}
+        sys.exit(subprocess.run(["bash", "-c", command], env=env).returncode)
     elif "vapula.direct_containers" in command:
         # The real report, against a store the test seeds.
         import subprocess
@@ -133,7 +140,7 @@ FAKE_SCP ="#!/bin/sh\necho \"scp $*\" >> \"$FAKE_STATE/log\"\n"
 
 FAKE_IPTABLES = textwrap.dedent("""\
     #!/usr/bin/env python3
-    # Just enough of iptables for messenger-firewall.sh: chains of rules kept
+    # Just enough of iptables for vapula-firewall.sh: chains of rules kept
     # as the argument strings they were added with.
     import json, os, sys
     path = os.environ["FAKE_RULES"]
@@ -221,7 +228,7 @@ class DeployTests(unittest.TestCase):
                ok=True, script=None, timer="enabled active", docker_fails=False, scanning="no",
                restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)", eyesol8_rev=None,
                pin_fails=False, beads=None, ports=PORTS_BLOCKED, io_etc=None, io_state=None,
-               args=("--force",), stamp=None):
+               args=("--force",), stamp=None, migrate_home=None):
         with tempfile.TemporaryDirectory() as tmp:
             eyesol8_url, rev = eyesol8_repo(Path(tmp))
             bin_dir = Path(tmp) / "bin"
@@ -244,6 +251,13 @@ class DeployTests(unittest.TestCase):
                 beads_env = {"FAKE_BEADS_HOME": str(home),
                              "FAKE_BEADS_ACTIVE": " ".join(u for u, (up, _) in beads.items() if up),
                              "PATH": f"{bin_dir}:{Path(tmp) / 'sbin'}:{os.environ['PATH']}"}
+            migrate_env = {}
+            if migrate_home is not None:
+                migrate_bin = Path(tmp) / "migrate-bin"  # sudo only logs: never the real one
+                migrate_bin.mkdir()
+                (migrate_bin / "sudo").write_text(FAKE_SUDO)
+                (migrate_bin / "sudo").chmod(0o755)
+                migrate_env = {"FAKE_MIGRATE_HOME": str(migrate_home), "FAKE_MIGRATE_BIN": str(migrate_bin)}
             io_env = {} if io_state is None else {"FAKE_IO_STATE": io_state}
             if io_etc is not None:
                 # {path under /etc/systemd: content already there}
@@ -268,6 +282,7 @@ class DeployTests(unittest.TestCase):
                    "FAKE_PIN_FAIL": "yes" if pin_fails else "no", "FAKE_PORTS": ports,
                    "FLEET_EYESOL8_REPO": eyesol8_url, "FLEET_EYESOL8_REV": eyesol8_rev or rev,
                    **({} if stamp is None else {"FAKE_STAMP": stamp}),
+                   **migrate_env,
                    **beads_env, **io_env}
             result = subprocess.run(["bash", str(script or snapshot_source() / "deploy.sh"), *args], env=env, text=True,
                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
@@ -366,9 +381,9 @@ class DeployTests(unittest.TestCase):
     NETWORK_ID = "5f7a67ecd1267bf1fdea5cc3e419abfe092e4d0af5301217b6f4bae33d38f6fb"
     BRIDGE = "br-5f7a67ecd126"
 
-    def run_messenger_firewall(self, *args, network_id=NETWORK_ID, bridge_option="", network=True,
+    def run_vapula_firewall(self, *args, network_id=NETWORK_ID, bridge_option="", network=True,
                                interfaces=(BRIDGE,), rules=None):
-        """messenger-firewall.sh against a stateful fake iptables and a fake docker.
+        """vapula-firewall.sh against a stateful fake iptables and a fake docker.
 
         Returns the result, the rules afterwards as `iptables -S` prints them
         (INPUT first), the mutating iptables calls, and the docker calls."""
@@ -395,7 +410,7 @@ class DeployTests(unittest.TestCase):
                 (tmp / "net" / name).mkdir(parents=True)
             env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "FAKE_RULES": str(state),
                    "FAKE_LOG": str(tmp / "iptables.log"), "FLEET_SYS_NET": str(tmp / "net")}
-            result = subprocess.run(["sh", str(SRC / "messenger-firewall.sh"), *args], env=env,
+            result = subprocess.run(["sh", str(SRC / "vapula-firewall.sh"), *args], env=env,
                                     capture_output=True, text=True)
             chains = json.loads(state.read_text())
             log = (tmp / "iptables.log").read_text().splitlines() if (tmp / "iptables.log").exists() else []
@@ -407,43 +422,54 @@ class DeployTests(unittest.TestCase):
                 "-i docker0 -p tcp --dport 8801 -j DROP", "-i br-+ -p tcp --dport 8801 -j DROP"]
 
     @staticmethod
-    def jump(chain):
-        return f"-p tcp -m multiport --dports 8800,8801 -m comment --comment fleet-messenger -j {chain}"
+    def jump(chain, tag="vapula"):
+        return f"-p tcp -m multiport --dports 8800,8801 -m comment --comment {tag} -j {chain}"
 
     def test_vapula_firewall_drops_only_the_worker_bridge_to_8800_and_others_to_8801(self):
         beads = "-i br-+ -p tcp -m multiport --dports 3307,50051 -j DROP"
-        result, chains, _, _ = self.run_messenger_firewall(rules={"INPUT": [beads]})
+        result, chains, _, _ = self.run_vapula_firewall(rules={"INPUT": [beads]})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(chains, {"INPUT": [self.jump("FLEET-MESSENGER-A"), beads],
-                                  "FLEET-MESSENGER-A": self.expected_chain()})
+        self.assertEqual(chains, {"INPUT": [self.jump("VAPULA-A"), beads],
+                                  "VAPULA-A": self.expected_chain()})
 
     def test_vapula_firewall_is_idempotent(self):
-        _, chains, _, _ = self.run_messenger_firewall()
-        result, again, log, _ = self.run_messenger_firewall(rules=chains)
+        _, chains, _, _ = self.run_vapula_firewall()
+        result, again, log, _ = self.run_vapula_firewall(rules=chains)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(again, chains)
         self.assertFalse([call for call in log if not call.startswith(("-C ", "-S "))])
 
     def test_a_recreated_network_moves_the_rules_without_a_gap_and_drops_stale_ones(self):
-        _, chains, _, _ = self.run_messenger_firewall()
-        stray = "-i br-0123456789ab -p tcp --dport 8800 -m comment --comment fleet-messenger -j DROP"
+        _, chains, _, _ = self.run_vapula_firewall()
+        stray = "-i br-0123456789ab -p tcp --dport 8800 -m comment --comment vapula -j DROP"
         chains["INPUT"].append(stray)
         new_id = "0123456789ab" + self.NETWORK_ID[12:]
-        result, moved, log, _ = self.run_messenger_firewall(network_id=new_id, interfaces=("br-0123456789ab",),
+        result, moved, log, _ = self.run_vapula_firewall(network_id=new_id, interfaces=("br-0123456789ab",),
                                                             rules=chains)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(moved, {"INPUT": [self.jump("FLEET-MESSENGER-B")],
-                                 "FLEET-MESSENGER-B": self.expected_chain("br-0123456789ab")})
+        self.assertEqual(moved, {"INPUT": [self.jump("VAPULA-B")],
+                                 "VAPULA-B": self.expected_chain("br-0123456789ab")})
         writes = [call for call in log if not call.startswith(("-C ", "-S "))]
         # The new jump is in before the old one goes, so 8800 is never open.
-        self.assertLess(writes.index(f"-I INPUT {self.jump('FLEET-MESSENGER-B')}"),
-                        writes.index(f"-D INPUT {self.jump('FLEET-MESSENGER-A')}"))
+        self.assertLess(writes.index(f"-I INPUT {self.jump('VAPULA-B')}"),
+                        writes.index(f"-D INPUT {self.jump('VAPULA-A')}"))
         self.assertIn(f"-D INPUT {stray}", writes)
 
-    def test_vapula_firewall_uses_the_networks_bridge_name_option(self):
-        result, chains, _, _ = self.run_messenger_firewall(bridge_option="fleetwk0", interfaces=("fleetwk0",))
+    def test_vapula_firewall_replaces_the_rules_from_before_the_rename(self):
+        old = {"INPUT": [self.jump("FLEET-MESSENGER-A", tag="fleet-messenger")],
+               "FLEET-MESSENGER-A": self.expected_chain()}
+        result, chains, log, _ = self.run_vapula_firewall(rules=old)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(chains["FLEET-MESSENGER-A"], self.expected_chain("fleetwk0"))
+        self.assertEqual(chains, {"INPUT": [self.jump("VAPULA-A")], "VAPULA-A": self.expected_chain()})
+        writes = [call for call in log if not call.startswith(("-C ", "-S "))]
+        # The new jump is in before the old one goes, so 8800 is never open.
+        self.assertLess(writes.index(f"-I INPUT {self.jump('VAPULA-A')}"),
+                        writes.index(f"-D INPUT {self.jump('FLEET-MESSENGER-A', tag='fleet-messenger')}"))
+
+    def test_vapula_firewall_uses_the_networks_bridge_name_option(self):
+        result, chains, _, _ = self.run_vapula_firewall(bridge_option="fleetwk0", interfaces=("fleetwk0",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(chains["VAPULA-A"], self.expected_chain("fleetwk0"))
 
     def test_vapula_firewall_fails_without_a_usable_bridge(self):
         cases = {"empty id": {"network_id": ""}, "bad id": {"network_id": "not-a-network-id"},
@@ -451,58 +477,58 @@ class DeployTests(unittest.TestCase):
                  "odd name": {"bridge_option": "br;x", "interfaces": ("br;x",)}}
         for case, kwargs in cases.items():
             with self.subTest(case):
-                result, chains, log, _ = self.run_messenger_firewall(**kwargs)
+                result, chains, log, _ = self.run_vapula_firewall(**kwargs)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(chains, {"INPUT": []})
                 self.assertEqual(log, [])
 
     def test_vapula_firewall_creates_a_missing_network_as_deploy_did(self):
-        result, chains, _, docker = self.run_messenger_firewall(network=False)
+        result, chains, _, docker = self.run_vapula_firewall(network=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("network create --driver bridge -o com.docker.network.bridge.enable_icc=false fleet-workers",
                       docker)
-        self.assertEqual(chains["FLEET-MESSENGER-A"], self.expected_chain())
+        self.assertEqual(chains["VAPULA-A"], self.expected_chain())
         self.assertNotIn("network create", (SRC / "deploy.sh").read_text())
 
     def test_vapula_firewall_network_only_creates_the_network(self):
-        result, chains, log, docker = self.run_messenger_firewall("network", network=False)
+        result, chains, log, docker = self.run_vapula_firewall("network", network=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((chains, log), ({"INPUT": []}, []))
         self.assertEqual(len([call for call in docker if call.startswith("network create ")]), 1)
 
     def test_vapula_firewall_creates_the_network_before_the_image_and_rules_wait_for_the_restart(self):
         _, log = self.deploy()
-        install = self.index(log, "/usr/local/sbin/messenger-firewall")
+        install = self.index(log, "/usr/local/sbin/vapula-firewall")
         line = log[install]
-        self.assertIn("sudo install -m 0755 -o root -g root '/tmp/fleet-deploy.ABCDEFGHIJ/messenger-firewall.sh'", line)
-        self.assertTrue(line.endswith("&& sudo /usr/local/sbin/messenger-firewall network"), line)
-        self.assertTrue(any(l.startswith("scp ") and "messenger-firewall.sh" in l for l in log[:install]))
+        self.assertIn("sudo install -m 0755 -o root -g root '/tmp/fleet-deploy.ABCDEFGHIJ/vapula-firewall.sh'", line)
+        self.assertTrue(line.endswith("&& sudo /usr/local/sbin/vapula-firewall network"), line)
+        self.assertTrue(any(l.startswith("scp ") and "vapula-firewall.sh" in l for l in log[:install]))
         self.assertLess(install, self.index(log, "enable_icc"))
         self.assertLess(install, self.index(log, "docker build"))
-        restart = log[self.index(log, "systemctl --user restart fleet-messenger.service")]
-        self.assertTrue(restart.startswith("sudo /usr/local/sbin/messenger-firewall && systemctl"), restart)
+        restart = log[self.index(log, "systemctl --user restart vapula.service")]
+        self.assertTrue(restart.startswith("sudo /usr/local/sbin/vapula-firewall && systemctl"), restart)
         self.assertEqual(self.firewall_runs(log), [restart])
 
     @staticmethod
     def firewall_runs(log):
         """Each deploy step that applies the port rules (not only `network`)."""
-        return [l for l in log if "sudo /usr/local/sbin/messenger-firewall" in l
-                and "messenger-firewall network" not in l]
+        return [l for l in log if "sudo /usr/local/sbin/vapula-firewall" in l
+                and "vapula-firewall network" not in l]
 
     def test_a_deferred_messenger_restart_leaves_the_port_rules_alone(self):
         _, log = self.deploy(direct="abc123", ports=self.PORTS_OPEN_8800)
         self.assertEqual(self.firewall_runs(log), [])
 
     def test_the_messenger_unit_runs_the_firewall_first_and_names_the_worker_listener(self):
-        values = self.unit_values("fleet-messenger.service")
-        self.assertEqual(values["ExecStartPre"], ["/usr/bin/sudo -n /usr/local/sbin/messenger-firewall"])
+        values = self.unit_values("vapula.service")
+        self.assertEqual(values["ExecStartPre"], ["/usr/bin/sudo -n /usr/local/sbin/vapula-firewall"])
         env = values["Environment"]
         for setting in ("FLEET_TEAM_MCP_HOST=172.17.0.1", "FLEET_TEAM_MCP_PORT=8801",
-                        "FLEET_TEAM_MCP_URL=http://172.17.0.1:8801/team-mcp", "FLEET_MESSENGER_PORT=8800"):
+                        "FLEET_TEAM_MCP_URL=http://172.17.0.1:8801/team-mcp", "VAPULA_PORT=8800"):
             self.assertIn(setting, env)
 
     def test_scans_wait_for_messenger_and_its_firewall_at_boot(self):
-        self.assertIn("fleet-messenger.service", " ".join(self.unit_values("agent-fleet-scan.service")["After"]))
+        self.assertIn("vapula.service", " ".join(self.unit_values("agent-fleet-scan.service")["After"]))
 
     PORTS_OPEN_8800 = "172.17.0.1:8800 blocked\n172.20.0.1:8800 open\n192.168.1.154:8800 blocked\n8801 closed"
 
@@ -516,7 +542,7 @@ class DeployTests(unittest.TestCase):
         for url in ("http://$a:8800/", "http://172.17.0.1:8801/"):
             self.assertIn(url, check)
         self.assertIn("$(seq 30);", check)
-        self.assertLess(self.index(log, "systemctl --user restart fleet-messenger.service"),
+        self.assertLess(self.index(log, "systemctl --user restart vapula.service"),
                         self.index(log, "--network fleet-workers"))
         self.assertIn("worker ports: 172.17.0.1:8800 blocked", result.stdout)
 
@@ -632,7 +658,7 @@ class DeployTests(unittest.TestCase):
     def test_isolated_worker_network_is_created_before_the_image_and_scan_timer(self):
         _, log = self.deploy()
         # messenger-firewall creates it (test_vapula_firewall_creates_a_missing_network_as_deploy_did).
-        network = self.index(log, "sudo /usr/local/sbin/messenger-firewall network")
+        network = self.index(log, "sudo /usr/local/sbin/vapula-firewall network")
         self.assertLess(network, self.index(log, "docker build"))
         self.assertLess(network, self.index(log, "enable --now agent-fleet-scan.timer"))
 
@@ -740,14 +766,14 @@ class DeployTests(unittest.TestCase):
         self.assertTrue(any("py_compile" in line and "/vapula/engine.py" in line for line in log))
         self.assertNotIn("playwright-backend", script)
         self.assertIn("vapula-ui/dist", script)
-        ui = self.index(log, "agent-fleet/messenger-ui")
-        unit = self.index(log, "fleet-messenger.service")
+        ui = self.index(log, "agent-fleet/vapula-ui")
+        unit = self.index(log, "vapula.service")
         deps = self.index(log, "uv pip install --python")
         self.assertLess(staged, ui)
         self.assertLess(deps, ui)
         self.assertLess(ui, unit)
-        start = next(line for line in log if "enable fleet-messenger.service" in line)
-        self.assertIn("if [ -f $HOME/.config/agent-fleet/messenger.json ]", start)
+        start = next(line for line in log if "enable vapula.service" in line)
+        self.assertIn("if [ -f $HOME/.config/vapula/config.json ]", start)
         self.assertIn("not started", start)
 
     def test_scan_timer_keeps_its_pre_deploy_state(self):
@@ -796,12 +822,12 @@ class DeployTests(unittest.TestCase):
 
     def test_vapula_restarts_only_with_no_direct_workers_running(self):
         result, log = self.deploy(direct="")
-        self.assertLess(self.index(log, "enable fleet-messenger.service"),
-                        self.index(log, "systemctl --user restart fleet-messenger.service"))
-        self.assertIn("messenger restarted", result.stdout)
+        self.assertLess(self.index(log, "enable vapula.service"),
+                        self.index(log, "systemctl --user restart vapula.service"))
+        self.assertIn("vapula restarted", result.stdout)
         result, log = self.deploy(direct="abc123")
-        self.assertFalse([line for line in log if "restart fleet-messenger.service" in line])
-        self.assertIn("messenger restart pending", result.stderr)
+        self.assertFalse([line for line in log if "restart vapula.service" in line])
+        self.assertIn("vapula restart pending", result.stderr)
 
     def test_pending_messenger_restart_names_blockers_and_unrecorded_ones(self):
         from vapula.store import Store
@@ -811,9 +837,9 @@ class DeployTests(unittest.TestCase):
             thread = store.create_direct("local", "lab/repo", "task")
             attempt = store.new_attempt(thread, "main", "/w", "local")
             store.update_attempt(attempt, container="fleet-direct-live")
-            with unittest.mock.patch.dict(os.environ, {"FLEET_MESSENGER_DB": str(db)}):
+            with unittest.mock.patch.dict(os.environ, {"VAPULA_DB": str(db)}):
                 result, log = self.deploy(direct="fleet-direct-live\nfleet-direct-legacy")
-        self.assertFalse([line for line in log if "restart fleet-messenger.service" in line])
+        self.assertFalse([line for line in log if "restart vapula.service" in line])
         self.assertIn("fleet-direct-live\tlive", result.stderr)
         self.assertIn("fleet-direct-legacy\tunrecorded", result.stderr)
         self.assertIn("docker rm --force --volumes NAME", result.stderr)
@@ -824,11 +850,11 @@ class DeployTests(unittest.TestCase):
     def test_pending_messenger_restart_without_a_report_still_lists_blockers(self):
         # A failing report (here: the store path is a directory) falls back to names.
         with tempfile.TemporaryDirectory() as not_a_db, \
-                unittest.mock.patch.dict(os.environ, {"FLEET_MESSENGER_DB": not_a_db}):
+                unittest.mock.patch.dict(os.environ, {"VAPULA_DB": not_a_db}):
             result, _ = self.deploy(direct="fleet-direct-a")
         self.assertIn("  fleet-direct-a\n", result.stderr)
         self.assertNotIn("unrecorded", result.stderr)
-        self.assertIn("messenger restart pending", result.stderr)
+        self.assertIn("vapula restart pending", result.stderr)
 
     def test_broker_unit_is_sandboxed_without_needing_user_namespaces(self):
         unit = (SRC / "fleet-broker.service").read_text()
@@ -893,7 +919,7 @@ class DeployTests(unittest.TestCase):
     def test_units_that_need_sudo_and_docker_bind_mounts_stay_unnamespaced(self):
         # PrivateUsers (implied in user units) defeats setuid sudo, and
         # PrivateTmp hides /tmp/fleet-verify-* from the Docker daemon.
-        for name in ("agent-fleet-scan.service", "fleet-messenger.service"):
+        for name in ("agent-fleet-scan.service", "vapula.service"):
             with self.subTest(name):
                 values = self.unit_values(name)
                 for key in ("ProtectSystem", "PrivateTmp", "PrivateUsers", "ProtectHome",
@@ -908,15 +934,63 @@ class DeployTests(unittest.TestCase):
         self.assertIn("mkdir -p $HOME/.local/state/agent-fleet", log[watchdog])
         self.assertLess(self.index(log, "agent-fleet/beads/fleet/.beads"), watchdog)
 
+    def old_home(self, root):
+        """A devhost home as it was before vap-oek8.3: Vapula as fleet-messenger."""
+        home = Path(root) / "home"
+        for relative, text in {".config/agent-fleet/messenger.json": "{}",
+                               ".config/agent-fleet/messenger-gitea-token": "gitea",
+                               ".config/agent-fleet/fleet-settings.json": "{}",
+                               ".config/systemd/user/fleet-messenger.service": "[Unit]",
+                               ".local/state/fleet-messenger/messenger.db": "db",
+                               ".local/state/fleet-messenger/messenger.db-wal": "wal",
+                               "agent-fleet/messenger-token": "token",
+                               "agent-fleet/messenger-venv/bin/python": "",
+                               "agent-fleet/messenger-ui/index.html": ""}.items():
+            (home / relative).parent.mkdir(parents=True, exist_ok=True)
+            (home / relative).write_text(text)
+        return home
+
+    def test_the_first_deploy_moves_fleet_messenger_to_vapula_before_the_restart(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = self.old_home(root)
+            result, log = self.deploy(migrate_home=home)
+            files = sorted(str(p.relative_to(home)) for p in home.rglob("*") if p.is_file())
+        self.assertEqual(files, [".config/agent-fleet/fleet-settings.json", ".config/vapula/config.json",
+                                 ".config/vapula/gitea-token", ".local/state/vapula/vapula.db",
+                                 ".local/state/vapula/vapula.db-wal", "agent-fleet/vapula-token"])
+        move = self.index(log, "disable --now fleet-messenger.service")
+        self.assertLess(move, self.index(log, "systemctl --user restart vapula.service"))
+        self.assertIn("EXEC systemctl --user disable --now fleet-messenger.service", log)
+        self.assertIn("EXEC systemctl --user enable vapula.service", log)
+        self.assertIn("vapula: moved from fleet-messenger.service", result.stdout)
+
+    def test_a_second_move_never_overwrites_what_the_first_one_moved(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = self.old_home(root)
+            (home / ".config/vapula").mkdir(parents=True)
+            (home / ".config/vapula/config.json").write_text("kept")
+            self.deploy(migrate_home=home)
+            self.assertEqual((home / ".config/vapula/config.json").read_text(), "kept")
+            self.assertEqual((home / ".config/agent-fleet/messenger.json").read_text(), "{}")
+
+    def test_the_move_waits_for_running_direct_workers(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = self.old_home(root)
+            result, log = self.deploy(migrate_home=home, direct="fleet-direct-abc")
+            self.assertTrue((home / ".local/state/fleet-messenger/messenger.db").exists())
+        self.assertFalse([line for line in log if "fleet-messenger.service" in line and "disable" in line])
+        self.assertFalse([line for line in log if "restart vapula.service" in line])
+        self.assertIn("deploy again", result.stderr)
+
     def test_avatars_directory_exists_before_messenger_is_enabled(self):
         _, log = self.deploy()
-        messenger = self.index(log, "install -m 0644 /tmp/fleet-messenger.service")
+        messenger = self.index(log, "install -m 0644 /tmp/vapula.service")
         line = log[messenger]
         self.assertIn("install -d -m 0755 $HOME/agent-fleet/avatars", line)
-        self.assertLess(line.index("agent-fleet/avatars"), line.index("enable fleet-messenger.service"))
+        self.assertLess(line.index("agent-fleet/avatars"), line.index("enable vapula.service"))
 
     def test_units_leave_models_endpoint_and_threshold_to_the_settings(self):
-        for unit in ("fleet-messenger.service", "agent-fleet-scan.service"):
+        for unit in ("vapula.service", "agent-fleet-scan.service"):
             text = (SRC / unit).read_text()
             for name in ("FLEET_OPENCODE_MODEL", "FLEET_CLAUDE_MODEL", "FLEET_OPENCODE_BASE_URL",
                          "FLEET_USAGE_THRESHOLD"):
@@ -936,8 +1010,8 @@ class DeployTests(unittest.TestCase):
         self.assertIn("up -d --wait --remove-orphans", log[up])  # drops the old local SearXNG
         self.assertLess(log[up].index("up -d --wait"), log[up].index("FLEET_SEARXNG_MCP_URL"))
         self.assertLess(up, self.index(log, "enable --now agent-fleet-scan.timer"))
-        self.assertLess(up, self.index(log, "enable fleet-messenger.service"))
-        for unit in ("fleet-messenger.service", "agent-fleet-scan.service"):
+        self.assertLess(up, self.index(log, "enable vapula.service"))
+        for unit in ("vapula.service", "agent-fleet-scan.service"):
             with self.subTest(unit):
                 self.assertIn("EnvironmentFile=-%h/.config/agent-fleet/search.env",
                               (SRC / unit).read_text())
@@ -948,9 +1022,9 @@ class DeployTests(unittest.TestCase):
         self.assertLess(log[start].index("restart fleet-catalog.service"), log[start].index("/health"))
         self.assertLess(log[start].index("/health"), log[start].index("catalog.env"))
         self.assertLess(start, self.index(log, "enable --now agent-fleet-scan.timer"))
-        self.assertLess(start, self.index(log, "enable fleet-messenger.service"))
+        self.assertLess(start, self.index(log, "enable vapula.service"))
         self.assertIn("'catalog/*.py'", (SRC / "deploy.sh").read_text())
-        for unit in ("fleet-messenger.service", "agent-fleet-scan.service"):
+        for unit in ("vapula.service", "agent-fleet-scan.service"):
             with self.subTest(unit):
                 self.assertIn("EnvironmentFile=-%h/.config/agent-fleet/catalog.env",
                               (SRC / unit).read_text())
@@ -963,14 +1037,14 @@ class DeployTests(unittest.TestCase):
         self.assertNotIn("0.0.0.0:", compose.replace("MCP_HTTP_HOST=0.0.0.0", ""))
 
     def test_vapula_unit_is_a_plain_lan_service_without_test_overrides(self):
-        unit = (SRC / "fleet-messenger.service").read_text()
-        self.assertNotIn("FLEET_MESSENGER_SKIP_WRITE_CHECK", unit)
-        self.assertIn("FLEET_MESSENGER_PORT=8800", unit)
+        unit = (SRC / "vapula.service").read_text()
+        self.assertNotIn("VAPULA_SKIP_WRITE_CHECK", unit)
+        self.assertIn("VAPULA_PORT=8800", unit)
         self.assertIn("Restart=on-failure", unit)
         self.assertIn("-m vapula", unit)
-        self.assertIn("messenger-venv/bin/python", unit)
-        self.assertIn("FLEET_GITEA_TOKEN_FILE=%h/.config/agent-fleet/messenger-gitea-token", unit)
-        self.assertIn("Environment=FLEET_MESSENGER_BEADS_DIR=%h/agent-fleet/beads/messenger", unit)
+        self.assertIn("vapula-venv/bin/python", unit)
+        self.assertIn("FLEET_GITEA_TOKEN_FILE=%h/.config/vapula/gitea-token", unit)
+        self.assertIn("Environment=VAPULA_BEADS_DIR=%h/agent-fleet/beads/messenger", unit)
         self.assertIn("Environment=BD_BIN=%h/.local/bin/bd", unit)
 
     IO_DROP_INS = {"system.conf.d/io-accounting.conf": ("system.conf.d/io-accounting.conf",

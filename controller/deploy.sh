@@ -178,13 +178,13 @@ ssh "$HOST" "sudo python3 -m py_compile ${remote_files}"
 # Workers get their own bridge with inter-container traffic disabled, so one
 # worker can never reach another's server. Created idempotently before
 # the image build, and so before the scan timer can launch a worker on it.
-# messenger-firewall (vap-ggvs.15) is the one place its flags are written:
+# vapula-firewall (vap-ggvs.15) is the one place its flags are written:
 # Vapula's unit runs it before every start, and it creates a missing
 # network the same way. `network` only creates it; the port rules that keep
 # workers off Vapula's port 8800 are applied when Vapula restarts below.
-scp "$SRC/messenger-firewall.sh" "$HOST:$remote_stage/"
-ssh "$HOST" "sudo install -m 0755 -o root -g root '$remote_stage/messenger-firewall.sh' /usr/local/sbin/messenger-firewall \
-  && sudo /usr/local/sbin/messenger-firewall network"
+scp "$SRC/vapula-firewall.sh" "$HOST:$remote_stage/"
+ssh "$HOST" "sudo install -m 0755 -o root -g root '$remote_stage/vapula-firewall.sh' /usr/local/sbin/vapula-firewall \
+  && sudo /usr/local/sbin/vapula-firewall network"
 # An existing network is never recreated (workers may be attached), so prove
 # it still isolates workers rather than trusting whoever created it.
 icc="$(ssh "$HOST" "docker network inspect -f '{{index .Options \"com.docker.network.bridge.enable_icc\"}}' fleet-workers")"
@@ -215,7 +215,7 @@ fi
 # so a successful build trims both. Under the containerd image store a dangling
 # image holds the cache records it was built from, so builder prune frees
 # nothing until those images go: dangling images go first (an image a container
-# uses or a tag such as messenger-active names is never dangling). Then cache
+# uses or a tag such as vapula-active names is never dangling). Then cache
 # records unused for BUILD_CACHE_AGE go. An age, not a size: the build that just
 # ran used every record the next build needs, and one full build's records
 # (over 8 GB) outgrew a size cap, so each deploy rebuilt from scratch. --all
@@ -372,10 +372,10 @@ esac
 
 # The scanner and Vapula share one venv: OpenCode workers need httpx.
 # It must exist before the scan timer runs the scanner from it.
-scp "$SRC/vapula-requirements.txt" "$HOST:/tmp/fleet-messenger-requirements.txt"
-ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fleet/messenger-venv \
-  && uv pip install --python \$HOME/agent-fleet/messenger-venv/bin/python -r /tmp/fleet-messenger-requirements.txt \
-  && rm -f /tmp/fleet-messenger-requirements.txt"
+scp "$SRC/vapula-requirements.txt" "$HOST:/tmp/vapula-requirements.txt"
+ssh "$HOST" "uv venv --allow-existing --python /usr/bin/python3 \$HOME/agent-fleet/vapula-venv \
+  && uv pip install --python \$HOME/agent-fleet/vapula-venv/bin/python -r /tmp/vapula-requirements.txt \
+  && rm -f /tmp/vapula-requirements.txt"
 
 # Keep the host timer and the deployed scanner in lockstep.  The unit runs the
 # scanner on the host from the controller directory against host-owned Beads
@@ -400,43 +400,71 @@ ssh "$HOST" "mkdir -p \$HOME/.local/state/agent-fleet \
  && systemctl --user enable --now agent-fleet-watchdog.timer"
 
 # Vapula. The UI is built here, never on the host, and only dist/ is
-# shipped. The unit starts only once ~/.config/agent-fleet/messenger.json
+# shipped. The unit starts only once ~/.config/vapula/config.json
 # exists: contacts and password hashes are the owner's to create. Unfinished
 # OpenCode turns cannot resume after a Vapula restart, so the restart waits
 # while any direct worker runs, and also when that cannot be checked.
 # Agent pictures live in ~/agent-fleet/avatars, outside the UI directory that
 # each deploy replaces. On first start Vapula writes
-# ~/.config/agent-fleet/fleet-settings.json from messenger.json and the
+# ~/.config/agent-fleet/fleet-settings.json from config.json and the
 # bundled portraits; after that the settings page owns agents and models.
 (cd "$SRC/vapula-ui" && npm ci && npm run build)
-tar -C "$SRC/vapula-ui/dist" -cf - . | ssh "$HOST" "rm -rf \$HOME/agent-fleet/messenger-ui \
-  && mkdir -p \$HOME/agent-fleet/messenger-ui && tar -C \$HOME/agent-fleet/messenger-ui -xf -"
-scp "$SRC/fleet-messenger.service" "$HOST:/tmp/fleet-messenger.service"
-messenger_state="$(ssh "$HOST" "install -d -m 0755 \$HOME/agent-fleet/avatars \
-  && install -m 0644 /tmp/fleet-messenger.service \$HOME/.config/systemd/user/fleet-messenger.service \
-  && rm -f /tmp/fleet-messenger.service && systemctl --user daemon-reload \
-  && if [ -f \$HOME/.config/agent-fleet/messenger.json ]; then systemctl --user enable fleet-messenger.service \
-       && echo 'messenger: enabled'; \
-     else echo 'messenger: no ~/.config/agent-fleet/messenger.json; not started'; fi")"
-echo "$messenger_state"
-messenger_restarted=no
-if [[ "$messenger_state" == *"messenger: enabled"* ]]; then
+tar -C "$SRC/vapula-ui/dist" -cf - . | ssh "$HOST" "rm -rf \$HOME/agent-fleet/vapula-ui \
+  && mkdir -p \$HOME/agent-fleet/vapula-ui && tar -C \$HOME/agent-fleet/vapula-ui -xf -"
+scp "$SRC/vapula.service" "$HOST:/tmp/vapula.service"
+# Before vap-oek8.3 Vapula ran as fleet-messenger.service with its config in
+# ~/.config/agent-fleet/messenger.json and its database in
+# ~/.local/state/fleet-messenger. While that unit is installed, vapula.service
+# is not enabled (both would bind 8800 at boot): the move happens below with
+# the restart, once no direct worker runs, because the database moves with
+# Vapula stopped.
+vapula_state="$(ssh "$HOST" "install -d -m 0755 \$HOME/agent-fleet/avatars \
+  && install -m 0644 /tmp/vapula.service \$HOME/.config/systemd/user/vapula.service \
+  && rm -f /tmp/vapula.service && systemctl --user daemon-reload \
+  && if [ -f \$HOME/.config/systemd/user/fleet-messenger.service ]; then echo 'vapula: migrate'; \
+     elif [ -f \$HOME/.config/vapula/config.json ]; then systemctl --user enable vapula.service \
+       && echo 'vapula: enabled'; \
+     else echo 'vapula: no ~/.config/vapula/config.json; not started'; fi")"
+echo "$vapula_state"
+vapula_restarted=no
+if [[ "$vapula_state" == *"vapula: enabled"* || "$vapula_state" == *"vapula: migrate"* ]]; then
   if ! direct_workers="$(ssh "$HOST" "docker ps --format '{{.Names}}' --filter name=^fleet-direct-")"; then
     direct_workers="unknown"
   fi
   if [ -z "$direct_workers" ]; then
+    if [[ "$vapula_state" == *"vapula: migrate"* ]]; then
+      # Each move happens once: a target that exists is never overwritten,
+      # so a re-run after a partial move picks up where it stopped.
+      ssh "$HOST" "set -e; systemctl --user disable --now fleet-messenger.service; \
+        mv_once() { if [ -e \"\$1\" ] && [ ! -e \"\$2\" ]; then mv \"\$1\" \"\$2\"; fi; }; \
+        install -d -m 0700 \$HOME/.config/vapula \$HOME/.local/state/vapula; \
+        mv_once \$HOME/.config/agent-fleet/messenger.json \$HOME/.config/vapula/config.json; \
+        mv_once \$HOME/.config/agent-fleet/messenger-gitea-token \$HOME/.config/vapula/gitea-token; \
+        mv_once \$HOME/agent-fleet/messenger-token \$HOME/agent-fleet/vapula-token; \
+        for suffix in '' -wal -shm; do \
+          mv_once \$HOME/.local/state/fleet-messenger/messenger.db\$suffix \$HOME/.local/state/vapula/vapula.db\$suffix; \
+        done; \
+        rmdir \$HOME/.local/state/fleet-messenger 2>/dev/null || true; \
+        rm -f \$HOME/.config/systemd/user/fleet-messenger.service; \
+        rm -rf \$HOME/agent-fleet/messenger-venv \$HOME/agent-fleet/messenger-ui; \
+        sudo rm -f /usr/local/sbin/messenger-firewall; \
+        docker image rm fleet-worker:messenger-active >/dev/null 2>&1 || true; \
+        systemctl --user daemon-reload; \
+        if [ -f \$HOME/.config/vapula/config.json ]; then systemctl --user enable vapula.service; fi"
+      echo "vapula: moved from fleet-messenger.service"
+    fi
     # The port rules change what workers can reach, so they are applied with
     # the restart and never under a running job; the unit's ExecStartPre
     # applies them again before Vapula can launch a worker.
-    ssh "$HOST" "sudo /usr/local/sbin/messenger-firewall && systemctl --user restart fleet-messenger.service"
-    messenger_restarted=yes
-    echo "messenger restarted"
+    ssh "$HOST" "sudo /usr/local/sbin/vapula-firewall && systemctl --user restart vapula.service"
+    vapula_restarted=yes
+    echo "vapula restarted"
     # The package was called messenger before vap-oek8.2. Its old copy goes
     # only once the restarted service runs from vapula/: a running Vapula
     # still imports from it lazily.
     ssh "$HOST" "sudo rm -rf ${DEST}/messenger ${DEST}/fleet/messenger_client.py"
   else
-    echo "messenger restart pending: direct workers are running and would be interrupted." >&2
+    echo "vapula restart pending: direct workers are running and would be interrupted." >&2
     # Name each blocker and say whether Vapula's store knows it. Vapula
     # reaps only containers it recorded (Docker is shared), so an unrecorded
     # one (started before names were recorded, or lost in a crash) would
@@ -455,7 +483,11 @@ if [[ "$messenger_state" == *"messenger: enabled"* ]]; then
     elif [ "$direct_workers" != unknown ]; then
       sed 's/^/  /' <<<"$direct_workers" >&2
     fi
-    echo "  once none run: ssh ${HOST} systemctl --user restart fleet-messenger.service" >&2
+    if [[ "$vapula_state" == *"vapula: migrate"* ]]; then
+      echo "  once none run, deploy again: Vapula still runs as fleet-messenger.service until then" >&2
+    else
+      echo "  once none run: ssh ${HOST} systemctl --user restart vapula.service" >&2
+    fi
   fi
 fi
 
@@ -466,7 +498,7 @@ fi
 # a Vapula restarted by this deploy has bound it. While the restart is
 # pending the rules may not be applied yet, so both are only reported then.
 tries=1
-[ "$messenger_restarted" = yes ] && tries=30
+[ "$vapula_restarted" = yes ] && tries=30
 ports="$(ssh "$HOST" "lan=\$(ip -4 route get 1.1.1.1 | grep -o 'src [0-9.]*' | cut -d' ' -f2); \
   gateway=\$(docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}' fleet-workers); \
   docker run --rm --network fleet-workers fleet-worker:latest bash -c '\
@@ -482,14 +514,14 @@ if [ "$((blocked + open))" -ne 3 ]; then
   exit 1
 fi
 if [ "$open" -gt 0 ]; then
-  if [ "$messenger_restarted" = yes ]; then
+  if [ "$vapula_restarted" = yes ]; then
     echo "fleet workers can reach Vapula's port 8800: $(tr '\n' ' ' <<<"$ports")" >&2
     exit 1
   fi
-  echo "fleet workers still reach Vapula's port 8800; messenger-firewall applies at Vapula's next start" >&2
+  echo "fleet workers still reach Vapula's port 8800; vapula-firewall applies at Vapula's next start" >&2
 fi
 if [[ "$ports" != *"8801 open"* ]]; then
-  if [ "$messenger_restarted" = yes ]; then
+  if [ "$vapula_restarted" = yes ]; then
     echo "fleet workers cannot reach Vapula's worker listener on 172.17.0.1:8801" >&2
     exit 1
   fi

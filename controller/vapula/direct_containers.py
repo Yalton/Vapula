@@ -26,8 +26,8 @@ from pathlib import Path
 
 def default_db() -> Path:
     # Same resolution as vapula.__main__, which the unit runs.
-    return Path(os.environ.get("FLEET_MESSENGER_DB")
-                or Path.home() / ".local/state/fleet-messenger/messenger.db")
+    return Path(os.environ.get("VAPULA_DB")
+                or Path.home() / ".local/state/vapula/vapula.db")
 
 
 def classify(names: list[str], db: Path) -> dict[str, str]:

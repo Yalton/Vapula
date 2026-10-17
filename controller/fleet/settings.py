@@ -2,7 +2,7 @@
 
 Vapula writes it (from its settings page); Vapula and the scanner read
 it. It holds no secrets: the owner password and API clients stay in
-messenger.json, credentials with the broker.
+config.json, credentials with the broker.
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ OLD_LOCAL_MODEL = "nemotron-lightning:128k"
 # Today's personas, by contact id: (name, handle, bundled portrait in the UI build).
 PERSONAS = {"local": ("Forge", "forge", "forge.webp"), "claude": ("Clio", "clio", "clio.webp"),
             "codex": ("Vector", "vector", "vector.webp"), "frontier": ("Nova", "nova", "nova.webp")}
-# Migrated when messenger.json has no contacts: today's four agents.
+# Migrated when config.json has no contacts: today's four agents.
 DEFAULT_CONTACTS = (
     {"id": "local", "tier": "local", "provider": None, "modes": ["tickets", "direct"]},
     {"id": "claude", "tier": "frontier", "provider": "claude", "modes": ["direct"]},
@@ -442,12 +442,12 @@ def skills_dir() -> Path:
     return Path(os.environ.get("FLEET_SKILLS_DIR") or Path.home() / "agent-fleet/skills")
 
 
-def messenger_config_path() -> Path:
-    return Path(os.environ.get("FLEET_MESSENGER_CONFIG") or Path.home() / ".config/agent-fleet/messenger.json")
+def vapula_config_path() -> Path:
+    return Path(os.environ.get("VAPULA_CONFIG") or Path.home() / ".config/vapula/config.json")
 
 
 def ui_dir() -> Path:
-    return Path(os.environ.get("FLEET_MESSENGER_UI") or Path.home() / "agent-fleet/messenger-ui")
+    return Path(os.environ.get("VAPULA_UI") or Path.home() / "agent-fleet/vapula-ui")
 
 
 def last_good_path(path) -> Path:
@@ -570,10 +570,10 @@ def scrub_team(team, agent_id, agents, max_direct_workers):
     return scrubbed
 
 
-def migrate(messenger_config=None, *, ui=None, avatars=None, copy_avatars=True) -> dict:
+def migrate(vapula_config=None, *, ui=None, avatars=None, copy_avatars=True) -> dict:
     """Today's fleet as a settings document (version 1).
 
-    messenger.json contacts (or today's four when it has none) with the
+    config.json contacts (or today's four when it has none) with the
     hard-coded personas, the env/default models, the worker limit and the
     usage threshold. Every ticket tier keeps an agent, because the scanner
     works local and frontier tickets today whatever the contacts say.
@@ -581,7 +581,7 @@ def migrate(messenger_config=None, *, ui=None, avatars=None, copy_avatars=True) 
     avatars directory; without it every agent shows its initial.
     """
     try:
-        raw = json.loads(Path(messenger_config or messenger_config_path()).read_text())
+        raw = json.loads(Path(vapula_config or vapula_config_path()).read_text())
     except (OSError, ValueError):
         raw = {}
     raw = raw if isinstance(raw, dict) else {}
@@ -701,7 +701,7 @@ def _read(path):
     return validate(upgrade(raw) if needs_upgrade(raw) else raw)
 
 
-def load(path=None, *, create=True, messenger_config=None) -> Settings:
+def load(path=None, *, create=True, vapula_config=None) -> Settings:
     """Read and validate the settings file.
 
     A missing file is restored from its last-good copy; with none, migrated
@@ -728,7 +728,7 @@ def load(path=None, *, create=True, messenger_config=None) -> Settings:
                     _write_json(path, _raw(last_good_path(path)))  # an old copy is upgraded below
                     print(f"fleet settings: restored {path} from its last-good copy", file=sys.stderr)
         else:
-            settings = validate(migrate(messenger_config, copy_avatars=create))
+            settings = validate(migrate(vapula_config, copy_avatars=create))
             if create:
                 _write_json(path, settings.to_json())
                 _write_json(last_good_path(path), settings.to_json())
@@ -768,7 +768,7 @@ def _quiet_stamp(path):
         return None
 
 
-def current(path=None, *, create=True, messenger_config=None) -> Settings:
+def current(path=None, *, create=True, vapula_config=None) -> Settings:
     """load(), re-read only when the file's mtime or size changes.
 
     A failed re-read (or stat) is logged once and the last good value keeps
@@ -788,7 +788,7 @@ def current(path=None, *, create=True, messenger_config=None) -> Settings:
     try:
         if stat_error:
             raise stat_error
-        settings = load(path, create=create, messenger_config=messenger_config)
+        settings = load(path, create=create, vapula_config=vapula_config)
     except (OSError, SettingsError) as exc:
         message = f"{path}: {exc}"
         if _errors.get(path) != message:

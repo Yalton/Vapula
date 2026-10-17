@@ -40,7 +40,7 @@ class ConfigTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
-        self.path = Path(self.dir.name) / "messenger.json"
+        self.path = Path(self.dir.name) / "config.json"
         self.data = {
             "contacts": [{"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["direct"]},
                          {"id": "claude", "name": "Claude", "tier": "frontier", "provider": "claude",
@@ -118,7 +118,7 @@ class ApiTokenCliTests(unittest.TestCase):
         self.addCleanup(env.stop)
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
-        self.path = Path(self.dir.name) / "messenger.json"
+        self.path = Path(self.dir.name) / "config.json"
         self.path.write_text(json.dumps({
             "contacts": [{"id": "local", "name": "Local", "tier": "local", "provider": None, "modes": ["direct"]}],
             "password_scrypt": config.hash_password("pw")}))
