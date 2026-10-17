@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import uuid
 
-from .maintenance_ecosystems import ECOSYSTEMS, Component, Inventory
+from .maintenance_ecosystems import ECOSYSTEMS, Component, DependencyGrowth, Inventory
 
 GO_IMAGE = ("golang:1.26.8-bookworm@sha256:"
             "dc9ad6c05acc7a88e5b71bde60a5fe3bd4b9f0db209011711b464107438a8107")
@@ -157,6 +157,53 @@ def _reachability_from_json(output):
     return levels
 
 
+def _go_requires(go_mod):
+    """Map each required module in go.mod text to whether it is direct."""
+    requires, in_block = {}, False
+    for line in (go_mod or "").splitlines():
+        code, _, comment = line.partition("//")
+        fields = code.split()
+        if in_block:
+            if fields == [")"]:
+                in_block = False
+            elif len(fields) >= 2:
+                requires[fields[0]] = "indirect" not in comment.split()
+        elif fields[:2] == ["require", "("]:
+            in_block = True
+        elif fields[:1] == ["require"] and len(fields) >= 3:
+            requires[fields[1]] = "indirect" not in comment.split()
+    return requires
+
+
+_IMPORT_PATH = re.compile(r'^\s*(?:import\s+)?(?:[\w.]+\s+)?"([^"]+)"')
+
+
+def _go_imports(source):
+    """Import paths of one Go file, read from its import declarations."""
+    paths, in_block = set(), False
+    for line in (source or "").splitlines():
+        stripped = line.strip()
+        if in_block:
+            if stripped.startswith(")"):
+                in_block = False
+                continue
+            match = _IMPORT_PATH.match(line)
+        elif re.match(r"import\s*\(", stripped):
+            in_block = True
+            match = None
+        elif stripped.startswith("import"):
+            match = _IMPORT_PATH.match(line)
+        else:
+            match = None
+        if match:
+            paths.add(match.group(1))
+    return paths
+
+
+def _imports_module(imports, module):
+    return any(path == module or path.startswith(module + "/") for path in imports)
+
+
 class GoEcosystem:
     name = "go"
     osv_ecosystem = "Go"
@@ -171,6 +218,33 @@ class GoEcosystem:
                                 direct=not row.get("indirect"), test_only=False)
                       for row in raw.get("modules", [])]
         return Inventory(components=components, gaps=list(raw.get("gaps", [])), raw=raw)
+
+    def dependency_growth(self, read_before, read_after, changed):
+        """Compare go.mod requires before and after the candidate.
+
+        A new require is reported when it is direct (no `// indirect` comment)
+        or when only added or changed `*_test.go` files import it. A new module
+        is test-only when none of the candidate's changed non-test .go files
+        import it. Unchanged files cannot import a module go.mod did not
+        require, so scanning the changed files is enough.
+        """
+        before, after = _go_requires(read_before("go.mod")), _go_requires(read_after("go.mod"))
+        new = sorted(set(after) - set(before))
+        if not new:
+            return []
+        tests, sources = set(), set()
+        for name in changed:
+            if not name.endswith(".go"):
+                continue
+            imports = _go_imports(read_after(name))
+            (tests if name.endswith("_test.go") else sources).update(imports)
+        growth = []
+        for module in new:
+            test_only = (_imports_module(tests, module)
+                         and not _imports_module(sources, module))
+            if after[module] or test_only:
+                growth.append(DependencyGrowth(module, test_only, after[module]))
+        return growth
 
     def reachability(self, workspace):
         return _reachability_from_json(_govulncheck_source(workspace))

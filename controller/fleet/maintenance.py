@@ -201,8 +201,12 @@ def verify_dependency_candidate(workspace, target, fetch=public_json, *, ecosyst
 
 
 def verify_dependency_change(workspace, target, starting_sha, fetch=public_json, *,
-                             scope_base=None, ecosystem="go"):
+                             scope_base=None, ecosystem="go", allowed_new=frozenset()):
     """Accept a focused dependency fix only when the starting graph was affected.
+
+    A fix may not grow the dependency set: a new direct requirement is refused
+    unless named in `allowed_new` (a swap the owner chose), and a module only
+    the candidate's own added tests use is refused even then.
 
     Git runs only in the controller-owned checkout, never in the worker's tree.
     A dependency assessment may change only the adapter's dependency paths
@@ -243,6 +247,14 @@ def verify_dependency_change(workspace, target, starting_sha, fetch=public_json,
     if len(paths) > 20 or unrelated:
         names = ", ".join(unrelated[:5]) or f"{len(paths)} changed files"
         return False, f"dependency candidate includes unrelated files: {names}"
+    growth = adapter.dependency_growth(
+        show, lambda name: (root / name).read_text() if (root / name).is_file() else None,
+        [path.as_posix() for path in paths])
+    refused = [item for item in growth if item.test_only or item.module not in allowed_new]
+    if refused:
+        names = ", ".join(f"{item.module} ({'used only by added tests' if item.test_only else 'new direct requirement'})"
+                          for item in refused[:5])
+        return False, f"dependency candidate adds dependencies the product does not need: {names}"
     return verify_dependency_candidate(root, target, fetch, ecosystem=ecosystem)
 
 

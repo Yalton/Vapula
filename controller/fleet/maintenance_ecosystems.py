@@ -35,6 +35,17 @@ class Inventory:
     raw: dict = field(default_factory=dict)
 
 
+@dataclass
+class DependencyGrowth:
+    """A requirement a candidate added that the product may not need."""
+    module: str
+    # True when only test files the candidate added import the module. Such a
+    # requirement is never allowed, even for a swap the owner chose.
+    test_only: bool
+    # True when the manifest requires it directly (not merely transitively).
+    direct: bool
+
+
 class Ecosystem(Protocol):
     name: str
     osv_ecosystem: str
@@ -46,6 +57,15 @@ class Ecosystem(Protocol):
     manifest: str
 
     def inventory(self, read_file: ReadFile) -> Inventory: ...
+
+    def dependency_growth(self, read_before: ReadFile, read_after: ReadFile,
+                          changed: list[str]) -> list[DependencyGrowth]:
+        """Return requirements the candidate added that are direct or test-only.
+
+        Transitive additions that come with a moved version are not reported.
+        `changed` lists the repository-relative paths the candidate touched.
+        """
+        ...
 
     def reachability(self, workspace: Path) -> dict[tuple[str, str], int]: ...
 

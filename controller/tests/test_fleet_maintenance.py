@@ -229,6 +229,57 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("unrelated", candidate("v0.1.0", "v0.2.0", [".oldcheck/debug_test.go"])[1])
         self.assertTrue(candidate("v0.1.0", "v0.2.0", ["internal/lib_test.go"], refresh=True)[0])
 
+    def test_dependency_fix_may_not_grow_the_dependency_set(self):
+        target = {"id": "GO-2099-0001", "component": "example.test/lib"}
+        base_mod = "module example.test/pilot\nrequire example.test/lib v0.1.0\n"
+        usage = 'package pilot\n\nimport (\n\t"testing"\n\t"example.test/new/sub"\n)\n'
+
+        def inventory(go_mod, _go_sum=None):
+            version = "v0.2.0" if "lib v0.2.0" in go_mod else "v0.1.0"
+            return {"modules": [{"name": "example.test/lib", "version": version}]}
+
+        def osv(_url, payload=None):
+            return {"results": [{"vulns": ([{"id": target["id"]}]
+                    if query["version"] == "v0.1.0" else [])}
+                    for query in payload["queries"]]}
+
+        def candidate(extra_mod, files, **options):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                subprocess.run(["git", "init", "-q", str(root)], check=True)
+                subprocess.run(["git", "-C", str(root), "config", "user.email", "t@example.test"], check=True)
+                subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+                (root / "go.mod").write_text(base_mod)
+                subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(root), "commit", "-qm", "base"], check=True)
+                base = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                               text=True).strip()
+                (root / "go.mod").write_text(
+                    base_mod.replace("v0.1.0", "v0.2.0") + extra_mod)
+                for name, text in files.items():
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).write_text(text)
+                subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+                with patch.object(maintenance_go, "go_inventory", side_effect=inventory):
+                    return maintenance.verify_dependency_change(root, target, base, osv, **options)
+
+        direct = "require example.test/new v1.0.0\n"
+        passed, detail = candidate(direct, {})
+        self.assertFalse(passed)
+        self.assertIn("example.test/new", detail)
+        self.assertIn("new direct requirement", detail)
+        block = "require (\n\texample.test/new v1.0.0\n)\n"
+        self.assertFalse(candidate(block, {})[0])
+        self.assertFalse(candidate(block, {"internal/new_test.go": usage})[0])
+        passed, detail = candidate(direct, {"internal/new_test.go": usage})
+        self.assertIn("added tests", detail)
+        self.assertTrue(candidate("require example.test/new v1.0.0 // indirect\n", {})[0])
+        self.assertTrue(candidate("require (\n\texample.test/new v1.0.0 // indirect\n)\n", {})[0])
+        self.assertTrue(candidate(direct, {}, allowed_new=frozenset({"example.test/new"}))[0])
+        # Test-only use is never allowed, even for a named module.
+        self.assertFalse(candidate(direct, {"internal/new_test.go": usage},
+                                   allowed_new=frozenset({"example.test/new"}))[0])
+
     def test_application_regression_fails_on_old_source_and_passes_on_candidate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
