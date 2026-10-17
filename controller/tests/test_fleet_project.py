@@ -120,6 +120,19 @@ class MaintenanceEcosystemTests(unittest.TestCase):
                              "python")
             self.assertIs(maintenance_ecosystems.get("python"), adapter)
 
+    def test_abandoned_after_months_defaults_to_18_and_is_bounded(self):
+        self.assertEqual(project.maintenance_policy(self.policy(["go"]))["abandoned_after_months"], 18)
+        for months in (6, 24, 60):
+            raw = json.dumps({"maintenance": {"enabled": True, "ecosystems": ["go"],
+                                              "abandoned_after_months": months}})
+            self.assertEqual(project.maintenance_policy(raw)["abandoned_after_months"], months)
+        for months in (5, 61, 0, True, 18.0, "18", None):
+            raw = json.dumps({"maintenance": {"enabled": True, "ecosystems": ["go"],
+                                              "abandoned_after_months": months}})
+            with self.subTest(months=months), self.assertRaisesRegex(
+                    ValueError, "abandoned_after_months must be between 6 and 60"):
+                project.maintenance_policy(raw)
+
     def test_unknown_or_malformed_ecosystems_are_rejected(self):
         for ecosystems in (["cobol"], [], ["go", "go"], "go", [["go"]], None):
             with self.subTest(ecosystems=ecosystems), self.assertRaises(ValueError):

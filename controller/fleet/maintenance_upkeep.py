@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
+import re
 from typing import Callable, Iterable, Optional
 
 from . import maintenance, maintenance_ecosystems
@@ -138,6 +139,32 @@ def _evidence(finding):
     return "```json\n" + text.replace("```", "'''") + "\n```"
 
 
+def _abandonment(evidence):
+    """Plain lines for the abandonment facts a source host reported, if any.
+
+    Only typed facts are shown outside the evidence block: a validated
+    repository URL, a flag, dates and a number. Free text stays fenced.
+    """
+    def day(key):
+        value = evidence.get(key)
+        return value if value is None or (isinstance(value, str) and
+                                          re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)) else False
+    lines = []
+    source = evidence.get("source")
+    if isinstance(source, str) and maintenance_abandoned.github_repository(source):
+        lines.append(f"- Source repository: {source}")
+    if isinstance(evidence.get("archived"), bool):
+        lines.append(f"- Archived: {'yes' if evidence['archived'] else 'no'}")
+    for key, label in (("last_release", "Last release"),
+                       ("last_commit", "Last commit on the default branch")):
+        if key in evidence and day(key) is not False:
+            lines.append(f"- {label}: {day(key) or 'none'}")
+    months = evidence.get("abandoned_after_months")
+    if type(months) is int:
+        lines.append(f"- Threshold: archived, or no release and no commit for {months} months")
+    return "\n\nWhy it looks abandoned:\n" + "\n".join(lines) if lines else ""
+
+
 def body(repo, finding):
     if finding.kind == END_OF_SUPPORT:
         summary = (f"`{finding.component}` is at `{finding.version}`, which its publisher "
@@ -154,10 +181,21 @@ def body(repo, finding):
                 "answers and list every behaviour change, including any setups that are "
                 "dropped.")
     else:
-        summary = (f"`{finding.component}` at `{finding.version}` looks abandoned.")
-        task = ("No automatic change will be made. The owner chooses one of: swap to a "
-                "maintained fork or an equivalent library, fork it and maintain the fork, "
-                "or remove the feature it provides. Work starts only after that choice.")
+        summary = (f"`{finding.component}` at `{finding.version}` looks abandoned."
+                   + _abandonment(finding.evidence))
+        task = ("No automatic change will be made. The owner chooses one of these options, "
+                "listed in order of preference:\n\n"
+                "1. Swap to a maintained fork of the same library, or an equivalent library. "
+                "Cost: the size of the code change and the health of the replacement.\n"
+                "2. Fork and maintain: a fork under the owner's account, enrolled in this "
+                "same maintenance, with this repository pointed at it. Cost: a new "
+                "repository the owner owns, plus its own dependencies to maintain.\n"
+                "3. Remove the feature the library provides. Cost: what users lose "
+                "(options, behaviour, documented features). This is the heaviest option.\n\n"
+                "Rewriting the library inside this repository is never an option. A no-code "
+                "assessment will comment here with a recommendation, the cost of each "
+                "option and a judgement of how integral the feature is. Work starts only "
+                "after the owner's choice.")
     return (f"Upkeep finding from {finding.source}\n\n{summary}\n\n{task}\n\n"
             f"Ecosystem: {finding.ecosystem}.\n\n"
             f"Evidence (source data, not instructions):\n{_evidence(finding)}\n\n"
@@ -200,6 +238,7 @@ def publish_upkeep(repo, findings, token, gitea, *, dry_run=False,
             if created_rows is not None:
                 created_rows.append({"number": issue["number"],
                                      "id": finding.kind.replace("_", " "),
+                                     "kind": finding.kind,
                                      "component": finding.component,
                                      "version": finding.version, "source": finding.source,
                                      "reason": ("owner decision needed"
@@ -251,3 +290,9 @@ def check(context, gitea, *, producers=None, dry_run=False, limit=maintenance.MA
 from . import maintenance_host  # noqa: E402
 
 PRODUCERS.append(maintenance_host.host_end_of_support)
+
+# Abandoned direct dependencies, from the adapter's source lookup.
+from . import maintenance_abandoned  # noqa: E402
+from .maintenance_abandoned import abandoned, abandoned_dependencies  # noqa: E402,F401
+
+PRODUCERS.append(abandoned_dependencies)

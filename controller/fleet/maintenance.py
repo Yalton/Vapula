@@ -443,8 +443,17 @@ def is_maintenance_issue(body):
     return "<!-- maintenance:" in (body or "") or "<!-- maintenance-upkeep:" in (body or "")
 
 
-def read_outcome(workspace):
-    """Read a worker's no-patch assessment as constrained, untrusted data."""
+# A no-patch result per target kind: owner decisions get a recommendation for
+# the owner, everything else a triage verdict. None is any non-upkeep target.
+OUTCOME_STATUSES = {"owner_decision": frozenset({"recommendation", "unresolved"})}
+TRIAGE_STATUSES = frozenset({"not_applicable", "unresolved"})
+
+
+def read_outcome(workspace, kind=None):
+    """Read a worker's no-patch assessment as constrained, untrusted data.
+
+    `kind` is the issue's target kind; it decides which statuses are allowed.
+    """
     path = Path(workspace) / OUTCOME_FILE
     if path.is_symlink():
         raise ValueError("maintenance outcome cannot be a symlink")
@@ -456,7 +465,7 @@ def read_outcome(workspace):
         outcome = json.load(handle)
     # Extra keys are ignored: only status and evidence leave this function.
     if (not isinstance(outcome, dict) or not {"status", "evidence"} <= set(outcome)
-            or outcome["status"] not in {"not_applicable", "unresolved"}
+            or outcome["status"] not in OUTCOME_STATUSES.get(kind, TRIAGE_STATUSES)
             or not isinstance(outcome["evidence"], str)
             or not 20 <= len(outcome["evidence"].strip()) <= 4000):
         raise ValueError("invalid maintenance outcome")
@@ -477,10 +486,14 @@ def post_assessment(repo, number, bead_id, outcome, token, gitea):
     if (not isinstance(count, int) or isinstance(count, bool) or count != len(rows)
             or len(rows) >= 1000):
         raise ValueError("maintenance comment absence unproven")
-    label = "Not applicable proposed" if outcome["status"] == "not_applicable" else "Unresolved"
+    label = {"not_applicable": "Not applicable proposed",
+             "recommendation": "Recommendation"}.get(outcome["status"], "Unresolved")
+    after = ("The owner chooses; nothing changes until then. The issue remains open."
+             if outcome["status"] == "recommendation"
+             else "The issue remains open for human review.")
     gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
           {"body": f"Maintenance assessment: {label}\n\n{outcome['evidence']}\n\n"
-                   f"The issue remains open for human review.\n\n{marker}"})
+                   f"{after}\n\n{marker}"})
 
 
 def _missing(exc):

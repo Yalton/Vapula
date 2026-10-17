@@ -139,7 +139,8 @@ class EnrollmentAPITests(unittest.TestCase):
                 patch.object(maintenance, "findings", return_value=[]), \
                 patch.object(maintenance_upkeep, "PRODUCERS", [
                     producer for producer in maintenance_upkeep.PRODUCERS
-                    if producer is not maintenance_host.host_end_of_support]):
+                    if producer not in (maintenance_host.host_end_of_support,
+                                        maintenance_upkeep.abandoned_dependencies)]):
             result = maintenance.scan_repo("o/go", "secret", api, file_at_commit,
                                            Path(self.tmp.name) / "scan")
         self.assertEqual(result["status"], "scanned")

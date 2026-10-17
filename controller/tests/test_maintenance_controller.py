@@ -216,6 +216,104 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertNotIn("pre-release", advisory)
         self.assertEqual(scanner.maintenance_step("plain ticket"), "")
 
+    def test_owner_decision_worker_posts_a_recommendation_without_changes(self):
+        from fleet import maintenance_upkeep
+        body = maintenance_upkeep.body("mine/a", maintenance_upkeep.UpkeepFinding(
+            "owner_decision", "go", "github.com/containrrr/shoutrrr", "v0.8.0",
+            {"archived": True}, "GitHub repository API"))
+        step = scanner.maintenance_step(body)
+        for text in ('"recommendation"', scanner.maintenance.OUTCOME_FILE,
+                     "Do not change any files", "Swap", "Fork and maintain",
+                     "Remove the feature", "heaviest", "how many files and options",
+                     "documentation presents the feature as core", "users depend on it",
+                     "Never propose rewriting the library"):
+            self.assertIn(text, step)
+        self.assertNotIn(scanner.maintenance.REGRESSION_FILE, step)
+        self.assertNotIn("not_applicable", step)
+
+    def decision_issue(self, number=7):
+        from fleet import maintenance_upkeep
+        finding = maintenance_upkeep.UpkeepFinding(
+            "owner_decision", "go", "github.com/containrrr/shoutrrr", "v0.8.0",
+            {"archived": True}, "GitHub repository API")
+        return {"number": number, "title": maintenance_upkeep.title(finding),
+                "body": maintenance_upkeep.body("mine/watchtower", finding), "labels": []}
+
+    def test_filed_owner_decision_queues_one_assessment_bead(self):
+        issue = self.decision_issue()
+        rows = [{"number": 7, "kind": "owner_decision"},
+                {"number": 8, "kind": "end_of_support"}]
+        gets = []
+        def gitea(path, token, method="GET", payload=None):
+            gets.append(path)
+            self.assertEqual((path, method), ("/repos/mine/watchtower/issues/7", "GET"))
+            return issue
+        with patch.object(scanner, "gitea", side_effect=gitea), \
+                patch.object(scanner, "project_settings", return_value={"tier": "local"}), \
+                patch.object(scanner.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scanner.beads, "create", return_value="fleet-a1") as create:
+            self.assertEqual(scanner.queue_decision_assessments("mine/watchtower", rows, "t"),
+                             ["fleet-a1"])
+        create.assert_called_once()
+        call = create.call_args
+        self.assertEqual(call.args[0], issue["title"])
+        self.assertEqual(call.kwargs["body"], issue["body"])
+        self.assertEqual(call.kwargs["labels"], ["tier:local"])
+        # Its own reference: issue sync would close a gitea- bead whose issue
+        # has no agent label as descoped.
+        self.assertEqual(call.kwargs["external_ref"], "upkeep-assessment-mine/watchtower#7")
+        self.assertFalse(call.kwargs["external_ref"].startswith(
+            scanner.sync.external_ref("mine/watchtower", "")))
+        metadata = call.kwargs["metadata"]
+        self.assertEqual((metadata["repo"], metadata["issue"]), ("mine/watchtower", 7))
+        # The controller wrote the text, so it is snapshotted like a trusted pickup.
+        self.assertEqual(metadata[scanner.sync.SNAPSHOT_KEY],
+                         scanner.sync.snapshot_digest(issue["title"], issue["body"]))
+        bead = {"id": "fleet-a1", "title": issue["title"], "description": issue["body"],
+                "metadata": metadata}
+        with patch.object(scanner, "gitea", return_value=issue):
+            task = scanner.work_task(bead, "t")
+        self.assertEqual(task["number"], 7)
+        self.assertTrue(scanner._is_maintenance_bead(bead))
+
+    def test_assessment_is_not_queued_twice_or_for_other_issues(self):
+        issue = self.decision_issue()
+        with patch.object(scanner, "gitea", return_value=issue), \
+                patch.object(scanner, "project_settings", return_value={"tier": "local"}), \
+                patch.object(scanner.beads, "index_by_external_ref", return_value={
+                    "upkeep-assessment-mine/watchtower#7": {"id": "old"}}), \
+                patch.object(scanner.beads, "create") as create:
+            self.assertEqual(scanner.queue_decision_assessments(
+                "mine/watchtower", [{"number": 7, "kind": "owner_decision"}], "t"), [])
+            self.assertEqual(scanner.queue_decision_assessments(
+                "mine/watchtower", [{"number": 9, "kind": "end_of_support"}], "t"), [])
+        create.assert_not_called()
+        plain = {**issue, "body": "edited by hand"}
+        with patch.object(scanner, "gitea", return_value=plain), \
+                patch.object(scanner, "project_settings", return_value={"tier": "local"}), \
+                patch.object(scanner.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scanner.beads, "create") as create, patch("builtins.print"):
+            self.assertEqual(scanner.queue_decision_assessments(
+                "mine/watchtower", [{"number": 7, "kind": "owner_decision"}], "t"), [])
+        create.assert_not_called()
+
+    def test_maintenance_discovery_queues_assessments_for_new_decisions(self):
+        result = {"status": "scanned", "inventory": {"modules": []}, "created": 0,
+                  "deferred": 0, "new_issues": [{"number": 7, "kind": "owner_decision"}]}
+        with patch.object(scanner.maintenance_view, "list_repos", return_value={}), \
+                patch.object(scanner.maintenance_view, "scan"), \
+                patch.object(scanner.maintenance, "scan_repo", return_value=result), \
+                patch.object(scanner, "queue_decision_assessments", return_value=["b"]) as queue, \
+                patch("builtins.print"):
+            self.assertFalse(scanner.run_maintenance_discovery(["mine/watchtower"], "t", False))
+        queue.assert_called_once_with("mine/watchtower", result["new_issues"], "t")
+        with patch.object(scanner.maintenance_view, "list_repos", return_value={}), \
+                patch.object(scanner.maintenance, "scan_repo", return_value=result), \
+                patch.object(scanner, "queue_decision_assessments") as queue, \
+                patch("builtins.print"):
+            scanner.run_maintenance_discovery(["mine/watchtower"], "t", True)
+        queue.assert_not_called()
+
     def test_committed_test_tampering_blocks_refreshed_head(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

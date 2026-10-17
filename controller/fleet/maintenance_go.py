@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import urllib.error
 import uuid
 
 from .maintenance_ecosystems import ECOSYSTEMS, Component, DependencyGrowth, Inventory
@@ -21,6 +22,7 @@ from .maintenance_ecosystems import ECOSYSTEMS, Component, DependencyGrowth, Inv
 GO_IMAGE = ("golang:1.26.8-bookworm@sha256:"
             "dc9ad6c05acc7a88e5b71bde60a5fe3bd4b9f0db209011711b464107438a8107")
 GOVULNCHECK = "golang.org/x/vuln/cmd/govulncheck@v1.9.0"
+GOPROXY = "https://proxy.golang.org"
 log = logging.getLogger(__name__)
 _MODULE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~+/-]*$")
 
@@ -278,6 +280,39 @@ class GoEcosystem:
                 found.append(UpkeepFinding(OWNER_DECISION, self.name, name, version,
                                            {"deprecated": item["Deprecated"]}, source))
         return found
+
+    def direct_dependencies(self, inventory):
+        """(module, version) for each direct module in a raw inventory; replacements win."""
+        return [(row["name"], row["version"])
+                for row in (inventory or {}).get("modules", [])
+                if isinstance(row, dict) and not row.get("indirect")
+                and isinstance(row.get("name"), str) and row["name"]
+                and isinstance(row.get("version"), str) and row["version"]]
+
+    def source_repository(self, module, fetch):
+        """The source repository URL of a module, or None when none is published.
+
+        A github.com path names its repository directly (a /vN or package
+        suffix is dropped). Vanity and gopkg.in paths are resolved through the
+        Go module proxy's `@latest` Origin.URL, which is absent for some
+        modules. Raises when the proxy does not answer.
+        """
+        parts = module.split("/")
+        if parts[0] == "github.com":
+            return f"https://github.com/{parts[1]}/{parts[2]}" if len(parts) >= 3 else None
+        if not _MODULE.fullmatch(module):
+            return None
+        # Module proxy paths escape upper case as "!" plus the lower-case letter.
+        escaped = re.sub(r"[A-Z]", lambda match: "!" + match.group(0).lower(), module)
+        try:
+            latest = fetch(f"{GOPROXY}/{escaped}/@latest")
+        except urllib.error.HTTPError as exc:
+            if exc.code in (404, 410):  # the proxy has no version of it
+                return None
+            raise
+        origin = latest.get("Origin") if isinstance(latest, dict) else None
+        url = origin.get("URL") if isinstance(origin, dict) else None
+        return url if isinstance(url, str) and url else None
 
     def dependency_growth(self, read_before, read_after, changed):
         """Compare go.mod requires before and after the candidate.

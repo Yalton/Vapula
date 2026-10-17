@@ -1,0 +1,17 @@
+[
+  {
+    "sha": "674a1c4a938e7b453416052327872571656801b7",
+    "html_url": "https://github.com/golang/mock/commit/674a1c4a938e7b453416052327872571656801b7",
+    "commit": {
+      "author": {
+        "name": "Russ Cox",
+        "date": "2023-06-27T19:47:51Z"
+      },
+      "committer": {
+        "name": "Russ Cox",
+        "date": "2023-06-27T19:48:18Z"
+      },
+      "message": "README: point to Uber's fork"
+    }
+  }
+]

@@ -31,7 +31,8 @@ def maintenance_policy(raw):
     if policy is None:
         return None
     if not isinstance(policy, dict) or set(policy) - {
-            "enabled", "upstream", "ecosystems", "security_scan", "upkeep_scan", "max_new_issues"}:
+            "enabled", "upstream", "ecosystems", "security_scan", "upkeep_scan", "max_new_issues",
+            "abandoned_after_months"}:
         raise ValueError("invalid maintenance policy fields")
     if policy.get("enabled") is False:
         return None
@@ -57,15 +58,18 @@ def maintenance_policy(raw):
     security = policy.get("security_scan", "daily")
     upkeep = policy.get("upkeep_scan", "monthly")
     cap = policy.get("max_new_issues", 5)
+    abandoned = policy.get("abandoned_after_months", 18)
     if security not in ("daily", "weekly"):
         raise ValueError("maintenance.security_scan must be daily or weekly")
     if upkeep not in ("weekly", "monthly"):
         raise ValueError("maintenance.upkeep_scan must be weekly or monthly")
     if type(cap) is not int or not 1 <= cap <= 20:
         raise ValueError("maintenance.max_new_issues must be between 1 and 20")
+    if type(abandoned) is not int or not 6 <= abandoned <= 60:
+        raise ValueError("maintenance.abandoned_after_months must be between 6 and 60")
     return {"upstream": f"{path[0]}/{path[1]}" if upstream else None,
             "ecosystem": ecosystems[0], "security_scan": security, "upkeep_scan": upkeep,
-            "max_new_issues": cap}
+            "max_new_issues": cap, "abandoned_after_months": abandoned}
 
 # Every ticket tier, cheapest first; unlabelled tickets start at "tier".
 TIERS = ("local", "frontier")

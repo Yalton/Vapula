@@ -15,8 +15,10 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fleet import (isolation, maintenance, maintenance_ecosystems, maintenance_go,
-                   maintenance_host, maintenance_upkeep, project)
+from fleet import (isolation, maintenance, maintenance_abandoned, maintenance_ecosystems,
+                   maintenance_go, maintenance_host, maintenance_upkeep, project)
+
+FIXTURES = Path(__file__).parent / "fixtures"
 
 
 class GiteaFixture:
@@ -403,10 +405,12 @@ class IntakeTests(unittest.TestCase):
         self.reachability_patch = patch.object(maintenance, "scan_reachability", return_value={})
         self.reachability_patch.start()
         self.addCleanup(self.reachability_patch.stop)
-        # These scans exercise advisories; host end of life has its own tests.
+        # These scans exercise advisories; host end of life and abandonment
+        # have their own tests.
         producers = patch.object(maintenance_upkeep, "PRODUCERS", [
             producer for producer in maintenance_upkeep.PRODUCERS
-            if producer is not maintenance_host.host_end_of_support])
+            if producer not in (maintenance_host.host_end_of_support,
+                                maintenance_upkeep.abandoned_dependencies)])
         producers.start()
         self.addCleanup(producers.stop)
 
@@ -949,6 +953,248 @@ class UpkeepTests(unittest.TestCase):
         self.assertEqual((result["created"], result["upkeep_deferred"]), (1, 1))
         self.assertEqual(len(api.issues), 2)
         self.assertEqual(api.issues[1]["title"], "Move example.test/kiloton off retired v2.5.0")
+
+
+class RecordedGitHub:
+    """GitHub repository API and Go module proxy from trimmed real responses."""
+
+    def __init__(self, broken=()):
+        self.urls = []
+        self.broken = set(broken)
+
+    def __call__(self, url, payload=None):
+        self.urls.append(url)
+        if any(part in url for part in self.broken):
+            raise urllib.error.HTTPError(url, 403, "rate limit exceeded", {}, None)
+        if url.startswith("https://proxy.golang.org/"):
+            module = url[len("https://proxy.golang.org/"):-len("/@latest")]
+            path = FIXTURES / "goproxy" / (module.replace("/", "_") + ".json")
+        else:
+            prefix = maintenance.GITHUB + "/repos/"
+            assert url.startswith(prefix), url
+            rest = url[len(prefix):]
+            owner, name, *tail = rest.split("?")[0].split("/")
+            kind = {(): "repo", ("commits",): "commits",
+                    ("releases", "latest"): "release"}[tuple(tail)]
+            path = FIXTURES / "github" / f"{owner}_{name}.{kind}.json"
+        if not path.exists():
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        value = json.loads(path.read_text())
+        if isinstance(value, dict) and value.get("status") == "404":
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        return value
+
+
+class AbandonmentTests(unittest.TestCase):
+    """Abandoned direct dependencies become owner-decision findings."""
+    TODAY = datetime(2026, 10, 17, tzinfo=timezone.utc)
+
+    def context(self, modules, fetch, policy=None, now=None):
+        return maintenance_upkeep.UpkeepContext(
+            "mine/watchtower", "a" * 40,
+            policy if policy is not None else {"ecosystem": "go", "abandoned_after_months": 18},
+            {"modules": modules}, lambda name: None, fetch=fetch, now=now or self.TODAY)
+
+    @staticmethod
+    def module(name, version="v1.0.0", indirect=False):
+        return {"name": name, "version": version, "indirect": indirect}
+
+    def test_rule_archived_or_no_release_and_no_commit_for_the_threshold(self):
+        today = self.TODAY.date()
+        base = {"source": "https://github.com/o/r", "archived": False,
+                "last_commit": "2026-05-09T17:58:53Z", "last_release": "2023-08-20T15:58:38Z"}
+        self.assertIsNone(maintenance_upkeep.abandoned("o/r", base, today, 18))
+        archived = maintenance_upkeep.abandoned("o/r", {**base, "archived": True}, today, 18)
+        self.assertEqual(archived["reason"], "the source repository is archived")
+        stale = {**base, "last_commit": "2025-04-16T00:00:00Z"}
+        evidence = maintenance_upkeep.abandoned("o/r", stale, today, 18)
+        self.assertEqual(evidence, {
+            "source": "https://github.com/o/r", "archived": False,
+            "last_commit": "2025-04-16", "last_release": "2023-08-20",
+            "abandoned_after_months": 18,
+            "reason": "no release and no commit since 2025-04-17"})
+        # The day on the threshold still counts as recent.
+        self.assertIsNone(maintenance_upkeep.abandoned(
+            "o/r", {**base, "last_commit": "2025-04-17T00:00:00Z"}, today, 18))
+        # A recent release keeps a quiet repository alive.
+        self.assertIsNone(maintenance_upkeep.abandoned(
+            "o/r", {**stale, "last_release": "2026-01-01T00:00:00Z"}, today, 18))
+        no_release = maintenance_upkeep.abandoned("o/r", {**stale, "last_release": None}, today, 18)
+        self.assertIsNone(no_release["last_release"])
+        self.assertIsNone(maintenance_upkeep.abandoned("o/r", stale, today, 60))
+
+    def test_months_before_clamps_to_the_end_of_a_short_month(self):
+        from datetime import date
+        self.assertEqual(maintenance_abandoned.months_before(date(2026, 8, 31), 6), date(2026, 2, 28))
+        self.assertEqual(maintenance_abandoned.months_before(date(2026, 1, 15), 18), date(2024, 7, 15))
+
+    def test_archived_stale_and_active_sources_from_recorded_github(self):
+        maintenance_abandoned._CLIENTS.clear()
+        self.addCleanup(maintenance_abandoned._CLIENTS.clear)
+        fetch = RecordedGitHub()
+        modules = [self.module("github.com/golang/mock", "v1.6.0"),
+                   self.module("github.com/davecgh/go-spew", "v1.1.1"),
+                   self.module("github.com/containrrr/shoutrrr/v2", "v0.8.0"),
+                   self.module("github.com/pkg/indirect", indirect=True)]
+        rows = maintenance_upkeep.abandoned_dependencies(self.context(modules, fetch))
+        self.assertIn(maintenance_upkeep.abandoned_dependencies, maintenance_upkeep.PRODUCERS)
+        self.assertEqual([(r.kind, r.ecosystem, r.component, r.version) for r in rows],
+                         [("owner_decision", "go", "github.com/golang/mock", "v1.6.0"),
+                          ("owner_decision", "go", "github.com/davecgh/go-spew", "v1.1.1")])
+        self.assertEqual(rows[0].evidence["reason"], "the source repository is archived")
+        self.assertTrue(rows[0].evidence["archived"])
+        self.assertEqual(rows[1].evidence, {
+            "source": "https://github.com/davecgh/go-spew", "archived": False,
+            "last_commit": "2018-08-30", "last_release": None,
+            "abandoned_after_months": 18, "reason": "no release and no commit since 2025-04-17"})
+        self.assertEqual({r.source for r in rows}, {"GitHub repository API"})
+        # Indirect modules are never looked up; an archived repository needs no
+        # commit or release read; a recent commit needs no release read.
+        self.assertFalse(any("pkg/indirect" in url for url in fetch.urls))
+        self.assertEqual([url for url in fetch.urls if "golang/mock" in url],
+                         [maintenance.GITHUB + "/repos/golang/mock"])
+        self.assertEqual(sorted(url.rsplit("/repos/containrrr/shoutrrr", 1)[1]
+                                for url in fetch.urls if "shoutrrr" in url),
+                         ["", "/commits?per_page=1&sha=main"])
+
+    def test_reference_case_shoutrrr_turns_abandoned_once_quiet_long_enough(self):
+        maintenance_abandoned._CLIENTS.clear()
+        self.addCleanup(maintenance_abandoned._CLIENTS.clear)
+        later = datetime(2027, 11, 10, tzinfo=timezone.utc)
+        rows = maintenance_upkeep.abandoned_dependencies(self.context(
+            [self.module("github.com/containrrr/shoutrrr", "v0.8.0")], RecordedGitHub(),
+            now=later))
+        self.assertEqual(rows[0].evidence["last_release"], "2023-08-20")
+        self.assertEqual(rows[0].evidence["last_commit"], "2026-05-09")
+        # Policy defaults to 18 months when the policy leaves it out.
+        rows = maintenance_upkeep.abandoned_dependencies(self.context(
+            [self.module("github.com/containrrr/shoutrrr", "v0.8.0")], RecordedGitHub(),
+            policy={"ecosystem": "go"}, now=later))
+        self.assertEqual(rows[0].evidence["abandoned_after_months"], 18)
+
+    def test_go_source_comes_from_the_module_path_or_the_proxy_origin(self):
+        go = maintenance_ecosystems.get("go")
+        fetch = RecordedGitHub()
+        self.assertEqual(go.source_repository("github.com/containrrr/shoutrrr/v2/pkg", fetch),
+                         "https://github.com/containrrr/shoutrrr")
+        self.assertEqual(fetch.urls, [])
+        self.assertEqual(go.source_repository("go.uber.org/zap", fetch),
+                         "https://github.com/uber-go/zap")
+        self.assertIsNone(go.source_repository("gopkg.in/yaml.v3", fetch))
+        self.assertIsNone(go.source_repository("example.test/unknown", fetch))
+        self.assertEqual(fetch.urls[-1], "https://proxy.golang.org/example.test/unknown/@latest")
+        go.source_repository("github.com/Azure/go-ansiterm", fetch)
+        go.source_repository("example.test/BigName", fetch)
+        self.assertEqual(fetch.urls[-1], "https://proxy.golang.org/example.test/!big!name/@latest")
+        with self.assertRaises(urllib.error.HTTPError):
+            go.source_repository("go.uber.org/zap", RecordedGitHub(broken=("proxy.golang",)))
+
+    def test_vanity_source_is_followed_to_github(self):
+        maintenance_abandoned._CLIENTS.clear()
+        self.addCleanup(maintenance_abandoned._CLIENTS.clear)
+        rows = maintenance_upkeep.abandoned_dependencies(self.context(
+            [self.module("go.uber.org/zap", "v1.28.0")], RecordedGitHub()))
+        self.assertEqual(rows, [])
+
+    def test_unresolvable_source_is_a_note_and_a_failing_api_is_a_gap(self):
+        maintenance_abandoned._CLIENTS.clear()
+        self.addCleanup(maintenance_abandoned._CLIENTS.clear)
+        modules = [self.module("gopkg.in/yaml.v3", "v3.0.1"),
+                   self.module("golang.org/x/net", "v0.61.0"),
+                   self.module("github.com/gone/away"),
+                   self.module("github.com/golang/mock", "v1.6.0"),
+                   self.module("github.com/davecgh/go-spew", "v1.1.1")]
+        fetch = RecordedGitHub(broken=("davecgh",))
+        def with_net(url, payload=None):
+            if url == "https://proxy.golang.org/golang.org/x/net/@latest":
+                return {"Version": "v0.61.0", "Origin": {"VCS": "git",
+                                                         "URL": "https://go.googlesource.com/net"}}
+            return fetch(url, payload)
+        rows = maintenance_upkeep.abandoned_dependencies(self.context(modules, with_net))
+        findings = [r for r in rows if isinstance(r, maintenance_upkeep.UpkeepFinding)]
+        gaps = [r for r in rows if isinstance(r, maintenance_upkeep.UpkeepGap)]
+        self.assertEqual([r.component for r in findings], ["github.com/golang/mock"])
+        notes = [g.detail for g in gaps if not g.blocks_period]
+        blocking = [g.detail for g in gaps if g.blocks_period]
+        self.assertEqual(len(notes), 3, notes)
+        self.assertIn("gopkg.in/yaml.v3", notes[0])
+        self.assertIn("https://go.googlesource.com/net", notes[1])
+        self.assertIn("github.com/gone/away", notes[2])
+        self.assertEqual(len(blocking), 1)
+        self.assertIn("github.com/davecgh/go-spew", blocking[0])
+        self.assertIn("403", blocking[0])
+
+    def test_failing_api_leaves_the_upkeep_period_unchecked(self):
+        maintenance_abandoned._CLIENTS.clear()
+        self.addCleanup(maintenance_abandoned._CLIENTS.clear)
+        api = GiteaFixture()
+        context = self.context([self.module("github.com/golang/mock", "v1.6.0"),
+                                self.module("github.com/davecgh/go-spew")],
+                               RecordedGitHub(broken=("api.github.com/repos/davecgh",)))
+        result = maintenance_upkeep.check(context, api,
+                                          producers=[maintenance_upkeep.abandoned_dependencies])
+        self.assertTrue(result["incomplete"])
+        self.assertEqual(result["created"], 1)
+        self.assertIn("abandoned_dependencies gap", result["gaps"][0])
+
+    def test_other_ecosystems_without_a_source_lookup_are_skipped(self):
+        context = self.context([self.module("requests")], RecordedGitHub(),
+                               policy={"ecosystem": "python"})
+        with patch.dict(maintenance_ecosystems.ECOSYSTEMS, {"python": object()}):
+            self.assertEqual(maintenance_upkeep.abandoned_dependencies(context), [])
+
+    def test_owner_decision_body_lists_the_abandonment_evidence(self):
+        maintenance_abandoned._CLIENTS.clear()
+        self.addCleanup(maintenance_abandoned._CLIENTS.clear)
+        rows = maintenance_upkeep.abandoned_dependencies(self.context(
+            [self.module("github.com/davecgh/go-spew", "v1.1.1")], RecordedGitHub()))
+        api = GiteaFixture()
+        maintenance_upkeep.publish_upkeep("mine/watchtower", rows, "secret", api)
+        body = api.issues[0]["body"]
+        self.assertEqual(api.issues[0]["title"], "Decide on abandoned github.com/davecgh/go-spew")
+        for text in ("Source repository: https://github.com/davecgh/go-spew",
+                     "Archived: no", "Last release: none", "Last commit on the default branch: 2018-08-30",
+                     "no release and no commit for 18 months",
+                     "Swap", "Fork and maintain", "Remove the feature",
+                     "how integral the feature is", "never an option",
+                     "No automatic change will be made"):
+            self.assertIn(text, body)
+        self.assertNotIn("agent", [row["name"] for row in api.labels
+                                   if row["id"] in api.issues[0]["labels"]])
+
+    def test_recommendation_outcome_only_for_owner_decisions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, maintenance.OUTCOME_FILE)
+            path.write_text(json.dumps({"status": "recommendation",
+                                        "evidence": "Swap to github.com/nicholas-fedor/shoutrrr."}))
+            self.assertEqual(maintenance.read_outcome(directory, "owner_decision")["status"],
+                             "recommendation")
+            with self.assertRaisesRegex(ValueError, "invalid"):
+                maintenance.read_outcome(directory)
+            with self.assertRaisesRegex(ValueError, "invalid"):
+                maintenance.read_outcome(directory, "dependency")
+            path.write_text(json.dumps({"status": "not_applicable",
+                                        "evidence": "The library is still maintained upstream."}))
+            with self.assertRaisesRegex(ValueError, "invalid"):
+                maintenance.read_outcome(directory, "owner_decision")
+            path.write_text(json.dumps({"status": "unresolved",
+                                        "evidence": "No usage of the library could be found."}))
+            self.assertEqual(maintenance.read_outcome(directory, "owner_decision")["status"],
+                             "unresolved")
+
+    def test_recommendation_comment_leaves_the_choice_to_the_owner(self):
+        comments = []
+        def gitea(path, token, method="GET", payload=None):
+            if method == "POST":
+                comments.append(payload)
+                return {"id": 1}
+            return {"comments": 0} if path.endswith("/issues/7") else []
+        maintenance.post_assessment("mine/watchtower", 7, "bead-1",
+                                    {"status": "recommendation",
+                                     "evidence": "Swap to a maintained fork."}, "token", gitea)
+        self.assertIn("Maintenance assessment: Recommendation", comments[0]["body"])
+        self.assertIn("The owner chooses", comments[0]["body"])
+        self.assertIn("<!-- maintenance-outcome:bead-1 -->", comments[0]["body"])
 
 
 if __name__ == "__main__":

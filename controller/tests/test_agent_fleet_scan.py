@@ -3066,6 +3066,39 @@ class UnchangedWorkerRetryTests(unittest.TestCase):
             self.assertFalse(Path(directory, scan.maintenance.OUTCOME_FILE).exists())
             self.assertFalse(Path(directory, scan.DISCOVERIES_FILE).exists())
 
+    def test_owner_decision_recommendation_is_posted_and_the_issue_stays_open(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, scan.maintenance.OUTCOME_FILE).write_text(json.dumps({
+                "status": "recommendation",
+                "evidence": "Swap to github.com/nicholas-fedor/shoutrrr; two files import it."}))
+            bead = self._bead(candidate_workspace=directory, candidate_branch="fix/issue-12",
+                              starting_sha="base", maintenance_issue="yes",
+                              maintenance_target_kind="owner_decision",
+                              **worker_metadata(conversation="worker-12"))
+            comments = []
+
+            def gitea(path, token, method="GET", payload=None):
+                if method == "GET" and "/comments?" in path:
+                    return comments
+                if method == "GET" and path == "/repos/o/r/issues/12":
+                    return {"comments": len(comments), "state": "open"}
+                if method == "POST" and path.endswith("/comments"):
+                    comments.append(payload)
+                    return {"id": 1}
+                raise AssertionError((path, method))
+
+            with patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
+                 patch.object(scan.isolation, "stop_worker"), \
+                 patch.object(scan.recovery, "import_candidate", return_value=None), \
+                 patch("builtins.print"), \
+                 patch.object(scan, "gitea", side_effect=gitea), \
+                 patch.object(scan.beads, "set_metadata"), \
+                 patch.object(scan.beads, "close") as close:
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+            close.assert_called_once_with("fleet-unchanged")
+            self.assertIn("Maintenance assessment: Recommendation", comments[0]["body"])
+            self.assertIn("nicholas-fedor", comments[0]["body"])
+
     def test_invalid_maintenance_outcome_requeues_instead_of_replaying(self):
         # vap-10hf: a malformed outcome raised on every scan and never finished.
         with tempfile.TemporaryDirectory() as directory:
