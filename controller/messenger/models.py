@@ -8,10 +8,9 @@ import threading
 import time
 import urllib.request
 
-# Codex's list is fixed: no endpoint lists what a ChatGPT-plan login may use. Extend here.
-CODEX_MODELS = [{"id": "gpt-5.6-terra", "name": "GPT-5.6 Terra"}]
+FRONTIER_PROVIDERS = ("claude", "codex")  # both lists come from the broker, which holds the logins
 CLAUDE_ALIASES = ("opus", "sonnet", "haiku")  # the claude CLI turns these into a full id
-CLAUDE_TTL, CLAUDE_FAILURE_TTL = 300.0, 30.0
+FRONTIER_TTL, FRONTIER_FAILURE_TTL = 300.0, 30.0
 
 MAX_LISTING = 1_000_000  # bytes; a model list is a few KB, anything bigger is a bad endpoint
 
@@ -59,20 +58,21 @@ def short_name(name):
 class FrontierModels:
     """The claude and codex model lists, and the display names behind the contact labels.
 
-    Claude's list comes from the broker (fetch), cached for CLAUDE_TTL and a
-    failure for CLAUDE_FAILURE_TTL. label() only ever reads the cache (the
+    Both lists come from the broker (fetch), each cached for FRONTIER_TTL and a
+    failure for FRONTIER_FAILURE_TTL. label() only ever reads the cache (the
     last good list, however old), so building /api/contacts never waits on
-    the network; warm() refreshes it on a background thread.
+    the network; warm() refreshes due lists on a background thread.
     """
 
     def __init__(self, fetch=None, clock=time.monotonic):
         self._default_fetch = fetch is None
         self._fetch, self._clock = fetch or self._broker_models, clock
         self._lock = threading.Lock()
-        self._fetching = threading.Lock()  # one broker fetch in flight; waiters re-check freshness
-        self._good = None  # last good claude list
-        self._until = 0.0  # when the cache (good or failed) is next due
-        self._error = ""
+        # Per provider: one broker fetch in flight; waiters re-check freshness.
+        self._fetching = {provider: threading.Lock() for provider in FRONTIER_PROVIDERS}
+        self._good = dict.fromkeys(FRONTIER_PROVIDERS)  # last good list
+        self._until = dict.fromkeys(FRONTIER_PROVIDERS, 0.0)  # when the cache (good or failed) is next due
+        self._error = dict.fromkeys(FRONTIER_PROVIDERS, "")
         self._warming = False
 
     @staticmethod
@@ -80,34 +80,42 @@ class FrontierModels:
         from fleet import broker_client
         return broker_client.call({"op": "models", "provider": provider}, socket_path, timeout=15)["models"]
 
-    def _stale(self):
-        return self._clock() >= self._until
+    def _stale(self, provider):
+        return self._clock() >= self._until[provider]
 
-    def _refresh(self, fetch=None):
+    def _refresh(self, provider, fetch=None):
         """Fetch if still due once the fetch lock is ours; whoever waited reuses the result."""
-        with self._fetching:
-            if self._stale():
-                self._fetch_now(fetch or self._fetch)
+        with self._fetching[provider]:
+            if self._stale(provider):
+                self._fetch_now(provider, fetch or self._fetch)
 
-    def _fetch_now(self, fetch):
+    def _fetch_now(self, provider, fetch):
         try:
-            found = [{"id": m["id"], "name": m.get("name") or m["id"]} for m in fetch("claude")]
+            found = [{"id": m["id"], "name": m.get("name") or m["id"]} for m in fetch(provider)]
         except Exception as exc:  # noqa: BLE001 - the page shows the error and a free-text field
             with self._lock:
-                self._error, self._until = f"could not list models: {str(exc)[:200]}", self._clock() + CLAUDE_FAILURE_TTL
+                self._error[provider] = f"could not list models: {str(exc)[:200]}"
+                self._until[provider] = self._clock() + FRONTIER_FAILURE_TTL
             return
         with self._lock:
-            self._good, self._error, self._until = found, "", self._clock() + CLAUDE_TTL
+            self._good[provider], self._error[provider] = found, ""
+            self._until[provider] = self._clock() + FRONTIER_TTL
+
+    def _listing(self, provider, decorate=list):
+        if self._stale(provider):
+            self._refresh(provider)
+        with self._lock:
+            good, error = self._good[provider], self._error[provider]
+        # A failure is reported even when an older list is still known; that list stays usable.
+        return {"models": decorate(good) if good else [], "error": error}
 
     def claude(self):
         """{"models": [...], "error": ""}: the aliases whose family exists, then the broker's models."""
-        if self._stale():
-            self._refresh()
-        with self._lock:
-            good, error = self._good, self._error
-        if error:  # a failure is reported even when an older list is still known; that list stays usable
-            return {"models": self._with_aliases(good) if good else [], "error": error}
-        return {"models": self._with_aliases(good or []), "error": ""}
+        return self._listing("claude", self._with_aliases)
+
+    def codex(self):
+        """{"models": [...], "error": ""}: the models the ChatGPT login offers, from the broker."""
+        return self._listing("codex")
 
     @staticmethod
     def _family(good, alias):
@@ -121,13 +129,10 @@ class FrontierModels:
                 aliases.append({"id": alias, "name": f"Latest {alias.capitalize()} (now {found['name']})"})
         return aliases + list(good)
 
-    def codex(self):
-        return {"models": [dict(m) for m in CODEX_MODELS], "error": ""}
-
     def warm(self):
-        """Refresh the claude list in the background if it is due; never blocks the caller."""
+        """Refresh the due lists in the background; never blocks the caller."""
         with self._lock:
-            if self._warming or not self._stale():
+            if self._warming or not any(self._stale(p) for p in FRONTIER_PROVIDERS):
                 return
             self._warming = True
 
@@ -138,7 +143,8 @@ class FrontierModels:
 
         def run():
             try:
-                self._refresh(fetch)
+                for provider in FRONTIER_PROVIDERS:
+                    self._refresh(provider, fetch)
             finally:
                 with self._lock:
                     self._warming = False
@@ -146,15 +152,13 @@ class FrontierModels:
 
     def label(self, provider, model):
         """A short display name for *model* from the cache, or None when it is not known."""
-        if provider == "codex":
-            return next((m["name"] for m in CODEX_MODELS if m["id"] == model), None)
-        if provider != "claude":
+        if provider not in FRONTIER_PROVIDERS:
             return None
         with self._lock:
-            good = self._good
+            good = self._good[provider]
         if not good:
             return None
-        if model in CLAUDE_ALIASES:
+        if provider == "claude" and model in CLAUDE_ALIASES:
             found = self._family(good, model)
             return f"{short_name(found['name'])} (latest)" if found else None
         found = next((m for m in good if m["id"] == model), None)

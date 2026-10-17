@@ -28,7 +28,7 @@ ROUTES = {
 COUNT_TOKENS_PATH = "/v1/messages/count_tokens"
 MODEL_PREFIXES = {
     "claude": ("claude-fable-", "claude-opus-", "claude-sonnet-", "claude-haiku-"),
-    "codex": ("gpt-5",),
+    "codex": ("gpt-",),
 }
 MAX_BODY = 4 * 1024 * 1024
 OAUTH_BETA = "oauth-2025-04-20"

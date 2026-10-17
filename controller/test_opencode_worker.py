@@ -282,6 +282,14 @@ class ConfigTests(unittest.TestCase):
         options = parsed["provider"]["openai"]["options"]
         self.assertEqual(options, {"baseURL": "http://172.17.0.1:8790/v1", "apiKey": "tok"})
         self.assertEqual(model, {"providerID": "openai", "modelID": launch.CODEX_MODEL})
+        self.assertEqual(parsed["provider"]["openai"]["models"], {launch.CODEX_MODEL: {}})
+
+    def test_a_codex_model_newer_than_opencodes_catalog_is_declared(self):
+        content, model = opencode_worker.config("codex", "tok", model="gpt-6.1-sol")
+        parsed = json.loads(content)
+        self.assertEqual(parsed["model"], "openai/gpt-6.1-sol")
+        self.assertEqual(parsed["provider"]["openai"]["models"], {"gpt-6.1-sol": {}})
+        self.assertEqual(model, {"providerID": "openai", "modelID": "gpt-6.1-sol"})
 
     def test_codex_without_a_grant_and_claude_are_refused(self):
         with self.assertRaises(ValueError):
