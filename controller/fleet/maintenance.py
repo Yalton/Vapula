@@ -247,8 +247,23 @@ def verify_dependency_change(workspace, target, starting_sha, fetch=public_json,
     if len(paths) > 20 or unrelated:
         names = ", ".join(unrelated[:5]) or f"{len(paths)} changed files"
         return False, f"dependency candidate includes unrelated files: {names}"
+    # On a refresh, requirements that arrived from integration are not the
+    # candidate's growth: compare against the merge base the scope filter used.
+    growth_base = starting_sha
+    if scope_base:
+        merged = subprocess.run(["git", "-C", str(root), "merge-base", scope_base, "HEAD"],
+                                capture_output=True, text=True)
+        if merged.returncode:
+            return False, "cannot find the merge base for dependency growth"
+        growth_base = merged.stdout.strip()
+
+    def show_base(name):
+        result = subprocess.run(["git", "-C", str(root), "show", f"{growth_base}:{name}"],
+                                capture_output=True, text=True)
+        return None if result.returncode else result.stdout
+
     growth = adapter.dependency_growth(
-        show, lambda name: (root / name).read_text() if (root / name).is_file() else None,
+        show_base, lambda name: (root / name).read_text() if (root / name).is_file() else None,
         [path.as_posix() for path in paths])
     refused = [item for item in growth if item.test_only or item.module not in allowed_new]
     if refused:

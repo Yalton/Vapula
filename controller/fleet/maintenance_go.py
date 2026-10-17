@@ -229,7 +229,8 @@ class GoEcosystem:
         require, so scanning the changed files is enough.
         """
         before, after = _go_requires(read_before("go.mod")), _go_requires(read_after("go.mod"))
-        new = sorted(set(after) - set(before))
+        # A transitive module that became direct counts as new growth.
+        new = sorted(m for m in after if m not in before or (after[m] and not before[m]))
         if not new:
             return []
         tests, sources = set(), set()

@@ -243,23 +243,37 @@ class PolicyTests(unittest.TestCase):
                     if query["version"] == "v0.1.0" else [])}
                     for query in payload["queries"]]}
 
-        def candidate(extra_mod, files, **options):
+        def candidate(extra_mod, files, *, base_extra="", refresh_mod=None, **options):
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
+                git = lambda *args: subprocess.run(["git", "-C", str(root), *args], check=True)
                 subprocess.run(["git", "init", "-q", str(root)], check=True)
-                subprocess.run(["git", "-C", str(root), "config", "user.email", "t@example.test"], check=True)
-                subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
-                (root / "go.mod").write_text(base_mod)
-                subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
-                subprocess.run(["git", "-C", str(root), "commit", "-qm", "base"], check=True)
+                git("config", "user.email", "t@example.test")
+                git("config", "user.name", "Test")
+                (root / "go.mod").write_text(base_mod + base_extra)
+                git("add", "-A")
+                git("commit", "-qm", "base")
                 base = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
                                                text=True).strip()
+                if refresh_mod is not None:
+                    git("switch", "-qc", "integration")
+                    (root / "go.mod").write_text(base_mod + refresh_mod)
+                    git("commit", "-qam", "upstream require")
+                    git("switch", "-qc", "candidate", base)
                 (root / "go.mod").write_text(
-                    base_mod.replace("v0.1.0", "v0.2.0") + extra_mod)
+                    base_mod.replace("v0.1.0", "v0.2.0") + base_extra + extra_mod)
                 for name, text in files.items():
                     (root / name).parent.mkdir(parents=True, exist_ok=True)
                     (root / name).write_text(text)
-                subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+                git("add", "-A")
+                if refresh_mod is not None:
+                    git("commit", "-qm", "candidate fix")
+                    # Take integration's go.mod entirely, then reapply the fix's version bump.
+                    git("merge", "--no-edit", "-q", "-X", "theirs", "integration")
+                    (root / "go.mod").write_text(
+                        (base_mod + refresh_mod).replace("v0.1.0", "v0.2.0"))
+                    git("commit", "-qam", "merge fixup")
+                    options["scope_base"] = "integration"
                 with patch.object(maintenance_go, "go_inventory", side_effect=inventory):
                     return maintenance.verify_dependency_change(root, target, base, osv, **options)
 
@@ -276,6 +290,15 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(candidate("require example.test/new v1.0.0 // indirect\n", {})[0])
         self.assertTrue(candidate("require (\n\texample.test/new v1.0.0 // indirect\n)\n", {})[0])
         self.assertTrue(candidate(direct, {}, allowed_new=frozenset({"example.test/new"}))[0])
+        indirect = "require example.test/new v1.0.0 // indirect\n"
+        # An indirect module that becomes direct is growth.
+        self.assertFalse(candidate(direct, {}, base_extra=indirect)[0])
+        passed, detail = candidate(direct, {"internal/new_test.go": usage}, base_extra=indirect)
+        self.assertFalse(passed)
+        self.assertIn("added tests", detail)
+        self.assertTrue(candidate(indirect, {}, base_extra=indirect)[0])
+        # A direct require that arrived from integration is not the candidate's.
+        self.assertTrue(candidate("", {}, refresh_mod=direct)[0])
         # Test-only use is never allowed, even for a named module.
         self.assertFalse(candidate(direct, {"internal/new_test.go": usage},
                                    allowed_new=frozenset({"example.test/new"}))[0])
