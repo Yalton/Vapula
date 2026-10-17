@@ -599,8 +599,11 @@ class DeployTests(unittest.TestCase):
     def test_a_published_image_trims_the_build_cache(self):
         _, log = self.deploy()
         build = log[self.index(log, "docker build")]
-        self.assertIn("docker builder prune -f --max-used-space 8GB", build)
-        self.assertLess(build.index("worker-image.env"), build.index("docker builder prune"))
+        self.assertIn("docker builder prune -f --all --max-used-space 8GB", build)
+        self.assertEqual(build.count("docker builder prune"), 3)
+        # Dangling images hold the cache records they came from, so they go first.
+        self.assertLess(build.index("worker-image.env"), build.index("docker image prune -f"))
+        self.assertLess(build.index("docker image prune -f"), build.index("docker builder prune"))
         self.assertIn("|| echo 'could not prune the build cache' >&2", build)
 
     def test_missing_active_messenger_image_stops_before_build(self):
