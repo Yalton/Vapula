@@ -63,6 +63,10 @@ TOOLS = [
                    "description": "One to five writable owner/name repositories for a team job"},
          "team": {"type": "object", "description": "Optional team roster; defaults to fleet settings"},
          "epic_mode": {"type": "boolean"},
+         "merge_review": {"type": "boolean", "description": "Team jobs only: once the final review approves "
+                                                           "and the integration branch's CI passes, merge the "
+                                                           "review pull request into the default branch (needs "
+                                                           "may_merge_review)"},
          "standing_team_id": {"type": "string"},
          "new_repo": {"type": "boolean", "description": "Create a new repository instead of repo (needs "
                                                         "may_create_repo)"},
@@ -344,7 +348,8 @@ class Server(Transport):
             if not task.strip():
                 raise ToolError("task must be 1-8000 characters")
             payload = {"kind": "team", "instruction": task.strip()}
-            for key in ("repos", "team", "epic_mode", "standing_team_id", "client_ref", "callback_url"):
+            for key in ("repos", "team", "epic_mode", "standing_team_id", "merge_review", "client_ref",
+                        "callback_url"):
                 if key in arguments:
                     payload[key] = arguments[key]
             status, job = self._create(client, payload)
@@ -363,7 +368,7 @@ class Server(Transport):
             instruction = f"{title}\n\n{task.strip()}"  # the engine titles the PR with the first line
         payload = {"contact": contact if contact is not None else self._contact_for(client, tier),
                    "instruction": instruction}
-        for key in ("repo", "new_repo", "client_ref", "callback_url"):
+        for key in ("repo", "new_repo", "merge_review", "client_ref", "callback_url"):
             if key in arguments:
                 payload[key] = arguments[key]
         status, job = self._create(client, payload)

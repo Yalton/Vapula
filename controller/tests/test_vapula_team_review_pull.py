@@ -201,6 +201,79 @@ class ReviewPullTests(TeamCase):
         self.assertEqual(sum("Review and merge: o/r #7" in s for s in self.said()), 1)
 
 
+class MergeReviewTests(TeamCase):
+    """merge_review: Vapula merges the review pull request after the final review and green CI."""
+    finish_job = ReviewPullTests.finish_job
+
+    def setUp(self):
+        super().setUp()
+        self.git.review_pull.side_effect = lambda repo, **kw: (
+            {"number": 41, "html_url": "https://g/o/r/pulls/41", "head": {"sha": "head-41"}}
+            if repo == "o/r" else None)
+
+    def review_merges(self):
+        return [c for c in self.git.merge.call_args_list if c.args[:2] == ("o/r", 41)]
+
+    def ids(self):
+        return [e["event"]["id"] for e in self.store.events(self.job)]
+
+    def later(self, seconds):
+        clock = self.eng.clock()
+        self.eng.clock = lambda: clock + seconds
+        self.eng.team.tick()
+
+    def test_merge_review_merges_after_final_review_and_green_ci(self):
+        self.store._touch(self.job, "merge_review = ?", (1,))
+        self.git.check_state.side_effect = lambda repo, sha: "green"
+        self.finish_job()
+        job = self.thread()
+        self.assertEqual((job["state"], job["review_pull"]), ("merged", "done"))
+        self.assertEqual(len(self.review_merges()), 1)
+        self.assertEqual(self.review_merges()[0].kwargs, {"head": "head-41"})
+        self.git.check_state.assert_any_call("o/r", "head-41")
+        self.assertIn("review-pr-merged:o/r:41", self.ids())
+        self.later(4000)
+        self.later(8000)
+        self.assertEqual(len(self.review_merges()), 1)  # at most once
+
+    def test_merge_review_waits_for_ci(self):
+        self.store._touch(self.job, "merge_review = ?", (1,))
+        state = ["pending"]
+        self.git.check_state.side_effect = lambda repo, sha: state[0]
+        self.finish_job()
+        self.assertEqual(self.thread()["review_pull"], "pending")
+        self.assertEqual(self.review_merges(), [])
+        self.later(61)
+        self.assertEqual(self.thread()["review_pull"], "pending")
+        self.assertEqual(self.review_merges(), [])
+        state[0] = "red"
+        self.later(200)
+        self.assertEqual(self.review_merges(), [])
+        self.assertIn("review-pr-not-merged:o/r:41", self.ids())
+        self.assertEqual(self.thread()["review_pull"], "done")
+        state[0] = "green"  # a re-run that passes later is still left for a person
+        self.store.set_review_pull(self.job, "pending")
+        self.later(4000)
+        self.assertEqual(self.review_merges(), [])
+
+    def test_merge_review_leaves_a_repository_without_ci_for_a_person(self):
+        self.store._touch(self.job, "merge_review = ?", (1,))
+        self.git.check_state.side_effect = lambda repo, sha: "none"
+        self.git.has_workflows.return_value = False
+        self.finish_job()
+        self.assertEqual(self.review_merges(), [])
+        self.assertIn("review-pr-not-merged:o/r:41", self.ids())
+        self.assertEqual(self.thread()["review_pull"], "done")
+
+    def test_without_merge_review_never_merges(self):
+        self.git.check_state.side_effect = lambda repo, sha: "green"
+        self.finish_job()
+        self.assertEqual(self.thread()["review_pull"], "done")
+        self.assertEqual(self.review_merges(), [])
+        self.assertEqual(self.git.merge.call_count, self.piece_merge_calls)
+        self.assertNotIn("review-pr-merged:o/r:41", self.ids())
+
+
 class ClientReviewPullTests(unittest.TestCase):
     def client(self, routes):
         c = gitea.Client("https://g", "T")

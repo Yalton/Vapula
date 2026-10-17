@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import socket
 import subprocess
@@ -274,6 +275,29 @@ class McpTests(unittest.TestCase):
                             standing_team_id="shared")
         self.assertFalse(started["isError"], started)
         self.assertEqual(started["structuredContent"]["job"]["team"], team)
+
+    def test_submit_merge_review_needs_team_and_scope(self):
+        self.app.settings_path = Path(self.dir.name) / "fleet.json"
+        write_settings(self.app.settings_path)
+        refusal = "merge_review needs a team job and may_merge_review"
+        self.assertIn(refusal, self.refused("submit_job", contact="local", repo="yalt/lab", task="x",
+                                            merge_review=True))
+        self.assertIn(refusal, self.refused("submit_job", kind="team", repos=["yalt/lab"], task="x",
+                                            merge_review=True))  # this token lacks may_merge_review
+        self.assertIn("merge_review must be true or false", self.refused(
+            "submit_job", kind="team", repos=["yalt/lab"], task="x", merge_review="yes"))
+        self.assertEqual(self.store.team_threads(), [])
+        self.app.cfg = dataclasses.replace(self.cfg, api_clients=(
+            client(contacts=("local", "claude", "frontier"), may_merge_review=True),))
+        self.assertIn(refusal, self.refused("submit_job", contact="local", repo="yalt/lab", task="x",
+                                            merge_review=True))
+        ok = self.tool("submit_job", kind="team", repos=["yalt/lab"], task="x", merge_review=True)
+        self.assertFalse(ok["isError"], ok)
+        self.assertEqual(self.store.thread(ok["structuredContent"]["job"]["id"])["merge_review"], 1)
+        plain = self.tool("submit_job", kind="team", repos=["yalt/lab"], task="y")
+        self.assertEqual(self.store.thread(plain["structuredContent"]["job"]["id"])["merge_review"], 0)
+        schema = next(t for t in mcp.TOOLS if t["name"] == "submit_job")["inputSchema"]
+        self.assertEqual(schema["properties"]["merge_review"]["type"], "boolean")
 
     def test_a_team_job_uses_only_visible_fleet_agents(self):
         """Owner rule: every agent (and so every model) a team runs is an unarchived fleet agent;

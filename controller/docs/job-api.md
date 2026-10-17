@@ -21,6 +21,7 @@ Each client is an entry in `~/.config/vapula/config.json` under `api_clients`:
       "contacts": ["local", "claude"],
       "repos": ["yalt/*", "fleet/agent-integration-lab"],
       "may_create_repo": false,
+      "may_merge_review": false,
       "callback_hosts": ["ancilla.lan", "hooks.lan:9000"],
       "max_open_jobs": 10
     }
@@ -36,6 +37,7 @@ Each client is an entry in `~/.config/vapula/config.json` under `api_clients`:
 | `contacts` | Agent ids the client may submit to, from `~/.config/agent-fleet/fleet-settings.json` (the Settings page shows each agent; its id is fixed when the agent is created). Any other id reads as 404. Vapula refuses to start when a client names an id the settings do not have. |
 | `repos` | `owner/name` globs (`fnmatch`, case-sensitive) the client may work in. |
 | `may_create_repo` | Whether `new_repo: true` is allowed. Default false. |
+| `may_merge_review` | Whether a team job may set `merge_review: true`. Default false; `--may-merge-review` grants it. |
 | `callback_hosts` | Required for callbacks. A callback URL's host must be one of these: either a bare `host` (any port) or `host:port`. When empty, the client cannot use `callback_url`; this allowlist is the SSRF control. |
 | `max_open_jobs` | Optional positive integer, default 10. How many of the client's jobs may be not done (any state but `merged`, `stalled` or `failed`) at once. A POST past the cap gets 429. This bounds what a leaked or looping token can queue. |
 | `public_url` | Top-level and optional. Vapula address used to build each job's `url`. Without it, `url` is a relative path. Its origin is also the one browser origin `/mcp` accepts by default. |
@@ -106,6 +108,8 @@ curl -sS -X POST http://devhost:8800/api/v1/jobs \
 Validation is the same as the owner's New task form. Scope checks run before the Gitea write check, so a client cannot use the API to probe repositories outside its scope.
 
 For a long-running team job, submit `kind: "team"` with `repos` (one to five writable `owner/name` repositories), `instruction`, and optionally `team`. Set `epic_mode: true` to have the lead plan ordered epics, assign pieces within the current epic, review each epic, and run a whole-job final review. `standing_team_id` is an optional lowercase workspace name (up to 32 characters); jobs with the same name reuse the saved roster and receive a bounded snapshot of successful earlier job summaries. Names belong to the client. The first job under a name must give `team`, which starts that saved team; a name the client has not used, given without `team`, is refused (400, field `standing_team_id`) rather than run with the default team. Jobs without a name share no team context. Existing jobs keep their original workflow.
+
+Set `merge_review: true` on a team job (needs `may_merge_review`; otherwise 403 `merge_review needs a team job and may_merge_review`) to have Vapula merge the job's integration -> default-branch review pull request itself. It merges only after the final review approved and the pull request head's combined CI status is success, pinned to that head, and records the event `review-pr-merged:<repo>:<n>`. While CI runs it retries on a later tick. When CI fails, or the repository has no CI, it records `review-pr-not-merged:<repo>:<n>` and leaves the pull request for a person. Each pull request is merged at most once. Without `merge_review` the review pull request is never merged by the fleet.
 
 ```json
 {"kind":"team","instruction":"Build the reporting suite","repos":["yalt/service","yalt/docs"],
@@ -225,7 +229,7 @@ Every tool calls the same code as the matching route, so its checks and results 
 
 | Tool | Route | Arguments | Returns |
 | --- | --- | --- | --- |
-| `submit_job` | POST /api/v1/jobs | Direct: `task`, `repo` or `new_repo: true`, and `contact` or `tier`. Team: `kind: "team"`, `task`, and `repos`; optional `team`, `epic_mode`, `standing_team_id`, `client_ref`, `callback_url` | `{"created": bool, "job": <job body>}`. `created` is false when `client_ref` named an existing job. Team job bodies include `branches`, one entry per piece with its `name`, `branch`, `pr_url`, and `state`. |
+| `submit_job` | POST /api/v1/jobs | Direct: `task`, `repo` or `new_repo: true`, and `contact` or `tier`. Team: `kind: "team"`, `task`, and `repos`; optional `team`, `epic_mode`, `standing_team_id`, `merge_review`, `client_ref`, `callback_url` | `{"created": bool, "job": <job body>}`. `created` is false when `client_ref` named an existing job. Team job bodies include `branches`, one entry per piece with its `name`, `branch`, `pr_url`, and `state`. |
 | `job_status` | GET /api/v1/jobs/{id} | `job_id` | The job body: `state`, `done`, `reason`, `summary`, `url` (the thread link), `branch`, `pr_url`, `pr_state`, `prs`; team jobs include per-piece `branches` |
 | `wait_for_job` | GET /api/v1/jobs/{id} | `job_id`, `timeout_seconds` (default 60, at most 300) | The job body plus `timed_out` |
 | `send_message` | POST /api/v1/jobs/{id}/messages | `job_id`, `text` | `{"job_id", "result": "delivered" or "queued"}` |

@@ -85,6 +85,9 @@ class ApiClient:
     # Jobs not yet done (queued through awaiting-ci) the client may have at once;
     # bounds what a leaked or looping token can queue.
     max_open_jobs: int = MAX_OPEN_JOBS
+    # Team jobs may ask Vapula to merge their review pull request once the final review
+    # approves and CI passes (merge_review); off unless the owner grants it.
+    may_merge_review: bool = False
 
     def may_use_repo(self, repo):
         return any(fnmatchcase(repo, pattern) for pattern in self.repos)
@@ -194,6 +197,9 @@ def _api_client(raw, contact_ids) -> ApiClient:
     may_create = raw.get("may_create_repo", False)
     if not isinstance(may_create, bool):
         raise ConfigError(f"api client {name}: may_create_repo must be true or false")
+    may_merge = raw.get("may_merge_review", False)
+    if not isinstance(may_merge, bool):
+        raise ConfigError(f"api client {name}: may_merge_review must be true or false")
     hosts = raw.get("callback_hosts", [])
     if not isinstance(hosts, list) or any(not isinstance(h, str) or not HOST.match(h) for h in hosts):
         raise ConfigError(f"api client {name}: callback_hosts must be a list of lowercase host or host:port")
@@ -203,7 +209,7 @@ def _api_client(raw, contact_ids) -> ApiClient:
     cap = raw.get("max_open_jobs", MAX_OPEN_JOBS)
     if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
         raise ConfigError(f"api client {name}: max_open_jobs must be a positive integer")
-    return ApiClient(name, digest, tuple(contacts), tuple(repos), may_create, tuple(hosts), secret, cap)
+    return ApiClient(name, digest, tuple(contacts), tuple(repos), may_create, tuple(hosts), secret, cap, may_merge)
 
 
 def load(path: Path | None = None, *, agent_ids=None) -> Config:

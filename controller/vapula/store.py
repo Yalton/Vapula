@@ -184,7 +184,10 @@ MIGRATIONS = {
                 "context_json": "TEXT NOT NULL DEFAULT '[]'", "completion_summary": "TEXT NOT NULL DEFAULT ''",
                 # A finished team job's integration -> default-branch review pull requests (vap-ziwm):
                 # '' never asked (jobs from before), 'pending' until opened or found unneeded, then 'done'.
-                "review_pull": "TEXT NOT NULL DEFAULT ''"},
+                "review_pull": "TEXT NOT NULL DEFAULT ''",
+                # 1: the client asked Vapula to merge the review pull request after the final review
+                # approves and CI passes (job API merge_review, needs may_merge_review).
+                "merge_review": "INTEGER NOT NULL DEFAULT 0"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'",
                  # The model the attempt launched with; steering and resumes keep it.
@@ -874,7 +877,7 @@ class Store:
 
     def create_team_job(self, repo, instruction, team, repos, *, api_client="", client_ref="", callback_url="",
                         max_open=None, epic_mode=False, standing_team_id="", spec_uploads_json="",
-                        spec_upload_note=""):
+                        spec_upload_note="", merge_review=False):
         """(id, True) for a new team job. For an API client: (existing id, False) when
         it already has a job under *client_ref*; JobLimit when it has *max_open* jobs
         that are not done."""
@@ -900,10 +903,10 @@ class Store:
                            (team_key, json.dumps(team), json.dumps(context), stamp))
             db.execute("INSERT INTO threads (id, kind, contact, repo, instruction, state, team_json, "
                        "repos_json, api_client, client_ref, callback_url, epic_mode, standing_team_id, "
-                       "context_json, created_at, updated_at, version) "
-                       "VALUES (?, 'team', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       "merge_review, context_json, created_at, updated_at, version) "
+                       "VALUES (?, 'team', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (tid, team["lead"], repo, instruction, json.dumps(team), json.dumps(repos),
-                        api_client, client_ref, callback_url, int(epic_mode), standing_team_id,
+                        api_client, client_ref, callback_url, int(epic_mode), standing_team_id, int(merge_review),
                         json.dumps(context), stamp, stamp, version))
             if spec_uploads_json:
                 db.execute("INSERT INTO team_specs (thread_id, docs_json, note) VALUES (?, ?, ?)",
