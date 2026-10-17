@@ -215,13 +215,14 @@ fi
 # so a successful build trims both. Under the containerd image store a dangling
 # image holds the cache records it was built from, so builder prune frees
 # nothing until those images go: dangling images go first (an image a container
-# uses or a tag such as messenger-active names is never dangling). Then the
-# cache goes, least recently used first, down to BUILD_CACHE_MAX: room for the
-# current image's layers (5.4 GB) so the next build still hits them. --all
+# uses or a tag such as messenger-active names is never dangling). Then cache
+# records unused for BUILD_CACHE_AGE go. An age, not a size: the build that just
+# ran used every record the next build needs, and one full build's records
+# (over 8 GB) outgrew a size cap, so each deploy rebuilt from scratch. --all
 # includes pulled base layers; each pass frees only records whose children
 # went in an earlier one, hence three. A failed prune only warns.
-BUILD_CACHE_MAX="${FLEET_BUILD_CACHE_MAX:-8GB}"
-PRUNE_CACHE="docker builder prune -f --all --max-used-space ${BUILD_CACHE_MAX} >/dev/null"
+BUILD_CACHE_AGE="${FLEET_BUILD_CACHE_AGE:-168h}"
+PRUNE_CACHE="docker builder prune -f --all --filter until=${BUILD_CACHE_AGE} >/dev/null"
 ssh "$HOST" "PYTHONPATH=${DEST} python3 -m fleet.pin_worker_image"
 tar -C "$stage" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && tar -C /tmp -xf - \
   && image=\$(docker build -q -t fleet-worker:latest /tmp/worker-image) \
