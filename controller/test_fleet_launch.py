@@ -1,4 +1,4 @@
-"""The launch contract shared by the scanner and the messenger."""
+"""The launch contract shared by the scanner and Vapula."""
 
 from __future__ import annotations
 

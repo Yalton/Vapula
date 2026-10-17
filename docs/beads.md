@@ -280,7 +280,7 @@ While the smoke bead runs, check the watchdog keeps its claim alive. `journalctl
 By default the fleet takes every ready bead in the database. To hand off only some beads and keep working the rest yourself with run-beads, use `"beads": {"database": "<prefix>", "intake": "marked"}`. The fleet then claims only beads that carry one of these labels, or that sit under an open bead or epic that carries one:
 
 - `fleet`: hand off, and let the fleet choose the tier.
-- `agent:<id>`: hand off to that agent only. `controller/vapula agents` lists the ids.
+- `agent:<id>`: hand off to that agent only. `bin/vapula agents` lists the ids.
 
 - `team:<name>`: hand off to a standing team. The team's roster is kept in the database's key-value store, for example `bd kv set team.reporting '{"lead":"nova","builders":["forge","vector"],"piece_reviewer":"clio","final_reviewer":"nova","max_parallel":2}'`. Each scan, the fleet gives the team's beads for one repository to a single Vapula team job, in epic mode. Beads that become ready while that job runs are sent to its lead to add to the plan. When the job merges, its beads are closed. If it fails or is stopped, they are handed back with `fleet:failed` and `human`. This needs the scanner's Vapula token, step 5 of "Deploying" in `controller/docs/job-api.md`. See `docs/superpowers/specs/2026-10-16-team-handoff-design.md`.
 

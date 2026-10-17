@@ -10,9 +10,9 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from fleet.isolation import Worker
-from messenger import agents, engine, lead
-from messenger.config import Config
-from messenger.store import Store
+from vapula import agents, engine, lead
+from vapula.config import Config
+from vapula.store import Store
 from settings_fixture import sample
 
 SETTINGS = {"integration_branch": "integration", "verify_command": "python -m unittest",
@@ -83,7 +83,7 @@ class TeamCase(unittest.TestCase):
             patch("fleet.isolation.reclaim_candidate"),
             launch_patch,
             patch("fleet.launch.stop_and_revoke"),
-            patch("messenger.worker_events.fetch_events", return_value=[]),
+            patch("vapula.worker_events.fetch_events", return_value=[]),
             patch.object(engine.Engine, "worker_status", lambda eng, attempt: self.status.get(attempt["id"])),
         ]
         for p in patches:

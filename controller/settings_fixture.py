@@ -71,7 +71,7 @@ def plain_engines():
 
 
 def _engine_config():
-    from messenger.config import Config
+    from vapula.config import Config
 
     class EngineConfig(Config):
         """A plain Config whose contacts resolve an engine, as LiveConfig's do.

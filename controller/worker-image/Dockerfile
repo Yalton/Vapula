@@ -1,6 +1,6 @@
 # Fleet worker and verifier image: Python, Node, Rust, Go, git, and the two agent CLIs the
 # fleet runs directly. OpenCode serves the local and codex tiers
-# (fleet/opencode_worker.py, messenger/opencode_runtime.py); the Claude Code CLI
+# (fleet/opencode_worker.py, vapula/opencode_runtime.py); the Claude Code CLI
 # serves the claude tier (fleet/claude_worker.py), with the Serena, Playwright
 # and Eyesol8 MCP servers it starts (claude_worker.MCP_SERVERS). Verifiers run the project's
 # own command (default `python -m unittest discover -s tests -v`) in it with no
@@ -26,7 +26,7 @@ RUN apt-get update \
 # pytest-xdist, so a slow suite can verify in parallel (pytest -n).
 RUN pip install --no-cache-dir uv==0.12.23 pytest==9.1.1 pytest-xdist==3.8.0
 # Python packages project checks import in the offline verifier: Vapula's own
-# suite (messenger-requirements.txt) and ancilla-capabilities' manifest check.
+# suite (vapula-requirements.txt) and ancilla-capabilities' manifest check.
 RUN pip install --no-cache-dir httpx==0.28.1 PyYAML==6.0.3 Pillow==12.3.0 jsonschema==4.26.0
 # Rust, so a Rust task neither downloads a toolchain per attempt nor fails in
 # the offline verifier. The toolchain is read-only under /usr/local; CARGO_HOME

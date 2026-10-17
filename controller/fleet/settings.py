@@ -30,7 +30,7 @@ PROVIDERS = ("local", "claude", "codex", "frontier")
 LOCAL_PROVIDERS = usage.LOCAL_TIERS
 # The one table of allowed engines: (runtime, provider) -> the model field it takes.
 # A new engine type is added here (and taught to fleet/launch.py), nowhere else.
-# messenger-ui/src/Settings.tsx copies this list as ENGINES.
+# vapula-ui/src/Settings.tsx copies this list as ENGINES.
 ENGINES = {("opencode", "local"): "model", ("opencode", "codex"): "model", ("claude-code", "claude"): "model", ("auto", "frontier"): "models"}
 AUTO_PROVIDERS = ("claude", "codex")
 RUNTIME_LABELS = {"opencode": "OpenCode", "claude-code": "Claude Code", "auto": "Auto"}

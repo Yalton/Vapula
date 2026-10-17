@@ -111,7 +111,7 @@ def messenger_agents():
             token = ""
     if not token:
         raise HandoffError(f"no job API token: set VAPULA_TOKEN or write it to {TOKEN_FILE} "
-                           "(python3 -m messenger.apitoken on devhost mints one)")
+                           "(python3 -m vapula.apitoken on devhost mints one)")
     url = os.environ.get("VAPULA_URL", DEFAULT_URL).rstrip("/") + "/api/v1/agents?archived=true"
     request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}",
                                                    "Accept": "application/json"})

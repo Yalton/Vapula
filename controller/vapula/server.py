@@ -1,0 +1,1495 @@
+"""Vapula HTTP: login, JSON API, server-sent events, the UI, and the job API.
+
+`App.handle` is a pure function of the request so it is tested without
+sockets; `serve` adapts it to http.server and adds the streaming route.
+
+Browser routes take only the session cookie. /api/v1/ (the job API) and
+/mcp (the same API as an MCP server, vapula.mcp) take only a client's
+bearer token, and no bearer token reaches any other route. A bearer token is
+never sent by a browser on its own, so CSRF does not apply.
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import re
+import secrets
+import sys
+import threading
+import time
+from collections import Counter
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from broker.proxy import MODEL_PREFIXES
+from fleet import settings as fleet_settings
+from fleet import maintenance_view, view_registry
+from vapula import avatars, capacity, config, jobs, maintenance_repos, mcp, models, spec_uploads, team, team_messages, tickets
+from vapula.gitea import GiteaError
+from vapula.store import TEAM_FINISHED, JobLimit, Store
+
+PUBLIC_THREAD = ("id", "kind", "contact", "repo", "title", "issue", "instruction", "state", "reason",
+                 "pr_number", "pr_url", "followups", "repo_created", "planner", "bead_seq", "api_client",
+                 "created_at", "updated_at", "epic_mode", "standing_team_id")
+COOKIE = "fm_session"
+DRAIN_TIMEOUT = 2  # seconds a refused request may take to hand over its unread body
+MAX_BODY = 65536
+KEEPALIVE_SECONDS = 5
+WORKER_TIMEOUT = 30  # seconds an idle worker connection is kept
+WORKER_CONNECTIONS = 32  # worker connections served at once; more are answered 503
+WORKER_LINGER = 2  # seconds a closing worker connection's unread input is drained
+WORKER_REFUSALS = 16  # 503 refusals draining at once; more are closed outright
+JOB_LIMIT_RETRY_SECONDS = 60  # a job takes minutes; sooner would only be refused again
+JOB_LIST_LIMIT = 100
+LIVE_STATES = {"starting", "planning", "running"}
+# States in which some worker is busy on the thread, team states included.
+ACTIVE_STATES = LIVE_STATES | {"leading", "final-review"}
+TICKET_REF = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
+CONFLICT = "settings changed elsewhere; reload and reapply"
+PIECE_KEYS = ("id", "repo", "title", "description", "acceptance", "builder", "depends_on", "state", "note",
+              "branch", "pr_number", "pr_url", "review_rounds", "rebases", "state_changed_at", "epic_id")
+REVIEW_KEYS = ("piece_id", "kind", "round", "agent", "model", "verdict", "notes")
+TEAM_INSTRUCTION_LIMIT = 20_000
+TEAM_REPOS = 5
+# What GET /api/settings tells the UI, so its forms never keep their own copies of these.
+LIMITS = {"team": {"repos": TEAM_REPOS, "builders": fleet_settings.TEAM_BUILDERS,
+                   "max_parallel": fleet_settings.TEAM_PARALLEL, "instruction_length": TEAM_INSTRUCTION_LIMIT}}
+
+
+class RequestError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status, self.message = status, message
+
+
+class BadInput(Exception):
+    """A refused request body; the router answers 400 {"error": message, "field": field}."""
+
+    def __init__(self, field, message):
+        super().__init__(message)
+        self.field, self.message = field, message
+
+
+def body_length(headers, limit=MAX_BODY):
+    """Validated Content-Length (0 when absent); raises RequestError(400/413)."""
+    raw = headers.get("Content-Length")
+    if raw is None or str(raw).strip() == "":
+        return 0
+    try:
+        length = int(str(raw).strip())
+    except ValueError:
+        raise RequestError(400, "invalid Content-Length") from None
+    if length < 0:
+        raise RequestError(400, "invalid Content-Length")
+    if length > limit:
+        raise RequestError(413, "request body too large")
+    return length
+
+
+AVATAR_UPLOAD = re.compile(r"/api/agents/[a-z][a-z0-9-]{0,31}/avatar")
+
+
+def request_limit(method, path):
+    """Route-specific caps; all other routes keep MAX_BODY."""
+    if method == "POST" and AVATAR_UPLOAD.fullmatch(urlsplit(path).path):
+        return avatars.MAX_BODY
+    if method == "POST" and urlsplit(path).path == "/api/threads":
+        return spec_uploads.MAX_REQUEST
+    return MAX_BODY
+
+
+# The claude CLI turns these aliases into a full model id before the broker sees the request.
+CLAUDE_ALIASES = models.CLAUDE_ALIASES
+
+
+def model_warnings(settings):
+    """One warning per configured Claude or Codex model the broker would refuse (403) at runtime.
+
+    Advisory only: the broker is deployed separately, so a save is never rejected for this.
+    """
+    found = []
+    for index, agent in enumerate(settings.agents):
+        if agent.archived:
+            continue
+        engine = agent.engine
+        for provider in ("claude", "codex"):
+            if engine.runtime == "auto":
+                model, field = engine.model_for(provider), f"agents.{index}.engine.models.{provider}"
+            elif engine.provider == provider:
+                model, field = engine.model, f"agents.{index}.engine.model"
+            else:
+                continue
+            if model in CLAUDE_ALIASES and provider == "claude" or model.startswith(MODEL_PREFIXES[provider]):
+                continue
+            allowed = ", ".join(f"{prefix}*" for prefix in MODEL_PREFIXES[provider])
+            found.append({"field": field, "message": f"{agent.name}: the credential broker only allows "
+                                                     f"{provider} models matching {allowed}; {model!r} would be refused"})
+    return found
+
+
+def public_thread(row):
+    data = {k: row.get(k) for k in PUBLIC_THREAD}
+    data["readonly"] = row.get("kind") not in ("direct", "team")
+    data["repo_created"] = bool(row.get("repo_created"))
+    data["planner"] = row.get("planner", "")
+    data["bead_seq"] = row.get("bead_seq", 0)
+    data["api_client"] = row.get("api_client") or None
+    data["beads"] = []
+    return data
+
+
+def _team_agents(job_team):
+    return {*job_team.get("builders", ()), *(job_team.get(role) for role in fleet_settings.TEAM_ROLES)}
+
+
+def _snippet(text, limit=60):
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def _after(query):
+    try:
+        return int((query.get("after") or ["0"])[0] or 0)
+    except ValueError:
+        return 0
+
+
+class App:
+    def __init__(self, cfg, store, engine, *, wake, ui_dir, can_write=lambda repo: True, live_usage=None,
+                 gitea_url="", settings_path=None, model_list=None, avatars_dir=None,
+                 frontier_models=None):
+        self.cfg, self.store, self.engine, self.wake = cfg, store, engine, wake
+        self.gitea_url = gitea_url
+        self.settings_path = settings_path  # None: fleet_settings.default_path()
+        self.model_list = model_list or models.ModelList()
+        self.frontier_models = frontier_models or models.FrontierModels()
+        if hasattr(cfg, "model_label"):
+            cfg.model_label = lambda provider, model: self.frontier_models.label(provider, model)  # at call time
+        self.avatars_dir = Path(avatars_dir) if avatars_dir else fleet_settings.avatars_dir()
+        self.avatar_lock = threading.Lock()  # store, save and prune as one step
+        self.live_usage = live_usage or capacity.LiveUsage()
+        self.ui_dir = Path(ui_dir) if ui_dir else None
+        self.can_write = can_write
+        self.sessions = set()
+        self.verify_commands = {}  # attempt id -> its verify command, for the publishing status line
+        self.login_lock = threading.Lock()  # one scrypt check at a time
+        self.mcp = mcp.Server(self)
+
+    # -- helpers
+    def _json(self, status, body, headers=None):
+        return status, {"Content-Type": "application/json", **(headers or {})}, json.dumps(body).encode()
+
+    def authed(self, headers):
+        # Header names are case-insensitive: HTTP/2 proxies and Playwright send them lowercase.
+        h = {k.lower(): v for k, v in headers.items()}
+        cookie = SimpleCookie(h.get("cookie") or "")
+        return COOKIE in cookie and cookie[COOKIE].value in self.sessions
+
+    # -- routing
+    def handle(self, method, path, headers, body):
+        url = urlsplit(path)
+        query = parse_qs(url.query)
+        if url.path == mcp.PATH:
+            return self.mcp.handle(method, headers, body)
+        if url.path.startswith("/api/v1/"):
+            return self._job_api(method, url.path, query, headers, body)
+        if method in ("POST", "PUT", "DELETE"):
+            denied = self._csrf(headers, login=url.path == "/login")
+            if denied:
+                return denied
+        if method == "POST" and url.path == "/login":
+            return self._login(body)
+        if method == "GET" and url.path.startswith("/avatars/"):
+            return self._avatar_file(url.path[len("/avatars/"):])
+        if not url.path.startswith("/api/"):
+            return self._static(url.path)
+        if not self.authed(headers):
+            return self._json(401, {"error": "login required"})
+        try:
+            payload = json.loads(body or b"null")
+        except ValueError:
+            return self._json(400, {"error": "invalid JSON"})
+        routes = [
+            ("GET", r"/api/contacts", self._contacts),
+            ("GET", r"/api/settings", self._settings),
+            ("PUT", r"/api/settings", self._put_settings),
+            ("DELETE", r"/api/agents/([a-z][a-z0-9-]{0,31})", self._delete_agent),
+            ("POST", r"/api/agents/([a-z][a-z0-9-]{0,31})/avatar", self._avatar),
+            ("GET", r"/api/models", self._models),
+            ("GET", r"/api/alerts", self._alerts),
+            ("POST", r"/api/alerts/dismiss", self._dismiss_alert),
+            ("GET", r"/api/maintenance/repos", self._maintenance_repos),
+            ("GET", r"/api/maintenance/repos/preview", self._maintenance_preview),
+            ("POST", r"/api/maintenance/repos", self._maintenance_enroll),
+            ("DELETE", r"/api/maintenance/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", self._maintenance_unenroll),
+            ("GET", r"/api/maintenance/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues", self._maintenance_issues),
+            ("GET", r"/api/repositories/resolve", self._resolve_repository),
+            ("POST", r"/api/repositories", self._create_repository),
+            ("GET", r"/api/contacts/([a-z0-9-]+)/threads", self._threads),
+            ("POST", r"/api/contacts/([a-z0-9-]+)/threads", self._create),
+            ("GET", r"/api/threads", self._list_threads),
+            ("GET", r"/api/standing-teams", self._standing_teams),
+            ("POST", r"/api/threads", self._create_thread),
+            ("GET", r"/api/threads/([A-Za-z0-9_.-]+)", self._thread),
+            ("GET", r"/api/threads/([A-Za-z0-9_.-]+)/screenshots/([0-9]+)", self._screenshot),
+            ("PUT", r"/api/threads/([A-Za-z0-9_.-]+)/team", self._change_team),
+            ("GET", r"/api/threads/([A-Za-z0-9_.-]+)/events", self._events),
+            ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/messages", self._message),
+            ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/agent-messages", self._agent_message),
+            ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/retry", self._retry),
+            ("POST", r"/api/threads/([A-Za-z0-9_.-]+)/stop", self._stop),
+            ("DELETE", r"/api/threads/([A-Za-z0-9_.-]+)", self._delete_thread),
+        ]
+        for verb, pattern, handler in routes:
+            match = re.fullmatch(pattern, url.path)
+            if match and verb == method:
+                try:
+                    return handler(*match.groups(), payload=payload, query=query)
+                except BadInput as exc:
+                    return self._json(400, {"error": exc.message, "field": exc.field})
+        return self._json(404, {"error": "not found"})
+
+    def precheck(self, method, path, headers):
+        """The refusal for a request that needs no body to be refused, else None.
+
+        serve() asks before it reads the avatar upload's larger body, so a caller
+        who is not logged in (or names no agent) cannot make the server read it.
+        """
+        url = urlsplit(path)
+        if method != "POST" or not AVATAR_UPLOAD.fullmatch(url.path):
+            return None
+        denied = self._csrf(headers)
+        if denied:
+            return denied
+        if not self.authed(headers):
+            return self._json(401, {"error": "login required"})
+        if fleet_settings.current(self.settings_path).agent(url.path.split("/")[3]) is None:
+            return self._json(404, {"error": "no such agent"})
+        return None
+
+    def _csrf(self, headers, login=False):
+        """Reject cross-site simple POSTs: JSON content type and same-origin."""
+        h = {k.lower(): v for k, v in headers.items()}
+        origin = h.get("origin")
+        if origin and urlsplit(origin).netloc != (h.get("host") or ""):
+            return self._json(403, {"error": "cross-origin request refused"})
+        if not login and not (h.get("content-type") or "").lower().startswith("application/json"):
+            return self._json(415, {"error": "Content-Type must be application/json"})
+        return None
+
+    def _login(self, body):
+        try:
+            password = json.loads(body or b"{}").get("password") or ""
+        except (ValueError, AttributeError):
+            password = ""
+        if not isinstance(password, str):
+            password = ""  # a non-string is simply a wrong password
+        with self.login_lock:
+            ok = config.check_password(self.cfg.password_scrypt, password)
+            if not ok:
+                time.sleep(1)  # slow down guessing
+        if not ok:
+            return self._json(401, {"error": "wrong password"})
+        token = secrets.token_urlsafe(32)
+        self.sessions.add(token)
+        return self._json(200, {"ok": True}, {
+            "Set-Cookie": f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/"})
+
+    def _contacts(self, payload=None, query=None):
+        self.frontier_models.warm()  # labels read the cache only; this fills it for the next call
+        return self._json(200, [{"id": c.id, "name": c.name, "tier": c.tier, "provider": c.provider,
+                                 "modes": list(c.modes), "handle": c.handle or c.id,
+                                 "avatar": f"/avatars/{c.avatar}" if c.avatar else "",
+                                 "engine": c.engine, "archived": c.archived,
+                                 "fallback_model": c.fallback_model, "engine_model": c.engine_model}
+                                for c in self.cfg.all_contacts])
+
+    def _alerts(self, payload=None, query=None):
+        """Controller alerts, newest first, each linked to its ticket thread when one is named."""
+        result = []
+        for alert in reversed(view_registry.alerts()):
+            item = {**alert, "repo": None, "issue": None, "thread": None, "contact": None}
+            match = TICKET_REF.search(alert["text"])
+            if match:
+                item["repo"], item["issue"] = match.group(1), int(match.group(2))
+                row = self.store.ticket_for(item["repo"], item["issue"])
+                if row is not None:
+                    item["thread"] = row["id"]
+                    item["contact"] = next((c.id for c in sorted(self.cfg.all_contacts, key=lambda c: c.archived)
+                                            if row.get("tier") in tickets.ticket_tiers(c)), None)
+            result.append(item)
+        return self._json(200, result)
+
+    def _dismiss_alert(self, payload=None, query=None):
+        payload = payload if isinstance(payload, dict) else {}
+        if payload.get("all") is True:
+            view_registry.clear_alerts()
+            return self._json(200, {"ok": True})
+        text, at = payload.get("text"), payload.get("time")
+        if not isinstance(text, str) or not isinstance(at, str):
+            return self._json(400, {"error": "text and time must be strings"})
+        if not view_registry.dismiss_alert(text, at):
+            return self._json(404, {"error": "no such alert"})
+        return self._json(200, {"ok": True})
+
+    def _maintenance_repos(self, payload=None, query=None):
+        return self._json(200, {"repos": maintenance_view.list_repos(),
+                                "gitea_url": self.gitea_url.rstrip("/")})
+
+    def _maintenance_preview(self, payload=None, query=None):
+        values = (query or {}).get("repo") or []
+        repo = values[0].strip() if len(values) == 1 else ""
+        if not config.REPO.fullmatch(repo):
+            raise BadInput("repo", "Enter a repository as owner/name.")
+        try:
+            checked = maintenance_repos.preview(self.engine.git, repo,
+                                                 excluded_org=self.cfg.new_repo_org)
+        except maintenance_repos.EnrollmentError as exc:
+            raise BadInput("repo", str(exc)) from None
+        except GiteaError:
+            return self._json(502, {"error": "Could not check the repository in Gitea."})
+        return self._json(200, {key: checked[key] for key in (
+            "repo", "default_branch", "ecosystem", "upstream", "enrolled")})
+
+    def _maintenance_enroll(self, payload=None, query=None):
+        if not isinstance(payload, dict) or not isinstance(payload.get("repo"), str):
+            raise BadInput("repo", "Enter a repository as owner/name.")
+        repo = payload["repo"].strip()
+        if not config.REPO.fullmatch(repo):
+            raise BadInput("repo", "Enter a repository as owner/name.")
+        try:
+            pull = maintenance_repos.enroll(self.engine.git, repo, payload.get("settings"),
+                                             excluded_org=self.cfg.new_repo_org)
+        except maintenance_repos.EnrollmentError as exc:
+            raise BadInput("repo", str(exc)) from None
+        except GiteaError:
+            return self._json(502, {"error": "Could not open the enrollment PR in Gitea. Try again."})
+        return self._json(201, {"repo": repo, "pr_number": pull["number"],
+                                "pr_url": pull.get("html_url", "")})
+
+    def _maintenance_issues(self, owner, name, payload=None, query=None):
+        repo = f"{owner}/{name}"
+        if repo not in maintenance_view.list_repos():
+            return self._json(404, {"error": "repository is not maintained"})
+        try:
+            issues = maintenance_repos.open_issues(self.engine.git, repo)
+        except maintenance_repos.EnrollmentError as exc:
+            return self._json(422, {"error": str(exc)})
+        except GiteaError:
+            return self._json(502, {"error": "Could not read maintenance issues from Gitea."})
+        return self._json(200, {"issues": issues})
+
+    def _maintenance_unenroll(self, owner, name, payload=None, query=None):
+        repo = f"{owner}/{name}"
+        try:
+            pull = maintenance_repos.unenroll(self.engine.git, repo,
+                                               excluded_org=self.cfg.new_repo_org)
+        except maintenance_repos.EnrollmentError as exc:
+            raise BadInput("repo", str(exc)) from None
+        except GiteaError:
+            return self._json(502, {"error": "Could not open the unenrollment PR in Gitea. Try again."})
+        return self._json(200, {"repo": repo, "pr_number": pull["number"],
+                                "pr_url": pull.get("html_url", "")})
+
+    def _threads(self, contact_id, payload=None, query=None):
+        contact = self.cfg.contact(contact_id)
+        if contact is None:
+            return self._json(404, {"error": "no such contact"})
+        rows = self.store.threads_for(contact_id, tickets.ticket_tiers(contact))
+        return self._json(200, [{**public_thread(r), "beads": [
+            {key: bead[key] for key in ("seq", "title", "state", "note")}
+            for bead in self.store.plan(r["id"], r.get("followups", 0))
+        ]} for r in rows])
+
+    def _create(self, contact_id, payload=None, query=None):
+        checked = self._direct_task(contact_id, payload)
+        if not isinstance(checked[1], str):
+            return checked  # an error response
+        repo, instruction = checked
+        tid = self.store.create_direct(contact_id, repo, instruction)
+        self.wake.set()
+        return self._json(201, public_thread(self.store.thread(tid)))
+
+    # -- team jobs (chats start from a contact; team jobs from these routes)
+    def _resolve_repository(self, payload=None, query=None):
+        values = (query or {}).get("q") or []
+        name = values[0].strip() if len(values) == 1 else ""
+        if not name or len(name) > 100 or not (config.ORG.fullmatch(name) or config.REPO.fullmatch(name)):
+            raise BadInput("q", "Enter a repository name or owner/name (up to 100 characters).")
+        try:
+            matches = self.engine.git.find_writable_repos(name)
+        except GiteaError:
+            return self._json(502, {"error": "Could not search Gitea repositories. Try again."})
+        target = f"{self.cfg.new_repo_org}/{name}" if config.ORG.fullmatch(name) else None
+        return self._json(200, {"matches": matches, "create_target": target if not matches else None})
+
+    def _create_repository(self, payload=None, query=None):
+        name = (payload or {}).get("name") if isinstance(payload, dict) else None
+        if not isinstance(name, str) or not name or len(name) > 100 or not config.ORG.fullmatch(name):
+            raise BadInput("name", "Enter a short repository name (up to 100 characters).")
+        target = f"{self.cfg.new_repo_org}/{name}"
+        try:
+            matches = self.engine.git.find_writable_repos(name)
+            if matches:
+                return self._json(409, {"error": "A matching repository now exists. Search again.",
+                                        "matches": matches})
+            if self.engine.git.repo_exists(target):
+                return self._json(409, {"error": f"{target} already exists. Search again."})
+            created = self.engine.git.create_org_repo(self.cfg.new_repo_org, name,
+                                                      "Created for a Vapula team job")
+        except GiteaError as exc:
+            if exc.status in {409, 422}:
+                return self._json(409, {"error": "Repository name is already in use. Search again."})
+            if exc.status == 403:
+                return self._json(403, {"error": f"The bot cannot create a repository in {self.cfg.new_repo_org}."})
+            return self._json(502, {"error": "Could not create the repository in Gitea. Try searching again."})
+        repo = created.get("full_name") if isinstance(created, dict) else None
+        if repo != target or not self.can_write(target):
+            return self._json(502, {"error": f"Repository creation needs attention: check {target} in Gitea."})
+        return self._json(201, {"repo": target})
+
+    def _list_threads(self, payload=None, query=None):
+        if (query or {}).get("kind") != ["team"]:
+            raise BadInput("kind", "kind must be team")
+        rows = self.store.team_threads()
+        counts = self.store.piece_counts([row["id"] for row in rows])
+        listed = []
+        for row in rows:
+            total, merged = counts.get(row["id"], (0, 0))
+            listed.append({**public_thread(row), "pieces_total": total, "pieces_merged": merged})
+        return self._json(200, {"threads": listed})
+
+    def _standing_teams(self, payload=None, query=None):
+        return self._json(200, [{"id": row["id"], "team": json.loads(row["team_json"]),
+                                 "context_count": len(json.loads(row["context_json"]))}
+                                for row in self.store.standing_teams()])
+
+    def _create_thread(self, payload=None, query=None):
+        payload = payload if isinstance(payload, dict) else {}
+        if payload.get("kind") != "team":
+            raise BadInput("kind", "Only team jobs are created here; chats start from an agent.")
+        instruction, repos, chosen = self._team_input(payload, allow_new_repo=True)
+        epic_mode, standing_team_id = self._orchestration_input(payload)
+        try:
+            documents, note = spec_uploads.parse(payload.get("spec_uploads"))
+        except spec_uploads.InvalidSpecs as exc:
+            raise BadInput("spec_uploads", str(exc)) from None
+        job = self.store.create_team(repos[0] if repos else "", instruction, chosen, repos, epic_mode=epic_mode,
+                                     standing_team_id=standing_team_id,
+                                     spec_uploads_json=spec_uploads.stored(documents) if documents else "",
+                                     spec_upload_note=note)
+        self.wake.set()
+        return self._json(201, {"thread": public_thread(self.store.thread(job)), "spec_upload_note": note})
+
+    def _change_team(self, thread_id, payload=None, query=None):
+        with self.engine.lock:
+            return self._change_team_locked(thread_id, payload, query)
+
+    def _change_team_locked(self, thread_id, payload=None, query=None):
+        row = self.store.thread(thread_id)
+        if row is None or row["kind"] != "team":
+            return self._json(404, {"error": "no such team job"})
+        if row["state"] in TEAM_FINISHED:
+            return self._json(409, {"error": "this job has finished"})
+        payload = payload if isinstance(payload, dict) else {}
+        _, repos, chosen = self._team_input({**payload, "instruction": row["instruction"]})
+        held = sorted({p["repo"] for p in self.store.pieces(thread_id)
+                       if p["state"] not in ("merged", "cancelled") and p["repo"] not in repos})
+        if held:
+            raise BadInput("repos", f"Keep {', '.join(held)}: pieces there are not finished.")
+        try:
+            self.store.change_team(thread_id, chosen, repos)
+        except PermissionError as exc:
+            return self._json(409, {"error": str(exc)})
+        self.wake.set()
+        return self._json(200, {"thread": public_thread(self.store.thread(thread_id))})
+
+    @staticmethod
+    def _orchestration_input(payload):
+        epic_mode = payload.get("epic_mode", False)
+        team_id = payload.get("standing_team_id", "")
+        if not isinstance(epic_mode, bool):
+            raise BadInput("epic_mode", "Choose whether this job uses ordered epics.")
+        if not isinstance(team_id, str) or (team_id and not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", team_id)):
+            raise BadInput("standing_team_id", "Use a team workspace name of up to 32 lowercase letters, digits or hyphens.")
+        return epic_mode, team_id
+
+    def _team_input(self, payload, *, scope=None, allow_new_repo=False):
+        """(instruction, repos, team) for a valid team job, else BadInput naming the field.
+
+        Shared by the owner's routes and the job API. *scope* is the ApiClient
+        whose repository globs (checked before the Gitea write check, as for a
+        direct job) and contacts also apply, the default team's agents included;
+        the team defaults to the one in fleet settings.
+        """
+        instruction = payload.get("instruction")
+        instruction = instruction.strip() if isinstance(instruction, str) else ""
+        if not instruction:
+            raise BadInput("instruction", "Describe what the team should build.")
+        if len(instruction) > TEAM_INSTRUCTION_LIMIT:
+            raise BadInput("instruction", f"Keep the request under {TEAM_INSTRUCTION_LIMIT:,} characters.")
+        repos = payload.get("repos")
+        if not isinstance(repos, list) or not (0 if allow_new_repo else 1) <= len(repos) <= TEAM_REPOS:
+            raise BadInput("repos", f"Choose {'up to' if allow_new_repo else 'between one and'} {TEAM_REPOS} repositories.")
+        if not all(isinstance(repo, str) and config.REPO.fullmatch(repo) for repo in repos):
+            raise BadInput("repos", "Each repository must look like owner/name.")
+        if len(set(repos)) != len(repos):
+            raise BadInput("repos", "Name each repository once.")
+        for repo in repos:
+            if scope is not None and not scope.may_use_repo(repo):
+                raise BadInput("repos", f"This client may not work in {repo}.")
+        for repo in repos:
+            if not self.can_write(repo):
+                raise BadInput("repos", f"{repo} is not a repository the fleet can write to.")
+        settings = fleet_settings.current(self.settings_path)
+        raw = payload.get("team")
+        if raw is None and payload.get("standing_team_id"):
+            saved = next((r for r in self.store.standing_teams(scope.name if scope else "")
+                          if r["id"] == payload["standing_team_id"]), None)
+            if saved:
+                raw = json.loads(saved["team_json"])
+            elif scope is not None:
+                # A client's saved teams are its own. A name it never used (a typo, or another
+                # client's) must not quietly run the default team. The owner's UI sends "main" on
+                # its first team job, so the owner's routes still start one from the default.
+                raise BadInput("standing_team_id", "This client has no saved team by that name;"
+                                                   " give team to start one.")
+        if raw is None:
+            document = settings.to_json()
+            raw = document.get("team") or fleet_settings.default_team(document["agents"],
+                                                                      document["fleet"]["max_direct_workers"])
+        try:
+            chosen = team.parse(raw)
+        except team.TeamError as exc:
+            raise BadInput(exc.field, exc.message) from None
+        if scope is not None:
+            for field, agent_id in (("team.lead", chosen["lead"]),
+                                    *(("team.builders", b) for b in chosen["builders"]),
+                                    ("team.piece_reviewer", chosen["piece_reviewer"]),
+                                    ("team.final_reviewer", chosen["final_reviewer"])):
+                if agent_id not in scope.contacts:
+                    raise BadInput(field, f"This client may not use {agent_id}.")
+        problems = team.check(chosen, settings)
+        if problems:
+            raise BadInput(*problems[0])
+        return instruction, repos, chosen
+
+
+    # -- fleet settings (owner only: cookie session; job-API bearer tokens never reach these)
+    def _settings(self, payload=None, query=None):
+        current = fleet_settings.current(self.settings_path)
+        return self._json(200, {"settings": current.to_json(), "version": current.version, "limits": LIMITS})
+
+    def _conflict(self, version):
+        return self._json(409, {"error": CONFLICT, "version": version})
+
+    def _saved(self, document, version):
+        """Save *document*; the response for a bad document or a lost race, or None when it saved."""
+        try:
+            return fleet_settings.save(document, version, self.settings_path)
+        except fleet_settings.SettingsConflict as exc:
+            return self._conflict(exc.current_version)
+        except fleet_settings.SettingsError as exc:
+            return self._json(400, {"error": exc.message, "field": exc.field})
+
+    def _prepared(self, document, current):
+        """The document to save: new agents get ids, avatars stay the server's, none goes missing.
+
+        Pictures change only through the avatar upload, ids never change, and an
+        agent leaves only by DELETE, so a stale or hand-made PUT cannot orphan
+        threads or borrow another agent's picture.
+        """
+        items = document.get("agents")
+        if not isinstance(items, list):
+            raise fleet_settings.SettingsError("agents must be a list", "agents")
+        taken = {agent.id for agent in current.agents}
+        seen, prepared = set(), []
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise fleet_settings.SettingsError("must be an object", f"agents.{index}")
+            item = dict(item)
+            if isinstance(item.get("name"), str):
+                item["name"] = item["name"].strip()
+            agent_id = item.get("id")
+            if agent_id in (None, ""):
+                handle = item.get("handle")
+                if not isinstance(handle, str) or not fleet_settings.HANDLE.fullmatch(handle):
+                    raise fleet_settings.SettingsError("handle must be 1-24 of a-z, 0-9 and _",
+                                                       f"agents.{index}.handle")
+                item["id"] = fleet_settings.new_agent_id(handle, taken)
+                taken.add(item["id"])
+                item["avatar"] = ""
+            else:
+                existing = current.agent(agent_id) if isinstance(agent_id, str) else None
+                if existing is None:
+                    raise fleet_settings.SettingsError("unknown agent; ids never change", f"agents.{index}.id")
+                item["avatar"] = existing.avatar
+            seen.add(item["id"])
+            prepared.append(item)
+        missing = [agent.name for agent in current.agents if agent.id not in seen]
+        if missing:
+            raise fleet_settings.SettingsError(f"{missing[0]} is missing; archive or delete it instead", "agents")
+        return {**document, "agents": prepared}
+
+    def _put_settings(self, payload=None, query=None):
+        payload = payload if isinstance(payload, dict) else {}
+        version = payload.get("version")
+        if not isinstance(version, int) or isinstance(version, bool):
+            return self._json(400, {"error": "version must be an integer", "field": "version"})
+        document = payload.get("settings")
+        if not isinstance(document, dict):
+            return self._json(400, {"error": "settings must be an object", "field": "settings"})
+        current = fleet_settings.current(self.settings_path)
+        if version != current.version:
+            return self._conflict(current.version)
+        try:
+            prepared = self._prepared(document, current)
+        except fleet_settings.SettingsError as exc:
+            return self._json(400, {"error": exc.message, "field": exc.field})
+        saved = self._saved(prepared, version)
+        if not isinstance(saved, fleet_settings.Settings):
+            return saved
+        self.wake.set()  # a queued task may now fit the new limits
+        return self._json(200, {"settings": saved.to_json(), "version": saved.version,
+                                "warnings": model_warnings(saved)})
+
+    def _delete_agent(self, agent_id, payload=None, query=None):
+        current = fleet_settings.current(self.settings_path)
+        agent = current.agent(agent_id)
+        if agent is None:
+            return self._json(404, {"error": "no such agent"})
+        contact = self.cfg.contact(agent_id)
+        tiers = tickets.ticket_tiers(contact) if contact is not None else set()
+        if self.store.threads_for(agent_id, tiers):
+            return self._json(409, {"error": f"{agent.name} has threads; archive it instead"})
+        users = [client.name for client in self.cfg.api_clients if agent_id in client.contacts]
+        if users:
+            return self._json(409, {"error": f"API client {users[0]} uses {agent.name}; "
+                                             "change its contacts first"})
+        jobs_using = [row for row in self.store.team_threads() if row["state"] not in TEAM_FINISHED
+                      and agent_id in _team_agents(Store.team(row))]
+        if jobs_using:
+            named = "; ".join(f"{row['id']} ({_snippet(row['instruction'])})" for row in jobs_using)
+            return self._json(409, {"error": f"open team jobs use {agent.name}: {named}; "
+                                             "change their teams or let them finish first"})
+        raw = current.to_json()
+        raw["agents"] = [item for item in raw["agents"] if item["id"] != agent_id]
+        raw["team"] = fleet_settings.scrub_team(raw["team"], agent_id, raw["agents"],
+                                                raw["fleet"]["max_direct_workers"])
+        with self.avatar_lock:
+            saved = self._saved(raw, current.version)
+            if not isinstance(saved, fleet_settings.Settings):
+                return saved
+            self._prune_avatars()
+        self.wake.set()
+        return 204, {"Content-Type": "application/json"}, b""
+
+    def _prune_avatars(self):
+        keep = {agent.avatar for agent in fleet_settings.current(self.settings_path).agents if agent.avatar}
+        avatars.prune(self.avatars_dir, keep)
+
+    def _avatar(self, agent_id, payload=None, query=None):
+        try:
+            data = avatars.decode(payload)
+        except avatars.AvatarError as exc:
+            return self._json(400, {"error": str(exc), "field": "avatar"})
+        with self.avatar_lock:
+            current = fleet_settings.current(self.settings_path)
+            if current.agent(agent_id) is None:
+                return self._json(404, {"error": "no such agent"})
+            try:
+                name = avatars.store(self.avatars_dir, agent_id, data)
+            except avatars.AvatarError as exc:
+                return self._json(400, {"error": str(exc), "field": "avatar"})
+            raw = current.to_json()
+            for item in raw["agents"]:
+                if item["id"] == agent_id:
+                    item["avatar"] = name
+            saved = self._saved(raw, current.version)
+            self._prune_avatars()  # the old picture, or this one when the save failed
+            if not isinstance(saved, fleet_settings.Settings):
+                return saved
+        return self._json(200, {"avatar": name, "version": saved.version})
+
+    def _avatar_file(self, name):
+        found = avatars.read(self.avatars_dir, name)
+        if found is None:
+            return 404, {"Content-Type": "text/plain"}, b"no such picture"
+        data, kind = found
+        return 200, {"Content-Type": kind, "Cache-Control": "public, max-age=31536000, immutable",
+                     "X-Content-Type-Options": "nosniff"}, data
+
+    def _screenshot(self, thread_id, attempt_id, payload=None, query=None):
+        png = self.store.screenshot(thread_id, int(attempt_id))
+        if png is None:
+            return self._json(404, {"error": "screenshot not found"})
+        return 200, {"Content-Type": "image/png", "Cache-Control": "private, no-store",
+                     "X-Content-Type-Options": "nosniff"}, png
+
+    def _models(self, payload=None, query=None):
+        """The models for ?provider=local (the default), claude or codex.
+
+        Always {"models": [{"id", "name"}], "error": str}.
+        """
+        values = (query or {}).get("provider") or ["local"]
+        if len(values) != 1 or values[0] not in (*fleet_settings.LOCAL_PROVIDERS, "claude", "codex"):
+            return self._json(400, {"error": "provider must be local, claude or codex",
+                                    "field": "provider"})
+        if values[0] == "claude":
+            return self._json(200, self.frontier_models.claude())
+        if values[0] == "codex":
+            return self._json(200, self.frontier_models.codex())
+        fleet = fleet_settings.current(self.settings_path).fleet
+        return self._json(200, self.model_list.get(fleet.endpoint(values[0])))
+
+    def _direct_task(self, contact_id, payload, *, scope=None):
+        """(repo, instruction) for a valid new direct task, else an error response.
+
+        Shared by the owner's form and the job API, so both refuse the same
+        things. *scope* is the ApiClient whose limits also apply; they are
+        checked before the Gitea write check so a client cannot use it to probe
+        repositories outside its scope.
+        """
+        contact = self.cfg.contact(contact_id)
+        if contact is None or scope is not None and contact_id not in scope.contacts:
+            return self._json(404, {"error": "no such contact"})
+        if contact.archived:
+            return self._json(403, {"error": f"{contact.name} is archived"})
+        if "direct" not in contact.modes:
+            return self._json(403, {"error": f"{contact.name} only works tickets"})
+        payload = payload if isinstance(payload, dict) else {}
+        if "repo" in payload and not isinstance(payload["repo"], str):
+            # A falsy non-string must never read as "create a new repository".
+            return self._json(400, {"error": "repository must be a string"})
+        instruction = payload.get("instruction", "")
+        if not isinstance(instruction, str):
+            return self._json(400, {"error": "instruction must be a string"})
+        repo = payload.get("repo", "").strip()
+        instruction = instruction.strip()
+        if repo:
+            if not config.REPO.match(repo):
+                return self._json(400, {"error": "repository must look like owner/name"})
+            if scope is not None and not scope.may_use_repo(repo):
+                return self._json(403, {"error": f"this client may not work in {repo}"})
+            if not self.can_write(repo):
+                return self._json(403, {"error": f"the bot cannot write to {repo}"})
+        elif scope is not None and not scope.may_create_repo:
+            return self._json(403, {"error": "this client may not create repositories"})
+        if not instruction or len(instruction) > 8000:
+            return self._json(400, {"error": "instruction must be 1-8000 characters"})
+        return repo, instruction
+
+    def _thread(self, thread_id, payload=None, query=None):
+        row = self.store.thread(thread_id)
+        if row is None:
+            return self._json(404, {"error": "no such thread"})
+        return self._json(200, self._thread_data(row))
+
+    def _thread_data(self, row):
+        """A public thread with the owner's messages; attempt ids stay private."""
+        data = public_thread(row)
+        data["messages"] = [{"text": m["text"], "created_at": m["created_at"],
+                             "delivered": m["attempt_id"] is not None}
+                            for m in self.store.messages(row["id"])]
+        data["beads"] = [{key: bead[key] for key in ("seq", "title", "state", "note")}
+                          for bead in self.store.plan(row["id"], row.get("followups", 0))]
+        data["bead_plans"] = [{
+            "series": series,
+            "beads": [{key: bead[key] for key in ("seq", "title", "state", "note")}
+                      for bead in self.store.plan(row["id"], series)],
+        } for series in range(row.get("followups", 0) + 1)
+            if self.store.plan(row["id"], series)]
+        # A team job runs many attempts at once; its pieces and reviews say what each is doing.
+        attempt = self.store.current_attempt(row["id"]) if row.get("kind") == "direct" else None
+        data["model"] = attempt["model"] if attempt else ""
+        data["stage"] = attempt["stage"] if attempt else ""
+        data["verify_command"] = self._verify_command(row, attempt)
+        try:
+            data["deletable"] = self.store.delete_problem(row["id"]) is None
+        except KeyError:  # deleted while this was being built
+            data["deletable"] = False
+        repo = row.get("repo") or ""
+        data["repo_url"] = f"{self.gitea_url.rstrip('/')}/{repo}" if repo and self.gitea_url else None
+        data["live_usage"] = self._live_usage(row)
+        # The working indicator's liveness: only while a worker is busy on the thread.
+        data["activity"] = self.store.activity(row["id"]) if row.get("state") in ACTIVE_STATES else None
+        if row.get("kind") == "team":
+            epics = self.store.epics(row["id"])
+            builder_agents = self.store.builder_agents(row["id"])
+            latest_attempts = {}
+            for team_attempt in self.store.attempts(row["id"]):
+                if team_attempt["role"] in {"lead", "builder", "piece-review", "final-review"} \
+                        and team_attempt["model"]:
+                    # Every model that built a piece contributed to it, so keep one builder entry
+                    # per model; other roles show only their latest attempt.
+                    model_key = team_attempt["model"] if team_attempt["role"] == "builder" else None
+                    latest_attempts[(team_attempt["role"], team_attempt["piece_id"], model_key)] = team_attempt
+            # The agents that actually reviewed (a same-model swap runs as another agent), not the team's choice.
+            review_attempts = self.store.review_attempts(row["id"])
+            data.update(team=Store.team(row), repos=Store.repos(row), lead_runs=row["lead_runs"],
+                        final_rounds=row["final_rounds"],
+                        team_attempts=[{key: attempt[key] for key in ("role", "piece_id", "agent", "provider",
+                                                                        "model", "status", "created_at")}
+                                       for attempt in latest_attempts.values()],
+                        epics=[dict(epic, approved=self.store.review_approved(row["id"], epic))
+                               for epic in epics],
+                        final_approved=self.store.review_approved(row["id"]) if row["epic_mode"] else None,
+                        team_context=json.loads(row["context_json"] or "[]"),
+                        pieces=[{**{key: p[key] for key in PIECE_KEYS}, "builder_agent": builder_agents.get(p["id"], ""),
+                                 "review_attempts": review_attempts.get(p["id"], [])}
+                                for p in self.store.pieces(row["id"])],
+                        reviews=[{key: r[key] for key in REVIEW_KEYS} for r in self.store.reviews(row["id"])])
+        return data
+
+    def _verify_command(self, row, attempt):
+        """The command checking the work while publishing has yet to commit it, else "".
+
+        Asked once per attempt (it reads the repository's settings from Gitea);
+        the status line only words itself more vaguely when it is unavailable.
+        """
+        if row.get("state") != "publishing" or not attempt or attempt["stage"] != "launched":
+            return ""
+        if attempt["id"] not in self.verify_commands:
+            try:
+                command = self.engine.verify_command(row)
+            except Exception as exc:  # noqa: BLE001 - the status line must never fail the thread
+                print(f"vapula: verify command unavailable ({type(exc).__name__})", file=sys.stderr)
+                return ""
+            if len(self.verify_commands) >= 64:
+                self.verify_commands.clear()
+            self.verify_commands[attempt["id"]] = command if isinstance(command, str) else ""
+        return self.verify_commands[attempt["id"]]
+
+    def _live_usage(self, row):
+        """The running worker's broker usage so far; None when idle or the broker is unreachable."""
+        if row.get("state") not in LIVE_STATES or row.get("kind") == "team":
+            return None
+        if row.get("kind") == "ticket":
+            container = row.get("container")
+        else:
+            attempt = self.store.current_attempt(row["id"])
+            container = attempt["container"] if attempt and not attempt["finished_at"] else None
+        try:
+            return self.live_usage.get(container)
+        except Exception as exc:  # noqa: BLE001 - usage is decoration; the thread must still load
+            print(f"vapula: live usage unavailable ({type(exc).__name__})", file=sys.stderr)
+            return None
+
+    def _events(self, thread_id, payload=None, query=None):
+        if self.store.thread(thread_id) is None:
+            return self._json(404, {"error": "no such thread"})
+        after = _after(query)
+        items = self._tagged(thread_id, self.store.events(thread_id, after=after))
+        return self._json(200, {"items": items, "next": items[-1]["seq"] if items else after})
+
+    def _tagged(self, thread_id, items):
+        """Mark who wrote each user-role message the agent received.
+
+        Every prompt reaches the agent as a user MessageEvent. One whose text is
+        an owner message is that message's echo ("owner"); anything
+        else was generated by the controller ("controller").
+        """
+        users = [item for item in items if _user_text(item["event"]) is not None]
+        if not users:
+            return items
+        # All messages, not only delivered ones: the echo can be read before
+        # the engine records the delivery.
+        sent = {m["text"].strip() for m in self.store.messages(thread_id)}
+        for item in users:
+            item["origin"] = "owner" if _user_text(item["event"]) in sent else "controller"
+        return items
+
+    def _message(self, thread_id, payload=None, query=None):
+        row = self.store.thread(thread_id)
+        if row is None:
+            return self._json(404, {"error": "no such thread"})
+        if row["kind"] == "team" and row["state"] in TEAM_FINISHED:
+            return self._json(409, {"error": "this job has finished"})
+        text = payload.get("text") if isinstance(payload, dict) else None
+        try:
+            result = self.engine.post_message(thread_id, text if isinstance(text, str) else "")
+        except KeyError:
+            return self._json(404, {"error": "no such thread"})
+        except PermissionError as exc:
+            return self._json(409 if "job has finished" in str(exc) else 403, {"error": str(exc)})
+        except ValueError as exc:
+            return self._json(400, {"error": str(exc)})
+        self.wake.set()
+        return self._json(202, {"ok": True, "result": result})
+
+    def _agent_message(self, thread_id, payload=None, query=None):
+        """The owner's message to one agent of a team job, or to all its builders
+        (spec 2026-10-12-team-agent-messaging-design: Owner messages to one agent).
+
+        team_messages.send checks the address, the permission matrix (never the
+        lead: that is this job's own message box) and the limits, and stores it
+        with sender owner. It never adds a lead checkpoint. *urgent* is stored
+        with the message; pushing it into a running worker lands with vap-ggvs.12,
+        so until then it waits for read_inbox or the next run like any other."""
+        row = self.store.thread(thread_id)
+        if row is None or row["kind"] != "team":
+            return self._json(404, {"error": "no such team job"})
+        body = payload if isinstance(payload, dict) else {}
+        to, text, urgent = body.get("to"), body.get("text"), body.get("urgent", False)
+        if not isinstance(to, str):
+            raise BadInput("to", "Choose who the message is for.")
+        if not isinstance(text, str):
+            raise BadInput("text", "Write the message.")
+        if not isinstance(urgent, bool):
+            raise BadInput("urgent", "urgent must be true or false.")
+        result = team_messages.send(self.store, self.cfg, thread_id, None, to, text, urgent=urgent)
+        if not result["ok"]:
+            # A bad address or text, the permission matrix, a finished job or a repeat; anything else is a limit.
+            status = {"address": 400, "text": 400, "message_chars": 400, "message_bytes": 400,
+                      "not-allowed": 403, "finished": 409, "repeat": 409, "sender": 404}.get(result["refused"], 429)
+            if result["refused"] == "repeat":
+                minutes = max(1, round((result.get("cap") or 600) / 60))
+                result["error"] = (f"you sent this message to that address in the last {minutes} minutes"
+                                   if minutes > 1 else "you sent this message to that address in the last minute")
+            retry = result.get("retry_after")
+            return self._json(status, result, {"Retry-After": str(retry)} if status == 429 and retry else None)
+        self.wake.set()
+        return self._json(202, result)
+
+    def _retry(self, thread_id, payload=None, query=None):
+        row = self.store.thread(thread_id)
+        if row is None:
+            return self._json(404, {"error": "no such thread"})
+        if row["kind"] == "team" and row["state"] in {"stopping", "stopped"}:
+            return self._json(409, {"error": "this job was stopped; start a new job to continue"})
+        try:
+            self.engine.retry(thread_id)
+        except ValueError as exc:
+            return self._json(409, {"error": str(exc)})
+        self.wake.set()
+        return self._json(202, {"ok": True})
+
+    def _stop(self, thread_id, payload=None, query=None):
+        if self.store.thread(thread_id) is None:
+            return self._json(404, {"error": "no such thread"})
+        try:
+            self.engine.stop(thread_id)
+        except ValueError as exc:
+            return self._json(409, {"error": str(exc)})
+        except Exception as exc:  # noqa: BLE001 - a failed stop must leave the chat available to retry
+            print(f"vapula: could not stop {thread_id}: {type(exc).__name__}", file=sys.stderr)
+            if self.store.thread(thread_id)["state"] == "stopping":
+                return self._json(503, {"error": "Job cleanup is still pending. Retry Stop."})
+            return self._json(503, {"error": "Could not stop the worker; the chat is still active. Retry Stop."})
+        return self._json(200, self._thread_data(self.store.thread(thread_id)))
+
+    def _delete_thread(self, thread_id, payload=None, query=None):
+        if self.store.thread(thread_id) is None:
+            return self._json(404, {"error": "no such thread"})
+        try:
+            self.engine.delete(thread_id)
+        except KeyError:  # another delete of the same thread finished first
+            return self._json(404, {"error": "no such thread"})
+        except ValueError as exc:
+            return self._json(409, {"error": str(exc)})
+        except (OSError, RuntimeError) as exc:
+            print(f"vapula: could not delete {thread_id}: {type(exc).__name__}", file=sys.stderr)
+            return self._json(503, {"error": "Could not remove its workspace; it was kept. Retry Delete."})
+        return self._json(200, {"ok": True})
+
+    # -- job API (bearer token)
+    def bearer_client(self, headers):
+        """The ApiClient whose token *headers* (lowercased names) carry, or None."""
+        scheme, _, token = (headers.get("authorization") or "").partition(" ")
+        return self.cfg.api_client(token.strip()) if scheme.lower() == "bearer" else None
+
+    def unauthorized(self):
+        return self._json(401, {"error": "a valid bearer token is required"},
+                          {"WWW-Authenticate": 'Bearer realm="vapula"'})
+
+    def _job_api(self, method, path, query, headers, body):
+        h = {k.lower(): v for k, v in headers.items()}
+        client = self.bearer_client(h)
+        if client is None:
+            return self.unauthorized()
+        if method == "POST" and not (h.get("content-type") or "").lower().startswith("application/json"):
+            return self._json(415, {"error": "Content-Type must be application/json"})
+        try:
+            payload = json.loads(body or b"null")
+        except ValueError:
+            return self._json(400, {"error": "invalid JSON"})
+        routes = [
+            ("GET", r"/api/v1/agents", self._job_agents),
+            ("GET", r"/api/v1/jobs", self._job_list),
+            ("POST", r"/api/v1/jobs", self._job_create),
+            ("GET", r"/api/v1/jobs/([A-Za-z0-9_.-]+)", self._job_get),
+            ("POST", r"/api/v1/jobs/([A-Za-z0-9_.-]+)/messages", self._job_message),
+            ("POST", r"/api/v1/jobs/([A-Za-z0-9_.-]+)/stop", self._job_stop),
+        ]
+        for verb, pattern, handler in routes:
+            match = re.fullmatch(pattern, path)
+            if match and verb == method:
+                try:
+                    return handler(client, *match.groups(), payload=payload, query=query)
+                except BadInput as exc:
+                    return self._json(400, {"error": exc.message, "field": exc.field})
+        return self._json(404, {"error": "not found"})
+
+    def _job(self, row):
+        return self._jobs([row])[0]
+
+    def _jobs(self, rows):
+        pieces = self.store.pieces_of([row["id"] for row in rows if row.get("kind") == "team"])
+        return [jobs.view(row, gitea_url=self.gitea_url, public_url=self.cfg.public_url,
+                         pieces=pieces.get(row["id"], ()))
+                for row in self.store.job_details(rows)]
+
+    def _owned(self, client, job_id):
+        """The client's own job thread, or None: another client's job reads as missing."""
+        row = self.store.thread(job_id)
+        if row is None or row.get("kind") not in ("direct", "team") or row.get("api_client") != client.name:
+            return None
+        return row
+
+    def _job_create(self, client, payload=None, query=None):
+        if not isinstance(payload, dict):
+            return self._json(400, {"error": "body must be a JSON object"})
+        contact_id, ref = payload.get("contact"), payload.get("client_ref", "")
+        callback = payload.get("callback_url", "")
+        team_job = payload.get("kind") == "team"  # a team job names repos and a team, not a contact
+        if not team_job and not isinstance(contact_id, str):
+            return self._json(400, {"error": "contact must be a string"})
+        if not isinstance(ref, str) or len(ref) > jobs.CLIENT_REF_LIMIT or not ref.isprintable():
+            return self._json(400, {"error": f"client_ref must be a printable string of at most "
+                                             f"{jobs.CLIENT_REF_LIMIT} characters"})
+        if ref:
+            existing = self.store.job_for(client.name, ref)
+            if existing is not None:  # a retried submission: the job it already made
+                return self._json(200, self._job(existing))
+        if not isinstance(callback, str) or len(callback) > jobs.CALLBACK_URL_LIMIT:
+            return self._json(400, {"error": "callback_url must be a string"})
+        if callback and not client.may_call_back(callback):
+            return self._json(400, {"error": "callback_url must be an http(s) URL on an allowed host"})
+        if callback and not client.callback_secret:
+            return self._json(400, {"error": "this client has no callback secret; mint one with vapula.apitoken"})
+        if team_job:
+            return self._job_create_team(client, payload, ref, callback)
+        new_repo, repo = payload.get("new_repo", False), payload.get("repo")
+        if not isinstance(new_repo, bool):
+            return self._json(400, {"error": "new_repo must be true or false"})
+        if new_repo == (isinstance(repo, str) and bool(repo.strip())):
+            return self._json(400, {"error": "give exactly one of repo or new_repo: true"})
+        if new_repo:
+            # The owner's form reads a missing repo as "create one"; here it must be asked for.
+            payload = {key: value for key, value in payload.items() if key != "repo"}
+        checked = self._direct_task(contact_id, payload, scope=client)
+        if not isinstance(checked[1], str):
+            return checked
+        repo, instruction = checked
+        try:
+            tid, created = self.store.create_job(client.name, ref, contact_id, repo, instruction, callback,
+                                                 max_open=client.max_open_jobs)
+        except JobLimit as exc:
+            return self._job_limit(exc)
+        if created:
+            self.wake.set()
+        return self._json(201 if created else 200, self._job(self.store.thread(tid)))
+
+    def _job_create_team(self, client, payload, ref, callback):
+        instruction, repos, chosen = self._team_input(payload, scope=client)
+        epic_mode, standing_team_id = self._orchestration_input(payload)
+        try:
+            tid, created = self.store.create_team_job(repos[0], instruction, chosen, repos, api_client=client.name,
+                                                      client_ref=ref, callback_url=callback,
+                                                      max_open=client.max_open_jobs, epic_mode=epic_mode,
+                                                      standing_team_id=standing_team_id)
+        except JobLimit as exc:
+            return self._job_limit(exc)
+        if created:
+            self.wake.set()
+        return self._json(201 if created else 200, self._job(self.store.thread(tid)))
+
+    def _job_limit(self, exc):
+        return self._json(429, {"error": f"this client already has {exc.open_jobs} jobs that are not done"
+                                         f" (max_open_jobs {exc.limit}); retry once one finishes"},
+                          {"Retry-After": str(JOB_LIMIT_RETRY_SECONDS)})
+
+    def _job_list(self, client, payload=None, query=None):
+        """The client's own jobs, newest first: ?done=true|false filters, ?limit= caps (1-100, default 20)."""
+        query = query or {}
+        done, limit = (query.get("done") or [""])[0], (query.get("limit") or ["20"])[0]
+        if done not in ("", "true", "false"):
+            return self._json(400, {"error": "done must be true or false"})
+        if not limit.isdigit() or not 1 <= int(limit) <= JOB_LIST_LIMIT:
+            return self._json(400, {"error": f"limit must be 1-{JOB_LIST_LIMIT}"})
+        rows = self.store.client_jobs(client.name, done={"": None, "true": True, "false": False}[done],
+                                      limit=int(limit))
+        return self._json(200, {"jobs": self._jobs(rows)})
+
+    def _job_agents(self, client, payload=None, query=None):
+        """The agents the client may submit to, in its token's order; ?archived=true adds archived ones.
+
+        available says whether a direct job given to the agent now would start rather than wait, and
+        waiting why not. It is a hint read without reserving anything: a local model's slots are
+        checked only when the job launches.
+        """
+        archived = ((query or {}).get("archived") or [""])[0]
+        if archived not in ("", "true", "false"):
+            return self._json(400, {"error": "archived must be true or false"})
+        limit = self.cfg.max_direct_workers
+        free = limit - self.engine.running_count()
+        running = Counter(t["contact"] for t in self.store.open_direct() if t["state"] in LIVE_STATES)
+        agents = []
+        for contact_id in client.contacts:
+            c = self.cfg.contact(contact_id)
+            if c is None or c.archived and archived != "true":
+                continue
+            if c.archived:
+                waiting = "archived"
+            elif "direct" not in c.modes:
+                waiting = "works tickets only"
+            elif free <= 0:
+                waiting = f"direct worker limit ({limit}) reached"
+            else:
+                provider, reason = self.engine.capacity.decide(c)
+                waiting = "" if provider is not None else reason
+            agents.append({"id": c.id, "name": c.name, "handle": c.handle or c.id, "tier": c.tier,
+                           "provider": c.provider, "engine": c.engine, "modes": list(c.modes),
+                           "archived": c.archived, "running": running[c.id], "available": not waiting,
+                           "waiting": waiting})
+        return self._json(200, {"agents": agents, "free_workers": max(free, 0)})
+
+    def _job_get(self, client, job_id, payload=None, query=None):
+        row = self._owned(client, job_id)
+        if row is None:
+            return self._json(404, {"error": "no such job"})
+        return self._json(200, self._job(row))
+
+    def _job_message(self, client, job_id, payload=None, query=None):
+        """Steer the client's own job, exactly as the owner's message box does."""
+        if self._owned(client, job_id) is None:
+            return self._json(404, {"error": "no such job"})
+        return self._message(job_id, payload=payload)
+
+    def _job_stop(self, client, job_id, payload=None, query=None):
+        if self._owned(client, job_id) is None:
+            return self._json(404, {"error": "no such job"})
+        result = self._stop(job_id, payload=payload)
+        return self._json(200, self._job(self.store.thread(job_id))) if result[0] == 200 else result
+
+    def _static(self, path):
+        if self.ui_dir is None:
+            return 404, {"Content-Type": "text/plain"}, b"UI not built"
+        root = self.ui_dir.resolve()
+        target = (root / unquote(path).lstrip("/")).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            target = root / "index.html"  # client-side routes
+        if not target.is_file():
+            return 404, {"Content-Type": "text/plain"}, b"UI not built"
+        kind = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        headers = {"Content-Type": kind}
+        if target == root / "index.html":
+            headers["Cache-Control"] = "no-cache"  # so a deploy reaches open tabs
+        elif target.parent == root / "assets":
+            headers["Cache-Control"] = "public, max-age=31536000, immutable"  # hashed names
+        return 200, headers, target.read_bytes()
+
+    # -- streaming (used by serve)
+    def stream(self, thread_id, after, write, alive):
+        """Push new events and thread changes until *alive()* is false.
+
+        A keepalive goes out at once and then every KEEPALIVE_SECONDS: Firefox
+        closes an EventSource for good (no reconnect) after about 15 s without
+        a byte, which an idle thread would otherwise reach.
+        """
+        row = self.store.thread(thread_id)
+        if row is None:
+            return
+        version = row["version"]
+        write(None)
+        write({"type": "thread", "thread": self._thread_data(row)})
+        last_ping = time.monotonic()
+        while alive():
+            for item in self._tagged(thread_id, self.store.events(thread_id, after=after)):
+                after = item["seq"]
+                write({"type": "event", **item})
+            row = self.store.thread(thread_id)
+            if row is None:
+                return
+            if row["version"] != version:
+                version = row["version"]
+                write({"type": "thread", "thread": self._thread_data(row)})
+            if time.monotonic() - last_ping > KEEPALIVE_SECONDS:
+                write(None)
+                last_ping = time.monotonic()
+            time.sleep(1)
+
+
+def _user_text(event):
+    """The stripped text of a user-role MessageEvent, or None for any other event."""
+    if not isinstance(event, dict) or event.get("kind") != "MessageEvent":
+        return None
+    message = event.get("llm_message")
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return None
+    content = message.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if not isinstance(content, list):
+        return ""
+    return "".join(part if isinstance(part, str) else str(part.get("text") or "")
+                   if isinstance(part, dict) else "" for part in content).strip()
+
+
+def serve(app, host, port, on_ready=None):
+    class Handler(BaseHTTPRequestHandler):
+        def _respond(self, method):
+            url = urlsplit(self.path)
+            match = re.fullmatch(r"/api/threads/([A-Za-z0-9_.-]+)/stream", url.path)
+            if method == "GET" and match:
+                return self._stream(match.group(1), url)
+            try:
+                refused = app.precheck(method, self.path, dict(self.headers))
+            except Exception as exc:  # noqa: BLE001
+                print(f"vapula: request failed ({type(exc).__name__})", file=sys.stderr)
+                refused = 500, {"Content-Type": "application/json"}, json.dumps({"error": "internal error"}).encode()
+            if refused:
+                self.close_connection = True  # the unread body must not be parsed as a request
+                self._send(*refused)
+                return self._drain()
+            try:
+                body = self.rfile.read(body_length(self.headers, request_limit(method, self.path)) or 0)
+            except RequestError as exc:
+                self.close_connection = True  # the unread body must not be parsed as a request
+                return self._send(exc.status, {"Content-Type": "application/json"},
+                                  json.dumps({"error": exc.message}).encode())
+            try:
+                status, headers, payload = app.handle(method, self.path, dict(self.headers), body)
+            except Exception as exc:  # noqa: BLE001
+                print(f"vapula: request failed ({type(exc).__name__})", file=sys.stderr)
+                status, headers = 500, {"Content-Type": "application/json"}
+                payload = json.dumps({"error": "internal error"}).encode()
+            self._send(status, headers, payload)
+
+        def _drain(self):
+            """Read and discard the announced body (avatar-sized at most, briefly) so closing does not reset the reply."""
+            try:
+                left = min(body_length(self.headers, avatars.MAX_BODY), avatars.MAX_BODY)
+            except RequestError:
+                return
+            old = self.connection.gettimeout()
+            self.connection.settimeout(DRAIN_TIMEOUT)
+            try:
+                while left > 0:
+                    chunk = self.rfile.read1(min(left, 65536))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+            except OSError:
+                pass
+            finally:
+                self.connection.settimeout(old)
+
+        def _send(self, status, headers, payload):
+            self.send_response(status)
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def _stream(self, thread_id, url):
+            if not app.authed(dict(self.headers)) or app.store.thread(thread_id) is None:
+                self.send_error(401 if not app.authed(dict(self.headers)) else 404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            alive = [True]
+
+            def write(item):
+                try:
+                    line = ": keepalive\n\n" if item is None else f"data: {json.dumps(item)}\n\n"
+                    self.wfile.write(line.encode())
+                    self.wfile.flush()
+                except OSError:
+                    alive[0] = False
+
+            app.stream(thread_id, _after(parse_qs(url.query)), write, lambda: alive[0])
+
+        def do_GET(self):
+            self._respond("GET")
+
+        def do_POST(self):
+            self._respond("POST")
+
+        def do_PUT(self):
+            self._respond("PUT")
+
+        def do_DELETE(self):
+            self._respond("DELETE")
+
+        def log_message(self, fmt, *args):
+            pass  # requests carry cookies; keep them out of the journal
+
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    if on_ready:
+        on_ready(httpd)  # lets a caller shut the server down
+    httpd.serve_forever()
+
+
+def worker_server(host, port, routes, connections=WORKER_CONNECTIONS):
+    """The worker-facing listener (FLEET_TEAM_MCP_HOST:FLEET_TEAM_MCP_PORT), bound but not yet serving.
+
+    Only `routes` answer, each an exact path mapped to handle(method, path,
+    headers, body, connected) -> (status, headers, payload); every other path
+    is 404. *connected*() says whether the client still holds the connection
+    open, so a long poll can stop, and keep what it would have sent, once
+    nobody is left to answer. A request with more than one Authorization
+    header reaches its route with none. The listener shares nothing with
+    `serve`'s router, so a worker that reaches it never reaches the UI,
+    /api/, /api/v1/ or /mcp. The caller runs serve_forever.
+
+    Workers are untrusted, so an idle connection is dropped after
+    WORKER_TIMEOUT seconds and at most `connections` are served at once;
+    one more is answered 503 and closed. The timeout bounds each read and
+    write on the socket, not a route's run, so a long poll (/team-mcp's
+    read_inbox, up to 300 s) is answered whenever it returns.
+    """
+    import select
+    import socket
+
+    class Handler(BaseHTTPRequestHandler):
+        timeout = WORKER_TIMEOUT
+
+        def _connected(self):
+            """False once the client has closed the connection (readable, with nothing to read)."""
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                return not readable or self.connection.recv(1, socket.MSG_PEEK) != b""
+            except (OSError, ValueError):
+                return False
+
+        def _headers(self):
+            headers = dict(self.headers)
+            if len(self.headers.get_all("Authorization") or ()) > 1:  # which one counts would be a guess
+                headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+            return headers
+
+        def _respond(self, method):
+            if "Transfer-Encoding" in self.headers:
+                self.close_connection = True  # a chunked body is never read, so never parsed as a request
+                return self._error(411, "Content-Length required")
+            try:
+                body = self.rfile.read(body_length(self.headers) or 0)
+            except RequestError as exc:
+                self.close_connection = True  # the unread body must not be parsed as a request
+                return self._error(exc.status, exc.message)
+            route = routes.get(urlsplit(self.path).path)
+            if route is None:
+                return self._error(404, "not found")
+            try:
+                status, headers, payload = route(method, self.path, self._headers(), body, self._connected)
+            except Exception as exc:  # noqa: BLE001
+                print(f"vapula: worker request failed ({type(exc).__name__})", file=sys.stderr)
+                return self._error(500, "internal error")
+            self._send(status, headers, payload)
+
+        def _error(self, status, message):
+            self._send(status, {"Content-Type": "application/json"}, json.dumps({"error": message}).encode())
+
+        def _send(self, status, headers, payload):
+            try:
+                self.send_response(status)
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            except OSError:  # the worker hung up first, as it may during a long poll
+                self.close_connection = True
+
+        def do_GET(self):
+            self._respond("GET")
+
+        def do_POST(self):
+            self._respond("POST")
+
+        def do_PUT(self):
+            self._respond("PUT")
+
+        def do_DELETE(self):
+            self._respond("DELETE")
+
+        def log_message(self, fmt, *args):
+            pass  # requests carry worker tokens; keep them out of the journal
+
+    def linger_close(request):
+        """Close without resetting the reply away.
+
+        The client may still be sending (a request after a refusal, or a body
+        the handler never read), and bytes that arrive after close() make the
+        kernel reset the connection, which the client sees as a broken pipe
+        instead of the answer. So the write side is shut, and what the client
+        still sends is read and dropped until it hangs up, for at most
+        WORKER_LINGER seconds."""
+        try:
+            request.shutdown(socket.SHUT_WR)
+            request.settimeout(WORKER_LINGER)
+            deadline = time.monotonic() + WORKER_LINGER
+            drained = 0
+            while drained < 65536 and time.monotonic() < deadline:
+                chunk = request.recv(4096)
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError:
+            pass
+        finally:
+            request.close()
+
+    def refuse(request):
+        payload = json.dumps({"error": "too many connections"}).encode()
+        try:
+            request.settimeout(1)
+            request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                            b"Connection: close\r\nContent-Length: %d\r\n\r\n%s" % (len(payload), payload))
+        except OSError:
+            pass
+        linger_close(request)
+
+    class Server(ThreadingHTTPServer):
+        slots = threading.BoundedSemaphore(connections)
+        # Refusals linger in their own threads, so the accept loop never
+        # waits on a slow client; past this many at once, close outright.
+        refusals = threading.BoundedSemaphore(WORKER_REFUSALS)
+
+        def process_request(self, request, client_address):
+            if not self.slots.acquire(blocking=False):
+                if not self.refusals.acquire(blocking=False):
+                    request.close()
+                    return None
+
+                def run():
+                    try:
+                        refuse(request)
+                    finally:
+                        self.refusals.release()
+
+                threading.Thread(target=run, daemon=True).start()
+                return None
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                self.slots.release()
+                raise
+
+        def shutdown_request(self, request):
+            linger_close(request)
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self.slots.release()
+
+    return Server((host, port), Handler)

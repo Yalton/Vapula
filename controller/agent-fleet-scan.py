@@ -43,7 +43,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, beads, broker_client, isolation, launch, maintenance, maintenance_view, merge, messenger_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
+from fleet import bead_work, beads, broker_client, isolation, launch, maintenance, maintenance_view, merge, vapula_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 
 # Configuration comes from the environment when present, so tests and the host
@@ -480,7 +480,7 @@ def tracked_repos(token):
     set: give the bot write on a repo and it is tracked; remove it and it is
     not. Read-only access only puts a repo in the Gitea catalog workers search
     for reusable code (catalog/server.py); the scanner never works it. The
-    messenger's org is the exception: it is skipped by name."""
+    Vapula's org is the exception: it is skipped by name."""
     repos, page = [], 1
     while True:
         batch = gitea(f"/user/repos?limit=50&page={page}", token)
@@ -1174,7 +1174,7 @@ def merge_ready_pulls(repo, branch, bot, token):
         if state != "green":
             print(f"  {repo}!{pull['number']}: checks {state}; not merging")
             if is_direct_pull(pull):
-                continue  # the messenger owns its own CI wait
+                continue  # Vapula owns its own CI wait
             ref = pull_work_ref(repo, pull)
             bead = index.get(ref) if ref else None
             reason = ci_wait_stuck_reason(bead, pull, state, token) if bead else None
@@ -3081,11 +3081,11 @@ def read_team_job(job_id):
     """The job body; a job Vapula no longer has reads as failed. Any other
     refusal (a rotated token, a narrowed scope) waits rather than give up."""
     try:
-        return messenger_client.job(job_id)
-    except messenger_client.Refused as exc:
+        return vapula_client.job(job_id)
+    except vapula_client.Refused as exc:
         if exc.status == 404:
             return {"id": job_id, "state": "failed", "reason": exc.message}
-        raise messenger_client.Unavailable(str(exc)) from None
+        raise vapula_client.Unavailable(str(exc)) from None
 
 
 def note_team_attention(mirror, job):
@@ -3116,10 +3116,10 @@ def start_team_job(repo, database, team, batch, instruction, ref):
             give_up_team_mirror(mirror, why, f"Store the team with fleet-handoff --team {team}.")
         return None
     try:
-        job, created = messenger_client.create_team_job(repo, instruction, roster, team, ref)
-    except messenger_client.Refused as exc:
+        job, created = vapula_client.create_team_job(repo, instruction, roster, team, ref)
+    except vapula_client.Refused as exc:
         if exc.status in (401, 403):
-            raise messenger_client.Unavailable(str(exc)) from None
+            raise vapula_client.Unavailable(str(exc)) from None
         for mirror in batch:
             give_up_team_mirror(mirror, f"Vapula refused team {team}'s job: {exc.message}",
                                 "Fix the team or the scanner's job API client in messenger.json.")
@@ -3174,10 +3174,10 @@ def advance_team(repo, database, team, mirrors, token):
     if live:
         batch, text = team_batch(repo, team, fresh, joining=True)
         try:
-            messenger_client.post_message(live, text)
-        except messenger_client.Refused as exc:
+            vapula_client.post_message(live, text)
+        except vapula_client.Refused as exc:
             if exc.status != 409:
-                raise messenger_client.Unavailable(str(exc)) from None
+                raise vapula_client.Unavailable(str(exc)) from None
             print(f"  {repo} team {team}: job {live} has finished; starting another")
         else:
             print(f"  {repo} team {team}: handed {', '.join(m['metadata']['source_bead'] for m in batch)} "
@@ -3212,7 +3212,7 @@ def advance_team_jobs(token):
             advance_team(repo, database, team, mirrors, token)
         except ScanTimeout:
             raise
-        except messenger_client.Unavailable as exc:
+        except vapula_client.Unavailable as exc:
             print(f"  {repo} team {team}: waiting for Vapula ({exc})", file=sys.stderr)
         except Exception as exc:  # noqa: BLE001 - one team must not stop the others
             print(f"  {repo} team {team}: team job step deferred ({one_line(exc, token)})", file=sys.stderr)

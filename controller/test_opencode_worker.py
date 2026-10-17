@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from settings_fixture import tier_engine, tier_models
 from fleet import isolation, launch, opencode_config, opencode_worker
 from fleet.opencode_docker import OpenCodeDockerWorker
-from messenger import tickets, worker_events
+from vapula import tickets, worker_events
 
 WORKER = isolation.Worker("fleet-worker-0123456789abcdef", "http://127.0.0.1:4100", "pw",
                           "ses_1", isolation.OPENCODE)
@@ -242,7 +242,7 @@ class SteeringTests(unittest.TestCase):
         self.assertEqual(json.loads(sent.data), {"a": 1})
         self.assertEqual(sent.get_header("Content-type"), "application/json")
 
-    def test_messenger_steers_opencode_workers_with_the_tier_model(self):
+    def test_vapula_steers_opencode_workers_with_the_tier_model(self):
         with patch.object(opencode_worker, "send_prompt") as send:
             worker_events.send_message(WORKER, "use pytest", provider="codex")
         self.assertEqual(send.call_args.args[:3],
@@ -251,7 +251,7 @@ class SteeringTests(unittest.TestCase):
                          {"providerID": "fleet", "modelID": opencode_worker.MODEL})
 
 
-    def test_messenger_steers_with_the_attempt_model_when_given(self):
+    def test_vapula_steers_with_the_attempt_model_when_given(self):
         with patch.object(opencode_worker, "send_prompt") as send:
             worker_events.send_message(WORKER, "use pytest", provider="local", model="qwen3-coder:30b")
         self.assertEqual(send.call_args.args[2], {"providerID": "fleet", "modelID": "qwen3-coder:30b"})
@@ -431,7 +431,7 @@ class MessengerTests(unittest.TestCase):
             events = opencode_worker.fetch_events(WORKER)
         self.assertEqual([event["error"] for event in events if event["type"] == "error"], ["rate limited"])
 
-    def test_messenger_polls_opencode_ticket_workers_through_opencode(self):
+    def test_vapula_polls_opencode_ticket_workers_through_opencode(self):
         with patch.object(opencode_worker, "fetch_events", return_value=[{"id": "e"}]) as fetch:
             self.assertEqual(worker_events.fetch_events(WORKER, None), [{"id": "e"}])
         fetch.assert_called_once()
