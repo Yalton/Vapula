@@ -15,7 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parent))
 
 from fleet import (isolation, maintenance, maintenance_ecosystems, maintenance_go,
-                   maintenance_upkeep, project)
+                   maintenance_host, maintenance_upkeep, project)
 
 
 class GiteaFixture:
@@ -402,6 +402,12 @@ class IntakeTests(unittest.TestCase):
         self.reachability_patch = patch.object(maintenance, "scan_reachability", return_value={})
         self.reachability_patch.start()
         self.addCleanup(self.reachability_patch.stop)
+        # These scans exercise advisories; host end of life has its own tests.
+        producers = patch.object(maintenance_upkeep, "PRODUCERS", [
+            producer for producer in maintenance_upkeep.PRODUCERS
+            if producer is not maintenance_host.host_end_of_support])
+        producers.start()
+        self.addCleanup(producers.stop)
 
     def files(self, repo, path, token, ref=None):
         return {".fleet.json": self.POLICY, "go.mod": "module example.test/pilot\ngo 1.20\n",
@@ -731,6 +737,33 @@ class UpkeepTests(unittest.TestCase):
         self.assertEqual(context.inventory["modules"][0]["name"], "example.test/lib")
         self.assertEqual(context.read_file("go.sum"), "")
         self.assertNotIn("secret", repr(context))
+
+    def test_producer_lists_directories_at_the_pinned_commit(self):
+        import urllib.error
+        api, seen = GiteaFixture(), []
+        fixture = api.__call__
+        def gitea(path, token, method="GET", payload=None):
+            if path == f"/repos/mine/watchtower/contents?ref={'a' * 40}":
+                return [{"type": "file", "path": "Dockerfile"}, {"type": "dir", "path": "docker"}]
+            if path == f"/repos/mine/watchtower/contents/docker?ref={'a' * 40}":
+                return [{"type": "file", "path": "docker/Dockerfile.ci"}]
+            if path.startswith("/repos/mine/watchtower/contents/"):
+                status = 404 if "/dockerfiles?" in path else 500
+                cause = urllib.error.HTTPError(path, status, "x", {}, None)
+                raise RuntimeError(f"GET {path} -> {status}") from cause
+            return fixture(path, token, method, payload)
+        def producer(context):
+            seen.append(context.list_files(""))
+            seen.append(context.list_files("docker"))
+            seen.append(context.list_files("dockerfiles"))
+            with self.assertRaisesRegex(RuntimeError, "500"):
+                context.list_files("other")
+            return []
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(maintenance_upkeep, "PRODUCERS", [producer]):
+            maintenance.scan_repo("mine/watchtower", "secret", gitea, self.files,
+                                  directory, self.NOW, fetch_public=self.public)
+        self.assertEqual(seen, [["Dockerfile"], ["docker/Dockerfile.ci"], None])
 
     def test_failed_producer_is_a_gap_and_the_period_is_retried(self):
         api = GiteaFixture()

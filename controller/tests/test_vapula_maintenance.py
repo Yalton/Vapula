@@ -12,7 +12,8 @@ from pathlib import Path
 from urllib.parse import unquote
 from unittest.mock import MagicMock, patch
 
-from fleet import maintenance, maintenance_go, maintenance_view, project
+from fleet import (maintenance, maintenance_go, maintenance_host, maintenance_upkeep,
+                   maintenance_view, project)
 from vapula import config, server
 from vapula.config import Config, Contact
 from vapula.gitea import Client, GiteaError
@@ -135,7 +136,10 @@ class EnrollmentAPITests(unittest.TestCase):
         def api(path, token, method="GET", payload=None):
             return self.git.request(path, method, payload)
         with patch.object(maintenance_go, "go_inventory", return_value={"modules": [{"name": "a", "version": "v1"}, {"name": "b", "version": "v1"}]}), \
-                patch.object(maintenance, "findings", return_value=[]):
+                patch.object(maintenance, "findings", return_value=[]), \
+                patch.object(maintenance_upkeep, "PRODUCERS", [
+                    producer for producer in maintenance_upkeep.PRODUCERS
+                    if producer is not maintenance_host.host_end_of_support]):
             result = maintenance.scan_repo("o/go", "secret", api, file_at_commit,
                                            Path(self.tmp.name) / "scan")
         self.assertEqual(result["status"], "scanned")

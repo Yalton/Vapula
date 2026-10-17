@@ -58,6 +58,17 @@ class UpkeepFinding:
 
 
 @dataclass(frozen=True)
+class UpkeepGap:
+    """Part of a producer's source that did not answer or could not be read.
+
+    A producer returns these beside its findings when only part of its input
+    is unreadable, so the rest still publishes. Any gap leaves the period
+    unchecked, exactly like a producer that raised.
+    """
+    detail: str
+
+
+@dataclass(frozen=True)
 class UpkeepContext:
     """What a producer may read about one enrolled repository at its pinned commit."""
     repo: str
@@ -70,11 +81,15 @@ class UpkeepContext:
     now: Optional[datetime] = None
     clone_url: str = ""
     token: str = field(default="", repr=False)
+    # list_files(directory) -> repository-relative file paths directly in it
+    # ("" is the root) at the pinned commit, or None when it does not exist.
+    list_files: Optional[Callable[[str], Optional[list]]] = None
 
 
 # A producer returns the findings it can prove and raises when its source does
-# not answer. Later beads register producers here.
-Producer = Callable[[UpkeepContext], Iterable[UpkeepFinding]]
+# not answer; UpkeepGap rows report a partial answer. Later beads register
+# producers here.
+Producer = Callable[[UpkeepContext], Iterable["UpkeepFinding | UpkeepGap"]]
 PRODUCERS: list[Producer] = []
 
 
@@ -191,12 +206,12 @@ def publish_upkeep(repo, findings, token, gitea, *, dry_run=False,
     return created
 
 
-def _gap(producer, exc, token):
+def _gap(producer, exc, token, verb="did not answer"):
     name = getattr(producer, "__name__", type(producer).__name__)
     detail = str(exc) or type(exc).__name__
     if token:
         detail = detail.replace(token, "***")
-    return f"{name} did not answer: {' '.join(detail.split())}"[:MAX_GAP_CHARS]
+    return f"{name} {verb}: {' '.join(detail.split())}"[:MAX_GAP_CHARS]
 
 
 def check(context, gitea, *, producers=None, dry_run=False, limit=maintenance.MAX_NEW_ISSUES):
@@ -209,14 +224,22 @@ def check(context, gitea, *, producers=None, dry_run=False, limit=maintenance.MA
     for producer in PRODUCERS if producers is None else producers:
         try:
             rows = list(producer(context))
-            if not all(isinstance(row, UpkeepFinding) for row in rows):
+            if not all(isinstance(row, (UpkeepFinding, UpkeepGap)) for row in rows):
                 raise TypeError("producer returned something other than UpkeepFinding")
         except Exception as exc:  # noqa: BLE001 - one source must not hide the others
             gaps.append(_gap(producer, exc, context.token))
             continue
-        found.extend(rows)
+        found.extend(row for row in rows if isinstance(row, UpkeepFinding))
+        gaps.extend(_gap(producer, row.detail, context.token, "gap")
+                    for row in rows if isinstance(row, UpkeepGap))
     new_issues, deferred = [], []
     created = publish_upkeep(context.repo, found, context.token, gitea, dry_run=dry_run,
                              limit=limit, created_rows=new_issues, deferred=deferred)
     return {"created": created, "deferred": len(deferred), "gaps": gaps,
             "new_issues": new_issues}
+
+
+# Host components are not language-specific: every enrolled repository runs it.
+from . import maintenance_host  # noqa: E402
+
+PRODUCERS.append(maintenance_host.host_end_of_support)

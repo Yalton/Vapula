@@ -14,7 +14,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fleet import isolation, maintenance, maintenance_go, project
+from fleet import (isolation, maintenance, maintenance_go, maintenance_host, maintenance_upkeep,
+                   project)
 
 
 class GiteaFixture:
@@ -263,6 +264,12 @@ class IntakeTests(unittest.TestCase):
         self.reachability_patch = patch.object(maintenance, "scan_reachability", return_value={})
         self.reachability_patch.start()
         self.addCleanup(self.reachability_patch.stop)
+        # These scans exercise advisories; host end of life has its own tests.
+        producers = patch.object(maintenance_upkeep, "PRODUCERS", [
+            producer for producer in maintenance_upkeep.PRODUCERS
+            if producer is not maintenance_host.host_end_of_support])
+        producers.start()
+        self.addCleanup(producers.stop)
 
     def files(self, repo, path, token, ref=None):
         return {".fleet.json": self.POLICY, "go.mod": "module example.test/pilot\ngo 1.20\n",

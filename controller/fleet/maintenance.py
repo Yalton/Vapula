@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -482,6 +483,32 @@ def post_assessment(repo, number, bead_id, outcome, token, gitea):
                    f"The issue remains open for human review.\n\n{marker}"})
 
 
+def _missing(exc):
+    """A confirmed 404, raised directly or wrapped by the Gitea request helper."""
+    cause = exc if isinstance(exc, urllib.error.HTTPError) else exc.__cause__
+    return isinstance(cause, urllib.error.HTTPError) and cause.code == 404
+
+
+def list_directory(gitea, repo, token, directory, ref):
+    """Repository-relative file paths directly in `directory` at `ref`, or None when absent.
+
+    Only a confirmed missing directory is None; any other failure raises.
+    """
+    suffix = "?" + urllib.parse.urlencode({"ref": ref})
+    path = (f"/repos/{repo}/contents/{urllib.parse.quote(directory)}{suffix}" if directory
+            else f"/repos/{repo}/contents{suffix}")
+    try:
+        rows = gitea(path, token)
+    except Exception as exc:
+        if _missing(exc):
+            return None
+        raise
+    if not isinstance(rows, list):
+        return None  # a file, not a directory
+    return [row["path"] for row in rows if isinstance(row, dict) and row.get("type") == "file"
+            and isinstance(row.get("path"), str)]
+
+
 def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=False,
               fetch_public=public_json):
     """Scan one tracked repo only when its protected default branch opts in."""
@@ -572,7 +599,9 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
                 repo=repo, commit=commit, policy=policy, inventory=result["inventory"] or {},
                 read_file=lambda name: fetch_file(repo, name, token, ref=commit),
                 fetch=fetch_public, now=now, clone_url=repo_info.get("clone_url") or "",
-                token=token),
+                token=token,
+                list_files=lambda directory: list_directory(gitea, repo, token, directory,
+                                                            commit)),
             gitea, dry_run=dry_run,
             # Advisories and upkeep share the per-scan issue cap.
             limit=max(0, policy["max_new_issues"] - result["created"]))
