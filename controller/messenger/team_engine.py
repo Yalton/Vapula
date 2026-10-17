@@ -39,6 +39,7 @@ EXHAUSTED = "budget exhausted"  # the credential broker's refusal once a worker'
 CARRY_STATUSES = {"ERROR", "TIMED_OUT", "interrupted"}
 PUSH_BACKOFF_SECONDS = 30  # after a failed urgent push, a job's next pushes wait this long
 REVIEW_PULL_BACKOFF = (60, 300, 1800)
+STREAMING_SECONDS = 60  # an OpenCode session that streamed this recently is not idle
 # A repository without CI workflows gets this commit status from the controller's own verify (vap-1gq0).
 FLEET_VERIFY_CONTEXT = "fleet/verify"
 FLEET_VERIFY_NOTICE = "fleet: own check"  # the piece timeline's notice that the fleet posted it
@@ -578,13 +579,23 @@ class TeamRunner:
     def _review_activity_at(self, attempt):
         """Observe new event IDs, whose source timestamps may stay fixed while text streams.
 
-        A tool call still running (a long test suite) is activity too; the wall-clock limit
-        still bounds it."""
+        A tool call still running (a long test suite) is activity too, and so is an OpenCode
+        session that streamed within the last minute (a long reasoning turn stores no events);
+        the wall-clock limit still bounds both."""
         seq = self.store.last_team_event_seq(attempt)
         previous = self._review_progress.get(attempt["id"])
-        if previous is None or seq > previous[0] or self.store.attempt_tool_running(attempt):
+        if (previous is None or seq > previous[0] or self.store.attempt_tool_running(attempt)
+                or self._streaming(attempt)):
             self._review_progress[attempt["id"]] = (seq, self.e.clock())
         return self._review_progress[attempt["id"]][1]
+    def _streaming(self, attempt):
+        """Whether *attempt*'s in-process OpenCode session showed work within STREAMING_SECONDS."""
+        runtime = self.e.opencode_runtime
+        if attempt["runtime"] != "opencode" or runtime is None:
+            return False
+        age = runtime.seconds_since_activity(attempt)
+        return age is not None and age < STREAMING_SECONDS
+
     def _quota_prior(self, job, role, piece_id=""):
         return self.store.continuation_source(job["id"], job["followups"], role=role, piece_id=piece_id)
 

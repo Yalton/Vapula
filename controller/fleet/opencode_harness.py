@@ -500,6 +500,9 @@ class OpenCodeHarness:
         self.push_grace_seconds = push_grace_seconds
         # The accepted pushes the last finished turn never answered (take_unanswered_pushes).
         self._unanswered_pushes: list[str] = []
+        # time.monotonic() of the last event showing OpenCode at work, None before one. A long
+        # reasoning stream stores no events, so callers that judge idleness by stored events read this.
+        self.last_activity_at: float | None = None
         self.session_id: str | None = None
         self._submit_lock = asyncio.Lock()
         self._turn: _TurnState | None = None
@@ -672,6 +675,7 @@ class OpenCodeHarness:
                         return TurnOutcome(success=True)
                     if _session_activity(event, turn.submitted_pushes):
                         grace_deadline = None
+                        self.last_activity_at = time.monotonic()
                     if event.get("type") == "permission.asked":
                         await self._reject_permission(event)
                     activities, done = translator.feed(event, cancelled=turn.abort_requested)

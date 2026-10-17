@@ -526,6 +526,28 @@ class HarnessTimingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await asyncio.wait_for(running, 2)).success)
         self.assertEqual(self.harness.take_unanswered_pushes(), [])
 
+    async def test_a_reasoning_delta_is_recorded_as_session_activity(self):
+        # Reasoning streams as deltas the translator drops, so no event is stored; the
+        # harness still records that the session is working.
+        self.client.open_gate.set()
+        self.assertIsNone(self.harness.last_activity_at)
+        running = asyncio.create_task(self.harness.run_prompt(HarnessPrompt("m1", "first"), self._emit))
+        await asyncio.wait_for(self.client.posted.wait(), 2)
+        await self.client.queue.put({"type": "server.heartbeat", "properties": {}})
+        for _ in range(20):
+            await asyncio.sleep(0)
+        self.assertIsNone(self.harness.last_activity_at)  # a heartbeat is not work
+        await self.client.queue.put({"type": "message.part.delta", "properties": {
+            "sessionID": "ses_1", "messageID": "assistant-1", "partID": "r1", "field": "text", "delta": "hmm"}})
+        for _ in range(20):
+            await asyncio.sleep(0)
+        self.assertIsNotNone(self.harness.last_activity_at)
+        first_id = self.client.bodies[0]["messageID"]
+        await self.client.queue.put({"type": "message.updated", "properties": {"sessionID": "ses_1", "info": {
+            "id": "assistant-1", "role": "assistant", "parentID": first_id}}})
+        await self.client.queue.put({"type": "session.idle", "properties": {"sessionID": "ses_1"}})
+        await asyncio.wait_for(running, 2)
+
     async def _uncovered_idle(self, pushed_id="msg_urgent"):
         """A turn whose original prompt is answered, with an accepted push still unanswered at idle."""
         self.harness.push_grace_seconds = 0

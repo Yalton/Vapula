@@ -924,6 +924,32 @@ class ReviewTests(Planned):
         self.assertEqual(self.eng.team._worker_status(first), "TIMED_OUT")
         self.assertLess(2 * idle + 61, wall)
 
+    def test_a_streaming_opencode_reviewer_is_not_idle(self):
+        # A long reasoning turn streams to OpenCode but stores no events; the session's own
+        # activity keeps the reviewer alive. The wall-clock limit still bounds it.
+        self.built()
+        first = self.live("piece-review", "p1")
+        with closing(self.store._connect()) as db, db:
+            db.execute("UPDATE attempts SET runtime = 'opencode' WHERE id = ?", (first["id"],))
+        first = self.store.attempt(first["id"])
+        started = datetime.fromisoformat(first["created_at"]).timestamp()
+        idle = self.cfg.limit("piece_review_idle_timeout_seconds")
+        runtime = MagicMock()
+        self.eng.opencode_runtime = runtime
+        self.eng.clock = lambda: started
+        runtime.seconds_since_activity.return_value = None
+        self.assertIsNone(self.eng.team._worker_status(first))
+        runtime.seconds_since_activity.return_value = 5  # streaming
+        self.eng.clock = lambda: started + idle - 10
+        self.assertIsNone(self.eng.team._worker_status(first))
+        self.eng.clock = lambda: started + idle + 30
+        self.assertIsNone(self.eng.team._worker_status(first))
+        runtime.seconds_since_activity.return_value = 600  # stopped streaming
+        self.eng.clock = lambda: started + 2 * idle + 29  # idle counts from the last streamed activity
+        self.assertIsNone(self.eng.team._worker_status(first))
+        self.eng.clock = lambda: started + 2 * idle + 31
+        self.assertEqual(self.eng.team._worker_status(first), "TIMED_OUT")
+
     def test_finished_review_drops_its_idle_observation(self):
         self.built()
         first = self.live("piece-review", "p1")
