@@ -213,6 +213,8 @@ class MergeReviewTests(TeamCase):
         self.git.review_pull.side_effect = lambda repo, **kw: (
             {"number": 41, "html_url": "https://g/o/r/pulls/41", "head": {"sha": self.head or self.reviewed()}}
             if repo == "o/r" else None)
+        self.on_default = True  # False: the integration branch holds commits the default branch lacks
+        self.git.on_default.side_effect = lambda repo, sha: self.on_default
 
     def reviewed(self):
         return json.loads(self.thread()["reviewed_shas_json"]).get("o/r", "")
@@ -275,6 +277,21 @@ class MergeReviewTests(TeamCase):
         said = [e["event"]["text"] for e in self.store.events(self.job)
                 if e["event"]["id"] == "review-pr-not-merged:o/r:41"]
         self.assertIn("the integration branch moved after the final review", said[0])
+        self.assertEqual(self.thread()["review_pull"], "done")
+
+    def test_merge_review_leaves_earlier_unreviewed_integration_work_for_a_person(self):
+        self.store._touch(self.job, "merge_review = ?", (1,))
+        self.git.check_state.side_effect = lambda repo, sha: "green"
+        self.on_default = False  # a direct job merged into integration before this job's base
+        self.finish_job()
+        base = json.loads(self.thread()["bases_json"])["o/r"]
+        self.assertTrue(base)
+        self.git.on_default.assert_any_call("o/r", base)
+        self.assertEqual(self.review_merges(), [])
+        said = [e["event"]["text"] for e in self.store.events(self.job)
+                if e["event"]["id"] == "review-pr-not-merged:o/r:41"]
+        self.assertTrue(said and "the integration branch holds work this job's review did not cover" in said[0],
+                        said)
         self.assertEqual(self.thread()["review_pull"], "done")
 
     def test_merge_review_stops_waiting_when_ci_does_not_report_in_a_day(self):
@@ -373,6 +390,15 @@ class ClientReviewPullTests(unittest.TestCase):
             ("GET", "/repos/o/r/compare/main...integration"): lambda _: {"total_commits": 0},
         })
         self.assertIsNone(c.review_pull("o/r", head="integration", title=str, body="b"))
+
+    def test_on_default_is_true_only_when_the_default_branch_holds_the_commit(self):
+        for ahead, expected in ((0, True), (3, False)):
+            c = self.client({
+                ("GET", "/repos/o/r"): lambda _: {"default_branch": "main"},
+                ("GET", "/repos/o/r/compare/main...abc123"): lambda _, n=ahead: {"total_commits": n},
+            })
+            self.assertIs(c.on_default("o/r", "abc123"), expected)
+        self.assertIs(self.client({}).on_default("o/r", ""), False)
 
     def test_compare_404_does_not_create_a_pull_request(self):
         c = self.client({

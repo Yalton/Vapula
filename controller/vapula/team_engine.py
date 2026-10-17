@@ -185,8 +185,11 @@ class TeamRunner:
         The job is 'merged' only after its final review approved (set_state require_review), so the
         review is already done here. The integration branch is shared, so the pull request's head must
         be the commit that final review checked out (reviewed_shas_json); any other head holds work it
-        never saw. Green: merge, pinned to that head, and record review-pr-merged. Red, a moved head,
-        no CI at all, or CI that has not finished MERGE_REVIEW_CI_WAIT after the job merged: record
+        never saw. The review saw only bases_json[repo]..head, so that base must already be on the
+        default branch: otherwise integration carries earlier commits (direct jobs, non-plan builds)
+        the review never covered, and the pull request would merge them too. Green: merge, pinned
+        to that head, and record review-pr-merged. Red, a moved head, an uncovered base, no CI at
+        all, or CI that has not finished MERGE_REVIEW_CI_WAIT after the job merged: record
         review-pr-not-merged and leave the pull request for a person, for good. Pending: False, so
         the tick looks again. Each pull request is decided at most once (its event id records it).
         """
@@ -203,6 +206,8 @@ class TeamRunner:
         reviewed = json.loads(job.get("reviewed_shas_json") or "{}").get(repo)
         if head != reviewed:
             state, why = "red", "the integration branch moved after the final review"
+        elif not self.e.git.on_default(repo, json.loads(job.get("bases_json") or "{}").get(repo, "")):
+            state, why = "red", "the integration branch holds work this job's review did not cover"
         else:
             state = self.e.git.check_state(repo, head)
             if state == "none" and not self.e.git.has_workflows(repo, head):
