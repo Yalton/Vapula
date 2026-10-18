@@ -15,6 +15,7 @@ import sys
 from . import isolation, maintenance
 
 # Every digest-pinned image constant in fleet/ (tests/test_fleet_pinned_images.py checks).
+# Bumping a digest leaves the old fleet-pinned/ tag holding the old image; remove it by hand.
 PINNED = (maintenance.GO_IMAGE,)
 
 
