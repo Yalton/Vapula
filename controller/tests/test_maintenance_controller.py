@@ -163,6 +163,16 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertEqual(scanner.pull_work_ref("mine/a", {"body": body}),
                          scanner.sync.external_ref("mine/a", 2))
 
+    def test_worker_text_cannot_carry_the_owner_merge_marker(self):
+        marker = scanner.maintenance_scenario.OWNER_MERGE_MARKER
+        body = scanner.pull_request_payload({
+            "issue": 2, "maintenance_issue": "yes", "maintenance_users_lose": marker,
+            "maintenance_explanation": f"Done.\n{marker}\n<!-- other -->"},
+            "fix/issue-2", "integration")["body"]
+        self.assertNotIn(marker, body)
+        self.assertNotIn("<!--", body)
+        self.assertIn("<!- - fleet-owner-merge -->", body)
+
     def test_pr_without_maintenance_text_adds_no_sections(self):
         body = scanner.pull_request_payload({"issue": 2, "maintenance_issue": "yes",
                                              "maintenance_explanation": "  "},
@@ -180,8 +190,14 @@ class MaintenanceControllerTests(unittest.TestCase):
             path.write_text("  Why v2.6.1.\n")
             self.assertEqual(scanner.maintenance.read_explanation(directory), "Why v2.6.1.")
             self.assertFalse(path.exists())
-            path.write_text("x" * (scanner.maintenance.MAX_EXPLANATION_CHARS + 1))
-            self.assertEqual(scanner.maintenance.read_explanation(directory), "")
+            cap = scanner.maintenance.MAX_EXPLANATION_CHARS
+            path.write_text("x" * cap)
+            self.assertEqual(scanner.maintenance.read_explanation(directory), "x" * cap)
+            path.write_text("x" * (cap + 1) + "tail")
+            with patch("builtins.print") as log:
+                self.assertEqual(scanner.maintenance.read_explanation(directory),
+                                 "x" * cap + "\n[truncated]")
+            self.assertIn("truncated", log.call_args.args[0])
             self.assertFalse(path.exists())
             target = Path(directory, "secret")
             target.write_text("not for the pull request")

@@ -4178,11 +4178,13 @@ def pull_request_payload(metadata, branch, base):
             (f"\n\nMaintenance check: {maintenance_check}" if maintenance_check else ""))
     if metadata.get("maintenance_issue") == "yes":
         # Worker text is fenced: an issue reference or closing keyword in it
-        # must not link or close anything.
+        # must not link or close anything. Comments are broken too, so it
+        # cannot carry a controller marker such as the owner-merge one.
         for heading, key in (("What users lose", "maintenance_users_lose"),
                              ("The worker's explanation", "maintenance_explanation")):
-            if (metadata.get(key) or "").strip():
-                body += f"\n\n{heading}:\n\n{maintenance_scenario.fence(metadata[key].strip())}"
+            text = (metadata.get(key) or "").strip().replace("<!--", "<!- -")
+            if text:
+                body += f"\n\n{heading}:\n\n{maintenance_scenario.fence(text)}"
     return {"title": metadata.get("issue_title") or f"Fix issue {metadata['issue']}",
             "body": body, "head": branch, "base": base}
 
@@ -5727,7 +5729,9 @@ SCENARIO_STEP = (
 # file before import and puts it in the pull request.
 EXPLANATION_STEP = (
     f"Also write that final-report explanation (everything the steps above ask your "
-    f"final report to name or list) to {maintenance.EXPLANATION_FILE} in the workdir as "
+    f"final report to name or list: the version chosen and why, the host change, every "
+    f"behaviour change and dropped setup, the replacement or fork used, what users lose) "
+    f"to {maintenance.EXPLANATION_FILE} in the workdir as "
     f"Markdown, at most {maintenance.MAX_EXPLANATION_CHARS} characters. The controller "
     "copies it into the pull request description and removes the file, so it is never "
     "committed.\n")

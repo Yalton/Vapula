@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import sys
 import subprocess
 import tempfile
 import urllib.error
@@ -620,9 +621,9 @@ def read_outcome(workspace, kind=None):
 def read_explanation(workspace):
     """The worker's explanation for the pull request, or "".
 
-    The file is always removed, so it is never committed. A missing, linked,
-    oversized or empty file gives "": the explanation informs the owner and
-    never blocks a candidate.
+    The file is always removed, so it is never committed. A missing, linked
+    or empty file gives "", and a longer one is cut at MAX_EXPLANATION_CHARS:
+    the explanation informs the owner and never blocks a candidate.
     """
     path = Path(workspace) / EXPLANATION_FILE
     text = ""
@@ -633,7 +634,7 @@ def read_explanation(workspace):
         with os.fdopen(fd, encoding="utf-8", errors="replace") as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
                 return ""
-            text = handle.read(MAX_EXPLANATION_CHARS * 4 + 1)
+            text = handle.read(MAX_EXPLANATION_CHARS + 1)
     except OSError:
         return ""
     finally:
@@ -641,8 +642,11 @@ def read_explanation(workspace):
             path.unlink()  # a symlink is removed, never its target
         except OSError:
             pass
-    text = text.strip()
-    return text if len(text) <= MAX_EXPLANATION_CHARS else ""
+    if len(text.strip()) > MAX_EXPLANATION_CHARS:
+        print(f"maintenance explanation over {MAX_EXPLANATION_CHARS} characters; truncated",
+              file=sys.stderr)
+        return text.strip()[:MAX_EXPLANATION_CHARS].rstrip() + "\n[truncated]"
+    return text.strip()
 
 
 def post_assessment(repo, number, bead_id, outcome, token, gitea):
