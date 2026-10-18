@@ -41,6 +41,10 @@ CODENAMES = {
 # The docker image's own variants say nothing about a distribution.
 NO_DISTRO = {"docker"}
 _VERSION = re.compile(r"\d+(\.\d+)*")
+# A tag variant naming a pre-release, such as python:3.14-rc-slim.
+_PRERELEASE = re.compile(r"(rc|alpha|beta|a|b|dev|preview)\d*")
+# The one gap a language image's slim variant leaves: harmless to its own version.
+SLIM_GAP = "names a debian slim image without a release"
 
 
 @dataclass(frozen=True)
@@ -92,6 +96,22 @@ def _distro(token, image, source, declaration):
     return [], []
 
 
+def _split_image(image):
+    """(name, tag, digest) of an image reference."""
+    reference, _, digest = image.partition("@")
+    if ":" in reference.rsplit("/", 1)[-1]:
+        return (*reference.rsplit(":", 1), digest)
+    return reference, "", digest
+
+
+def _short(name):
+    """An image name without its docker.io/library/ prefix."""
+    for prefix in ("docker.io/library/", "docker.io/", "library/"):
+        if name.startswith(prefix):
+            return name[len(prefix):]
+    return name
+
+
 def image_components(image, source, declaration=""):
     """Host components for one FROM image reference, and gaps for what cannot be read."""
     declaration = declaration or f"FROM {image}"
@@ -99,17 +119,10 @@ def image_components(image, source, declaration=""):
         return [], [f"{source}: base image {image} is set by a build argument"]
     if image == "scratch":
         return [], []  # an empty image: nothing in it can reach end of life
-    reference, _, digest = image.partition("@")
-    name, tag = reference, ""
-    if ":" in reference.rsplit("/", 1)[-1]:
-        name, tag = reference.rsplit(":", 1)
+    name, tag, digest = _split_image(image)
     if digest and not tag:
         return [], [f"{source}: base image {image} is pinned by digest only"]
-    short = name
-    for prefix in ("docker.io/library/", "docker.io/", "library/"):
-        if short.startswith(prefix):
-            short = short[len(prefix):]
-            break
+    short = _short(name)
     if short not in LANGUAGE_IMAGES and short not in DISTRO_IMAGES:
         return [], [f"{source}: base image {name} has no known end-of-life product"]
     if tag in ("", "latest"):
@@ -128,21 +141,23 @@ def image_components(image, source, declaration=""):
         return [], [f"{source}: cannot read a version from {short}:{tag}"]
     found.append(HostComponent(f"docker-image:{short}", LANGUAGE_IMAGES[short], tokens[0],
                                source, declaration))
+    variants = tokens[1:]
+    if any(_PRERELEASE.fullmatch(token) for token in variants):
+        gaps.append(f"{source}: {short}:{tag} names a pre-release")
     if short in NO_DISTRO:
         return found, gaps
-    variants = tokens[1:]
     for token in variants:
         rows, missing = _distro(token, f"{short}:{tag}", source, declaration)
         found.extend(rows)
         gaps.extend(missing)
     if "slim" in variants and not any(token in CODENAMES for token in variants):
-        gaps.append(f"{source}: {short}:{tag} names a debian slim image without a release")
+        gaps.append(f"{source}: {short}:{tag} {SLIM_GAP}")
     return found, gaps
 
 
-def dockerfile_components(path, text):
-    """Host components from a Dockerfile's FROM lines; build stages are not images."""
-    found, gaps, stages = [], [], set()
+def _from_images(text):
+    """(instruction, image) for each FROM line whose image is not an earlier build stage."""
+    stages = set()
     for line in _instructions(text):
         words = line.split()
         if len(words) < 2 or words[0].upper() != "FROM":
@@ -150,14 +165,42 @@ def dockerfile_components(path, text):
         words = [word for word in words[1:] if not word.startswith("--")]
         if not words:
             continue
-        image = words[0]
-        if image.lower() not in stages:
-            rows, missing = image_components(image, path, line)
-            found.extend(rows)
-            gaps.extend(missing)
+        if words[0].lower() not in stages:
+            yield line, words[0]
         if len(words) >= 3 and words[1].upper() == "AS":
             stages.add(words[2].lower())
+
+
+def dockerfile_components(path, text):
+    """Host components from a Dockerfile's FROM lines; build stages are not images."""
+    found, gaps = [], []
+    for line, image in _from_images(text):
+        rows, missing = image_components(image, path, line)
+        found.extend(rows)
+        gaps.extend(missing)
     return found, gaps
+
+
+def _may_declare(image, rows, component):
+    """Whether a FROM image could declare docker-image `component`, read or not."""
+    if any(row.component == component for row in rows):
+        return True
+    wanted = component.split(":", 1)[1]
+    short = _short(_split_image(image)[0])
+    return (short == wanted or "$" in short
+            or (wanted in DISTRO_IMAGES and short in LANGUAGE_IMAGES and short not in NO_DISTRO))
+
+
+def _target_gaps(read_file, list_files, component):
+    """Gaps from FROM lines whose image could be `component`; a slim variant's is harmless."""
+    unread = []
+    for path in _dockerfile_paths(list_files):
+        text = read_file(path)
+        for line, image in _from_images(text) if text is not None else ():
+            rows, gaps = image_components(image, path, line)
+            if _may_declare(image, rows, component):
+                unread.extend(gap for gap in gaps if not gap.endswith(SLIM_GAP))
+    return unread
 
 
 def go_components(read_file):
@@ -326,13 +369,15 @@ def _image_name(reference):
     return name
 
 
-def base_image_moves(path, before, after):
+def base_image_moves(path, before, after, component):
     """(refusal, moves): whether a Dockerfile changed only its FROM lines' image tags or digests.
 
     `before` and `after` are the file's bytes. Everything but the FROM lines
     must be identical, byte for byte and in place; each FROM line may change
     only the tag or digest of its image, never the image name, its flags
-    (--platform) or its stage name. `moves` lists "old -> new" per changed line.
+    (--platform) or its stage name. Only a FROM line whose old image declares
+    `component` may change, and its new image keeps a tag (a digest alone
+    cannot be read). `moves` lists "old -> new" per changed line.
     """
     if re.search(rb"(?im)^\s*#\s*escape\s*=", before + b"\n" + after):
         return f"{path} sets its own escape character, so its FROM lines cannot be read", []
@@ -349,8 +394,15 @@ def base_image_moves(path, before, after):
                 or _image_name(a.group(2)) != _image_name(b.group(2))):
             return (f"{path} changes a FROM line beyond its image tag or digest (the image "
                     "name, --platform and the stage name must stay)"), []
-        moves.append(f"{a.group(2).decode(errors='replace')} -> "
-                     f"{b.group(2).decode(errors='replace')}")
+        old_image = a.group(2).decode(errors="replace")
+        new_image = b.group(2).decode(errors="replace")
+        if not any(row.component == component for row in image_components(old_image, path)[0]):
+            return (f"{path} moves {old_image}, which is not the retired {component}; only "
+                    "its FROM lines may change"), []
+        if not _split_image(new_image)[1]:
+            return (f"{path} pins {new_image} by digest alone; keep a tag that names its "
+                    "version"), []
+        moves.append(f"{old_image} -> {new_image}")
     return "", moves
 
 
@@ -365,10 +417,16 @@ def verify_moved(read_file, list_files, component, retired, client, today: date)
     Every place that still declares it must name a released cycle that
     endoflife.date supports today. A version with no cycle refuses; a feed
     that does not answer raises isolation.InfrastructureError (retry later).
-    Neither ever counts as supported.
+    Neither ever counts as supported. For a Dockerfile image, a FROM line that
+    could name it but cannot be read (a build argument, a digest alone, a
+    pre-release tag) refuses too, beside rows that read well.
     """
     inventory = host_components(read_file, list_files)
     rows = [row for row in inventory.components if row.component == component]
+    unread = (_target_gaps(read_file, list_files, component)
+              if component.startswith("docker-image:") else [])
+    if unread:
+        return False, f"{component} could not be read in the candidate: {unread[0]}"
     if not rows:
         if inventory.gaps:
             return False, (f"{component} could not be read in the candidate: "

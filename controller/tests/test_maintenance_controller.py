@@ -553,22 +553,23 @@ class MaintenanceControllerTests(unittest.TestCase):
                                 extra=self.PYTHON_IMAGE)
         run.prove.assert_not_called()
         run.push.assert_not_called()
-        self.assertEqual(run.scope.call_args.kwargs["base_image_only"], True)
+        self.assertEqual(run.scope.call_args.kwargs["base_image_of"], "docker-image:python")
         self.assertFalse(run.scope.call_args.kwargs["required"])
         held = run.phases[-1]
         self.assertEqual(held["phase"], scanner.PHASE_AWAITING_LIVE_PROOF)
         record = scanner.json.loads(held["live_proof"])
-        self.assertEqual((record["base_image_only"], record["dockerfiles"]),
-                         (True, ["Dockerfile"]))
+        self.assertEqual((record["base_image_of"], record["dockerfiles"]),
+                         ("docker-image:python", ["Dockerfile"]))
         # The live phase proves it at both ends with the same scope, then publishes.
         live = scanner.maintenance_live
-        bead = self.held("finalize", base_image_only=True, required=False)
+        bead = self.held("finalize", base_image_of="docker-image:python", required=False)
         bead["metadata"].update({"maintenance_target_kind": "end_of_support",
                                  "maintenance_check": self.MOVED, **self.PYTHON_IMAGE})
         proved = self.prove_held(bead, live.Proof(
             live.PASSED, "Live check passed on docker-engine 25.0 and 29."))
         self.assertEqual(proved.prove.call_args.kwargs,
-                         {"scope_base": None, "required": False, "base_image_only": True})
+                         {"scope_base": None, "required": False,
+                          "base_image_of": "docker-image:python"})
         check = proved.publish.call_args.args[1]["maintenance_check"]
         self.assertEqual(check, self.MOVED + " Live check passed on docker-engine 25.0 and 29.")
         body = scanner.pull_request_payload({"issue": 31, "maintenance_issue": "yes",
@@ -608,7 +609,7 @@ class MaintenanceControllerTests(unittest.TestCase):
         with patch.object(scanner.maintenance_upkeep, "verify_end_of_support_change",
                           return_value=(True, "requests moved")):
             run = self.finalize("end_of_support", self.scoped("PASSED"), extra=target)
-            self.assertEqual(run.scope.call_args.kwargs["base_image_only"], False)
+            self.assertEqual(run.scope.call_args.kwargs["base_image_of"], "")
             run = self.finalize("end_of_support", self.scoped("NONE"), policy={}, extra=target)
         check = next(c["maintenance_check"] for c in run.phases if "maintenance_check" in c)
         self.assertEqual(check, "requests moved")
@@ -676,7 +677,7 @@ class MaintenanceControllerTests(unittest.TestCase):
             live.PASSED, "Live check passed on docker-engine 25.0 and 29."))
         self.assertEqual(run.prove.call_args.args, ("/projects/c", self.LIVE_POLICY, "base"))
         self.assertEqual(run.prove.call_args.kwargs, {"scope_base": None, "required": True,
-                                                      "base_image_only": False})
+                                                      "base_image_of": ""})
         args = run.publish.call_args.args
         self.assertEqual((args[2], args[3], args[4], args[5]),
                          ("/projects/c", "published-sha", "fix/issue-31", False))

@@ -404,9 +404,10 @@ def verify_end_of_support_change(workspace, target, starting_sha, fetch=maintena
     fix it may change only dependency manifests, lockfiles and tests, and may
     not grow the dependency set; a fix for a host component may also move the
     base image of an existing Dockerfile, changing only the image tag or
-    digest of its FROM lines (maintenance_live.base_image_change), and the
-    pull request names each move. verify_end_of_support_candidate then proves
-    the move. Git runs only in the controller-owned checkout.
+    digest of the FROM lines that declare it
+    (maintenance_live.base_image_change), and the pull request names each
+    move. verify_end_of_support_candidate then proves the move. Git runs only
+    in the controller-owned checkout.
     """
     root = Path(workspace)
     adapter = maintenance_ecosystems.get(ecosystem)
@@ -419,8 +420,8 @@ def verify_end_of_support_change(workspace, target, starting_sha, fetch=maintena
         dockerfiles = [path for path in paths if maintenance_live._dockerfile(path.as_posix())
                        and not any(part.startswith(".") for part in path.parts)]
         if dockerfiles:
-            refusal, moves = maintenance_live.base_image_change(root, starting_sha,
-                                                                scope_base=scope_base)
+            refusal, moves = maintenance_live.base_image_change(
+                root, starting_sha, target["component"], scope_base=scope_base)
             if refusal:
                 return False, refusal
             paths = [path for path in paths if path not in dockerfiles]

@@ -1314,24 +1314,28 @@ def live_proof_request(metadata, workspace, base, token, *, path, scope_base=Non
     The scope check (scenario directory, Dockerfiles) refuses a candidate at
     once. A candidate that passes it and needs the live check gets a request
     for the live phase; the live check itself never runs here. A host
-    end-of-support fix may move Dockerfile base images only; without a
-    scenario its NONE proof says no live check ran, for its pull request.
+    end-of-support fix may move its component's Dockerfile base image only
+    (`base_image_of`). Without a scenario its NONE proof says no live check
+    ran. Only finalize adds that note to the check, so it appears in the pull
+    request body written when the pull request is created; a refreshed head
+    or a conflict resolution does not rewrite the body.
     """
     kind = metadata.get("maintenance_target_kind")
-    base_image_only = kind == "end_of_support" and maintenance_host.is_host_component(
-        metadata.get("maintenance_target_component") or "")
+    component = metadata.get("maintenance_target_component") or ""
+    base_image_of = (component if kind == "end_of_support"
+                     and maintenance_host.is_host_component(component) else "")
     if policy is None:
         policy = maintenance_policy(metadata["repo"], token)
     if not maintenance_live.needs_proof(policy, kind):
         return maintenance_live.Proof(maintenance_live.NONE, maintenance_live.NO_SCENARIO
-                                      if base_image_only else ""), None
+                                      if base_image_of else ""), None
     required = kind == "host_breakage"
     checked = maintenance_live.scope(workspace, policy, base, scope_base=scope_base,
-                                     required=required, base_image_only=base_image_only)
+                                     required=required, base_image_of=base_image_of)
     if checked.status != maintenance_live.PASSED:
         return checked, None
     return checked, {"path": path, "base": base, "scope_base": scope_base,
-                     "required": required, "base_image_only": base_image_only, "ci": ci,
+                     "required": required, "base_image_of": base_image_of, "ci": ci,
                      "dockerfiles": list(checked.dockerfiles),
                      "requested_at": datetime.now(timezone.utc).isoformat()}
 
@@ -6633,7 +6637,7 @@ def prove_pending_candidate(bead, token):
                     workspace, policy, record["base"],
                     scope_base=f"origin/{settings['integration_branch']}",
                     required=bool(record.get("required")),
-                    base_image_only=bool(record.get("base_image_only")))
+                    base_image_of=record.get("base_image_of") or "")
     else:
         if record.get("path") == "conflict" and _stale_conflict_proof(bead, token):
             return None
@@ -6646,7 +6650,7 @@ def prove_pending_candidate(bead, token):
             proof = maintenance_live.prove(workspace, policy, record["base"],
                                            scope_base=record.get("scope_base"),
                                            required=bool(record.get("required")),
-                                           base_image_only=bool(record.get("base_image_only")))
+                                           base_image_of=record.get("base_image_of") or "")
     _resolve_live_proof(bead, record, proof, token)
     return proof
 

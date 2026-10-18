@@ -1814,14 +1814,15 @@ class LiveCheckTests(unittest.TestCase):
             (root / "Dockerfile").write_text("FROM python:3.10-slim AS app\nRUN pip install .\n")
             proof = maintenance_live.scope(root, self.POLICY, base)
             self.assertEqual(proof.status, maintenance_live.REFUSED)
-            proof = maintenance_live.scope(root, self.POLICY, base, base_image_only=True)
+            proof = maintenance_live.scope(root, self.POLICY, base,
+                                           base_image_of="docker-image:python")
             self.assertEqual((proof.status, proof.dockerfiles),
                              (maintenance_live.PASSED, ("Dockerfile",)))
             passed = {"29": self.result("passed"), "25.0": self.result("passed", engine="25.0")}
-            proof, cycles = self.prove(root, base, passed, base_image_only=True)
+            proof, cycles = self.prove(root, base, passed, base_image_of="docker-image:python")
             self.assertEqual((proof.status, cycles), (maintenance_live.PASSED, ["29", "25.0"]))
             (root / "Dockerfile").write_text("FROM python:3.10-slim AS app\nRUN pip install -e .\n")
-            proof, cycles = self.prove(root, base, passed, base_image_only=True)
+            proof, cycles = self.prove(root, base, passed, base_image_of="docker-image:python")
         self.assertEqual((proof.status, cycles), (maintenance_live.REFUSED, []))
         self.assertIn("changes more than the base image", proof.detail)
 
@@ -3052,6 +3053,72 @@ class UpkeepProofTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn("unrelated files: app.py", detail)
 
+    def test_only_the_retired_image_may_move_and_it_keeps_a_tag(self):
+        two = self.DOCKERFILE.replace("WORKDIR /app\n",
+                                      "WORKDIR /app\nFROM node:18-alpine3.19 AS ui\n")
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory, {"Dockerfile": two,
+                                                     "build/Dockerfile": "FROM python:3.9\n"})
+            def change(dockerfile, extra=None):
+                (root / "Dockerfile").write_text(dockerfile)
+                for name, text in (extra or {}).items():
+                    (root / name).write_text(text)
+                _git(root, "add", "-A")
+                result = maintenance_upkeep.verify_end_of_support_change(
+                    root, self.PYTHON_IMAGE, base, self.python_cycles(), ecosystem="python",
+                    today=self.TODAY)
+                _git(root, "reset", "-q", "--hard", base)
+                return result
+            moved = two.replace("python:3.9-slim", "python:3.10-slim")
+            passed, detail = change(moved)
+            self.assertTrue(passed, detail)
+            # Another image's FROM line may not move with it.
+            passed, detail = change(moved.replace("node:18-alpine3.19", "node:20-alpine3.19"))
+            self.assertFalse(passed)
+            self.assertIn("moves node:18-alpine3.19, which is not the retired "
+                          "docker-image:python", detail)
+            # A tagged reference may not become a digest alone.
+            passed, detail = change(two.replace("python:3.9-slim", "python@sha256:" + "a" * 64))
+            self.assertFalse(passed)
+            self.assertIn("by digest alone", detail)
+            # A Dockerfile the host inventory does not read cannot prove its move.
+            passed, detail = change(moved, {"build/Dockerfile": "FROM python:3.10\n"})
+        self.assertFalse(passed)
+        self.assertIn("build/Dockerfile is outside the directories the host inventory reads",
+                      detail)
+
+    def test_an_unreadable_from_line_of_the_retired_image_refuses_the_move(self):
+        # The reviewer's probes: an unreadable line beside one that reads well.
+        unreadable = (
+            "ARG PY=3.9\nFROM python:${PY}-slim AS b\nFROM python:3.10-slim\n",
+            "FROM python@sha256:" + "a" * 64 + " AS b\nFROM python:3.10-slim\n",
+            "FROM python:3.10-rc-slim\n",
+            "FROM python:3.10-slim AS b\nFROM python:3.10b1-slim\n")
+        for dockerfile in unreadable:
+            with tempfile.TemporaryDirectory() as directory:
+                root = self.workspace(directory, {"Dockerfile": dockerfile})
+                passed, detail = maintenance_upkeep.verify_end_of_support_candidate(
+                    root, self.PYTHON_IMAGE, self.python_cycles(), ecosystem="python",
+                    today=self.TODAY)
+            self.assertFalse(passed, dockerfile)
+            self.assertIn("docker-image:python could not be read in the candidate", detail)
+        # Another image's unreadable line does not hide or block this one; slim is harmless.
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.workspace(directory, {
+                "Dockerfile": "FROM golang:1.25-rc AS go\nFROM python:3.10-slim\n"})
+            passed, detail = maintenance_upkeep.verify_end_of_support_candidate(
+                root, self.PYTHON_IMAGE, self.python_cycles(), ecosystem="python",
+                today=self.TODAY)
+        self.assertTrue(passed, detail)
+
+    def test_a_pre_release_variant_is_a_gap_beside_its_version(self):
+        rows, gaps = maintenance_host.image_components("python:3.14-rc-slim", "Dockerfile")
+        self.assertEqual([row.version for row in rows], ["3.14"])
+        self.assertIn("Dockerfile: python:3.14-rc-slim names a pre-release", gaps)
+        for tag in ("3.14-alpine3.20", "3.14-slim-bookworm", "3.14-bullseye"):
+            gaps = maintenance_host.image_components(f"python:{tag}", "Dockerfile")[1]
+            self.assertFalse([gap for gap in gaps if "pre-release" in gap], tag)
+
     def test_a_renamed_dockerfile_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             root, base = self.repository(directory, {"Dockerfile": self.DOCKERFILE})
@@ -3070,10 +3137,13 @@ class UpkeepProofTests(unittest.TestCase):
         passed, detail = self.image_change(self.DOCKERFILE)
         self.assertFalse(passed)
         self.assertIn("still uses retired python 3.9", detail)
-        for tag in ("3.16-rc-slim", "3.16-slim"):
+        passed, detail = self.image_change(self.bumped("3.16-slim"))
+        self.assertFalse(passed)
+        self.assertIn("python 3.16, which is not released yet", detail)
+        for tag in ("3.16-rc-slim", "3.10-rc-slim"):
             passed, detail = self.image_change(self.bumped(tag))
             self.assertFalse(passed, tag)
-            self.assertIn("python 3.16, which is not released yet", detail)
+            self.assertIn(f"python:{tag} names a pre-release", detail)
         passed, detail = self.image_change(self.bumped("3.15.0a1-slim"))
         self.assertFalse(passed)
         self.assertIn("could not be read in the candidate", detail)

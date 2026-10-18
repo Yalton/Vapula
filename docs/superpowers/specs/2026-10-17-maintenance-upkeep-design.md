@@ -330,15 +330,20 @@ change it answers and list every behaviour change, including any dropped
 setups. One end-of-support case reaches past the dependency files: when the
 retired component is a host component declared in a Dockerfile, such as a
 `python:3.9-slim` base image, the fix may also change the base image in the
-Dockerfile's FROM lines. It may change only the tag or digest of each image.
-The image name, any `--platform` flag and the stage name stay, the rest of the
-Dockerfile stays byte for byte, and no Dockerfile may be added, deleted or
-renamed. The retired cycle must be gone from the host components and the new
-one must be a released cycle that is still supported. When the repository has
-a scenario, such a fix must pass the live check at both ends of the range, as
-a host-breakage fix does. Without one it publishes on that proof and the usual
-verify, and its pull request says that no live check ran. Its pull request
-names each image that moved and the tags it moved between.
+Dockerfile's FROM lines. It may change only the tag or digest of an image
+that is the retired component, and the new reference must still carry a tag,
+since a digest alone does not say which version it is. The image name, any
+`--platform` flag and the stage name stay, the rest of the Dockerfile stays
+byte for byte, and no Dockerfile may be added, deleted or renamed. Only
+Dockerfiles where the host components are read (the repository root,
+`docker/` and `dockerfiles/`) may change. The retired cycle must be gone from
+the host components, every FROM line that could name the component must be
+readable, and the new cycle must be a released cycle that is still supported.
+When the repository has a scenario, such a fix must pass the live check at
+both ends of the range, as a host-breakage fix does. Without one it publishes
+on that proof and the usual verify, and its pull request says that no live
+check ran. Its pull request names each image that moved and the tags it moved
+between.
 
 ## Per-language adapters
 

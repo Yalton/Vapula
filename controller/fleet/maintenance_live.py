@@ -165,13 +165,16 @@ def _dockerfile(path):
     return PurePosixPath(path).name.lower().startswith("dockerfile")
 
 
-def base_image_change(workspace, base, *, scope_base=None):
+def base_image_change(workspace, base, component, *, scope_base=None):
     """(refusal, moves): whether the candidate changed Dockerfiles only in their base images.
 
-    The rule for a host end-of-support fix (upkeep spec, "What a fix may
-    change"): each changed Dockerfile may change only the image tag or digest
-    of its FROM lines (maintenance_host.base_image_moves); a Dockerfile added,
-    deleted or renamed is refused. `moves` lists "path: old -> new".
+    The rule for a host end-of-support fix of `component` (upkeep spec, "What
+    a fix may change"): each changed Dockerfile may change only the image tag
+    or digest of the FROM lines that declare `component`
+    (maintenance_host.base_image_moves). A Dockerfile added, deleted or
+    renamed is refused, and so is one outside the directories the host
+    inventory reads, where the proof could not see the move. `moves` lists
+    "path: old -> new".
     """
     root = Path(workspace)
     start = _base(root, base, scope_base)
@@ -188,19 +191,25 @@ def base_image_change(workspace, base, *, scope_base=None):
             what = {"A": "adds", "D": "deletes"}.get(status, "replaces")
             return (f"an end-of-support fix may change only the base image of an existing "
                     f"Dockerfile, but it {what} {path}"), []
+        folder = PurePosixPath(path).parent.as_posix()
+        read = maintenance_host.DOCKERFILE_DIRECTORIES
+        if (folder if folder != "." else "") not in read:
+            return (f"{path} is outside the directories the host inventory reads "
+                    f"({', '.join(name or '.' for name in read)}), so its base image "
+                    "move cannot be proven"), []
         before = subprocess.run(["git", "-C", str(root), "show", f"{start}:{path}"],
                                 capture_output=True)
         if before.returncode:
             return f"cannot read the starting {path}", []
         refusal, found = maintenance_host.base_image_moves(path, before.stdout,
-                                                           (root / path).read_bytes())
+                                                           (root / path).read_bytes(), component)
         if refusal:
             return refusal, []
         moves.extend(f"{path}: {move}" for move in found)
     return "", moves
 
 
-def scope(workspace, policy, base, *, scope_base=None, required=False, base_image_only=False):
+def scope(workspace, policy, base, *, scope_base=None, required=False, base_image_of=""):
     """What the candidate may not change for its live proof; cheap, no containers.
 
     Returns a Proof: NONE (no live check applies), PASSED (scope is fine;
@@ -208,8 +217,8 @@ def scope(workspace, policy, base, *, scope_base=None, required=False, base_imag
     image a host end-of-support fix moved), REFUSED or UNPROVABLE. `base` is
     the candidate's starting commit; on a refresh or a conflict merge
     `scope_base` narrows it to the merge base, as the dependency scope check
-    does. `base_image_only` (a host end-of-support fix) lets Dockerfiles
-    change in their FROM lines' image only (base_image_change).
+    does. `base_image_of` (the component of a host end-of-support fix) lets
+    Dockerfiles move that component's base image only (base_image_change).
     """
     scenario = (policy or {}).get("scenario")
     if not scenario:
@@ -236,16 +245,16 @@ def scope(workspace, policy, base, *, scope_base=None, required=False, base_imag
                               "and may not change with it")
     dockerfiles = tuple(path for path in paths if _dockerfile(path))
     if dockerfiles and not required:
-        if not base_image_only:
+        if not base_image_of:
             return Proof(REFUSED, f"only host-breakage fixes may change Dockerfiles: "
                                   f"{', '.join(dockerfiles[:5])}")
-        refusal, _ = base_image_change(root, start)
+        refusal, _ = base_image_change(root, start, base_image_of)
         if refusal:
             return Proof(REFUSED, refusal)
     return Proof(PASSED, "", dockerfiles)
 
 
-def prove(workspace, policy, base, *, scope_base=None, required=False, base_image_only=False,
+def prove(workspace, policy, base, *, scope_base=None, required=False, base_image_of="",
           today=None, client=None):
     """Run the policy's scenario on a candidate at both ends of its engine range.
 
@@ -253,7 +262,7 @@ def prove(workspace, policy, base, *, scope_base=None, required=False, base_imag
     breakage shows there. Only the live phase calls this.
     """
     checked = scope(workspace, policy, base, scope_base=scope_base, required=required,
-                    base_image_only=base_image_only)
+                    base_image_of=base_image_of)
     if checked.status != PASSED:
         return checked
     try:
