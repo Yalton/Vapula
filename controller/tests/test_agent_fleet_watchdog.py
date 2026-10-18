@@ -256,6 +256,32 @@ class OpsIssueTests(unittest.TestCase):
         self.assertIn("awaiting-live-proof", watchdog.ACTIVE_PHASES)
         self.assertNotIn("awaiting-live-proof", watchdog.BLOCKED_PHASES)
 
+    def test_a_deferred_live_proof_waiting_for_its_retry_is_not_a_stall(self):
+        from fleet import maintenance_live
+        self.assertEqual(watchdog.BACKOFF_SECONDS, maintenance_live.BACKOFF_SECONDS)
+        now = 2_000_000_000
+        heartbeat = Path(self.tempdir.name) / "last-successful-scan"
+        heartbeat.write_text("healthy")
+        os.utime(heartbeat, (now, now))
+
+        def iso(seconds_ago):
+            return watchdog.datetime.fromtimestamp(now - seconds_ago, watchdog.timezone.utc).isoformat()
+
+        def problems(**meta):
+            rows = [{"id": "held", "status": "in_progress", "external_ref": "o/r#4",
+                     "metadata": {"phase": "awaiting-live-proof",
+                                  "phase_started_at": iso(10 * 3600), **meta}}]
+            with patch.object(watchdog, "systemd_property", side_effect=["active", "success"]), \
+                 patch.object(watchdog, "bead_rows", side_effect=[rows, []]):
+                return [item for item in watchdog.detect(now=now) if "o/r#4" in item]
+
+        # Deferred twice, three hours ago: it waits four hours for its retry.
+        self.assertEqual(problems(live_proof_deferrals=2, live_proof_deferred_at=iso(3 * 3600)), [])
+        # Its retry fell due over two hours ago and nothing moved: a stall.
+        self.assertTrue(problems(live_proof_deferrals=1, live_proof_deferred_at=iso(4 * 3600)))
+        # Never deferred and held for ten hours: a stall too.
+        self.assertTrue(problems())
+
     def test_scan_stale_limit_follows_the_scanner_deadline_setting(self):
         with patch.dict(os.environ, {"FLEET_SCAN_DEADLINE": "800"}):
             os.environ.pop("FLEET_SCAN_STALE_SECONDS", None)

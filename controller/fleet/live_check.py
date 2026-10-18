@@ -9,14 +9,19 @@ Two phases (upkeep design spec, "The live check"):
 
 1. Networked setup: wait for the inner engine, build the program from its
    Dockerfile into that engine, start a registry inside it on loopback, push
-   the built program there and pull any images the scenario pins.
+   the built program there and pull any images the scenario pins. The build
+   runs code a worker may have written, so the sandbox sits on the workers'
+   own network (isolation.WORKER_NETWORK: inter-container traffic off, and
+   vapula-firewall drops Vapula's ports for it), never the default bridge.
 2. Networkless scenario: the sandbox is disconnected from its only network,
    which leaves it nothing but loopback, then the scenario script runs with
    ENGINE_VERSION, REGISTRY and the program at /work ("Scenario format").
 
-A failure of ours (no Sysbox, a pull that failed, a timeout) is reported as
-INFRASTRUCTURE and never as a scenario failure, which callers treat as a
-candidate host breakage.
+A failure of ours (no Sysbox, a pull that failed, a timeout before the script
+started) is reported as INFRASTRUCTURE and never as a scenario failure, which
+callers treat as a candidate host breakage. A script that started and then
+outlived its timeout is the scenario's own failure: a host that breaks a
+program can just as well make it hang.
 """
 
 from __future__ import annotations
@@ -37,6 +42,8 @@ DOCKER = isolation.DOCKER
 RUNTIME = "sysbox-runc"
 COMPONENT = "docker-engine"
 LABEL = "fleet.live-check=1"
+# The setup phase's network: the one workers use (see the module docstring).
+NETWORK = isolation.WORKER_NETWORK
 # The registry the scenario publishes to, inside the sandbox, on its loopback.
 # An IP, not "localhost": busybox tools try ::1 first, where nothing listens.
 # Docker trusts 127.0.0.0/8 registries over plain HTTP by default.
@@ -112,7 +119,8 @@ SCENARIO = "scenario"
 # The repository could not be set up: the script is missing or its Dockerfile
 # does not build. Not host breakage, and not ours either.
 SETUP = "setup"
-# Ours: no Sysbox, a pull that failed, the engine never started, a timeout.
+# Ours: no Sysbox, a pull that failed, the engine never started, a timeout
+# before the script started.
 INFRASTRUCTURE = "infrastructure"
 
 
@@ -163,11 +171,13 @@ class _Failed(Exception):
         self.reason = reason
 
 
-def _docker(args, timeout, log, *, what, reason=INFRASTRUCTURE, check=True):
+def _docker(args, timeout, log, *, what, reason=INFRASTRUCTURE, check=True, started=None):
     """Run one docker command, appending it and its output to `log`.
 
-    A timeout is always INFRASTRUCTURE; a non-zero exit raises `reason` when
-    `check`, else the completed process is returned.
+    A timeout is INFRASTRUCTURE, unless the output so far begins with
+    `started`: then the command's own work outlived it, and it is SCENARIO. A
+    non-zero exit raises `reason` when `check`, else the completed process is
+    returned.
     """
     log.append("$ docker " + " ".join(args))
     try:
@@ -177,6 +187,8 @@ def _docker(args, timeout, log, *, what, reason=INFRASTRUCTURE, check=True):
         output = _text(exc.stdout) + _text(exc.stderr)
         if output.strip():
             log.append(output.strip()[-4000:])
+        if started and _text(exc.stdout).startswith(started):
+            raise _Failed(SCENARIO, f"{what} did not finish within {timeout}s") from None
         raise _Failed(INFRASTRUCTURE, f"{what} timed out after {timeout}s") from None
     except OSError as exc:
         raise _Failed(INFRASTRUCTURE, f"{what}: could not run docker ({exc})") from None
@@ -216,6 +228,16 @@ def _await(args, seconds, log, *, what):
         time.sleep(1)
 
 
+def _sandbox_survived(name, log):
+    """Raise INFRASTRUCTURE unless the sandbox is still running and was not OOM-killed."""
+    state = _docker(["inspect", "--format", "{{.State.Running}} {{.State.OOMKilled}}", name],
+                    STEP_TIMEOUT_SECONDS, log, what="inspect the sandbox after the scenario",
+                    check=False)
+    if state.returncode or state.stdout.split() != ["true", "false"]:
+        raise _Failed(INFRASTRUCTURE, "the sandbox stopped or ran out of memory during the "
+                                      f"scenario ({state.stdout.strip() or 'gone'})")
+
+
 def _scenario_ran(run, name, log):
     """Raise INFRASTRUCTURE unless a non-zero `docker exec` exit was the script's own.
 
@@ -227,12 +249,7 @@ def _scenario_ran(run, name, log):
     if not run.stdout.startswith(STARTED):
         raise _Failed(INFRASTRUCTURE, f"the scenario never started in the sandbox "
                                       f"(docker exec exit {run.returncode})")
-    state = _docker(["inspect", "--format", "{{.State.Running}} {{.State.OOMKilled}}", name],
-                    STEP_TIMEOUT_SECONDS, log, what="inspect the sandbox after the scenario",
-                    check=False)
-    if state.returncode or state.stdout.split() != ["true", "false"]:
-        raise _Failed(INFRASTRUCTURE, "the sandbox stopped or ran out of memory during the "
-                                      f"scenario ({state.stdout.strip() or 'gone'})")
+    _sandbox_survived(name, log)
 
 
 def run_scenario(repo_snapshot: Path, policy, engine_version: str) -> LiveResult:
@@ -273,7 +290,7 @@ def run_scenario(repo_snapshot: Path, policy, engine_version: str) -> LiveResult
             _docker(["pull", "--quiet", image], PULL_TIMEOUT_SECONDS, log, what=f"pull {image}")
         try:
             _docker(["create", "--name", name, "--label", LABEL, "--runtime", RUNTIME,
-                     "--network", "bridge", "--pids-limit", "4096", "--memory", "4g",
+                     "--network", NETWORK, "--pids-limit", "4096", "--memory", "4g",
                      "--cpus", "2", "--ulimit", "core=0", image],
                     CREATE_TIMEOUT_SECONDS, log, what="create sandbox")
         finally:
@@ -304,7 +321,7 @@ def run_scenario(repo_snapshot: Path, policy, engine_version: str) -> LiveResult
 
         # Phase 2: no outside network. Disconnected from its only network the
         # sandbox keeps loopback, which the inner engine and registry use.
-        _docker(["network", "disconnect", "bridge", name], STEP_TIMEOUT_SECONDS, log,
+        _docker(["network", "disconnect", NETWORK, name], STEP_TIMEOUT_SECONDS, log,
                 what="disconnect the sandbox")
         networks = _docker(["inspect", "--format", "{{json .NetworkSettings.Networks}}", name],
                            STEP_TIMEOUT_SECONDS, log, what="inspect sandbox networks")
@@ -317,12 +334,19 @@ def run_scenario(repo_snapshot: Path, policy, engine_version: str) -> LiveResult
         _docker(["exec", name, "docker", "info", "--format", "{{.ServerVersion}}"],
                 STEP_TIMEOUT_SECONDS, log, what="inner engine after the network cut")
         _docker(registry_up, STEP_TIMEOUT_SECONDS, log, what="local registry after the network cut")
-        run = _docker(["exec", "--workdir", WORKDIR,
-                       "--env", f"ENGINE_VERSION={engine_version}", "--env", f"REGISTRY={REGISTRY}",
-                       "--env", f"PROGRAM_IMAGE={PROGRAM_IMAGE}",
-                       name, "sh", "-c", f'echo "{STARTED}" && exec sh "$0"',
-                       f"{WORKDIR}/{scenario['path']}"],
-                      SCENARIO_TIMEOUT_SECONDS, log, what="scenario", check=False)
+        try:
+            run = _docker(["exec", "--workdir", WORKDIR,
+                           "--env", f"ENGINE_VERSION={engine_version}",
+                           "--env", f"REGISTRY={REGISTRY}", "--env", f"PROGRAM_IMAGE={PROGRAM_IMAGE}",
+                           name, "sh", "-c", f'echo "{STARTED}" && exec sh "$0"',
+                           f"{WORKDIR}/{scenario['path']}"],
+                          SCENARIO_TIMEOUT_SECONDS, log, what="scenario", check=False,
+                          started=STARTED)
+        except _Failed as hung:
+            if hung.reason == SCENARIO:
+                _sandbox_survived(name, log)
+                return result(SCENARIO, f"{hung} on {image}")
+            raise
         if run.returncode:
             _scenario_ran(run, name, log)
             return result(SCENARIO, f"scenario failed (exit {run.returncode}) on {image}")

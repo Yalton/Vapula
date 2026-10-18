@@ -789,6 +789,38 @@ class MaintenanceControllerTests(unittest.TestCase):
                                                     state_dir=tempfile.mkdtemp()), "proof")
         self.assertEqual(save.call_args.kwargs["live_proof_deferrals"], 1)
 
+    def test_live_proof_deferrals_stop_at_the_cap_and_free_the_repository(self):
+        # One infrastructure-retry policy: like a verify, three tries then stuck.
+        self.assertEqual(scanner.LIVE_PROOF_ATTEMPTS, scanner.VERIFY_INFRA_ATTEMPTS)
+        for previous in range(scanner.LIVE_PROOF_ATTEMPTS):
+            bead = self.held("finalize")
+            bead["metadata"]["live_proof_deferrals"] = previous
+            with patch.object(scanner, "_set_alarm"), \
+                    patch.object(scanner, "prove_pending_candidate",
+                                 side_effect=RuntimeError("no sysbox-runc")), \
+                    patch.object(scanner, "mark_repair_stuck") as stuck, \
+                    patch.object(scanner.beads, "set_metadata") as save, \
+                    patch("builtins.print"):
+                scanner.run_live_phase("token", [], False, rows=[bead],
+                                       state_dir=tempfile.mkdtemp())
+            if previous + 1 < scanner.LIVE_PROOF_ATTEMPTS:
+                stuck.assert_not_called()
+                self.assertEqual(save.call_args.kwargs["live_proof_deferrals"], previous + 1)
+                continue
+            save.assert_not_called()
+            reason = stuck.call_args.args[2]
+            self.assertIn("could not run after 3 attempts", reason)
+            self.assertIn("no sysbox-runc", reason)
+            self.assertEqual(stuck.call_args.kwargs["live_proof"], "")  # no longer held
+        # Stuck, the bead no longer keeps its repository busy.
+        held = {**bead, "labels": [scanner.STUCK_LABEL],
+                "metadata": {**bead["metadata"], "phase": scanner.PHASE_STUCK,
+                             "maintenance_issue": "yes"}}
+        with patch.object(scanner, "_is_maintenance_bead", return_value=True), \
+                patch.object(scanner.maintenance_view, "suppressed_repos", return_value=set()):
+            _, busy, _ = scanner._maintenance_gate_state([held])
+        self.assertEqual(busy, set())
+
     def test_detections_rotate_across_repositories(self):
         state = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, state, True)

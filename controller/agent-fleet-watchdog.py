@@ -62,6 +62,25 @@ LIVE_JOB_FILE = "live-job.json"  # agent-fleet-scan.py, same name
 SCAN_INTERVAL_SECONDS = 900  # agent-fleet-scan.timer OnUnitActiveSec
 VERIFY_DEADLINE_MARGIN_SECONDS = 300  # agent-fleet-scan.py, same name
 DEFAULT_SCAN_STALE_SECONDS = 2700
+# A candidate in awaiting-live-proof whose live check failed on the scanner's
+# side waits this long before its next try (fleet/maintenance_live.py, same
+# name). Until then it is waiting, not stalled; its progress clock starts when
+# the retry falls due.
+BACKOFF_SECONDS = (3600, 4 * 3600, 24 * 3600)
+LIVE_PROOF_PHASE = "awaiting-live-proof"
+
+
+def live_proof_retry_at(meta: dict) -> float:
+    """When a deferred live proof may run again (epoch seconds), or 0 when it is not deferred."""
+    try:
+        deferrals = int(meta.get("live_proof_deferrals") or 0)
+        deferred_at = datetime.fromisoformat(
+            str(meta.get("live_proof_deferred_at") or "").replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return 0
+    if deferrals <= 0:
+        return 0
+    return deferred_at + BACKOFF_SECONDS[min(deferrals, len(BACKOFF_SECONDS)) - 1]
 
 
 def scan_deadline_seconds() -> int:
@@ -219,6 +238,8 @@ def detect(now: float | None = None) -> list[str]:
                 problems.append(f"{ref}: {phase} has no progress timestamp")
                 continue
             updated = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+            if phase == LIVE_PROOF_PHASE:
+                updated = max(updated, live_proof_retry_at(meta))
             age = max(0, int(now - updated))
             if age > max_ticket_age:
                 problems.append(f"{ref}: {phase} unchanged for over {max_ticket_age // 60} minutes")

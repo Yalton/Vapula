@@ -37,6 +37,7 @@ REFUSAL_LOG_CHARS = 1500
 NO_CYCLE = "no supported docker-engine cycle in the policy range"
 DRY_RUN_NOTE = "live check skipped in dry run"
 # A deferred live job (ours failed) waits 1 h, then 4 h, then 24 h between tries.
+# agent-fleet-watchdog.py keeps a copy, so a waiting proof is not reported stalled.
 BACKOFF_SECONDS = (3600, 4 * 3600, 24 * 3600)
 
 # Proof.status values.

@@ -60,7 +60,9 @@ FAKE_DOCKER = textwrap.dedent("""\
         if os.environ.get("FAKE_NOT_STARTED"):
             print("Error response from daemon: container is not running", file=sys.stderr)
             sys.exit(int(os.environ.get("FAKE_SCENARIO_EXIT", "1")))
-        print("fleet-live-check: scenario started")
+        print("fleet-live-check: scenario started", flush=True)
+        if os.environ.get("FAKE_HANG_AFTER_START"):
+            time.sleep(10)
         print("scenario output")
         sys.exit(int(os.environ.get("FAKE_SCENARIO_EXIT", "0")))
     """)
@@ -233,6 +235,34 @@ class RunScenarioTests(unittest.TestCase):
         self.assertEqual(result.reason, live_check.INFRASTRUCTURE)
         self.assertIn("timed out", result.log)
         self.assert_cleaned_up(self.calls())
+
+    def test_a_scenario_that_hangs_after_it_started_is_the_scenario_failing(self):
+        # A host that breaks the program may make it wait forever: that is not ours.
+        with patch.object(live_check, "SCENARIO_TIMEOUT_SECONDS", 1):
+            result = self.run_scenario(hang_after_start="1")
+        self.assertEqual(result.reason, live_check.SCENARIO, result.log)
+        self.assertTrue(result.host_breakage)
+        self.assertIn("did not finish within 1s", result.log)
+        self.assert_cleaned_up(self.calls())
+        # The sandbox died with it: still ours.
+        (self.state / "removed").unlink(missing_ok=True)
+        with patch.object(live_check, "SCENARIO_TIMEOUT_SECONDS", 1):
+            result = self.run_scenario(hang_after_start="1", sandbox_state="false false")
+        self.assertEqual(result.reason, live_check.INFRASTRUCTURE, result.log)
+
+    def test_the_networked_setup_runs_on_the_worker_network_not_the_default_bridge(self):
+        # The build runs worker-written code: it gets the workers' network
+        # (no inter-container traffic, no Vapula ports), and the cut removes it.
+        with patch.object(live_check, "NETWORK", "fleet-workers-test"):
+            result = self.run_scenario()
+        self.assertTrue(result.passed, result.log)
+        calls = self.calls()
+        create = calls[self.index(calls, lambda c: c[0] == "create")]
+        self.assertEqual(create[create.index("--network") + 1], "fleet-workers-test")
+        self.assertNotIn("bridge", create)
+        cut = calls[self.index(calls, lambda c: c[:2] == ["network", "disconnect"])]
+        self.assertEqual(cut[2:], ["fleet-workers-test", create[create.index("--name") + 1]])
+        self.assertEqual(live_check.NETWORK, isolation.WORKER_NETWORK)
 
     def test_a_program_that_does_not_build_is_setup_not_host_breakage(self):
         result = self.run_scenario(fail="docker build")

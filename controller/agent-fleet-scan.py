@@ -6329,6 +6329,11 @@ LIVE_ROTATION_FILE = "live-rotation.json"
 LIVE_JOB_FILE = "live-job.json"  # agent-fleet-watchdog.py, same name
 # Fields that end a pending live proof; always written with the outcome.
 LIVE_PROOF_CLEARED = {"live_proof": "", "live_proof_deferrals": 0, "live_proof_deferred_at": ""}
+# A live proof whose run fails on our side (Sysbox, a pull, endoflife.date, a
+# timeout before the script started) is retried with backoff, then the bead is
+# marked stuck, as a verify is after VERIFY_INFRA_ATTEMPTS. Stuck, it no longer
+# holds its repository's maintenance chain.
+LIVE_PROOF_ATTEMPTS = VERIFY_INFRA_ATTEMPTS
 
 
 def _live_deferral(metadata):
@@ -6391,8 +6396,15 @@ def _note_live_rotation(state_dir, repo):
 
 
 def _defer_live_proof(bead, detail, token):
+    """Retry a live proof that failed on our side later, or mark it stuck at the cap."""
     metadata = bead.get("metadata") or {}
     count = _live_deferral(metadata)[0] + 1
+    if count >= LIVE_PROOF_ATTEMPTS:
+        mark_repair_stuck(bead, token, f"the live check could not run after {count} attempts: "
+                                       f"{one_line(detail, token)[:1000]}",
+                          live_proof_result=one_line(detail, token)[:2000],
+                          **LIVE_PROOF_CLEARED)
+        return
     now = datetime.now(timezone.utc)
     beads.set_metadata(bead["id"], live_proof_deferrals=count,
                        live_proof_deferred_at=now.isoformat(),
