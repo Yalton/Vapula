@@ -1342,6 +1342,19 @@ def accept_refreshed_head(repo, number, bead, head, detail, token, **fields):
     return True
 
 
+def maintenance_verify_options(metadata):
+    """The ecosystem a maintenance candidate verifies in (Python: from a wheelhouse); none otherwise."""
+    ecosystem = metadata.get("maintenance_ecosystem")
+    return {"ecosystem": ecosystem} if ecosystem else {}
+
+
+def python_aware_verifier(metadata):
+    """isolation.verify for a candidate, in its maintenance ecosystem's sandbox."""
+    options = maintenance_verify_options(metadata)
+    return (lambda workspace, command: isolation.verify(workspace, command, **options)) \
+        if options else isolation.verify
+
+
 def reverify_refreshed_maintenance_head(repo, pull, bead, token):
     """Accept a base-refresh SHA only after repeating the source maintenance gates."""
     metadata = (bead or {}).get("metadata") or {}
@@ -1374,7 +1387,8 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
                 raise RuntimeError("refreshed checkout differs from pull request head")
             candidate = recovery.Candidate(workspace, head, False, "refreshed pull request")
             verification = recovery.verify(candidate, settings["verify_command"],
-                                           timeout_seconds=settings.get("verify_timeout_seconds"))
+                                           timeout_seconds=settings.get("verify_timeout_seconds"),
+                                           **maintenance_verify_options(metadata))
             if not verification.passed:
                 print(f"  {repo}!{pull['number']}: refreshed source verification failed: "
                       f"{one_line(verification.detail, token)}")
@@ -1394,7 +1408,7 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
                     ecosystem=metadata.get("maintenance_ecosystem") or "go")
             elif kind == "application":
                 passed, detail = maintenance.verify_application_candidate(
-                    candidate, isolation.verify,
+                    candidate, python_aware_verifier(metadata),
                     baseline_commit=metadata.get("maintenance_baseline_commit"))
             elif kind == "host_breakage":
                 passed, detail = maintenance.verify_host_breakage_change(
@@ -4849,7 +4863,8 @@ def _finalize_terminal_candidate(bead, token):
         settings = project_settings(metadata["repo"], token)
         extend_deadline_for_verify(settings.get("verify_timeout_seconds"))
         verification = recovery.verify(candidate, settings["verify_command"],
-                                       timeout_seconds=settings.get("verify_timeout_seconds"))
+                                       timeout_seconds=settings.get("verify_timeout_seconds"),
+                                       **maintenance_verify_options(metadata))
         if not verification.passed:
             repair(verification.detail)
             # A controller failure must never discard the only candidate by
@@ -4888,7 +4903,7 @@ def _finalize_terminal_candidate(bead, token):
                 return True
         elif metadata.get("maintenance_target_kind") == "application":
             passed, maintenance_check = maintenance.verify_application_candidate(
-                candidate, isolation.verify)
+                candidate, python_aware_verifier(metadata))
             if not passed:
                 repair(maintenance_check)
                 return True
@@ -5060,7 +5075,8 @@ def _finalize_conflict_candidate(bead, token):
             settings = project_settings(repo, token)
             extend_deadline_for_verify(settings.get("verify_timeout_seconds"))
             verification = recovery.verify(candidate, settings["verify_command"],
-                                           timeout_seconds=settings.get("verify_timeout_seconds"))
+                                           timeout_seconds=settings.get("verify_timeout_seconds"),
+                                           **maintenance_verify_options(metadata))
             if not verification.passed:
                 mark_repair_stuck(bead, token, "conflict resolution failed verification: "
                                   + verification.detail[-1200:])
@@ -5083,7 +5099,7 @@ def _finalize_conflict_candidate(bead, token):
                     mark_repair_stuck(bead, token, "application regression baseline is missing")
                     return True
                 passed, detail = maintenance.verify_application_candidate(
-                    candidate, isolation.verify, baseline_commit=baseline)
+                    candidate, python_aware_verifier(metadata), baseline_commit=baseline)
                 if not passed:
                     mark_repair_stuck(bead, token, detail)
                     return True

@@ -5405,6 +5405,38 @@ class BeadWorkerTests(unittest.TestCase):
                 self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
             verify.assert_called_once_with(candidate, "python -m pytest -q", timeout_seconds=declared)
 
+    def test_a_python_maintenance_candidate_verifies_in_its_ecosystem(self):
+        # Only a maintenance bead carries maintenance_ecosystem; ordinary beads stay as they were.
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        for ecosystem, expected in (("python", {"ecosystem": "python"}), ("", {})):
+            bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace="/projects/c",
+                          candidate_branch="bead/vap-1", starting_sha="base",
+                          maintenance_ecosystem=ecosystem, **worker_metadata())
+            with self.subTest(ecosystem=ecosystem), \
+                    patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                    patch.object(scan.server_beads, "held", return_value=True), \
+                    patch.object(scan, "stop_and_revoke"), \
+                    patch.object(scan.isolation, "reclaim_candidate"), \
+                    patch.object(scan, "ingest_discoveries", return_value=[]), \
+                    patch.object(scan.bead_work, "read_learned", return_value=[]), \
+                    patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                    patch.object(scan, "project_settings", return_value=dict(self.SETTINGS)), \
+                    patch.object(scan.recovery, "verify",
+                                 return_value=scan.recovery.Verification(False, "red")) as verify, \
+                    patch.object(scan, "queue_retained_repair"), \
+                    patch.object(scan.beads, "set_metadata"):
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+            verify.assert_called_once_with(candidate, "python -m pytest -q", timeout_seconds=None,
+                                           **expected)
+
+    def test_application_regressions_run_in_the_maintenance_ecosystem(self):
+        self.assertIs(scan.python_aware_verifier({}), scan.isolation.verify)
+        self.assertIs(scan.python_aware_verifier({"maintenance_ecosystem": ""}), scan.isolation.verify)
+        with patch.object(scan.isolation, "verify", return_value=(True, "ok")) as verify:
+            self.assertEqual(scan.python_aware_verifier({"maintenance_ecosystem": "python"})("/w", "cmd"),
+                             (True, "ok"))
+        verify.assert_called_once_with("/w", "cmd", ecosystem="python")
+
     def _tampered_candidate(self, tmp):
         """A real controller clone whose staged candidate fakes hashlib in a test."""
         repo = Path(tmp)
