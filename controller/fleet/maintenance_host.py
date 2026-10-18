@@ -29,6 +29,9 @@ DOCKERFILE_DIRECTORIES = ("", "docker", "dockerfiles")
 LANGUAGE_IMAGES = {"golang": "go", "python": "python", "node": "nodejs",
                    "docker": "docker-engine"}
 DISTRO_IMAGES = {"alpine": "alpine-linux", "debian": "debian", "ubuntu": "ubuntu"}
+# Every endoflife.date product this module maps a component to. A host
+# manifest in .fleet.json (fleet/project.py) may name only these.
+HOST_PRODUCTS = frozenset(LANGUAGE_IMAGES.values()) | frozenset(DISTRO_IMAGES.values())
 CODENAMES = {
     "trixie": ("debian", "13"), "bookworm": ("debian", "12"), "bullseye": ("debian", "11"),
     "buster": ("debian", "10"), "stretch": ("debian", "9"),

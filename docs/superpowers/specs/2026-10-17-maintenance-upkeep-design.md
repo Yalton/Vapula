@@ -206,8 +206,8 @@ says so.
 The manifest is written by the system when the repository is enrolled,
 **derived from the repository's own documentation** (README, docs, install and
 usage instructions), and reaches the owner as a pull request for review, the
-same way enrollment pull requests do today. Where it lives (a section of
-`.fleet.json` or its own file) is left to the builder.
+same way enrollment pull requests do today. It lives in `.fleet.json` as
+`maintenance.host` (see "Scenario format" below).
 
 ## The live check
 
@@ -237,6 +237,63 @@ proven.
   A fix passes only if the scenario passes at both ends.
 - **Where it runs.** devhost (which has Docker and the worker image), not
   ci-box.
+
+## Scenario format
+
+The host manifest and the scenario are two optional fields of the `maintenance`
+section of `.fleet.json`. A repository with neither gets no live check. A
+`host` without a `scenario` is valid and is used only for end-of-support
+checks. A `scenario` without a `host` is rejected, since there is nothing to
+vary. The controller checks only the shape (`controller/fleet/project.py`);
+whether the script exists and runs is the live-check runner's concern.
+
+- **`host`**: a non-empty list of `{"component", "range"}`, each component at
+  most once. `component` is an endoflife.date product the controller knows
+  (`HOST_PRODUCTS` in `controller/fleet/maintenance_host.py`: `alpine-linux`,
+  `debian`, `docker-engine`, `go`, `nodejs`, `python`, `ubuntu`). `range` is
+  `"supported"` or `{"min": "<cycle>", "max": "<cycle>"}`. Either bound may be
+  left out, and a missing bound means the edge of the supported range. Cycles
+  are strings, written the way endoflife.date names them (`"1.22"`, `"24.04"`).
+- **`scenario`**: `{"path", "steps"}`. `path` is the repository-relative path
+  of a shell script. `steps` is a non-empty list of `{"name", "source"}`. Every
+  step must cite the documentation it comes from: a repository-relative
+  document or an `http(s)` URL, optionally ending in `#anchor`.
+
+The script runs inside the sandbox after the setup phase, with no outside
+network, and receives:
+
+- `ENGINE_VERSION`: the host version under test, for example `27.3`.
+- `REGISTRY`: the address of a registry local to the sandbox.
+- `/work`: the built program.
+
+Exit status 0 is a pass and anything else is a failure. The steps in
+`.fleet.json` list the script's checks in order, so the owner can review each
+against its source. The runner does not enforce that pairing.
+
+Example, for Watchtower:
+
+```json
+{
+  "maintenance": {
+    "enabled": true,
+    "ecosystems": ["go"],
+    "host": [
+      {"component": "docker-engine", "range": "supported"}
+    ],
+    "scenario": {
+      "path": "scripts/live-check.sh",
+      "steps": [
+        {"name": "Start a labelled container from an image in $REGISTRY",
+         "source": "README.md#quick-start"},
+        {"name": "Push a newer tag and run Watchtower once with --run-once",
+         "source": "docs/arguments.md#run-once"},
+        {"name": "Confirm the container runs the new image with its old configuration",
+         "source": "README.md#how-it-works"}
+      ]
+    }
+  }
+}
+```
 
 ## Proving fixes
 
