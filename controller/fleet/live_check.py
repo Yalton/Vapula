@@ -208,14 +208,14 @@ def _await(args, seconds, log, *, what):
 def _scenario_ran(run, name, log):
     """Raise INFRASTRUCTURE unless a non-zero `docker exec` exit was the script's own.
 
-    Exit 125 is docker's own failure; no start marker means the daemon never
-    ran the script; a sandbox that stopped or was OOM-killed took the script
-    down with it.
+    No start marker means the daemon never ran the script (docker's own exit
+    125 among them); a sandbox that stopped or was OOM-killed took the script
+    down with it. Once the script started, any exit, 125 included, is its own:
+    an inner `docker run` failing with 125 is exactly what host breakage looks like.
     """
-    if run.returncode == 125:
-        raise _Failed(INFRASTRUCTURE, "docker exec failed to run the scenario (exit 125)")
     if not run.stdout.startswith(STARTED):
-        raise _Failed(INFRASTRUCTURE, "the scenario never started in the sandbox")
+        raise _Failed(INFRASTRUCTURE, f"the scenario never started in the sandbox "
+                                      f"(docker exec exit {run.returncode})")
     state = _docker(["inspect", "--format", "{{.State.Running}} {{.State.OOMKilled}}", name],
                     STEP_TIMEOUT_SECONDS, log, what="inspect the sandbox after the scenario",
                     check=False)

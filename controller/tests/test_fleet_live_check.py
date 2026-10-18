@@ -59,7 +59,7 @@ FAKE_DOCKER = textwrap.dedent("""\
     elif args[0] == "exec" and "sh" in args:
         if os.environ.get("FAKE_NOT_STARTED"):
             print("Error response from daemon: container is not running", file=sys.stderr)
-            sys.exit(1)
+            sys.exit(int(os.environ.get("FAKE_SCENARIO_EXIT", "1")))
         print("fleet-live-check: scenario started")
         print("scenario output")
         sys.exit(int(os.environ.get("FAKE_SCENARIO_EXIT", "0")))
@@ -172,7 +172,7 @@ class RunScenarioTests(unittest.TestCase):
                  "sandbox stopped": {"sandbox_state": "false false"},
                  "sandbox OOM-killed": {"sandbox_state": "false true"},
                  "OOM flag on a running sandbox": {"sandbox_state": "true true"},
-                 "docker exec failed": {"scenario_exit": "125"},
+                 "docker exec failed with 125": {"scenario_exit": "125", "not_started": "1"},
                  "script never started": {"not_started": "1"}}
         for case, fake in cases.items():
             with self.subTest(case):
@@ -181,6 +181,14 @@ class RunScenarioTests(unittest.TestCase):
                 self.assertEqual(result.reason, live_check.INFRASTRUCTURE, result.log)
                 self.assertFalse(result.host_breakage)
                 self.assert_cleaned_up(self.calls())
+
+    def test_exit_125_from_a_started_script_on_a_live_sandbox_is_the_scenario(self):
+        # An inner `docker run` failing with 125 under `set -e` is real inner-engine breakage.
+        result = self.run_scenario(scenario_exit="125")
+        self.assertEqual(result.reason, live_check.SCENARIO, result.log)
+        self.assertTrue(result.host_breakage)
+        self.assertIn("exit 125", result.log)
+        self.assert_cleaned_up(self.calls())
 
     def test_missing_sysbox_is_infrastructure_and_starts_nothing(self):
         result = self.run_scenario(no_sysbox="1")
