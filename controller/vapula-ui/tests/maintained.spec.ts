@@ -97,8 +97,15 @@ test("a Python repository is labelled by its ecosystem and enrolls with a verify
   await dialog.getByRole("button", { name: "Check repository" }).click();
   await expect(dialog.getByText("yalt/mixed · GO + PYTHON · protected main")).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Propose enrollment" })).toBeDisabled();
+  await expect(dialog.getByText("Choose an ecosystem to propose enrollment.")).toBeVisible();
   await dialog.getByLabel("Ecosystem").selectOption("python");
-  await expect(dialog.getByLabel("Verify command")).toHaveValue("python -m compileall -q .");
+  await expect(dialog.getByText("Choose an ecosystem to propose enrollment.")).toHaveCount(0);
+  const verify = dialog.getByLabel("Verify command", { exact: true });
+  await expect(verify).toHaveValue("python -m compileall -q .");
+  await expect(verify).toHaveAccessibleDescription("The fleet runs this to check each dependency fix.");
+  await verify.fill("");
+  await expect(dialog.getByText("Enter a verify command to propose enrollment.")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Propose enrollment" })).toBeDisabled();
   await dialog.getByLabel("Verify command").fill("python -m compileall -q main.py modules");
   await dialog.getByRole("button", { name: "Propose enrollment" }).click();
   await expect(dialog).toHaveCount(0);

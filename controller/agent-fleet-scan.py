@@ -6318,38 +6318,42 @@ def open_enable_pulls(repos, token):
     for page in range(1, MAX_OPEN_PULL_PAGES + 1):
         batch = gitea(f"/repos/issues/search?type=pulls&state=open&limit=50&page={page}",
                       token) or []
+        if not batch:  # a server page size below 50 must not end the search early
+            break
         hits.extend(row for row in batch
                     if (row.get("repository") or {}).get("full_name") in tracked)
-        if len(batch) < 50:
-            break
     path = STATE_DIR / "maintenance" / "open-pull-heads.json"
     try:
         heads = json.loads(path.read_text())
     except (FileNotFoundError, ValueError):
         heads = {}
     kept, found = {}, {}
-    for row in hits:
-        repo, number = row["repository"]["full_name"], row["number"]
-        key = f"{repo}#{number}"
-        head = heads.get(key)
-        if not isinstance(head, str):
-            try:
-                pull = gitea(f"/repos/{repo}/pulls/{number}", token) or {}
-            except ScanTimeout:
-                raise
-            except Exception as exc:  # noqa: BLE001 - retried next scan
-                print(f"  {repo}#{number}: pull request head unavailable "
-                      f"({one_line(exc, token)})", file=sys.stderr)
-                continue
-            head = (pull.get("head") or {}).get("ref") or ""
-        kept[key] = head
-        if head.startswith(maintenance_choice.ENROLL_BRANCH):
-            found.setdefault(repo, []).append({"number": number,
-                                               "html_url": row.get("html_url", "")})
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(kept, sort_keys=True))
-    temporary.replace(path)
+    try:
+        for row in hits:
+            repo, number = row["repository"]["full_name"], row["number"]
+            key = f"{repo}#{number}"
+            head = heads.get(key)
+            if not isinstance(head, str):
+                try:
+                    pull = gitea(f"/repos/{repo}/pulls/{number}", token) or {}
+                except ScanTimeout:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - retried next scan
+                    print(f"  {repo}#{number}: pull request head unavailable "
+                          f"({one_line(exc, token)})", file=sys.stderr)
+                    continue
+                head = (pull.get("head") or {}).get("ref") or ""
+            kept[key] = head
+            if head.startswith(maintenance_choice.ENROLL_BRANCH):
+                found.setdefault(repo, []).append({"number": number,
+                                                   "html_url": row.get("html_url", "")})
+    finally:
+        # Kept even when the scan deadline cuts this short: the heads read so
+        # far are not read again.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(kept, sort_keys=True))
+        temporary.replace(path)
     return found
 
 

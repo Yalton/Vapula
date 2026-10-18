@@ -275,11 +275,13 @@ class EnrollmentAPITests(unittest.TestCase):
 
     def test_invalid_verify_command_is_rejected(self):
         self.git.root_files = ["requirements.txt"]
-        for command in ("", "  ", "make\nrm -rf /", 3):
+        for command in ("", "  ", "make\nrm -rf /", "make\rcheck", "make\tcheck", "make\x00",
+                        "make\x7f", "x" * 501, 3):
             status, body = self.enroll({"verify_command": command})
             self.assertEqual(status, 400, command)
             self.assertIn("verify_command", json.dumps(body))
         self.assertEqual(self.git.writes, [])
+        self.assertEqual(self.enroll({"verify_command": "x" * 500})[0], 201)
 
     def test_both_ecosystems_require_the_owner_to_choose(self):
         self.git.root_files = ["go.mod", "requirements.txt"]

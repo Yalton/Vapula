@@ -27,9 +27,14 @@ ECOSYSTEM_NAMES = {"go": "Go", "python": "Python"}
 PYTHON_VERIFY_SUGGESTION = "python -m compileall -q ."
 
 
+MAX_VERIFY_COMMAND = 500
+
+
 def _verify_command(value):
-    if not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value:
-        raise EnrollmentError("verify_command must be a non-empty single-line command.")
+    if (not isinstance(value, str) or not value.strip() or len(value) > MAX_VERIFY_COMMAND
+            or re.search(r"[\x00-\x1f\x7f]", value)):
+        raise EnrollmentError(f"verify_command must be a non-empty single-line command of at most "
+                              f"{MAX_VERIFY_COMMAND} characters.")
     return value.strip()
 
 

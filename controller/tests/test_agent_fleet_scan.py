@@ -7341,6 +7341,7 @@ class MaintenancePauseTests(unittest.TestCase):
 
 
     SEARCH = "/repos/issues/search?type=pulls&state=open&limit=50&page=1"
+    SEARCH_END = "/repos/issues/search?type=pulls&state=open&limit=50&page=2"
 
     def test_externally_opened_enable_pr_is_shown_pending(self):
         heads = {"/repos/o/py/pulls/1": "fleet/maintenance-enable",
@@ -7348,6 +7349,8 @@ class MaintenancePauseTests(unittest.TestCase):
         calls = []
         def api(path, token, method="GET", payload=None):
             calls.append(path)
+            if path == self.SEARCH_END:
+                return []
             if path == self.SEARCH:
                 return [{"number": number, "html_url": f"https://gitea.test/{repo}/pulls/{number}",
                          "repository": {"full_name": repo}}
@@ -7368,8 +7371,27 @@ class MaintenancePauseTests(unittest.TestCase):
         self.assertEqual(len(row["events"]), 1)
         # Head refs are read once; the later read of #1 is the existing check
         # whether a pending enrollment PR was closed.
-        self.assertEqual(calls, [self.SEARCH, "/repos/o/py/pulls/1", "/repos/o/py/pulls/2",
-                                 self.SEARCH, "/repos/o/py/pulls/1"])
+        self.assertEqual(calls, [self.SEARCH, self.SEARCH_END, "/repos/o/py/pulls/1",
+                                 "/repos/o/py/pulls/2", self.SEARCH, self.SEARCH_END,
+                                 "/repos/o/py/pulls/1"])
+
+    def test_enable_pr_heads_read_before_a_timeout_are_kept(self):
+        def api(path, token, method="GET", payload=None):
+            if path == self.SEARCH:
+                return [{"number": number, "repository": {"full_name": "o/py"}}
+                        for number in (1, 2)]
+            if path == self.SEARCH_END:
+                return []
+            if path == "/repos/o/py/pulls/1":
+                return {"head": {"ref": "feature"}}
+            raise scan.ScanTimeout("deadline")
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(scan, "STATE_DIR", Path(directory)), \
+                patch.object(scan, "gitea", side_effect=api):
+            with self.assertRaises(scan.ScanTimeout):
+                scan.open_enable_pulls(["o/py"], "token")
+            cached = json.loads((Path(directory) / "maintenance" / "open-pull-heads.json").read_text())
+        self.assertEqual(cached, {"o/py#1": "feature"})
 
     def test_open_enable_pr_does_not_regress_a_maintained_repo(self):
         from fleet import maintenance_upkeep as upkeep
@@ -7381,6 +7403,8 @@ class MaintenancePauseTests(unittest.TestCase):
             def file_at_ref(repo, path, token, ref=None):
                 return enabled if path == ".fleet.json" else "module o/go\n\ngo 1.20\n"
             def api(path, token, method="GET", payload=None):
+                if path == self.SEARCH_END:
+                    return []
                 if path == self.SEARCH:
                     return [{"number": 4, "html_url": "https://gitea.test/o/go/pulls/4",
                              "repository": {"full_name": "o/go"}}]
