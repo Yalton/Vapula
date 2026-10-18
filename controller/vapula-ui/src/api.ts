@@ -77,8 +77,9 @@ export type MaintenanceEvent = { at: string; kind: "setup" | "scan" | "error" | 
 export type MaintenanceEcosystem = "go" | "python";
 export type MaintainedRepo = { status: "pending" | "maintained" | "scan-failed" | "setup-closed" | "unenroll-pending" | "unenrolled"; pr_number?: number;
   ecosystem?: MaintenanceEcosystem; pr_url?: string; unenroll_pr_number?: number; unenroll_pr_url?: string; modules?: number; deferred?: number; last_scan?: string; next_scan?: string; events: MaintenanceEvent[] };
-export type MaintenancePreview = { repo: string; default_branch: string; ecosystem: "go";
-  upstream: string; enrolled: boolean };
+/** ecosystem is null when both manifests are present and the owner must choose. */
+export type MaintenancePreview = { repo: string; default_branch: string; ecosystem: MaintenanceEcosystem | null;
+  ecosystems_available: MaintenanceEcosystem[]; verify_command: string; upstream: string; enrolled: boolean };
 export type MaintenanceIssue = { number: number; title: string; url: string;
   state: "open" | "pending-default" | "not-applicable" | "unresolved"; summary: string };
 export type MessageResult = { ok: true; result: "delivered" | "queued" };
@@ -149,7 +150,7 @@ export const api = {
   maintenanceIssues: (repo: string) => call<{ issues: MaintenanceIssue[] }>(
     `/api/maintenance/repos/${repo.split("/").map(encodeURIComponent).join("/")}/issues`),
   enrollMaintenance: (repo: string, settings: { upstream?: string; security_scan: "daily" | "weekly";
-    upkeep_scan: "weekly" | "monthly"; max_new_issues: number }) =>
+    upkeep_scan: "weekly" | "monthly"; max_new_issues: number; ecosystem?: MaintenanceEcosystem; verify_command?: string }) =>
     call<{ repo: string; pr_number: number; pr_url: string }>("/api/maintenance/repos",
       { method: "POST", body: JSON.stringify({ repo, settings }) }),
   unenrollMaintenance: (repo: string) => call<{ repo: string; pr_number: number; pr_url: string }>(

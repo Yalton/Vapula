@@ -3,7 +3,10 @@ import { ExternalLink, Plus, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { api, isAuthLost, MaintainedRepo, MaintenanceEcosystem, MaintenanceIssue, MaintenancePreview } from "./api";
 
 type Settings = { upstream?: string; security_scan: "daily" | "weekly";
-  upkeep_scan: "weekly" | "monthly"; max_new_issues: number };
+  upkeep_scan: "weekly" | "monthly"; max_new_issues: number;
+  ecosystem?: MaintenanceEcosystem; verify_command?: string };
+
+const ECOSYSTEM_NAMES: Record<MaintenanceEcosystem, string> = { go: "Go", python: "Python" };
 
 /** What a repository's dependency count counts; neutral when the ecosystem is not known. */
 function dependencyLabel(ecosystem?: MaintenanceEcosystem) {
@@ -79,7 +82,8 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
       const result = await api.maintenancePreview(name.trim());
       if (request !== previewRequest.current) return;
       setPreview(result);
-      if (result.upstream) setSettings((current) => ({ ...current, upstream: result.upstream }));
+      setSettings((current) => ({ ...current, ...(result.upstream ? { upstream: result.upstream } : {}),
+        ecosystem: result.ecosystem ?? undefined, verify_command: result.verify_command }));
     } catch (err) {
       if (request === previewRequest.current) {
         if (isAuthLost(err)) onAuthLost(); else setError(err instanceof Error ? err.message : "Could not check repository.");
@@ -91,7 +95,8 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
     if (!preview || saving) return;
     setSaving(true); setError("");
     try {
-      await api.enrollMaintenance(preview.repo, settings);
+      const { verify_command, ...rest } = settings;
+      await api.enrollMaintenance(preview.repo, rest.ecosystem === "python" ? { ...rest, verify_command } : rest);
       setSelected(preview.repo); closeAdd(); setName(""); refresh();
     } catch (err) {
       if (isAuthLost(err)) onAuthLost(); else setError(err instanceof Error ? err.message : "Could not open enrollment PR.");
@@ -122,7 +127,7 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
         {loading && names.length === 0 && <p className="px-2 py-4 text-sm text-slate-400">Loading repositories…</p>}
         {!loading && names.length === 0 && <div className="px-3 py-7 text-sm leading-6 text-slate-400">
           <ShieldCheck className="mb-4 text-violet-300" size={28} />
-          Add a Go repository to propose maintenance settings. Scanning starts after you merge the enrollment PR.
+          Add a Go or Python repository to propose maintenance settings. Scanning starts after you merge the enrollment PR.
         </div>}
         {names.map((repo) => <button key={repo} type="button" onClick={() => setSelected(repo)}
           aria-current={selected === repo ? "page" : undefined}
@@ -203,7 +208,16 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
           className="mt-3 text-sm text-violet-200 hover:underline disabled:opacity-50">{checking ? "Checking…" : "Check repository"}</button>
         {preview && <div className="mt-5 space-y-4">
           <p className="rounded-xl border border-emerald-300/20 bg-emerald-300/8 px-3 py-2 text-sm text-emerald-200">
-            {preview.repo} · {preview.ecosystem.toUpperCase()} · protected {preview.default_branch}</p>
+            {preview.repo} · {preview.ecosystems_available.map((name) => name.toUpperCase()).join(" + ")} · protected {preview.default_branch}</p>
+          {preview.ecosystems_available.length > 1 && <label className="block text-sm text-slate-200">Ecosystem
+            <select value={settings.ecosystem ?? ""} onChange={(e) => setSettings({ ...settings, ecosystem: (e.target.value || undefined) as Settings["ecosystem"] })}
+              className="mt-2 w-full rounded-xl border border-white/15 bg-slate-950 px-3 py-2.5 text-white">
+              <option value="">Choose one…</option>
+              {preview.ecosystems_available.map((name) => <option key={name} value={name}>{ECOSYSTEM_NAMES[name]}</option>)}</select></label>}
+          {settings.ecosystem === "python" && <label className="block text-sm text-slate-200">Verify command
+            <input value={settings.verify_command ?? ""} onChange={(e) => setSettings({ ...settings, verify_command: e.target.value })}
+              className="mt-2 w-full rounded-xl border border-white/15 bg-slate-950/50 px-3 py-2.5 font-mono text-white outline-none focus:border-violet-300" />
+            <span className="mt-1 block text-xs text-slate-400">The fleet runs this to check each dependency fix.</span></label>}
           <label className="block text-sm text-slate-200">Upstream GitHub repository (optional)
             <input value={settings.upstream ?? ""} onChange={(e) => setSettings({ ...settings, upstream: e.target.value })}
               placeholder="https://github.com/owner/repo" className="mt-2 w-full rounded-xl border border-white/15 bg-slate-950/50 px-3 py-2.5 text-white outline-none focus:border-violet-300" /></label>
@@ -222,7 +236,8 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
         </div>}
         {error && <p role="alert" className="mt-4 text-sm text-rose-300">{error}</p>}
         <div className="mt-6 flex justify-end gap-3"><button type="button" onClick={closeAdd} className="rounded-xl px-4 py-2 text-sm text-slate-300 hover:bg-white/5">Cancel</button>
-          <button type="submit" disabled={!preview || saving || preview.enrolled}
+          <button type="submit" disabled={!preview || saving || preview.enrolled || !settings.ecosystem ||
+            (settings.ecosystem === "python" && !settings.verify_command?.trim())}
             className="rounded-xl bg-violet-500 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{saving ? "Opening PR…" : "Propose enrollment"}</button></div>
       </form>
     </div>}

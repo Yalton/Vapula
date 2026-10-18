@@ -9,6 +9,7 @@ is, and which files a dependency fix may touch.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import fnmatch
 from pathlib import Path
 from typing import Callable, Optional, Protocol
 
@@ -105,6 +106,18 @@ ECOSYSTEMS: dict[str, Ecosystem] = {}
 def get(name):
     """Return the registered adapter, raising KeyError for unknown names."""
     return ECOSYSTEMS[name]
+
+
+def detect(names):
+    """Registered ecosystems, sorted, with a manifest among `names` (root file names)."""
+    found = []
+    for name, adapter in sorted(ECOSYSTEMS.items()):
+        manifests = getattr(adapter, "manifests", (adapter.manifest,))
+        patterns = getattr(adapter, "manifest_patterns", ())
+        if any(manifest in names for manifest in manifests) or any(
+                fnmatch.fnmatchcase(file, pattern) for file in names for pattern in patterns):
+            found.append(name)
+    return found
 
 
 # Adapters register themselves on import.
