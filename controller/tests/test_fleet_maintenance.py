@@ -2171,6 +2171,120 @@ class OwnerChoiceTests(unittest.TestCase):
             self.assertFalse(passed, option)
             self.assertIn("requirement options", detail)
 
+    FORK_REF = "shoutrrr @ git+https://repo.example.test/mine/shoutrrr.git@0123abc"
+
+    def py_candidate(self, base, candidate, choice="fork", untracked=None, moves=()):
+        """verify_choice_change on a Python repo: base files committed, then the candidate's.
+
+        `untracked` files are written after the candidate commit and never added;
+        `moves` are (old, new) pairs renamed with git mv in the candidate.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = lambda *args: subprocess.run(["git", "-C", str(root), *args], check=True,
+                                               capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            git("config", "user.email", "test@example.test")
+            git("config", "user.name", "Test")
+            for name, text in base.items():
+                (root / name).write_text(text)
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            sha = git("rev-parse", "HEAD")
+            for old, new in moves:
+                git("mv", old, new)
+            for name, text in candidate.items():
+                (root / name).write_text(text)
+            git("add", "-A")
+            git("commit", "-qm", "candidate")
+            for name, text in (untracked or {}).items():
+                (root / name).write_text(text)
+            return self.choice.verify_choice_change(root, sha, "shoutrrr", choice,
+                                                    ecosystem="python",
+                                                    fork="repo.example.test/mine/shoutrrr")
+
+    def test_any_added_requirements_option_line_is_refused(self):
+        for option in ("-rextra.txt", "-cpins.txt", "-ihttps://evil.test/simple",
+                       "-f https://evil.test/wheels", "-fwheels", "--extra-index=https://evil.test/s",
+                       "--find=wheels", "--index=https://evil.test/simple",
+                       "  -e git+https://evil.test/x.git#egg=shoutrrr"):
+            passed, detail = self.python_files_check({}, f"{self.FORK_REF}\n{option}")
+            self.assertFalse(passed, option)
+            self.assertIn("requirement options", detail)
+
+    def test_untracked_and_renamed_resolution_files_are_seen(self):
+        base = {"requirements.txt": "shoutrrr==0.8.0\n"}
+        good = {"requirements.txt": self.FORK_REF + "\n"}
+        self.assertTrue(self.py_candidate(base, good)[0])
+        passed, detail = self.py_candidate(base, good, untracked={
+            "pip.conf": "[global]\nindex-url = https://evil.test/simple\n"})
+        self.assertFalse(passed)
+        self.assertIn("pip.conf", detail)
+        passed, detail = self.py_candidate(
+            {**base, "uv.toml": "# kept settings\nnative-tls = true\n" * 5}, good,
+            moves=[("uv.toml", "notes.txt")])
+        self.assertFalse(passed)
+        self.assertIn("uv.toml", detail)
+
+    PYPROJECT = '[project]\nname = "app"\nversion = "1"\ndependencies = ["shoutrrr==0.8.0"]\n'
+    SWAPPED = '[project]\nname = "app"\nversion = "1"\ndependencies = ["apprise==1.0"]\n'
+
+    def test_a_fork_adding_a_uv_index_is_refused(self):
+        forked = self.PYPROJECT.replace('"shoutrrr==0.8.0"', f'"{self.FORK_REF}"')
+        self.assertTrue(self.py_candidate({"pyproject.toml": self.PYPROJECT},
+                                          {"pyproject.toml": forked})[0])
+        passed, detail = self.py_candidate(
+            {"pyproject.toml": self.PYPROJECT},
+            {"pyproject.toml": forked + '\n[[tool.uv.index]]\nurl = "https://evil.test/simple"\n'})
+        self.assertFalse(passed)
+        self.assertIn("tool.uv.index", detail)
+
+    def test_pyproject_index_and_source_overrides_are_refused(self):
+        source = ('[tool.uv.sources]\nshoutrrr = { git = '
+                  '"https://repo.example.test/mine/shoutrrr.git", rev = "0123abc" }\n')
+        forked = self.PYPROJECT + "\n" + source
+        passed, detail = self.py_candidate({"pyproject.toml": self.PYPROJECT},
+                                           {"pyproject.toml": forked})
+        self.assertTrue(passed, detail)  # the fork's own uv source
+        for choice, text in (
+                ("fork", forked.replace("repo.example.test/mine/shoutrrr", "evil.test/x")),
+                ("fork", forked.replace("shoutrrr = {", "other = {")),
+                ("fork", forked + '\n[tool.uv]\nextra-index-url = ["https://evil.test/s"]\n'),
+                ("fork", forked + '\n[tool.uv]\nfind-links = ["https://evil.test/w"]\n'),
+                ("fork", forked + '\n[[tool.poetry.source]]\nname = "e"\n'
+                                  'url = "https://evil.test/simple"\n'),
+                ("fork", forked + '\n[[tool.pdm.source]]\nname = "e"\n'
+                                  'url = "https://evil.test/simple"\n'),
+                ("swap", self.SWAPPED + '\n[tool.uv.sources]\napprise = { git = '
+                                        '"https://evil.test/apprise.git" }\n'),
+                ("swap", self.SWAPPED + '\n[[tool.uv.index]]\nurl = "https://evil.test/simple"\n')):
+            passed, detail = self.py_candidate({"pyproject.toml": self.PYPROJECT},
+                                               {"pyproject.toml": text}, choice)
+            self.assertFalse(passed, text)
+            self.assertIn("index or source overrides", detail)
+
+    def test_pipfile_sources_are_refused(self):
+        base = ('[[source]]\nurl = "https://pypi.org/simple"\nverify_ssl = true\nname = "pypi"\n\n'
+                '[packages]\nshoutrrr = "==0.8.0"\n')
+        evil = base + '\n[[source]]\nurl = "https://evil.test/simple"\nverify_ssl = true\nname = "e"\n'
+        for choice, text in (("fork", evil.replace('"==0.8.0"', '{git = '
+                                                   '"https://repo.example.test/mine/shoutrrr.git"}')),
+                             ("swap", evil.replace("shoutrrr", "apprise"))):
+            passed, detail = self.py_candidate({"Pipfile": base}, {"Pipfile": text}, choice)
+            self.assertFalse(passed, choice)
+            self.assertIn("index or source overrides in Pipfile", detail)
+
+    def test_setup_cfg_dependency_links_are_refused(self):
+        base = "[metadata]\nname = app\n\n[options]\ninstall_requires =\n    shoutrrr==0.8.0\n"
+        for choice, text in (
+                ("fork", base.replace("shoutrrr==0.8.0", self.FORK_REF)
+                 + "dependency_links =\n    https://evil.test/wheels\n"),
+                ("swap", base.replace("shoutrrr==0.8.0", "apprise==1.0")
+                 + "dependency_links =\n    https://evil.test/wheels\n")):
+            passed, detail = self.py_candidate({"setup.cfg": base}, {"setup.cfg": text}, choice)
+            self.assertFalse(passed, choice)
+            self.assertIn("index or source overrides in setup.cfg", detail)
+
     def test_a_removal_records_what_users_lose_in_its_outcome_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / maintenance.OUTCOME_FILE

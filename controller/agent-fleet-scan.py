@@ -5599,8 +5599,10 @@ UPKEEP_STEPS = {
         "the dependency manifest, and its lockfile updated to match. Use the fork's "
         "repository URL only, not an archive URL. The fork's location must appear in a "
         "changed dependency manifest. Do not touch go.work, uv.toml, pip.conf, *.in or "
-        "constraints files, and add no -r, -c, index or find-links lines to requirements "
-        "files. Add no other dependency and do not "
+        "constraints files, add no option line (anything starting with -) to requirements "
+        "files, and add no package index or source entry except, for uv, one "
+        "[tool.uv.sources] git source for this package at the fork's URL. Add no other "
+        "dependency and do not "
         "change .fleet.json or other hidden files. Run the project's tests. In your final "
         "report, name the fork reference you used.\n"),
     "owner_decision:remove": (

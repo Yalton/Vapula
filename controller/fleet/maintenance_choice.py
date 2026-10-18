@@ -18,12 +18,14 @@ change (upkeep spec, "Abandoned dependencies" and "Creating forks").
 from __future__ import annotations
 
 import base64
+import configparser
 import fnmatch
 import json
 from pathlib import Path
 import re
 import os
 import subprocess
+import tomllib
 import urllib.error
 from urllib.parse import quote
 
@@ -281,7 +283,7 @@ def verify_choice_change(workspace, starting_sha, component, choice, *, ecosyste
         return False, f"unknown owner choice: {choice!r}"
     root = Path(workspace)
     adapter = maintenance_ecosystems.get(ecosystem)
-    paths = maintenance._changed_paths(root, starting_sha, scope_base)
+    paths = _choice_paths(root, starting_sha, scope_base)
     if paths is None:
         return False, f"cannot compare {choice} candidate with its starting commit"
     if not paths:
@@ -327,7 +329,8 @@ def verify_choice_change(workspace, starting_sha, component, choice, *, ecosyste
             return False, "the fork this candidate should use is not recorded"
         allowed = frozenset({fork})
     if choice in (SWAP, FORK):
-        problem = _resolution_problem(changed, show, after)
+        problem = _resolution_problem(changed, show, after, component,
+                                      fork if choice == FORK else None)
         if problem:
             return False, f"{choice} candidate {problem}"
     refusal = maintenance._growth_refusal(root, adapter, starting_sha, scope_base, paths,
@@ -351,6 +354,37 @@ def verify_choice_change(workspace, starting_sha, component, choice, *, ecosyste
                       f"and changes {len(paths)} file(s)")
     return True, (f"remove candidate drops {component} and changes {len(paths)} file(s); "
                   "what users lose is recorded from the worker's outcome file")
+
+
+def _git_paths(root, *args):
+    command, *rest = args
+    result = subprocess.run(["git", "-C", str(root), command, "-z", *rest],
+                            capture_output=True, text=True)
+    return None if result.returncode else [name for name in result.stdout.split("\0") if name]
+
+
+def _choice_paths(root, starting_sha, scope_base):
+    """Every path the candidate changed, as [Path], or None when Git cannot tell.
+
+    The paths maintenance._changed_paths reports, plus the working tree
+    against the candidate's base with rename detection off (a renamed file
+    shows as both names) and untracked files Git does not ignore, so a check
+    never depends on finalize having staged them.
+    """
+    scoped = maintenance._changed_paths(root, starting_sha, scope_base)
+    base = starting_sha
+    if scope_base:
+        merged = subprocess.run(["git", "-C", str(root), "merge-base", scope_base, "HEAD"],
+                                capture_output=True, text=True)
+        if merged.returncode:
+            return None
+        base = merged.stdout.strip()
+    tree = _git_paths(root, "diff", "--name-only", "--no-renames", base, "--")
+    untracked = _git_paths(root, "ls-files", "--others", "--exclude-standard")
+    if scoped is None or tree is None or untracked is None:
+        return None
+    names = dict.fromkeys([path.as_posix() for path in scoped] + tree + untracked)
+    return [Path(name) for name in names]
 
 
 _GO_REPLACE = re.compile(r"^(\S+)(?:\s+\S+)?\s+=>\s+(\S+)(?:\s+\S+)?$")
@@ -392,17 +426,17 @@ _URL = re.compile(r"(?:git\+)?(?:https?|ssh|file)://[^\s\"',;\]\)]+")
 _RESOLUTION_FILES = re.compile(r"(?:.*/)?(?:go\.work|uv\.toml|pip\.conf|[^/]*\.in|"
                                r"constraints[^/]*\.txt)")
 _REQUIREMENTS = re.compile(r"(?:.*/)?requirements[^/]*\.txt")
-# Requirements-file options that pull in another file or another index.
-_REQUIREMENT_OPTION = re.compile(
-    r"\s*(?:-r|-c|-i|-f|--requirement|--constraint|--index-url|--extra-index-url|"
-    r"--find-links)(?:[\s=]|$)")
 
-
-def _resolution_problem(changed, show, after):
+def _resolution_problem(changed, show, after, component, fork):
     """Why a swap or fork candidate may change where dependencies resolve from, or "".
 
     The fork check reads go.mod and the Python declaration files; anything
-    that could redirect resolution around them is refused outright.
+    that could redirect resolution around them is refused outright: the
+    resolution files, any option line added to a requirements file (pip
+    accepts -rfile, -ifoo and long-option prefixes, so every added line
+    starting with "-" is refused), and any new or changed index or source
+    entry in a declaration file. A fork may add one: a uv source for
+    `component` whose git URL is exactly the fork.
     """
     touched = [name for name in changed if _RESOLUTION_FILES.fullmatch(name)]
     if touched:
@@ -412,10 +446,100 @@ def _resolution_problem(changed, show, after):
             continue
         before = set((show(name) or "").splitlines())
         options = [line.strip() for line in (after(name) or "").splitlines()
-                   if line not in before and _REQUIREMENT_OPTION.match(line)]
+                   if line not in before and line.strip().startswith("-")]
         if options:
             return f"adds requirement options to {name}: {', '.join(options[:3])}"
+    allowed = None
+    if fork:
+        allowed = ("tool.uv.sources", adapter_name(component, "python"),
+                   _normal_url(f"https://{fork}"))
+    for name in changed:
+        kind = Path(name).name
+        if kind not in _INDEX_READERS:
+            continue
+        candidate = after(name)
+        if candidate is None:
+            continue
+        try:
+            new = _INDEX_READERS[kind](candidate)
+        except (tomllib.TOMLDecodeError, configparser.Error, ValueError) as exc:
+            return f"has a {name} the index check cannot parse ({exc})"
+        try:
+            old = _INDEX_READERS[kind](show(name) or "")
+        except (tomllib.TOMLDecodeError, configparser.Error, ValueError):
+            old = set()
+        added = sorted(entry for entry in new - old if not _allowed_source(entry, allowed))
+        if added:
+            shown = ", ".join(f"{section} {key}".strip() for section, key, _ in added[:3])
+            return f"adds or changes index or source overrides in {name}: {shown}"
     return ""
+
+
+def _entries(section, value):
+    """{(section, key, canonical JSON)} for a TOML value: each list item or table key."""
+    if isinstance(value, list):
+        return {(section, "", json.dumps(item, sort_keys=True)) for item in value}
+    if isinstance(value, dict):
+        return {(section, str(key), json.dumps(item, sort_keys=True))
+                for key, item in value.items()}
+    return {(section, "", json.dumps(value, sort_keys=True))}
+
+
+def _dig(data, *keys):
+    for key in keys:
+        if not isinstance(data, dict):
+            return None
+        data = data.get(key)
+    return data
+
+
+def _pyproject_overrides(text):
+    data = tomllib.loads(text)
+    found = set()
+    for keys in (("tool", "uv", "index"), ("tool", "uv", "index-url"),
+                 ("tool", "uv", "extra-index-url"), ("tool", "uv", "find-links"),
+                 ("tool", "poetry", "source"), ("tool", "pdm", "source")):
+        value = _dig(data, *keys)
+        if value is not None:
+            found |= _entries(".".join(keys), value)
+    sources = _dig(data, "tool", "uv", "sources")
+    if isinstance(sources, dict):
+        found |= {("tool.uv.sources", adapter_name(str(key), "python"),
+                   json.dumps(value, sort_keys=True)) for key, value in sources.items()}
+    elif sources is not None:
+        found |= _entries("tool.uv.sources", sources)
+    return found
+
+
+def _pipfile_overrides(text):
+    source = tomllib.loads(text).get("source")
+    return _entries("source", source) if source is not None else set()
+
+
+def _setup_cfg_overrides(text):
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read_string(text)
+    if not parser.has_option("options", "dependency_links"):
+        return set()
+    return {("options.dependency_links", "", line.strip())
+            for line in parser.get("options", "dependency_links").splitlines() if line.strip()}
+
+
+_INDEX_READERS = {"pyproject.toml": _pyproject_overrides, "Pipfile": _pipfile_overrides,
+                  "setup.cfg": _setup_cfg_overrides}
+
+
+def _allowed_source(entry, allowed):
+    """Whether `entry` is the fork's one permitted uv source: a git URL equal to the fork."""
+    if not allowed:
+        return False
+    section, key, value = entry
+    if (section, key) != allowed[:2]:
+        return False
+    source = json.loads(value)
+    return (isinstance(source, dict) and isinstance(source.get("git"), str)
+            and set(source) <= {"git", "rev", "tag", "branch"}
+            and _normal_url(source["git"]) == allowed[2])
 
 
 def _normal_url(url):
