@@ -1294,6 +1294,114 @@ def _git(root, *args):
                           check=True, capture_output=True, text=True).stdout.strip()
 
 
+class GitHubTokenAndCacheTests(unittest.TestCase):
+    """The optional GitHub token and the per-period source cache."""
+    TODAY = datetime(2026, 10, 17, tzinfo=timezone.utc)
+    MODULES = [{"name": "github.com/golang/mock", "version": "v1.6.0", "indirect": False},
+               {"name": "github.com/davecgh/go-spew", "version": "v1.1.1", "indirect": False}]
+
+    def setUp(self):
+        maintenance_abandoned._CLIENTS.clear()
+        self.addCleanup(maintenance_abandoned._CLIENTS.clear)
+
+    def context(self, fetch, cache, period="2026-10"):
+        return maintenance_upkeep.UpkeepContext(
+            "mine/watchtower", "a" * 40, {"ecosystem": "go", "abandoned_after_months": 18},
+            {"modules": self.MODULES}, lambda name: None, fetch=fetch, now=self.TODAY,
+            period=period, source_cache=cache)
+
+    def sent(self, url, token_file):
+        seen = []
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                return b"{}"
+
+        def urlopen(request, timeout=None):
+            seen.append(request)
+            return Response()
+
+        environ = {"VAPULA_GITHUB_TOKEN_FILE": str(token_file)}
+        with patch.dict(os.environ, environ), patch("urllib.request.urlopen", urlopen):
+            maintenance.public_json(url)
+        return seen[0]
+
+    def test_token_is_sent_to_api_github_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token = Path(directory) / "token"
+            token.write_text("ghp_secret\n")
+            request = self.sent(maintenance.GITHUB + "/repos/o/r", token)
+            self.assertEqual(request.get_header("Authorization"), "Bearer ghp_secret")
+            # Unredirected: a redirect cannot carry it to another host.
+            self.assertNotIn("Authorization", request.headers)
+            for url in ("https://proxy.golang.org/x/@latest", "https://pypi.org/pypi/x/json",
+                        "https://api.github.com.evil.example/repos/o/r",
+                        "http://api.github.com/repos/o/r"):
+                self.assertIsNone(self.sent(url, token).get_header("Authorization"), url)
+
+    def test_missing_or_empty_token_file_sends_no_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            url = maintenance.GITHUB + "/repos/o/r"
+            self.assertIsNone(self.sent(url, Path(directory) / "none").get_header("Authorization"))
+            empty = Path(directory) / "empty"
+            empty.write_text("  \n")
+            self.assertIsNone(self.sent(url, empty).get_header("Authorization"))
+
+    def test_cached_source_is_not_refetched_within_the_period(self):
+        cache = {}
+        first = RecordedGitHub()
+        maintenance_upkeep.abandoned_dependencies(self.context(first, cache))
+        self.assertTrue(first.urls)
+        self.assertEqual(set(cache), {"golang/mock", "davecgh/go-spew"})
+        second = RecordedGitHub()
+        again = maintenance_upkeep.abandoned_dependencies(self.context(second, cache))
+        self.assertEqual([u for u in second.urls if "api.github.com" in u], [])
+        self.assertEqual(len(again), 2)
+
+    def test_cache_is_refetched_after_the_period_rolls_over_and_old_entries_go(self):
+        cache = {}
+        maintenance_upkeep.abandoned_dependencies(self.context(RecordedGitHub(), cache))
+        fetch = RecordedGitHub()
+        maintenance_upkeep.abandoned_dependencies(self.context(fetch, cache, "2026-11"))
+        self.assertTrue([u for u in fetch.urls if "api.github.com" in u])
+        self.assertEqual({v["period"] for v in cache.values()}, {"2026-11"})
+        # A weekly repository's entries are a different kind and survive.
+        cache["x/y"] = {"period": "2026-W42", "info": {"archived": False}}
+        maintenance_upkeep.abandoned_dependencies(self.context(RecordedGitHub(), cache, "2026-11"))
+        self.assertIn("x/y", cache)
+
+    def test_failure_is_not_cached(self):
+        cache = {}
+        rows = maintenance_upkeep.abandoned_dependencies(
+            self.context(RecordedGitHub(broken=("davecgh",)), cache))
+        self.assertEqual(set(cache), {"golang/mock"})
+        self.assertTrue(any(isinstance(r, maintenance_upkeep.UpkeepGap) for r in rows))
+
+    def test_rate_limit_gives_one_blocking_gap(self):
+        def limited(url, payload=None):
+            raise urllib.error.HTTPError(url, 403, "rate limit", {"x-ratelimit-remaining": "0"}, None)
+        cache = {}
+        rows = maintenance_upkeep.abandoned_dependencies(self.context(limited, cache))
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0].blocks_period)
+        self.assertIn("rate limit", rows[0].detail)
+        self.assertEqual(cache, {})
+
+    def test_scan_state_carries_the_cache_between_repositories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = maintenance._read_source_cache(directory)
+            self.assertEqual(cache, {})
+            cache["o/r"] = {"period": "2026-10", "info": {"archived": False}}
+            maintenance._write_state(directory, maintenance._source_cache_path(directory), cache)
+            self.assertEqual(maintenance._read_source_cache(directory), cache)
+
+
 class LiveCheckTests(unittest.TestCase):
     """Host breakage noticed by the live check, and fixes proven at both ends."""
     POLICY = {"upstream": None, "ecosystem": "go", "security_scan": "daily",

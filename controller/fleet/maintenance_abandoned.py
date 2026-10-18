@@ -68,6 +68,31 @@ def _status(exc):
     return exc.code if isinstance(exc, urllib.error.HTTPError) else None
 
 
+def rate_limited(exc):
+    """True for a GitHub answer that says the hourly request allowance is spent."""
+    return (isinstance(exc, urllib.error.HTTPError) and exc.code in (403, 429)
+            and str((exc.headers or {}).get("x-ratelimit-remaining", "")).strip() == "0")
+
+
+def _usable(info, cutoff):
+    """Whether cached facts still settle the question for this `cutoff`."""
+    if not isinstance(info, dict) or not isinstance(info.get("archived"), bool):
+        return False
+    if info["archived"] or "last_release" in info:
+        return True
+    commit = _day(info.get("last_commit")) if "last_commit" in info else None
+    return commit is not None and commit >= cutoff
+
+
+def _prune(cache, period):
+    """Drop entries from older periods of the same kind (weekly or monthly)."""
+    weekly = "W" in period
+    for key in [k for k, v in cache.items()
+                if not isinstance(v, dict) or not isinstance(v.get("period"), str)
+                or (("W" in v["period"]) == weekly and v["period"] != period)]:
+        del cache[key]
+
+
 def abandoned(component, source_info, today, months):
     """The abandonment evidence for `component`, or None when it is maintained.
 
@@ -204,6 +229,9 @@ def abandoned_dependencies(context):
     today = context.now.date() if context.now else date.today()
     cutoff = months_before(today, months)
     sources = client(context.fetch)
+    cache = context.source_cache if context.period else None
+    if cache is not None:
+        _prune(cache, context.period)
     rows = []
     for name, version in direct(context.inventory):
         try:
@@ -221,12 +249,27 @@ def abandoned_dependencies(context):
                                   blocks_period=False))
             continue
         try:
-            info = sources.source_info(*repository, cutoff)
+            key = "/".join(repository).lower()
+            entry = cache.get(key) if cache is not None else None
+            if entry and entry["period"] == context.period and _usable(entry["info"], cutoff):
+                info = entry["info"]
+            else:
+                info = sources.source_info(*repository, cutoff)
+                if cache is not None:  # successful lookups only, so failures retry
+                    cache[key] = {"period": context.period, "info": info}
             evidence = abandoned(name, info, today, months)
         except SourceMissing as exc:
             rows.append(UpkeepGap(f"source of {name}: {exc}", blocks_period=False))
             continue
-        except Exception as exc:  # noqa: BLE001 - rate limit or network: retry next scan
+        except urllib.error.HTTPError as exc:
+            if rate_limited(exc):
+                # Every later lookup would fail the same way: one gap, not one each.
+                rows.append(UpkeepGap(f"GitHub rate limit reached at {name}; "
+                                      "remaining dependencies were not checked"))
+                break
+            rows.append(UpkeepGap(f"GitHub did not answer for {name}: {exc}"))
+            continue
+        except Exception as exc:  # noqa: BLE001 - network: retry next scan
             rows.append(UpkeepGap(f"GitHub did not answer for {name}: {exc}"))
             continue
         if evidence is not None:

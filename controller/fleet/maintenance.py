@@ -40,13 +40,36 @@ TARGET_KINDS = frozenset({"dependency", "application", "end_of_support",
                           "scenario"})
 
 
+def github_token():
+    """The optional GitHub read token, or "" (unauthenticated, 60 requests an hour).
+
+    The file is VAPULA_GITHUB_TOKEN_FILE, default ~/.config/vapula/github-token;
+    a missing, unreadable or empty file means no token.
+    """
+    path = Path(os.environ.get("VAPULA_GITHUB_TOKEN_FILE")
+                or Path.home() / ".config/vapula/github-token")
+    try:
+        return path.read_text().strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
 def public_json(url, payload=None):
-    """Fetch a fixed public API without forwarding fleet credentials."""
+    """Fetch a fixed public API without forwarding fleet credentials.
+
+    The optional GitHub token goes to api.github.com only, and as an
+    unredirected header so a redirect cannot carry it to another host.
+    """
     data = json.dumps(payload).encode() if payload is not None else None
     request = urllib.request.Request(
         url, data=data, headers={"Accept": "application/json",
                                  "Content-Type": "application/json",
                                  "User-Agent": "Vapula-maintenance/1"})
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme == "https" and parts.hostname == urllib.parse.urlsplit(GITHUB).hostname:
+        token = github_token()
+        if token:
+            request.add_unredirected_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(request, timeout=20) as response:
         return json.load(response)
 
@@ -744,12 +767,15 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
         previous["deferred"] = result["deferred"]
     if upkeep_due:
         from . import maintenance_upkeep  # imports this module
+        # GitHub lookups are shared across repositories for the upkeep period.
+        source_cache_before = _read_source_cache(state_dir)
+        source_cache = json.loads(json.dumps(source_cache_before))
         upkeep = maintenance_upkeep.check(
             maintenance_upkeep.UpkeepContext(
                 repo=repo, commit=commit, policy=policy, inventory=result["inventory"] or {},
                 read_file=lambda name: fetch_file(repo, name, token, ref=commit),
                 fetch=fetch_public, now=now, clone_url=repo_info.get("clone_url") or "",
-                token=token,
+                token=token, period=period, source_cache=source_cache,
                 list_files=lambda directory: list_directory(gitea, repo, token, directory,
                                                             commit)),
             gitea, dry_run=dry_run,
@@ -766,6 +792,8 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
         # commit, so retrying them would only repeat them.
         if not upkeep["incomplete"]:
             previous["last_upkeep_period"] = period
+        if not dry_run and source_cache != source_cache_before:
+            _write_state(state_dir, _source_cache_path(state_dir), source_cache)
     if live and live.get("skipped"):
         result.setdefault("upkeep_gaps", []).append(live["skipped"])
     if not dry_run:
@@ -775,6 +803,18 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
 
 def _state_path(state_dir, repo):
     return Path(state_dir) / (hashlib.sha256(repo.encode()).hexdigest() + ".json")
+
+
+def _source_cache_path(state_dir):
+    return Path(state_dir) / "github-sources.json"
+
+
+def _read_source_cache(state_dir):
+    try:
+        cache = json.loads(_source_cache_path(state_dir).read_text())
+    except (OSError, ValueError):
+        return {}
+    return cache if isinstance(cache, dict) else {}
 
 
 def _write_state(state_dir, state_path, state):

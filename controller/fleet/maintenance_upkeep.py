@@ -95,6 +95,10 @@ class UpkeepContext:
     # list_files(directory) -> repository-relative file paths directly in it
     # ("" is the root) at the pinned commit, or None when it does not exist.
     list_files: Optional[Callable[[str], Optional[list]]] = None
+    # The upkeep period being checked, and the persisted per-source GitHub
+    # lookups shared across repositories (mutated in place; the caller saves it).
+    period: str = ""
+    source_cache: Optional[dict] = None
 
 
 # A producer returns the findings it can prove and raises when its source does
