@@ -13,6 +13,7 @@ workers judge applicability by hand.
 from __future__ import annotations
 
 import ast
+import fnmatch
 import json
 import posixpath
 import re
@@ -21,8 +22,11 @@ import tomllib
 from .maintenance_ecosystems import ECOSYSTEMS, Component, DependencyGrowth, Inventory
 
 LOCKFILES = ("uv.lock", "poetry.lock", "Pipfile.lock")
-# read_file cannot list a directory, so requirements files are looked up by
-# the names projects commonly use; `-r` includes are followed from these.
+# Requirements files are globbed from a directory listing when one is given.
+# Without a lister they are looked up by the names projects commonly use;
+# `-r` includes are followed either way.
+REQUIREMENTS_GLOBS = ("requirements*.txt", "*-requirements.txt", "*_requirements.txt")
+REQUIREMENTS_DIR = "requirements"
 REQUIREMENTS_FILES = (
     "requirements.txt", "requirements-dev.txt", "requirements_dev.txt",
     "requirements-test.txt", "requirements_test.txt", "requirements-tests.txt",
@@ -78,6 +82,38 @@ def _logical_lines(text):
             yield line
 
 
+_EGG = re.compile(r"[#&]egg=([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)")
+
+
+def _reference_name(line):
+    """The project name of an editable, URL or path requirement, or None."""
+    egg = _EGG.search(line)
+    if egg:
+        return canonical(egg.group(1))
+    named = re.match(r"^\s*(?:-e\s+|--editable[=\s]+)?"
+                     r"([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[[^\]]*\])?\s*@", line)
+    return canonical(named.group(1)) if named else None
+
+
+def requirements_files(list_files):
+    """Requirements files a lister shows at the root and in requirements/, or None.
+
+    None (no lister, or the root listing is missing) means the caller falls
+    back to the fixed REQUIREMENTS_FILES names.
+    """
+    if list_files is None:
+        return None
+    root = list_files("")
+    if root is None:
+        return None
+    found = [path for path in root if "/" not in path and
+             any(fnmatch.fnmatchcase(path, pattern) for pattern in REQUIREMENTS_GLOBS)]
+    nested = list_files(REQUIREMENTS_DIR) or []
+    found += [path for path in nested if path.startswith(REQUIREMENTS_DIR + "/")
+              and path.count("/") == 1 and path.endswith(".txt")]
+    return sorted(set(found))
+
+
 def _requirements(read_file, path, seen):
     """Requirement rows of one requirements file, following `-r` includes."""
     if path in seen:
@@ -90,9 +126,11 @@ def _requirements(read_file, path, seen):
     for line in _logical_lines(text):
         # Hash options belong to the requirement before them.
         line = re.sub(r"\s--hash[=\s]\S+", "", line).strip()
-        option = line.split(None, 1)[0].split("=", 1)[0]
+        token = line.split(None, 1)[0].split("=", 1)[0]
+        # Short options may carry their value directly: -rbase.txt, -egit+...
+        option = token[:2] if re.match(r"-[A-Za-z].", token) else token
         if option in ("-r", "--requirement"):
-            target = line[len(option):].lstrip(" =")
+            target = line[len(option):].strip().lstrip("=").strip()
             if target and not re.match(r"[a-z]+://", target):
                 included = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
                 if not included.startswith(("../", "/")):
@@ -100,12 +138,12 @@ def _requirements(read_file, path, seen):
             continue
         if option in _IGNORED_OPTIONS:
             continue
-        if line.startswith("-"):  # -e/--editable or another unpinnable form
-            rows.append({"name": line, "version": None, "requirement": line, "file": path})
-            continue
-        parsed = parse_requirement(line)
+        # -e/--editable, URLs and paths have no version; their name comes from
+        # #egg= or `name @ url`, and is None when they name no project.
+        parsed = None if line.startswith("-") else parse_requirement(line)
         if parsed is None or re.match(r"[a-z+]+://|\.{0,2}/", line):
-            rows.append({"name": line, "version": None, "requirement": line, "file": path})
+            rows.append({"name": _reference_name(line), "version": None,
+                         "requirement": line, "file": path})
             continue
         rows.append({"name": parsed[0], "version": parsed[1], "requirement": line,
                      "file": path})
@@ -128,7 +166,7 @@ def _poetry_version(value):
     return match.group(1) if match else None
 
 
-def _declarations(read_file, extra_requirements=()):
+def _declarations(read_file, extra_requirements=(), requirement_paths=None):
     """Every declared requirement: rows with name, version, test_only, requirement, file.
 
     `version` is the exact pin when the declaration has one. Requirements
@@ -179,7 +217,8 @@ def _declarations(read_file, extra_requirements=()):
             add(name, exact.group(1) if exact else None, test_only,
                 f"{name} = {json.dumps(value)}", "Pipfile")
     seen = set()
-    for path in (*REQUIREMENTS_FILES, *extra_requirements):
+    listed = REQUIREMENTS_FILES if requirement_paths is None else requirement_paths
+    for path in (*listed, *extra_requirements):
         for row in _requirements(read_file, path, seen):
             rows.append({**row, "test_only": _is_dev_file(row["file"])})
     return rows
@@ -235,9 +274,13 @@ def _parse_lockfile(path, text):
             "Pipfile.lock": _pipfile_lock}[path](data)
 
 
-def python_inventory(read_file):
-    """The raw Python inventory: resolved modules, unpinned requirements and gaps."""
-    declared = _declarations(read_file)
+def python_inventory(read_file, list_files=None):
+    """The raw Python inventory: resolved modules, unpinned requirements and gaps.
+
+    `list_files(directory)` lists repository files at the same commit; with it
+    every root requirements*.txt is read, without it a fixed list of names.
+    """
+    declared = _declarations(read_file, requirement_paths=requirements_files(list_files))
     # Declared name -> test_only; a product declaration wins over a dev one.
     declared_test_only = {}
     for row in declared:
@@ -328,14 +371,16 @@ class PythonEcosystem:
     manifest = "pyproject.toml"
     # Any of these makes a commit assessable.
     manifests = (*LOCKFILES, *DECLARATION_FILES, *REQUIREMENTS_FILES, "setup.py")
-    dependency_paths = (*LOCKFILES, *DECLARATION_FILES, "requirements*.txt",
+    # Root file names that also make a commit assessable when a listing is available.
+    manifest_patterns = REQUIREMENTS_GLOBS
+    dependency_paths = (*LOCKFILES, *DECLARATION_FILES, *REQUIREMENTS_GLOBS,
                         "test_*.py", "*/test_*.py", "*_test.py", "conftest.py",
                         "*/conftest.py", "tests/*", "*/tests/*")
     # No scanner: advisory issues say reachability is unknown.
     reachability_tool = None
 
-    def inventory(self, read_file):
-        raw = python_inventory(read_file)
+    def inventory(self, read_file, list_files=None):
+        raw = python_inventory(read_file, list_files)
         components = [Component(name=row["name"], version=row["version"],
                                 direct=not row["indirect"], test_only=row["test_only"])
                       for row in raw["modules"]]
@@ -353,8 +398,8 @@ class PythonEcosystem:
                     "pinned": [f"{row['name']}=={row['version']}"
                                for row in inventory.get("modules") or []
                                if isinstance(row, dict) and row.get("name")][:50]}
-        return [UpkeepFinding(MISSING_LOCKFILE, self.name,
-                              declared[0] if declared else "python dependencies",
+        # A constant component keeps one issue identity when declaring files change.
+        return [UpkeepFinding(MISSING_LOCKFILE, self.name, "python dependencies",
                               "unpinned", evidence, "Python dependency inventory")]
 
     def dependency_growth(self, read_before, read_after, changed):
@@ -371,8 +416,9 @@ class PythonEcosystem:
         """
         extra = tuple(name for name in changed if re.fullmatch(r"(?:.*/)?requirements[^/]*\.txt", name)
                       and name not in REQUIREMENTS_FILES)
-        before = {row["name"] for row in _declarations(read_before, extra)}
-        after = {row["name"] for row in _declarations(read_after, extra)}
+        # A reference that names no project is still growth, under its own text.
+        before = {row["name"] or row["requirement"] for row in _declarations(read_before, extra)}
+        after = {row["name"] or row["requirement"] for row in _declarations(read_after, extra)}
         new = sorted(after - before)
         if not new:
             return []

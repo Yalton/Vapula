@@ -177,12 +177,16 @@ def target_from_issue(body):
     return value
 
 
-def _resolved_check(read_file, target, fetch, adapter):
-    inventory = adapter.inventory(read_file).raw
-    # Unpinning a dependency must not hide its advisory as "absent".
-    if any(isinstance(row, dict) and row.get("name") == target["component"]
-           for row in inventory.get("unpinned") or []):
+def _resolved_check(read_file, target, fetch, adapter, list_files=None):
+    inventory = adapter.inventory(read_file, list_files).raw
+    # Unpinning a dependency must not hide its advisory as "absent", and a
+    # reference that names no project (a bare URL or path) could be it.
+    unpinned = [row for row in inventory.get("unpinned") or [] if isinstance(row, dict)]
+    if any(row.get("name") == target["component"] for row in unpinned):
         return False, f"{target['component']} is not pinned to one version"
+    if any(not row.get("name") for row in unpinned):
+        return False, (f"a requirement names no project, so it cannot be told whether "
+                       f"{target['component']} is still affected")
     matching = [row for row in inventory["modules"] if row["name"] == target["component"]
                 or row.get("original_name") == target["component"]]
     if any(row["name"] != target["component"] for row in matching):
@@ -206,7 +210,14 @@ def verify_dependency_candidate(workspace, target, fetch=public_json, *, ecosyst
         path = root / name
         return path.read_text() if path.is_file() else None
 
-    return _resolved_check(read_file, target, fetch, adapter)
+    def list_files(directory):
+        folder = root / directory
+        if not folder.is_dir() or folder.is_symlink():
+            return None
+        return sorted((Path(directory) / item.name).as_posix() for item in folder.iterdir()
+                      if item.is_file() and not item.is_symlink())
+
+    return _resolved_check(read_file, target, fetch, adapter, list_files)
 
 
 def verify_dependency_change(workspace, target, starting_sha, fetch=public_json, *,
@@ -237,11 +248,24 @@ def verify_dependency_change(workspace, target, starting_sha, fetch=public_json,
                                 capture_output=True, text=True)
         return None if result.returncode else result.stdout
 
+    def list_base(directory):
+        result = subprocess.run(["git", "-C", str(root), "ls-tree", "-z",
+                                 f"{starting_sha}:{directory}" if directory else starting_sha],
+                                capture_output=True, text=True)
+        if result.returncode:
+            return None
+        names = [entry.split("\t", 1) for entry in result.stdout.split("\0") if "\t" in entry]
+        return sorted((Path(directory) / name).as_posix() for meta, name in names
+                      if meta.split()[1:2] == ["blob"])
+
     manifests = getattr(adapter, "manifests", (adapter.manifest,))
-    if all(show(name) is None for name in manifests):
+    patterns = getattr(adapter, "manifest_patterns", ())
+    listed = (list_base("") or []) if patterns else []
+    if all(show(name) is None for name in manifests) and not any(
+            fnmatch.fnmatchcase(name, pattern) for name in listed for pattern in patterns):
         names = manifests[0] if len(manifests) == 1 else "dependency manifest"
         return False, f"cannot read starting {names} for dependency assessment"
-    base_safe, base_detail = _resolved_check(show, target, fetch, adapter)
+    base_safe, base_detail = _resolved_check(show, target, fetch, adapter, list_base)
     if base_safe:
         return False, (f"already safe: starting commit {starting_sha[:12]} resolved "
                        f"{target['component']} without {target['id']}. {base_detail}")
@@ -613,7 +637,8 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
         ecosystem = policy["ecosystem"]
         adapter = maintenance_ecosystems.get(ecosystem)
         inventory = adapter.inventory(
-            lambda name: fetch_file(repo, name, token, ref=commit)).raw
+            lambda name: fetch_file(repo, name, token, ref=commit),
+            lambda directory: list_directory(gitea, repo, token, directory, commit)).raw
         inventory["source_commit"] = commit
         result["inventory"] = inventory
         matches = findings(inventory, policy["upstream"], fetch_public, ecosystem=ecosystem)

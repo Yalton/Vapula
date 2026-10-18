@@ -246,7 +246,8 @@ class GoEcosystem:
     manifest = "go.mod"
     reachability_tool = "govulncheck"
 
-    def inventory(self, read_file):
+    def inventory(self, read_file, list_files=None):
+        # Go reads go.mod and go.sum by name; it never needs a listing.
         raw = go_inventory(read_file("go.mod"), read_file("go.sum"))
         components = [Component(name=row["name"], version=row["version"],
                                 direct=not row.get("indirect"), test_only=False)

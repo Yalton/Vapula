@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -102,6 +103,38 @@ class PythonInventoryTests(unittest.TestCase):
         self.assertIn("unpinned requirement configparser in requirements.txt", raw["gaps"])
         self.assertIn("no lockfile and not every requirement is pinned with ==", raw["gaps"])
 
+    def test_listing_globs_every_root_requirements_file(self):
+        listing = {"": ["requirements-gpu.txt", "README.md", "app.py", "sub/requirements.txt"],
+                   "requirements": None}
+        read = files({"requirements-gpu.txt": "torch==2.2.0\n"})
+        raw = PYTHON.inventory(read, lambda directory: listing[directory]).raw
+        self.assertTrue(raw["resolved"])
+        self.assertEqual(modules(raw), {"torch": ("2.2.0", False, False)})
+        self.assertEqual(raw["source"], "requirements-gpu.txt")
+        # Without a lister the fixed names cannot see it.
+        with self.assertRaisesRegex(ValueError, "no Python dependency manifest"):
+            PYTHON.inventory(read)
+        nested = {"": ["pyproject.toml"], "requirements": ["requirements/web.txt"]}
+        raw = PYTHON.inventory(files({"pyproject.toml": "", "requirements/web.txt": "rich\n"}),
+                               lambda directory: nested[directory]).raw
+        self.assertEqual(raw["unpinned"][0]["file"], "requirements/web.txt")
+
+    def test_include_forms_without_a_space_are_followed(self):
+        read = files({"requirements.txt": "-rbase.txt\n--requirement=extra.txt\n"
+                                          "-r more.txt\n--requirement other.txt\n",
+                      "base.txt": "a==1.0\n", "extra.txt": "b==2.0\n",
+                      "more.txt": "c==3.0\n", "other.txt": "d==4.0\n"})
+        raw = PYTHON.inventory(read).raw
+        self.assertEqual(sorted(modules(raw)), ["a", "b", "c", "d"])
+        self.assertTrue(raw["resolved"])
+
+    def test_references_take_their_project_name(self):
+        raw = PYTHON.inventory(files({"requirements.txt": "\n".join([
+            "-e git+https://example.test/g.git#egg=Gradio", "-egit+https://x.test/r.git#egg=rich",
+            "httpx @ https://example.test/httpx.whl", "https://example.test/anon.whl", ""])})).raw
+        self.assertEqual([row["name"] for row in raw["unpinned"]],
+                         ["gradio", "rich", "httpx", None])
+
     def test_requirement_forms(self):
         parse = maintenance_python.parse_requirement
         self.assertEqual(parse("Foo_Bar[extra] == 1.2.3 ; python_version<'3.12'"),
@@ -139,7 +172,9 @@ class PythonInventoryTests(unittest.TestCase):
         raw = PYTHON.inventory(files({"setup.py": "from setuptools import setup\n"})).raw
         self.assertFalse(raw["resolved"])
         self.assertIn("setup.py dependencies are not read", raw["gaps"][0])
-        self.assertEqual(PYTHON.lockfile_gap(raw)[0].component, "setup.py")
+        finding = PYTHON.lockfile_gap(raw)[0]
+        self.assertEqual(finding.component, "python dependencies")
+        self.assertEqual(finding.evidence["declared_in"], ["setup.py"])
 
     def test_invalid_lockfile_raises(self):
         with self.assertRaisesRegex(ValueError, "invalid uv.lock"):
@@ -194,6 +229,37 @@ class PythonAdvisoryTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn("not pinned", detail)
 
+    def test_editable_replacement_does_not_hide_the_advisory(self):
+        # The conflict-repair path checks the candidate without the growth check.
+        target = {"id": "GHSA-aaaa-bbbb-cccc", "component": "gradio"}
+        no_osv = lambda *a: self.fail("no OSV query")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "requirements.txt")
+            path.write_text("-e git+https://example.test/gradio.git#egg=gradio\n")
+            passed, detail = maintenance.verify_dependency_candidate(
+                directory, target, no_osv, ecosystem="python")
+            self.assertFalse(passed)
+            self.assertIn("gradio is not pinned", detail)
+            path.write_text("https://example.test/some.whl\nrequests==2.31.0\n")
+            passed, detail = maintenance.verify_dependency_candidate(
+                directory, target, no_osv, ecosystem="python")
+            self.assertFalse(passed)
+            self.assertIn("names no project", detail)
+
+    def test_candidate_requirements_file_found_by_listing(self):
+        target = {"id": "GHSA-aaaa-bbbb-cccc", "component": "torch"}
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "requirements-gpu.txt").write_text("torch==2.3.0\n")
+            asked = []
+
+            def fetch(url, payload=None):
+                asked.append(payload["queries"][0]["version"])
+                return {"results": [{"vulns": []}]}
+            passed, detail = maintenance.verify_dependency_candidate(
+                directory, target, fetch, ecosystem="python")
+        self.assertTrue(passed, detail)
+        self.assertEqual(asked, ["2.3.0"])
+
     def test_candidate_without_any_manifest_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(ValueError, "no Python dependency manifest"):
@@ -210,7 +276,8 @@ class PythonLockfileGapTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         finding = rows[0]
         self.assertEqual((finding.kind, finding.ecosystem, finding.component, finding.version),
-                         ("missing_lockfile", "python", "requirements.txt", "unpinned"))
+                         ("missing_lockfile", "python", "python dependencies", "unpinned"))
+        self.assertEqual(finding.evidence["declared_in"], ["requirements.txt"])
         self.assertEqual(finding.evidence["unpinned"], ["requests", "configparser"])
         self.assertEqual(finding.evidence["pinned"], ["gradio==3.50.0"])
         self.assertEqual(maintenance_upkeep.title(finding), "Add a lockfile")
@@ -221,10 +288,19 @@ class PythonLockfileGapTests(unittest.TestCase):
         self.assertEqual(issue["labels"], [1])  # agent
         self.assertIn("no resolved versions", issue["body"])
         self.assertEqual(maintenance.target_from_issue(issue["body"]),
-                         {"id": "unpinned", "component": "requirements.txt",
+                         {"id": "unpinned", "component": "python dependencies",
                           "kind": "missing_lockfile"})
         # The next period finds the same gap: no second issue.
         self.assertEqual(maintenance_upkeep.publish_upkeep("mine/pilot", rows, "t", api), 0)
+        # Adding an unpinned pyproject.toml changes the declaring files, not the identity.
+        read = reader("partial")
+        later = PYTHON.inventory(lambda path: (
+            '[project]\nname = "x"\ndependencies = ["gradio"]\n' if path == "pyproject.toml"
+            else read(path))).raw
+        self.assertEqual(later["declared_in"], ["pyproject.toml", "requirements.txt"])
+        self.assertEqual(maintenance_upkeep.publish_upkeep(
+            "mine/pilot", PYTHON.lockfile_gap(later), "t", api), 0)
+        self.assertEqual(len(api.issues), 1)
 
     def test_registered_producer_skips_resolved_and_other_ecosystems(self):
         self.assertIn(maintenance_upkeep.missing_lockfile, maintenance_upkeep.PRODUCERS)
@@ -236,7 +312,17 @@ class PythonLockfileGapTests(unittest.TestCase):
             self.assertEqual(maintenance_upkeep.missing_lockfile(context), [])
 
     def test_pilot_scan_files_advisory_and_lockfile_issues(self):
-        api = GiteaFixture()
+        class Gitea(GiteaFixture):
+            def __call__(self, path, token, method="GET", payload=None):
+                if path == f"/repos/mine/watchtower/contents?ref={'a' * 40}":
+                    return [{"type": "file", "path": ".fleet.json"},
+                            {"type": "file", "path": "requirements.txt"},
+                            {"type": "file", "path": "app.py"}]
+                if path.startswith("/repos/mine/watchtower/contents/requirements?"):
+                    raise RuntimeError("missing") from urllib.error.HTTPError(
+                        path, 404, "Not Found", {}, None)
+                return super().__call__(path, token, method, payload)
+        api = Gitea()
         policy = json.dumps({"maintenance": {"enabled": True, "ecosystems": ["python"]}})
         partial = reader("partial")
 
@@ -299,7 +385,8 @@ class PythonDependencyGrowthTests(unittest.TestCase):
         allowed = lambda path: any(fnmatch.fnmatchcase(path, pattern)
                                    for pattern in PYTHON.dependency_paths)
         for path in ("uv.lock", "poetry.lock", "Pipfile", "Pipfile.lock", "pyproject.toml",
-                     "requirements.txt", "requirements-dev.txt", "tests/test_x.py",
+                     "requirements.txt", "requirements-dev.txt", "dev-requirements.txt",
+                     "requirements/web.txt", "tests/test_x.py",
                      "test_app.py", "pkg/test_mod.py", "conftest.py"):
             self.assertTrue(allowed(path), path)
         for path in ("app.py", "pkg/module.py", "Dockerfile", "setup.py"):
@@ -336,6 +423,25 @@ class PythonVerifyChangeTests(unittest.TestCase):
                 root, target, base, fetch, ecosystem="python")
             self.assertFalse(passed)
             self.assertIn("unrelated files: app.py", detail)
+
+    def test_starting_commit_with_only_a_globbed_requirements_file_is_assessable(self):
+        target = {"id": "GHSA-aaaa-bbbb-cccc", "component": "torch"}
+
+        def fetch(url, payload=None):
+            version = payload["queries"][0]["version"]
+            return {"results": [{"vulns": [{"id": target["id"]}] if version == "2.2.0" else []}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.git(root, "init", "-q")
+            (root / "requirements-gpu.txt").write_text("torch==2.2.0\n")
+            self.git(root, "add", "-A")
+            self.git(root, "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+                     "commit", "-qm", "base")
+            base = self.git(root, "rev-parse", "HEAD")
+            (root / "requirements-gpu.txt").write_text("torch==2.3.0\n")
+            passed, detail = maintenance.verify_dependency_change(
+                root, target, base, fetch, ecosystem="python")
+        self.assertTrue(passed, detail)
 
     def test_starting_commit_without_a_manifest_is_unassessable(self):
         with tempfile.TemporaryDirectory() as directory:

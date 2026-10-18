@@ -55,13 +55,19 @@ class Ecosystem(Protocol):
     # The manifest whose absence makes a starting commit unassessable. It is
     # also part of each finding's issue identity, so it must stay stable.
     # An adapter that accepts several manifests lists them in an optional
-    # `manifests` tuple; any one of them present makes a commit assessable.
+    # `manifests` tuple, and root-file globs in an optional `manifest_patterns`;
+    # any one of them present makes a commit assessable.
     manifest: str
     # The reachability scanner named in advisory issues (Go: govulncheck), or
     # None when the language has none and reachability is always unknown.
     reachability_tool: Optional[str]
 
-    def inventory(self, read_file: ReadFile) -> Inventory: ...
+    def inventory(self, read_file: ReadFile,
+                  list_files: Optional[Callable[[str], Optional[list]]] = None) -> Inventory:
+        """Inventory at one commit. `list_files(directory)` lists repository-relative
+        files directly in a directory ("" is the root), or None when it is absent;
+        adapters must work without it."""
+        ...
 
     def dependency_growth(self, read_before: ReadFile, read_after: ReadFile,
                           changed: list[str]) -> list[DependencyGrowth]:
