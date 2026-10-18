@@ -443,6 +443,27 @@ class InfrastructureError(RuntimeError):
     """Docker, PyPI or endoflife.date failed, not the candidate: retry it later."""
 
 
+def pull_missing(image, docker=None):
+    """Pull *image* unless the host has it, with PULL_TIMEOUT_SECONDS of its own.
+
+    A cold pull can outlast the timeout of the run that needs the image, so it
+    is paid here, before that run, and kept afterwards so a retry need not pay
+    it again. A failed or slow pull raises InfrastructureError.
+    """
+    docker = docker or DOCKER
+    present = subprocess.run([docker, "image", "inspect", image], text=True,
+                             capture_output=True, check=False, timeout=20).returncode == 0
+    if present:
+        return
+    try:
+        subprocess.run([docker, "pull", "--quiet", image], text=True, capture_output=True,
+                       check=True, timeout=PULL_TIMEOUT_SECONDS)
+    except subprocess.CalledProcessError as exc:
+        raise InfrastructureError(f"could not pull {image}: {(exc.stderr or '')[-500:]}") from None
+    except subprocess.TimeoutExpired:
+        raise InfrastructureError(f"pulling {image} took over {PULL_TIMEOUT_SECONDS}s") from None
+
+
 def _snapshot_reader(snapshot: Path):
     """read_file and list_files over a snapshot that refuse to leave it through a link."""
     root = snapshot.resolve()
@@ -662,20 +683,10 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
                 image = python_image(snapshot)
             except ValueError as exc:  # the candidate's manifest; endoflife.date errors propagate
                 return False, f"no Python image for this candidate: {exc}"
-            present = subprocess.run([DOCKER, "image", "inspect", image], text=True,
-                                     capture_output=True, check=False, timeout=20).returncode == 0
-            if not present:
-                # Kept afterwards: a cold pull can take PULL_TIMEOUT_SECONDS,
-                # outside the verify timeout the scan's deadline allows, so a
-                # retry must not pay it again. Only the lowest supported
-                # minor of each project is pulled: a few slim images at most.
-                try:
-                    subprocess.run([DOCKER, "pull", "--quiet", image], text=True, capture_output=True,
-                                   check=True, timeout=PULL_TIMEOUT_SECONDS)
-                except subprocess.CalledProcessError as exc:
-                    raise InfrastructureError(f"could not pull {image}: {(exc.stderr or '')[-500:]}") from None
-                except subprocess.TimeoutExpired:
-                    raise InfrastructureError(f"pulling {image} took over {PULL_TIMEOUT_SECONDS}s") from None
+            # Outside the verify timeout the scan's deadline allows. Only the
+            # lowest supported minor of each project is pulled: a few slim
+            # images at most.
+            pull_missing(image)
             wheelhouse = Path(directory) / "wheelhouse"
             requirements = Path(directory) / "requirements.txt"
             failure, complete, any_lines = _python_prefetch(snapshot, wheelhouse, requirements,

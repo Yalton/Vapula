@@ -106,16 +106,70 @@ class PolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(maintenance.shutil, "which", return_value=None), \
                 patch.object(maintenance.subprocess, "run") as run:
-            run.side_effect = [subprocess.TimeoutExpired("docker run", 1),
+            run.side_effect = [subprocess.CompletedProcess(["docker", "image"], 0, "", ""),
+                               subprocess.TimeoutExpired("docker run", 1),
                                subprocess.CompletedProcess(["docker", "rm"], 0, "", "")]
             with self.assertRaises(subprocess.TimeoutExpired):
                 maintenance._run_go(["list", "-m", "-json", "all"], directory,
                                     {"PATH": "/bin"}, 1)
-            launch = run.call_args_list[0].args[0]
-            cleanup = run.call_args_list[1].args[0]
+            launch = run.call_args_list[1].args[0]
+            cleanup = run.call_args_list[2].args[0]
             self.assertIn("--name", launch)
             self.assertEqual(cleanup[:3], ["docker", "rm", "-f"])
             self.assertEqual(cleanup[3], launch[launch.index("--name") + 1])
+
+    def go_docker(self, present=False, pull_rc=0):
+        """A fake docker for the Go container: its calls, and *run* to patch in."""
+        calls, pulled = [], [present]
+
+        def run(args, **kwargs):
+            calls.append((list(args), kwargs.get("timeout")))
+            if args[1:3] == ["image", "inspect"]:
+                return subprocess.CompletedProcess(args, 0 if pulled[0] else 1, "", "")
+            if args[1] == "pull":
+                if pull_rc:
+                    raise subprocess.CalledProcessError(pull_rc, args, "", "toomanyrequests")
+                pulled[0] = True
+            if args[1] == "run" and "mod" in args:
+                return subprocess.CompletedProcess(args, 0, '{"Go": "1.20"}', "")
+            return subprocess.CompletedProcess(args, 0, '{"Path": "example.test/pilot"}', "")
+        return calls, run
+
+    def test_go_inventory_pulls_a_missing_image_before_the_timed_run(self):
+        calls, run = self.go_docker()
+        with patch.object(maintenance.shutil, "which", return_value=None), \
+                patch.object(maintenance.subprocess, "run", side_effect=run):
+            result = maintenance.go_inventory("module example.test/pilot\n\ngo 1.20\n")
+        self.assertEqual(result["go"], "1.20")
+        verbs = [args[1] for args, _ in calls]
+        self.assertEqual(verbs[:3], ["image", "pull", "run"])
+        self.assertEqual(calls[1], (["docker", "pull", "--quiet", maintenance.GO_IMAGE],
+                                    isolation.PULL_TIMEOUT_SECONDS))
+        self.assertEqual(calls[2][1], 30)  # the pull is outside the run's timeout
+        self.assertEqual(verbs.count("pull"), 1)  # once per image: kept afterwards
+
+    def test_go_inventory_with_the_image_present_does_not_pull(self):
+        calls, run = self.go_docker(present=True)
+        with patch.object(maintenance.shutil, "which", return_value=None), \
+                patch.object(maintenance.subprocess, "run", side_effect=run):
+            maintenance.go_inventory("module example.test/pilot\n\ngo 1.20\n")
+        self.assertNotIn("pull", [args[1] for args, _ in calls])
+
+    def test_a_failed_go_image_pull_is_a_gap_not_a_crash(self):
+        calls, run = self.go_docker(pull_rc=1)
+        api = GiteaFixture()
+        context = maintenance_upkeep.UpkeepContext(
+            "mine/watchtower", "a" * 40, {"ecosystem": "go"}, {}, lambda name: "module x\n")
+        with patch.object(maintenance.shutil, "which", return_value=None), \
+                patch.object(maintenance.subprocess, "run", side_effect=run):
+            with self.assertRaisesRegex(isolation.InfrastructureError, "could not pull golang:"):
+                maintenance.go_inventory("module example.test/pilot\n")
+            result = maintenance_upkeep.check(context, api,
+                                              producers=[maintenance_upkeep.registry_retirement])
+        self.assertNotIn("run", [args[1] for args, _ in calls])
+        self.assertTrue(result["incomplete"])
+        self.assertIn("registry_retirement did not answer: could not pull golang:", result["gaps"][0])
+        self.assertIn("toomanyrequests", result["gaps"][0])
 
     def test_outcome_is_constrained_and_symlinks_are_refused(self):
         with tempfile.TemporaryDirectory() as directory:
