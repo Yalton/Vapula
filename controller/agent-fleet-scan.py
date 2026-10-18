@@ -5069,7 +5069,9 @@ OWNER_DECISION_STEP = (
 
 
 REACHABILITY_RULES = (
-    "The issue states govulncheck's reachability level for this dependency. "
+    "The issue states the vulnerability scanner's reachability level for this "
+    "dependency. If it says the finding was not reported and reachability is "
+    "unknown, do not treat it as module level: analyse applicability by hand. "
     "Module level only means govulncheck found no import of the vulnerable code: "
     "write the not_applicable outcome and give that as the reason. Package level "
     "means the package is imported but no vulnerable function is called; check "
@@ -5078,10 +5080,10 @@ REACHABILITY_RULES = (
     "hit proves little: write out whether this program can reach the vulnerable "
     "code path (for example a server-side bug that a client library never "
     "executes) and record that argument as not_applicable or as affected. Do not "
-    "default to unresolved for lack of a symbol list. A package the Go toolchain "
-    "vendors itself (such as golang.org/x/net/idna inside the standard library) "
-    "is tied to the Go toolchain version, not to go.mod; say so, and judge it by "
-    "the toolchain version, not by the module requirement.\n")
+    "default to unresolved for lack of a symbol list. A package that the "
+    "language toolchain vendors itself (for Go, such as golang.org/x/net/idna "
+    "inside the standard library) is tied to the toolchain version, not to go.mod "
+    "or the manifest; say so, and judge it by the toolchain version.\n")
 
 
 def maintenance_step(body):

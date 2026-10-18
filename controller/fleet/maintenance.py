@@ -123,8 +123,9 @@ def _rank_findings(found, reachability):
     # Present called vulnerable symbols first when the per-scan issue cap is
     # reached. A module-only version match remains a lead, not proof of use.
     for row in found:
-        row["reachability"] = reachability.get((row["id"], row["component"]), 0)
-    return sorted(found, key=lambda row: (row["reachability"], row["modified"],
+        # None means the scanner never reported this finding; that is not level 0.
+        row["reachability"] = reachability.get((row["id"], row["component"]))
+    return sorted(found, key=lambda row: (row["reachability"] or 0, row["modified"],
                                           row["id"], row["component"]),
                   reverse=True)
 
@@ -394,13 +395,17 @@ def _reachability_text(row, ecosystem="go"):
     """Issue lines saying how far the vulnerable code reaches into this source."""
     if row.get("kind") != "dependency":
         return ""
-    reach = row.get("reachability") or 0
+    reach = row.get("reachability")
+    if reach is None:
+        prefix = "Go source" if ecosystem == "go" else "Source"
+        return (f"{prefix} reachability: govulncheck did not report this finding; "
+                "reachability unknown.\n")
     level = int(reach)
     what = {2: "symbol level: a vulnerable function is called",
             1: "package level: the vulnerable package is imported, no call to a "
                "vulnerable function was found",
             0: "module level only: the module is in the build but govulncheck found no "
-               "import of its vulnerable packages"}[level]
+               "import of its vulnerable packages"}.get(level, "level unknown")
     prefix = "Go source" if ecosystem == "go" else "Source"
     lines = [f"{prefix} reachability: {what}."]
     if getattr(reach, "trace", ""):

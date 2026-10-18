@@ -220,7 +220,7 @@ class MaintenanceControllerTests(unittest.TestCase):
         step = scanner.maintenance_step("<!-- maintenance:abc -->")
         for text in ("Module level only", "not_applicable", "lists no symbols",
                      "write out whether this program can reach",
-                     "Do not default to unresolved", "golang.org/x/net/idna",
+                     "Do not default to unresolved", "reachability is unknown", "analyse applicability by hand", "golang.org/x/net/idna",
                      "not to go.mod"):
             self.assertIn(text, step)
         target = scanner.maintenance._target({"id": "GHSA-1", "component": "application",

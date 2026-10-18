@@ -445,7 +445,7 @@ class IntakeTests(unittest.TestCase):
             return []
         rows = maintenance.findings(self.INVENTORY, None, public, reachability)
         self.assertEqual([row["id"] for row in rows], ["GO-OLD", "GO-NEW"])
-        self.assertEqual([row["reachability"] for row in rows], [2, 0])
+        self.assertEqual([row["reachability"] for row in rows], [2, None])
 
     @staticmethod
     def govulncheck_stream(*findings, osv_symbols=("Called",)):
@@ -500,6 +500,21 @@ class IntakeTests(unittest.TestCase):
         self.assertNotIn("lists no vulnerable symbols", symbol)
         unlisted, _ = self.issue_body(self.govulncheck_stream(self.SYMBOL, osv_symbols=()))
         self.assertIn("lists no vulnerable symbols", unlisted)
+
+    def test_unreported_finding_is_unknown_not_module_level(self):
+        stream = self.govulncheck_stream(self.MODULE)
+        row = {"id": "GO-OTHER", "component": "example.test/lib", "version": "v1.2.3",
+               "source": "x", "kind": "dependency", "modified": "2099-01-01T00:00:00Z",
+               "source_commit": "a" * 40}
+        maintenance._rank_findings([row], maintenance._reachability_from_json(stream))
+        self.assertIsNone(row["reachability"])
+        text = maintenance._reachability_text(row)
+        self.assertIn("did not report this finding; reachability unknown", text)
+        self.assertNotIn("module level", text)
+        module = {**row, "reachability": 0}
+        self.assertEqual(maintenance._context(row), maintenance._context(module))
+        self.assertEqual(maintenance._rank_findings([dict(row), dict(module, id="A")], {})[0]["id"],
+                         "GO-OTHER")
 
     def test_reachability_text_is_ecosystem_aware_and_skips_application_rows(self):
         body, row = self.issue_body(self.govulncheck_stream(self.SYMBOL), ecosystem="go")
