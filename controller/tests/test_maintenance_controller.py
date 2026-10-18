@@ -1906,5 +1906,259 @@ class ScenarioEnrollmentTests(unittest.TestCase):
             self.assertEqual(scanner.integration_settings("mine/watchtower", "token"),
                              {"integration_branch": "integration"})
 
+
+class OwnerChoiceControllerTests(unittest.TestCase):
+    """The scanner acting on the owner's swap, fork or remove label."""
+
+    REPO = "mine/watchtower"
+    SOURCE = "https://github.com/containrrr/shoutrrr"
+
+    def setUp(self):
+        from fleet import maintenance_choice, maintenance_upkeep
+        self.choice = maintenance_choice
+        self.upkeep = maintenance_upkeep
+        policy = patch.object(scanner, "maintenance_policy", return_value=None)
+        policy.start()
+        self.addCleanup(policy.stop)
+
+    def issue(self, *choices, number=7, agent=False, comments=0):
+        finding = self.upkeep.UpkeepFinding(
+            "owner_decision", "go", "github.com/containrrr/shoutrrr", "v0.8.0",
+            {"archived": True, "source": self.SOURCE}, "GitHub repository API")
+        names = ["maintenance-decision", *(f"maintenance-choice:{c}" for c in choices),
+                 *(["agent"] if agent else [])]
+        return {"number": number, "title": self.upkeep.title(finding),
+                "body": self.upkeep.body(self.REPO, finding), "comments": comments,
+                "labels": [{"name": name} for name in names]}
+
+    def forge(self, issues, events=(), comments=()):
+        calls = []
+        def gitea(path, token, method="GET", payload=None):
+            calls.append((path, method, payload))
+            if "/issues?state=open" in path:
+                return issues if "page=1" in path else []
+            if path.endswith("/timeline?limit=50&page=1"):
+                return list(events)
+            if "/comments" in path and method == "GET":
+                return list(comments)
+            if path == f"/repos/{self.REPO}/labels?limit=100":
+                return [{"id": 11, "name": "agent"}, {"id": 12, "name": "maintenance-decision"}]
+            return {}
+        return gitea, calls
+
+    @staticmethod
+    def added(name, login, event_id=5):
+        return {"id": event_id, "type": "label", "body": "1", "label": {"name": name},
+                "user": {"login": login}}
+
+    def writes(self, calls):
+        return [(path, method, payload) for path, method, payload in calls if method != "GET"]
+
+    def test_the_owners_choice_adds_the_agent_label(self):
+        issue = self.issue("fork")
+        gitea, calls = self.forge([issue], [self.added("maintenance-choice:fork", "mine")])
+        with patch.object(scanner, "gitea", side_effect=gitea), \
+                patch.object(scanner.maintenance, "_agent_label", return_value=11), \
+                patch.object(scanner.beads, "index_by_external_ref") as index, patch("builtins.print"):
+            scanner.act_on_owner_choices([self.REPO], "t", "bot")
+        self.assertEqual(self.writes(calls),
+                         [(f"/repos/{self.REPO}/issues/7/labels", "POST", {"labels": [11]})])
+        index.assert_not_called()  # an answered issue needs no assessment retry
+
+    def test_a_choice_label_added_by_someone_else_is_ignored(self):
+        issue = self.issue("remove")
+        for login in ("mallory", "bot"):
+            gitea, calls = self.forge([issue], [self.added("maintenance-choice:remove", login)])
+            with patch.object(scanner, "gitea", side_effect=gitea), patch("builtins.print"):
+                self.assertEqual(scanner.act_on_owner_choice(self.REPO, issue, "bot", "t"),
+                                 "not-owner")
+            self.assertEqual(self.writes(calls), [])
+
+    def test_more_than_one_choice_gets_one_comment_and_nothing_else(self):
+        issue = self.issue("swap", "remove")
+        gitea, calls = self.forge([issue], [self.added("maintenance-choice:swap", "mine")])
+        with patch.object(scanner, "gitea", side_effect=gitea), patch("builtins.print"):
+            scanner.act_on_owner_choices([self.REPO], "t", "bot")
+        writes = self.writes(calls)
+        self.assertEqual([(path, method) for path, method, _ in writes],
+                         [(f"/repos/{self.REPO}/issues/7/comments", "POST")])
+        posted = writes[0][2]["body"]
+        self.assertIn("more than one choice label", posted)
+        gitea, calls = self.forge([issue], comments=[{"body": posted, "user": {"login": "bot"}}])
+        with patch.object(scanner, "gitea", side_effect=gitea), patch("builtins.print"):
+            scanner.act_on_owner_choices([self.REPO], "t", "bot")
+        self.assertEqual(self.writes(calls), [])
+
+    def test_a_repository_without_the_decision_label_is_not_listed(self):
+        calls = []
+        def gitea(path, token, method="GET", payload=None):
+            calls.append(path)
+            return [{"id": 11, "name": "agent"}] if path.endswith("/labels?limit=100") else [{}]
+        with patch.object(scanner, "gitea", side_effect=gitea):
+            self.assertEqual(scanner.decision_issues(self.REPO, "t"), [])
+        self.assertEqual(calls, [f"/repos/{self.REPO}/labels?limit=100"])
+
+    def test_an_issue_already_handed_to_the_fleet_is_left_alone(self):
+        gitea, calls = self.forge([self.issue("swap", agent=True)])
+        with patch.object(scanner, "gitea", side_effect=gitea):
+            scanner.act_on_owner_choices([self.REPO], "t", "bot")
+        self.assertEqual(self.writes(calls), [])
+        self.assertFalse(any("/timeline" in path for path, _, _ in calls))
+
+    def test_intake_records_the_choice_in_bead_metadata(self):
+        issue = {**self.issue("fork", agent=True), "trusted_label_event": 9}
+        picked = scanner.owner_choice_pickup(issue)
+        self.assertEqual(picked["maintenance_choice"], "fork")
+        self.assertNotIn("maintenance_choice", scanner.owner_choice_pickup(
+            self.issue("fork", "swap", agent=True)))
+        self.assertNotIn("maintenance_choice", scanner.owner_choice_pickup(
+            {"labels": [{"name": "agent"}, {"name": "maintenance-choice:fork"}]}))
+        with patch.object(scanner.beads, "create", return_value="b9") as create:
+            scanner.sync.sync_repo(self.REPO, [picked], {})
+        self.assertEqual(create.call_args.kwargs["metadata"]["maintenance_choice"], "fork")
+
+    def test_each_choice_has_its_own_worker_steps(self):
+        body = self.issue()["body"]
+        self.assertEqual(scanner.maintenance_step(body), scanner.OWNER_DECISION_STEP)
+        self.assertEqual(scanner.maintenance_step(
+            body, {"maintenance_choice": "swap", "upkeep_assessment": "yes"}),
+            scanner.OWNER_DECISION_STEP)
+        for choice in ("swap", "fork", "remove"):
+            step = scanner.maintenance_step(body, {
+                "maintenance_choice": choice, "maintenance_fork": "mine/shoutrrr",
+                "maintenance_fork_clone": "https://repo.example.test/mine/shoutrrr.git",
+                "maintenance_fork_module": "repo.example.test/mine/shoutrrr"})
+            self.assertIn(scanner.UPKEEP_STEPS[f"owner_decision:{choice}"], step)
+            self.assertNotIn("recommendation", step.split("\n", 1)[0])
+            self.assertIn("unresolved", step)
+        self.assertIn("What users lose", scanner.UPKEEP_STEPS["owner_decision:remove"])
+        self.assertIn("one new direct dependency", scanner.UPKEEP_STEPS["owner_decision:swap"])
+        fork = scanner.maintenance_step(body, {"maintenance_choice": "fork",
+                                               "maintenance_fork": "mine/shoutrrr",
+                                               "maintenance_fork_module": "repo.example.test/mine/shoutrrr"})
+        self.assertIn("repo.example.test/mine/shoutrrr", fork)
+        self.assertIn("replace directive", fork)
+
+    def fork_bead(self, **metadata):
+        issue = self.issue("fork", agent=True)
+        return {"id": "b1", "description": issue["body"], "title": issue["title"], "labels": [],
+                "metadata": {"repo": self.REPO, "issue": 7, "maintenance_choice": "fork",
+                             **metadata}}
+
+    def test_a_missing_fork_token_marks_the_bead_stuck_with_the_runbook(self):
+        bead = self.fork_bead()
+        posted = []
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(self.choice, "FORK_TOKEN_FILE", Path(directory) / "fork-token"), \
+                patch.object(scanner.beads, "ready", return_value=[bead]), \
+                patch.object(scanner.beads, "set_labels") as labels, \
+                patch.object(scanner.beads, "set_metadata") as save, \
+                patch.object(scanner, "gitea", side_effect=lambda path, token, method="GET",
+                             payload=None: posted.append((path, method, payload))), \
+                patch("builtins.print"):
+            scanner.prepare_choice_forks("t", [])
+        self.assertIn(scanner.STUCK_LABEL, labels.call_args.args[1])
+        reason = save.call_args.kwargs["stuck_reason"]
+        self.assertIn("~/.config/vapula/fork-token", reason)
+        self.assertIn("docs/runbook.md", reason)
+        self.assertEqual([(path, method) for path, method, _ in posted],
+                         [(f"/repos/{self.REPO}/issues/7/comments", "POST")])
+        self.assertIn("docs/runbook.md", posted[0][2]["body"])
+
+    def test_the_fork_is_created_with_the_owner_token_and_recorded(self):
+        bead = self.fork_bead()
+        seen = []
+        def ensure(owner, source, ecosystem, gitea, token):
+            seen.append((owner, source, ecosystem, token))
+            return {"repo": "mine/shoutrrr", "clone_url": "https://x/mine/shoutrrr.git", "pull": 3}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fork-token"
+            path.write_text("owner-token\n")
+            with patch.object(self.choice, "FORK_TOKEN_FILE", path), \
+                    patch.object(self.choice, "ensure_fork", side_effect=ensure), \
+                    patch.object(scanner.beads, "ready", return_value=[bead, self.fork_bead(
+                        maintenance_fork="mine/done")]), \
+                    patch.object(scanner.beads, "set_metadata") as save, patch("builtins.print"):
+                scanner.prepare_choice_forks("t", [])
+        self.assertEqual(seen, [("mine", self.SOURCE, "go", "owner-token")])
+        host = scanner.GITEA.split("//", 1)[-1]
+        save.assert_called_once_with("b1", maintenance_fork="mine/shoutrrr",
+                                     maintenance_fork_clone="https://x/mine/shoutrrr.git",
+                                     maintenance_fork_module=f"{host}/mine/shoutrrr",
+                                     maintenance_fork_pull="3")
+
+    def test_a_failed_fork_never_logs_the_owner_token(self):
+        def ensure(*args):
+            raise RuntimeError("POST /repos/migrate with owner-token refused")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fork-token"
+            path.write_text("owner-token\n")
+            with patch.object(self.choice, "FORK_TOKEN_FILE", path), \
+                    patch.object(self.choice, "ensure_fork", side_effect=ensure):
+                with self.assertRaises(RuntimeError) as raised:
+                    scanner.create_choice_fork(self.REPO, self.fork_bead()["description"], "t")
+        self.assertNotIn("owner-token", str(raised.exception))
+
+    def test_a_choice_candidate_is_checked_not_left_unproven(self):
+        metadata = {"maintenance_target_kind": "owner_decision", "maintenance_choice": "remove",
+                    "starting_sha": "a" * 40, "maintenance_target_component": "github.com/x/y",
+                    "maintenance_ecosystem": "go"}
+        self.assertTrue(scanner.owner_choice_bead(metadata))
+        self.assertFalse(scanner.owner_choice_bead({**metadata, "upkeep_assessment": "yes"}))
+        self.assertFalse(scanner.owner_choice_bead({**metadata, "maintenance_choice": ""}))
+        with patch.object(self.choice, "verify_choice_change", return_value=(True, "ok")) as check:
+            self.assertEqual(scanner.verify_choice_candidate("/w", metadata, scope_base="origin/i"),
+                             (True, "ok"))
+        check.assert_called_once_with("/w", "a" * 40, "github.com/x/y", "remove", ecosystem="go",
+                                      fork=None, scope_base="origin/i")
+
+    # vap-cxyn.23: an assessment bead whose creation failed is created on a later scan.
+
+    def test_a_missing_assessment_bead_is_created_once_on_a_later_scan(self):
+        issue = self.issue()
+        index = {}
+        attempts = []
+        def create(title, **kwargs):
+            attempts.append(kwargs["external_ref"])
+            if len(attempts) == 1:
+                raise RuntimeError("bd unavailable")
+            index[kwargs["external_ref"]] = {"id": "a1", "status": "open"}
+            return "a1"
+        gitea, calls = self.forge([issue])
+        def gitea_issue(path, token, method="GET", payload=None):
+            if path == f"/repos/{self.REPO}/issues/7":
+                return issue
+            return gitea(path, token, method, payload)
+        result = {"status": "scanned", "inventory": {"modules": []}, "created": 1,
+                  "deferred": 0, "new_issues": [{"number": 7, "kind": "owner_decision"}]}
+        with patch.object(scanner, "gitea", side_effect=gitea_issue), \
+                patch.object(scanner, "project_settings", return_value={"tier": "local"}), \
+                patch.object(scanner.beads, "index_by_external_ref", side_effect=lambda: dict(index)), \
+                patch.object(scanner.beads, "create", side_effect=create), \
+                patch.object(scanner.maintenance_view, "list_repos", return_value={}), \
+                patch.object(scanner.maintenance_view, "scan"), \
+                patch.object(scanner.view_registry, "record_alert"), \
+                patch.object(scanner.maintenance, "scan_repo", return_value=result), \
+                patch("builtins.print"):
+            scanner.run_maintenance_discovery([self.REPO], "t", False)  # filing: create fails
+            self.assertEqual(index, {})
+            for _ in range(3):  # later scans: created once, then left alone
+                scanner.act_on_owner_choices([self.REPO], "t", "bot")
+        ref = "upkeep-assessment-mine/watchtower#7"
+        self.assertEqual(attempts, [ref, ref])
+        self.assertIn(ref, index)
+
+    def test_an_issue_with_a_recommendation_gets_no_new_assessment(self):
+        issue = self.issue(comments=1)
+        comment = {"body": "Maintenance assessment: Recommendation\n\nswap\n\n"
+                           "<!-- maintenance-outcome:a0 -->", "user": {"login": "bot"}}
+        gitea, calls = self.forge([issue], comments=[comment])
+        with patch.object(scanner, "gitea", side_effect=gitea), \
+                patch.object(scanner.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scanner.beads, "create") as create:
+            scanner.act_on_owner_choices([self.REPO], "t", "bot")
+        create.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

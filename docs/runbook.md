@@ -779,6 +779,40 @@ is a hardware limit rather than caution: mlbox has one RTX 4090, `qwen3-coder:30
 serialises everything else. More agents produce a queue, not throughput. An
 API-backed fleet has no such ceiling.
 
+### Owner decisions and the fork token
+
+An abandoned dependency gets an owner-decision issue labelled
+`maintenance-decision` and never `agent`. The owner answers it with exactly
+one label: `maintenance-choice:swap`, `maintenance-choice:fork` or
+`maintenance-choice:remove`. The scanner reads the issue timeline and acts only
+when the repository owner added that label (not the bot, not a collaborator).
+It then adds `agent` itself and the next sync creates the bead with the
+choice. Two or more choice labels get one comment asking for a single choice
+and nothing else.
+
+For "fork", the controller creates the fork on Forgejo under the owner's
+account before the worker starts. It names it `<owner>/<upstream-repo>`, or
+`<owner>/<upstream-repo>-fork` when that name is taken. It migrates it from
+GitHub (`mirror: false`) and opens an enrollment pull request on it adding
+`.fleet.json` with maintenance on. The fleet never merges that PR: the owner
+protects the fork's default branch, gives the fleet bot write access, and
+merges it. Running it again finds the fork and the PR and creates neither again.
+
+Forgejo does not let one user create repositories in another user's namespace,
+so this needs **the owner's own token**, used for nothing else, at
+`~/.config/vapula/fork-token` on devhost. `deploy.sh` never creates it. With no
+token, the bead is marked `agent-stuck` with a reason pointing here. The fleet
+never falls back to another token. The owner mints it once, with repository
+write scope:
+
+```sh
+ssh 192.168.1.112 'docker exec -u git gitea gitea admin user generate-access-token \
+    --username <owner> --token-name vapula-fork --scopes write:repository --raw' \
+  | ssh yalt@192.168.1.154 'umask 077; mkdir -p ~/.config/vapula; cat > ~/.config/vapula/fork-token'
+```
+
+Then remove `agent-stuck` from the bead. The next scan creates the fork.
+
 ## Team jobs
 
 A team job lets several agents work one request across up to five

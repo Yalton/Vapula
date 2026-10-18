@@ -376,6 +376,19 @@ class DeployTests(unittest.TestCase):
         self.assertNotIn("0.0.0.0", start)
         self.assertNotIn("password", (UNITS / "beads-dolt.service").read_text().lower())
 
+    def test_deploy_never_creates_the_owners_fork_token(self):
+        # The fork token is the owner's own, minted by hand (docs/runbook.md); a
+        # deploy that wrote one would put a token the owner never chose in place.
+        from fleet import maintenance_choice
+        name = maintenance_choice.FORK_TOKEN_FILE.name
+        shipped = [SRC / "deploy.sh", *sorted(SCRIPTS.glob("*")), *sorted(UNITS.glob("*"))]
+        for path in shipped:
+            if path.is_file():
+                self.assertNotIn(name, path.read_text(errors="replace"), path)
+        runbook = (SRC.parent / "docs" / "runbook.md").read_text()
+        self.assertIn(maintenance_choice.FORK_TOKEN_DISPLAY, runbook)
+        self.assertIn("generate-access-token", runbook)
+
     def test_backups_run_nightly_and_catch_up(self):
         timer = self.unit_values("beads-backup.timer")
         self.assertEqual(timer["OnCalendar"], ["daily"])

@@ -483,6 +483,10 @@ class PythonEcosystem:
                     "PyPI JSON API"))
         return rows
 
+    def direct_requirements(self, read_file):
+        """Every declared requirement's canonical name (test-only ones included)."""
+        return {row["name"] for row in _declarations(read_file) if row["name"]}
+
     def dependency_growth(self, read_before, read_after, changed):
         """Compare declared requirements before and after the candidate.
 

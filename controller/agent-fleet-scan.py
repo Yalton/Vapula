@@ -43,7 +43,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, beads, broker_client, isolation, launch, live_check, maintenance, maintenance_host, maintenance_live, maintenance_scenario, maintenance_view, merge, vapula_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
+from fleet import bead_work, beads, broker_client, isolation, launch, live_check, maintenance, maintenance_choice, maintenance_host, maintenance_live, maintenance_scenario, maintenance_upkeep, maintenance_view, merge, vapula_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 
 # Configuration comes from the environment when present, so tests and the host
@@ -1297,6 +1297,22 @@ def unproven_target(kind):
     return f"no controller check proves {kind.replace('_', '-')} fixes yet"
 
 
+def owner_choice_bead(metadata):
+    """Whether this is owner-decision work the owner answered with swap, fork or remove."""
+    return (metadata.get("maintenance_target_kind") == "owner_decision"
+            and metadata.get("upkeep_assessment") != "yes"
+            and metadata.get(maintenance_choice.CHOICE_KEY) in maintenance_choice.CHOICES)
+
+
+def verify_choice_candidate(workspace, metadata, scope_base=None):
+    """The controller's check of an owner-chosen swap, fork or removal; (passed, detail)."""
+    return maintenance_choice.verify_choice_change(
+        workspace, metadata["starting_sha"], metadata.get("maintenance_target_component") or "",
+        metadata.get(maintenance_choice.CHOICE_KEY),
+        ecosystem=metadata.get("maintenance_ecosystem") or "go",
+        fork=metadata.get("maintenance_fork_module") or None, scope_base=scope_base)
+
+
 def accept_refreshed_head(repo, number, bead, head, detail, token, **fields):
     """Record a verified refreshed head as the candidate, if the PR still points at it.
 
@@ -1378,6 +1394,9 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
                     ecosystem=metadata.get("maintenance_ecosystem") or "go")
             elif kind in (None, ""):
                 passed, detail = True, ""
+            elif owner_choice_bead(metadata):
+                passed, detail = verify_choice_candidate(
+                    workspace, metadata, scope_base=f"origin/{settings['integration_branch']}")
             elif kind in UNPROVEN_TARGET_KINDS:
                 passed, detail = False, unproven_target(kind)
             else:
@@ -2017,6 +2036,20 @@ def ensure_tier_labels(repo, token):
     return created
 
 
+def owner_choice_pickup(issue):
+    """*issue* with the owner's choice attached when it answers an owner decision.
+
+    The controller adds the agent label only after the owner's one choice label
+    (act_on_owner_choices), and a pickup is taken only when nothing changed
+    since that label, so the single choice label still on it is the owner's.
+    """
+    labels = {label.get("name") for label in issue.get("labels") or []}
+    if maintenance_upkeep.DECISION_LABEL not in labels:
+        return issue
+    choice = maintenance_choice.choice_from_labels(issue)
+    return {**issue, maintenance_choice.CHOICE_KEY: choice} if choice else issue
+
+
 def sync_all(repos, token, bot):
     """Project every enrolled repository's agent issues into Beads.
 
@@ -2045,7 +2078,8 @@ def sync_all(repos, token, bot):
                     ids[ref] = bead["id"]
                     blockers_by_ref[ref] = None
             continue
-        issues = trusted_new_issues(repo, listed, existing, bot, token)
+        issues = [owner_choice_pickup(issue)
+                  for issue in trusted_new_issues(repo, listed, existing, bot, token)]
         ids.update(sync.sync_repo(
             repo,
             issues,
@@ -2765,6 +2799,15 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         why = (getattr(exc, "stderr", None) or "").strip()
         print(f"  CI precheck skipped ({exc}{': ' + why if why else ''})", file=sys.stderr)
 
+    # The owner chose to fork: the fork exists before its worker starts. A
+    # bead whose fork is not ready is refused at launch below.
+    try:
+        prepare_choice_forks(token, exclude)
+    except ScanTimeout:
+        raise
+    except Exception as exc:  # noqa: BLE001 - reported, dispatch continues
+        print(f"  fork preparation skipped ({one_line(exc, token)})", file=sys.stderr)
+
     # Fail closed: with no busy set, the post-claim guard holds every
     # maintenance claim this scan while ordinary tickets dispatch as usual.
     try:
@@ -2843,6 +2886,10 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                 print(f"  {work_name(metadata)}: pinned agent {pinned_agent_id(bead)} has no usage left; "
                       "left unclaimed")
                 break
+        if needs_fork(bead):
+            launch_failed(bead, "the owner's fork is not created yet; the fleet retries "
+                                "it each scan")
+            break
         repo, number = metadata["repo"], metadata.get("issue")
         source = bead_source(metadata)
         bead_id = source[1] if source else None
@@ -2946,6 +2993,87 @@ def refuse_unmergeable_work(token, exclude):
             checked[repo] = ci_workflow_problem(repo, branch, token)
         if checked[repo]:
             mark_ci_wait_stuck(bead, token, checked[repo])
+
+
+def needs_fork(bead):
+    """Whether the owner chose "fork" for this bead and its fork is not recorded yet.
+
+    Read before launch, when only the issue text names the target kind.
+    """
+    metadata = bead.get("metadata") or {}
+    kind = (maintenance.target_from_issue(bead.get("description")) or {}).get("kind")
+    return (owner_choice_bead({**metadata, "maintenance_target_kind": kind})
+            and metadata.get(maintenance_choice.CHOICE_KEY) == maintenance_choice.FORK
+            and not metadata.get("maintenance_fork"))
+
+
+def prepare_choice_forks(token, exclude):
+    """Create the fork for each ready bead whose owner chose "fork".
+
+    Runs before the claim, so the worker that points the repository at the
+    fork finds it there. Creation is idempotent (maintenance_choice.ensure_fork),
+    so a lost metadata write repeats nothing. Only the owner's fork token is
+    used for it; when the fork cannot be made without a human, the bead is
+    marked stuck with the reason. Any other failure is retried next scan.
+    """
+    for bead in beads.ready(exclude_labels=exclude):
+        metadata = bead.get("metadata") or {}
+        if not needs_fork(bead):
+            continue
+        try:
+            fork = create_choice_fork(metadata["repo"], bead.get("description") or "", token)
+        except maintenance_choice.ForkStuck as exc:
+            mark_fork_stuck(bead, token, str(exc))
+            continue
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - this bead only; retried next scan
+            print(f"  {work_name(metadata)}: fork not created ({one_line(exc, token)}); "
+                  "retried next scan", file=sys.stderr)
+            continue
+        beads.set_metadata(bead["id"], maintenance_fork=fork["repo"],
+                           maintenance_fork_clone=fork["clone_url"],
+                           maintenance_fork_module=fork["module"],
+                           maintenance_fork_pull=str(fork.get("pull") or ""))
+        print(f"  {work_name(metadata)}: fork {fork['repo']} ready, enrollment PR "
+              f"#{fork.get('pull') or '?'} awaits its owner")
+
+
+def create_choice_fork(repo, body, token):
+    """The owner's fork for an owner-decision issue, created on first use."""
+    target = maintenance.target_from_issue(body) or {}
+    component = target.get("component") or ""
+    ecosystem = maintenance_choice.ecosystem_from_issue(body) or maintenance_ecosystem(repo, token)
+    source = maintenance_choice.fork_source(component, maintenance_choice.evidence_from_issue(body),
+                                            ecosystem)
+    if not source:
+        raise maintenance_choice.ForkStuck(
+            f"no GitHub source repository is known for {component}; fork it by hand")
+    fork_token = maintenance_choice.read_fork_token()
+    try:
+        fork = maintenance_choice.ensure_fork(repo.split("/", 1)[0], source, ecosystem,
+                                              gitea, fork_token)
+    except maintenance_choice.ForkStuck:
+        raise
+    except Exception as exc:  # the owner's token never reaches a log
+        raise RuntimeError(str(exc).replace(fork_token, "[redacted]")) from None
+    host = GITEA.split("//", 1)[-1].rstrip("/")
+    return {**fork, "module": maintenance_choice.fork_module(host, fork["repo"])}
+
+
+def mark_fork_stuck(bead, token, reason):
+    """Hold a fork-choice bead whose fork needs a human first, and say why.
+
+    The phase is left alone: removing the stuck label makes the bead ready
+    again, and the next scan retries the fork.
+    """
+    metadata = bead.get("metadata") or {}
+    beads.set_labels(bead["id"], stuck_labels(bead))
+    beads.set_metadata(bead["id"], stuck_reason=reason, publication_state="fork-stuck")
+    report_work(bead, f"Creating the fork stopped: {reason}. Then remove the "
+                      f"`{STUCK_LABEL}` label from the bead to resume.", token, give_up=True,
+                bead_reason=f"Creating the fork stopped: {reason}")
+    print(f"  {work_name(metadata)}: fork stuck ({reason})")
 
 
 def dispatch_safely(token, bot, max_spawn, dry_run, used=None):
@@ -4730,6 +4858,11 @@ def _finalize_terminal_candidate(bead, token):
             if not passed:
                 repair(maintenance_check)
                 return True
+        elif owner_choice_bead(metadata):
+            passed, maintenance_check = verify_choice_candidate(candidate.workspace, metadata)
+            if not passed:
+                repair(maintenance_check)
+                return True
         elif metadata.get("maintenance_target_kind") in UNPROVEN_TARGET_KINDS:
             mark_repair_stuck(bead, token, unproven_target(metadata["maintenance_target_kind"]))
             note_view_result(worker.container, "Candidate retained: no controller check proves "
@@ -4906,7 +5039,8 @@ def _finalize_conflict_candidate(bead, token):
                 if not passed:
                     mark_repair_stuck(bead, token, detail)
                     return True
-            elif metadata.get("maintenance_target_kind") in UNPROVEN_TARGET_KINDS:
+            elif (metadata.get("maintenance_target_kind") in UNPROVEN_TARGET_KINDS
+                  and not owner_choice_bead(metadata)):
                 mark_repair_stuck(bead, token, unproven_target(metadata["maintenance_target_kind"]))
                 return True
             commit = recovery.commit_conflict(candidate, head, base,
@@ -4919,6 +5053,12 @@ def _finalize_conflict_candidate(bead, token):
                     passed, detail = maintenance.verify_host_breakage_change(
                         candidate.workspace, metadata["starting_sha"], scope_base=base,
                         ecosystem=metadata.get("maintenance_ecosystem") or "go")
+                    if not passed:
+                        mark_repair_stuck(bead, token, detail)
+                        return True
+                elif owner_choice_bead(metadata):
+                    passed, detail = verify_choice_candidate(candidate.workspace, metadata,
+                                                             scope_base=base)
                     if not passed:
                         mark_repair_stuck(bead, token, detail)
                         return True
@@ -5344,6 +5484,39 @@ UPKEEP_STEPS = {
         "host version. Dropping setups outside the supported range is allowed. In your "
         "final report, name the host change this answers (the host version and what "
         "changed in it) and list every behaviour change, including any dropped setups.\n"),
+    # An owner-decision issue the owner answered: one set of steps per choice.
+    "owner_decision:swap": (
+        "The owner chose to swap this abandoned dependency for a maintained one: a "
+        "maintained fork of the same library, or an equivalent library. Use the "
+        "replacement the assessment comment on this issue recommends unless it no longer "
+        "fits, and say why if you choose another. Replace every use of the abandoned "
+        "dependency so it is no longer a direct requirement. Source, build files and CI "
+        "configuration may change; add exactly one new direct dependency, the "
+        "replacement, and nothing else; do not change .fleet.json or other hidden files. "
+        "Run the project's tests. Never rewrite the library inside this repository. In "
+        "your final report, name the replacement, its health (recent releases and "
+        "commits) and every behaviour change.\n"),
+    "owner_decision:fork": (
+        "The owner chose to fork this abandoned dependency. The controller has created "
+        "the fork under the owner's account (named below). Point this repository at the "
+        "fork without changing the library itself: for Go, a replace directive in go.mod "
+        "from the abandoned module to the fork's module path at a fork commit or tag, or "
+        "a module path change to the fork when its go.mod declares the fork's path; for "
+        "Python, a direct reference such as `name @ git+https://<fork>.git@<commit>` in "
+        "the dependency manifest, and its lockfile updated to match. The fork's location "
+        "must appear in a changed dependency manifest. Add no other dependency and do not "
+        "change .fleet.json or other hidden files. Run the project's tests. In your final "
+        "report, name the fork reference you used.\n"),
+    "owner_decision:remove": (
+        "The owner chose to remove the feature this abandoned dependency provides. "
+        "Remove the feature and the dependency, so it is no longer a direct requirement. "
+        "Source, documentation, build files and CI configuration may change; add no "
+        "dependency and do not change .fleet.json or other hidden files. Update or remove "
+        "the tests and documentation of the removed feature, and run the remaining tests. "
+        "Never rewrite the library inside this repository. Your final report must start "
+        "with a section headed \"What users lose\" listing every removed option, flag, "
+        "setting, behaviour and documented feature; it is what the owner reads before "
+        "merging.\n"),
 }
 
 
@@ -5436,12 +5609,30 @@ SCENARIO_STEP = (
     + MAINTENANCE_DISCOVERY_RULE + "\n")
 
 
-def maintenance_step(body):
-    """Worker instructions for a maintenance issue, by its target kind."""
+def maintenance_step(body, metadata=None):
+    """Worker instructions for a maintenance issue, by its target kind.
+
+    An owner-decision issue gets the no-code assessment until the owner has
+    chosen; then `metadata` (the bead's) carries the choice, and for a fork the
+    fork the controller created.
+    """
     if not maintenance.is_maintenance_issue(body):
         return ""
+    metadata = metadata or {}
+    choice = metadata.get(maintenance_choice.CHOICE_KEY)
     if (maintenance.target_from_issue(body) or {}).get("kind") == "owner_decision":
-        return OWNER_DECISION_STEP
+        if choice not in maintenance_choice.CHOICES or metadata.get("upkeep_assessment") == "yes":
+            return OWNER_DECISION_STEP
+        step = ("For this maintenance issue, carry out the owner's choice below. If you "
+                "cannot, make no source changes and write "
+                f"{maintenance.OUTCOME_FILE} in the workdir as JSON with exactly "
+                "{\"status\": \"unresolved\", \"evidence\": \"why, 20 to 4000 characters\"}. "
+                + MAINTENANCE_DISCOVERY_RULE + "\n" + UPKEEP_STEPS[f"owner_decision:{choice}"])
+        if choice == maintenance_choice.FORK:
+            step += (f"The fork is {metadata.get('maintenance_fork', '')}; clone URL "
+                     f"{metadata.get('maintenance_fork_clone', '')}; module path "
+                     f"{metadata.get('maintenance_fork_module', '')}.\n")
+        return step
     if (maintenance.target_from_issue(body) or {}).get("kind") == maintenance_scenario.KIND:
         return SCENARIO_STEP
     step = ("For this maintenance issue, establish whether the source is affected. "
@@ -5486,7 +5677,7 @@ def spawn(repo, issue, bot, token, dry_run, base=None, tier="local", used=None,
         issue_title=issue.get("title", ""), issue_body=issue.get("body", ""),
         verify_command=settings.get("verify_command", "python -m unittest discover -s tests -v"),
         memory_step=memory_step, module_step=module_prompt(modules),
-        maintenance_step=maintenance_step(issue.get("body")),
+        maintenance_step=maintenance_step(issue.get("body"), (bead or {}).get("metadata")),
     )
     if dry_run:
         label = f"{repo} {bead_id}" if bead_id else f"{repo}#{number}"
@@ -5664,6 +5855,121 @@ def queue_decision_assessments(repo, new_issues, token):
                                         "upkeep_assessment": "yes",
                                         sync.SNAPSHOT_KEY: sync.snapshot_digest(title, body)}))
     return created
+
+
+DECISION_ISSUE_PAGES = 5
+
+
+def decision_issues(repo, token):
+    """Open owner-decision issues of *repo*: the decision label and the target marker.
+
+    Gitea's label filter returns every issue when the repository lacks the
+    label, so a repository without it is skipped and each issue is checked
+    again here.
+    """
+    label = maintenance_upkeep.DECISION_LABEL
+    if not any(row.get("name") == label
+               for row in gitea(f"/repos/{repo}/labels?limit=100", token) or []):
+        return []
+    rows, seen = [], set()
+    for page in range(1, DECISION_ISSUE_PAGES + 1):
+        batch = gitea(f"/repos/{repo}/issues?state=open&type=issues&labels={label}"
+                      f"&limit=50&page={page}", token) or []
+        fresh = [row for row in batch if row.get("number") not in seen]
+        seen.update(row.get("number") for row in fresh)
+        rows.extend(fresh)
+        if len(batch) < 50 or not fresh:
+            break
+    return [row for row in rows if not row.get("pull_request")
+            and any(item.get("name") == label for item in row.get("labels") or [])
+            and (maintenance.target_from_issue(row.get("body")) or {}).get("kind")
+            == "owner_decision"]
+
+
+def bot_comments(repo, number, bot, token):
+    """Bodies of the bot's comments on an issue."""
+    rows = gitea(f"/repos/{repo}/issues/{number}/comments?limit=1000&page=1", token) or []
+    return [row.get("body") or "" for row in rows
+            if ((row.get("user") or {}).get("login") or "").lower() == bot.lower()]
+
+
+def act_on_owner_choice(repo, issue, bot, token):
+    """Turn the owner's one choice label into work; the status it found.
+
+    More than one choice label gets one comment asking for a single choice
+    and nothing else. A choice label counts only when the repository owner
+    added it, read from the issue timeline's label events. Then the agent
+    label is added, by the bot, and the next sync creates the bead with the
+    choice in its metadata (owner_choice_pickup).
+    """
+    number = issue["number"]
+    found = maintenance_choice.choice_labels(issue)
+    if not found:
+        return "none"
+    if len(found) > 1:
+        marker, text = maintenance_choice.ambiguous_comment(found)
+        if not any(marker in body for body in bot_comments(repo, number, bot, token)):
+            gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST", {"body": text})
+            print(f"  {repo}#{number}: more than one choice label; asked for one")
+        return "ambiguous"
+    status, choice = maintenance_choice.owner_choice(
+        issue, issue_timeline(repo, number, token), repo.split("/", 1)[0], bot)
+    if status != "chosen":
+        print(f"  {repo}#{number}: {maintenance_choice.CHOICE_PREFIX}{found[0]} was not added "
+              "by the repository owner; ignored")
+        return status
+    label = maintenance._agent_label(gitea, repo, token)
+    gitea(f"/repos/{repo}/issues/{number}/labels", token, "POST", {"labels": [label]})
+    print(f"  {repo}#{number}: owner chose {choice}; queued for a worker")
+    return status
+
+
+def retry_decision_assessment(repo, issue, index, bot, token):
+    """Queue the assessment an owner-decision issue never got (vap-cxyn.23).
+
+    Filing the issue queues its assessment bead; when that failed, the issue
+    has neither the bead nor a recommendation comment. It is created here
+    once: afterwards the bead's reference is in the index, open or closed.
+    """
+    number = issue["number"]
+    if DECISION_ASSESSMENT_REF.format(repo=repo, number=number) in index:
+        return []
+    if issue.get("comments") and any(
+            body.startswith("Maintenance assessment: ") and "<!-- maintenance-outcome:" in body
+            for body in bot_comments(repo, number, bot, token)):
+        return []
+    created = queue_decision_assessments(repo, [{"number": number, "kind": "owner_decision"}],
+                                         token)
+    if created:
+        print(f"  {repo}#{number}: queued the missing owner-decision assessment")
+    return created
+
+
+def act_on_owner_choices(repos, token, bot):
+    """Read every open owner-decision issue: act on its choice, or retry its assessment."""
+    index = None
+    for repo in repos:
+        try:
+            issues = decision_issues(repo, token)
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - this repository only
+            print(f"  {repo}: owner-decision issues unreadable ({one_line(exc, token)})",
+                  file=sys.stderr)
+            continue
+        for issue in issues:
+            if any(label.get("name") == LABEL for label in issue.get("labels") or []):
+                continue  # already answered and handed to the fleet
+            try:
+                if act_on_owner_choice(repo, issue, bot, token) == "none":
+                    if index is None:
+                        index = beads.index_by_external_ref()
+                    retry_decision_assessment(repo, issue, index, bot, token)
+            except ScanTimeout:
+                raise
+            except Exception as exc:  # noqa: BLE001 - this issue only; retried next scan
+                print(f"  {repo}#{issue['number']}: owner decision not handled "
+                      f"({one_line(exc, token)})", file=sys.stderr)
 
 
 def run_maintenance_discovery(repos, token, dry_run, live_detections=None):
@@ -6161,6 +6467,9 @@ def _main():
     # reflects issues and dependencies as they are right now. Reconcile then hands
     # back anything whose worker died, before new work is claimed.
     if not args.dry_run:
+        # Before sync, so an answered owner decision is picked up this scan.
+        phase("owner-choices")
+        act_on_owner_choices(repos, token, bot)
         phase("sync")
         sync_all_safely(repos, token, bot)
         # Include tickets enrolled by this scan before projecting health.

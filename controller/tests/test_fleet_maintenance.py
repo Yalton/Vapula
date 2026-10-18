@@ -1795,5 +1795,262 @@ class LiveCheckTests(unittest.TestCase):
         self.assertIn("example.test/newdep (new direct requirement)", detail)
 
 
+class FakeForgejo:
+    """Forgejo for the fork flow: repositories, migrate, contents, branches and pulls."""
+
+    def __init__(self, repos=None):
+        self.repos = dict(repos or {})
+        self.branches = set()
+        self.pulls = []
+        self.calls = []
+
+    @staticmethod
+    def missing(path):
+        return urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+
+    def __call__(self, path, token, method="GET", payload=None):
+        self.calls.append((path, method, payload, token))
+        if path == "/repos/migrate" and method == "POST":
+            full = f"{payload['repo_owner']}/{payload['repo_name']}"
+            self.repos[full] = {"full_name": full, "name": payload["repo_name"],
+                                "default_branch": "master", "original_url": payload["clone_addr"],
+                                "clone_url": f"https://repo.example.test/{full}.git"}
+            return self.repos[full]
+        parts = path.split("?")[0].split("/")
+        full = "/".join(parts[2:4])
+        if len(parts) == 4 and method == "GET":
+            if full not in self.repos:
+                raise self.missing(path)
+            return self.repos[full]
+        if parts[4:5] == ["pulls"]:
+            if method == "POST":
+                self.pulls.append({"number": len(self.pulls) + 1, "state": "open",
+                                   "head": {"ref": payload["head"]}, "body": payload["body"],
+                                   "base": {"ref": payload["base"]}})
+                return self.pulls[-1]
+            return list(self.pulls)
+        if parts[4:5] == ["contents"]:
+            if method in ("POST", "PUT"):
+                self.branches.add(payload["new_branch"])
+                return {}
+            raise self.missing(path)
+        if parts[4:5] == ["branches"]:
+            if "/".join(parts[5:]).replace("%2F", "/") in self.branches:
+                return {}
+            raise self.missing(path)
+        raise AssertionError(f"unexpected Forgejo call {method} {path}")
+
+    def writes(self):
+        return [(path, method) for path, method, _, _ in self.calls if method != "GET"]
+
+
+class OwnerChoiceTests(unittest.TestCase):
+    """The owner's swap, fork or remove answer, and the fork the controller creates."""
+
+    SOURCE = "https://github.com/containrrr/shoutrrr"
+
+    def setUp(self):
+        from fleet import maintenance_choice
+        self.choice = maintenance_choice
+
+    def issue(self, *names):
+        return {"labels": [{"name": name} for name in ("maintenance-decision", *names)]}
+
+    @staticmethod
+    def added(name, login, event_id, body="1"):
+        return {"id": event_id, "type": "label", "body": body, "label": {"name": name},
+                "user": {"login": login}}
+
+    def test_only_the_owners_single_choice_label_counts(self):
+        swap = "maintenance-choice:swap"
+        issue = self.issue(swap)
+        self.assertEqual(self.choice.owner_choice(issue, [self.added(swap, "Mine", 3)],
+                                                  "mine", "bot"), ("chosen", "swap"))
+        # The latest add decides: the owner's earlier add does not cover a later one.
+        self.assertEqual(self.choice.owner_choice(issue, [self.added(swap, "mine", 3),
+                                                          self.added(swap, "mallory", 9)],
+                                                  "mine", "bot"), ("not-owner", None))
+        self.assertEqual(self.choice.owner_choice(issue, [self.added(swap, "bot", 3)],
+                                                  "bot", "bot"), ("not-owner", None))
+        self.assertEqual(self.choice.owner_choice(issue, [], "mine", "bot"), ("not-owner", None))
+        self.assertEqual(self.choice.owner_choice(self.issue(), [], "mine", "bot"), ("none", None))
+        both = self.issue(swap, "maintenance-choice:fork", "maintenance-choice:other")
+        self.assertEqual(self.choice.owner_choice(both, [], "mine", "bot"), ("ambiguous", None))
+        self.assertEqual(self.choice.choice_labels(both), ["fork", "swap"])
+        self.assertIsNone(self.choice.choice_from_labels(both))
+        self.assertEqual(self.choice.choice_from_labels(self.issue("maintenance-choice:remove")),
+                         "remove")
+        marker, text = self.choice.ambiguous_comment(["fork", "swap"])
+        self.assertIn(marker, text)
+        self.assertIn("`maintenance-choice:fork`", text)
+
+    def test_issue_evidence_and_fork_source_come_from_the_filed_issue(self):
+        finding = maintenance_upkeep.UpkeepFinding(
+            "owner_decision", "go", "github.com/containrrr/shoutrrr", "v0.8.0",
+            {"archived": True, "source": self.SOURCE}, "GitHub repository API")
+        body = maintenance_upkeep.body("mine/watchtower", finding)
+        evidence = self.choice.evidence_from_issue(body)
+        self.assertEqual(evidence["source"], self.SOURCE)
+        self.assertEqual(self.choice.ecosystem_from_issue(body), "go")
+        self.assertEqual(self.choice.fork_source(finding.component, evidence, "go"), self.SOURCE)
+        # Without recorded evidence a github.com Go module names its repository.
+        self.assertEqual(self.choice.fork_source("github.com/a/b/v2", {}, "go"),
+                         "https://github.com/a/b")
+        self.assertIsNone(self.choice.fork_source("example.test/x", {"source": "nope"}, "python"))
+
+    def test_a_missing_fork_token_is_stuck_and_points_at_the_runbook(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fork-token"
+            with self.assertRaises(self.choice.ForkStuck) as raised:
+                self.choice.read_fork_token(path)
+            self.assertIn("~/.config/vapula/fork-token", str(raised.exception))
+            self.assertIn("docs/runbook.md", str(raised.exception))
+            path.write_text(" owner-token\n")
+            self.assertEqual(self.choice.read_fork_token(path), "owner-token")
+        self.assertEqual(self.choice.FORK_TOKEN_FILE,
+                         Path.home() / ".config" / "vapula" / "fork-token")
+
+    def test_fork_is_migrated_once_with_an_owner_review_enrollment_pr(self):
+        forge = FakeForgejo()
+        fork = self.choice.ensure_fork("mine", self.SOURCE, "go", forge, "owner-token")
+        self.assertEqual(fork["repo"], "mine/shoutrrr")
+        migrate = [payload for path, method, payload, _ in forge.calls if path == "/repos/migrate"]
+        self.assertEqual(migrate, [{
+            "clone_addr": self.SOURCE, "repo_owner": "mine", "repo_name": "shoutrrr",
+            "service": "github", "mirror": False, "private": False,
+            "description": f"Fork of {self.SOURCE}, maintained by Vapula maintenance"}])
+        self.assertTrue(all(token == "owner-token" for *_, token in forge.calls))
+        content = [payload for path, method, payload, _ in forge.calls
+                   if "/contents/" in path and method == "POST"][0]
+        self.assertEqual((content["branch"], content["new_branch"]),
+                         ("master", self.choice.ENROLL_BRANCH))
+        config = json.loads(__import__("base64").b64decode(content["content"]))
+        self.assertEqual(config["maintenance"]["ecosystems"], ["go"])
+        self.assertTrue(config["maintenance"]["enabled"])
+        self.assertEqual(len(forge.pulls), 1)
+        self.assertEqual(fork["pull"], 1)
+        self.assertIn("<!-- fleet-owner-merge -->", forge.pulls[0]["body"])
+        self.assertIn("will not merge", forge.pulls[0]["body"])
+        before = forge.writes()
+        again = self.choice.ensure_fork("mine", self.SOURCE, "go", forge, "owner-token")
+        self.assertEqual((again["repo"], again["pull"]), ("mine/shoutrrr", 1))
+        self.assertEqual(forge.writes(), before)  # a re-run creates nothing
+
+    def test_a_taken_name_falls_back_to_the_fork_suffix(self):
+        forge = FakeForgejo({"mine/shoutrrr": {"full_name": "mine/shoutrrr", "original_url": ""}})
+        fork = self.choice.ensure_fork("mine", self.SOURCE, "python", forge, "owner-token")
+        self.assertEqual(fork["repo"], "mine/shoutrrr-fork")
+        self.assertEqual(self.choice.ensure_fork("mine", self.SOURCE, "python", forge,
+                                                 "owner-token")["repo"], "mine/shoutrrr-fork")
+        self.assertEqual(sum(1 for path, method in forge.writes() if path == "/repos/migrate"), 1)
+        forge = FakeForgejo({name: {"full_name": name, "original_url": "https://github.com/x/y"}
+                             for name in ("mine/shoutrrr", "mine/shoutrrr-fork")})
+        with self.assertRaises(self.choice.ForkStuck):
+            self.choice.ensure_fork("mine", self.SOURCE, "go", forge, "owner-token")
+        self.assertEqual(forge.writes(), [])
+
+    def test_a_branch_left_by_a_lost_response_is_reused(self):
+        forge = FakeForgejo({"mine/shoutrrr": {"full_name": "mine/shoutrrr",
+                                               "original_url": self.SOURCE + ".git",
+                                               "default_branch": "main"}})
+        forge.branches.add(self.choice.ENROLL_BRANCH)
+        fork = self.choice.ensure_fork("mine", self.SOURCE, "go", forge, "owner-token")
+        self.assertEqual(fork["pull"], 1)
+        self.assertEqual([path for path, _ in forge.writes()], ["/repos/mine/shoutrrr/pulls"])
+
+    # The controller's check of a chosen change, on real repositories.
+
+    GO_MOD = ("module example.test/app\n\ngo 1.22\n\nrequire (\n"
+              "\tgithub.com/containrrr/shoutrrr v0.8.0\n\tgolang.org/x/text v0.3.0 // indirect\n)\n")
+
+    def repo(self, directory, change):
+        root = Path(directory)
+        git = lambda *args: subprocess.run(["git", "-C", str(root), *args], check=True,
+                                           capture_output=True, text=True).stdout.strip()
+        git("init", "-q")
+        git("config", "user.email", "test@example.test")
+        git("config", "user.name", "Test")
+        (root / "go.mod").write_text(self.GO_MOD)
+        (root / "notify.go").write_text('package main\n\nimport "github.com/containrrr/shoutrrr"\n')
+        git("add", "-A")
+        git("commit", "-qm", "base")
+        base = git("rev-parse", "HEAD")
+        change(root)
+        git("add", "-A")
+        git("commit", "-qm", "candidate")
+        return root, base
+
+    def check(self, change, choice, fork=None):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repo(directory, change)
+            return self.choice.verify_choice_change(root, base, "github.com/containrrr/shoutrrr",
+                                                    choice, ecosystem="go", fork=fork)
+
+    def test_a_swap_may_add_only_its_one_replacement(self):
+        def swap(root, extra=""):
+            (root / "go.mod").write_text(self.GO_MOD.replace(
+                "github.com/containrrr/shoutrrr v0.8.0", "github.com/nicholas-fedor/shoutrrr v0.9.0" + extra))
+            (root / "notify.go").write_text(
+                'package main\n\nimport "github.com/nicholas-fedor/shoutrrr"\n')
+        passed, detail = self.check(swap, "swap")
+        self.assertTrue(passed, detail)
+        self.assertIn("github.com/nicholas-fedor/shoutrrr", detail)
+        passed, detail = self.check(lambda root: swap(root, "\n\texample.test/more v1.0.0"), "swap")
+        self.assertFalse(passed)
+        self.assertIn("one replacement", detail)
+        def kept(root):
+            (root / "go.mod").write_text(self.GO_MOD.replace(
+                ")\n", "\tgithub.com/nicholas-fedor/shoutrrr v0.9.0\n)\n"))
+        passed, detail = self.check(kept, "swap")
+        self.assertFalse(passed)
+        self.assertIn("still requires github.com/containrrr/shoutrrr", detail)
+        def hidden(root):
+            swap(root)
+            (root / ".fleet.json").write_text("{}")
+        passed, detail = self.check(hidden, "swap")
+        self.assertFalse(passed)
+        self.assertIn(".fleet.json", detail)
+
+    def test_a_fork_must_point_a_manifest_at_the_fork(self):
+        fork = "repo.example.test/mine/shoutrrr"
+        def replace(root):
+            (root / "go.mod").write_text(self.GO_MOD + f"\nreplace github.com/containrrr/shoutrrr => {fork} v0.8.1\n")
+        passed, detail = self.check(replace, "fork", fork)
+        self.assertTrue(passed, detail)
+        self.assertIn(fork, detail)
+        def other(root):
+            (root / "notify.go").write_text("package main\n")
+        self.assertFalse(self.check(other, "fork", fork)[0])
+        self.assertFalse(self.check(replace, "fork", None)[0])
+        def growth(root):
+            replace(root)
+            (root / "go.mod").write_text((root / "go.mod").read_text().replace(
+                ")\n", "\texample.test/extra v1.0.0\n)\n", 1))
+        passed, detail = self.check(growth, "fork", fork)
+        self.assertFalse(passed)
+        self.assertIn("example.test/extra", detail)
+
+    def test_a_removal_drops_the_dependency_and_adds_none(self):
+        def remove(root):
+            (root / "go.mod").write_text(self.GO_MOD.replace(
+                "\tgithub.com/containrrr/shoutrrr v0.8.0\n", ""))
+            (root / "notify.go").write_text("package main\n")
+        passed, detail = self.check(remove, "remove")
+        self.assertTrue(passed, detail)
+        self.assertIn("final report", detail)
+        def code_only(root):
+            (root / "notify.go").write_text("package main\n")
+        passed, detail = self.check(code_only, "remove")
+        self.assertFalse(passed)
+        self.assertIn("still requires", detail)
+        self.assertFalse(self.check(remove, "rewrite")[0])
+
+    def test_python_requirements_are_compared_by_canonical_name(self):
+        adapter = maintenance_ecosystems.get("python")
+        files = {"requirements.txt": "Some_Lib==1.0\nother==2.0\n"}
+        self.assertEqual(adapter.direct_requirements(files.get), {"some-lib", "other"})
+        self.assertEqual(self.choice.adapter_name("Some.Lib", "python"), "some-lib")
+
+
 if __name__ == "__main__":
     unittest.main()
