@@ -417,19 +417,29 @@ class PythonEcosystem:
         retracted Go version is). A project whose latest metadata says
         `Development Status :: 7 - Inactive` retires the whole project, so it is
         an owner decision, but only for direct dependencies (indirect ones are
-        logged when their release says so). PyPI not answering for a module is a gap that blocks the period;
-        a module PyPI does not know (a private index) is a note.
+        logged when their release says so). PyPI not answering for a module is a
+        gap that blocks the period; a module PyPI does not know (a private index)
+        is a note.
         """
         from .maintenance_upkeep import END_OF_SUPPORT, OWNER_DECISION, UpkeepFinding, UpkeepGap
         fetch = fetch or maintenance.public_json
-        rows = []
+        rows, answers, missing = [], {}, set()
 
         def info(url, name):
             try:
-                data = fetch(url)
+                # A lockfile can pin one project at several versions: fetch each URL once.
+                if url not in answers:
+                    try:
+                        answers[url] = fetch(url)
+                    except Exception as exc:  # noqa: BLE001 - re-raised below, per module
+                        answers[url] = exc
+                data = answers[url]
+                if isinstance(data, Exception):
+                    raise data
             except urllib.error.HTTPError as exc:
                 if exc.code == 404:
                     rows.append(UpkeepGap(f"{name} is not on PyPI: {url}", blocks_period=False))
+                    missing.add(url)
                 else:
                     rows.append(UpkeepGap(f"PyPI did not answer for {name}: HTTP {exc.code}"))
                 return None
@@ -447,14 +457,16 @@ class PythonEcosystem:
         for row in modules:
             name, version = row["name"], row["version"]
             quoted = urllib.parse.quote(name, safe="")
-            release = info(f"{PYPI}/{quoted}/{urllib.parse.quote(version, safe='')}/json",
-                           f"{name} {version}")
+            release_url = f"{PYPI}/{quoted}/{urllib.parse.quote(version, safe='')}/json"
+            release = info(release_url, f"{name} {version}")
             if release is not None and release.get("yanked") is True:
                 reason = release.get("yanked_reason")
                 rows.append(UpkeepFinding(
                     END_OF_SUPPORT, self.name, name, version,
                     {"yanked": True, "yanked_reason": reason if isinstance(reason, str) else ""},
                     "PyPI JSON API"))
+            if release_url in missing:
+                continue  # one note per module; the project page would 404 too
             if row.get("indirect"):
                 # The owner cannot swap a dependency's dependency: logged, never filed.
                 # Only the release already fetched is read; no extra request per module.

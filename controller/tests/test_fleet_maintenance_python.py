@@ -458,9 +458,6 @@ class PythonVerifyChangeTests(unittest.TestCase):
         self.assertEqual(detail, "cannot read starting dependency manifest for dependency assessment")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 PYPI_FIXTURES = Path(__file__).parent / "fixtures" / "pypi"
 
@@ -522,8 +519,7 @@ class PythonRetirementTests(unittest.TestCase):
         gaps = [(r.blocks_period, r.detail.split(":")[0]) for r in rows
                 if isinstance(r, maintenance_upkeep.UpkeepGap)]
         self.assertEqual(gaps, [(True, "PyPI did not answer for requests 2.32.0"),
-                                (False, "in-house 1.0 is not on PyPI"),
-                                (False, "in-house is not on PyPI")])
+                                (False, "in-house 1.0 is not on PyPI")])
         # The others still answer.
         self.assertEqual([r.component for r in rows if isinstance(r, maintenance_upkeep.UpkeepFinding)],
                          ["pytest-runner"])
@@ -537,6 +533,13 @@ class PythonRetirementTests(unittest.TestCase):
                                                          module("idna", "3.7")]}, fetch=fetch)
         self.assertTrue(rows)
         self.assertTrue(all(isinstance(r, maintenance_upkeep.UpkeepGap) and r.blocks_period for r in rows))
+
+    def test_each_url_is_fetched_once(self):
+        calls = []
+        self.retire(module("requests", "2.32.0"), module("requests", "2.31.0"), calls=calls)
+        self.assertEqual(calls, [f"{maintenance_python.PYPI}/requests/2.32.0/json",
+                                 f"{maintenance_python.PYPI}/requests/json",
+                                 f"{maintenance_python.PYPI}/requests/2.31.0/json"])
 
     def test_modules_without_a_name_or_version_are_skipped(self):
         calls = []
@@ -554,3 +557,7 @@ class PythonRetirementTests(unittest.TestCase):
         made = {issue["title"]: issue for issue in api.issues}
         self.assertEqual(set(made), {"Move requests off retired 2.32.0",
                                      "Decide on abandoned pytest-runner"})
+
+
+if __name__ == "__main__":
+    unittest.main()
