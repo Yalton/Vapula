@@ -51,9 +51,12 @@ def _candidate_paths(root, starting_sha):
     """(changed, added) paths against starting_sha, staged or not, untracked files included.
 
     Untracked files Git ignores are left out: they are never committed.
+    Rename detection is off, so a renamed file shows as its deleted original
+    and its added copy, and the original is checked like any other change.
     """
-    changed = _git_names(root, "diff", "--name-only", starting_sha, "--")
-    added = _git_names(root, "diff", "--name-only", "--diff-filter=A", starting_sha, "--")
+    changed = _git_names(root, "diff", "--name-only", "--no-renames", starting_sha, "--")
+    added = _git_names(root, "diff", "--name-only", "--no-renames", "--diff-filter=A",
+                         starting_sha, "--")
     untracked = _git_names(root, "ls-files", "--others", "--exclude-standard")
     if changed is None or added is None or untracked is None:
         return None, None

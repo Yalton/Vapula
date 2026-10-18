@@ -1875,6 +1875,9 @@ def preflight_problem(repo, token):
     branch = settings["integration_branch"]
     if not isinstance(branch, str) or not branch:
         raise ValueError("invalid integration branch")
+    problem = default_branch_problem(repo, branch, token)
+    if problem:
+        return problem
     try:
         gitea(f"/repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}", token)
         manifest_ref = branch
@@ -1953,19 +1956,27 @@ def preflight_enrolled_repos(repos, token):
             print(f"  {work_name(metadata)}: enrollment configuration restored")
 
 
+def default_branch_problem(repo, branch, token):
+    """The refusal when *branch*, the integration branch, is *repo*'s default branch."""
+    default = gitea(f"/repos/{repo}", token)["default_branch"]
+    if branch != default:
+        return None
+    return (f".fleet.json integration_branch is {default!r}, the default branch; the fleet "
+            "never merges into the default branch, so set a separate integration branch")
+
+
 def integration_settings(repo, token):
     """*repo*'s settings for the merge phase; refuses an integration branch that is the default.
 
     The merge gate merges green bot pull requests into the integration
     branch, so naming the default branch there would let the fleet merge
-    into it, past the owner.
+    into it, past the owner. Preflight holds such a repo's tickets; this is
+    the backstop for the merge phase.
     """
     settings = project_settings(repo, token)
-    default = gitea(f"/repos/{repo}", token)["default_branch"]
-    if settings["integration_branch"] == default:
-        raise ValueError(f".fleet.json integration_branch is {default!r}, the default branch; "
-                         "the fleet never merges into the default branch, so set a separate "
-                         "integration branch")
+    problem = default_branch_problem(repo, settings["integration_branch"], token)
+    if problem:
+        raise ValueError(problem)
     return settings
 
 

@@ -1800,6 +1800,20 @@ class ScenarioEnrollmentTests(unittest.TestCase):
         passed, detail, _ = self.verify(lambda root: self.write(root), before=existing_script)
         self.assertTrue(passed, detail)
 
+    def test_renaming_an_existing_file_to_the_script_is_refused(self):
+        body = "".join(f"echo step {n}\n" for n in range(40))
+        def program(root):
+            (root / "src").mkdir()
+            (root / "src" / "main.py").write_text(body)
+        def renames_program(root):
+            self.write(root, path="src/live-check.sh")
+            (root / "src" / "main.py").unlink()
+            # Close enough to the original that Git would call it a rename.
+            (root / "src" / "live-check.sh").write_text("#!/bin/sh\n" + body)
+        passed, detail, _ = self.verify(renames_program, before=program)
+        self.assertFalse(passed)
+        self.assertIn("changes src/main.py", detail)
+
     def test_a_scenario_in_ci_configuration_is_refused(self):
         for path in (".github/workflows/live-check.sh", ".gitea/live-check.sh"):
             passed, detail, _ = self.verify(lambda root: self.write(root, path=path))

@@ -4183,6 +4183,8 @@ class EnrollmentPreflightTests(unittest.TestCase):
 
         def api(path, _token):
             seen.append(path)
+            if path == "/repos/o/r":
+                return {"default_branch": "main"}
             if path.endswith("/contents/.fleet.json"):
                 raise HTTPError(path, 404, "missing", {}, None)
             if path.endswith("/branches/integration"):
@@ -4202,6 +4204,8 @@ class EnrollmentPreflightTests(unittest.TestCase):
         manifest = '[tool.setuptools.package-dir]\n"" = "src"\n'
 
         def api(path, _token):
+            if path == "/repos/o/r":
+                return {"default_branch": "main"}
             if path.endswith("/contents/.fleet.json"):
                 raise HTTPError(path, 404, "missing", {}, None)
             if path.endswith("/branches/integration"):
@@ -4220,6 +4224,8 @@ class EnrollmentPreflightTests(unittest.TestCase):
 
         def api(path, _token):
             seen.append(path)
+            if path == "/repos/o/r":
+                return {"default_branch": "main"}
             if path.endswith("/contents/.fleet.json"):
                 content = json.dumps(declared)
             elif path.endswith("/branches/feature%2Fnext"):
@@ -4258,6 +4264,49 @@ class EnrollmentPreflightTests(unittest.TestCase):
             scan.preflight_enrolled_repos({"o/r"}, "token")
         self.assertEqual(metadata.call_args.kwargs["phase"], scan.PHASE_STUCK)
         labels.assert_called_once_with("fleet-1", ["tier:local", scan.STUCK_LABEL])
+
+    def test_an_integration_branch_that_is_the_default_branch_holds_unclaimed_tickets(self):
+        bead = {"id": "fleet-1", "status": "open", "labels": ["tier:local"],
+                "metadata": {"repo": "o/r", "issue": 1}}
+        declared = {"integration_branch": "main"}
+
+        def api(path, _token):
+            if path == "/repos/o/r":
+                return {"default_branch": "main"}
+            if path.endswith("/contents/.fleet.json"):
+                content = json.dumps(declared)
+                return {"encoding": "base64",
+                        "content": base64.b64encode(content.encode()).decode()}
+            if "/branches/" in path:
+                return {"name": "integration"}
+            if "/contents/" in path:
+                raise HTTPError(path, 404, "missing", {}, None)
+            raise AssertionError(path)
+
+        def save_metadata(_id, **values):
+            bead["metadata"].update(values)
+
+        def save_labels(_id, values):
+            bead["labels"] = values
+
+        from urllib.error import HTTPError
+        with patch.object(scan, "gitea", side_effect=api), \
+             patch.object(scan.beads, "list_all", return_value=[bead]), \
+             patch.object(scan.beads, "set_metadata", side_effect=save_metadata), \
+             patch.object(scan.beads, "set_labels", side_effect=save_labels), \
+             patch("builtins.print"):
+            scan.preflight_enrolled_repos({"o/r"}, "token")
+            held = dict(bead["metadata"])
+            labels = list(bead["labels"])
+            declared["integration_branch"] = "integration"
+            scan.preflight_enrolled_repos({"o/r"}, "token")
+        self.assertEqual(held["phase"], scan.PHASE_STUCK)
+        self.assertIn("integration_branch is 'main', the default branch", held["preflight_blocked"])
+        self.assertEqual(labels, ["tier:local", scan.STUCK_LABEL])
+        # A held bead is never offered to a worker: the dispatch gate counts it stuck.
+        self.assertEqual(bead["metadata"]["phase"], "queued")
+        self.assertEqual(bead["metadata"]["preflight_blocked"], "")
+        self.assertEqual(bead["labels"], ["tier:local"])
 
     def test_fixed_configuration_releases_only_its_preflight_hold(self):
         bead = {"id": "fleet-1", "status": "open",
