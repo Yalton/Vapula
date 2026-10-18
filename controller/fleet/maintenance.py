@@ -760,6 +760,13 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
               else f"{now.isocalendar().year}-W{now.isocalendar().week:02d}")
     last_upkeep = previous.get("last_upkeep_period", previous.get("last_upkeep_month"))
     upkeep_due = last_upkeep != period
+    if upkeep_due:
+        # An upkeep check that did not complete (a gap, its time budget, or
+        # the scan's deadline) is retried with the live check's 1 h, 4 h, 24 h
+        # backoff, not on every scan ahead of sync and dispatch.
+        from . import maintenance_live  # imports this module
+        upkeep_due = maintenance_live.backoff_due(previous.get("upkeep_deferrals", 0),
+                                                  previous.get("upkeep_deferred_at", ""), now)
     # The live-check detection is the scanner's live phase's job, never this
     # scan's: it is only reported as due here, and its period is recorded by
     # record_live_detection once it ran, or left a note. An upstream lead
@@ -834,6 +841,12 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
         # GitHub lookups are shared across repositories for the upkeep period.
         source_cache_before = _read_source_cache(state_dir)
         source_cache = json.loads(json.dumps(source_cache_before))
+        if not dry_run:
+            # Counted as failed until it completes, so a check the scan's
+            # deadline cuts short (ScanTimeout is not an Exception) backs off too.
+            previous["upkeep_deferrals"] = int(previous.get("upkeep_deferrals") or 0) + 1
+            previous["upkeep_deferred_at"] = now.isoformat()
+            _write_state(state_dir, state_path, previous)
         upkeep = maintenance_upkeep.check(
             maintenance_upkeep.UpkeepContext(
                 repo=repo, commit=commit, policy=policy, inventory=result["inventory"] or {},
@@ -856,6 +869,8 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
         # commit, so retrying them would only repeat them.
         if not upkeep["incomplete"]:
             previous["last_upkeep_period"] = period
+            previous.pop("upkeep_deferrals", None)
+            previous.pop("upkeep_deferred_at", None)
         if not dry_run and source_cache != source_cache_before:
             _write_state(state_dir, _source_cache_path(state_dir), source_cache)
     if lead_gap:

@@ -912,6 +912,61 @@ class UpkeepTests(unittest.TestCase):
         self.assertEqual(retry["upkeep_gaps"], [])
         self.assertEqual(state["last_upkeep_period"], "2026-W42")
 
+    def test_a_slow_feed_spends_the_budget_then_stops_with_one_gap(self):
+        # A slow PyPI must not hold discovery past the scan alarm: calls stop at
+        # the budget, what was found still publishes, the rest is one gap.
+        api, now, calls = GiteaFixture(), [0.0], []
+        def slow(url, payload=None):
+            calls.append(url)
+            now[0] += 20
+            return {}
+        def per_call(context):
+            # Like the PyPI producer: each failed call becomes its own gap row.
+            rows = [self.finding("end_of_support")]
+            for number in range(20):
+                try:
+                    context.fetch(f"https://pypi.example.test/{number}")
+                except Exception as exc:  # noqa: BLE001
+                    rows.append(maintenance_upkeep.UpkeepGap(f"PyPI did not answer: {exc}"))
+            return rows
+        def later(context):
+            raise AssertionError("no producer starts once the budget is spent")
+        context = maintenance_upkeep.UpkeepContext("mine/watchtower", "a" * 40, {}, {},
+                                                   lambda name: None, fetch=slow)
+        result = maintenance_upkeep.check(context, api, producers=[per_call, later],
+                                          clock=lambda: now[0])
+        self.assertEqual(len(calls), maintenance_upkeep.BUDGET_SECONDS // 20)
+        self.assertTrue(result["incomplete"])
+        self.assertEqual(result["gaps"], [f"upkeep check ran out of its "
+                                          f"{maintenance_upkeep.BUDGET_SECONDS}s budget; the "
+                                          "rest is retried with backoff"])
+        self.assertEqual(result["created"], 1)
+
+    def test_an_upkeep_check_cut_short_backs_off_instead_of_rerunning_every_scan(self):
+        # The attempt is recorded before the check: the scan's own alarm
+        # (a BaseException) cannot make it run again on the next scan.
+        class Alarm(BaseException):
+            pass
+        api, runs = GiteaFixture(), []
+        def hung(context):
+            runs.append(context.now)
+            raise Alarm()
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(Alarm):
+                self.scan(api, directory, self.NOW, [hung])
+            state = json.loads(next(Path(directory).rglob("*.json")).read_text())
+            self.assertEqual(state["upkeep_deferrals"], 1)
+            # Fifteen minutes later the upkeep check waits for its 1 h backoff.
+            soon = self.scan(api, directory, self.NOW + timedelta(minutes=15), [hung])
+            self.assertEqual(len(runs), 1)
+            self.assertNotIn("upkeep_gaps", soon)
+            # After it, a check that completes records the period and the backoff ends.
+            done = self.scan(api, directory, self.NOW + timedelta(hours=1), [lambda context: []])
+            state = json.loads(next(Path(directory).rglob("*.json")).read_text())
+        self.assertEqual(done["upkeep_gaps"], [])
+        self.assertEqual(state["last_upkeep_period"], "2026-W42")
+        self.assertNotIn("upkeep_deferrals", state)
+
     def test_only_blocking_gaps_make_the_check_incomplete(self):
         api = GiteaFixture()
         context = maintenance_upkeep.UpkeepContext("mine/watchtower", "a" * 40, {}, {},

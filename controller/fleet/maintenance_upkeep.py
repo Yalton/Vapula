@@ -10,11 +10,12 @@ decides whether an issue opens. A producer that fails is a gap, never
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 import json
 from pathlib import Path
 import re
+import time
 from typing import Callable, Iterable, Optional
 
 from . import isolation, maintenance, maintenance_ecosystems
@@ -34,6 +35,16 @@ DECISION_LABEL = "maintenance-decision"
 # advisory assessments ahead of upkeep, and still a maintenance issue.
 MARKER_PREFIX = "maintenance-upkeep"
 MAX_GAP_CHARS = 300
+# The whole upkeep check of one repository runs inside the scan's deadline,
+# before sync and dispatch, so it has a time budget, as maintenance_leads has.
+# Each feed call keeps its own timeout (maintenance.public_json: 20 s; Go's
+# retirement container: 180 s); once the budget is spent no further call or
+# producer starts, and what was not read is a gap that blocks the period.
+BUDGET_SECONDS = 120
+
+
+class BudgetSpent(TimeoutError):
+    """The upkeep check of one repository ran out of its time budget."""
 
 
 @dataclass(frozen=True)
@@ -320,29 +331,57 @@ def _gap(producer, exc, token, verb="did not answer"):
     return f"{name} {verb}: {' '.join(detail.split())}"[:MAX_GAP_CHARS]
 
 
-def check(context, gitea, *, producers=None, dry_run=False, limit=maintenance.MAX_NEW_ISSUES):
+def check(context, gitea, *, producers=None, dry_run=False, limit=maintenance.MAX_NEW_ISSUES,
+          clock=time.monotonic):
     """Run every producer for one repository and publish what they found.
 
     Returns created, deferred, gaps, incomplete and new_issues. `gaps` lists
     every gap and note; `incomplete` is True when any of them blocks the
-    period, and then the caller must not count the period as checked.
+    period, and then the caller must not count the period as checked. Feed
+    calls and producers stop once BUDGET_SECONDS are spent; what they found
+    until then still publishes.
     """
     found, gaps, incomplete = [], [], False
+    deadline = clock() + BUDGET_SECONDS
+    spent = f"upkeep check ran out of its {BUDGET_SECONDS}s budget"
+    fetch = context.fetch
+
+    def budgeted(*args, **kwargs):
+        if clock() >= deadline:
+            raise BudgetSpent(spent)
+        return fetch(*args, **kwargs)
+
+    context = replace(context, fetch=budgeted)
+    out_of_time = False
     for producer in PRODUCERS if producers is None else producers:
+        if clock() >= deadline:
+            out_of_time = True
+            break
         try:
             rows = list(producer(context))
             if not all(isinstance(row, (UpkeepFinding, UpkeepGap)) for row in rows):
                 raise TypeError("producer returned something other than UpkeepFinding")
         except Exception as exc:  # noqa: BLE001 - one source must not hide the others
-            gaps.append(_gap(producer, exc, context.token))
+            if isinstance(exc, BudgetSpent):
+                out_of_time = True
+            else:
+                gaps.append(_gap(producer, exc, context.token))
             incomplete = True
             continue
         found.extend(row for row in rows if isinstance(row, UpkeepFinding))
         for row in rows:
             if isinstance(row, UpkeepGap):
+                if spent in row.detail:
+                    # A producer that reports per call (PyPI per module) would
+                    # list one gap per call left unread: one gap says it.
+                    out_of_time = incomplete = True
+                    continue
                 gaps.append(_gap(producer, row.detail, context.token,
                                  "gap" if row.blocks_period else "note"))
                 incomplete = incomplete or row.blocks_period
+    if out_of_time:
+        gaps.append(spent + "; the rest is retried with backoff")
+        incomplete = True
     new_issues, deferred = [], []
     created = publish_upkeep(context.repo, found, context.token, gitea, dry_run=dry_run,
                              limit=limit, created_rows=new_issues, deferred=deferred)
