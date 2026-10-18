@@ -233,6 +233,16 @@ tar -C "$stage" -cf - worker-image | ssh "$HOST" "rm -rf /tmp/worker-image && ta
   && { { docker image prune -f >/dev/null && ${PRUNE_CACHE} && ${PRUNE_CACHE} && ${PRUNE_CACHE}; } \
        || echo 'could not prune the build cache' >&2; }"
 
+# An image pulled by digest alone has no tag, so the image prune above deletes
+# it as dangling: GO_IMAGE went on 2026-10-18 and every Go scan then timed out
+# pulling 1.25 GB. fleet.pinned_images pulls each digest-pinned image the
+# controller names back and tags it, so a later prune keeps it. A failed pull
+# fails the deploy: the scans would only fail later.
+if ! ssh "$HOST" "PYTHONPATH=${DEST} python3 -m fleet.pinned_images"; then
+  echo "could not pull the controller's pinned images; scans that need them would fail" >&2
+  exit 1
+fi
+
 # Web search for OpenCode workers: an HTTP MCP server (search/compose.yml) in
 # front of the homelab SearXNG on webbox. --remove-orphans drops the local
 # SearXNG this project used to run, and its old secret goes with it.
