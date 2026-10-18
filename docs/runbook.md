@@ -968,6 +968,53 @@ lost piece.
   again, but OpenCode workers are interrupted: their pieces restart, and an
   interrupted lead run is run again.
 
+## Live-check sandbox (Sysbox)
+
+Live checks (maintenance upkeep spec, "The live check") run a repository's
+scenario inside a Docker-in-Docker container with its own engine, never
+against devhost's real Docker socket. That container runs under the Sysbox
+runtime, so the inner `dockerd` works without `--privileged`. Sysbox is
+registered as an extra runtime, `sysbox-runc`. Docker's default runtime stays
+`runc`, so workers and every other container run as before.
+
+`deploy.sh` installs it as its last step with `scripts/sysbox-install.sh`
+(sysbox-ce 0.7.1, the `.deb` from the GitHub release, checked against a
+pinned sha256). Once `docker info` lists `sysbox-runc`, the step does nothing.
+It skips with a warning, and leaves the deploy and devhost as they were, when
+less than 5 GB is free under `/var/lib/docker` (vap-74wp) or the download
+fails. A failed install or verification fails the deploy.
+
+The package's own installer would add `"bip": "172.20.0.1/16"` and a
+172.25.0.0/16 address pool to `/etc/docker/daemon.json` and restart Docker,
+and it refuses while any container exists. That would move docker0 off
+172.17.0.1, where search, the catalog and Vapula's worker listener live, onto
+fleet-workers' 172.20.0.0/16. So the script first writes both keys with
+the values Docker already uses: docker0's current address and Docker's
+built-in pools. The installer then only adds the runtime and reloads `dockerd`
+with SIGHUP, which stops no container. The `daemon.json` from before is kept
+as `/etc/docker/daemon.json.pre-sysbox`. A `bip` or pool list that is already
+set is never changed.
+
+The installer also starts `sysbox-mgr.service` and `sysbox-fs.service`, adds a
+`sysbox` user and raises inotify, keyring and `pid_max` sysctls.
+
+Checks:
+
+```bash
+docker info --format '{{json .Runtimes}}' | jq 'keys'   # includes "sysbox-runc"
+docker info --format '{{.DefaultRuntime}}'               # runc
+systemctl status sysbox-mgr sysbox-fs --no-pager
+docker run --rm --runtime=sysbox-runc docker:29-dind dockerd --version
+# a nested engine, no --privileged:
+docker run -d --name sysbox-smoke --runtime=sysbox-runc docker:29-dind
+docker exec sysbox-smoke sh -c 'until docker info >/dev/null 2>&1; do sleep 1; done; docker run --rm hello-world'
+docker rm -f sysbox-smoke
+```
+
+To remove it: `sudo apt-get purge sysbox-ce`, then take `sysbox-runc` out of
+`runtimes` in `daemon.json` and `sudo kill -HUP $(pidof dockerd)`. Leave `bip`
+and `default-address-pools` in place, since they match Docker's defaults.
+
 ## Open items
 
 - A/B `--lossless` and `--protect-tool-results` against passthrough on the same

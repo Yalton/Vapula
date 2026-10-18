@@ -71,6 +71,9 @@ FAKE_SSH = textwrap.dedent("""\
                    .replace("/etc/systemd", os.environ["FAKE_IO_ETC"]))
         env = {**os.environ, "PATH": os.environ["FAKE_IO_PATH"]}
         sys.exit(subprocess.run(["bash", "-c", command], env=env).returncode)
+    if "sysbox-install.sh" in command:
+        print(os.environ.get("FAKE_SYSBOX_STATE", "sysbox: present"))
+        sys.exit(int(os.environ.get("FAKE_SYSBOX_RC", "0")))
     if command.startswith("systemctl --user is-active"):
         sys.exit(0 if os.environ["FAKE_ACTIVE"] == "yes" else 3)
     if "| sha256sum" in command:
@@ -238,7 +241,7 @@ class DeployTests(unittest.TestCase):
                ok=True, script=None, timer="enabled active", docker_fails=False, scanning="no",
                restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)", eyesol8_rev=None,
                pin_fails=False, beads=None, ports=PORTS_BLOCKED, io_etc=None, io_state=None,
-               args=("--force",), stamp=None, migrate_home=None):
+               args=("--force",), stamp=None, migrate_home=None, sysbox_state=None, sysbox_rc=0):
         with tempfile.TemporaryDirectory() as tmp:
             eyesol8_url, rev = eyesol8_repo(Path(tmp))
             bin_dir = Path(tmp) / "bin"
@@ -292,6 +295,8 @@ class DeployTests(unittest.TestCase):
                    "FAKE_PIN_FAIL": "yes" if pin_fails else "no", "FAKE_PORTS": ports,
                    "FLEET_EYESOL8_REPO": eyesol8_url, "FLEET_EYESOL8_REV": eyesol8_rev or rev,
                    **({} if stamp is None else {"FAKE_STAMP": stamp}),
+                   **({} if sysbox_state is None else {"FAKE_SYSBOX_STATE": sysbox_state}),
+                   "FAKE_SYSBOX_RC": str(sysbox_rc),
                    **migrate_env,
                    **beads_env, **io_env}
             result = subprocess.run(["bash", str(script or snapshot_source() / "deploy.sh"), *args], env=env, text=True,
@@ -1109,6 +1114,31 @@ class DeployTests(unittest.TestCase):
         self.assertIn("could not install the IO accounting drop-ins", result.stderr)
         self.assertNotIn("deploy OK", result.stdout)
 
+    def test_sysbox_is_installed_as_root_last_after_the_port_probe(self):
+        result, log = self.deploy()
+        self.assertIn("sysbox: present", result.stdout)
+        shipped = next(i for i, line in enumerate(log) if line.startswith("scp ") and "sysbox-install.sh" in line)
+        self.assertIn("/tmp/fleet-deploy.ABCDEFGHIJ/", log[shipped])
+        run = self.index(log, "sysbox-install.sh' ")
+        self.assertIn("sudo bash '/tmp/fleet-deploy.ABCDEFGHIJ/sysbox-install.sh' "
+                      "'/tmp/fleet-deploy.ABCDEFGHIJ'", log[run])
+        self.assertLess(shipped, run)
+        self.assertGreater(run, self.index(log, "--network fleet-workers"))
+
+    def test_a_skipped_sysbox_install_only_warns(self):
+        result, _ = self.deploy(sysbox_state="sysbox: skipped: only 3 GB free under /var/lib/docker, 5 GB needed")
+        self.assertIn("only 3 GB free", result.stderr)
+        self.assertIn("live checks cannot run until it is installed", result.stderr)
+        self.assertIn("deploy OK", result.stdout)
+
+    def test_a_failed_sysbox_install_fails_the_deploy(self):
+        for state, rc in (("", 1), ("sysbox-install: docker0 is no longer 172.17.0.1/16", 1), ("garbage", 0)):
+            with self.subTest(state=state):
+                result, _ = self.deploy(sysbox_state=state, sysbox_rc=rc, ok=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("could not install the Sysbox runtime", result.stderr)
+                self.assertNotIn("deploy OK", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -1207,3 +1237,163 @@ class DeployStampTests(unittest.TestCase):
         self.assertIn(head, log[stamp])
         self.assertGreater(stamp, self.index(log, "sudo sha256sum"))
         self.assertLess(stamp, self.index(log, "py_compile"))
+
+
+SYSBOX_FAKE_DOCKER = textwrap.dedent("""\
+    #!/usr/bin/env python3
+    import json, os, sys
+    state = json.load(open(os.environ["FAKE_DOCKER_STATE"]))
+    fmt = sys.argv[sys.argv.index("--format") + 1]
+    if "Runtimes" in fmt:
+        print(json.dumps({name: {"path": name} for name in state["runtimes"]}))
+    else:
+        print(state["default"])
+""")
+# Mirrors the sysbox-ce 0.7.1 package: its config script refuses while
+# containers exist unless daemon.json already sets bip and
+# default-address-pools; otherwise its postinst only adds the runtime.
+SYSBOX_FAKE_APT = textwrap.dedent("""\
+    #!/usr/bin/env python3
+    import json, os, sys
+    with open(os.environ["FAKE_LOG"], "a") as log:
+        log.write("apt-get " + " ".join(sys.argv[1:]) + "\\n")
+    if os.environ.get("FAKE_APT_FAIL"):
+        sys.exit(100)
+    assert os.path.isfile(sys.argv[-1]), sys.argv[-1]
+    config = json.load(open(os.environ["FAKE_DAEMON_JSON"]))
+    if not config.get("bip") or not config.get("default-address-pools"):
+        print("cannot proceed due to existing Docker containers")
+        sys.exit(1)
+    path = os.environ["FAKE_DOCKER_STATE"]
+    state = json.load(open(path))
+    if not os.environ.get("FAKE_NOT_REGISTERED"):
+        state["runtimes"].append("sysbox-runc")
+    state["default"] = os.environ.get("FAKE_NEW_DEFAULT", state["default"])
+    json.dump(state, open(path, "w"))
+""")
+SYSBOX_FAKE_CURL = textwrap.dedent("""\
+    #!/usr/bin/env python3
+    import os, sys
+    with open(os.environ["FAKE_LOG"], "a") as log:
+        log.write("curl " + " ".join(sys.argv[1:]) + "\\n")
+    if os.environ.get("FAKE_CURL_FAIL"):
+        sys.exit(22)
+    open(sys.argv[sys.argv.index("-o") + 1], "w").write("sysbox package\\n")
+""")
+SYSBOX_PAYLOAD_SHA = "62d5ade7d30c3d5c7219533f16d793268017a8c53d497f6043579e98b10e206d"  # of "sysbox package\n"
+DOCKER_DEFAULT_POOLS = [{"base": "172.17.0.0/16", "size": 16}, {"base": "172.18.0.0/16", "size": 16},
+                        {"base": "172.19.0.0/16", "size": 16}, {"base": "172.20.0.0/14", "size": 16},
+                        {"base": "172.24.0.0/14", "size": 16}, {"base": "172.28.0.0/14", "size": 16},
+                        {"base": "192.168.0.0/16", "size": 20}]
+
+
+class SysboxInstallTests(unittest.TestCase):
+    """scripts/sysbox-install.sh against fake docker, apt-get, curl, ip and df."""
+
+    DNS = {"dns": ["192.168.1.78", "1.1.1.1"]}
+
+    def install(self, *, daemon=DNS, runtimes=("io.containerd.runc.v2", "runc"), free_gb=18,
+                sha=None, **fake):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            bin_dir, stage, docker_root = tmp / "bin", tmp / "stage", tmp / "docker"
+            for d in (bin_dir, stage, docker_root):
+                d.mkdir()
+            free_kb = free_gb * 1024 * 1024
+            fakes = {"docker": SYSBOX_FAKE_DOCKER, "apt-get": SYSBOX_FAKE_APT, "curl": SYSBOX_FAKE_CURL,
+                     "ip": "#!/bin/sh\necho '4: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global'\n",
+                     "df": f"#!/bin/sh\necho '  Avail'\necho ' {free_kb}'\n",
+                     "sleep": "#!/bin/sh\n"}
+            for name, body in fakes.items():
+                (bin_dir / name).write_text(body)
+                (bin_dir / name).chmod(0o755)
+            daemon_json = tmp / "etc-docker" / "daemon.json"
+            if daemon is not None:
+                daemon_json.parent.mkdir()
+                daemon_json.write_text(json.dumps(daemon, indent=2) + "\n")
+            docker_state = tmp / "docker-state.json"
+            docker_state.write_text(json.dumps({"runtimes": list(runtimes), "default": "runc"}))
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                   "FAKE_LOG": str(tmp / "log"), "FAKE_DOCKER_STATE": str(docker_state),
+                   "FAKE_DAEMON_JSON": str(daemon_json),
+                   "SYSBOX_DAEMON_JSON": str(daemon_json), "SYSBOX_DOCKER_ROOT": str(docker_root),
+                   "SYSBOX_SHA256": sha or SYSBOX_PAYLOAD_SHA,
+                   **{f"FAKE_{key.upper()}": value for key, value in fake.items()}}
+            result = subprocess.run(["bash", str(SCRIPTS / "sysbox-install.sh"), str(stage)], env=env,
+                                    text=True, capture_output=True, timeout=60)
+            log_path = tmp / "log"
+            self.log = log_path.read_text().splitlines() if log_path.exists() else []
+            self.daemon = json.loads(daemon_json.read_text()) if daemon_json.exists() else None
+            backup = daemon_json.with_name("daemon.json.pre-sysbox")
+            self.backup = json.loads(backup.read_text()) if backup.exists() else None
+            self.runtimes = json.loads(docker_state.read_text())["runtimes"]
+        return result
+
+    def test_pins_the_released_sysbox_ce_package(self):
+        script = (SCRIPTS / "sysbox-install.sh").read_text()
+        self.assertIn("VERSION=0.7.1\n", script)
+        self.assertIn("releases/download/v${VERSION}/sysbox-ce_${VERSION}.linux_amd64.deb", script)
+        self.assertIn("9d6d5484f980d0a17f86c492c1262015c2afb66280bdb97215b79fde6a0261c5", script)
+
+    def test_a_registered_runtime_is_left_alone(self):
+        result = self.install(runtimes=("runc", "sysbox-runc"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "sysbox: present\n")
+        self.assertEqual(self.log, [])
+        self.assertEqual(self.daemon, self.DNS)
+        self.assertIsNone(self.backup)
+
+    def test_low_disk_skips_before_downloading_or_touching_docker(self):
+        result = self.install(free_gb=4)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, r"^sysbox: skipped: only 4 GB free under \S+, 5 GB needed\n$")
+        self.assertEqual(self.log, [])
+        self.assertEqual(self.daemon, self.DNS)
+
+    def test_a_failed_download_skips_without_touching_docker(self):
+        result = self.install(curl_fail="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.startswith("sysbox: skipped: could not download https://github.com/"))
+        self.assertFalse([line for line in self.log if line.startswith("apt-get")])
+        self.assertEqual(self.daemon, self.DNS)
+        self.assertIsNone(self.backup)
+
+    def test_a_package_with_another_hash_is_never_installed(self):
+        result = self.install(sha="0" * 64)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match the pinned sha256", result.stderr)
+        self.assertFalse([line for line in self.log if line.startswith("apt-get")])
+        self.assertEqual(self.daemon, self.DNS)
+
+    def test_install_keeps_dockers_current_network_so_docker_is_not_restarted(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "sysbox: installed 0.7.1\n")
+        self.assertEqual(self.daemon, {**self.DNS, "bip": "172.17.0.1/16",
+                                       "default-address-pools": DOCKER_DEFAULT_POOLS})
+        self.assertEqual(self.backup, self.DNS)
+        apt = [line for line in self.log if line.startswith("apt-get")]
+        self.assertEqual(len(apt), 1)
+        self.assertTrue(apt[0].endswith("/sysbox-ce_0.7.1.linux_amd64.deb"), apt[0])
+        self.assertIn("sysbox-runc", self.runtimes)
+
+    def test_a_bip_or_pools_already_set_are_kept(self):
+        mine = {"bip": "10.9.0.1/24", "default-address-pools": [{"base": "10.10.0.0/16", "size": 24}]}
+        result = self.install(daemon=mine)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.daemon, mine)
+
+    def test_a_missing_daemon_json_is_created(self):
+        result = self.install(daemon=None)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.daemon, {"bip": "172.17.0.1/16", "default-address-pools": DOCKER_DEFAULT_POOLS})
+
+    def test_a_failed_or_unverified_install_fails(self):
+        cases = ({"apt_fail": "1"}, {"not_registered": "1"}, {"new_default": "sysbox-runc"})
+        for fake, message in zip(cases, ("apt-get could not install", "does not list sysbox-runc",
+                                         "default runtime is no longer runc")):
+            with self.subTest(**fake):
+                result = self.install(**fake)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("sysbox: installed", result.stdout)

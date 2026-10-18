@@ -528,4 +528,17 @@ if [[ "$ports" != *"8801 open"* ]]; then
   echo "worker listener 172.17.0.1:8801 is not up yet; it starts with Vapula's next restart" >&2
 fi
 echo "worker ports: $(tr '\n' ' ' <<<"$ports")"
+
+# The Sysbox runtime for live checks (vap-cxyn.9; docs/runbook.md, "Live-check
+# sandbox"). Last, so a failed install can stop nothing else this deploy does.
+# Nothing uses it while it is missing, so a skip (low disk, no download) only
+# warns; a failed install fails the deploy, because it may have left dpkg or
+# daemon.json half done.
+scp "$SRC/scripts/sysbox-install.sh" "$HOST:$remote_stage/"
+sysbox_state="$(ssh "$HOST" "sudo bash '$remote_stage/sysbox-install.sh' '$remote_stage'")" || sysbox_state=""
+case "$sysbox_state" in
+  "sysbox: present"|"sysbox: installed "*) echo "$sysbox_state" ;;
+  "sysbox: skipped: "*) echo "${sysbox_state}; live checks cannot run until it is installed" >&2 ;;
+  *) echo "could not install the Sysbox runtime: ${sysbox_state:-no output}" >&2; exit 1 ;;
+esac
 echo "deploy OK"
