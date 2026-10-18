@@ -89,6 +89,8 @@ FAKE_SSH = textwrap.dedent("""\
         print(os.environ.get("FAKE_BD_VERSION", "bd version 1.3.0 (f45b249ce)"))
     elif "-m fleet.pin_worker_image" in command:
         sys.exit(1 if os.environ.get("FAKE_PIN_FAIL") == "yes" else 0)
+    elif "-m fleet.pinned_images" in command:
+        sys.exit(1 if os.environ.get("FAKE_PINNED_FAIL") == "yes" else 0)
     elif "install -m 0644 /tmp/vapula.service" in command:
         print("vapula: migrate" if "FAKE_MIGRATE_HOME" in os.environ else "vapula: enabled")
     elif "disable --now fleet-messenger.service" in command:
@@ -240,7 +242,7 @@ class DeployTests(unittest.TestCase):
     def deploy(self, *, active="yes", before="a", after="b", workers="", direct="", icc="false",
                ok=True, script=None, timer="enabled active", docker_fails=False, scanning="no",
                restart_rc=0, bd_version="bd version 1.3.0 (f45b249ce)", eyesol8_rev=None,
-               pin_fails=False, beads=None, ports=PORTS_BLOCKED, io_etc=None, io_state=None,
+               pin_fails=False, pinned_fails=False, beads=None, ports=PORTS_BLOCKED, io_etc=None, io_state=None,
                args=("--force",), stamp=None, migrate_home=None, sysbox_state=None, sysbox_rc=0):
         with tempfile.TemporaryDirectory() as tmp:
             eyesol8_url, rev = eyesol8_repo(Path(tmp))
@@ -293,6 +295,7 @@ class DeployTests(unittest.TestCase):
                    "FAKE_DOCKER_FAIL": "1" if docker_fails else "", "FAKE_SCANNING": scanning,
                    "FAKE_RESTART_RC": str(restart_rc), "FAKE_BD_VERSION": bd_version,
                    "FAKE_PIN_FAIL": "yes" if pin_fails else "no", "FAKE_PORTS": ports,
+                   "FAKE_PINNED_FAIL": "yes" if pinned_fails else "no",
                    "FLEET_EYESOL8_REPO": eyesol8_url, "FLEET_EYESOL8_REV": eyesol8_rev or rev,
                    **({} if stamp is None else {"FAKE_STAMP": stamp}),
                    **({} if sysbox_state is None else {"FAKE_SYSBOX_STATE": sysbox_state}),
@@ -661,6 +664,21 @@ class DeployTests(unittest.TestCase):
         self.assertLess(build.index("worker-image.env"), build.index("docker image prune -f"))
         self.assertLess(build.index("docker image prune -f"), build.index("docker builder prune"))
         self.assertIn("|| echo 'could not prune the build cache' >&2", build)
+
+    def test_pinned_images_are_pulled_back_after_the_prune_and_before_the_scan_timer(self):
+        _, log = self.deploy()
+        build = self.index(log, "docker build")
+        pinned = self.index(log, "-m fleet.pinned_images")
+        self.assertIn("docker image prune -f", log[build])
+        self.assertLess(build, pinned)
+        self.assertIn("PYTHONPATH=$HOME/agent-fleet/controller python3 -m fleet.pinned_images", log[pinned])
+        self.assertLess(pinned, self.index(log, "enable --now agent-fleet-scan.timer"))
+
+    def test_a_failed_pinned_image_pull_fails_the_deploy(self):
+        result, log = self.deploy(pinned_fails=True, ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not pull the controller's pinned images", result.stderr)
+        self.assertFalse(any("enable --now agent-fleet-scan.timer" in line for line in log))
 
     def test_missing_active_messenger_image_stops_before_build(self):
         result, log = self.deploy(pin_fails=True, ok=False)

@@ -114,13 +114,14 @@ class PolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(maintenance.shutil, "which", return_value=None), \
                 patch.object(maintenance.subprocess, "run") as run:
-            run.side_effect = [subprocess.TimeoutExpired("docker run", 1),
+            run.side_effect = [subprocess.CompletedProcess(["docker", "image"], 0, "", ""),
+                               subprocess.TimeoutExpired("docker run", 1),
                                subprocess.CompletedProcess(["docker", "rm"], 0, "", "")]
             with self.assertRaises(subprocess.TimeoutExpired):
                 maintenance._run_go(["list", "-m", "-json", "all"], directory,
                                     {"PATH": "/bin"}, 1)
-            launch = run.call_args_list[0].args[0]
-            cleanup = run.call_args_list[1].args[0]
+            launch = run.call_args_list[1].args[0]
+            cleanup = run.call_args_list[2].args[0]
             self.assertIn("--name", launch)
             self.assertEqual(cleanup[:3], ["docker", "rm", "-f"])
             self.assertEqual(cleanup[3], launch[launch.index("--name") + 1])

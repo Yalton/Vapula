@@ -17,6 +17,7 @@ import tempfile
 import urllib.error
 import uuid
 
+from . import isolation
 from .maintenance_ecosystems import ECOSYSTEMS, Component, DependencyGrowth, Inventory, Reach
 
 GO_IMAGE = ("golang:1.26.8-bookworm@sha256:"
@@ -48,6 +49,9 @@ def _run_go(arguments, directory, environment, timeout):
     # The fleet host does not install a Go toolchain. Only this disposable
     # module-input directory is mounted; module downloads go to container /tmp.
     docker = os.environ.get("FLEET_DOCKER", "docker")
+    # A cold pull of GO_IMAGE (over 1 GB) would eat the timeout of the run.
+    # A failed pull raises InfrastructureError: a scan gap, not a bad go.mod.
+    isolation.pull_missing(GO_IMAGE, docker)
     name = "fleet-go-inventory-" + uuid.uuid4().hex[:12]
     command = [
         docker, "run", "--rm", "--name", name, "--network", "bridge",
@@ -118,6 +122,7 @@ def go_inventory(go_mod, go_sum=None):
 def _govulncheck_source(workspace):
     """Analyze pinned source in a credential-free container, with no host writes."""
     docker = os.environ.get("FLEET_DOCKER", "docker")
+    isolation.pull_missing(GO_IMAGE, docker)
     name = "fleet-govulncheck-" + uuid.uuid4().hex[:12]
     command = [
         docker, "run", "--rm", "--name", name, "--network", "bridge",
