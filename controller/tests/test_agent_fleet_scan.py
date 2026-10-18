@@ -5231,7 +5231,8 @@ class BeadWorkerTests(unittest.TestCase):
                       maintenance_target_component="golang.org/x/text",
                       candidate_workspace="/projects/c", candidate_branch="fix/issue-29",
                       starting_sha="base", **worker_metadata())
-        with patch.object(scan, "worker_terminal_status", return_value="ERROR"), \
+        with patch.object(scan, "maintenance_policy", return_value=None), \
+                patch.object(scan, "worker_terminal_status", return_value="ERROR"), \
                 patch.object(scan.server_beads, "held", return_value=True), \
                 patch.object(scan, "stop_and_revoke"), \
                 patch.object(scan.isolation, "reclaim_candidate"), \
@@ -5269,7 +5270,8 @@ class BeadWorkerTests(unittest.TestCase):
                       maintenance_target_component="example.test/kiloton",
                       candidate_workspace="/projects/c", candidate_branch="fix/issue-30",
                       starting_sha="base", **worker_metadata())
-        with patch.object(scan, "worker_terminal_status", return_value="ERROR"), \
+        with patch.object(scan, "maintenance_policy", return_value=None), \
+                patch.object(scan, "worker_terminal_status", return_value="ERROR"), \
                 patch.object(scan.server_beads, "held", return_value=True), \
                 patch.object(scan, "stop_and_revoke"), \
                 patch.object(scan.isolation, "reclaim_candidate"), \

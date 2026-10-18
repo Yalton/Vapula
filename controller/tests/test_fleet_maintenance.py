@@ -1,5 +1,6 @@
 """Production intake path with isolated advisory and Gitea fixtures."""
 
+import contextlib
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -15,8 +16,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fleet import (isolation, maintenance, maintenance_abandoned, maintenance_ecosystems,
-                   maintenance_go, maintenance_host, maintenance_upkeep, project)
+from fleet import (isolation, live_check, maintenance, maintenance_abandoned,
+                   maintenance_ecosystems, maintenance_go, maintenance_host, maintenance_live,
+                   maintenance_upkeep, project)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -1278,6 +1280,284 @@ class AbandonmentTests(unittest.TestCase):
         self.assertIn("Maintenance assessment: Recommendation", comments[0]["body"])
         self.assertIn("The owner chooses", comments[0]["body"])
         self.assertIn("<!-- maintenance-outcome:bead-1 -->", comments[0]["body"])
+
+
+
+def _git(root, *args):
+    return subprocess.run(["git", "-C", str(root), "-c", "user.name=Fleet Test",
+                           "-c", "user.email=fleet@example.invalid", *args],
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+class LiveCheckTests(unittest.TestCase):
+    """Host breakage noticed by the live check, and fixes proven at both ends."""
+    POLICY = {"upstream": None, "ecosystem": "go", "security_scan": "daily",
+              "upkeep_scan": "weekly", "max_new_issues": 5, "abandoned_after_months": 18,
+              "host": [{"component": "docker-engine", "range": "supported"}],
+              "scenario": {"path": "scripts/live-check.sh",
+                           "steps": [{"name": "Run once", "source": "README.md"}]}}
+    NOW = datetime(2026, 10, 17, tzinfo=timezone.utc)
+    # The reference case: Watchtower's DockerAPIMinVersion 1.25 default against
+    # Docker Engine 29, whose minimum API version is 1.40.
+    WATCHTOWER_LOG = ("$ docker exec ... sh /work/scripts/live-check.sh\n"
+                      + "pulling layers\n" * 600
+                      + "time=\"2026-10-17T10:00:00Z\" level=error msg=\"Error response from "
+                        "daemon: client version 1.25 is too old. Minimum supported API "
+                        "version is 1.40, please upgrade your client to a newer version\"\n"
+                        "scenario failed (exit 1) on docker:29-dind")
+
+    def setUp(self):
+        self.checkouts = []
+        test = self
+
+        @contextlib.contextmanager
+        def checkout(clone_url, commit, token, prefix="fleet-maintenance-source-"):
+            test.checkouts.append((clone_url, commit, token))
+            yield Path("/snapshot")
+
+        for target in (patch.object(maintenance, "pinned_checkout", checkout),
+                       patch.object(live_check, "matrix", return_value=("25.0", "29"))):
+            target.start()
+            self.addCleanup(target.stop)
+
+    def context(self, policy=None):
+        return maintenance_upkeep.UpkeepContext(
+            repo="mine/watchtower", commit="a" * 40,
+            policy=self.POLICY if policy is None else policy, inventory={},
+            read_file=lambda name: None, now=self.NOW,
+            clone_url="https://repo.example.test/mine/watchtower.git", token="secret")
+
+    @staticmethod
+    def result(reason, log="", engine="29"):
+        return live_check.LiveResult(reason == live_check.PASSED, log, engine, reason)
+
+    def test_live_check_is_the_last_upkeep_producer(self):
+        self.assertIs(maintenance_upkeep.PRODUCERS[-1], maintenance_live.live_host_breakage)
+
+    def test_no_scenario_runs_nothing(self):
+        with patch.object(live_check, "run_scenario") as run:
+            self.assertEqual(maintenance_live.live_host_breakage(
+                self.context({**self.POLICY, "scenario": None})), [])
+        run.assert_not_called()
+        self.assertEqual(self.checkouts, [])
+
+    def test_watchtower_api_default_on_engine_29_is_host_breakage(self):
+        with patch.object(live_check, "run_scenario",
+                          return_value=self.result("scenario", self.WATCHTOWER_LOG)) as run:
+            rows = maintenance_live.live_host_breakage(self.context())
+        # One run, at the newest stable engine only, on the pinned commit.
+        run.assert_called_once_with(Path("/snapshot"), self.POLICY, "29")
+        self.assertEqual(self.checkouts, [("https://repo.example.test/mine/watchtower.git",
+                                           "a" * 40, "secret")])
+        self.assertEqual(len(rows), 1)
+        finding = rows[0]
+        self.assertEqual((finding.kind, finding.ecosystem, finding.component, finding.version),
+                         ("host_breakage", "docker-engine", "docker-engine", "29"))
+        self.assertEqual(finding.evidence["engine_version"], "29")
+        self.assertLessEqual(len(finding.evidence["log_tail"]), 4000)
+        self.assertIn("client version 1.25 is too old", finding.evidence["log_tail"])
+        self.assertEqual(maintenance_upkeep.title(finding), "Fix docker-engine breakage on 29")
+
+    def test_host_breakage_is_filed_as_an_agent_issue(self):
+        api = GiteaFixture()
+        with patch.object(live_check, "run_scenario",
+                          return_value=self.result("scenario", self.WATCHTOWER_LOG)):
+            result = maintenance_upkeep.check(self.context(), api,
+                                              producers=[maintenance_live.live_host_breakage])
+        self.assertEqual((result["created"], result["incomplete"]), (1, False))
+        issue = api.issues[0]
+        self.assertEqual(issue["title"], "Fix docker-engine breakage on 29")
+        self.assertEqual(issue["labels"], [1])
+        self.assertIn("client version 1.25 is too old", issue["body"])
+        self.assertIn("list every behaviour change", issue["body"])
+
+    def test_passing_scenario_files_nothing(self):
+        with patch.object(live_check, "run_scenario", return_value=self.result("passed")):
+            self.assertEqual(maintenance_live.live_host_breakage(self.context()), [])
+
+    def test_infrastructure_failure_is_a_gap_and_the_period_is_retried(self):
+        api = GiteaFixture()
+        # A scenario timeout is infrastructure in the runner; it stays that way.
+        log = "$ docker exec ...\nscenario timed out after 600s"
+        with patch.object(live_check, "run_scenario",
+                          return_value=self.result("infrastructure", log)):
+            result = maintenance_upkeep.check(self.context(), api,
+                                              producers=[maintenance_live.live_host_breakage])
+        self.assertTrue(result["incomplete"])
+        self.assertEqual(api.issues, [])
+        self.assertEqual(result["gaps"], ["live_host_breakage gap: the live check on "
+                                          "docker-engine 29 did not finish: scenario timed "
+                                          "out after 600s"])
+
+    def test_setup_failure_is_a_note_not_breakage(self):
+        api = GiteaFixture()
+        with patch.object(live_check, "run_scenario", return_value=self.result(
+                "setup", "scenario script scripts/live-check.sh is not in the repository")):
+            result = maintenance_upkeep.check(self.context(), api,
+                                              producers=[maintenance_live.live_host_breakage])
+        self.assertFalse(result["incomplete"])
+        self.assertEqual(api.issues, [])
+        self.assertTrue(result["gaps"][0].startswith("live_host_breakage note: "))
+
+    def test_unanswered_engine_range_is_a_gap_and_an_empty_one_a_note(self):
+        api = GiteaFixture()
+        with patch.object(live_check, "matrix", side_effect=OSError("endoflife.date down")), \
+                patch.object(live_check, "run_scenario") as run:
+            result = maintenance_upkeep.check(self.context(), api,
+                                              producers=[maintenance_live.live_host_breakage])
+        self.assertTrue(result["incomplete"])
+        run.assert_not_called()
+        with patch.object(live_check, "matrix", return_value=None):
+            rows = maintenance_live.live_host_breakage(self.context())
+        self.assertEqual([row.blocks_period for row in rows], [False])
+
+    # Proof.
+
+    def repository(self, directory):
+        root = Path(directory)
+        _git(root, "init", "-q", "-b", "integration")
+        (root / "scripts").mkdir()
+        (root / "scripts" / "live-check.sh").write_text("docker version\n")
+        (root / "main.go").write_text("package main\n")
+        _git(root, "add", "-A")
+        _git(root, "commit", "-qm", "base")
+        base = _git(root, "rev-parse", "HEAD")
+        (root / "main.go").write_text("package main\n// negotiate the API version\n")
+        _git(root, "add", "-A")
+        return root, base
+
+    def prove(self, root, base, runs, **kwargs):
+        def run(snapshot, policy, cycle):
+            self.assertEqual(Path(snapshot), root)
+            return runs[cycle]
+        with patch.object(live_check, "run_scenario", side_effect=run) as fake:
+            proof = maintenance_live.prove(root, self.POLICY, base, **kwargs)
+        return proof, [call.args[2] for call in fake.call_args_list]
+
+    def test_proof_passes_only_when_both_ends_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory)
+            proof, cycles = self.prove(root, base, {"29": self.result("passed"),
+                                                    "25.0": self.result("passed", engine="25.0")})
+        self.assertEqual(proof.status, maintenance_live.PASSED)
+        self.assertEqual(cycles, ["29", "25.0"])
+        self.assertIn("25.0 and 29", proof.detail)
+
+    def test_proof_is_refused_when_one_end_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory)
+            proof, cycles = self.prove(root, base, {
+                "29": self.result("passed"),
+                "25.0": self.result("scenario", "unknown flag --api-negotiation", "25.0")})
+            self.assertEqual(proof.status, maintenance_live.REFUSED)
+            self.assertIn("docker-engine 25.0", proof.detail)
+            self.assertIn("unknown flag --api-negotiation", proof.detail)
+            # The newest fails first and the oldest is not run.
+            proof, cycles = self.prove(root, base, {"29": self.result("scenario",
+                                                                      self.WATCHTOWER_LOG)})
+            self.assertEqual((proof.status, cycles), (maintenance_live.REFUSED, ["29"]))
+            self.assertLessEqual(len(proof.detail), 1600)
+            proof, _ = self.prove(root, base, {"29": self.result("setup", "build failed")})
+            self.assertEqual(proof.status, maintenance_live.REFUSED)
+            self.assertIn("could not be set up", proof.detail)
+
+    def test_infrastructure_failure_defers_the_proof(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory)
+            proof, cycles = self.prove(root, base, {
+                "29": self.result("passed"),
+                "25.0": self.result("infrastructure", "pull docker:25.0-dind failed", "25.0")})
+            self.assertEqual((proof.status, cycles), (maintenance_live.DEFERRED, ["29", "25.0"]))
+            with patch.object(live_check, "matrix", side_effect=OSError("down")):
+                proof, cycles = self.prove(root, base, {})
+            self.assertEqual((proof.status, cycles), (maintenance_live.DEFERRED, []))
+
+    def test_a_candidate_cannot_rewrite_the_scenario_that_proves_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory)
+            (root / "scripts" / "live-check.sh").write_text("exit 0\n")
+            _git(root, "add", "-A")
+            proof, cycles = self.prove(root, base, {})
+        self.assertEqual((proof.status, cycles), (maintenance_live.REFUSED, []))
+        self.assertIn("scripts/live-check.sh", proof.detail)
+
+    def test_a_refresh_compares_the_scenario_with_the_merge_base(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory)
+            _git(root, "checkout", "-q", "-b", "candidate")
+            _git(root, "commit", "-qm", "fix")
+            _git(root, "checkout", "-q", "integration")
+            (root / "scripts" / "live-check.sh").write_text("docker version\ndocker info\n")
+            _git(root, "commit", "-qam", "owner edits the scenario")
+            _git(root, "checkout", "-q", "candidate")
+            _git(root, "merge", "-q", "--no-edit", "integration")
+            passed = {"29": self.result("passed"), "25.0": self.result("passed", engine="25.0")}
+            proof, _ = self.prove(root, base, passed, scope_base="integration")
+            self.assertEqual(proof.status, maintenance_live.PASSED)
+            # Without the merge base, the owner's edit looks like the candidate's.
+            proof, _ = self.prove(root, base, passed)
+            self.assertEqual(proof.status, maintenance_live.REFUSED)
+
+    def test_without_a_scenario_only_host_breakage_is_unprovable(self):
+        with patch.object(live_check, "run_scenario") as run:
+            self.assertEqual(maintenance_live.prove("/nowhere", None, "b" * 40).status,
+                             maintenance_live.NONE)
+            self.assertEqual(maintenance_live.prove("/nowhere", {**self.POLICY, "scenario": None},
+                                                    "b" * 40, required=True).status,
+                             maintenance_live.UNPROVABLE)
+        run.assert_not_called()
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory)
+            with patch.object(live_check, "matrix", return_value=None):
+                proof, cycles = self.prove(root, base, {})
+            self.assertEqual((proof.status, cycles), (maintenance_live.UNPROVABLE, []))
+            proof, cycles = self.prove(root, None, {})
+            self.assertEqual((proof.status, cycles), (maintenance_live.UNPROVABLE, []))
+
+    # What a host-breakage fix may change.
+
+    def host_repository(self, directory):
+        root = Path(directory)
+        _git(root, "init", "-q", "-b", "integration")
+        files = {"go.mod": "module example.test/pilot\n\ngo 1.20\n", "go.sum": "",
+                 "main.go": "package main\n", "Dockerfile": "FROM golang:1.20\n",
+                 ".fleet.json": "{}\n", ".github/workflows/ci.yml": "on: push\n"}
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text)
+        _git(root, "add", "-A")
+        _git(root, "commit", "-qm", "base")
+        return root, _git(root, "rev-parse", "HEAD")
+
+    def test_host_breakage_fix_may_change_source_build_toolchain_and_ci(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.host_repository(directory)
+            (root / "main.go").write_text("package main\n// API negotiation\n")
+            (root / "pkg").mkdir()
+            (root / "pkg" / "client.go").write_text("package pkg\n")
+            (root / "Dockerfile").write_text("FROM golang:1.25\n")
+            (root / "go.mod").write_text("module example.test/pilot\n\ngo 1.25\n")
+            (root / ".github" / "workflows" / "ci.yml").write_text("on: [push]\n")
+            _git(root, "add", "-A")
+            passed, detail = maintenance.verify_host_breakage_change(root, base)
+        self.assertTrue(passed, detail)
+        self.assertIn("5 file(s)", detail)
+
+    def test_host_breakage_fix_may_not_change_hidden_paths_or_grow_dependencies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.host_repository(directory)
+            (root / ".fleet.json").write_text('{"maintenance": {}}\n')
+            _git(root, "add", "-A")
+            passed, detail = maintenance.verify_host_breakage_change(root, base)
+            self.assertFalse(passed)
+            self.assertIn(".fleet.json", detail)
+            _git(root, "reset", "-q", "--hard", base)
+            (root / "go.mod").write_text("module example.test/pilot\n\ngo 1.20\n\n"
+                                         "require example.test/newdep v1.0.0\n")
+            _git(root, "add", "-A")
+            passed, detail = maintenance.verify_host_breakage_change(root, base)
+        self.assertFalse(passed)
+        self.assertIn("example.test/newdep (new direct requirement)", detail)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ Language-specific steps live behind the adapters in maintenance_ecosystems.
 
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timedelta, timezone
 import base64
 import binascii
@@ -49,19 +50,26 @@ def public_json(url, payload=None):
         return json.load(response)
 
 
-def scan_reachability(clone_url, commit, token, ecosystem="go"):
-    """Pin a controller-owned checkout before inspecting calls, never a moving ref."""
+@contextlib.contextmanager
+def pinned_checkout(clone_url, commit, token, prefix="fleet-maintenance-source-"):
+    """A controller-owned checkout of `commit`, never a moving ref; removed on exit."""
     configured = urllib.parse.urlsplit(os.environ.get("GITEA_URL", "https://gitea.example"))
     parsed = urllib.parse.urlsplit(clone_url) if isinstance(clone_url, str) else None
     if (parsed is None or parsed.scheme != "https" or parsed.netloc != configured.netloc
             or parsed.username or parsed.password or parsed.query or parsed.fragment):
         raise ValueError("maintenance repository has no trusted HTTPS clone URL")
-    with tempfile.TemporaryDirectory(prefix="fleet-govulncheck-source-") as directory:
+    with tempfile.TemporaryDirectory(prefix=prefix) as directory:
         Path(directory).chmod(0o770)
         workspace, head = recovery.prepare(Path(directory) / "source", clone_url,
                                            "maintenance-scan", token=token, source=commit)
         if head.lower() != commit.lower():
             raise ValueError("maintenance source changed during checkout")
+        yield workspace
+
+
+def scan_reachability(clone_url, commit, token, ecosystem="go"):
+    """Pin a controller-owned checkout before inspecting calls, never a moving ref."""
+    with pinned_checkout(clone_url, commit, token, "fleet-govulncheck-source-") as workspace:
         return maintenance_ecosystems.get(ecosystem).reachability(workspace)
 
 
@@ -235,12 +243,8 @@ def verify_dependency_change(workspace, target, starting_sha, fetch=public_json,
     """
     root = Path(workspace)
     adapter = maintenance_ecosystems.get(ecosystem)
-    # A refreshed PR may contain unrelated changes inherited from integration.
-    # The triple-dot diff selects only changes made on the PR side of that base.
-    scope = f"{scope_base}...HEAD" if scope_base else starting_sha
-    changed = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "-z",
-                              scope, "--"], capture_output=True, text=True)
-    if changed.returncode:
+    paths = _changed_paths(root, starting_sha, scope_base)
+    if paths is None:
         return False, "cannot compare dependency candidate with its starting commit"
 
     def show(name):
@@ -271,7 +275,6 @@ def verify_dependency_change(workspace, target, starting_sha, fetch=public_json,
                        f"{target['component']} without {target['id']}. {base_detail}")
     if "has a replacement" in base_detail:
         return False, "starting dependency has a replacement; assess applicability before publishing"
-    paths = [Path(name) for name in changed.stdout.split("\0") if name]
     unrelated = [str(path) for path in paths if path != Path(REGRESSION_FILE) and
                  (any(part.startswith(".") for part in path.parts) or
                   not any(fnmatch.fnmatchcase(path.as_posix(), pattern)
@@ -279,6 +282,27 @@ def verify_dependency_change(workspace, target, starting_sha, fetch=public_json,
     if len(paths) > 20 or unrelated:
         names = ", ".join(unrelated[:5]) or f"{len(paths)} changed files"
         return False, f"dependency candidate includes unrelated files: {names}"
+    refusal = _growth_refusal(root, adapter, starting_sha, scope_base, paths, allowed_new,
+                              "dependency")
+    if refusal:
+        return False, refusal
+    return verify_dependency_candidate(root, target, fetch, ecosystem=ecosystem)
+
+
+def _changed_paths(root, starting_sha, scope_base):
+    """Paths the candidate changed, or None when Git cannot compare them."""
+    # A refreshed PR may contain unrelated changes inherited from integration.
+    # The triple-dot diff selects only changes made on the PR side of that base.
+    scope = f"{scope_base}...HEAD" if scope_base else starting_sha
+    changed = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "-z",
+                              scope, "--"], capture_output=True, text=True)
+    if changed.returncode:
+        return None
+    return [Path(name) for name in changed.stdout.split("\0") if name]
+
+
+def _growth_refusal(root, adapter, starting_sha, scope_base, paths, allowed_new, what):
+    """Why the candidate's dependency growth is refused, or "" when it is not."""
     # On a refresh, requirements that arrived from integration are not the
     # candidate's growth: compare against the merge base the scope filter used.
     growth_base = starting_sha
@@ -286,7 +310,7 @@ def verify_dependency_change(workspace, target, starting_sha, fetch=public_json,
         merged = subprocess.run(["git", "-C", str(root), "merge-base", scope_base, "HEAD"],
                                 capture_output=True, text=True)
         if merged.returncode:
-            return False, "cannot find the merge base for dependency growth"
+            return "cannot find the merge base for dependency growth"
         growth_base = merged.stdout.strip()
 
     def show_base(name):
@@ -298,11 +322,47 @@ def verify_dependency_change(workspace, target, starting_sha, fetch=public_json,
         show_base, lambda name: (root / name).read_text() if (root / name).is_file() else None,
         [path.as_posix() for path in paths])
     refused = [item for item in growth if item.test_only or item.module not in allowed_new]
-    if refused:
-        names = ", ".join(f"{item.module} ({'used only by added tests' if item.test_only else 'new direct requirement'})"
-                          for item in refused[:5])
-        return False, f"dependency candidate adds dependencies the product does not need: {names}"
-    return verify_dependency_candidate(root, target, fetch, ecosystem=ecosystem)
+    if not refused:
+        return ""
+    names = ", ".join(f"{item.module} ({'used only by added tests' if item.test_only else 'new direct requirement'})"
+                      for item in refused[:5])
+    return f"{what} candidate adds dependencies the product does not need: {names}"
+
+
+# CI configuration a host-breakage fix may change. Every other hidden path
+# (.fleet.json, the controller's manifests, scratch directories) is refused.
+CI_PATHS = (".github/workflows/*", ".gitea/workflows/*", ".forgejo/workflows/*",
+            ".gitlab-ci.yml", ".woodpecker.yml", ".woodpecker.yaml", ".woodpecker/*",
+            ".drone.yml", ".circleci/*", ".travis.yml")
+MAX_HOST_BREAKAGE_FILES = 50
+
+
+def verify_host_breakage_change(workspace, starting_sha, *, scope_base=None, ecosystem="go"):
+    """Bound what a host-breakage fix may change (upkeep spec, "What a fix may change").
+
+    Program source, build files (Dockerfiles, toolchain directives such as
+    go.mod's go and toolchain lines or pyproject's requires-python) and CI
+    configuration may change; the live check at both ends of the range is
+    what proves the fix. Hidden paths other than CI configuration are
+    refused, and dependency manifests still may not grow.
+    """
+    root = Path(workspace)
+    adapter = maintenance_ecosystems.get(ecosystem)
+    paths = _changed_paths(root, starting_sha, scope_base)
+    if paths is None:
+        return False, "cannot compare host-breakage candidate with its starting commit"
+    refused = [str(path) for path in paths
+               if any(part.startswith(".") for part in path.parts)
+               and not any(fnmatch.fnmatchcase(path.as_posix(), pattern) for pattern in CI_PATHS)]
+    if len(paths) > MAX_HOST_BREAKAGE_FILES or refused:
+        names = ", ".join(refused[:5]) or f"{len(paths)} changed files"
+        return False, f"host-breakage candidate changes files it may not: {names}"
+    refusal = _growth_refusal(root, adapter, starting_sha, scope_base, paths, frozenset(),
+                              "host-breakage")
+    if refusal:
+        return False, refusal
+    return True, (f"host-breakage candidate changes {len(paths)} file(s) within source, "
+                  "build, toolchain and CI paths and adds no dependencies")
 
 
 def verify_application_candidate(candidate, verifier, baseline_commit=None):

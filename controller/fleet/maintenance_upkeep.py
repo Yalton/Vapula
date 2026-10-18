@@ -322,3 +322,9 @@ from . import maintenance_abandoned  # noqa: E402
 from .maintenance_abandoned import abandoned, abandoned_dependencies  # noqa: E402,F401
 
 PRODUCERS.append(abandoned_dependencies)
+
+# Host breakage, from the live check at the newest stable engine. Last: it is
+# the slowest producer, and the others must still publish if it raises.
+from . import maintenance_live  # noqa: E402
+
+PRODUCERS.append(maintenance_live.live_host_breakage)

@@ -43,7 +43,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, beads, broker_client, isolation, launch, maintenance, maintenance_view, merge, vapula_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
+from fleet import bead_work, beads, broker_client, isolation, launch, maintenance, maintenance_live, maintenance_view, merge, vapula_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 
 # Configuration comes from the environment when present, so tests and the host
@@ -1217,10 +1217,14 @@ def merge_ready_pulls(repo, branch, bot, token):
 
 
 # Upkeep kinds whose fixes no controller check proves yet (retirement gone
-# from the resolved graph, live check at both ends). Their candidates fail
-# closed instead of publishing on verify_command alone.
-UNPROVEN_TARGET_KINDS = frozenset({"end_of_support", "host_breakage", "owner_decision",
-                                   "missing_lockfile"})
+# from the resolved graph). Their candidates fail closed instead of publishing
+# on verify_command alone. Host-breakage fixes are proven by the live check at
+# both ends of the supported range (fleet/maintenance_live.py).
+UNPROVEN_TARGET_KINDS = frozenset({"end_of_support", "owner_decision", "missing_lockfile"})
+
+
+class LiveCheckDeferred(RuntimeError):
+    """The live check could not run on our side; the candidate waits for the next scan."""
 
 
 def unproven_target(kind):
@@ -1240,7 +1244,9 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
         return False
     try:
         settings = project_settings(repo, token)
-        extend_deadline_for_verify(settings.get("verify_timeout_seconds"))
+        policy = maintenance_policy(repo, token)
+        extend_deadline_for_verify(live_proof_timeout(settings.get("verify_timeout_seconds"),
+                                                      policy))
         if not recovery.is_ancestor(repo_url(repo), old, head, token=token):
             print(f"  {repo}!{pull['number']}: refreshed head lost verified candidate")
             return False
@@ -1274,6 +1280,11 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
                 passed, detail = maintenance.verify_application_candidate(
                     candidate, isolation.verify,
                     baseline_commit=metadata.get("maintenance_baseline_commit"))
+            elif kind == "host_breakage":
+                passed, detail = maintenance.verify_host_breakage_change(
+                    workspace, metadata["starting_sha"],
+                    scope_base=f"origin/{settings['integration_branch']}",
+                    ecosystem=metadata.get("maintenance_ecosystem") or "go")
             elif kind in (None, ""):
                 passed, detail = True, ""
             elif kind in UNPROVEN_TARGET_KINDS:
@@ -1284,6 +1295,18 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
                 print(f"  {repo}!{pull['number']}: refreshed maintenance check failed: "
                       f"{one_line(detail, token)}")
                 return False
+            if kind == "host_breakage" or maintenance_live.declares_scenario(policy):
+                proof = maintenance_live.prove(
+                    workspace, policy, metadata.get("starting_sha"),
+                    scope_base=f"origin/{settings['integration_branch']}",
+                    required=kind == "host_breakage")
+                if proof.status != maintenance_live.PASSED:
+                    # Deferred (ours) retries on the next scan; any other
+                    # status leaves the head unmerged like a failed check.
+                    print(f"  {repo}!{pull['number']}: refreshed live check {proof.status}: "
+                          f"{one_line(proof.detail, token)}")
+                    return False
+                detail = " ".join(part for part in (detail, proof.detail) if part)
         current = gitea(f"/repos/{repo}/pulls/{pull['number']}", token)
         if (current.get("head") or {}).get("sha") != head:
             print(f"  {repo}!{pull['number']}: head moved during verification")
@@ -1782,11 +1805,29 @@ def project_settings(repo, token):
     return project.config(repo, lambda path: fetch_file(repo, path, token))
 
 
+def maintenance_policy(repo, token):
+    """*repo*'s maintenance policy on its protected default branch, or None.
+
+    Only a confirmed missing file is "not enrolled"; an outage raises.
+    """
+    return project.maintenance_policy(fetch_file_for_preflight(repo, project.CONFIG_PATH, token))
+
+
 def maintenance_ecosystem(repo, token):
     """The ecosystem *repo* enrolled for maintenance, or "" when it is not enrolled."""
-    # Only a confirmed missing file is "not enrolled"; an outage raises.
-    policy = project.maintenance_policy(fetch_file_for_preflight(repo, project.CONFIG_PATH, token))
-    return (policy or {}).get("ecosystem", "")
+    return (maintenance_policy(repo, token) or {}).get("ecosystem", "")
+
+
+def live_proof_timeout(timeout_seconds, policy):
+    """The verify timeout to make room for, plus the live check when one will run.
+
+    Capped at the longest verify a project may ask for, so the scan's
+    worst-case duration (and the watchdog's bound on it) does not change.
+    """
+    if not maintenance_live.declares_scenario(policy):
+        return timeout_seconds
+    return min(_effective_verify_timeout(timeout_seconds) + maintenance_live.PROOF_SECONDS,
+               project.VERIFY_TIMEOUT_RANGE[1])
 
 
 def preflight_enrolled_repos(repos, token):
@@ -4508,7 +4549,10 @@ def _finalize_terminal_candidate(bead, token):
             return True
         set_phase(bead, PHASE_VERIFYING, candidate_head=candidate.head)
         settings = project_settings(metadata["repo"], token)
-        extend_deadline_for_verify(settings.get("verify_timeout_seconds"))
+        maintenance_issue = metadata.get("maintenance_issue") == "yes"
+        policy = maintenance_policy(metadata["repo"], token) if maintenance_issue else None
+        extend_deadline_for_verify(live_proof_timeout(settings.get("verify_timeout_seconds"),
+                                                      policy))
         verification = recovery.verify(candidate, settings["verify_command"],
                                        timeout_seconds=settings.get("verify_timeout_seconds"))
         if not verification.passed:
@@ -4554,11 +4598,36 @@ def _finalize_terminal_candidate(bead, token):
                 repair(maintenance_check)
                 return True
             beads.set_metadata(bead["id"], maintenance_baseline_commit=candidate.head)
+        elif metadata.get("maintenance_target_kind") == "host_breakage":
+            passed, maintenance_check = maintenance.verify_host_breakage_change(
+                candidate.workspace, metadata["starting_sha"],
+                ecosystem=metadata.get("maintenance_ecosystem") or "go")
+            if not passed:
+                repair(maintenance_check)
+                return True
         elif metadata.get("maintenance_target_kind") in UNPROVEN_TARGET_KINDS:
             mark_repair_stuck(bead, token, unproven_target(metadata["maintenance_target_kind"]))
             note_view_result(worker.container, "Candidate retained: no controller check proves "
                              "this upkeep fix yet.", failed=True)
             return True
+        if maintenance_issue:
+            proof = maintenance_live.prove(
+                candidate.workspace, policy, metadata["starting_sha"],
+                required=metadata.get("maintenance_target_kind") == "host_breakage")
+            if proof.status == maintenance_live.DEFERRED:
+                # Ours, not the candidate's: keep it unpublished and replay the
+                # finalize on a later scan (the handler below records why).
+                raise LiveCheckDeferred(proof.detail)
+            if proof.status == maintenance_live.REFUSED:
+                repair(proof.detail)
+                return True
+            if proof.status == maintenance_live.UNPROVABLE:
+                mark_repair_stuck(bead, token, proof.detail)
+                note_view_result(worker.container, "Candidate retained: the live check cannot "
+                                 "prove it.", failed=True)
+                return True
+            maintenance_check = " ".join(part for part in (maintenance_check, proof.detail)
+                                         if part)
         if maintenance_check:
             beads.set_metadata(bead["id"], maintenance_check=maintenance_check)
             metadata = {**metadata, "maintenance_check": maintenance_check}
@@ -5063,9 +5132,12 @@ UPKEEP_STEPS = {
         "This issue reports that the program breaks on the newest stable version of a "
         "host component. Make it work there while still working on the oldest "
         "supported host version. Source, build files (Dockerfiles, toolchain "
-        "directives) and CI configuration may change. Dropping setups outside the "
-        "supported range is allowed. In your final report, name the host change this "
-        "answers and list every behaviour change, including any dropped setups.\n"),
+        "directives) and CI configuration may change; do not add dependencies, and do "
+        "not change .fleet.json or the live-check scenario script, which the controller "
+        "runs on your change against both the oldest supported and the newest stable "
+        "host version. Dropping setups outside the supported range is allowed. In your "
+        "final report, name the host change this answers (the host version and what "
+        "changed in it) and list every behaviour change, including any dropped setups.\n"),
 }
 
 
