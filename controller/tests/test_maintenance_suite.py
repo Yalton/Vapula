@@ -298,16 +298,17 @@ class IntakeTests(unittest.TestCase):
             first = maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                           directory, now, fetch_public=self.public)
             self.assertEqual(first["created"], 1)
-            # The policy has no host list: the upkeep check asks for one, once.
+            # The policy has no host list: the upkeep check asks for one, once,
+            # ahead of the advisory.
             self.assertTrue(first["upkeep_created"])
-            self.assertEqual([issue["title"] for issue in api.issues][1:],
+            self.assertEqual([issue["title"] for issue in api.issues][:1],
                              ["Write the live-check scenario"])
             second = maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                            directory, now + timedelta(days=1),
                                            fetch_public=self.public)
             self.assertEqual(second["created"], 0)
             self.assertEqual(len(api.issues), 2)
-        security = api.issues[0]
+        security = api.issues[1]
         self.assertIn("GO-2099-0001", security["body"])
         self.assertIn("Establish applicability", security["body"])
         self.assertIn("Pinned source commit: `" + "a" * 40 + "`", security["body"])

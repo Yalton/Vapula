@@ -346,9 +346,10 @@ class PythonLockfileGapTests(unittest.TestCase):
         self.assertEqual(result["created"], 1)
         self.assertTrue(result["upkeep_created"])
         titles = [issue["title"] for issue in api.issues]
-        self.assertEqual(titles, ["Assess GHSA-aaaa-bbbb-cccc in gradio", "Add a lockfile"])
-        self.assertIn("No reachability scan for this finding", api.issues[0]["body"])
-        self.assertNotIn("govulncheck", api.issues[0]["body"])
+        # Upkeep files ahead of advisories.
+        self.assertEqual(titles, ["Add a lockfile", "Assess GHSA-aaaa-bbbb-cccc in gradio"])
+        self.assertIn("No reachability scan for this finding", api.issues[1]["body"])
+        self.assertNotIn("govulncheck", api.issues[1]["body"])
 
 
 class PythonDependencyGrowthTests(unittest.TestCase):
