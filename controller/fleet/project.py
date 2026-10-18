@@ -12,6 +12,8 @@ import re
 import tomllib
 from urllib.parse import urlsplit
 
+from . import maintenance_ecosystems, maintenance_host
+
 CONFIG_PATH = ".fleet.json"
 
 
@@ -29,7 +31,8 @@ def maintenance_policy(raw):
     if policy is None:
         return None
     if not isinstance(policy, dict) or set(policy) - {
-            "enabled", "upstream", "ecosystems", "security_scan", "upkeep_scan", "max_new_issues"}:
+            "enabled", "upstream", "ecosystems", "security_scan", "upkeep_scan", "max_new_issues",
+            "abandoned_after_months", "host", "scenario"}:
         raise ValueError("invalid maintenance policy fields")
     if policy.get("enabled") is False:
         return None
@@ -44,20 +47,145 @@ def maintenance_policy(raw):
         if (url.scheme != "https" or url.netloc != "github.com" or url.query or
                 url.fragment or len(path) != 2 or not all(path)):
             raise ValueError("maintenance.upstream must be a GitHub repository URL")
-    if policy.get("ecosystems") != ["go"]:
-        raise ValueError("maintenance currently supports only the Go ecosystem")
+    ecosystems = policy.get("ecosystems")
+    # One adapter per repository: the scan state and issue identity record a
+    # single ecosystem.
+    if (not isinstance(ecosystems, list) or len(ecosystems) != 1
+            or not isinstance(ecosystems[0], str)
+            or ecosystems[0] not in maintenance_ecosystems.ECOSYSTEMS):
+        raise ValueError("maintenance.ecosystems must name one supported ecosystem: "
+                         + ", ".join(sorted(maintenance_ecosystems.ECOSYSTEMS)))
     security = policy.get("security_scan", "daily")
     upkeep = policy.get("upkeep_scan", "monthly")
     cap = policy.get("max_new_issues", 5)
+    abandoned = policy.get("abandoned_after_months", 18)
     if security not in ("daily", "weekly"):
         raise ValueError("maintenance.security_scan must be daily or weekly")
     if upkeep not in ("weekly", "monthly"):
         raise ValueError("maintenance.upkeep_scan must be weekly or monthly")
     if type(cap) is not int or not 1 <= cap <= 20:
         raise ValueError("maintenance.max_new_issues must be between 1 and 20")
+    if type(abandoned) is not int or not 6 <= abandoned <= 60:
+        raise ValueError("maintenance.abandoned_after_months must be between 6 and 60")
+    host = _host_manifest(policy.get("host"))
+    scenario = _scenario(policy.get("scenario"))
+    if scenario is not None and not host:
+        raise ValueError("maintenance.scenario requires maintenance.host")
     return {"upstream": f"{path[0]}/{path[1]}" if upstream else None,
-            "ecosystem": "go", "security_scan": security, "upkeep_scan": upkeep,
-            "max_new_issues": cap}
+            "ecosystem": ecosystems[0], "security_scan": security, "upkeep_scan": upkeep,
+            "max_new_issues": cap, "abandoned_after_months": abandoned,
+            "host": host, "scenario": scenario}
+
+
+_CYCLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_NUMERIC_CYCLE = re.compile(r"\d+(\.\d+)*")
+
+
+def _host_manifest(declared):
+    """The host components and the range of each a repository supports.
+
+    Absent means no live check; the range is "supported" (every cycle its
+    publisher still supports) or explicit {"min", "max"} cycles, either omitted.
+    """
+    if declared is None:
+        return []
+    if not isinstance(declared, list) or not declared:
+        raise ValueError("maintenance.host must be a non-empty list of components")
+    host, seen = [], set()
+    for entry in declared:
+        if not isinstance(entry, dict) or set(entry) != {"component", "range"}:
+            raise ValueError("maintenance.host entries must have exactly component and range")
+        component = entry["component"]
+        if not isinstance(component, str) or component not in maintenance_host.HOST_PRODUCTS:
+            raise ValueError("maintenance.host component must be one of: "
+                             + ", ".join(sorted(maintenance_host.HOST_PRODUCTS)))
+        if component in seen:
+            raise ValueError(f"maintenance.host names {component} more than once")
+        seen.add(component)
+        host.append({"component": component, "range": _host_range(entry["range"])})
+    return host
+
+
+def _host_range(declared):
+    problem = ValueError('maintenance.host range must be "supported" or {"min", "max"} '
+                         "with at least one cycle string, min not above max")
+    if declared == "supported":
+        return declared
+    if not isinstance(declared, dict) or not declared or set(declared) - {"min", "max"}:
+        raise problem
+    bounds = {"min": declared.get("min"), "max": declared.get("max")}
+    for cycle in declared.values():
+        if not isinstance(cycle, str) or not _CYCLE.fullmatch(cycle):
+            raise problem
+    low, high = bounds["min"], bounds["max"]
+    # Order is only checkable for numeric cycles; codenames are left to the runner.
+    if (low and high and _NUMERIC_CYCLE.fullmatch(low) and _NUMERIC_CYCLE.fullmatch(high)
+            and tuple(map(int, low.split("."))) > tuple(map(int, high.split(".")))):
+        raise problem
+    return bounds
+
+
+def _relative_path(value):
+    """Whether value is a plain repository-relative path with no . or .. parts."""
+    return (isinstance(value, str) and "\\" not in value and not value.startswith("/")
+            and all(part not in ("", ".", "..") for part in value.split("/")))
+
+
+def _scenario(declared):
+    """The live-check script and the documentation each of its steps cites.
+
+    Only the shape is checked here; whether the script exists is the runner's
+    concern. The script's environment contract is in the upkeep design spec.
+    """
+    if declared is None:
+        return None
+    if (not isinstance(declared, dict) or not {"path", "steps"} <= set(declared)
+            or set(declared) - {"path", "steps", "images"}):
+        raise ValueError("maintenance.scenario must have path and steps, and optionally images")
+    if not _relative_path(declared["path"]):
+        raise ValueError("maintenance.scenario.path must be a repository-relative path")
+    steps = declared["steps"]
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("maintenance.scenario.steps must be a non-empty list")
+    for step in steps:
+        if (not isinstance(step, dict) or set(step) - {"name", "source"}
+                or not isinstance(step.get("name"), str) or not step["name"].strip()):
+            raise ValueError("maintenance.scenario.steps entries must have a name and a source")
+        if not _citation(step.get("source")):
+            raise ValueError("maintenance.scenario step must cite a source: a "
+                             "repository-relative document or an http(s) URL, "
+                             "optionally with #anchor")
+    scenario = {"path": declared["path"],
+                "steps": [{"name": step["name"], "source": step["source"]} for step in steps]}
+    if "images" in declared:
+        images = declared["images"]
+        if (not isinstance(images, list) or len(images) > MAX_SCENARIO_IMAGES
+                or not all(scenario_image(image) for image in images)):
+            raise ValueError(f"maintenance.scenario.images must be a list of at most "
+                             f"{MAX_SCENARIO_IMAGES} image references")
+        scenario["images"] = list(images)
+    return scenario
+
+
+# Images the live check pulls before the network is cut. Capped so the live
+# check's worst-case time stays inside the reaper's limit (fleet/live_check.py).
+MAX_SCENARIO_IMAGES = 4
+_IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}")
+
+
+def scenario_image(value):
+    """Whether value is an image reference: no leading '-', no spaces, at most 255 characters."""
+    return isinstance(value, str) and bool(_IMAGE.fullmatch(value))
+
+
+def _citation(source):
+    if not isinstance(source, str) or source != source.strip() or not source:
+        return False
+    if "://" in source:
+        url = urlsplit(source)
+        return url.scheme in ("http", "https") and bool(url.netloc)
+    document = source.split("#", 1)[0]
+    return bool(document) and _relative_path(document)
 
 # Every ticket tier, cheapest first; unlabelled tickets start at "tier".
 TIERS = ("local", "frontier")

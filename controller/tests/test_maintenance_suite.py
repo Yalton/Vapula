@@ -14,7 +14,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fleet import isolation, maintenance, project
+from fleet import (isolation, maintenance, maintenance_go, maintenance_host, maintenance_upkeep,
+                   project)
 
 
 class GiteaFixture:
@@ -154,7 +155,7 @@ class PolicyTests(unittest.TestCase):
         target = {"id": "GO-2099-0001", "component": "example.test/lib"}
         inventory = {"modules": [{"name": "example.test/lib", "version": "v1"}]}
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(maintenance, "go_inventory", return_value=inventory):
+                patch.object(maintenance_go, "go_inventory", return_value=inventory):
             Path(directory, "go.mod").write_text("module example.test/pilot\ngo 1.20\n")
             def vulnerable(url, payload=None):
                 return {"results": [{"vulns": [{"id": "GO-2099-0001"}]}]}
@@ -263,6 +264,18 @@ class IntakeTests(unittest.TestCase):
         self.reachability_patch = patch.object(maintenance, "scan_reachability", return_value={})
         self.reachability_patch.start()
         self.addCleanup(self.reachability_patch.stop)
+        # These scans exercise advisories; host end of life and abandonment
+        # have their own tests.
+        producers = patch.object(maintenance_upkeep, "PRODUCERS", [
+            producer for producer in maintenance_upkeep.PRODUCERS
+            if producer not in (maintenance_host.host_end_of_support,
+                                maintenance_upkeep.abandoned_dependencies)])
+        producers.start()
+        self.addCleanup(producers.stop)
+        # A Docker program, so the upkeep check asks for its live-check scenario.
+        docker = patch.object(maintenance_host, "runs_under_docker", return_value=True)
+        docker.start()
+        self.addCleanup(docker.stop)
 
     def files(self, repo, path, token, ref=None):
         return {".fleet.json": self.POLICY, "go.mod": "module example.test/pilot\ngo 1.20\n",
@@ -281,12 +294,14 @@ class IntakeTests(unittest.TestCase):
         api = GiteaFixture()
         now = datetime(2026, 10, 14, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(maintenance, "go_inventory", return_value=self.INVENTORY):
+                patch.object(maintenance_go, "go_inventory", return_value=self.INVENTORY):
             first = maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                           directory, now, fetch_public=self.public)
             self.assertEqual(first["created"], 1)
+            # The policy has no host list: the upkeep check asks for one, once.
             self.assertTrue(first["upkeep_created"])
-            self.assertEqual(len(api.issues), 2)
+            self.assertEqual([issue["title"] for issue in api.issues][1:],
+                             ["Write the live-check scenario"])
             second = maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                            directory, now + timedelta(days=1),
                                            fetch_public=self.public)
@@ -339,7 +354,7 @@ class IntakeTests(unittest.TestCase):
         api = GiteaFixture()
         now = datetime(2026, 10, 14, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(maintenance, "go_inventory", return_value=self.INVENTORY) as inventory:
+                patch.object(maintenance_go, "go_inventory", return_value=self.INVENTORY) as inventory:
             maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                   directory, now, fetch_public=self.public)
             api.commit = "b" * 40
@@ -373,7 +388,7 @@ class IntakeTests(unittest.TestCase):
         api = GiteaFixture()
         now = datetime(2026, 10, 14, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(maintenance, "go_inventory", return_value=self.INVENTORY):
+                patch.object(maintenance_go, "go_inventory", return_value=self.INVENTORY):
             def failing(url, payload=None):
                 raise OSError("feed unavailable")
             with self.assertRaisesRegex(OSError, "feed unavailable"):

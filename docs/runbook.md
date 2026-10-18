@@ -779,6 +779,51 @@ is a hardware limit rather than caution: mlbox has one RTX 4090, `qwen3-coder:30
 serialises everything else. More agents produce a queue, not throughput. An
 API-backed fleet has no such ceiling.
 
+### Owner decisions and the fork token
+
+An abandoned dependency gets an owner-decision issue labelled
+`maintenance-decision` and never `agent`. The owner answers it with exactly
+one label: `maintenance-choice:swap`, `maintenance-choice:fork` or
+`maintenance-choice:remove`. The scanner reads the issue timeline and acts only
+when the repository owner added that label (not the bot, not a collaborator,
+not a trusted labeler). It then adds `agent` itself, and the next sync creates
+the bead with the choice after checking the timeline again. Two or more choice
+labels get one comment asking for a single choice and nothing else. If someone
+other than the bot adds `agent` before the owner has chosen, the scanner
+removes it and says why, once. **Choices on organisation-owned repositories are
+not acted on**: there is no single owner login, and the scan log says so.
+
+For "remove", the worker records what users lose as `users_lose` in its
+outcome file (status `removed`). The change is refused until it does. The list
+is kept in bead metadata (`maintenance_users_lose`) and in the worker's final
+report. It does not reach the PR body yet (vap-cxyn.21).
+
+For "fork", the controller creates the fork on Forgejo under the owner's
+account before the worker starts. It names it `<owner>/<upstream-repo>`, or
+`<owner>/<upstream-repo>-fork` when that name is taken. It migrates it from
+GitHub (`mirror: false`), gives the fleet bot write access, and then, as the
+bot, opens an enrollment pull request on it adding `.fleet.json` with
+maintenance on. The fleet never merges that PR: the owner protects the fork's
+default branch and merges it. Running it again finds the fork and the PR and
+creates neither again. An empty fork (a failed migration) stops the bead with
+the reason, as do three failed attempts in a row.
+
+Forgejo does not let one user create repositories in another user's namespace,
+so this needs **the owner's own token** at `~/.config/vapula/fork-token` on
+devhost. It does exactly two things: the migrate call, and adding the bot as a
+write collaborator on the fork. Everything else uses the bot's token.
+`deploy.sh` never creates it. With no token, the bead is marked `agent-stuck`
+with a reason pointing here. The fleet never falls back to another token. The
+owner mints it once, with repository write scope:
+
+```sh
+ssh 192.168.1.112 'docker exec -u git gitea gitea admin user generate-access-token \
+    --username <owner> --token-name vapula-fork --scopes write:repository --raw' \
+  | ssh yalt@192.168.1.154 'umask 077; mkdir -p ~/.config/vapula; cat > ~/.config/vapula/fork-token'
+```
+
+Then remove `agent-stuck` from the bead. The next scan creates the fork.
+
 ## Team jobs
 
 A team job lets several agents work one request across up to five

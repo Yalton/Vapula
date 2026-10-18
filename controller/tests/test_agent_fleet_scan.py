@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from contextlib import nullcontext
 from pathlib import Path
@@ -977,6 +978,7 @@ class IssueSnapshotTests(unittest.TestCase):
                 patch.object(scan, "gitea", side_effect=self.fake_gitea), \
                 patch.object(scan, "project_settings",
                              return_value={"integration_branch": "integration"}), \
+                patch.object(scan, "maintenance_ecosystem", return_value="go"), \
                 patch.object(scan, "spawn", return_value=(worker("conv-1"), "/w", "base")) as spawn, \
                 patch("builtins.print") as printed:
             count = scan.dispatch("token", self.BOT, max_spawn=1, dry_run=False)
@@ -1026,6 +1028,56 @@ class IssueSnapshotTests(unittest.TestCase):
         self.assertTrue(payload["body"].startswith(scan.EDITED_MARKER.format(digest=digest)))
         self.assertIn("re-applies the `agent` label", payload["body"])
         self.assertIn("edited after", self.printed)
+
+    def decision_bead(self):
+        from fleet import maintenance_upkeep
+        finding = maintenance_upkeep.UpkeepFinding(
+            "owner_decision", "go", "github.com/containrrr/shoutrrr", "v0.8.0",
+            {"archived": True}, "GitHub repository API")
+        title = maintenance_upkeep.title(finding)
+        body = maintenance_upkeep.body(self.REPO, finding)
+        self.live.update(title=title, body=body)
+        bead = self.bead(title=title, body=body, upkeep_assessment="yes")
+        bead["external_ref"] = f"upkeep-assessment-{self.REPO}#1"
+        # A maintenance bead: the concurrency gate (real bd) sees nothing busy.
+        gate = patch.object(scan, "gate_maintenance_concurrency", return_value=set())
+        gate.start()
+        self.addCleanup(gate.stop)
+        return bead
+
+    def test_an_edited_owner_decision_assessment_is_resnapshotted_not_held(self):
+        bead = self.decision_bead()
+        self.live["body"] += "\n\nOwner: we only use the Discord notifier."
+        with patch.object(scan.beads, "set_text") as set_text:
+            self.assertEqual(self.dispatch(bead), 1)
+        issue = self.spawn.call_args.args[1]
+        self.assertTrue(issue["body"].endswith("we only use the Discord notifier."))
+        set_text.assert_called_once()
+        self.assertEqual(set_text.call_args.args[1:], (self.live["title"], self.live["body"]))
+        self.assertEqual(set_text.call_args.kwargs[scan.sync.SNAPSHOT_KEY],
+                         scan.sync.snapshot_digest(self.live["title"], self.live["body"]))
+        self.add_label.assert_not_called()
+        self.reopen.assert_not_called()
+        self.assertEqual(self.posted, [])
+        self.assertNotIn(scan.sync.HOLD_REASON_KEY, self.metadata_written())
+
+    def test_an_unedited_assessment_launches_without_a_resnapshot(self):
+        with patch.object(scan.beads, "set_text") as set_text:
+            self.assertEqual(self.dispatch(self.decision_bead()), 1)
+        set_text.assert_not_called()
+        self.assertEqual(self.posted, [])
+
+    def test_an_assessment_whose_issue_lost_its_decision_target_is_closed(self):
+        bead = self.decision_bead()
+        self.live["body"] = "Never mind."
+        with patch.object(scan.beads, "close") as close, \
+                patch.object(scan.beads, "set_text") as set_text:
+            self.assertEqual(self.dispatch(bead), 0)
+        close.assert_called_once_with("fleet-1")
+        set_text.assert_not_called()
+        self.spawn.assert_not_called()
+        self.add_label.assert_not_called()
+        self.assertEqual(self.posted, [])
 
     def test_the_edit_notice_is_posted_once_per_snapshot(self):
         self.live["title"] = "Add X and Y"
@@ -3066,6 +3118,101 @@ class UnchangedWorkerRetryTests(unittest.TestCase):
             self.assertFalse(Path(directory, scan.maintenance.OUTCOME_FILE).exists())
             self.assertFalse(Path(directory, scan.DISCOVERIES_FILE).exists())
 
+    def test_owner_decision_recommendation_is_posted_and_the_issue_stays_open(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, scan.maintenance.OUTCOME_FILE).write_text(json.dumps({
+                "status": "recommendation",
+                "evidence": "Swap to github.com/nicholas-fedor/shoutrrr; two files import it."}))
+            bead = self._bead(candidate_workspace=directory, candidate_branch="fix/issue-12",
+                              starting_sha="base", maintenance_issue="yes",
+                              maintenance_target_kind="owner_decision",
+                              **worker_metadata(conversation="worker-12"))
+            comments = []
+
+            def gitea(path, token, method="GET", payload=None):
+                if method == "GET" and "/comments?" in path:
+                    return comments
+                if method == "GET" and path == "/repos/o/r/issues/12":
+                    return {"comments": len(comments), "state": "open"}
+                if method == "POST" and path.endswith("/comments"):
+                    comments.append(payload)
+                    return {"id": 1}
+                raise AssertionError((path, method))
+
+            with patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
+                 patch.object(scan.isolation, "stop_worker"), \
+                 patch.object(scan.recovery, "import_candidate", return_value=None), \
+                 patch("builtins.print"), \
+                 patch.object(scan, "gitea", side_effect=gitea), \
+                 patch.object(scan.beads, "set_metadata"), \
+                 patch.object(scan.beads, "close") as close:
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+            close.assert_called_once_with("fleet-unchanged")
+            self.assertIn("Maintenance assessment: Recommendation", comments[0]["body"])
+            self.assertIn("nicholas-fedor", comments[0]["body"])
+
+    def test_owner_decision_outcome_with_changes_goes_straight_to_stuck(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, scan.maintenance.OUTCOME_FILE).write_text(json.dumps({
+                "status": "recommendation", "evidence": "Swap to a maintained fork of it."}))
+            bead = self._bead(candidate_workspace=directory, candidate_branch="fix/issue-12",
+                              starting_sha="base", maintenance_issue="yes",
+                              maintenance_target_kind="owner_decision",
+                              **worker_metadata(conversation="worker-12"))
+            candidate = SimpleNamespace(head="c" * 40, workspace=directory, detail="")
+            with patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
+                 patch.object(scan.isolation, "stop_worker"), \
+                 patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                 patch.object(scan.recovery, "publication_rejected", return_value=False), \
+                 patch("builtins.print"), \
+                 patch.object(scan.beads, "set_metadata"), \
+                 patch.object(scan, "queue_retained_repair") as repair, \
+                 patch.object(scan, "mark_repair_stuck") as stuck:
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+            repair.assert_not_called()
+            stuck.assert_called_once()
+            self.assertIn("owner-decision", stuck.call_args.args[2])
+
+    def test_maintenance_explanation_is_kept_and_never_imported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, scan.maintenance.EXPLANATION_FILE).write_text(
+                "Moved kiloton to v2.6.1, the oldest supported release.\n")
+            bead = self._bead(candidate_workspace=directory, candidate_branch="fix/issue-12",
+                              starting_sha="base", maintenance_issue="yes",
+                              maintenance_target_kind="end_of_support",
+                              **worker_metadata(conversation="worker-12"))
+            imported = []
+
+            def import_candidate(workspace, *args, **kwargs):
+                imported.append(Path(workspace, scan.maintenance.EXPLANATION_FILE).exists())
+
+            with patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
+                 patch.object(scan.isolation, "stop_worker"), \
+                 patch.object(scan.recovery, "import_candidate", side_effect=import_candidate), \
+                 patch("builtins.print"), \
+                 patch.object(scan.beads, "set_metadata") as metadata, \
+                 patch.object(scan, "requeue_unchanged_normal_worker", return_value=True):
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+            self.assertEqual(imported, [False])
+            self.assertIn("Moved kiloton to v2.6.1, the oldest supported release.",
+                          [c.kwargs.get("maintenance_explanation") for c in metadata.call_args_list])
+
+    def test_a_worker_without_an_explanation_keeps_the_earlier_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bead = self._bead(candidate_workspace=directory, candidate_branch="fix/issue-12",
+                              starting_sha="base", maintenance_issue="yes",
+                              maintenance_explanation="From the first worker.",
+                              **worker_metadata(conversation="worker-12"))
+            with patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
+                 patch.object(scan.isolation, "stop_worker"), \
+                 patch.object(scan.recovery, "import_candidate", return_value=None), \
+                 patch("builtins.print"), \
+                 patch.object(scan.beads, "set_metadata") as metadata, \
+                 patch.object(scan, "requeue_unchanged_normal_worker", return_value=True):
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+            self.assertFalse(any("maintenance_explanation" in c.kwargs
+                                 for c in metadata.call_args_list))
+
     def test_invalid_maintenance_outcome_requeues_instead_of_replaying(self):
         # vap-10hf: a malformed outcome raised on every scan and never finished.
         with tempfile.TemporaryDirectory() as directory:
@@ -4076,6 +4223,8 @@ class EnrollmentPreflightTests(unittest.TestCase):
 
         def api(path, _token):
             seen.append(path)
+            if path == "/repos/o/r":
+                return {"default_branch": "main"}
             if path.endswith("/contents/.fleet.json"):
                 raise HTTPError(path, 404, "missing", {}, None)
             if path.endswith("/branches/integration"):
@@ -4095,6 +4244,8 @@ class EnrollmentPreflightTests(unittest.TestCase):
         manifest = '[tool.setuptools.package-dir]\n"" = "src"\n'
 
         def api(path, _token):
+            if path == "/repos/o/r":
+                return {"default_branch": "main"}
             if path.endswith("/contents/.fleet.json"):
                 raise HTTPError(path, 404, "missing", {}, None)
             if path.endswith("/branches/integration"):
@@ -4113,6 +4264,8 @@ class EnrollmentPreflightTests(unittest.TestCase):
 
         def api(path, _token):
             seen.append(path)
+            if path == "/repos/o/r":
+                return {"default_branch": "main"}
             if path.endswith("/contents/.fleet.json"):
                 content = json.dumps(declared)
             elif path.endswith("/branches/feature%2Fnext"):
@@ -4151,6 +4304,49 @@ class EnrollmentPreflightTests(unittest.TestCase):
             scan.preflight_enrolled_repos({"o/r"}, "token")
         self.assertEqual(metadata.call_args.kwargs["phase"], scan.PHASE_STUCK)
         labels.assert_called_once_with("fleet-1", ["tier:local", scan.STUCK_LABEL])
+
+    def test_an_integration_branch_that_is_the_default_branch_holds_unclaimed_tickets(self):
+        bead = {"id": "fleet-1", "status": "open", "labels": ["tier:local"],
+                "metadata": {"repo": "o/r", "issue": 1}}
+        declared = {"integration_branch": "main"}
+
+        def api(path, _token):
+            if path == "/repos/o/r":
+                return {"default_branch": "main"}
+            if path.endswith("/contents/.fleet.json"):
+                content = json.dumps(declared)
+                return {"encoding": "base64",
+                        "content": base64.b64encode(content.encode()).decode()}
+            if "/branches/" in path:
+                return {"name": "integration"}
+            if "/contents/" in path:
+                raise HTTPError(path, 404, "missing", {}, None)
+            raise AssertionError(path)
+
+        def save_metadata(_id, **values):
+            bead["metadata"].update(values)
+
+        def save_labels(_id, values):
+            bead["labels"] = values
+
+        from urllib.error import HTTPError
+        with patch.object(scan, "gitea", side_effect=api), \
+             patch.object(scan.beads, "list_all", return_value=[bead]), \
+             patch.object(scan.beads, "set_metadata", side_effect=save_metadata), \
+             patch.object(scan.beads, "set_labels", side_effect=save_labels), \
+             patch("builtins.print"):
+            scan.preflight_enrolled_repos({"o/r"}, "token")
+            held = dict(bead["metadata"])
+            labels = list(bead["labels"])
+            declared["integration_branch"] = "integration"
+            scan.preflight_enrolled_repos({"o/r"}, "token")
+        self.assertEqual(held["phase"], scan.PHASE_STUCK)
+        self.assertIn("integration_branch is 'main', the default branch", held["preflight_blocked"])
+        self.assertEqual(labels, ["tier:local", scan.STUCK_LABEL])
+        # A held bead is never offered to a worker: the dispatch gate counts it stuck.
+        self.assertEqual(bead["metadata"]["phase"], "queued")
+        self.assertEqual(bead["metadata"]["preflight_blocked"], "")
+        self.assertEqual(bead["labels"], ["tier:local"])
 
     def test_fixed_configuration_releases_only_its_preflight_hold(self):
         bead = {"id": "fleet-1", "status": "open",
@@ -4713,6 +4909,7 @@ class BeadIntakeTests(unittest.TestCase):
         self.assertEqual(fields["bead_noted_attempts"], 0)
         self.assertEqual(fields["conflict_attempts"], 0)
         self.assertEqual(fields["conflict_finalize_failures"], 0)
+        self.assertEqual(fields["verify_infra_failures"], 0)
         self.assertEqual(fields["phase"], "queued")
         self.assertIn("bead_intake_at", fields)
 
@@ -5124,7 +5321,8 @@ class BeadWorkerTests(unittest.TestCase):
                       maintenance_target_component="golang.org/x/text",
                       candidate_workspace="/projects/c", candidate_branch="fix/issue-29",
                       starting_sha="base", **worker_metadata())
-        with patch.object(scan, "worker_terminal_status", return_value="ERROR"), \
+        with patch.object(scan, "maintenance_policy", return_value=None), \
+                patch.object(scan, "worker_terminal_status", return_value="ERROR"), \
                 patch.object(scan.server_beads, "held", return_value=True), \
                 patch.object(scan, "stop_and_revoke"), \
                 patch.object(scan.isolation, "reclaim_candidate"), \
@@ -5153,6 +5351,58 @@ class BeadWorkerTests(unittest.TestCase):
         result.assert_called_once()
         commit.assert_not_called()
         push.assert_not_called()
+
+    def finalize_end_of_support(self, check):
+        """Finalize an end-of-support candidate whose controller check returns `check`."""
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "base", True, "dirty")
+        bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", issue=30,
+                      source_bead="", source_database="", maintenance_issue="yes",
+                      maintenance_target_kind="end_of_support", maintenance_target_id="v2.5.0",
+                      maintenance_target_component="example.test/kiloton",
+                      maintenance_ecosystem="go",
+                      candidate_workspace="/projects/c", candidate_branch="fix/issue-30",
+                      starting_sha="base", **worker_metadata())
+        with patch.object(scan, "maintenance_policy", return_value=None), \
+                patch.object(scan, "worker_terminal_status", return_value="ERROR"), \
+                patch.object(scan.server_beads, "held", return_value=True), \
+                patch.object(scan, "stop_and_revoke"), \
+                patch.object(scan.isolation, "reclaim_candidate"), \
+                patch.object(scan, "ingest_discoveries", return_value=[]), \
+                patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                patch.object(scan, "project_settings", return_value=self.SETTINGS), \
+                patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
+                patch.object(scan.tamper, "candidate_findings", return_value=[]), \
+                patch.object(scan.maintenance_upkeep, "verify_end_of_support_change",
+                             return_value=check) as verify, \
+                patch.object(scan, "queue_retained_repair") as repair, \
+                patch.object(scan, "mark_repair_stuck") as stuck, \
+                patch.object(scan, "gitea", return_value=[]), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan.recovery, "commit", return_value="published-sha") as commit, \
+                patch.object(scan.recovery, "push") as push, \
+                patch.object(scan, "note_view_result"), \
+                patch("builtins.print"):
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+        self.assertEqual(verify.call_args.args,
+                         (Path("/projects/c"), {"id": "v2.5.0", "component": "example.test/kiloton"},
+                          "base"))
+        self.assertEqual(verify.call_args.kwargs, {"scope_base": None, "ecosystem": "go"})
+        stuck.assert_not_called()
+        return SimpleNamespace(repair=repair, commit=commit, push=push)
+
+    def test_end_of_support_candidate_still_retired_goes_to_repair_unpublished(self):
+        run = self.finalize_end_of_support(
+            (False, "example.test/kiloton still resolves retired v2.5.0"))
+        self.assertIn("still resolves retired v2.5.0", run.repair.call_args.args[2])
+        run.commit.assert_not_called()
+        run.push.assert_not_called()
+
+    def test_proven_end_of_support_candidate_is_published(self):
+        run = self.finalize_end_of_support(
+            (True, "example.test/kiloton moved off retired v2.5.0 to v2.6.1"))
+        run.repair.assert_not_called()
+        run.commit.assert_called_once()
+        run.push.assert_called_once()
 
     def test_finalize_never_commits_a_core_dump_the_worker_left(self):
         # A crashing browser in the worker wrote /workspace/core beside the real change.
@@ -5218,6 +5468,125 @@ class BeadWorkerTests(unittest.TestCase):
                     patch.object(scan.beads, "set_metadata"):
                 self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
             verify.assert_called_once_with(candidate, "python -m pytest -q", timeout_seconds=declared)
+
+    def test_a_python_maintenance_candidate_verifies_in_its_ecosystem(self):
+        # Only a maintenance bead carries maintenance_ecosystem; ordinary beads stay as they were.
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        for ecosystem, expected in (("python", {"ecosystem": "python"}), ("", {})):
+            bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace="/projects/c",
+                          candidate_branch="bead/vap-1", starting_sha="base",
+                          maintenance_ecosystem=ecosystem, **worker_metadata())
+            with self.subTest(ecosystem=ecosystem), \
+                    patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                    patch.object(scan.server_beads, "held", return_value=True), \
+                    patch.object(scan, "stop_and_revoke"), \
+                    patch.object(scan.isolation, "reclaim_candidate"), \
+                    patch.object(scan, "ingest_discoveries", return_value=[]), \
+                    patch.object(scan.bead_work, "read_learned", return_value=[]), \
+                    patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                    patch.object(scan, "project_settings", return_value=dict(self.SETTINGS)), \
+                    patch.object(scan.recovery, "verify",
+                                 return_value=scan.recovery.Verification(False, "red")) as verify, \
+                    patch.object(scan, "queue_retained_repair"), \
+                    patch.object(scan.beads, "set_metadata"):
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+            verify.assert_called_once_with(candidate, "python -m pytest -q", timeout_seconds=None,
+                                           **expected)
+
+    def test_python_verify_infrastructure_failures_retry_then_stop_after_three(self):
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        settings = dict(self.SETTINGS)
+        down = scan.isolation.InfrastructureError("PyPI did not answer the Python prefetch")
+        for previous in (0, 1):
+            bead = mirror(maintenance_ecosystem="python", verify_infra_failures=previous)
+            with self.subTest(previous=previous), \
+                    patch.object(scan.recovery, "verify", side_effect=down), \
+                    patch.object(scan.beads, "set_metadata") as set_metadata, \
+                    patch.object(scan, "mark_repair_stuck") as stuck:
+                # The claim is retained: the per-bead handler logs it and the next scan retries.
+                with self.assertRaises(scan.isolation.InfrastructureError):
+                    scan.verify_candidate(bead, candidate, settings, "token")
+            set_metadata.assert_called_once_with(bead["id"], verify_infra_failures=previous + 1)
+            stuck.assert_not_called()
+        bead = mirror(maintenance_ecosystem="python", verify_infra_failures=2)
+        with patch.object(scan.recovery, "verify", side_effect=down), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "mark_repair_stuck") as stuck:
+            self.assertIsNone(scan.verify_candidate(bead, candidate, settings, "token"))
+        self.assertEqual(stuck.call_args.args[2],
+                         "Python verify could not reach PyPI/registry after 3 attempts: "
+                         "PyPI did not answer the Python prefetch")
+
+    def test_a_verify_that_answers_resets_the_infrastructure_count(self):
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        bead = mirror(maintenance_ecosystem="python", verify_infra_failures=2)
+        with patch.object(scan.recovery, "verify",
+                          return_value=scan.recovery.Verification(False, "red")), \
+                patch.object(scan.beads, "set_metadata") as set_metadata:
+            self.assertFalse(scan.verify_candidate(bead, candidate, dict(self.SETTINGS), "token").passed)
+        # The attempt is recorded before the verify, then cleared once it answered.
+        self.assertEqual(set_metadata.call_args_list,
+                         [call(bead["id"], verify_infra_failures=3),
+                          call(bead["id"], verify_infra_failures=0)])
+
+    def test_a_python_verify_the_scan_alarm_cuts_short_counts_and_goes_stuck(self):
+        # Pull, prefetch and probe lie outside the deadline extension: an
+        # interrupted verify must not repeat every scan ahead of dispatch.
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        for previous in (0, 1, 2):
+            bead = mirror(maintenance_ecosystem="python", verify_infra_failures=previous)
+            with patch.object(scan.recovery, "verify", side_effect=scan.ScanTimeout("alarm")), \
+                    patch.object(scan.beads, "set_metadata") as set_metadata, \
+                    patch.object(scan, "mark_repair_stuck") as stuck:
+                with self.assertRaises(scan.ScanTimeout):
+                    scan.verify_candidate(bead, candidate, dict(self.SETTINGS), "token")
+            # Persisted before the verify started, so the alarm cannot lose it.
+            set_metadata.assert_called_once_with(bead["id"], verify_infra_failures=previous + 1)
+            stuck.assert_not_called()
+        bead = mirror(maintenance_ecosystem="python", verify_infra_failures=3)
+        with patch.object(scan.recovery, "verify") as verify, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "mark_repair_stuck") as stuck:
+            self.assertIsNone(scan.verify_candidate(bead, candidate, dict(self.SETTINGS), "token"))
+        verify.assert_not_called()
+        self.assertIn("did not finish after 3 attempts", stuck.call_args.args[2])
+        # A verify in the worker image is unchanged: nothing recorded up front.
+        bead = mirror(verify_infra_failures=0)
+        with patch.object(scan.recovery, "verify",
+                          return_value=scan.recovery.Verification(True, "ok")), \
+                patch.object(scan.beads, "set_metadata") as set_metadata:
+            self.assertTrue(scan.verify_candidate(bead, candidate, dict(self.SETTINGS), "token").passed)
+        set_metadata.assert_not_called()
+
+    def test_finalize_stops_once_the_infrastructure_cap_marks_the_bead_stuck(self):
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace="/projects/c",
+                      candidate_branch="bead/vap-1", starting_sha="base", maintenance_ecosystem="python",
+                      verify_infra_failures=2, **worker_metadata())
+        with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                patch.object(scan.server_beads, "held", return_value=True), \
+                patch.object(scan, "stop_and_revoke"), \
+                patch.object(scan.isolation, "reclaim_candidate"), \
+                patch.object(scan, "ingest_discoveries", return_value=[]), \
+                patch.object(scan.bead_work, "read_learned", return_value=[]), \
+                patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                patch.object(scan, "project_settings", return_value=dict(self.SETTINGS)), \
+                patch.object(scan.recovery, "verify",
+                             side_effect=scan.isolation.InfrastructureError("could not pull")), \
+                patch.object(scan, "mark_repair_stuck") as stuck, \
+                patch.object(scan, "queue_retained_repair") as repair, \
+                patch.object(scan.beads, "set_metadata"):
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+        stuck.assert_called_once()
+        repair.assert_not_called()
+
+    def test_application_regressions_run_in_the_maintenance_ecosystem(self):
+        self.assertIs(scan.python_aware_verifier({}), scan.isolation.verify)
+        self.assertIs(scan.python_aware_verifier({"maintenance_ecosystem": ""}), scan.isolation.verify)
+        with patch.object(scan.isolation, "verify", return_value=(True, "ok")) as verify:
+            self.assertEqual(scan.python_aware_verifier({"maintenance_ecosystem": "python"})("/w", "cmd"),
+                             (True, "ok"))
+        verify.assert_called_once_with("/w", "cmd", ecosystem="python")
 
     def _tampered_candidate(self, tmp):
         """A real controller clone whose staged candidate fakes hashlib in a test."""
@@ -6248,6 +6617,8 @@ class FakeGitea:
         self.listed_closed = listed_closed
 
     def __call__(self, path, token, method="GET", payload=None):
+        if path == "/repos/o/r":
+            return {"default_branch": "main"}
         if path.endswith("/pulls?state=open&limit=50"):
             return [p for p in self.pulls.values() if p["state"] == "open"]
         if path.endswith("/pulls?state=closed&limit=50"):
@@ -6319,7 +6690,7 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
         return {**self.bead_pull(**fields), "head": {"ref": "fix/issue-1", "sha": "c1"},
                 "body": "Closes #1"}
 
-    def scan_once(self, queue, gitea_fake):
+    def scan_once(self, queue, gitea_fake, extra_patches=()):
         """Run one whole non-dry-run scan; return the open beads dispatch was offered."""
         offered = []
 
@@ -6332,6 +6703,7 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
         self.server.reachable.return_value = True
         state = tempfile.mkdtemp(prefix="fleet-state-test-")
         self.addCleanup(shutil.rmtree, state, True)
+        self.last_state = Path(state)
         patches = queue.patches() + [
             patch("sys.argv", ["agent-fleet-scan.py"]),
             patch.dict(os.environ, {"GITEA_TOKEN": "token"}),
@@ -6362,7 +6734,7 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
             patch.object(scan, "intake_and_dispatch_beads", return_value=(0, False)),
             patch.object(scan, "open_review_pull"),
             patch("builtins.print"), patch("sys.stderr", new_callable=io.StringIO),
-        ]
+        ] + list(extra_patches)
         for active in patches:
             active.start()
         try:
@@ -6371,6 +6743,55 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
             for active in reversed(patches):
                 active.stop()
         return offered
+
+    def test_a_slow_live_job_cannot_hold_up_sync_or_dispatch(self):
+        """The live phase runs last, after the heartbeat; a job that outlives
+        its alarm is deferred and the scan still ends normally."""
+        queue = FakeQueue(self.bead_mirror())
+        gitea_fake = FakeGitea(self.bead_pull())
+        seen = {}
+        held = {"id": "fleet-live", "status": "in_progress", "metadata": {
+            "repo": "o/r", "phase": scan.PHASE_AWAITING_LIVE_PROOF,
+            "live_proof": json.dumps({"path": "finalize", "commit": "c"})}}
+
+        def slow(bead, token):
+            seen["synced"] = scan.sync_all_safely.called
+            seen["dispatched"] = scan.dispatch_safely.called
+            seen["heartbeat"] = (scan.STATE_DIR / scan.SCAN_HEARTBEAT).exists()
+            seen["marker"] = (scan.STATE_DIR / scan.LIVE_JOB_FILE).exists()
+            os.utime(scan.STATE_DIR / scan.SCAN_HEARTBEAT, (1, 1))
+            raise scan.ScanTimeout("scan exceeded the live job's alarm")
+
+        with patch.object(scan, "pending_live_proofs", return_value=[held]), \
+                patch.object(scan, "prove_pending_candidate", side_effect=slow), \
+                patch.object(scan, "_defer_live_proof") as deferred:
+            self.scan_once(queue, gitea_fake)
+        state = self.last_state
+        self.assertEqual(seen, {"synced": True, "dispatched": True, "heartbeat": True,
+                                "marker": True})
+        # The marker is gone and the heartbeat was touched again after the job.
+        self.assertFalse((state / scan.LIVE_JOB_FILE).exists())
+        self.assertGreater((state / scan.SCAN_HEARTBEAT).stat().st_mtime, 1)
+        self.assertEqual(deferred.call_args.args[0], held)
+
+    def test_a_scan_removes_a_live_job_marker_left_by_a_killed_scan(self):
+        queue = FakeQueue(self.bead_mirror())
+        gitea_fake = FakeGitea(self.bead_pull())
+        seen = {}
+
+        def leftover(*args, **kwargs):
+            # A SIGKILLed scan's marker, far from expiring.
+            (scan.STATE_DIR / scan.LIVE_JOB_FILE).write_text(
+                json.dumps({"deadline_at": 9_999_999_999}))
+
+        def settings():
+            seen["marker"] = (scan.STATE_DIR / scan.LIVE_JOB_FILE).exists()
+
+        self.scan_once(queue, gitea_fake, extra_patches=[
+            patch.object(scan, "arm_watchdog", side_effect=leftover),
+            patch.object(scan, "load_fleet_settings", side_effect=settings)])
+        self.assertEqual(seen, {"marker": False})
+        self.assertFalse((self.last_state / scan.LIVE_JOB_FILE).exists())
 
     def assert_never_requeued(self, queue, mirror_id, offered):
         self.assertEqual(queue.reopened, [], "merged work must never be reopened")
@@ -6700,6 +7121,7 @@ class ScannerVerifyDeadlineTests(unittest.TestCase):
         self.assertEqual(watchdog.scan_deadline_seconds(), scan.SCAN_DEADLINE_SECONDS)
         self.assertEqual(watchdog.VERIFY_DEADLINE_MARGIN_SECONDS, scan.VERIFY_DEADLINE_MARGIN_SECONDS)
         self.assertEqual(watchdog.longest_scan_seconds(), longest)
+        self.assertEqual(watchdog.LIVE_JOB_FILE, scan.LIVE_JOB_FILE)
         if "FLEET_SCAN_DEADLINE" not in os.environ:
             self.assertEqual(longest, 600 + 3600 + 2 * 300)
         with patch.dict(os.environ, {}, clear=False):
@@ -6891,6 +7313,7 @@ class MaintenancePauseTests(unittest.TestCase):
                 self.assertEqual(scan.maintenance_view.list_repos()["o/go"]["status"], "unenrolled")
 
     def test_verified_protected_opt_in_releases_maintenance_hold(self):
+        from fleet import maintenance_upkeep as upkeep
         enabled = json.dumps({"maintenance": {"enabled": True, "ecosystems": ["go"]}})
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(os.environ, {"FLEET_MAINTENANCE_VIEW": str(Path(directory) / "maintenance.json")}), \
@@ -6907,10 +7330,11 @@ class MaintenancePauseTests(unittest.TestCase):
                 raise AssertionError(path)
             with patch.object(scan, "fetch_file_for_preflight", side_effect=file_at_ref), \
                     patch.object(scan, "gitea", side_effect=api), \
-                    patch.object(scan.maintenance, "go_inventory", return_value={"modules": []}), \
+                    patch("fleet.maintenance_go.go_inventory", return_value={"modules": []}), \
                     patch.object(scan.maintenance, "findings", return_value=[]), \
                     patch.object(scan.maintenance, "pending_findings", return_value=0), \
-                    patch.object(scan.maintenance, "upkeep_issue", return_value=False):
+                    patch.object(upkeep, "PRODUCERS", [producer for producer in upkeep.PRODUCERS
+                                                       if producer is not upkeep.scenario_enrollment]):
                 self.assertFalse(scan.run_maintenance_discovery(["o/go"], "token", False))
             self.assertNotIn("o/go", scan.maintenance_view.suppressed_repos())
             self.assertEqual(scan.maintenance_view.list_repos()["o/go"]["status"], "maintained")

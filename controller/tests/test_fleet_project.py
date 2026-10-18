@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fleet import project
+from fleet import maintenance_ecosystems, maintenance_host, project
 
 
 class ConfigTests(unittest.TestCase):
@@ -102,6 +102,184 @@ class EnrollmentTests(unittest.TestCase):
         self.assertIn("valid JSON", project.enrollment_problem(self.fetch({".fleet.json": "{"})))
         self.assertIn("non-empty", project.enrollment_problem(
             self.fetch({".fleet.json": json.dumps({"verify_command": ""})})))
+
+
+class MaintenanceEcosystemTests(unittest.TestCase):
+    @staticmethod
+    def policy(ecosystems):
+        return json.dumps({"maintenance": {"enabled": True, "ecosystems": ecosystems}})
+
+    def test_a_registered_ecosystem_is_accepted(self):
+        self.assertIn("go", maintenance_ecosystems.ECOSYSTEMS)
+        self.assertEqual(project.maintenance_policy(self.policy(["go"]))["ecosystem"], "go")
+
+    def test_an_ecosystem_with_an_adapter_is_accepted(self):
+        adapter = object()
+        with patch.dict(maintenance_ecosystems.ECOSYSTEMS, {"python": adapter}):
+            self.assertEqual(project.maintenance_policy(self.policy(["python"]))["ecosystem"],
+                             "python")
+            self.assertIs(maintenance_ecosystems.get("python"), adapter)
+
+    def test_abandoned_after_months_defaults_to_18_and_is_bounded(self):
+        self.assertEqual(project.maintenance_policy(self.policy(["go"]))["abandoned_after_months"], 18)
+        for months in (6, 24, 60):
+            raw = json.dumps({"maintenance": {"enabled": True, "ecosystems": ["go"],
+                                              "abandoned_after_months": months}})
+            self.assertEqual(project.maintenance_policy(raw)["abandoned_after_months"], months)
+        for months in (5, 61, 0, True, 18.0, "18", None):
+            raw = json.dumps({"maintenance": {"enabled": True, "ecosystems": ["go"],
+                                              "abandoned_after_months": months}})
+            with self.subTest(months=months), self.assertRaisesRegex(
+                    ValueError, "abandoned_after_months must be between 6 and 60"):
+                project.maintenance_policy(raw)
+
+    def test_unknown_or_malformed_ecosystems_are_rejected(self):
+        for ecosystems in (["cobol"], [], ["go", "go"], "go", [["go"]], None):
+            with self.subTest(ecosystems=ecosystems), self.assertRaises(ValueError):
+                project.maintenance_policy(self.policy(ecosystems))
+        with self.assertRaises(KeyError):
+            maintenance_ecosystems.get("cobol")
+
+
+class MaintenanceLiveCheckTests(unittest.TestCase):
+    """The host manifest and live-check scenario parts of the policy."""
+
+    HOST = [{"component": "docker-engine", "range": "supported"}]
+    SCENARIO = {"path": "scripts/live-check.sh",
+                "steps": [{"name": "start a labelled container",
+                           "source": "README.md#usage"},
+                          {"name": "confirm the container was replaced",
+                           "source": "https://containrrr.dev/watchtower/arguments/#run_once"}]}
+
+    @staticmethod
+    def policy(**fields):
+        return json.dumps({"maintenance": {"enabled": True, "ecosystems": ["go"], **fields}})
+
+    def rejects(self, message, **fields):
+        with self.assertRaisesRegex(ValueError, message):
+            project.maintenance_policy(self.policy(**fields))
+
+    def test_without_host_or_scenario_there_is_no_live_check(self):
+        result = project.maintenance_policy(self.policy())
+        self.assertEqual((result["host"], result["scenario"]), ([], None))
+
+    def test_host_and_scenario_are_normalized(self):
+        host = [{"component": "docker-engine", "range": "supported"},
+                {"component": "alpine-linux", "range": {"min": "3.19"}},
+                {"component": "go", "range": {"min": "1.22", "max": "1.24"}},
+                {"component": "ubuntu", "range": {"max": "24.04"}}]
+        result = project.maintenance_policy(self.policy(host=host, scenario=self.SCENARIO))
+        self.assertEqual(result["host"], [
+            {"component": "docker-engine", "range": "supported"},
+            {"component": "alpine-linux", "range": {"min": "3.19", "max": None}},
+            {"component": "go", "range": {"min": "1.22", "max": "1.24"}},
+            {"component": "ubuntu", "range": {"min": None, "max": "24.04"}}])
+        self.assertEqual(result["scenario"], self.SCENARIO)
+
+    def test_host_without_scenario_is_valid(self):
+        result = project.maintenance_policy(self.policy(host=self.HOST))
+        self.assertEqual((result["host"], result["scenario"]), (self.HOST, None))
+
+    def test_every_known_product_is_accepted(self):
+        self.assertTrue({"docker-engine", "alpine-linux", "nodejs", "python", "go"}
+                        <= maintenance_host.HOST_PRODUCTS)
+        for product in maintenance_host.HOST_PRODUCTS:
+            host = [{"component": product, "range": "supported"}]
+            with self.subTest(product=product):
+                self.assertEqual(project.maintenance_policy(self.policy(host=host))["host"], host)
+
+    def test_unknown_product_is_rejected(self):
+        for component in ("docker", "alpine", "cobol", "", 3, None):
+            with self.subTest(component=component):
+                self.rejects("component must be one of",
+                             host=[{"component": component, "range": "supported"}])
+
+    def test_malformed_host_is_rejected(self):
+        for host in ([], "docker-engine", {"component": "docker-engine"}, ["docker-engine"],
+                     [{"component": "docker-engine"}],
+                     [{"component": "docker-engine", "range": "supported", "extra": 1}],
+                     [{"component": "go", "range": "supported"},
+                      {"component": "go", "range": {"min": "1.22"}}]):
+            with self.subTest(host=host):
+                self.rejects("maintenance.host", host=host)
+
+    def test_bad_range_is_rejected(self):
+        for value in ("all", "", None, 3, [], {}, {"min": None}, {"min": 1.22},
+                      {"min": ""}, {"min": " 1.22"}, {"min": "1.22", "latest": "1.24"},
+                      {"min": "1.24", "max": "1.22"}, {"min": "3.20", "max": "3.9"}):
+            with self.subTest(range=value):
+                self.rejects("range must be",
+                             host=[{"component": "go", "range": value}])
+
+    def test_equal_or_non_numeric_bounds_are_accepted(self):
+        for value in ({"min": "1.22", "max": "1.22"}, {"min": "bookworm", "max": "trixie"}):
+            host = [{"component": "debian", "range": value}]
+            with self.subTest(range=value):
+                self.assertEqual(project.maintenance_policy(self.policy(host=host))["host"], host)
+
+    def test_scenario_without_host_is_rejected(self):
+        self.rejects("maintenance.scenario requires maintenance.host", scenario=self.SCENARIO)
+
+    def test_scenario_path_must_be_repository_relative(self):
+        for path in ("", "/etc/live.sh", "../live.sh", "scripts/../../x.sh", "a//b.sh",
+                     "./live.sh", "scripts\\live.sh", 3, None):
+            scenario = {**self.SCENARIO, "path": path}
+            with self.subTest(path=path):
+                self.rejects("maintenance.scenario.path", host=self.HOST, scenario=scenario)
+
+    def test_scenario_needs_at_least_one_step(self):
+        for steps in ([], None, "start it", {"name": "x", "source": "README.md"}):
+            scenario = {**self.SCENARIO, "steps": steps}
+            with self.subTest(steps=steps):
+                self.rejects("maintenance.scenario.steps", host=self.HOST, scenario=scenario)
+
+    def test_every_step_must_cite_a_source(self):
+        for step in ({"name": "start it"}, {"name": "start it", "source": ""},
+                     {"name": "start it", "source": "   "}, {"name": "start it", "source": 3},
+                     {"name": "start it", "source": "/abs/README.md"},
+                     {"name": "start it", "source": "../README.md"},
+                     {"name": "start it", "source": "#usage"},
+                     {"name": "start it", "source": "ftp://example.com/doc"},
+                     {"name": "start it", "source": "https:///README"}):
+            scenario = {**self.SCENARIO, "steps": [step]}
+            with self.subTest(step=step):
+                self.rejects("must cite", host=self.HOST, scenario=scenario)
+
+    def test_malformed_steps_and_scenario_are_rejected(self):
+        for scenario in ("scripts/live-check.sh", {"path": "x.sh"},
+                         {**self.SCENARIO, "extra": 1},
+                         {**self.SCENARIO, "steps": [{"name": "", "source": "README.md"}]},
+                         {**self.SCENARIO, "steps": [{"source": "README.md"}]},
+                         {**self.SCENARIO, "steps": ["README.md"]},
+                         {**self.SCENARIO,
+                          "steps": [{"name": "x", "source": "README.md", "why": "y"}]}):
+            with self.subTest(scenario=scenario):
+                self.rejects("maintenance.scenario", host=self.HOST, scenario=scenario)
+
+    def test_scenario_images_are_optional_image_references(self):
+        for images in ([], ["registry:2.8.3"], ["ghcr.io/org/app@sha256:" + "a" * 64],
+                       ["alpine:3.20"] * project.MAX_SCENARIO_IMAGES, ["a" * 255]):
+            scenario = {**self.SCENARIO, "images": images}
+            with self.subTest(images=images):
+                self.assertEqual(project.maintenance_policy(
+                    self.policy(host=self.HOST, scenario=scenario))["scenario"], scenario)
+        self.assertNotIn("images", project.maintenance_policy(
+            self.policy(host=self.HOST, scenario=self.SCENARIO))["scenario"])
+
+    def test_bad_scenario_images_are_rejected(self):
+        for images in ("alpine:3.20", [""], ["-q"], ["--privileged"], ["alpine 3"], [3], [None],
+                       ["a" * 256], ["alpine:3.20"] * (project.MAX_SCENARIO_IMAGES + 1)):
+            scenario = {**self.SCENARIO, "images": images}
+            with self.subTest(images=images):
+                self.rejects("maintenance.scenario.images", host=self.HOST, scenario=scenario)
+
+    def test_doc_path_and_url_sources_with_anchors_are_accepted(self):
+        for source in ("README.md", "README.md#usage", "docs/arguments.md#run-once",
+                       "https://containrrr.dev/watchtower/", "http://example.com/a#b"):
+            scenario = {"path": "live.sh", "steps": [{"name": "x", "source": source}]}
+            with self.subTest(source=source):
+                self.assertEqual(project.maintenance_policy(
+                    self.policy(host=self.HOST, scenario=scenario))["scenario"], scenario)
 
 
 class ReusableModuleConfigTests(unittest.TestCase):

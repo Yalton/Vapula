@@ -159,6 +159,9 @@ def sync_repo(repo, issues, existing, default_tier="local"):
                     SNAPSHOT_KEY: snapshot_digest(issue["title"], issue.get("body"))}
         if issue.get("trusted_label_event") is not None:
             metadata[SNAPSHOT_EVENT_KEY] = issue["trusted_label_event"]
+        if issue.get("maintenance_choice"):
+            # The owner's answer to an owner-decision issue (fleet/maintenance_choice.py).
+            metadata["maintenance_choice"] = issue["maintenance_choice"]
         ids[ref] = beads.create(
             issue["title"],
             body=issue.get("body") or "",

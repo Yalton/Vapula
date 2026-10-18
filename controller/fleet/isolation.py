@@ -34,6 +34,25 @@ CREATE_GRACE_SECONDS = 15
 # A Created or Exited verifier older than this was leaked by its launch. Twice
 # the longest verify_timeout_seconds a project may set (fleet/project.py).
 STALE_VERIFIER_SECONDS = 7200
+# A Python maintenance candidate verifies in the official image of the lowest
+# Python minor it supports, never `latest`. Its dependencies are fetched first,
+# with network, into a wheelhouse the networkless verifier installs from.
+PYTHON_IMAGE = "python:{}-slim"
+PYTHON_ENV = ["--env", "HOME=/tmp", "--env", "PIP_DISABLE_PIP_VERSION_CHECK=1",
+              "--env", "PIP_NO_CACHE_DIR=1", "--env", "PIP_NO_INPUT=1"]
+WHEELHOUSE = "/wheelhouse"
+# The controller writes the requirement lines; containers only read them.
+PYTHON_REQUIREMENTS = "/fleet-requirements.txt"
+# A cold pull of a slim image can outlast CREATE_TIMEOUT_SECONDS.
+PULL_TIMEOUT_SECONDS = 900
+# Manifests larger than this are not read (a lockfile is a few MB at most).
+MANIFEST_LIMIT = 32 * 1024 * 1024
+# When the prefetch fails, this one fixed wheel is fetched the same way. pip's
+# output echoes the candidate's requirement text, so only this probe, which the
+# candidate cannot influence, decides whether PyPI or the candidate is at fault.
+PYPI_PROBE = "six==1.16.0"
+PROBE_TIMEOUT_SECONDS = 120
+_PIP_MISSING = re.compile(r"Could not find a version that satisfies the requirement (\S+)")
 # Workers run on a dedicated bridge created by deploy.sh with inter-container
 # traffic disabled, so no worker can reach another worker's server.
 WORKER_NETWORK = os.environ.get("FLEET_WORKER_NETWORK", "fleet-workers")
@@ -384,7 +403,7 @@ def _docker_created_at(value: str) -> float | None:
 
 
 def reap_stale_verifiers(max_age_seconds: float = STALE_VERIFIER_SECONDS) -> list[str]:
-    """Remove verifier and Go vendor containers left Created or Exited too long.
+    """Remove verifier, Go vendor, Python prefetch and live-check containers left behind too long.
 
     Verifier names are controller-owned and a live verifier is Running, or
     Created/Exited only for the seconds around its run. One older than
@@ -398,28 +417,226 @@ def reap_stale_verifiers(max_age_seconds: float = STALE_VERIFIER_SECONDS) -> lis
                         "--format", "{{.Names}}\t{{.CreatedAt}}"])
     except (OSError, subprocess.SubprocessError) as exc:
         detail = (str(exc).splitlines() or [exc.__class__.__name__])[0]
-        print(f"  docker: could not list stale verifiers ({detail})", file=sys.stderr)
+        print(f"  docker: could not list stale verifier and live-check containers ({detail})", file=sys.stderr)
         return []
     now = time.time()
     removed = []
     for line in listing.stdout.splitlines():
         name, _, created = line.partition("\t")
         name, created_at = name.strip(), _docker_created_at(created)
-        if not name.startswith(("fleet-verifier-", "fleet-go-vendor-")) or created_at is None:
+        if (not name.startswith(("fleet-verifier-", "fleet-go-vendor-", "fleet-py-prefetch-",
+                                 "fleet-py-probe-", "fleet-live-check-"))
+                or created_at is None):
             continue
         if now - created_at < max_age_seconds:
             continue
         try:
             stop_worker(name)
         except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
-            print(f"  could not remove stale verifier {name} ({exc})", file=sys.stderr)
+            print(f"  could not remove stale container {name} ({exc})", file=sys.stderr)
             continue
         removed.append(name)
     return removed
 
 
-def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None = None) -> tuple[bool, str]:
-    """Run *command* in a fresh, network-isolated snapshot of a candidate."""
+class InfrastructureError(RuntimeError):
+    """Docker, PyPI or endoflife.date failed, not the candidate: retry it later."""
+
+
+def _snapshot_reader(snapshot: Path):
+    """read_file and list_files over a snapshot that refuse to leave it through a link."""
+    root = snapshot.resolve()
+
+    def inside(path: str) -> Path:
+        target = (snapshot / path).resolve()
+        if target != root and root not in target.parents:
+            raise ValueError(f"{path} points outside the candidate")
+        return target
+
+    def read_bytes(path):
+        target = inside(path)
+        if not target.is_file():  # regular files only: never a FIFO or a device
+            return None
+        if target.stat().st_size > MANIFEST_LIMIT:
+            raise ValueError(f"{path} is larger than {MANIFEST_LIMIT} bytes")
+        return target.read_bytes()
+
+    def read_file(path):
+        data = read_bytes(path)
+        return None if data is None else data.decode()
+
+    def list_files(directory):
+        target = inside(directory) if directory else root
+        if not target.is_dir():
+            return None
+        prefix = f"{directory}/" if directory else ""
+        return sorted(prefix + item.name for item in target.iterdir() if item.is_file())
+    read_file.read_bytes = read_bytes
+    return read_file, list_files
+
+
+def python_image(snapshot: Path, today=None) -> str:
+    """The pinned image for a Python candidate: its lowest supported minor.
+
+    Without requires-python (or Poetry's or the Pipfile's equivalent) it is the
+    newest CPython endoflife.date lists as supported. A minor that is not a
+    released CPython (`>=3.99`) or a manifest that cannot be read raises
+    ValueError, the candidate's fault; endoflife.date not answering raises
+    InfrastructureError.
+    """
+    from datetime import date
+    from . import eol, maintenance_python
+    minor = maintenance_python.lowest_python(_snapshot_reader(snapshot)[0])
+    today = today or date.today()
+    try:
+        released = [str(row.get("cycle")) for row in eol.client().cycles("python")
+                    if isinstance(row, dict) and eol._released(row, today)]
+        newest = eol.client().newest_stable("python", today) if minor is None else None
+    except Exception as exc:  # noqa: BLE001 - the feed, not the candidate
+        raise InfrastructureError(f"endoflife.date did not answer for CPython: {exc}") from None
+    if minor is None:
+        minor = str((newest or {}).get("cycle") or "")
+        if not re.fullmatch(r"\d+\.\d+", minor):
+            raise InfrastructureError(f"no supported CPython release is known ({minor or 'none'})")
+    elif minor not in released:
+        # Released but end-of-life minors still have images; an unreleased one never does.
+        raise ValueError(f"requires-python asks for {minor}, which is not a released CPython")
+    return PYTHON_IMAGE.format(minor)
+
+
+def _reclaim(path: Path) -> None:
+    """Take back files a container wrote as UID 10001; -h/-P never follows a candidate link."""
+    subprocess.run(["sudo", "chown", "-h", "-R", "-P", f"{os.getuid()}:{os.getgid()}", str(path)],
+                   text=True, capture_output=True, check=False)
+
+
+def _python_manifests(snapshot: Path) -> dict[str, bytes | None]:
+    """Bytes of every lockfile and dependency declaration, to prove the prefetch left them alone.
+
+    Read through the snapshot reader: never a link out of it, a FIFO or a device.
+    """
+    from . import maintenance_python
+    read_file, list_files = _snapshot_reader(snapshot)
+    names = {*maintenance_python.LOCKFILES, *maintenance_python.DECLARATION_FILES,
+             *(maintenance_python.requirements_files(list_files) or ())}
+    return {name: read_file.read_bytes(name) for name in sorted(names)}
+
+
+def _python_prefetch(snapshot: Path, wheelhouse: Path, requirements: Path, image: str,
+                     timeout: float) -> tuple[str | None, bool, bool]:
+    """Download the candidate's dependencies as wheels into *wheelhouse*, with network.
+
+    The prefetch container never sees the candidate: only the wheelhouse and
+    the controller-written requirement lines are mounted, its working
+    directory is /tmp and pip runs isolated (-I), so nothing from the
+    checkout can be imported. --only-binary :all: means no source build
+    runs either. Returns (candidate failure or None, whether the lines are a
+    complete pinned set, whether there are any lines). Raises
+    InfrastructureError when PyPI or Docker is the problem rather than the
+    candidate; after a failed download only _pypi_answers decides that.
+    """
+    from . import maintenance_python
+    read_file, list_files = _snapshot_reader(snapshot)
+    try:
+        manifests = _python_manifests(snapshot)
+        lines, complete = maintenance_python.wheelhouse_requirements(read_file, list_files)
+    except ValueError as exc:
+        return f"Python dependencies could not be read: {exc}", False, False
+    requirements.write_text("".join(f"{line}\n" for line in lines))
+    if not lines:
+        return None, complete, False
+    wheelhouse.mkdir()
+    make_worker_writable(wheelhouse)
+    hashed = any("--hash=" in line for line in lines)
+    name = _name("py-prefetch")
+    args = _hardening_args(name, wheelhouse, network="bridge", detached=False, create=True)
+    args[args.index(f"type=bind,src={wheelhouse},dst=/workspace")] = \
+        f"type=bind,src={wheelhouse},dst={WHEELHOUSE}"
+    args[args.index("--workdir") + 1] = "/tmp"
+    args += [
+        *PYTHON_ENV, "--mount", f"type=bind,src={requirements},dst={PYTHON_REQUIREMENTS},readonly",
+        "--entrypoint", "/bin/sh", image, "-c",
+        f"umask 0007; python -I -m pip download --only-binary :all: "
+        f"{'--no-deps ' if complete else ''}{'--require-hashes ' if hashed else ''}"
+        f"-r {PYTHON_REQUIREMENTS} -d {WHEELHOUSE}",
+    ]
+    created = False
+    try:
+        try:
+            subprocess.run([DOCKER, *args], text=True, capture_output=True, check=True,
+                           timeout=CREATE_TIMEOUT_SECONDS)
+            created = True
+        except subprocess.TimeoutExpired:
+            raise InfrastructureError("Python prefetch container could not be created in time") from None
+        except subprocess.CalledProcessError as exc:
+            raise InfrastructureError("Python prefetch container failed: "
+                                      + (exc.stderr or "")[-2000:]) from None
+        try:
+            fetched = subprocess.run([DOCKER, "start", "--attach", name], text=True,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Huge pins can outlast any limit; only the probe says whose fault it is.
+            fetched = subprocess.CompletedProcess([], 124, "", f"prefetch timed out after {timeout}s")
+    finally:
+        if not created:
+            _await_container(name, CREATE_GRACE_SECONDS)
+        stop_worker(name)
+        _reclaim(wheelhouse)
+    output = fetched.stdout + fetched.stderr
+    if fetched.returncode:
+        if not _pypi_answers(wheelhouse.parent, image):
+            raise InfrastructureError("PyPI did not answer the Python prefetch: " + output[-1000:])
+        missing = _PIP_MISSING.search(output)
+        if missing:
+            return (f"{missing.group(1)} has no wheel for {image.split(':')[1].split('-')[0]} "
+                    "on PyPI; source builds are not run\n" + output[-2000:]), complete, True
+        return "Python dependency prefetch failed: " + output[-2000:], complete, True
+    try:
+        if _python_manifests(snapshot) != manifests:
+            return "Python prefetch changed the submitted lockfile or requirements", complete, True
+    except ValueError as exc:
+        return f"Python dependencies could not be read: {exc}", complete, True
+    return None, complete, True
+
+
+def _pypi_answers(directory: Path, image: str) -> bool:
+    """Whether PyPI serves one fixed wheel to the prefetch's own container setup.
+
+    Nothing from the candidate takes part: an empty mount, a fixed requirement.
+    A probe that cannot run at all counts as PyPI not answering.
+    """
+    probe = directory / "probe"
+    probe.mkdir(exist_ok=True)
+    make_worker_writable(probe)
+    name = _name("py-probe")
+    args = _hardening_args(name, probe, network="bridge", detached=False, create=True)
+    args[args.index("--workdir") + 1] = "/tmp"
+    args += [*PYTHON_ENV, "--entrypoint", "/bin/sh", image, "-c",
+             f"python -I -m pip download --only-binary :all: --no-deps -d /tmp/probe {PYPI_PROBE}"]
+    created = False
+    try:
+        subprocess.run([DOCKER, *args], text=True, capture_output=True, check=True,
+                       timeout=CREATE_TIMEOUT_SECONDS)
+        created = True
+        return subprocess.run([DOCKER, "start", "--attach", name], text=True, capture_output=True,
+                              timeout=PROBE_TIMEOUT_SECONDS).returncode == 0
+    except (subprocess.SubprocessError, OSError):
+        return False
+    finally:
+        if not created:
+            _await_container(name, CREATE_GRACE_SECONDS)
+        stop_worker(name)
+
+
+def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None = None,
+           ecosystem: str | None = None) -> tuple[bool, str]:
+    """Run *command* in a fresh, network-isolated snapshot of a candidate.
+
+    *ecosystem* is a maintenance candidate's enrolled ecosystem. Only "python"
+    changes anything: the dependencies are prefetched into a wheelhouse and the
+    command runs in a pinned Python image after an offline install. Everything
+    else verifies in the worker image as it always has.
+    """
     if not isinstance(command, str) or not command.strip():
         return False, "verification command is empty"
     source = Path(workspace)
@@ -439,7 +656,43 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
         if (snapshot / "vendor").is_symlink():
             return False, "Go vendor directory cannot be a symlink"
         timeout = VERIFY_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
-        if ((snapshot / "go.mod").is_file() and "go test" in command
+        image, script, python_mounts = IMAGE, "umask 0007; " + command, []
+        if ecosystem == "python":
+            try:
+                image = python_image(snapshot)
+            except ValueError as exc:  # the candidate's manifest; endoflife.date errors propagate
+                return False, f"no Python image for this candidate: {exc}"
+            present = subprocess.run([DOCKER, "image", "inspect", image], text=True,
+                                     capture_output=True, check=False, timeout=20).returncode == 0
+            if not present:
+                # Kept afterwards: a cold pull can take PULL_TIMEOUT_SECONDS,
+                # outside the verify timeout the scan's deadline allows, so a
+                # retry must not pay it again. Only the lowest supported
+                # minor of each project is pulled: a few slim images at most.
+                try:
+                    subprocess.run([DOCKER, "pull", "--quiet", image], text=True, capture_output=True,
+                                   check=True, timeout=PULL_TIMEOUT_SECONDS)
+                except subprocess.CalledProcessError as exc:
+                    raise InfrastructureError(f"could not pull {image}: {(exc.stderr or '')[-500:]}") from None
+                except subprocess.TimeoutExpired:
+                    raise InfrastructureError(f"pulling {image} took over {PULL_TIMEOUT_SECONDS}s") from None
+            wheelhouse = Path(directory) / "wheelhouse"
+            requirements = Path(directory) / "requirements.txt"
+            failure, complete, any_lines = _python_prefetch(snapshot, wheelhouse, requirements,
+                                                            image, timeout)
+            if failure:
+                return False, failure
+            python_mounts = ["--mount", f"type=bind,src={requirements},dst={PYTHON_REQUIREMENTS},readonly"]
+            install = ""
+            if any_lines:
+                python_mounts += ["--mount", f"type=bind,src={wheelhouse},dst={WHEELHOUSE},readonly"]
+                install = (f"/tmp/venv/bin/python -I -m pip install --quiet --no-index "
+                           f"--find-links {WHEELHOUSE} {'--no-deps ' if complete else ''}"
+                           f"-r {PYTHON_REQUIREMENTS} && ")
+            script = ("umask 0007; python -I -m venv /tmp/venv && " + install
+                      + "true || { echo 'offline install from the prefetched wheelhouse failed' >&2; "
+                      "exit 1; }; export PATH=/tmp/venv/bin:$PATH; " + command)
+        elif ((snapshot / "go.mod").is_file() and "go test" in command
                 and not (snapshot / "vendor").exists()):
             manifests = {item: (snapshot / item).read_bytes() if (snapshot / item).exists()
                          else None for item in ("go.mod", "go.sum")}
@@ -479,7 +732,8 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
                 return False, "Go vendoring changed the submitted module manifests"
         name = _name("verifier")
         args = _hardening_args(name, snapshot, network="none", detached=False, create=True) + [
-            "--entrypoint", "/bin/sh", IMAGE, "-c", "umask 0007; " + command,
+            *((*PYTHON_ENV, *python_mounts) if ecosystem == "python" else ()),
+            "--entrypoint", "/bin/sh", image, "-c", script,
         ]
         # Create, then start: a killed `docker run` can leave the daemon still
         # creating the container, so a removal right after the timeout finds

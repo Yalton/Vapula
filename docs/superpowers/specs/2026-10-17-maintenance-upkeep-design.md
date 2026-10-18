@@ -206,8 +206,8 @@ says so.
 The manifest is written by the system when the repository is enrolled,
 **derived from the repository's own documentation** (README, docs, install and
 usage instructions), and reaches the owner as a pull request for review, the
-same way enrollment pull requests do today. Where it lives (a section of
-`.fleet.json` or its own file) is left to the builder.
+same way enrollment pull requests do today. It lives in `.fleet.json` as
+`maintenance.host` (see "Scenario format" below).
 
 ## The live check
 
@@ -238,6 +238,74 @@ proven.
 - **Where it runs.** devhost (which has Docker and the worker image), not
   ci-box.
 
+## Scenario format
+
+The host manifest and the scenario are two optional fields of the `maintenance`
+section of `.fleet.json`. A repository with neither gets no live check. A
+`host` without a `scenario` is valid and is used only for end-of-support
+checks. A `scenario` without a `host` is rejected, since there is nothing to
+vary. The controller checks only the shape (`controller/fleet/project.py`);
+whether the script exists and runs is the live-check runner's concern.
+
+- **`host`**: a non-empty list of `{"component", "range"}`, each component at
+  most once. `component` is an endoflife.date product the controller knows
+  (`HOST_PRODUCTS` in `controller/fleet/maintenance_host.py`: `alpine-linux`,
+  `debian`, `docker-engine`, `go`, `nodejs`, `python`, `ubuntu`). `range` is
+  `"supported"` or `{"min": "<cycle>", "max": "<cycle>"}`. Either bound may be
+  left out, and a missing bound means the edge of the supported range. Cycles
+  are strings, written the way endoflife.date names them (`"1.22"`, `"24.04"`).
+- **`scenario`**: `{"path", "steps"}`, optionally with `"images"`. `path` is
+  the repository-relative path of a shell script. `steps` is a non-empty list
+  of `{"name", "source"}`. Every step must cite the documentation it comes
+  from: a repository-relative document or an `http(s)` URL, optionally ending
+  in `#anchor`. A scenario a worker generates must cite documents in the
+  repository; URL citations are left to the owner. `images` lists at most 4 pinned image references (for example
+  `"alpine:3.20"`) that the sandbox's engine pulls during the setup phase, so
+  the script can use them with no network. Each is at most 255 characters,
+  starts with a letter or digit, and contains no spaces. The cap keeps the
+  live check's worst-case time below the limit after which a leftover sandbox
+  is removed.
+
+The script runs inside the sandbox after the setup phase, with no outside
+network, and receives:
+
+- `ENGINE_VERSION`: the host version under test, for example `27.3`.
+- `REGISTRY`: the address of a registry local to the sandbox.
+- `/work`: the built program, as the repository's files and (when it has a
+  Dockerfile) as the image `PROGRAM_IMAGE` in that registry.
+
+Exit status 0 is a pass and anything else is a failure. A failure counts only
+when the script really ran and the sandbox survived it. Docker's own exit 125,
+a script that never started, or a sandbox that stopped or ran out of memory is
+an infrastructure failure, never host breakage. The steps in
+`.fleet.json` list the script's checks in order, so the owner can review each
+against its source. The runner does not enforce that pairing.
+
+Example, for Watchtower:
+
+```json
+{
+  "maintenance": {
+    "enabled": true,
+    "ecosystems": ["go"],
+    "host": [
+      {"component": "docker-engine", "range": "supported"}
+    ],
+    "scenario": {
+      "path": "scripts/live-check.sh",
+      "steps": [
+        {"name": "Start a labelled container from an image in $REGISTRY",
+         "source": "README.md#quick-start"},
+        {"name": "Push a newer tag and run Watchtower once with --run-once",
+         "source": "docs/arguments.md#run-once"},
+        {"name": "Confirm the container runs the new image with its old configuration",
+         "source": "README.md#how-it-works"}
+      ]
+    }
+  }
+}
+```
+
 ## Proving fixes
 
 Every maintenance pull request, of any trigger, must pass:
@@ -259,7 +327,23 @@ directives) and CI configuration, because the reference case (Watchtower's API
 default) lives in source. To balance that, a host-breakage fix must pass the
 live check at both ends of the range, and its pull request must name the host
 change it answers and list every behaviour change, including any dropped
-setups.
+setups. One end-of-support case reaches past the dependency files: when the
+retired component is a host component declared in a Dockerfile, such as a
+`python:3.9-slim` base image, the fix may also change the base image in the
+Dockerfile's FROM lines. It may change only the tag or digest of an image
+that is the retired component, and the new reference must still carry a tag,
+since a digest alone does not say which version it is. The image name, any
+`--platform` flag and the stage name stay, the rest of the Dockerfile stays
+byte for byte, and no Dockerfile may be added, deleted or renamed. Only
+Dockerfiles where the host components are read (the repository root,
+`docker/` and `dockerfiles/`) may change. The retired cycle must be gone from
+the host components, every FROM line that could name the component must be
+readable, and the new cycle must be a released cycle that is still supported.
+When the repository has a scenario, such a fix must pass the live check at
+both ends of the range, as a host-breakage fix does. Without one it publishes
+on that proof and the usual verify, and its pull request says that no live
+check ran. Its pull request names each image that moved and the tags it moved
+between.
 
 ## Per-language adapters
 

@@ -1,7 +1,8 @@
 # Opt-in repository maintenance
 
 Date: 2026-10-14
-Status: proposed design; no repository enrolled or implementation started
+Status: implemented (commits 03fc865, 51e01ce, 6b8e95e, 51b2cc5, 22ef404). Extended by
+[2026-10-17-maintenance-upkeep-design.md](2026-10-17-maintenance-upkeep-design.md).
 Pilot example: [containrrr/watchtower](https://github.com/containrrr/watchtower)
 
 ## Purpose and boundary
@@ -51,7 +52,7 @@ section to its protected default branch's `.fleet.json`, for example:
 }
 ```
 
-This is a proposed schema, not an already supported setting. The scanner must
+This schema is implemented and supported. The scanner must
 read this opt-in from the protected default branch, validate the URL and
 supported ecosystem, and reject malformed policy before discovery or dispatch.
 An agent's unreviewed change to `integration` must not enable maintenance, add

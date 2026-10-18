@@ -30,6 +30,7 @@ ACTIVE_PHASES = {
     "running", "ci-running", "verifying", "awaiting-ci", "conflict-running",
     "conflict-verifying", "conflict-preparing", "repair-preparing", "repair-prepared",
     "retry-pending", "preparing", "ci-preparing", "verification-failed",
+    "awaiting-live-proof",
 }
 BLOCKED_PHASES = {
     "stuck", "quiescence-pending", "quiescence-blocked",
@@ -49,9 +50,37 @@ BLOCKED_PHASES = {
 # intervals: 4800 + 2 * 900 = 6600s. The deadline comes from the scanner's own
 # FLEET_SCAN_DEADLINE; the margin copies agent-fleet-scan.py's, and
 # test_agent_fleet_scan checks they agree.
+#
+# After its heartbeat the scan may run one live job (a Docker scenario at both
+# ends of the engine range, hours at worst) under its own alarm. That is not
+# in the bound above: the scanner writes LIVE_JOB_FILE with the job's
+# deadline_at (epoch seconds) for as long as the job runs and touches the
+# heartbeat again afterwards. A stale heartbeat is excused while that marker
+# is present and its deadline plus two scan intervals has not passed, so a
+# marker left behind by a killed scan expires on its own.
+LIVE_JOB_FILE = "live-job.json"  # agent-fleet-scan.py, same name
 SCAN_INTERVAL_SECONDS = 900  # agent-fleet-scan.timer OnUnitActiveSec
 VERIFY_DEADLINE_MARGIN_SECONDS = 300  # agent-fleet-scan.py, same name
 DEFAULT_SCAN_STALE_SECONDS = 2700
+# A candidate in awaiting-live-proof whose live check failed on the scanner's
+# side waits this long before its next try (fleet/maintenance_live.py, same
+# name). Until then it is waiting, not stalled; its progress clock starts when
+# the retry falls due.
+BACKOFF_SECONDS = (3600, 4 * 3600, 24 * 3600)
+LIVE_PROOF_PHASE = "awaiting-live-proof"
+
+
+def live_proof_retry_at(meta: dict) -> float:
+    """When a deferred live proof may run again (epoch seconds), or 0 when it is not deferred."""
+    try:
+        deferrals = int(meta.get("live_proof_deferrals") or 0)
+        deferred_at = datetime.fromisoformat(
+            str(meta.get("live_proof_deferred_at") or "").replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return 0
+    if deferrals <= 0:
+        return 0
+    return deferred_at + BACKOFF_SECONDS[min(deferrals, len(BACKOFF_SECONDS)) - 1]
 
 
 def scan_deadline_seconds() -> int:
@@ -63,6 +92,16 @@ def longest_scan_seconds() -> int:
     """The longest a scan may run when it spends its one deadline extension."""
     return (scan_deadline_seconds() + project.VERIFY_TIMEOUT_RANGE[1]
             + 2 * VERIFY_DEADLINE_MARGIN_SECONDS)
+
+
+def live_job_excuses(state: Path, now: float) -> bool:
+    """Whether a live job the scanner recorded still accounts for a stale heartbeat."""
+    try:
+        marker = json.loads((state / LIVE_JOB_FILE).read_text())
+        deadline = float(marker["deadline_at"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    return now <= deadline + 2 * SCAN_INTERVAL_SECONDS
 
 
 def scan_stale_seconds() -> int:
@@ -150,7 +189,7 @@ def detect(now: float | None = None) -> list[str]:
     max_scan_age = scan_stale_seconds()
     try:
         age = max(0, int(now - heartbeat.stat().st_mtime))
-        if age > max_scan_age:
+        if age > max_scan_age and not live_job_excuses(state, now):
             problems.append(f"No successful scanner run for over {max_scan_age // 60} minutes")
     except FileNotFoundError:
         problems.append("No successful scanner heartbeat exists")
@@ -199,6 +238,8 @@ def detect(now: float | None = None) -> list[str]:
                 problems.append(f"{ref}: {phase} has no progress timestamp")
                 continue
             updated = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+            if phase == LIVE_PROOF_PHASE:
+                updated = max(updated, live_proof_retry_at(meta))
             age = max(0, int(now - updated))
             if age > max_ticket_age:
                 problems.append(f"{ref}: {phase} unchanged for over {max_ticket_age // 60} minutes")

@@ -12,7 +12,8 @@ from pathlib import Path
 from urllib.parse import unquote
 from unittest.mock import MagicMock, patch
 
-from fleet import maintenance, maintenance_view, project
+from fleet import (maintenance, maintenance_go, maintenance_host, maintenance_upkeep,
+                   maintenance_view, project)
 from vapula import config, server
 from vapula.config import Config, Contact
 from vapula.gitea import Client, GiteaError
@@ -134,9 +135,13 @@ class EnrollmentAPITests(unittest.TestCase):
             return json.dumps(self.git.files) if path == project.CONFIG_PATH else "module o/go\n\ngo 1.20\n"
         def api(path, token, method="GET", payload=None):
             return self.git.request(path, method, payload)
-        with patch.object(maintenance, "go_inventory", return_value={"modules": [{}, {}]}), \
+        with patch.object(maintenance_go, "go_inventory", return_value={"modules": [{"name": "a", "version": "v1"}, {"name": "b", "version": "v1"}]}), \
                 patch.object(maintenance, "findings", return_value=[]), \
-                patch.object(maintenance, "upkeep_issue", return_value=False):
+                patch.object(maintenance_upkeep, "PRODUCERS", [
+                    producer for producer in maintenance_upkeep.PRODUCERS
+                    if producer not in (maintenance_host.host_end_of_support,
+                                        maintenance_upkeep.abandoned_dependencies,
+                                        maintenance_upkeep.scenario_enrollment)]):
             result = maintenance.scan_repo("o/go", "secret", api, file_at_commit,
                                            Path(self.tmp.name) / "scan")
         self.assertEqual(result["status"], "scanned")
@@ -145,6 +150,20 @@ class EnrollmentAPITests(unittest.TestCase):
         self.assertEqual(listed["status"], "maintained")
         self.assertEqual(listed["modules"], 2)
         self.assertEqual(listed["events"][-1]["created"], 0)
+
+    def test_upkeep_gaps_are_shown_on_the_scan_event(self):
+        maintenance_view.scan("o/go", {"status": "scanned", "inventory": {"modules": []},
+                                        "created": 0, "deferred": 0,
+                                        "upkeep_gaps": ["eol did not answer: timeout"]})
+        event = self.call("GET", "/api/maintenance/repos")[1]["repos"]["o/go"]["events"][-1]
+        self.assertIn("Upkeep check incomplete", event["evidence"])
+        self.assertIn("eol did not answer: timeout", event["evidence"])
+        maintenance_view.scan("o/go", {"status": "scanned", "inventory": {"modules": []},
+                                        "created": 0, "deferred": 0, "upkeep_incomplete": False,
+                                        "upkeep_gaps": ["host note: scratch"]})
+        event = self.call("GET", "/api/maintenance/repos")[1]["repos"]["o/go"]["events"][-1]
+        self.assertIn("Upkeep notes:\n- host note: scratch", event["evidence"])
+        self.assertNotIn("incomplete", event["evidence"])
 
     def test_rejects_unprotected_and_unwritable_repos_before_writing(self):
         for field in ("protected", "push"):

@@ -1,0 +1,17 @@
+[
+  {
+    "sha": "ccf81390b700948f85ce1c79f6de9ee75c68d9e5",
+    "html_url": "https://github.com/containrrr/shoutrrr/commit/ccf81390b700948f85ce1c79f6de9ee75c68d9e5",
+    "commit": {
+      "author": {
+        "name": "AdamKorcz",
+        "date": "2026-05-09T17:58:53Z"
+      },
+      "committer": {
+        "name": "GitHub",
+        "date": "2026-05-09T17:58:53Z"
+      },
+      "message": "pkg/util: Add ClusterfuzzLite (#262)"
+    }
+  }
+]
