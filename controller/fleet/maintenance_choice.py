@@ -7,9 +7,10 @@ then reads who added it (`owner_choice`), adds the agent label itself, and
 the normal intake creates the bead with `maintenance_choice` in its metadata.
 
 For a fork, the controller creates the fork on Forgejo under the owner's
-account with the owner's fork token (FORK_TOKEN_FILE, used for nothing else),
-through the migrate API, and opens an enrollment pull request on it that only
-the owner merges (`ensure_fork`). The worker then points the repository at
+account through the migrate API and gives the fleet bot write access to it.
+Those two calls are all the owner's fork token (FORK_TOKEN_FILE) is used for.
+With its own token, the bot then opens an enrollment pull request on the fork
+that only the owner merges (`ensure_fork`). The worker then points the repository at
 the fork. `verify_choice_change` bounds what each choice's candidate may
 change (upkeep spec, "Abandoned dependencies" and "Creating forks").
 """
@@ -21,7 +22,9 @@ import fnmatch
 import json
 from pathlib import Path
 import re
+import os
 import subprocess
+import urllib.error
 from urllib.parse import quote
 
 from . import maintenance, maintenance_abandoned, maintenance_ecosystems, project
@@ -38,6 +41,11 @@ FORK_TOKEN_DISPLAY = "~/.config/vapula/fork-token"
 ENROLL_BRANCH = "fleet/maintenance-enable"
 AMBIGUOUS_MARKER = "<!-- maintenance-choice-ambiguous:{labels} -->"
 MAX_CHOICE_FILES = maintenance.MAX_HOST_BREAKAGE_FILES
+
+
+# The no-patch outcome file doubles as a removal's record: what users lose.
+REMOVED_STATUS = "removed"
+MAX_USERS_LOSE_CHARS = 4000
 
 
 class ForkStuck(RuntimeError):
@@ -149,26 +157,41 @@ def _existing(gitea, path, token):
         raise
 
 
-def ensure_fork(owner, source, ecosystem, gitea, token):
+def _conflict(exc):
+    """A 409 from Gitea, raised directly or wrapped by the request helper."""
+    cause = exc if isinstance(exc, urllib.error.HTTPError) else exc.__cause__
+    return isinstance(cause, urllib.error.HTTPError) and cause.code == 409
+
+
+def ensure_fork(owner, source, ecosystem, gitea, fork_token, bot, bot_token):
     """The fork of `source` under `owner`, created once, with its enrollment PR.
 
     Named <owner>/<upstream-repo> when that is free, else <owner>/<upstream-repo>-fork.
     A repository already at either name counts as the fork only when it was
     migrated from `source`; a re-run finds it and its pull request and creates
-    neither again. Returns {"repo", "clone_url", "pull"}.
+    neither again. The owner's `fork_token` does exactly two things: the
+    migrate, and giving `bot` write access (idempotent, so repeated on a found
+    fork). Lookups, the enrollment branch and the PR use `bot_token`. A name
+    the bot cannot see (a private repository) answers the migrate with 409 and
+    counts as taken. An empty fork (a migration that failed or never finished)
+    is stuck. Returns {"repo", "clone_url", "pull"}.
     """
     found = maintenance_abandoned.github_repository(source)
     if not found:
         raise ForkStuck(f"{source} is not a GitHub repository; create the fork by hand")
     fork = None
     for name in (found[1], f"{found[1]}-fork"):
-        info = _existing(gitea, f"/repos/{owner}/{name}", token)
+        info = _existing(gitea, f"/repos/{owner}/{name}", bot_token)
         if info is None:
-            info = gitea("/repos/migrate", token, "POST", {
-                "clone_addr": source, "repo_owner": owner, "repo_name": name,
-                "service": "github", "mirror": False, "private": False,
-                "description": f"Fork of {source}, maintained by Vapula maintenance"})
-            fork = info
+            try:
+                fork = gitea("/repos/migrate", fork_token, "POST", {
+                    "clone_addr": source, "repo_owner": owner, "repo_name": name,
+                    "service": "github", "mirror": False, "private": False,
+                    "description": f"Fork of {source}, maintained by Vapula maintenance"})
+            except Exception as exc:  # noqa: BLE001 - only a name conflict moves on
+                if _conflict(exc):
+                    continue
+                raise
             break
         if _same_source(info, source):
             fork = info
@@ -177,7 +200,12 @@ def ensure_fork(owner, source, ecosystem, gitea, token):
         raise ForkStuck(f"{owner}/{found[1]} and {owner}/{found[1]}-fork both exist and "
                         f"neither was migrated from {source}; rename one or fork by hand")
     full = fork.get("full_name") or f"{owner}/{fork.get('name')}"
-    pull = enrollment_pull(full, fork.get("default_branch") or "", ecosystem, gitea, token)
+    if fork.get("empty"):
+        raise ForkStuck(f"the fork {full} is empty: its migration failed or never finished; "
+                        "delete it on Forgejo so the next scan migrates it again")
+    gitea(f"/repos/{full}/collaborators/{quote(bot, safe='')}", fork_token, "PUT",
+          {"permission": "write"})
+    pull = enrollment_pull(full, fork.get("default_branch") or "", ecosystem, gitea, bot_token)
     return {"repo": full, "clone_url": fork.get("clone_url") or "", "pull": pull}
 
 
@@ -223,10 +251,10 @@ def enrollment_pull(repo, default, ecosystem, gitea, token):
         "head": ENROLL_BRANCH, "base": default,
         "title": "Enroll repository in Fleet maintenance",
         "body": ("Owner review required. This fork was created for an owner-decision issue "
-                 "you answered with \"fork\". Merging this PR enables dependency and advisory "
-                 "maintenance for it. Before merging, protect the default branch and give the "
-                 "fleet bot write access, as for any enrolled repository. The fleet will not "
-                 f"merge this PR.\n\n{OWNER_MERGE_MARKER}")})
+                 "you answered with \"fork\", and the fleet bot was given write access to it. "
+                 "Merging this PR enables dependency and advisory maintenance for it. Before "
+                 "merging, protect the default branch, as for any enrolled repository. The "
+                 f"fleet will not merge this PR.\n\n{OWNER_MERGE_MARKER}")})
     return (pull or {}).get("number")
 
 
@@ -244,7 +272,10 @@ def verify_choice_change(workspace, starting_sha, component, choice, *, ecosyste
     refused except for the replacement: for a swap, the one new direct
     requirement; for a fork, the fork's module path; for a removal, nothing.
     Then the choice must show: a swap or removal leaves `component` no longer
-    a direct requirement, and a fork names the fork in a changed manifest.
+    a direct requirement, and a fork points at exactly the fork, parsed, not
+    matched as text: for Go a replace of `component` whose target is the fork
+    module, or a new require of it; for Python a direct reference whose URL is
+    https://<fork>. Any other replace or direct reference it adds is refused.
     """
     if choice not in CHOICES:
         return False, f"unknown owner choice: {choice!r}"
@@ -301,12 +332,9 @@ def verify_choice_change(workspace, starting_sha, component, choice, *, ecosyste
         return False, refusal
     declared = getattr(adapter, "direct_requirements", None)
     if choice == FORK:
-        manifests = [name for name in changed
-                     if any(fnmatch.fnmatchcase(name, pattern) for pattern in adapter.dependency_paths)
-                     or name in getattr(adapter, "manifests", (adapter.manifest,))]
-        if not any(fork.lower() in (after(name) or "").lower()
-                   and fork.lower() not in (show(name) or "").lower() for name in manifests):
-            return False, f"fork candidate does not point any dependency manifest at {fork}"
+        problem = _fork_problem(ecosystem, component, fork, changed, show, after)
+        if problem:
+            return False, problem
         return True, (f"fork candidate points {component} at {fork} and changes "
                       f"{len(paths)} file(s)")
     if declared is None:
@@ -318,7 +346,106 @@ def verify_choice_change(workspace, starting_sha, component, choice, *, ecosyste
         return True, (f"swap candidate replaces {component} with {replacement or 'code that needs no new dependency'} "
                       f"and changes {len(paths)} file(s)")
     return True, (f"remove candidate drops {component} and changes {len(paths)} file(s); "
-                  "what users lose is listed in the worker's final report")
+                  "what users lose is recorded from the worker's outcome file")
+
+
+_GO_REPLACE = re.compile(r"^(\S+)(?:\s+\S+)?\s+=>\s+(\S+)(?:\s+\S+)?$")
+
+
+def _go_replaces(go_mod):
+    """{(old path, new path)} for every replace directive in go.mod text."""
+    found, in_block = set(), False
+    for line in (go_mod or "").splitlines():
+        code = line.partition("//")[0].strip()
+        if in_block:
+            if code == ")":
+                in_block = False
+                continue
+            text = code
+        elif code in ("replace (", "replace("):
+            in_block = True
+            continue
+        elif code.startswith("replace "):
+            text = code[len("replace "):].strip()
+        else:
+            continue
+        match = _GO_REPLACE.match(text)
+        if match:
+            found.add((match.group(1), match.group(2)))
+    return found
+
+
+# Declaration files a Python direct reference may be added to. Lockfiles are
+# left out: they record whatever the declarations resolve to.
+_PY_DECLARATIONS = re.compile(r"(?:.*/)?(?:pyproject\.toml|Pipfile|setup\.py|setup\.cfg|"
+                              r"requirements[^/]*\.txt)")
+_URL = re.compile(r"(?:git\+)?(?:https?|ssh|file)://[^\s\"',;\]\)]+")
+
+
+def _normal_url(url):
+    """A direct-reference URL reduced to scheme, host and path: no git+, ref, fragment or .git."""
+    url = url.removeprefix("git+").split("#", 1)[0].split("?", 1)[0]
+    scheme, _, rest = url.partition("://")
+    host, _, path = rest.partition("/")
+    path = path.split("@", 1)[0].rstrip("/").removesuffix(".git")
+    return f"{scheme}://{host.lower()}/{path}"
+
+
+def _fork_problem(ecosystem, component, fork, changed, show, after):
+    """Why the candidate does not point `component` at exactly `fork`, or ""."""
+    if ecosystem == "go":
+        if "go.mod" not in changed:
+            return f"fork candidate does not point go.mod at {fork}"
+        added = _go_replaces(after("go.mod")) - _go_replaces(show("go.mod"))
+        other = sorted(new for _, new in added if new != fork)
+        if other:
+            return f"fork candidate adds a replacement other than {fork}: {', '.join(other[:5])}"
+        if (component, fork) in added:
+            return ""
+        from .maintenance_go import _go_requires
+        if _go_requires(after("go.mod")).get(fork) and fork not in _go_requires(show("go.mod")):
+            return ""
+        return f"fork candidate neither replaces {component} with {fork} nor requires {fork}"
+    expected = _normal_url(f"https://{fork}")
+    added = set()
+    for name in changed:
+        if not _PY_DECLARATIONS.fullmatch(name):
+            continue
+        before = set((show(name) or "").splitlines())
+        for line in (after(name) or "").splitlines():
+            if line not in before:
+                added.update(_normal_url(url) for url in _URL.findall(line))
+    other = sorted(url for url in added if url != expected)
+    if other:
+        return f"fork candidate adds a direct reference other than {expected}: {', '.join(other[:5])}"
+    if expected not in added:
+        return f"fork candidate adds no direct reference to {expected}"
+    return ""
+
+
+def read_removal(workspace):
+    """What users lose, from a removal's outcome file; None when it records no removal.
+
+    A file whose status is not "removed" is left for the ordinary outcome
+    path. A removal whose `users_lose` is missing, empty or too long raises
+    ValueError: the candidate is refused until the worker records it.
+    """
+    path = Path(workspace) / maintenance.OUTCOME_FILE
+    if path.is_symlink():
+        raise ValueError("maintenance outcome cannot be a symlink")
+    if not path.exists():
+        return None
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), encoding="utf-8") as handle:
+        if os.fstat(handle.fileno()).st_size > 8192:
+            raise ValueError("maintenance outcome is too large")
+        outcome = json.load(handle)
+    if not isinstance(outcome, dict) or outcome.get("status") != REMOVED_STATUS:
+        return None
+    lose = outcome.get("users_lose")
+    if not isinstance(lose, str) or not lose.strip() or len(lose.strip()) > MAX_USERS_LOSE_CHARS:
+        raise ValueError("a removal's outcome needs users_lose: a non-empty list of what "
+                         "users lose, at most 4000 characters")
+    return lose.strip()
 
 
 def adapter_name(name, ecosystem):

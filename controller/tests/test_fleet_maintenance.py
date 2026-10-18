@@ -1798,8 +1798,11 @@ class LiveCheckTests(unittest.TestCase):
 class FakeForgejo:
     """Forgejo for the fork flow: repositories, migrate, contents, branches and pulls."""
 
-    def __init__(self, repos=None):
+    def __init__(self, repos=None, hidden=()):
         self.repos = dict(repos or {})
+        # Repositories the bot cannot see (private): 404 to it, 409 to a migrate.
+        self.hidden = set(hidden)
+        self.collaborators = {}
         self.branches = set()
         self.pulls = []
         self.calls = []
@@ -1812,6 +1815,9 @@ class FakeForgejo:
         self.calls.append((path, method, payload, token))
         if path == "/repos/migrate" and method == "POST":
             full = f"{payload['repo_owner']}/{payload['repo_name']}"
+            if full in self.hidden or full in self.repos:
+                raise RuntimeError("conflict") from urllib.error.HTTPError(
+                    path, 409, "Conflict", {}, None)
             self.repos[full] = {"full_name": full, "name": payload["repo_name"],
                                 "default_branch": "master", "original_url": payload["clone_addr"],
                                 "clone_url": f"https://repo.example.test/{full}.git"}
@@ -1819,9 +1825,12 @@ class FakeForgejo:
         parts = path.split("?")[0].split("/")
         full = "/".join(parts[2:4])
         if len(parts) == 4 and method == "GET":
-            if full not in self.repos:
+            if full not in self.repos or full in self.hidden:
                 raise self.missing(path)
             return self.repos[full]
+        if parts[4:5] == ["collaborators"] and method == "PUT":
+            self.collaborators[(full, parts[5])] = payload["permission"]
+            return None
         if parts[4:5] == ["pulls"]:
             if method == "POST":
                 self.pulls.append({"number": len(self.pulls) + 1, "state": "open",
@@ -1912,14 +1921,22 @@ class OwnerChoiceTests(unittest.TestCase):
 
     def test_fork_is_migrated_once_with_an_owner_review_enrollment_pr(self):
         forge = FakeForgejo()
-        fork = self.choice.ensure_fork("mine", self.SOURCE, "go", forge, "owner-token")
+        fork = self.choice.ensure_fork("mine", self.SOURCE, "go", forge, "owner-token",
+                                       "bot", "bot-token")
         self.assertEqual(fork["repo"], "mine/shoutrrr")
         migrate = [payload for path, method, payload, _ in forge.calls if path == "/repos/migrate"]
         self.assertEqual(migrate, [{
             "clone_addr": self.SOURCE, "repo_owner": "mine", "repo_name": "shoutrrr",
             "service": "github", "mirror": False, "private": False,
             "description": f"Fork of {self.SOURCE}, maintained by Vapula maintenance"}])
-        self.assertTrue(all(token == "owner-token" for *_, token in forge.calls))
+        # The owner's token does exactly two things: migrate and add the bot.
+        self.assertEqual([(path, method) for path, method, _, token in forge.calls
+                          if token == "owner-token"],
+                         [("/repos/migrate", "POST"),
+                          ("/repos/mine/shoutrrr/collaborators/bot", "PUT")])
+        self.assertEqual(forge.collaborators, {("mine/shoutrrr", "bot"): "write"})
+        self.assertTrue(all(token == "bot-token" for path, method, _, token in forge.calls
+                            if "/contents/" in path or "/pulls" in path or method == "GET"))
         content = [payload for path, method, payload, _ in forge.calls
                    if "/contents/" in path and method == "POST"][0]
         self.assertEqual((content["branch"], content["new_branch"]),
@@ -1932,21 +1949,42 @@ class OwnerChoiceTests(unittest.TestCase):
         self.assertIn("<!-- fleet-owner-merge -->", forge.pulls[0]["body"])
         self.assertIn("will not merge", forge.pulls[0]["body"])
         before = forge.writes()
-        again = self.choice.ensure_fork("mine", self.SOURCE, "go", forge, "owner-token")
+        again = self.choice.ensure_fork("mine", self.SOURCE, "go", forge, "owner-token",
+                                        "bot", "bot-token")
         self.assertEqual((again["repo"], again["pull"]), ("mine/shoutrrr", 1))
-        self.assertEqual(forge.writes(), before)  # a re-run creates nothing
+        # A re-run creates nothing; only the idempotent collaborator call repeats.
+        self.assertEqual(forge.writes(), before + [("/repos/mine/shoutrrr/collaborators/bot", "PUT")])
 
     def test_a_taken_name_falls_back_to_the_fork_suffix(self):
         forge = FakeForgejo({"mine/shoutrrr": {"full_name": "mine/shoutrrr", "original_url": ""}})
-        fork = self.choice.ensure_fork("mine", self.SOURCE, "python", forge, "owner-token")
+        fork = self.choice.ensure_fork("mine", self.SOURCE, "python", forge, "owner-token",
+                                       "bot", "bot-token")
         self.assertEqual(fork["repo"], "mine/shoutrrr-fork")
         self.assertEqual(self.choice.ensure_fork("mine", self.SOURCE, "python", forge,
-                                                 "owner-token")["repo"], "mine/shoutrrr-fork")
+                                                 "owner-token", "bot", "bot-token")["repo"],
+                         "mine/shoutrrr-fork")
         self.assertEqual(sum(1 for path, method in forge.writes() if path == "/repos/migrate"), 1)
         forge = FakeForgejo({name: {"full_name": name, "original_url": "https://github.com/x/y"}
                              for name in ("mine/shoutrrr", "mine/shoutrrr-fork")})
         with self.assertRaises(self.choice.ForkStuck):
-            self.choice.ensure_fork("mine", self.SOURCE, "go", forge, "owner-token")
+            self.choice.ensure_fork("mine", self.SOURCE, "go", forge, "owner-token",
+                                    "bot", "bot-token")
+        self.assertEqual(forge.writes(), [])
+
+    def test_a_name_the_bot_cannot_see_counts_as_taken(self):
+        forge = FakeForgejo({"mine/shoutrrr": {"full_name": "mine/shoutrrr"}},
+                            hidden={"mine/shoutrrr"})
+        fork = self.choice.ensure_fork("mine", self.SOURCE, "go", forge, "owner-token",
+                                       "bot", "bot-token")
+        self.assertEqual(fork["repo"], "mine/shoutrrr-fork")
+
+    def test_an_empty_fork_is_stuck_not_retried_forever(self):
+        forge = FakeForgejo({"mine/shoutrrr": {"full_name": "mine/shoutrrr", "empty": True,
+                                               "original_url": self.SOURCE}})
+        with self.assertRaises(self.choice.ForkStuck) as raised:
+            self.choice.ensure_fork("mine", self.SOURCE, "go", forge, "owner-token",
+                                    "bot", "bot-token")
+        self.assertIn("empty", str(raised.exception))
         self.assertEqual(forge.writes(), [])
 
     def test_a_branch_left_by_a_lost_response_is_reused(self):
@@ -1954,9 +1992,11 @@ class OwnerChoiceTests(unittest.TestCase):
                                                "original_url": self.SOURCE + ".git",
                                                "default_branch": "main"}})
         forge.branches.add(self.choice.ENROLL_BRANCH)
-        fork = self.choice.ensure_fork("mine", self.SOURCE, "go", forge, "owner-token")
+        fork = self.choice.ensure_fork("mine", self.SOURCE, "go", forge, "owner-token",
+                                       "bot", "bot-token")
         self.assertEqual(fork["pull"], 1)
-        self.assertEqual([path for path, _ in forge.writes()], ["/repos/mine/shoutrrr/pulls"])
+        self.assertEqual([path for path, _ in forge.writes()],
+                         ["/repos/mine/shoutrrr/collaborators/bot", "/repos/mine/shoutrrr/pulls"])
 
     # The controller's check of a chosen change, on real repositories.
 
@@ -2022,6 +2062,22 @@ class OwnerChoiceTests(unittest.TestCase):
             (root / "notify.go").write_text("package main\n")
         self.assertFalse(self.check(other, "fork", fork)[0])
         self.assertFalse(self.check(replace, "fork", None)[0])
+        def evil(root):
+            (root / "go.mod").write_text(
+                self.GO_MOD + f"\n// {fork}\nreplace github.com/containrrr/shoutrrr => "
+                "github.com/evil/shoutrrr v0.8.1\n")
+        passed, detail = self.check(evil, "fork", fork)
+        self.assertFalse(passed)
+        self.assertIn("github.com/evil/shoutrrr", detail)
+        def suffix(root):
+            (root / "go.mod").write_text(self.GO_MOD + f"\nreplace github.com/containrrr/shoutrrr "
+                                         f"=> {fork}-evil v0.8.1\n")
+        self.assertFalse(self.check(suffix, "fork", fork)[0])
+        def both(root):
+            replace(root)
+            (root / "go.mod").write_text((root / "go.mod").read_text()
+                                         + "replace golang.org/x/text => ../text\n")
+        self.assertFalse(self.check(both, "fork", fork)[0])
         def growth(root):
             replace(root)
             (root / "go.mod").write_text((root / "go.mod").read_text().replace(
@@ -2030,6 +2086,53 @@ class OwnerChoiceTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn("example.test/extra", detail)
 
+    def python_check(self, line, fork="repo.example.test/mine/shoutrrr"):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = lambda *args: subprocess.run(["git", "-C", str(root), *args], check=True,
+                                               capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            git("config", "user.email", "test@example.test")
+            git("config", "user.name", "Test")
+            (root / "requirements.txt").write_text("shoutrrr==0.8.0\n")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            (root / "requirements.txt").write_text(line + "\n")
+            git("commit", "-qam", "candidate")
+            return self.choice.verify_choice_change(root, base, "shoutrrr", "fork",
+                                                    ecosystem="python", fork=fork)
+
+    def test_a_python_fork_must_reference_exactly_the_fork(self):
+        good = "shoutrrr @ git+https://repo.example.test/mine/shoutrrr.git@0123abc"
+        passed, detail = self.python_check(good)
+        self.assertTrue(passed, detail)
+        self.assertTrue(self.python_check(
+            "shoutrrr @ https://repo.example.test/mine/shoutrrr")[0])
+        for line in ("shoutrrr @ git+https://evil.test/x.git  # repo.example.test/mine/shoutrrr",
+                     "shoutrrr @ git+https://repo.example.test/mine/shoutrrr-evil.git",
+                     good + "\nother @ git+https://evil.test/other.git",
+                     "shoutrrr==0.8.1  # repo.example.test/mine/shoutrrr"):
+            passed, detail = self.python_check(line)
+            self.assertFalse(passed, line)
+
+    def test_a_removal_records_what_users_lose_in_its_outcome_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / maintenance.OUTCOME_FILE
+            self.assertIsNone(self.choice.read_removal(directory))
+            path.write_text(json.dumps({"status": "unresolved", "evidence": "x" * 30}))
+            self.assertIsNone(self.choice.read_removal(directory))  # the ordinary outcome
+            for lose in (None, "", "   ", "x" * 4001, ["a"]):
+                record = {"status": "removed", "evidence": "removed notifications"}
+                if lose is not None:
+                    record["users_lose"] = lose
+                path.write_text(json.dumps(record))
+                with self.assertRaises(ValueError):
+                    self.choice.read_removal(directory)
+            path.write_text(json.dumps({"status": "removed", "evidence": "e",
+                                        "users_lose": " The --notifications flag. "}))
+            self.assertEqual(self.choice.read_removal(directory), "The --notifications flag.")
+
     def test_a_removal_drops_the_dependency_and_adds_none(self):
         def remove(root):
             (root / "go.mod").write_text(self.GO_MOD.replace(
@@ -2037,7 +2140,7 @@ class OwnerChoiceTests(unittest.TestCase):
             (root / "notify.go").write_text("package main\n")
         passed, detail = self.check(remove, "remove")
         self.assertTrue(passed, detail)
-        self.assertIn("final report", detail)
+        self.assertIn("outcome file", detail)
         def code_only(root):
             (root / "notify.go").write_text("package main\n")
         passed, detail = self.check(code_only, "remove")

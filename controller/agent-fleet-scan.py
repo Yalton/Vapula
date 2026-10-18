@@ -1305,7 +1305,16 @@ def owner_choice_bead(metadata):
 
 
 def verify_choice_candidate(workspace, metadata, scope_base=None):
-    """The controller's check of an owner-chosen swap, fork or removal; (passed, detail)."""
+    """The controller's check of an owner-chosen swap, fork or removal; (passed, detail).
+
+    A removal is refused until its worker recorded what users lose (the
+    outcome file's users_lose, kept in maintenance_users_lose).
+    """
+    if (metadata.get(maintenance_choice.CHOICE_KEY) == maintenance_choice.REMOVE
+            and not (metadata.get("maintenance_users_lose") or "").strip()):
+        return False, (f"a removal must record what users lose: write "
+                       f"{maintenance.OUTCOME_FILE} with status \"removed\" and a non-empty "
+                       "users_lose")
     return maintenance_choice.verify_choice_change(
         workspace, metadata["starting_sha"], metadata.get("maintenance_target_component") or "",
         metadata.get(maintenance_choice.CHOICE_KEY),
@@ -2036,18 +2045,31 @@ def ensure_tier_labels(repo, token):
     return created
 
 
-def owner_choice_pickup(issue):
+def owner_choice_pickup(repo, issue, bot, token):
     """*issue* with the owner's choice attached when it answers an owner decision.
 
-    The controller adds the agent label only after the owner's one choice label
-    (act_on_owner_choices), and a pickup is taken only when nothing changed
-    since that label, so the single choice label still on it is the owner's.
+    Only the repository owner's one choice label counts, checked again here on
+    the timeline: a trusted labeler who is not the owner can add both a choice
+    label and the agent label, and that pickup gets no choice (its worker is
+    asked for the no-code assessment). An unreadable timeline drops the choice
+    too. Only new pickups are passed in, so this reads one timeline per pickup.
     """
     labels = {label.get("name") for label in issue.get("labels") or []}
-    if maintenance_upkeep.DECISION_LABEL not in labels:
+    if (maintenance_upkeep.DECISION_LABEL not in labels
+            or not maintenance_choice.choice_labels(issue)):
         return issue
-    choice = maintenance_choice.choice_from_labels(issue)
-    return {**issue, maintenance_choice.CHOICE_KEY: choice} if choice else issue
+    try:
+        events = issue_timeline(repo, issue["number"], token)
+    except Exception as exc:  # noqa: BLE001 - fail closed: no choice
+        print(f"  {repo}#{issue['number']}: choice timeline unreadable "
+              f"({one_line(exc, token)}); no choice recorded", file=sys.stderr)
+        return issue
+    status, choice = maintenance_choice.owner_choice(issue, events, repo.split("/", 1)[0], bot)
+    if status != "chosen":
+        print(f"  {repo}#{issue['number']}: choice label not the owner's alone ({status}); "
+              "no choice recorded")
+        return issue
+    return {**issue, maintenance_choice.CHOICE_KEY: choice}
 
 
 def sync_all(repos, token, bot):
@@ -2078,7 +2100,8 @@ def sync_all(repos, token, bot):
                     ids[ref] = bead["id"]
                     blockers_by_ref[ref] = None
             continue
-        issues = [owner_choice_pickup(issue)
+        issues = [issue if sync.external_ref(repo, issue["number"]) in existing
+                  else owner_choice_pickup(repo, issue, bot, token)
                   for issue in trusted_new_issues(repo, listed, existing, bot, token)]
         ids.update(sync.sync_repo(
             repo,
@@ -2802,7 +2825,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     # The owner chose to fork: the fork exists before its worker starts. A
     # bead whose fork is not ready is refused at launch below.
     try:
-        prepare_choice_forks(token, exclude)
+        prepare_choice_forks(token, bot, exclude)
     except ScanTimeout:
         raise
     except Exception as exc:  # noqa: BLE001 - reported, dispatch continues
@@ -3007,31 +3030,42 @@ def needs_fork(bead):
             and not metadata.get("maintenance_fork"))
 
 
-def prepare_choice_forks(token, exclude):
+FORK_ATTEMPTS = 3
+
+
+def prepare_choice_forks(token, bot, exclude):
     """Create the fork for each ready bead whose owner chose "fork".
 
     Runs before the claim, so the worker that points the repository at the
     fork finds it there. Creation is idempotent (maintenance_choice.ensure_fork),
     so a lost metadata write repeats nothing. Only the owner's fork token is
     used for it; when the fork cannot be made without a human, the bead is
-    marked stuck with the reason. Any other failure is retried next scan.
+    marked stuck with the reason. Any other failure is retried next scan,
+    and the third one in a row marks the bead stuck (a half-made fork).
     """
     for bead in beads.ready(exclude_labels=exclude):
         metadata = bead.get("metadata") or {}
         if not needs_fork(bead):
             continue
         try:
-            fork = create_choice_fork(metadata["repo"], bead.get("description") or "", token)
+            fork = create_choice_fork(metadata["repo"], bead.get("description") or "", token, bot)
         except maintenance_choice.ForkStuck as exc:
             mark_fork_stuck(bead, token, str(exc))
             continue
         except ScanTimeout:
             raise
         except Exception as exc:  # noqa: BLE001 - this bead only; retried next scan
-            print(f"  {work_name(metadata)}: fork not created ({one_line(exc, token)}); "
-                  "retried next scan", file=sys.stderr)
+            detail = one_line(exc, token)
+            failures = int(metadata.get("maintenance_fork_failures") or 0) + 1
+            beads.set_metadata(bead["id"], maintenance_fork_failures=failures)
+            if failures >= FORK_ATTEMPTS:
+                mark_fork_stuck(bead, token, f"creating or enrolling the fork failed "
+                                             f"{failures} times, last: {detail}")
+            else:
+                print(f"  {work_name(metadata)}: fork not created ({detail}); "
+                      f"retry {failures} of {FORK_ATTEMPTS}", file=sys.stderr)
             continue
-        beads.set_metadata(bead["id"], maintenance_fork=fork["repo"],
+        beads.set_metadata(bead["id"], maintenance_fork=fork["repo"], maintenance_fork_failures=0,
                            maintenance_fork_clone=fork["clone_url"],
                            maintenance_fork_module=fork["module"],
                            maintenance_fork_pull=str(fork.get("pull") or ""))
@@ -3039,7 +3073,7 @@ def prepare_choice_forks(token, exclude):
               f"#{fork.get('pull') or '?'} awaits its owner")
 
 
-def create_choice_fork(repo, body, token):
+def create_choice_fork(repo, body, token, bot):
     """The owner's fork for an owner-decision issue, created on first use."""
     target = maintenance.target_from_issue(body) or {}
     component = target.get("component") or ""
@@ -3052,7 +3086,7 @@ def create_choice_fork(repo, body, token):
     fork_token = maintenance_choice.read_fork_token()
     try:
         fork = maintenance_choice.ensure_fork(repo.split("/", 1)[0], source, ecosystem,
-                                              gitea, fork_token)
+                                              gitea, fork_token, bot, token)
     except maintenance_choice.ForkStuck:
         raise
     except Exception as exc:  # the owner's token never reaches a log
@@ -4734,6 +4768,20 @@ def _finalize_terminal_candidate(bead, token):
             if learned:
                 beads.set_metadata(bead["id"], learned=json.dumps(learned))
         outcome = None
+        if (owner_choice_bead(metadata) and not metadata.get("maintenance_users_lose")
+                and metadata.get(maintenance_choice.CHOICE_KEY) == maintenance_choice.REMOVE):
+            try:
+                users_lose = maintenance_choice.read_removal(workspace)
+            except ValueError as exc:
+                # Dropped: the candidate is refused below until it is recorded.
+                print(f"  {work_name(metadata)}: ignored removal outcome ({exc})",
+                      file=sys.stderr)
+                Path(workspace, maintenance.OUTCOME_FILE).unlink(missing_ok=True)
+                users_lose = None
+            if users_lose:
+                beads.set_metadata(bead["id"], maintenance_users_lose=users_lose)
+                metadata = {**metadata, "maintenance_users_lose": users_lose}
+                Path(workspace, maintenance.OUTCOME_FILE).unlink(missing_ok=True)
         if metadata.get("maintenance_issue") == "yes":
             if metadata.get("maintenance_outcome_status"):
                 outcome = {"status": metadata["maintenance_outcome_status"],
@@ -5513,10 +5561,13 @@ UPKEEP_STEPS = {
         "Source, documentation, build files and CI configuration may change; add no "
         "dependency and do not change .fleet.json or other hidden files. Update or remove "
         "the tests and documentation of the removed feature, and run the remaining tests. "
-        "Never rewrite the library inside this repository. Your final report must start "
-        "with a section headed \"What users lose\" listing every removed option, flag, "
-        "setting, behaviour and documented feature; it is what the owner reads before "
-        "merging.\n"),
+        "Never rewrite the library inside this repository. Record what users lose: "
+        f"write {maintenance.OUTCOME_FILE} in the workdir as JSON with exactly "
+        "{\"status\": \"removed\", \"evidence\": \"what you removed\", \"users_lose\": "
+        "\"every removed option, flag, setting, behaviour and documented feature\"}; "
+        "users_lose is required and must not be empty, or the change is refused. Your "
+        "final report must also start with a section headed \"What users lose\" with the "
+        "same list; it is what the owner reads before merging.\n"),
 }
 
 
@@ -5893,6 +5944,35 @@ def bot_comments(repo, number, bot, token):
             if ((row.get("user") or {}).get("login") or "").lower() == bot.lower()]
 
 
+STRAY_AGENT_MARKER = "<!-- maintenance-stray-agent:{event} -->"
+
+
+def drop_stray_agent(repo, issue, events, bot, token):
+    """Remove an agent label someone other than the bot put on an undecided issue.
+
+    Work on an owner-decision issue starts only from the owner's choice label;
+    a stray agent label would otherwise hide the issue from this phase for
+    good. Explained once per label event. True when one was removed.
+    """
+    found = agent_labeler(events)
+    if not found or found[0].lower() == bot.lower():
+        return False
+    login, event = found
+    label = maintenance._agent_label(gitea, repo, token)
+    gitea(f"/repos/{repo}/issues/{issue['number']}/labels/{label}", token, "DELETE")
+    marker = STRAY_AGENT_MARKER.format(event=event)
+    if not any(marker in body for body in bot_comments(repo, issue["number"], bot, token)):
+        gitea(f"/repos/{repo}/issues/{issue['number']}/comments", token, "POST", {"body": (
+            f"{marker}\nThe `{LABEL}` label was removed: on an owner-decision issue, work "
+            f"starts only when the repository owner adds one `{maintenance_choice.CHOICE_PREFIX}"
+            f"swap`, `{maintenance_choice.CHOICE_PREFIX}fork` or "
+            f"`{maintenance_choice.CHOICE_PREFIX}remove` label. The fleet then adds `{LABEL}` "
+            "itself.")})
+    print(f"  {repo}#{issue['number']}: removed the {LABEL} label {login} added before the "
+          "owner's choice")
+    return True
+
+
 def act_on_owner_choice(repo, issue, bot, token):
     """Turn the owner's one choice label into work; the status it found.
 
@@ -5912,6 +5992,10 @@ def act_on_owner_choice(repo, issue, bot, token):
             gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST", {"body": text})
             print(f"  {repo}#{number}: more than one choice label; asked for one")
         return "ambiguous"
+    if not owner_is_user(repo, token):
+        print(f"  {repo}#{number}: choice labels on an organisation repository are not acted "
+              "on: it has no single owner login")
+        return "organisation"
     status, choice = maintenance_choice.owner_choice(
         issue, issue_timeline(repo, number, token), repo.split("/", 1)[0], bot)
     if status != "chosen":
@@ -5958,9 +6042,17 @@ def act_on_owner_choices(repos, token, bot):
                   file=sys.stderr)
             continue
         for issue in issues:
-            if any(label.get("name") == LABEL for label in issue.get("labels") or []):
-                continue  # already answered and handed to the fleet
             try:
+                if any(label.get("name") == LABEL for label in issue.get("labels") or []):
+                    if index is None:
+                        index = beads.index_by_external_ref()
+                    if sync.external_ref(repo, issue["number"]) in index:
+                        continue  # handed to the fleet; its bead is the work
+                    if not drop_stray_agent(repo, issue, issue_timeline(
+                            repo, issue["number"], token), bot, token):
+                        continue  # the bot's own label: sync picks it up
+                    issue = {**issue, "labels": [label for label in issue.get("labels") or []
+                                                 if label.get("name") != LABEL]}
                 if act_on_owner_choice(repo, issue, bot, token) == "none":
                     if index is None:
                         index = beads.index_by_external_ref()
