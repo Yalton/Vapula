@@ -859,21 +859,7 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
                                            ecosystem))
         for row in matches:
             row["source_commit"] = commit
-        result["new_issues"] = []
-        result["created"] = publish_findings(repo, matches, token, gitea, dry_run=dry_run,
-                                              limit=policy["max_new_issues"],
-                                              created_rows=result["new_issues"],
-                                              ecosystem=ecosystem)
-        result["deferred"] = pending_findings(
-            repo, matches, token, gitea, ecosystem=ecosystem) if not dry_run else max(
-            0, len(matches) - result["created"])
-        previous["last_security_scan"] = now.isoformat()
-        result["last_scan"] = now.isoformat()
-        result["next_scan"] = (now + interval).isoformat()
-        previous["inventory"] = inventory
-        previous["source_commit"] = commit
-        previous["policy"] = policy
-        previous["deferred"] = result["deferred"]
+    upkeep_created = 0
     if upkeep_due:
         from . import maintenance_upkeep  # imports this module
         # GitHub lookups are shared across repositories for the upkeep period.
@@ -894,8 +880,10 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
                 list_files=lambda directory: list_directory(gitea, repo, token, directory,
                                                             commit)),
             gitea, dry_run=dry_run,
-            # Advisories and upkeep share the per-scan issue cap.
-            limit=max(0, policy["max_new_issues"] - result["created"]))
+            # Advisories and upkeep share the per-scan issue cap. Upkeep files
+            # first: it has a few findings a period, advisories can have a backlog.
+            limit=policy["max_new_issues"])
+        upkeep_created = upkeep["created"]
         result["upkeep_created"] = upkeep["created"] > 0
         result["upkeep_gaps"] = upkeep["gaps"]
         result["upkeep_incomplete"] = upkeep["incomplete"]
@@ -906,11 +894,30 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
         # Notes about what the repository declares cannot change at this
         # commit, so retrying them would only repeat them.
         if not upkeep["incomplete"]:
-            previous["last_upkeep_period"] = period
+            # Findings the issue cap deferred are filed by the next scan; the
+            # cap is not a failure, so there is no backoff for them.
+            if not upkeep["deferred"]:
+                previous["last_upkeep_period"] = period
             previous.pop("upkeep_deferrals", None)
             previous.pop("upkeep_deferred_at", None)
         if not dry_run and source_cache != source_cache_before:
             _write_state(state_dir, _source_cache_path(state_dir), source_cache)
+    if due:
+        result["created"] = publish_findings(repo, matches, token, gitea, dry_run=dry_run,
+                                              limit=max(0, policy["max_new_issues"]
+                                                        - upkeep_created),
+                                              created_rows=result.setdefault("new_issues", []),
+                                              ecosystem=ecosystem)
+        result["deferred"] = pending_findings(
+            repo, matches, token, gitea, ecosystem=ecosystem) if not dry_run else max(
+            0, len(matches) - result["created"])
+        previous["last_security_scan"] = now.isoformat()
+        result["last_scan"] = now.isoformat()
+        result["next_scan"] = (now + interval).isoformat()
+        previous["inventory"] = inventory
+        previous["source_commit"] = commit
+        previous["policy"] = policy
+        previous["deferred"] = result["deferred"]
     if lead_gap:
         result.setdefault("upkeep_gaps", []).append(lead_gap)
         result["upkeep_incomplete"] = True
