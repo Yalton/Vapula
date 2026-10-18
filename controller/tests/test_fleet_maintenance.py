@@ -1808,8 +1808,9 @@ class UpstreamLeadTests(unittest.TestCase):
     def github(self, issues=(), forks=(), commits=None, fail=None):
         calls = []
 
-        def fetch(url, payload=None):
+        def fetch(url, payload=None, timeout=None):
             calls.append(url)
+            assert timeout is not None and 0 < timeout <= maintenance_leads.CALL_SECONDS
             if fail:
                 raise fail
             path = url.split("?", 1)[0]
@@ -1849,6 +1850,7 @@ class UpstreamLeadTests(unittest.TestCase):
         # An error string without a host component, and a component without one.
         self.assertIsNone(maintenance_leads.match("client version 1.25 is too old", known))
         self.assertIsNone(maintenance_leads.match("docker is too slow", known))
+        self.assertIsNone(maintenance_leads.match("docker: minimum supported version", known))
         self.assertIsNone(maintenance_leads.match(self.ISSUE["title"], []))
 
     def test_a_matching_upstream_issue_schedules_a_live_check_and_files_nothing(self):
@@ -1884,6 +1886,7 @@ class UpstreamLeadTests(unittest.TestCase):
         read = [url.split("/repos/", 1)[1].split("/commits", 1)[0]
                 for url in calls if "/commits" in url]
         self.assertEqual(read, ["fork5/watchtower", "fork4/watchtower", "fork3/watchtower"])
+        self.assertIn("/forks?sort=stargazers&per_page=100", calls[1])
         self.assertTrue(all("since=2026-09-17T09:00:00Z" in url and "per_page=30" in url
                             for url in calls if "/commits" in url))
 
@@ -1896,16 +1899,83 @@ class UpstreamLeadTests(unittest.TestCase):
         self.assertNotIn("live_lead", state)
         self.assertEqual(api.issues, [])
 
-    def test_an_api_failure_is_silent(self):
-        failure = urllib.error.URLError("network unreachable")
+    def test_an_api_failure_is_a_gap_retried_with_backoff(self):
+        failure = urllib.error.URLError("network unreachable for secret")
         fetch, calls = self.github(fail=failure)
-        with tempfile.TemporaryDirectory() as directory, patch("builtins.print") as printed:
-            result, _, state = self.scan(directory, fetch)
-        self.assertEqual(len(calls), 1)  # the first failure ends the read
-        self.assertEqual(result["status"], "current")
+        with tempfile.TemporaryDirectory() as directory:
+            result, api, state = self.scan(directory, fetch)
+            self.assertEqual(len(calls), 1)  # the first failure ends the read
+            self.assertEqual(result["status"], "current")
+            self.assertNotIn("live_detection", result)
+            self.assertEqual(api.issues, [])
+            [gap] = result["upkeep_gaps"]
+            self.assertTrue(gap.startswith("upstream_leads did not answer: "), gap)
+            self.assertNotIn("secret", gap)  # the scan token is masked
+            self.assertNotIn("leads_period", state)  # the period is not used up
+            self.assertEqual(state["leads_deferrals"], 1)
+            # Backing off: no request within the hour, then a retry.
+            self.scan(directory, fetch, self.NOW + timedelta(minutes=59))
+            self.assertEqual(len(calls), 1)
+            result, _, state = self.scan(directory, fetch, self.NOW + timedelta(hours=1))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(state["leads_deferrals"], 2)
+            self.scan(directory, fetch, self.NOW + timedelta(hours=4, minutes=59))
+            self.assertEqual(len(calls), 2)  # 4 h after the second failure
+            good, _ = self.github(issues=[self.QUIET])
+            result, _, state = self.scan(directory, good, self.NOW + timedelta(hours=5))
+        self.assertNotIn("upkeep_gaps", result)
+        self.assertNotIn("leads_deferrals", state)
+        self.assertIn("leads_period", state)
+
+    def test_a_gap_in_a_full_scan_marks_the_upkeep_check_incomplete(self):
+        fetch, _ = self.github(fail=OSError("down"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = maintenance._state_path(directory, "mine/watchtower")
+            path.write_text(json.dumps({"source_commit": "a" * 40, "policy": self.POLICY,
+                                        "last_security_scan": self.NOW.isoformat()}))
+            with patch.object(project, "maintenance_policy", return_value=self.POLICY), \
+                    patch.object(maintenance_upkeep, "check", return_value={
+                        "created": 0, "gaps": [], "incomplete": False, "new_issues": [],
+                        "deferred": 0}):
+                result = maintenance.scan_repo("mine/watchtower", "secret", GiteaFixture(),
+                                               lambda *args, **kwargs: "{}", directory,
+                                               self.NOW, fetch_public=fetch)
+        self.assertEqual(result["status"], "scanned")
+        self.assertEqual(result["upkeep_gaps"], ["upstream_leads did not answer: down"])
+        self.assertTrue(result["upkeep_incomplete"])
+
+    def test_a_read_cut_short_by_the_scan_deadline_backs_off(self):
+        class Deadline(BaseException):
+            pass
+
+        fetch, calls = self.github(fail=Deadline())
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(Deadline):
+                self.scan(directory, fetch)
+            state = json.loads(maintenance._state_path(directory, "mine/watchtower")
+                               .read_text())
+            self.assertEqual(state["leads_deferrals"], 1)  # recorded before the request
+            good, more = self.github(issues=[self.ISSUE])
+            result, _, _ = self.scan(directory, good, self.NOW + timedelta(minutes=30))
+        self.assertEqual(more, [])
         self.assertNotIn("live_detection", result)
-        self.assertNotIn("live_lead", state)
-        self.assertIn("upstream leads not read", str(printed.call_args_list))
+
+    def test_the_read_stops_when_its_time_budget_is_spent(self):
+        forks = [{"full_name": f"fork{n}/watchtower", "pushed_at": f"2026-10-0{n}T00:00:00Z"}
+                 for n in range(1, 4)]
+        fetch, calls = self.github(forks=forks)
+        ticks = iter(range(0, 1000, 9))  # every call takes 9 s
+        state, saves = {}, []
+        gap = maintenance_leads.refresh("mine/watchtower", self.POLICY, state, self.NOW,
+                                        fetch, "secret", lambda: saves.append(dict(state)),
+                                        clock=lambda: next(ticks))
+        # 30 s budget: issues, forks and one fork's commits; the fourth call never goes out.
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(gap, "upstream_leads did not answer: upstream leads not read "
+                              "within 30s")
+        self.assertEqual(state["leads_deferrals"], 1)
+        self.assertNotIn("leads_period", state)
+        self.assertEqual(saves[0]["leads_deferrals"], 1)  # before the first request
 
     def test_leads_are_read_at_most_once_per_period(self):
         fetch, calls = self.github(issues=[self.ISSUE])
@@ -1915,10 +1985,6 @@ class UpstreamLeadTests(unittest.TestCase):
             self.assertEqual(first, 2)  # issues and forks; no fork pushed, no commits read
             self.scan(directory, fetch, self.NOW + timedelta(hours=6))
             self.assertEqual(len(calls), first)
-            # A failure also uses up the period: no retry storm.
-            failing, failed = self.github(fail=OSError("down"))
-            self.scan(directory, failing, self.NOW + timedelta(hours=7))
-            self.assertEqual(failed, [])
             # The next day reads again.
             self.scan(directory, fetch, self.NOW + timedelta(days=1))
             self.assertEqual(len(calls), 2 * first)
@@ -1943,8 +2009,8 @@ class UpstreamLeadTests(unittest.TestCase):
         fetch, calls = self.github(issues=[self.ISSUE])
         for policy in ({**self.POLICY, "upstream": None}, {**self.POLICY, "scenario": None},
                        {**self.POLICY, "host": [{"component": "go", "range": "supported"}]}):
-            self.assertFalse(maintenance_leads.refresh("mine/watchtower", policy, {}, self.NOW,
-                                                       fetch))
+            self.assertIsNone(maintenance_leads.refresh("mine/watchtower", policy, {}, self.NOW,
+                                                        fetch, "secret", self.fail))
         with tempfile.TemporaryDirectory() as directory:
             self.scan(directory, fetch, dry_run=True)
         self.assertFalse([url for url in calls if "/issues?" in url or "/forks?" in url])
@@ -1952,6 +2018,7 @@ class UpstreamLeadTests(unittest.TestCase):
     def test_the_token_goes_to_api_github_only(self):
         """Through the real public_json: hostile fork names never move a request off GitHub."""
         forks = [{"full_name": "evil.example/x", "pushed_at": "2026-10-16T00:00:00Z"},
+                 {"full_name": "a/..", "pushed_at": "2026-10-16T00:00:00Z"},
                  {"full_name": "a/b@evil.example", "pushed_at": "2026-10-15T00:00:00Z"},
                  {"full_name": "../../evil", "pushed_at": "2026-10-14T00:00:00Z"},
                  {"full_name": "good/watchtower", "pushed_at": "2026-10-13T00:00:00Z"}]
@@ -1972,7 +2039,7 @@ class UpstreamLeadTests(unittest.TestCase):
 
         def urlopen(request, timeout=None):
             sent.append(request)
-            self.assertIsNotNone(timeout)
+            self.assertTrue(0 < timeout <= maintenance_leads.CALL_SECONDS)
             body = forks if "/forks" in request.full_url else []
             return Response(json.dumps(body).encode())
 
@@ -1981,8 +2048,8 @@ class UpstreamLeadTests(unittest.TestCase):
             token.write_text("ghp_secret\n")
             with patch.dict(os.environ, {"VAPULA_GITHUB_TOKEN_FILE": str(token)}), \
                     patch("urllib.request.urlopen", urlopen):
-                maintenance_leads.read("containrrr/watchtower", ["docker-engine"],
-                                       maintenance.public_json, self.NOW)
+                maintenance_leads.upstream_leads("containrrr/watchtower", ["docker-engine"],
+                                                 maintenance.public_json, self.NOW)
         self.assertEqual(len(sent), 3)  # issues, forks, one valid fork's commits
         for request in sent:
             self.assertTrue(request.full_url.startswith("https://api.github.com/repos/"),
@@ -1993,8 +2060,9 @@ class UpstreamLeadTests(unittest.TestCase):
                              "Bearer ghp_secret")
         self.assertIn("/repos/good/watchtower/commits", sent[2].full_url)
         # A non-GitHub upstream is skipped quietly, with no request at all.
-        self.assertEqual(maintenance_leads.read("https://gitea.example/o/r", ["docker-engine"],
-                                                maintenance.public_json, self.NOW), [])
+        self.assertEqual(maintenance_leads.upstream_leads(
+            "https://gitea.example/o/r", ["docker-engine"], maintenance.public_json,
+            self.NOW), [])
 
 
 class FakeForgejo:

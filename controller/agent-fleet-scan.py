@@ -6216,6 +6216,7 @@ def run_maintenance_discovery(repos, token, dry_run, live_detections=None):
                 print(f"  {repo}: maintenance inventory {len(result['inventory']['modules'])} "
                       f"module(s), {result['created']} candidate(s), "
                       f"{result['deferred']} deferred")
+            if result["status"] in {"scanned", "current"}:
                 for gap in result.get("upkeep_gaps") or ():
                     print(f"  {repo}: upkeep check gap ({one_line(gap, token)})", file=sys.stderr)
         except Exception as exc:  # one repository must not halt the others

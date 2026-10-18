@@ -59,7 +59,7 @@ def github_token():
         return ""
 
 
-def public_json(url, payload=None):
+def public_json(url, payload=None, timeout=20):
     """Fetch a fixed public API without forwarding fleet credentials.
 
     The optional GitHub token goes to api.github.com only, and as an
@@ -75,7 +75,7 @@ def public_json(url, payload=None):
         token = github_token()
         if token:
             request.add_unredirected_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(request, timeout=20) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.load(response)
 
 
@@ -749,11 +749,13 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
     # scan's: it is only reported as due here, and its period is recorded by
     # record_live_detection once it ran, or left a note. An upstream lead
     # (maintenance_leads) makes it due again within the period.
-    # Written at once, so a scan that fails later does not read them again.
+    # Written as it goes, so a scan that fails later does not read them again.
+    lead_gap = None
     if not dry_run:
         from . import maintenance_leads  # imports this module
-        if maintenance_leads.refresh(repo, policy, previous, now, fetch_public):
-            _write_state(state_dir, state_path, previous)
+        lead_gap = maintenance_leads.refresh(
+            repo, policy, previous, now, fetch_public, token,
+            lambda: _write_state(state_dir, state_path, previous))
     live = None
     if policy.get("scenario") and (previous.get("live_detection_period") != period
                                    or previous.get("live_lead")):
@@ -773,6 +775,8 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
                    "deferred": previous.get("deferred", 0)}
         if live:
             current["live_detection"] = live
+        if lead_gap:
+            current["upkeep_gaps"] = [lead_gap]
         return current
     result = {"status": "scanned", "inventory": previous.get("inventory"),
               "created": 0, "upkeep_created": False, "deferred": previous.get("deferred", 0),
@@ -839,6 +843,9 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
             previous["last_upkeep_period"] = period
         if not dry_run and source_cache != source_cache_before:
             _write_state(state_dir, _source_cache_path(state_dir), source_cache)
+    if lead_gap:
+        result.setdefault("upkeep_gaps", []).append(lead_gap)
+        result["upkeep_incomplete"] = True
     if live and live.get("skipped"):
         result.setdefault("upkeep_gaps", []).append(live["skipped"])
     if not dry_run:

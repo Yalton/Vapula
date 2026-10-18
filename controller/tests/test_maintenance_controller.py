@@ -1072,6 +1072,18 @@ class MaintenanceControllerTests(unittest.TestCase):
             scanner.run_maintenance_discovery(["mine/watchtower"], "t", True)
         queue.assert_not_called()
 
+    def test_maintenance_discovery_prints_gaps_from_a_current_scan(self):
+        result = {"status": "current", "inventory": {"modules": []}, "deferred": 0,
+                  "upkeep_gaps": ["upstream_leads did not answer: down"]}
+        with patch.object(scanner.maintenance_view, "list_repos", return_value={}), \
+                patch.object(scanner.maintenance_view, "scan"), \
+                patch.object(scanner.maintenance, "scan_repo", return_value=result), \
+                patch("builtins.print") as printed:
+            self.assertFalse(scanner.run_maintenance_discovery(["mine/watchtower"], "tok-1",
+                                                               False))
+        self.assertIn("mine/watchtower: upkeep check gap (upstream_leads did not answer: down)",
+                      str(printed.call_args_list))
+
     def test_committed_test_tampering_blocks_refreshed_head(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

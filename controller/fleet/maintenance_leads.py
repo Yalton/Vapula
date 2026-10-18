@@ -12,15 +12,19 @@ bead: only the live check's own result can, and its issue may cite the lead.
 
 Everything read here is untrusted data. It is matched with fixed patterns
 only, and a lead keeps a short excerpt plus a URL built from validated parts.
-The GitHub token goes only to api.github.com (maintenance.public_json). Any
-failure is silent: no lead, a log line, and the period still counts as read.
+The GitHub token goes only to api.github.com (maintenance.public_json). Each
+call has its own timeout and the whole read a time budget. A read that fails
+or runs out of time is a gap (spec: a feed that fails to answer is surfaced,
+never "nothing found") and is retried with the live check's 1 h, 4 h, 24 h
+backoff; the attempt is recorded before the first call, so a read cut short
+by the scan's own deadline backs off too.
 """
 
 from __future__ import annotations
 
 from datetime import timedelta
 import re
-import sys
+import time
 import urllib.parse
 
 from . import live_check, maintenance
@@ -33,6 +37,9 @@ MAX_FORK_COMMITS = 30
 MAX_ISSUES = 100
 MAX_FORK_CANDIDATES = 100
 EXCERPT_CHARS = 200
+# Seconds per GitHub call, and for the whole read of one repository.
+CALL_SECONDS = 10
+BUDGET_SECONDS = 30
 # Lead URLs that already scheduled a check, so a report that stays open does
 # not schedule one every period.
 MAX_SEEN = 200
@@ -45,12 +52,13 @@ COMPONENT_NAMES = {
 # Error strings that mark a report as host breakage. Conservative on purpose.
 ERROR_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
     r"client version [\d.]+ is too (?:old|new)",
-    r"minimum supported (?:docker |api )?version",
+    r"minimum supported (?:docker |api )version",
     r"api version [\d.]+ is not supported",
 ))
 
 _OWNER = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
-_NAME = r"[A-Za-z0-9._-]+"
+# Not "." or "..": they would walk up the API path.
+_NAME = r"(?!\.\.?$)[A-Za-z0-9._-]+"
 _FULL_NAME = re.compile(f"({_OWNER})/({_NAME})")
 _SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -100,17 +108,34 @@ def _quoted(owner, name):
     return f"{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(name, safe='')}"
 
 
-def read(upstream, known, fetch, now):
+class BudgetSpent(TimeoutError):
+    """The read of one repository's leads ran out of its time budget."""
+
+
+def _full_name(text):
+    parts = _FULL_NAME.fullmatch(text or "")
+    return parts.groups() if parts else None
+
+
+def upstream_leads(upstream, known, fetch, now, clock=time.monotonic):
     """Leads from `upstream`'s open issues and its active forks' recent commits.
 
-    Raises when GitHub does not answer; the caller treats that as no lead.
+    `fetch(url, timeout=...)` is maintenance.public_json in production. Raises
+    when GitHub does not answer, or BudgetSpent when BUDGET_SECONDS are spent.
     """
-    parts = _FULL_NAME.fullmatch(upstream or "")
+    parts = _full_name(upstream)
     if parts is None:
         return []  # not a GitHub owner/name: nothing here reads other hosts
-    owner, name = parts.groups()
+    owner, name = parts
     base = f"{maintenance.GITHUB}/repos/{_quoted(owner, name)}"
     leads = []
+    deadline = clock() + BUDGET_SECONDS
+
+    def get(url):
+        left = deadline - clock()
+        if left <= 0:
+            raise BudgetSpent(f"upstream leads not read within {BUDGET_SECONDS}s")
+        return fetch(url, timeout=min(CALL_SECONDS, left))
 
     def add(text, url, source):
         found = match(text, known)
@@ -118,8 +143,8 @@ def read(upstream, known, fetch, now):
             leads.append({"component": found[0], "excerpt": found[1], "url": url,
                           "source": source})
 
-    issues = fetch(f"{base}/issues?state=open&sort=updated&direction=desc"
-                   f"&per_page={MAX_ISSUES}")
+    issues = get(f"{base}/issues?state=open&sort=updated&direction=desc"
+                 f"&per_page={MAX_ISSUES}")
     if not isinstance(issues, list):
         raise ValueError("GitHub returned an invalid issue page")
     for issue in issues[:MAX_ISSUES]:
@@ -130,21 +155,24 @@ def read(upstream, known, fetch, now):
                          if isinstance(value, str))
         add(text, f"https://github.com/{owner}/{name}/issues/{number}", "upstream issue")
 
-    forks = fetch(f"{base}/forks?sort=newest&per_page={MAX_FORK_CANDIDATES}")
+    # GitHub cannot sort forks by push: the most starred forks are the
+    # candidates, and the most recently pushed of them are read. An
+    # approximation of "most active".
+    forks = get(f"{base}/forks?sort=stargazers&per_page={MAX_FORK_CANDIDATES}")
     if not isinstance(forks, list):
         raise ValueError("GitHub returned an invalid fork page")
     pushed = []
     for row in forks[:MAX_FORK_CANDIDATES]:
         if not isinstance(row, dict) or not isinstance(row.get("pushed_at"), str):
             continue
-        fork = _FULL_NAME.fullmatch(str(row.get("full_name") or ""))
+        fork = _full_name(str(row.get("full_name") or ""))
         if fork:
-            pushed.append((row["pushed_at"], fork.groups()))
+            pushed.append((row["pushed_at"], fork))
     active = sorted(pushed, reverse=True)[:MAX_FORKS]
     since = (now - timedelta(days=FORK_COMMIT_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
     for _, (fork_owner, fork_name) in active:
-        commits = fetch(f"{maintenance.GITHUB}/repos/{_quoted(fork_owner, fork_name)}/commits"
-                        f"?since={since}&per_page={MAX_FORK_COMMITS}")
+        commits = get(f"{maintenance.GITHUB}/repos/{_quoted(fork_owner, fork_name)}/commits"
+                      f"?since={since}&per_page={MAX_FORK_COMMITS}")
         if not isinstance(commits, list):
             raise ValueError("GitHub returned an invalid commit page")
         for row in commits[:MAX_FORK_COMMITS]:
@@ -157,24 +185,35 @@ def read(upstream, known, fetch, now):
     return leads
 
 
-def refresh(repo, policy, state, now, fetch):
+def refresh(repo, policy, state, now, fetch, token, save, clock=time.monotonic):
     """Read leads once per period into the repository's scan `state`.
 
     A new lead becomes state["live_lead"], which keeps the live check due
-    until the live phase records a finished run. Returns whether `state`
-    changed and must be written.
+    until the live phase records a finished run. `save()` writes `state`; it
+    is called before the first request and after a successful read. Returns a gap
+    (str) when the read failed, else None.
     """
+    from . import maintenance_live, maintenance_upkeep  # both import maintenance
     if not applies(policy):
-        return False
+        return None
     current = period(policy, now)
     if state.get("leads_period") == current:
-        return False
-    state["leads_period"] = current
+        return None
+    deferrals = int(state.get("leads_deferrals") or 0)
+    if not maintenance_live.backoff_due(deferrals, state.get("leads_deferred_at") or "", now):
+        return None
+    # Counted as failed until it succeeds, so a read the scan's deadline cuts
+    # short (ScanTimeout is not an Exception) still backs off.
+    state["leads_deferrals"] = deferrals + 1
+    state["leads_deferred_at"] = now.isoformat()
+    save()
     try:
-        leads = read(policy["upstream"], components(policy), fetch, now)
-    except Exception as exc:  # noqa: BLE001 - a lead is optional; never fail the scan
-        print(f"  {repo}: upstream leads not read ({str(exc)[:200]})", file=sys.stderr)
-        return True
+        leads = upstream_leads(policy["upstream"], components(policy), fetch, now, clock)
+    except Exception as exc:  # noqa: BLE001 - surfaced as a gap, retried with backoff
+        return maintenance_upkeep._gap(upstream_leads, exc, token)
+    state["leads_period"] = current
+    state.pop("leads_deferrals", None)
+    state.pop("leads_deferred_at", None)
     seen = [url for url in state.get("leads_seen") or () if isinstance(url, str)]
     fresh = [lead for lead in leads if lead["url"] not in seen]
     if fresh:
@@ -183,4 +222,5 @@ def refresh(repo, policy, state, now, fetch):
             print(f"  {repo}: upstream lead for {fresh[0]['component']} "
                   f"({fresh[0]['url']}); live check scheduled")
         state["leads_seen"] = (seen + [lead["url"] for lead in fresh])[-MAX_SEEN:]
-    return True
+    save()
+    return None
