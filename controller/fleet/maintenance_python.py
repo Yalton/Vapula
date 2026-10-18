@@ -348,7 +348,9 @@ def lowest_python(read_file):
     """The lowest Python minor ("3.10") the repository supports, or None when it does not say.
 
     Read from pyproject's requires-python, then Poetry's python dependency,
-    then the Pipfile's [requires]. Only lower bounds count; `>3.9` means 3.10.
+    then the Pipfile's [requires]. Within one alternative the highest lower
+    bound applies (`>=3.8,>=3.10` is 3.10); across `||` alternatives the
+    lowest does (`^3.8 || ^3.10` is 3.8). `>3.9` means 3.10.
     """
     pyproject = _toml(read_file, "pyproject.toml") or {}
     project = pyproject.get("project") if isinstance(pyproject.get("project"), dict) else {}
@@ -359,23 +361,70 @@ def lowest_python(read_file):
                  requires.get("python_full_version") if isinstance(requires, dict) else None):
         if not isinstance(spec, str):
             continue
-        bounds = []
-        for clause in re.split(r"[,|]", spec):
-            match = _PYTHON_BOUND.match(clause.strip())
-            if not match:
-                continue
-            operator, major, minor, rest = match.groups()
-            major, minor = int(major), int(minor)
-            if operator == ">" and rest in (None, ".*"):
-                minor += 1
-            bounds.append((major, minor))
-        if bounds:
-            return "%d.%d" % max(bounds)
+        alternatives = []
+        for alternative in re.split(r"\|\|?", spec):
+            bounds = []
+            for clause in alternative.split(","):
+                match = _PYTHON_BOUND.match(clause.strip())
+                if not match:
+                    continue
+                operator, major, minor, rest = match.groups()
+                major, minor = int(major), int(minor)
+                if operator == ">" and rest in (None, ".*"):
+                    minor += 1
+                bounds.append((major, minor))
+            if bounds:
+                alternatives.append(max(bounds))
+        if alternatives:
+            return "%d.%d" % min(alternatives)
     return None
 
 
+# Every line handed to pip is checked against these, so a lockfile string
+# cannot smuggle in an option (-e, --index-url, -r) or a URL through an
+# escaped newline. A line that fails rejects the candidate.
+_LOCKED_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
+_LOCKED_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+!_-]*")
+_MARKER = re.compile(r"[A-Za-z0-9_.'\" <>=!~(),*+-]+")
+_HASH = re.compile(r"(sha256|sha384|sha512):[0-9a-f]{64,128}")
+_DECLARED = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[[A-Za-z0-9._, -]*\])?"
+                       r"[A-Za-z0-9.*+!_<>=~, -]*")
+
+
+def _marker(value, where):
+    if value in (None, ""):
+        return ""
+    # pip reads any token starting with "-" as an option, even inside a marker.
+    if not isinstance(value, str) or not _MARKER.fullmatch(value) or re.search(r"(^|\s)-", value):
+        raise ValueError(f"unsafe environment marker in {where}: {value!r}")
+    return value
+
+
+def _pin(name, version, marker, hashes, where):
+    """One `name==version ; marker --hash=…` line, refused unless every part is plain."""
+    name = canonical(name) if isinstance(name, str) else ""
+    if not _LOCKED_NAME.fullmatch(name) or not isinstance(version, str) \
+            or not _LOCKED_VERSION.fullmatch(version):
+        raise ValueError(f"unsafe pin in {where}: {name!r} {version!r}")
+    for value in hashes:
+        if not isinstance(value, str) or not _HASH.fullmatch(value):
+            raise ValueError(f"unsafe hash for {name} in {where}: {value!r}")
+    marker = _marker(marker, where)
+    return (f"{name}=={version}" + (f" ; {marker}" if marker else ""),
+            tuple(sorted(set(hashes))))
+
+
+def _declared_line(text, where):
+    requirement, _, marker = text.partition(";")
+    requirement = requirement.strip()
+    if not _DECLARED.fullmatch(requirement) or re.search(r"(^|\s)-", requirement):
+        raise ValueError(f"unsafe requirement in {where}: {text!r}")
+    marker = _marker(marker.strip(), where)
+    return requirement + (f" ; {marker}" if marker else "")
+
+
 def _uv_requirements(data):
-    """Pinned requirement lines from uv.lock, each with the markers its dependents give it."""
+    """Pinned rows from uv.lock, each with the markers its dependents give it."""
     packages = [row for row in data.get("package") or [] if isinstance(row, dict)]
     edges = {}
     for row in packages:
@@ -391,34 +440,67 @@ def _uv_requirements(data):
     for row in packages:
         if isinstance(row.get("name"), str):
             versions.setdefault(canonical(row["name"]), []).append(row)
-    lines = []
+    rows = []
     for row in packages:
         source = row.get("source") or {}
         if (source.get("editable") or source.get("virtual") or source.get("directory")
-                or source.get("path") or not isinstance(row.get("version"), str)):
+                or source.get("path") or not isinstance(row.get("name"), str)):
             continue
         name = canonical(row["name"])
-        markers = edges.get((name, row["version"]), []) + edges.get((name, None), [])
+        markers = edges.get((name, row.get("version")), []) + edges.get((name, None), [])
         conditions = []
         if markers and all(markers):
-            conditions.append(" or ".join(f"({marker})" for marker in sorted(set(markers))))
+            conditions.append(" or ".join(f"({_marker(marker, 'uv.lock')})"
+                                          for marker in sorted(set(markers))))
         forks = row.get("resolution-markers") or []
         if len(versions[name]) > 1 and forks:
-            conditions.append(" or ".join(f"({marker})" for marker in forks))
+            conditions.append(" or ".join(f"({_marker(marker, 'uv.lock')})" for marker in forks))
         conditions = list(dict.fromkeys(conditions))
         marker = conditions[0] if len(conditions) == 1 else " and ".join(
             f"({condition})" for condition in conditions)
-        lines.append(f"{name}=={row['version']}" + (f" ; {marker}" if marker else ""))
-    return lines
+        files = [row.get("sdist") or {}, *(row.get("wheels") or [])]
+        hashes = [item["hash"] for item in files if isinstance(item, dict) and item.get("hash")]
+        rows.append(_pin(name, row.get("version"), marker, hashes, "uv.lock"))
+    return rows
+
+
+def _poetry_requirements(data):
+    legacy = (data.get("metadata") or {}).get("files") or {}
+    rows = []
+    for row in data.get("package") or []:
+        if (row.get("source") or {}).get("type") in ("directory", "file", "git", "url"):
+            continue
+        files = row.get("files") or legacy.get(row.get("name")) or []
+        hashes = [item["hash"] for item in files if isinstance(item, dict) and item.get("hash")]
+        rows.append(_pin(row.get("name"), row.get("version"), row.get("markers"), hashes,
+                         "poetry.lock"))
+    return rows
+
+
+def _pipfile_requirements(data):
+    rows = []
+    for key in ("default", "develop"):
+        for name, value in (data.get(key) or {}).items():
+            value = value if isinstance(value, dict) else {}
+            if value.get("path") or value.get("file") or value.get("git") or value.get("editable"):
+                continue
+            exact = _EXACT.match(str(value.get("version", "")).strip())
+            if not exact:
+                continue
+            rows.append(_pin(name, exact.group(1), value.get("markers"), value.get("hashes") or [],
+                             "Pipfile.lock"))
+    return rows
 
 
 def wheelhouse_requirements(read_file, list_files=None):
-    """(requirement lines to prefetch, whether they are a complete resolved set).
+    """(requirement lines to prefetch, whether they are a complete pinned set).
 
     A lockfile gives every package pinned, with its environment markers, so
-    the prefetch needs no resolver (`--no-deps`). Without one the declared
-    requirements are fetched with their dependencies. Local, editable and
-    URL requirements are left out: they are in the checkout or not fetchable.
+    the prefetch needs no resolver (`--no-deps`). Hashes are kept only when
+    every pin has them, since pip checks all or none. Without a lockfile the
+    declared requirements are fetched with their dependencies. Local,
+    editable and URL requirements are left out: they are in the checkout or
+    not fetchable. Raises ValueError for any line that is not plain.
     """
     source = next((path for path in LOCKFILES if read_file(path) is not None), None)
     if source:
@@ -427,37 +509,25 @@ def wheelhouse_requirements(read_file, list_files=None):
             data = json.loads(text) if source == "Pipfile.lock" else tomllib.loads(text)
         except (ValueError, tomllib.TOMLDecodeError) as exc:
             raise ValueError(f"invalid {source}: {exc}") from exc
-        if source == "uv.lock":
-            return _uv_requirements(data), True
-        lines = []
-        if source == "poetry.lock":
-            for row in data.get("package") or []:
-                if (row.get("source") or {}).get("type") in ("directory", "file", "git", "url"):
-                    continue
-                marker = row.get("markers") if isinstance(row.get("markers"), str) else ""
-                lines.append(f"{canonical(row['name'])}=={row['version']}"
-                             + (f" ; {marker}" if marker else ""))
-        else:
-            for key in ("default", "develop"):
-                for name, value in (data.get(key) or {}).items():
-                    exact = _EXACT.match(str((value or {}).get("version", "")).strip())
-                    if exact:
-                        marker = (value or {}).get("markers")
-                        lines.append(f"{canonical(name)}=={exact.group(1)}"
-                                     + (f" ; {marker}" if isinstance(marker, str) and marker else ""))
-        return sorted(set(lines)), True
+        if not isinstance(data, dict):
+            raise ValueError(f"invalid {source}")
+        rows = {"uv.lock": _uv_requirements, "poetry.lock": _poetry_requirements,
+                "Pipfile.lock": _pipfile_requirements}[source](data)
+        hashed = bool(rows) and all(hashes for _, hashes in rows)
+        lines = {line + ("".join(f" --hash={value}" for value in hashes) if hashed else "")
+                 for line, hashes in rows}
+        return sorted(lines), True
     declared = _declarations(read_file, requirement_paths=requirements_files(list_files))
     requirements = [row for row in declared if row["file"] not in DECLARATION_FILES]
     lines = []
     for row in requirements or declared:
-        if not row["name"] or row["requirement"].startswith("-") or re.search(r"[a-z+]+://|@|^\.{0,2}/",
-                                                                              row["requirement"]):
+        text = row["requirement"]
+        if not row["name"] or text.startswith("-") or re.search(r"[a-z+]+://|@|^\.{0,2}/", text):
             continue
-        if row["file"] in DECLARATION_FILES and " = " in row["requirement"]:
+        if row["file"] in DECLARATION_FILES and " = " in text:
             # Poetry or Pipfile tables: only an exact pin carries over.
-            lines.append(row["name"] + (f"=={row['version']}" if row["version"] else ""))
-        else:
-            lines.append(row["requirement"])
+            text = row["name"] + (f"=={row['version']}" if row["version"] else "")
+        lines.append(_declared_line(text, row["file"]))
     return sorted(set(lines)), False
 
 

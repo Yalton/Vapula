@@ -557,12 +557,17 @@ class PythonRetirementTests(unittest.TestCase):
         self.assertEqual(set(made), {"Move requests off retired 2.32.0",
                                      "Decide on abandoned pytest-runner"})
 
+ZERO = "0" * 64
+
+
 class WheelhouseRequirementsTests(unittest.TestCase):
     def test_each_lockfile_gives_a_complete_pinned_set(self):
         cases = {
             "uv": ["certifi==2024.2.2", "pytest==8.1.1", "requests==2.31.0"],
             "poetry": ["flask==2.3.2", "pytest==8.1.1", "werkzeug==2.3.3"],
-            "pipenv": ["asgiref==3.7.2 ; python_version >= '3.8'", "django==4.2.1", "pytest==8.1.1"]}
+            # Every Pipfile.lock pin has a hash, so all of them carry it.
+            "pipenv": [f"asgiref==3.7.2 ; python_version >= '3.8' --hash=sha256:{ZERO}",
+                       f"django==4.2.1 --hash=sha256:{ZERO}", f"pytest==8.1.1 --hash=sha256:{ZERO}"]}
         for fixture, lines in cases.items():
             with self.subTest(fixture=fixture):
                 self.assertEqual(maintenance_python.wheelhouse_requirements(reader(fixture)),
@@ -609,17 +614,41 @@ source = { directory = "libs/vendored" }
         lines, complete = maintenance_python.wheelhouse_requirements(files({"uv.lock": lock}))
         self.assertTrue(complete)
         self.assertEqual(lines, [
-            "pywin32==306 ; (sys_platform == 'win32')",
             # Needed unconditionally by the cli extra, so no marker.
             "colorama==0.4.6",
             "numpy==1.26.4 ; (python_full_version < '3.12')",
-            "numpy==2.1.0 ; (python_full_version >= '3.12')"])
+            "numpy==2.1.0 ; (python_full_version >= '3.12')",
+            "pywin32==306 ; (sys_platform == 'win32')"])
 
     def test_without_a_lockfile_declared_requirements_are_resolved_by_the_prefetch(self):
         lines, complete = maintenance_python.wheelhouse_requirements(files({
             "requirements.txt": "-e .\nrequests>=2\nlocal @ file:///x\n./wheel.whl\nsix==1.16.0\n"}))
         self.assertFalse(complete)
         self.assertEqual(lines, ["requests>=2", "six==1.16.0"])
+
+    def test_hashes_are_kept_only_when_every_pin_has_one(self):
+        # uv.lock's fixture hashes only certifi; pip checks all requirements or none.
+        lines, _ = maintenance_python.wheelhouse_requirements(reader("uv"))
+        self.assertFalse(any("--hash" in line for line in lines))
+
+    def test_a_lockfile_string_cannot_inject_pip_options(self):
+        for version in ("1.0\n-e /workspace", "1.0 --index-url http://evil.test", "1.0\n-r x"):
+            lock = ('version = 1\n[[package]]\nname = "six"\nversion = %s\n'
+                    'source = { registry = "https://pypi.org/simple" }\n' % json.dumps(version))
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "unsafe pin"):
+                maintenance_python.wheelhouse_requirements(files({"uv.lock": lock}))
+        lock = json.dumps({"default": {"six": {"version": "==1.16.0", "hashes": [],
+                                               "markers": "python_version > '3' -r /etc/x"}}})
+        with self.assertRaisesRegex(ValueError, "unsafe environment marker"):
+            maintenance_python.wheelhouse_requirements(files({"Pipfile.lock": lock}))
+        lock = ('version = 1\n[[package]]\nname = "six\\n--extra-index-url x"\nversion = "1"\n')
+        with self.assertRaisesRegex(ValueError, "unsafe pin"):
+            maintenance_python.wheelhouse_requirements(files({"uv.lock": lock}))
+
+    def test_a_declared_requirement_cannot_inject_pip_options(self):
+        pyproject = '[project]\nname = "x"\ndependencies = ["requests\\n-e /workspace"]\n'
+        with self.assertRaisesRegex(ValueError, "unsafe requirement"):
+            maintenance_python.wheelhouse_requirements(files({"pyproject.toml": pyproject}))
 
     def test_lowest_python_reads_every_declaration(self):
         cases = [({"pyproject.toml": '[project]\nrequires-python = ">=3.10,<4"\n'}, "3.10"),
@@ -628,6 +657,8 @@ source = { directory = "libs/vendored" }
                  ({"pyproject.toml": '[tool.poetry.dependencies]\npython = "^3.8"\n'}, "3.8"),
                  ({"Pipfile": '[requires]\npython_version = "3.9"\n'}, "3.9"),
                  ({"pyproject.toml": '[project]\nrequires-python = "<4"\n'}, None),
+                 ({"pyproject.toml": '[tool.poetry.dependencies]\npython = "^3.8 || ^3.10"\n'}, "3.8"),
+                 ({"pyproject.toml": '[project]\nrequires-python = ">=3.8,>=3.10"\n'}, "3.10"),
                  ({}, None)]
         for mapping, minor in cases:
             with self.subTest(mapping=mapping):
