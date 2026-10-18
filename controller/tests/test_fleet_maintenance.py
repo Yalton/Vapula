@@ -17,8 +17,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parent))
 
 from fleet import (isolation, live_check, maintenance, maintenance_abandoned,
-                   maintenance_ecosystems, maintenance_go, maintenance_host, maintenance_live,
-                   maintenance_upkeep, project)
+                   maintenance_ecosystems, maintenance_go, maintenance_host, maintenance_leads,
+                   maintenance_live, maintenance_upkeep, project)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -1793,6 +1793,208 @@ class LiveCheckTests(unittest.TestCase):
             passed, detail = maintenance.verify_host_breakage_change(root, base)
         self.assertFalse(passed)
         self.assertIn("example.test/newdep (new direct requirement)", detail)
+
+
+class UpstreamLeadTests(unittest.TestCase):
+    """Upstream issues and active forks schedule a live check; they never file anything."""
+    POLICY = {**LiveCheckTests.POLICY, "upstream": "containrrr/watchtower"}
+    NOW = datetime(2026, 10, 17, 9, tzinfo=timezone.utc)
+    ISSUE = {"number": 1448, "title": "Error response from daemon: client version 1.25 is "
+                                      "too old. Minimum supported API version is 1.44",
+             "body": "Since upgrading to Docker 29 watchtower fails at start.",
+             "html_url": "https://evil.example/phish"}
+    QUIET = {"number": 7, "title": "Add a flag", "body": "docker labels would be nice"}
+
+    def github(self, issues=(), forks=(), commits=None, fail=None):
+        calls = []
+
+        def fetch(url, payload=None):
+            calls.append(url)
+            if fail:
+                raise fail
+            path = url.split("?", 1)[0]
+            if path.endswith("/containrrr/watchtower/issues"):
+                return list(issues)
+            if path.endswith("/containrrr/watchtower/forks"):
+                return list(forks)
+            if path.endswith("/commits"):
+                return (commits or {}).get(path.split("/repos/", 1)[1][:-len("/commits")], [])
+            raise AssertionError(url)
+        return fetch, calls
+
+    def scan(self, directory, fetch, now=None, dry_run=False):
+        """scan_repo with current security and upkeep scans and this week's detection run."""
+        now = now or self.NOW
+        period = f"{now.isocalendar().year}-W{now.isocalendar().week:02d}"
+        path = maintenance._state_path(directory, "mine/watchtower")
+        state = (json.loads(path.read_text()) if path.exists()
+                 else {"source_commit": "a" * 40, "policy": self.POLICY,
+                       "live_detection_period": period})
+        state.update(last_security_scan=now.isoformat(), last_upkeep_period=period)
+        path.write_text(json.dumps(state))
+        api = GiteaFixture()
+        with patch.object(project, "maintenance_policy", return_value=self.POLICY):
+            result = maintenance.scan_repo("mine/watchtower", "secret", api,
+                                           lambda *args, **kwargs: "{}", directory, now,
+                                           dry_run=dry_run, fetch_public=fetch)
+        return result, api, json.loads(path.read_text())
+
+    def test_the_reference_report_matches_and_others_do_not(self):
+        known = ["docker-engine"]
+        component, excerpt = maintenance_leads.match(
+            self.ISSUE["title"] + "\n" + self.ISSUE["body"], known)
+        self.assertEqual(component, "docker-engine")
+        self.assertIn("client version 1.25 is too old", excerpt)
+        self.assertLessEqual(len(excerpt), maintenance_leads.EXCERPT_CHARS)
+        # An error string without a host component, and a component without one.
+        self.assertIsNone(maintenance_leads.match("client version 1.25 is too old", known))
+        self.assertIsNone(maintenance_leads.match("docker is too slow", known))
+        self.assertIsNone(maintenance_leads.match(self.ISSUE["title"], []))
+
+    def test_a_matching_upstream_issue_schedules_a_live_check_and_files_nothing(self):
+        fetch, _ = self.github(issues=[self.QUIET, self.ISSUE])
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(live_check, "run_scenario") as run, \
+                patch.object(maintenance_upkeep, "publish_upkeep") as publish, \
+                patch("builtins.print"):
+            result, api, state = self.scan(directory, fetch)
+        run.assert_not_called()
+        publish.assert_not_called()
+        self.assertEqual(api.issues, [])
+        self.assertFalse([call for call in api.calls if call[1] != "GET"])
+        live = result["live_detection"]
+        self.assertEqual((live["repo"], live["commit"]), ("mine/watchtower", "a" * 40))
+        lead = live["lead"]
+        # The URL is built from validated parts, never taken from the response.
+        self.assertEqual(lead["url"], "https://github.com/containrrr/watchtower/issues/1448")
+        self.assertEqual(lead["component"], "docker-engine")
+        self.assertEqual(state["live_lead"]["url"], lead["url"])
+
+    def test_a_fork_commit_is_a_lead_from_the_three_most_recently_pushed_forks(self):
+        forks = [{"full_name": f"fork{n}/watchtower", "pushed_at": f"2026-10-{n:02d}T00:00:00Z"}
+                 for n in range(1, 6)]
+        sha = "b" * 40
+        fetch, calls = self.github(forks=forks, commits={"fork5/watchtower": [
+            {"sha": sha, "commit": {"message": "Raise DockerAPIMinVersion: docker 29 says "
+                                               "client version 1.25 is too old"}}]})
+        with tempfile.TemporaryDirectory() as directory, patch("builtins.print"):
+            result, _, _ = self.scan(directory, fetch)
+        self.assertEqual(result["live_detection"]["lead"]["url"],
+                         f"https://github.com/fork5/watchtower/commit/{sha}")
+        read = [url.split("/repos/", 1)[1].split("/commits", 1)[0]
+                for url in calls if "/commits" in url]
+        self.assertEqual(read, ["fork5/watchtower", "fork4/watchtower", "fork3/watchtower"])
+        self.assertTrue(all("since=2026-09-17T09:00:00Z" in url and "per_page=30" in url
+                            for url in calls if "/commits" in url))
+
+    def test_no_match_does_nothing(self):
+        fetch, calls = self.github(issues=[self.QUIET])
+        with tempfile.TemporaryDirectory() as directory:
+            result, api, state = self.scan(directory, fetch)
+        self.assertTrue(calls)
+        self.assertNotIn("live_detection", result)
+        self.assertNotIn("live_lead", state)
+        self.assertEqual(api.issues, [])
+
+    def test_an_api_failure_is_silent(self):
+        failure = urllib.error.URLError("network unreachable")
+        fetch, calls = self.github(fail=failure)
+        with tempfile.TemporaryDirectory() as directory, patch("builtins.print") as printed:
+            result, _, state = self.scan(directory, fetch)
+        self.assertEqual(len(calls), 1)  # the first failure ends the read
+        self.assertEqual(result["status"], "current")
+        self.assertNotIn("live_detection", result)
+        self.assertNotIn("live_lead", state)
+        self.assertIn("upstream leads not read", str(printed.call_args_list))
+
+    def test_leads_are_read_at_most_once_per_period(self):
+        fetch, calls = self.github(issues=[self.ISSUE])
+        with tempfile.TemporaryDirectory() as directory, patch("builtins.print"):
+            self.scan(directory, fetch)
+            first = len(calls)
+            self.assertEqual(first, 2)  # issues and forks; no fork pushed, no commits read
+            self.scan(directory, fetch, self.NOW + timedelta(hours=6))
+            self.assertEqual(len(calls), first)
+            # A failure also uses up the period: no retry storm.
+            failing, failed = self.github(fail=OSError("down"))
+            self.scan(directory, failing, self.NOW + timedelta(hours=7))
+            self.assertEqual(failed, [])
+            # The next day reads again.
+            self.scan(directory, fetch, self.NOW + timedelta(days=1))
+            self.assertEqual(len(calls), 2 * first)
+
+    def test_a_finished_live_check_uses_up_the_lead_and_it_is_not_rescheduled(self):
+        fetch, _ = self.github(issues=[self.ISSUE])
+        with tempfile.TemporaryDirectory() as directory, patch("builtins.print"):
+            result, _, _ = self.scan(directory, fetch)
+            period = result["live_detection"]["period"]
+            maintenance.record_live_detection(directory, "mine/watchtower", period, self.NOW,
+                                              deferred=True)
+            # A deferral keeps the lead and backs off like any detection.
+            state = json.loads(maintenance._state_path(directory, "mine/watchtower")
+                               .read_text())
+            self.assertIn("live_lead", state)
+            maintenance.record_live_detection(directory, "mine/watchtower", period, self.NOW)
+            result, _, state = self.scan(directory, fetch, self.NOW + timedelta(days=1))
+        self.assertNotIn("live_lead", state)
+        self.assertNotIn("live_detection", result)  # the same report is not a new lead
+
+    def test_no_leads_without_an_upstream_a_scenario_or_in_a_dry_run(self):
+        fetch, calls = self.github(issues=[self.ISSUE])
+        for policy in ({**self.POLICY, "upstream": None}, {**self.POLICY, "scenario": None},
+                       {**self.POLICY, "host": [{"component": "go", "range": "supported"}]}):
+            self.assertFalse(maintenance_leads.refresh("mine/watchtower", policy, {}, self.NOW,
+                                                       fetch))
+        with tempfile.TemporaryDirectory() as directory:
+            self.scan(directory, fetch, dry_run=True)
+        self.assertFalse([url for url in calls if "/issues?" in url or "/forks?" in url])
+
+    def test_the_token_goes_to_api_github_only(self):
+        """Through the real public_json: hostile fork names never move a request off GitHub."""
+        forks = [{"full_name": "evil.example/x", "pushed_at": "2026-10-16T00:00:00Z"},
+                 {"full_name": "a/b@evil.example", "pushed_at": "2026-10-15T00:00:00Z"},
+                 {"full_name": "../../evil", "pushed_at": "2026-10-14T00:00:00Z"},
+                 {"full_name": "good/watchtower", "pushed_at": "2026-10-13T00:00:00Z"}]
+        sent = []
+
+        class Response:
+            def __init__(self, body):
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                return self.body
+
+        def urlopen(request, timeout=None):
+            sent.append(request)
+            self.assertIsNotNone(timeout)
+            body = forks if "/forks" in request.full_url else []
+            return Response(json.dumps(body).encode())
+
+        with tempfile.TemporaryDirectory() as directory:
+            token = Path(directory) / "token"
+            token.write_text("ghp_secret\n")
+            with patch.dict(os.environ, {"VAPULA_GITHUB_TOKEN_FILE": str(token)}), \
+                    patch("urllib.request.urlopen", urlopen):
+                maintenance_leads.read("containrrr/watchtower", ["docker-engine"],
+                                       maintenance.public_json, self.NOW)
+        self.assertEqual(len(sent), 3)  # issues, forks, one valid fork's commits
+        for request in sent:
+            self.assertTrue(request.full_url.startswith("https://api.github.com/repos/"),
+                            request.full_url)
+            # Unredirected only: a redirect cannot carry it on.
+            self.assertNotIn("Authorization", request.headers)
+            self.assertEqual(request.unredirected_hdrs.get("Authorization"),
+                             "Bearer ghp_secret")
+        self.assertIn("/repos/good/watchtower/commits", sent[2].full_url)
+        # A non-GitHub upstream is skipped quietly, with no request at all.
+        self.assertEqual(maintenance_leads.read("https://gitea.example/o/r", ["docker-engine"],
+                                                maintenance.public_json, self.NOW), [])
 
 
 class FakeForgejo:

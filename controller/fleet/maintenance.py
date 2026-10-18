@@ -747,9 +747,16 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
     upkeep_due = last_upkeep != period
     # The live-check detection is the scanner's live phase's job, never this
     # scan's: it is only reported as due here, and its period is recorded by
-    # record_live_detection once it ran, or left a note.
+    # record_live_detection once it ran, or left a note. An upstream lead
+    # (maintenance_leads) makes it due again within the period.
+    # Written at once, so a scan that fails later does not read them again.
+    if not dry_run:
+        from . import maintenance_leads  # imports this module
+        if maintenance_leads.refresh(repo, policy, previous, now, fetch_public):
+            _write_state(state_dir, state_path, previous)
     live = None
-    if policy.get("scenario") and previous.get("live_detection_period") != period:
+    if policy.get("scenario") and (previous.get("live_detection_period") != period
+                                   or previous.get("live_lead")):
         from . import maintenance_live  # imports this module
         if dry_run:
             live = {"skipped": maintenance_live.DRY_RUN_NOTE}
@@ -757,6 +764,8 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
                                           previous.get("live_detection_deferred_at", ""), now):
             live = {"repo": repo, "commit": commit, "policy": policy, "period": period,
                     "clone_url": repo_info.get("clone_url") or ""}
+            if previous.get("live_lead"):
+                live["lead"] = previous["live_lead"]
     if not due and not upkeep_due:
         current = {"status": "current", "inventory": previous.get("inventory"),
                    "last_scan": previous.get("last_security_scan", ""),
@@ -863,8 +872,9 @@ def _write_state(state_dir, state_path, state):
 def record_live_detection(state_dir, repo, period, now, *, deferred=False):
     """Record a live-check detection the scanner's live phase ran for `period`.
 
-    A finished run (a finding, a pass or a note) completes the period; a
-    deferred one (ours failed) counts toward the backoff and leaves it due.
+    A finished run (a finding, a pass or a note) completes the period and
+    uses up any upstream lead; a deferred one (ours failed) counts toward the
+    backoff and leaves it due.
     """
     state_path = _state_path(state_dir, repo)
     try:
@@ -878,4 +888,5 @@ def record_live_detection(state_dir, repo, period, now, *, deferred=False):
         state["live_detection_period"] = period
         state.pop("live_detection_deferrals", None)
         state.pop("live_detection_deferred_at", None)
+        state.pop("live_lead", None)
     _write_state(state_dir, state_path, state)

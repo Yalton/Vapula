@@ -778,6 +778,27 @@ class MaintenanceControllerTests(unittest.TestCase):
         publish.assert_not_called()
         self.assertEqual(record.call_args.kwargs, {"deferred": True})
 
+    def test_host_breakage_found_after_an_upstream_lead_cites_it(self):
+        from fleet import maintenance_upkeep
+        live = scanner.maintenance_live
+        state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state, True)
+        finding = maintenance_upkeep.UpkeepFinding(
+            "host_breakage", "docker-engine", "docker-engine", "29", {"log_tail": "x"},
+            live.SOURCE)
+        url = "https://github.com/containrrr/watchtower/issues/1448"
+        request = {"repo": "mine/a", "commit": "c", "policy": {}, "clone_url": "u",
+                   "period": "2026-W42",
+                   "lead": {"url": url, "excerpt": "client version 1.25 is too old"}}
+        with patch.object(live, "detect", return_value=live.Detection(live.FOUND, "x", finding)), \
+                patch("fleet.maintenance_upkeep.publish_upkeep", return_value=1) as publish, \
+                patch.object(scanner.maintenance, "record_live_detection"), \
+                patch("builtins.print"):
+            scanner.run_live_detection(request, "token", state)
+        published = publish.call_args.args[1][0]
+        self.assertEqual(published.evidence, {"log_tail": "x", "upstream_lead": url})
+        self.assertEqual((published.kind, published.version), ("host_breakage", "29"))
+
     def test_dry_run_skips_the_live_phase_with_a_note(self):
         bead = self.held("finalize")
         with patch.object(scanner, "prove_pending_candidate") as prove, \

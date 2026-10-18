@@ -6507,7 +6507,13 @@ def run_live_detection(request, token, state_dir):
         print(f"  {repo}: live check deferred ({one_line(found.detail, token)})")
         return found
     if found.status == maintenance_live.FOUND:
-        created = maintenance_upkeep.publish_upkeep(repo, [found.finding], token, gitea)
+        finding = found.finding
+        lead = (request.get("lead") or {}).get("url")
+        if lead:  # context only: the live check is the proof
+            finding = maintenance_upkeep.UpkeepFinding(
+                finding.kind, finding.ecosystem, finding.component, finding.version,
+                {**finding.evidence, "upstream_lead": lead}, finding.source)
+        created = maintenance_upkeep.publish_upkeep(repo, [finding], token, gitea)
         print(f"  {repo}: host breakage on docker-engine {found.finding.version}; "
               f"{created} issue(s) filed")
     elif found.status == maintenance_live.NOTE:
