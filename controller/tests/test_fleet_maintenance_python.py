@@ -460,3 +460,97 @@ class PythonVerifyChangeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+PYPI_FIXTURES = Path(__file__).parent / "fixtures" / "pypi"
+
+
+def pypi(*, down=(), calls=None):
+    """A fetch answering from recorded PyPI JSON; unknown projects are 404, `down` URLs time out."""
+    def fetch(url):
+        if calls is not None:
+            calls.append(url)
+        if url in down:
+            raise urllib.error.URLError("timed out")
+        parts = url.removeprefix(f"{maintenance_python.PYPI}/").split("/")[:-1]
+        file = PYPI_FIXTURES / ("-".join(parts) + ".json")
+        if not file.is_file():
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        return json.loads(file.read_text())
+    return fetch
+
+
+def module(name, version, indirect=False):
+    return {"name": name, "version": version, "indirect": indirect, "test_only": False}
+
+
+class PythonRetirementTests(unittest.TestCase):
+    def retire(self, *rows, **fetch):
+        return PYTHON.retirement(files({}), {"modules": list(rows)}, fetch=pypi(**fetch))
+
+    def test_a_yanked_version_in_use_is_end_of_support(self):
+        rows = self.retire(module("requests", "2.32.0"), module("certifi", "2024.2.2", indirect=True))
+        findings = [r for r in rows if isinstance(r, maintenance_upkeep.UpkeepFinding)]
+        self.assertEqual([(r.kind, r.ecosystem, r.component, r.version, r.source) for r in findings],
+                         [("end_of_support", "python", "requests", "2.32.0", "PyPI JSON API")])
+        self.assertEqual(findings[0].evidence, {
+            "yanked": True, "yanked_reason": "Yanked due to conflicts with CVE-2024-35195 mitigation"})
+
+    def test_a_version_that_is_not_yanked_files_nothing(self):
+        self.assertEqual(self.retire(module("requests", "2.31.0")), [])
+
+    def test_an_inactive_direct_project_is_an_owner_decision(self):
+        rows = self.retire(module("pytest-runner", "6.0.1"))
+        self.assertEqual([(r.kind, r.component, r.version) for r in rows],
+                         [("owner_decision", "pytest-runner", "6.0.1")])
+        self.assertEqual(rows[0].evidence, {
+            "classifier": "Development Status :: 7 - Inactive", "latest_version": "6.0.1",
+            "project": "https://pypi.org/project/pytest-runner/"})
+
+    def test_an_inactive_indirect_project_is_logged_and_its_project_never_fetched(self):
+        calls = []
+        with self.assertLogs(maintenance_python.log, "INFO") as logs:
+            rows = self.retire(module("pytest-runner", "6.0.1", indirect=True), calls=calls)
+        self.assertEqual(rows, [])
+        self.assertIn("pytest-runner", logs.output[0])
+        self.assertEqual(calls, [f"{maintenance_python.PYPI}/pytest-runner/6.0.1/json"])
+
+    def test_pypi_not_answering_blocks_the_period_and_an_unknown_project_is_a_note(self):
+        down = {f"{maintenance_python.PYPI}/requests/2.32.0/json"}
+        rows = self.retire(module("requests", "2.32.0"), module("in-house", "1.0"),
+                           module("pytest-runner", "6.0.1"), down=down)
+        gaps = [(r.blocks_period, r.detail.split(":")[0]) for r in rows
+                if isinstance(r, maintenance_upkeep.UpkeepGap)]
+        self.assertEqual(gaps, [(True, "PyPI did not answer for requests 2.32.0"),
+                                (False, "in-house 1.0 is not on PyPI"),
+                                (False, "in-house is not on PyPI")])
+        # The others still answer.
+        self.assertEqual([r.component for r in rows if isinstance(r, maintenance_upkeep.UpkeepFinding)],
+                         ["pytest-runner"])
+
+    def test_a_server_error_or_a_malformed_answer_blocks_the_period(self):
+        def fetch(url):
+            if "/requests/" in url:
+                raise urllib.error.HTTPError(url, 503, "Unavailable", {}, None)
+            return {"message": "not json api"}
+        rows = PYTHON.retirement(files({}), {"modules": [module("requests", "2.32.0"),
+                                                         module("idna", "3.7")]}, fetch=fetch)
+        self.assertTrue(rows)
+        self.assertTrue(all(isinstance(r, maintenance_upkeep.UpkeepGap) and r.blocks_period for r in rows))
+
+    def test_modules_without_a_name_or_version_are_skipped(self):
+        calls = []
+        rows = PYTHON.retirement(files({}), {"modules": [{"name": "x"}, {"version": "1"}, "junk"]},
+                                 fetch=pypi(calls=calls))
+        self.assertEqual((rows, calls), ([], []))
+
+    def test_registry_retirement_publishes_python_findings_with_the_contexts_fetch(self):
+        api = GiteaFixture()
+        inventory = {"modules": [module("requests", "2.32.0"), module("pytest-runner", "6.0.1")]}
+        context = maintenance_upkeep.UpkeepContext("mine/watchtower", "a" * 40, {"ecosystem": "python"},
+                                                   inventory, files({}), fetch=pypi())
+        result = maintenance_upkeep.check(context, api, producers=[maintenance_upkeep.registry_retirement])
+        self.assertEqual((result["created"], result["gaps"], result["incomplete"]), (2, [], False))
+        made = {issue["title"]: issue for issue in api.issues}
+        self.assertEqual(set(made), {"Move requests off retired 2.32.0",
+                                     "Decide on abandoned pytest-runner"})

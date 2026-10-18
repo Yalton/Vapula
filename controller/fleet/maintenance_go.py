@@ -254,7 +254,7 @@ class GoEcosystem:
                       for row in raw.get("modules", [])]
         return Inventory(components=components, gaps=list(raw.get("gaps", [])), raw=raw)
 
-    def retirement(self, read_file, inventory=None):
+    def retirement(self, read_file, inventory=None, fetch=None):  # fetch: Go asks its proxy itself
         """UpkeepFindings for retracted versions and deprecated modules in use.
 
         Asks the Go module proxy (`go list -m -u -retracted -json all`) in the

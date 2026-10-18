@@ -15,13 +15,21 @@ from __future__ import annotations
 import ast
 import fnmatch
 import json
+import logging
 import posixpath
 import re
 import tomllib
+import urllib.error
+import urllib.parse
 
+from . import maintenance
 from .maintenance_ecosystems import ECOSYSTEMS, Component, DependencyGrowth, Inventory
 
+log = logging.getLogger(__name__)
+
 LOCKFILES = ("uv.lock", "poetry.lock", "Pipfile.lock")
+PYPI = "https://pypi.org/pypi"
+INACTIVE = "Development Status :: 7 - Inactive"
 # Requirements files are globbed from a directory listing when one is given.
 # Without a lister they are looked up by the names projects commonly use;
 # `-r` includes are followed either way.
@@ -401,6 +409,67 @@ class PythonEcosystem:
         # A constant component keeps one issue identity when declaring files change.
         return [UpkeepFinding(MISSING_LOCKFILE, self.name, "python dependencies",
                               "unpinned", evidence, "Python dependency inventory")]
+
+    def retirement(self, read_file, inventory=None, fetch=None):
+        """UpkeepFindings for yanked versions and inactive projects in use, from PyPI.
+
+        A yanked version in use is end of support, for any resolved module (as a
+        retracted Go version is). A project whose latest metadata says
+        `Development Status :: 7 - Inactive` retires the whole project, so it is
+        an owner decision, but only for direct dependencies (indirect ones are
+        logged when their release says so). PyPI not answering for a module is a gap that blocks the period;
+        a module PyPI does not know (a private index) is a note.
+        """
+        from .maintenance_upkeep import END_OF_SUPPORT, OWNER_DECISION, UpkeepFinding, UpkeepGap
+        fetch = fetch or maintenance.public_json
+        rows = []
+
+        def info(url, name):
+            try:
+                data = fetch(url)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    rows.append(UpkeepGap(f"{name} is not on PyPI: {url}", blocks_period=False))
+                else:
+                    rows.append(UpkeepGap(f"PyPI did not answer for {name}: HTTP {exc.code}"))
+                return None
+            except Exception as exc:  # noqa: BLE001 - one module must not hide the others
+                rows.append(UpkeepGap(f"PyPI did not answer for {name}: {exc}"))
+                return None
+            if not isinstance(data, dict) or not isinstance(data.get("info"), dict):
+                rows.append(UpkeepGap(f"PyPI gave no project info for {name}"))
+                return None
+            return data["info"]
+
+        modules = [row for row in (inventory or {}).get("modules") or []
+                   if isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"]
+                   and isinstance(row.get("version"), str) and row["version"]]
+        for row in modules:
+            name, version = row["name"], row["version"]
+            quoted = urllib.parse.quote(name, safe="")
+            release = info(f"{PYPI}/{quoted}/{urllib.parse.quote(version, safe='')}/json",
+                           f"{name} {version}")
+            if release is not None and release.get("yanked") is True:
+                reason = release.get("yanked_reason")
+                rows.append(UpkeepFinding(
+                    END_OF_SUPPORT, self.name, name, version,
+                    {"yanked": True, "yanked_reason": reason if isinstance(reason, str) else ""},
+                    "PyPI JSON API"))
+            if row.get("indirect"):
+                # The owner cannot swap a dependency's dependency: logged, never filed.
+                # Only the release already fetched is read; no extra request per module.
+                if INACTIVE in ((release or {}).get("classifiers") or []):
+                    log.info("inactive indirect Python module %s %s not filed", name, version)
+                continue
+            project = info(f"{PYPI}/{quoted}/json", name)
+            classifiers = (project or {}).get("classifiers")
+            if isinstance(classifiers, list) and INACTIVE in classifiers:
+                rows.append(UpkeepFinding(
+                    OWNER_DECISION, self.name, name, version,
+                    {"classifier": INACTIVE, "latest_version": str(project.get("version") or ""),
+                     "project": f"https://pypi.org/project/{quoted}/"},
+                    "PyPI JSON API"))
+        return rows
 
     def dependency_growth(self, read_before, read_after, changed):
         """Compare declared requirements before and after the candidate.

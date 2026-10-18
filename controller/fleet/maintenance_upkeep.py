@@ -105,10 +105,10 @@ PRODUCERS: list[Producer] = []
 
 
 def registry_retirement(context):
-    """The repository ecosystem's own retirement signals (Go: retracted, deprecated)."""
+    """The repository ecosystem's own retirement signals (Go: retracted, deprecated; Python: yanked, inactive)."""
     adapter = maintenance_ecosystems.ECOSYSTEMS.get(context.policy.get("ecosystem"))
     retirement = getattr(adapter, "retirement", None)
-    return retirement(context.read_file, context.inventory) if retirement else []
+    return retirement(context.read_file, context.inventory, fetch=context.fetch) if retirement else []
 
 
 PRODUCERS.append(registry_retirement)
