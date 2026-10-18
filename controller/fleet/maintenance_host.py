@@ -273,6 +273,47 @@ def end_of_support(components, client, today: date):
     return found, gaps, notes
 
 
+def is_host_component(component):
+    """Whether an end_of_support target names a host component rather than a dependency."""
+    return component in ("go", "python") or component.startswith("docker-image:")
+
+
+def verify_moved(read_file, list_files, component, retired, client, today: date):
+    """(passed, detail): the candidate's `component` left cycle `retired` for a supported one.
+
+    Every place that still declares it must name a released cycle that
+    endoflife.date supports today. A feed that does not answer, or a version
+    with no cycle, refuses: it never counts as supported.
+    """
+    inventory = host_components(read_file, list_files)
+    rows = [row for row in inventory.components if row.component == component]
+    if not rows:
+        if inventory.gaps:
+            return False, (f"{component} could not be read in the candidate: "
+                           f"{inventory.gaps[0]}")
+        return True, f"{component} is no longer declared"
+    for row in rows:
+        try:
+            cycle = client.cycle(row.product, row.version)
+            if cycle is None:
+                return False, (f"endoflife.date has no {row.product} cycle for {row.version} "
+                               f"({row.source}), so it is not shown supported")
+            if cycle["cycle"] == retired:
+                return False, f"{row.source} still uses retired {row.product} {retired}"
+            if eol.retired(cycle, today):
+                return False, (f"{row.source} moved to {row.product} {cycle['cycle']}, which "
+                               "is itself past its end of life")
+            supported = {item["cycle"] for item in client.supported_cycles(row.product, today)}
+        except Exception as exc:  # noqa: BLE001 - a feed that fails never proves support
+            return False, (f"endoflife.date {row.product} did not answer, so {component} is "
+                           f"not shown supported: {exc}")
+        if cycle["cycle"] not in supported:
+            return False, (f"{row.source} moved to {row.product} {cycle['cycle']}, which is "
+                           "not released yet")
+    cycles = ", ".join(sorted({row.version for row in rows}))
+    return True, f"{component} moved off retired {retired} to supported {cycles}"
+
+
 def host_end_of_support(context):
     """Upkeep producer: retired host components, plus a gap for each one not readable."""
     from .maintenance_upkeep import UpkeepGap

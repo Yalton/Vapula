@@ -5352,12 +5352,14 @@ class BeadWorkerTests(unittest.TestCase):
         commit.assert_not_called()
         push.assert_not_called()
 
-    def test_upkeep_candidate_without_a_controller_check_is_retained_not_published(self):
+    def finalize_end_of_support(self, check):
+        """Finalize an end-of-support candidate whose controller check returns `check`."""
         candidate = scan.recovery.Candidate(Path("/projects/c"), "base", True, "dirty")
         bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", issue=30,
                       source_bead="", source_database="", maintenance_issue="yes",
                       maintenance_target_kind="end_of_support", maintenance_target_id="v2.5.0",
                       maintenance_target_component="example.test/kiloton",
+                      maintenance_ecosystem="go",
                       candidate_workspace="/projects/c", candidate_branch="fix/issue-30",
                       starting_sha="base", **worker_metadata())
         with patch.object(scan, "maintenance_policy", return_value=None), \
@@ -5370,16 +5372,37 @@ class BeadWorkerTests(unittest.TestCase):
                 patch.object(scan, "project_settings", return_value=self.SETTINGS), \
                 patch.object(scan.recovery, "verify", return_value=scan.recovery.Verification(True, "ok")), \
                 patch.object(scan.tamper, "candidate_findings", return_value=[]), \
+                patch.object(scan.maintenance_upkeep, "verify_end_of_support_change",
+                             return_value=check) as verify, \
+                patch.object(scan, "queue_retained_repair") as repair, \
                 patch.object(scan, "mark_repair_stuck") as stuck, \
+                patch.object(scan, "gitea", return_value=[]), \
                 patch.object(scan.beads, "set_metadata"), \
-                patch.object(scan.recovery, "commit") as commit, \
+                patch.object(scan.recovery, "commit", return_value="published-sha") as commit, \
                 patch.object(scan.recovery, "push") as push, \
                 patch.object(scan, "note_view_result"), \
                 patch("builtins.print"):
             self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
-        self.assertIn("end-of-support", stuck.call_args.args[2])
-        commit.assert_not_called()
-        push.assert_not_called()
+        self.assertEqual(verify.call_args.args,
+                         (Path("/projects/c"), {"id": "v2.5.0", "component": "example.test/kiloton"},
+                          "base"))
+        self.assertEqual(verify.call_args.kwargs, {"scope_base": None, "ecosystem": "go"})
+        stuck.assert_not_called()
+        return SimpleNamespace(repair=repair, commit=commit, push=push)
+
+    def test_end_of_support_candidate_still_retired_goes_to_repair_unpublished(self):
+        run = self.finalize_end_of_support(
+            (False, "example.test/kiloton still resolves retired v2.5.0"))
+        self.assertIn("still resolves retired v2.5.0", run.repair.call_args.args[2])
+        run.commit.assert_not_called()
+        run.push.assert_not_called()
+
+    def test_proven_end_of_support_candidate_is_published(self):
+        run = self.finalize_end_of_support(
+            (True, "example.test/kiloton moved off retired v2.5.0 to v2.6.1"))
+        run.repair.assert_not_called()
+        run.commit.assert_called_once()
+        run.push.assert_called_once()
 
     def test_finalize_never_commits_a_core_dump_the_worker_left(self):
         # A crashing browser in the worker wrote /workspace/core beside the real change.

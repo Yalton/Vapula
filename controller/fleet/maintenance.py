@@ -237,10 +237,9 @@ def _resolved_check(read_file, target, fetch, adapter, list_files=None):
     return True, f"OSV no longer matches {target['id']} for resolved {target['component']}"
 
 
-def verify_dependency_candidate(workspace, target, fetch=public_json, *, ecosystem="go"):
-    """Require a dependency advisory to disappear from the resolved graph."""
+def workspace_files(workspace):
+    """(read_file, list_files) for an adapter's inventory of a candidate workspace."""
     root = Path(workspace)
-    adapter = maintenance_ecosystems.get(ecosystem)
 
     def read_file(name):
         # A candidate without any manifest is broken; the adapter's inventory raises.
@@ -254,6 +253,13 @@ def verify_dependency_candidate(workspace, target, fetch=public_json, *, ecosyst
         return sorted((Path(directory) / item.name).as_posix() for item in folder.iterdir()
                       if item.is_file() and not item.is_symlink())
 
+    return read_file, list_files
+
+
+def verify_dependency_candidate(workspace, target, fetch=public_json, *, ecosystem="go"):
+    """Require a dependency advisory to disappear from the resolved graph."""
+    adapter = maintenance_ecosystems.get(ecosystem)
+    read_file, list_files = workspace_files(workspace)
     return _resolved_check(read_file, target, fetch, adapter, list_files)
 
 
@@ -304,18 +310,27 @@ def verify_dependency_change(workspace, target, starting_sha, fetch=public_json,
                        f"{target['component']} without {target['id']}. {base_detail}")
     if "has a replacement" in base_detail:
         return False, "starting dependency has a replacement; assess applicability before publishing"
+    refusal = dependency_scope_refusal(root, adapter, starting_sha, scope_base, paths,
+                                       allowed_new, "dependency")
+    if refusal:
+        return False, refusal
+    return verify_dependency_candidate(root, target, fetch, ecosystem=ecosystem)
+
+
+def dependency_scope_refusal(root, adapter, starting_sha, scope_base, paths, allowed_new, what):
+    """Why a dependency-only fix changes too much, or "" when it does not.
+
+    It may change only the adapter's dependency paths (no hidden paths) and
+    may not grow the dependency set (_growth_refusal).
+    """
     unrelated = [str(path) for path in paths if path != Path(REGRESSION_FILE) and
                  (any(part.startswith(".") for part in path.parts) or
                   not any(fnmatch.fnmatchcase(path.as_posix(), pattern)
                           for pattern in adapter.dependency_paths))]
     if len(paths) > 20 or unrelated:
         names = ", ".join(unrelated[:5]) or f"{len(paths)} changed files"
-        return False, f"dependency candidate includes unrelated files: {names}"
-    refusal = _growth_refusal(root, adapter, starting_sha, scope_base, paths, allowed_new,
-                              "dependency")
-    if refusal:
-        return False, refusal
-    return verify_dependency_candidate(root, target, fetch, ecosystem=ecosystem)
+        return f"{what} candidate includes unrelated files: {names}"
+    return _growth_refusal(root, adapter, starting_sha, scope_base, paths, allowed_new, what)
 
 
 def _changed_paths(root, starting_sha, scope_base):

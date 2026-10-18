@@ -48,6 +48,14 @@ _DEV_GROUP = re.compile(r"dev|test|lint|doc|type|check|qa", re.IGNORECASE)
 _NAME = re.compile(r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(\[[^\]]*\])?\s*(.*)$")
 _EXACT = re.compile(r"^===?\s*([A-Za-z0-9][A-Za-z0-9.!+_-]*)$")
 _POETRY_EXACT = re.compile(r"^(?:==)?\s*(\d[A-Za-z0-9.!+_-]*)$")
+# PEP 440's version grammar (its appendix regex); the pre and dev groups make a pre-release.
+_PEP440 = re.compile(r"""
+    v?(?:(?:[0-9]+)!)?[0-9]+(?:\.[0-9]+)*
+    (?P<pre>[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?
+    (?:-[0-9]+|[-_.]?(?:post|rev|r)[-_.]?[0-9]*)?
+    (?P<dev>[-_.]?dev[-_.]?[0-9]*)?
+    (?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?
+""", re.VERBOSE | re.IGNORECASE)
 # pip options that change where packages come from, not which ones.
 _IGNORED_OPTIONS = ("-i", "--index-url", "--extra-index-url", "-f", "--find-links",
                     "--pre", "--trusted-host", "--no-binary", "--only-binary",
@@ -688,6 +696,11 @@ class PythonEcosystem:
                      "project": f"https://pypi.org/project/{quoted}/"},
                     "PyPI JSON API"))
         return rows
+
+    def is_prerelease(self, version):
+        """PEP 440 is_prerelease (a pre or dev release), None when not a PEP 440 version."""
+        match = _PEP440.fullmatch((version or "").strip())
+        return None if match is None else bool(match.group("pre") or match.group("dev"))
 
     def direct_requirements(self, read_file):
         """Every declared requirement's canonical name (test-only ones included)."""

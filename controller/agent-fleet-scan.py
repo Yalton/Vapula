@@ -1227,11 +1227,42 @@ def merge_ready_pulls(repo, branch, bot, token):
     return merged
 
 
-# Upkeep kinds whose fixes no controller check proves yet (retirement gone
-# from the resolved graph). Their candidates fail closed instead of publishing
-# on verify_command alone. Host-breakage fixes are proven by the live check at
-# both ends of the supported range (fleet/maintenance_live.py).
-UNPROVEN_TARGET_KINDS = frozenset({"end_of_support", "owner_decision", "missing_lockfile"})
+# Upkeep kinds whose fixes no controller check proves. Their candidates fail
+# closed instead of publishing on verify_command alone: an owner-decision
+# assessment publishes nothing, and the owner's choice has its own check
+# (owner_choice_bead). End-of-support and lockfile fixes are proven by
+# maintenance_upkeep; host-breakage fixes by the live check at both ends of
+# the supported range (fleet/maintenance_live.py).
+UNPROVEN_TARGET_KINDS = frozenset({"owner_decision"})
+
+
+def maintenance_target(metadata):
+    """The bead's maintenance target, as its issue marker names it."""
+    return {"id": metadata.get("maintenance_target_id") or "",
+            "component": metadata.get("maintenance_target_component") or ""}
+
+
+def verify_upkeep_change(workspace, metadata, scope_base=None):
+    """The controller's check of an end-of-support or lockfile fix; (passed, detail)."""
+    ecosystem = metadata.get("maintenance_ecosystem") or "go"
+    if metadata.get("maintenance_target_kind") == "missing_lockfile":
+        return maintenance_upkeep.verify_lockfile_change(
+            workspace, metadata["starting_sha"], scope_base=scope_base, ecosystem=ecosystem)
+    return maintenance_upkeep.verify_end_of_support_change(
+        workspace, maintenance_target(metadata), metadata["starting_sha"],
+        scope_base=scope_base, ecosystem=ecosystem)
+
+
+def verify_upkeep_candidate(workspace, metadata):
+    """verify_upkeep_change without the scope check (a conflict resolution's merge)."""
+    ecosystem = metadata.get("maintenance_ecosystem") or "go"
+    if metadata.get("maintenance_target_kind") == "missing_lockfile":
+        return maintenance_upkeep.verify_lockfile_candidate(workspace, ecosystem=ecosystem)
+    return maintenance_upkeep.verify_end_of_support_candidate(
+        workspace, maintenance_target(metadata), ecosystem=ecosystem)
+
+
+PROVEN_UPKEEP_KINDS = frozenset({"end_of_support", "missing_lockfile"})
 
 
 # Upkeep kinds whose pull request goes to the protected default branch for
@@ -1444,6 +1475,9 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
                     workspace, metadata["starting_sha"],
                     scope_base=f"origin/{settings['integration_branch']}",
                     ecosystem=metadata.get("maintenance_ecosystem") or "go")
+            elif kind in PROVEN_UPKEEP_KINDS:
+                passed, detail = verify_upkeep_change(
+                    workspace, metadata, scope_base=f"origin/{settings['integration_branch']}")
             elif kind in (None, ""):
                 passed, detail = True, ""
             elif owner_choice_bead(metadata):
@@ -4970,6 +5004,11 @@ def _finalize_terminal_candidate(bead, token):
             if not passed:
                 repair(maintenance_check)
                 return True
+        elif metadata.get("maintenance_target_kind") in PROVEN_UPKEEP_KINDS:
+            passed, maintenance_check = verify_upkeep_change(candidate.workspace, metadata)
+            if not passed:
+                repair(maintenance_check)
+                return True
         elif metadata.get("maintenance_target_kind") in UNPROVEN_TARGET_KINDS:
             mark_repair_stuck(bead, token, unproven_target(metadata["maintenance_target_kind"]))
             note_view_result(worker.container, "Candidate retained: no controller check proves "
@@ -5144,6 +5183,11 @@ def _finalize_conflict_candidate(bead, token):
                     return True
                 passed, detail = maintenance.verify_application_candidate(
                     candidate, python_aware_verifier(metadata), baseline_commit=baseline)
+                if not passed:
+                    mark_repair_stuck(bead, token, detail)
+                    return True
+            elif metadata.get("maintenance_target_kind") in PROVEN_UPKEEP_KINDS:
+                passed, detail = verify_upkeep_candidate(candidate.workspace, metadata)
                 if not passed:
                     mark_repair_stuck(bead, token, detail)
                     return True

@@ -11,8 +11,9 @@ decides whether an issue opens. A producer that fails is a gap, never
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 import json
+from pathlib import Path
 import re
 from typing import Callable, Iterable, Optional
 
@@ -349,8 +350,126 @@ def check(context, gitea, *, producers=None, dry_run=False, limit=maintenance.MA
             "incomplete": incomplete, "new_issues": new_issues}
 
 
+def verify_end_of_support_change(workspace, target, starting_sha, fetch=maintenance.public_json,
+                                 *, scope_base=None, ecosystem="go", allowed_new=frozenset(),
+                                 today=None):
+    """Accept an end-of-support fix only when it moved off the retired version.
+
+    Upkeep spec, "Proving fixes": like a security fix it may change only
+    dependency manifests, lockfiles and tests, and may not grow the
+    dependency set; verify_end_of_support_candidate then proves the move.
+    Git runs only in the controller-owned checkout.
+    """
+    root = Path(workspace)
+    adapter = maintenance_ecosystems.get(ecosystem)
+    paths = maintenance._changed_paths(root, starting_sha, scope_base)
+    if paths is None:
+        return False, "cannot compare end-of-support candidate with its starting commit"
+    refusal = maintenance.dependency_scope_refusal(root, adapter, starting_sha, scope_base,
+                                                   paths, allowed_new, "end-of-support")
+    if refusal:
+        return False, refusal
+    return verify_end_of_support_candidate(root, target, fetch, ecosystem=ecosystem,
+                                           today=today)
+
+
+def verify_end_of_support_candidate(workspace, target, fetch=maintenance.public_json, *,
+                                    ecosystem="go", today=None):
+    """Require the retired version (target id) gone and its replacement stable and supported.
+
+    A host component (Dockerfile image, go.mod's go line, requires-python) is
+    checked against endoflife.date. A dependency is read from the adapter's
+    resolved inventory, direct and transitive: every version of it left must
+    not be a pre-release, and the source that raised the issue (the
+    adapter's retirement lookup) must not retire it too. A source that does
+    not answer refuses the candidate; it is never "nothing found".
+    """
+    component, retired = target["component"], target["id"]
+    read_file, list_files = maintenance.workspace_files(workspace)
+    if maintenance_host.is_host_component(component):
+        return maintenance_host.verify_moved(read_file, list_files, component, retired,
+                                             eol.EolClient(fetch), today or date.today())
+    adapter = maintenance_ecosystems.get(ecosystem)
+    raw = adapter.inventory(read_file, list_files).raw
+    unpinned = [row for row in raw.get("unpinned") or [] if isinstance(row, dict)]
+    if any(row.get("name") == component for row in unpinned):
+        return False, f"{component} is not pinned to one version"
+    if any(not row.get("name") for row in unpinned):
+        return False, (f"a requirement names no project, so it cannot be told whether "
+                       f"{component} still resolves {retired}")
+    matching = [row for row in raw["modules"] if row["name"] == component
+                or row.get("original_name") == component]
+    if any(row["name"] != component for row in matching):
+        return False, (f"{component} has a replacement; moving to another module needs "
+                       "the owner's choice")
+    if any(row["version"] == retired for row in matching):
+        return False, f"{component} still resolves retired {retired}"
+    if not matching:
+        return True, f"{component} is absent from the resolved dependency graph"
+    versions = ", ".join(sorted({row["version"] for row in matching}))
+    for row in matching:
+        prerelease = adapter.is_prerelease(row["version"])
+        if prerelease is None:
+            return False, f"cannot read {component} {row['version']} as a {ecosystem} version"
+        if prerelease:
+            return False, f"{component} {row['version']} is a pre-release"
+    try:
+        rows = adapter.retirement(read_file, {**raw, "modules": matching}, fetch=fetch)
+    except Exception as exc:  # noqa: BLE001 - a lookup that fails never proves support
+        return False, (f"the retirement lookup did not answer, so {component} {versions} "
+                       f"is not shown supported: {str(exc)[:MAX_GAP_CHARS]}")
+    gaps = [row.detail for row in rows if isinstance(row, UpkeepGap)]
+    if gaps:
+        return False, (f"the retirement lookup did not answer for {component} {versions}, so "
+                       f"it is not shown supported: {gaps[0][:MAX_GAP_CHARS]}")
+    still = [row for row in rows if isinstance(row, UpkeepFinding) and row.kind == END_OF_SUPPORT]
+    if still:
+        return False, f"{component} {still[0].version} is itself retired ({still[0].source})"
+    return True, (f"{component} moved off retired {retired} to {versions}, a stable release "
+                  "its retirement source does not retire")
+
+
+def verify_lockfile_change(workspace, starting_sha, *, scope_base=None, ecosystem="python"):
+    """Accept an "Add a lockfile" fix that pins every dependency and adds none.
+
+    It may change only dependency manifests, lockfiles and tests and may not
+    grow the dependency set; verify_lockfile_candidate then proves it resolves.
+    """
+    root = Path(workspace)
+    adapter = maintenance_ecosystems.get(ecosystem)
+    paths = maintenance._changed_paths(root, starting_sha, scope_base)
+    if paths is None:
+        return False, "cannot compare lockfile candidate with its starting commit"
+    refusal = maintenance.dependency_scope_refusal(root, adapter, starting_sha, scope_base,
+                                                   paths, frozenset(), "lockfile")
+    if refusal:
+        return False, refusal
+    return verify_lockfile_candidate(root, ecosystem=ecosystem)
+
+
+def verify_lockfile_candidate(workspace, *, ecosystem="python"):
+    """Require the adapter's inventory to resolve every dependency to one version."""
+    adapter = maintenance_ecosystems.get(ecosystem)
+    gap = getattr(adapter, "lockfile_gap", None)
+    if gap is None:
+        return False, f"no controller check proves {ecosystem} lockfile fixes"
+    read_file, list_files = maintenance.workspace_files(workspace)
+    raw = adapter.inventory(read_file, list_files).raw
+    if gap(raw):
+        unpinned = [row.get("requirement") or "?" for row in raw.get("unpinned") or []
+                    if isinstance(row, dict)]
+        return False, ("dependencies still have no resolved versions"
+                       + (f": {', '.join(unpinned[:5])} unpinned" if unpinned else ""))
+    unresolved = [item for item in raw.get("gaps") or []
+                  if isinstance(item, str) and item.startswith("unresolved package")]
+    if unresolved:
+        return False, f"the lockfile does not resolve every package: {unresolved[0]}"
+    return True, (f"dependencies resolve from {raw.get('source') or 'the lockfile'}: "
+                  f"{len(raw.get('modules') or [])} pinned version(s)")
+
+
 # Host components are not language-specific: every enrolled repository runs it.
-from . import maintenance_host  # noqa: E402
+from . import eol, maintenance_host  # noqa: E402
 
 PRODUCERS.append(maintenance_host.host_end_of_support)
 

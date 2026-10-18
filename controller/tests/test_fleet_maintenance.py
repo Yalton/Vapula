@@ -2639,5 +2639,206 @@ class OwnerChoiceTests(unittest.TestCase):
         self.assertEqual(self.choice.adapter_name("Some.Lib", "python"), "some-lib")
 
 
+
+class UpkeepProofTests(unittest.TestCase):
+    """The controller's proof of end-of-support and lockfile fixes (upkeep spec, "Proving fixes")."""
+
+    TARGET = {"id": "2.31.0", "component": "requests"}
+    TODAY = datetime(2026, 10, 18).date()
+
+    @staticmethod
+    def pypi(yanked=(), fail=()):
+        """A PyPI JSON API fake: `yanked` versions are yanked, `fail` versions do not answer."""
+        calls = []
+
+        def fetch(url):
+            calls.append(url)
+            parts = url.removeprefix("https://pypi.org/pypi/").removesuffix("/json").split("/")
+            if len(parts) == 2 and parts[1] in fail:
+                raise urllib.error.URLError("timed out")
+            if len(parts) == 2:
+                return {"info": {"yanked": parts[1] in yanked, "yanked_reason": ""}}
+            return {"info": {"classifiers": [], "version": "2.32.3"}}
+        fetch.calls = calls
+        return fetch
+
+    def workspace(self, directory, files):
+        root = Path(directory)
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text)
+        return root
+
+    def check(self, requirements, fetch=None):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.workspace(directory, {"requirements.txt": requirements})
+            return maintenance_upkeep.verify_end_of_support_candidate(
+                root, self.TARGET, fetch or self.pypi(), ecosystem="python")
+
+    def test_retired_version_still_resolved_is_refused(self):
+        passed, detail = self.check("requests==2.31.0\n")
+        self.assertFalse(passed)
+        self.assertIn("still resolves retired 2.31.0", detail)
+
+    def test_retired_version_left_in_a_lockfile_as_a_transitive_package_is_refused(self):
+        lock = ('version = 1\n[[package]]\nname = "requests"\nversion = "2.31.0"\n'
+                '[[package]]\nname = "requests"\nversion = "2.32.3"\n')
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.workspace(directory, {"uv.lock": lock,
+                                              "pyproject.toml": '[project]\nname = "a"\n'})
+            passed, detail = maintenance_upkeep.verify_end_of_support_candidate(
+                root, self.TARGET, self.pypi(), ecosystem="python")
+        self.assertFalse(passed)
+        self.assertIn("still resolves retired 2.31.0", detail)
+
+    def test_move_to_a_supported_stable_release_is_accepted(self):
+        fetch = self.pypi()
+        passed, detail = self.check("requests==2.32.3\n", fetch)
+        self.assertTrue(passed, detail)
+        self.assertIn("moved off retired 2.31.0 to 2.32.3", detail)
+        # The same source that raised the issue was asked about the new version.
+        self.assertIn("https://pypi.org/pypi/requests/2.32.3/json", fetch.calls)
+
+    def test_move_to_a_pre_release_is_refused(self):
+        passed, detail = self.check("requests==2.33.0rc1\n")
+        self.assertFalse(passed)
+        self.assertIn("2.33.0rc1 is a pre-release", detail)
+
+    def test_move_to_a_version_that_is_itself_retired_is_refused(self):
+        passed, detail = self.check("requests==2.32.0\n", self.pypi(yanked={"2.32.0"}))
+        self.assertFalse(passed)
+        self.assertIn("requests 2.32.0 is itself retired", detail)
+
+    def test_a_retirement_lookup_that_does_not_answer_refuses(self):
+        passed, detail = self.check("requests==2.32.3\n", self.pypi(fail={"2.32.3"}))
+        self.assertFalse(passed)
+        self.assertIn("did not answer", detail)
+        self.assertIn("not shown supported", detail)
+
+    def test_go_candidate_uses_its_resolved_graph_and_go_retirement(self):
+        go = maintenance_ecosystems.get("go")
+        target = {"id": "v1.2.0", "component": "example.test/kiloton"}
+
+        def run(version, retirement):
+            raw = {"modules": [{"name": "example.test/kiloton",
+                                "original_name": "example.test/kiloton",
+                                "version": version, "indirect": True}], "gaps": []}
+            inventory = maintenance_ecosystems.Inventory([], [], raw)
+            with tempfile.TemporaryDirectory() as directory, \
+                    patch.object(go, "inventory", return_value=inventory), \
+                    patch.object(go, "retirement", side_effect=retirement) as asked:
+                result = maintenance_upkeep.verify_end_of_support_candidate(
+                    directory, target, ecosystem="go")
+            return result, asked
+
+        (passed, detail), asked = run("v1.2.0", lambda *a, **k: [])
+        self.assertFalse(passed)
+        self.assertIn("still resolves retired v1.2.0", detail)
+        (passed, detail), asked = run("v1.3.0-rc.1", lambda *a, **k: [])
+        self.assertFalse(passed)
+        self.assertIn("is a pre-release", detail)
+        asked.assert_not_called()
+        (passed, detail), asked = run("v1.2.1", lambda *a, **k: [maintenance_upkeep.UpkeepFinding(
+            "end_of_support", "go", "example.test/kiloton", "v1.2.1", {"retracted": ["x"]},
+            "go list -m -u -retracted")])
+        self.assertFalse(passed)
+        self.assertIn("is itself retired", detail)
+        (passed, detail), asked = run("v1.2.1", ValueError("proxy down"))
+        self.assertFalse(passed)
+        self.assertIn("did not answer", detail)
+        (passed, detail), asked = run("v1.2.1", lambda *a, **k: [])
+        self.assertTrue(passed, detail)
+        # Only the target's rows go to the lookup (indirect ones included).
+        self.assertEqual([row["version"] for row in asked.call_args.args[1]["modules"]],
+                         ["v1.2.1"])
+
+    @staticmethod
+    def endoflife(fail=False):
+        def fetch(url):
+            if fail:
+                raise urllib.error.URLError("endoflife.date timed out")
+            assert url == "https://endoflife.date/api/go.json", url
+            return [{"cycle": "1.20", "eol": "2024-02-06", "releaseDate": "2023-02-01"},
+                    {"cycle": "1.24", "eol": "2026-02-11", "releaseDate": "2025-02-11"},
+                    {"cycle": "1.26", "eol": False, "releaseDate": "2026-02-10"},
+                    {"cycle": "1.27", "eol": False, "releaseDate": "2027-02-10"}]
+        return fetch
+
+    def host(self, go_line, fetch):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.workspace(directory, {"go.mod": f"module example.test/a\n\n{go_line}\n"})
+            return maintenance_upkeep.verify_end_of_support_candidate(
+                root, {"id": "1.20", "component": "go"}, fetch, ecosystem="go",
+                today=self.TODAY)
+
+    def test_host_component_is_proven_against_endoflife_date(self):
+        passed, detail = self.host("go 1.20", self.endoflife())
+        self.assertFalse(passed)
+        self.assertIn("still uses retired go 1.20", detail)
+        passed, detail = self.host("go 1.24", self.endoflife())
+        self.assertFalse(passed)
+        self.assertIn("itself past its end of life", detail)
+        passed, detail = self.host("go 1.27", self.endoflife())
+        self.assertFalse(passed)
+        self.assertIn("not released yet", detail)
+        passed, detail = self.host("go 1.26", self.endoflife(fail=True))
+        self.assertFalse(passed)
+        self.assertIn("did not answer", detail)
+        passed, detail = self.host("go 1.26", self.endoflife())
+        self.assertTrue(passed, detail)
+
+    def repository(self, directory, files):
+        root = self.workspace(directory, files)
+        _git(root, "init", "-q", "-b", "integration")
+        _git(root, "add", "-A")
+        _git(root, "commit", "-qm", "base")
+        return root, _git(root, "rev-parse", "HEAD")
+
+    def test_end_of_support_change_keeps_to_dependency_paths_and_does_not_grow(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory, {"requirements.txt": "requests==2.31.0\n",
+                                                     "app.py": "import requests\n"})
+            (root / "requirements.txt").write_text("requests==2.32.3\n")
+            passed, detail = maintenance_upkeep.verify_end_of_support_change(
+                root, self.TARGET, base, self.pypi(), ecosystem="python")
+            self.assertTrue(passed, detail)
+            (root / "app.py").write_text("import requests  # changed\n")
+            passed, detail = maintenance_upkeep.verify_end_of_support_change(
+                root, self.TARGET, base, self.pypi(), ecosystem="python")
+            self.assertFalse(passed)
+            self.assertIn("end-of-support candidate includes unrelated files: app.py", detail)
+            (root / "app.py").write_text("import requests\n")
+            (root / "requirements.txt").write_text("requests==2.32.3\nhttpx==0.27.0\n")
+            passed, detail = maintenance_upkeep.verify_end_of_support_change(
+                root, self.TARGET, base, self.pypi(), ecosystem="python")
+        self.assertFalse(passed)
+        self.assertIn("httpx (new direct requirement)", detail)
+
+    def test_lockfile_fix_is_proven_by_every_dependency_resolving(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory, {"requirements.txt": "requests\ngradio==3.50.0\n"})
+            passed, detail = maintenance_upkeep.verify_lockfile_change(root, base)
+            self.assertFalse(passed)
+            self.assertIn("no resolved versions: requests unpinned", detail)
+            (root / "requirements.txt").write_text("requests==2.32.3\ngradio==3.50.0\n")
+            passed, detail = maintenance_upkeep.verify_lockfile_change(root, base)
+            self.assertTrue(passed, detail)
+            self.assertIn("2 pinned version(s)", detail)
+            (root / "requirements.txt").write_text(
+                "requests==2.32.3\ngradio==3.50.0\nurllib3==2.2.3\n")
+            passed, detail = maintenance_upkeep.verify_lockfile_change(root, base)
+        self.assertFalse(passed)
+        self.assertIn("urllib3 (new direct requirement)", detail)
+
+    def test_lockfile_that_does_not_resolve_a_package_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.workspace(directory, {
+                "requirements.txt": "requests\n",
+                "uv.lock": 'version = 1\n[[package]]\nname = "requests"\n'})
+            passed, detail = maintenance_upkeep.verify_lockfile_candidate(root)
+        self.assertFalse(passed)
+        self.assertIn("does not resolve every package", detail)
+
+
 if __name__ == "__main__":
     unittest.main()

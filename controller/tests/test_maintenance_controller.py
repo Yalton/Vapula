@@ -250,23 +250,28 @@ class MaintenanceControllerTests(unittest.TestCase):
         bead = {"id": "b1", "status": "in_progress", "metadata": {
             "repo": "mine/watchtower", "maintenance_issue": "yes",
             "maintenance_target_kind": "end_of_support", "maintenance_target_id": "v2.5.0",
-            "maintenance_target_component": "example.test/kiloton",
+            "maintenance_target_component": "example.test/kiloton", "starting_sha": "c" * 40,
             "phase": scanner.PHASE_AWAITING_CI, "candidate_commit": old}}
         pull = {"number": 7, "head": {"sha": head, "ref": "fix/issue-2"}}
         with patch.object(scanner, "verify_deferred", return_value=False), \
-                patch.object(scanner, "project_settings", return_value={"verify_command": "go test ./..."}), \
+                patch.object(scanner, "project_settings", return_value={
+                    "verify_command": "go test ./...", "integration_branch": "integration"}), \
                 patch.object(scanner, "extend_deadline_for_verify"), \
                 patch.object(scanner.recovery, "is_ancestor", return_value=True), \
                 patch.object(scanner.recovery, "prepare", side_effect=lambda path, *args, **kwargs: (path, head)), \
                 patch.object(scanner.recovery, "verify", return_value=scanner.recovery.Verification(True, "passed")), \
                 patch.object(scanner.tamper, "committed_findings", return_value=[]), \
+                patch.object(scanner.maintenance_upkeep, "verify_end_of_support_change",
+                             return_value=(False, "example.test/kiloton still resolves retired "
+                                                  "v2.5.0")) as check, \
                 patch.object(scanner, "gitea", return_value={"head": {"sha": head}}), \
                 patch.object(scanner.beads, "set_metadata") as save, \
                 patch("builtins.print") as printed:
             self.assertFalse(scanner.reverify_refreshed_maintenance_head(
                 "mine/watchtower", pull, bead, "token"))
         save.assert_not_called()
-        self.assertIn("end-of-support", str(printed.call_args_list))
+        self.assertEqual(check.call_args.kwargs["scope_base"], "origin/integration")
+        self.assertIn("still resolves retired v2.5.0", str(printed.call_args_list))
 
     LIVE_POLICY = {"ecosystem": "go", "host": [{"component": "docker-engine",
                                                  "range": "supported"}],
@@ -923,7 +928,33 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertIn("Add a lockfile", step)
         self.assertIn("do not upgrade", step)
         self.assertNotIn(scanner.maintenance.REGRESSION_FILE, step)
-        self.assertIn("missing_lockfile", scanner.UNPROVEN_TARGET_KINDS)
+        self.assertIn("missing_lockfile", scanner.PROVEN_UPKEEP_KINDS)
+
+    def test_upkeep_fixes_go_to_their_own_proof_and_assessments_stay_retained(self):
+        metadata = {"maintenance_target_kind": "missing_lockfile", "starting_sha": "base",
+                    "maintenance_target_id": "unpinned",
+                    "maintenance_target_component": "python dependencies",
+                    "maintenance_ecosystem": "python"}
+        upkeep = scanner.maintenance_upkeep
+        with patch.object(upkeep, "verify_lockfile_change", return_value=(True, "ok")) as lock, \
+                patch.object(upkeep, "verify_lockfile_candidate",
+                             return_value=(True, "ok")) as merged:
+            self.assertEqual(scanner.verify_upkeep_change("/w", metadata, scope_base="origin/i"),
+                             (True, "ok"))
+            scanner.verify_upkeep_candidate("/w", metadata)
+        lock.assert_called_once_with("/w", "base", scope_base="origin/i", ecosystem="python")
+        merged.assert_called_once_with("/w", ecosystem="python")
+        eos = {**metadata, "maintenance_target_kind": "end_of_support",
+               "maintenance_target_id": "2.31.0", "maintenance_target_component": "requests"}
+        with patch.object(upkeep, "verify_end_of_support_change",
+                          return_value=(False, "no")) as change:
+            scanner.verify_upkeep_change("/w", eos)
+        change.assert_called_once_with("/w", {"id": "2.31.0", "component": "requests"}, "base",
+                                       scope_base=None, ecosystem="python")
+        # Host breakage keeps its live proof; an owner-decision assessment publishes nothing.
+        self.assertNotIn("host_breakage", scanner.PROVEN_UPKEEP_KINDS | scanner.UNPROVEN_TARGET_KINDS)
+        self.assertTrue(scanner.maintenance_live.needs_proof({}, "host_breakage"))
+        self.assertEqual(scanner.UNPROVEN_TARGET_KINDS, frozenset({"owner_decision"}))
 
     def test_maintenance_ecosystem_reads_the_policy_and_fails_on_outage(self):
         self.policy_patch.stop()

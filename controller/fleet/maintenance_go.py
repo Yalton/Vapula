@@ -25,6 +25,9 @@ GOVULNCHECK = "golang.org/x/vuln/cmd/govulncheck@v1.9.0"
 GOPROXY = "https://proxy.golang.org"
 log = logging.getLogger(__name__)
 _MODULE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~+/-]*$")
+# A Go module version is semver with a leading v; "+incompatible" is build metadata.
+_SEMVER = re.compile(r"^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+                     r"(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 
 
 def _json_stream(value):
@@ -311,6 +314,11 @@ class GoEcosystem:
                 found.append(UpkeepFinding(OWNER_DECISION, self.name, name, version,
                                            {"deprecated": item["Deprecated"]}, source))
         return found
+
+    def is_prerelease(self, version):
+        """True for a semver pre-release (pseudo-versions too), None when not a Go version."""
+        match = _SEMVER.fullmatch(version or "")
+        return None if match is None else match.group(1) is not None
 
     def direct_dependencies(self, inventory):
         """(module, version) for each direct module in a raw inventory; replacements win."""
