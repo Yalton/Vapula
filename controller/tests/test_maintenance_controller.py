@@ -216,6 +216,52 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertNotIn("pre-release", advisory)
         self.assertEqual(scanner.maintenance_step("plain ticket"), "")
 
+    def test_lockfile_worker_pins_current_versions_without_upgrading(self):
+        from fleet import maintenance_upkeep
+        body = maintenance_upkeep.body("mine/a", maintenance_upkeep.UpkeepFinding(
+            "missing_lockfile", "python", "requirements.txt", "unpinned",
+            {"unpinned": ["requests"]}, "Python dependency inventory"))
+        step = scanner.maintenance_step(body)
+        self.assertIn("Add a lockfile", step)
+        self.assertIn("do not upgrade", step)
+        self.assertNotIn(scanner.maintenance.REGRESSION_FILE, step)
+        self.assertIn("missing_lockfile", scanner.UNPROVEN_TARGET_KINDS)
+
+    def test_maintenance_ecosystem_reads_the_policy_and_fails_on_outage(self):
+        policy = '{"maintenance": {"enabled": true, "ecosystems": ["python"]}}'
+        with patch.object(scanner, "fetch_file_for_preflight", return_value=policy):
+            self.assertEqual(scanner.maintenance_ecosystem("mine/a", "token"), "python")
+        with patch.object(scanner, "fetch_file_for_preflight", return_value=None):
+            self.assertEqual(scanner.maintenance_ecosystem("mine/a", "token"), "")
+        with patch.object(scanner, "fetch_file_for_preflight", side_effect=RuntimeError("down")):
+            with self.assertRaises(RuntimeError):
+                scanner.maintenance_ecosystem("mine/a", "token")
+
+    def test_refreshed_python_dependency_head_uses_the_python_adapter(self):
+        old, head = "a" * 40, "b" * 40
+        bead = {"id": "b1", "status": "in_progress", "metadata": {
+            "repo": "mine/pilot", "maintenance_issue": "yes",
+            "maintenance_target_kind": "dependency", "maintenance_target_id": "GHSA-1",
+            "maintenance_target_component": "gradio", "maintenance_ecosystem": "python",
+            "starting_sha": "c" * 40,
+            "phase": scanner.PHASE_AWAITING_CI, "candidate_commit": old}}
+        pull = {"number": 7, "head": {"sha": head, "ref": "fix/issue-2"}}
+        with patch.object(scanner, "verify_deferred", return_value=False), \
+                patch.object(scanner, "project_settings", return_value={
+                    "verify_command": "pytest", "integration_branch": "integration"}), \
+                patch.object(scanner, "extend_deadline_for_verify"), \
+                patch.object(scanner.recovery, "is_ancestor", return_value=True), \
+                patch.object(scanner.recovery, "prepare", side_effect=lambda path, *args, **kwargs: (path, head)), \
+                patch.object(scanner.recovery, "verify", return_value=scanner.recovery.Verification(True, "passed")), \
+                patch.object(scanner.tamper, "committed_findings", return_value=[]), \
+                patch.object(scanner.maintenance, "verify_dependency_change",
+                             return_value=(True, "gone")) as check, \
+                patch.object(scanner, "gitea", return_value={"head": {"sha": head}}), \
+                patch.object(scanner.beads, "set_metadata"):
+            self.assertTrue(scanner.reverify_refreshed_maintenance_head(
+                "mine/pilot", pull, bead, "token"))
+        self.assertEqual(check.call_args.kwargs["ecosystem"], "python")
+
     def test_advisory_prompt_sets_reachability_rules(self):
         step = scanner.maintenance_step("<!-- maintenance:abc -->")
         for text in ("Module level only", "not_applicable", "lists no symbols",
@@ -440,7 +486,7 @@ class MaintenanceConcurrencyTests(unittest.TestCase):
 
     # -- dispatch with a fake bd queue that honours labels and claim order --
 
-    def run_dispatch(self, rows, *, gate_error=None, max_spawn=5):
+    def run_dispatch(self, rows, *, gate_error=None, max_spawn=5, ecosystem="go"):
         queue = {row["id"]: row for row in rows}
         spawned, reopened = [], []
 
@@ -479,16 +525,28 @@ class MaintenanceConcurrencyTests(unittest.TestCase):
                 patch.object(scanner.beads, "add_label", side_effect=add_label), \
                 patch.object(scanner.beads, "remove_label", side_effect=remove_label), \
                 patch.object(scanner.beads, "reopen", side_effect=reopen), \
-                patch.object(scanner.beads, "set_metadata"), \
+                patch.object(scanner.beads, "set_metadata") as set_metadata, \
                 patch.object(scanner, "set_phase"), \
                 patch.object(scanner, "work_task", side_effect=lambda b, t, bot=None: {
                     "id": b["id"], "title": "t", "body": b["description"]}), \
                 patch.object(scanner, "project_settings", return_value={"integration_branch": "integration"}), \
+                patch.object(scanner, "maintenance_ecosystem", return_value=ecosystem), \
                 patch.object(scanner, "spawn", side_effect=spawn), \
                 patch.object(scanner.isolation, "metadata", return_value={}), \
                 patch("builtins.print"):
             count = scanner.dispatch("token", "bot", max_spawn, False)
+        self.written = {}
+        for call in set_metadata.call_args_list:
+            self.written.setdefault(call.args[0], {}).update(call.kwargs)
         return count, spawned, reopened, queue
+
+    def test_maintenance_bead_records_its_ecosystem_and_tickets_do_not(self):
+        count, spawned, _, _ = self.run_dispatch([
+            _bead("a1", "mine/a", created="1"),
+            _bead("t1", "mine/b", maintenance=False, created="2")], ecosystem="python")
+        self.assertEqual(sorted(spawned), ["a1", "t1"])
+        self.assertEqual(self.written["a1"]["maintenance_ecosystem"], "python")
+        self.assertEqual(self.written["t1"]["maintenance_ecosystem"], "")
 
     def test_one_maintenance_worker_per_repository_in_a_single_scan(self):
         count, spawned, reopened, queue = self.run_dispatch([
@@ -658,6 +716,7 @@ class RealMaintenanceClaimTests(unittest.TestCase):
                         patch.object(scanner, "work_task", side_effect=lambda bead, _token, bot=None: {
                             "id": bead["id"], "title": bead["title"], "body": bead["description"]}), \
                         patch.object(scanner, "project_settings", return_value={"integration_branch": "integration"}), \
+                        patch.object(scanner, "maintenance_ecosystem", return_value="go"), \
                         patch.object(scanner, "spawn", side_effect=spawn), \
                         patch.object(scanner.isolation, "metadata", return_value={}), \
                         patch("builtins.print"):

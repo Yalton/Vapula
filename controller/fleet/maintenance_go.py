@@ -244,6 +244,7 @@ class GoEcosystem:
     # anything under a hidden directory.
     dependency_paths = ("go.mod", "go.sum", "*_test.go")
     manifest = "go.mod"
+    reachability_tool = "govulncheck"
 
     def inventory(self, read_file):
         raw = go_inventory(read_file("go.mod"), read_file("go.sum"))

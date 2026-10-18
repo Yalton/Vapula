@@ -1219,7 +1219,8 @@ def merge_ready_pulls(repo, branch, bot, token):
 # Upkeep kinds whose fixes no controller check proves yet (retirement gone
 # from the resolved graph, live check at both ends). Their candidates fail
 # closed instead of publishing on verify_command alone.
-UNPROVEN_TARGET_KINDS = frozenset({"end_of_support", "host_breakage", "owner_decision"})
+UNPROVEN_TARGET_KINDS = frozenset({"end_of_support", "host_breakage", "owner_decision",
+                                   "missing_lockfile"})
 
 
 def unproven_target(kind):
@@ -1267,7 +1268,8 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
                     workspace, {"id": metadata["maintenance_target_id"],
                                 "component": metadata["maintenance_target_component"]},
                     metadata["starting_sha"],
-                    scope_base=f"origin/{settings['integration_branch']}")
+                    scope_base=f"origin/{settings['integration_branch']}",
+                    ecosystem=metadata.get("maintenance_ecosystem") or "go")
             elif kind == "application":
                 passed, detail = maintenance.verify_application_candidate(
                     candidate, isolation.verify,
@@ -1778,6 +1780,13 @@ def preflight_problem(repo, token):
 def project_settings(repo, token):
     """Configuration for *repo*, read from its own .fleet.json."""
     return project.config(repo, lambda path: fetch_file(repo, path, token))
+
+
+def maintenance_ecosystem(repo, token):
+    """The ecosystem *repo* enrolled for maintenance, or "" when it is not enrolled."""
+    # Only a confirmed missing file is "not enrolled"; an outage raises.
+    policy = project.maintenance_policy(fetch_file_for_preflight(repo, project.CONFIG_PATH, token))
+    return (policy or {}).get("ecosystem", "")
 
 
 def preflight_enrolled_repos(repos, token):
@@ -2713,6 +2722,10 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                                candidate_branch=branch, publication_state="preparing", launch_failure="",
                                **({"learned": ""} if source else {}))
             settings = project_settings(repo, token)
+            # Read before the worker starts: a policy that cannot be read is a
+            # launch failure, never a Python fix verified as Go.
+            ecosystem = (maintenance_ecosystem(repo, token)
+                         if maintenance.is_maintenance_issue(issue.get("body")) else "")
             worker, workspace, starting_sha = spawn(
                 repo, issue, bot, token, False, base=settings["integration_branch"],
                 tier=current_tier(bead), used=used, bead=bead,
@@ -2741,6 +2754,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
                            maintenance_target_kind=(maintenance.target_from_issue(issue.get("body")) or {}).get("kind", ""),
                            maintenance_target_id=(maintenance.target_from_issue(issue.get("body")) or {}).get("id", ""),
                            maintenance_target_component=(maintenance.target_from_issue(issue.get("body")) or {}).get("component", ""),
+                           maintenance_ecosystem=ecosystem,
                            attempt_kind="normal",
                            publication_state="prepared")
         set_phase(bead, PHASE_RUNNING, publication_state="running")
@@ -4514,7 +4528,8 @@ def _finalize_terminal_candidate(bead, token):
             passed, maintenance_check = maintenance.verify_dependency_change(
                 candidate.workspace, {"id": metadata["maintenance_target_id"],
                                       "component": metadata["maintenance_target_component"]},
-                metadata["starting_sha"])
+                metadata["starting_sha"],
+                ecosystem=metadata.get("maintenance_ecosystem") or "go")
             if not passed:
                 if normal and maintenance_check.startswith("already safe: "):
                     assessment = {"status": "not_applicable", "evidence": maintenance_check}
@@ -4630,7 +4645,8 @@ def _finalize_conflict_candidate(bead, token):
             if metadata.get("maintenance_target_kind") == "dependency":
                 passed, detail = maintenance.verify_dependency_candidate(
                     candidate.workspace, {"id": metadata["maintenance_target_id"],
-                                          "component": metadata["maintenance_target_component"]})
+                                          "component": metadata["maintenance_target_component"]},
+                    ecosystem=metadata.get("maintenance_ecosystem") or "go")
                 if not passed:
                     mark_repair_stuck(bead, token, detail)
                     return True
@@ -5033,6 +5049,16 @@ UPKEEP_STEPS = {
         "rc). Change only dependency manifests, lockfiles and tests, and do not add "
         "new direct dependencies. Explain in your final report why the chosen "
         "version is the oldest supported one.\n"),
+    "missing_lockfile": (
+        "This issue reports dependencies with no resolved versions. Add a lockfile "
+        "with the tool the project already uses (for Python: uv.lock with uv, "
+        "poetry.lock with Poetry, Pipfile.lock with Pipenv), or, for a plain "
+        "requirements.txt, pin every requirement with ==. Record the versions a fresh "
+        "install resolves today: do not upgrade, downgrade, add or remove any "
+        "dependency, and change only dependency manifests and lockfiles. Run the "
+        "project's tests against the pinned set. In your final report, name the tool "
+        "you used and list each requirement that was unpinned with the version you "
+        "pinned it to.\n"),
     "host_breakage": (
         "This issue reports that the program breaks on the newest stable version of a "
         "host component. Make it work there while still working on the oldest "

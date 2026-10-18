@@ -34,8 +34,8 @@ MAX_NEW_ISSUES = 5
 OUTCOME_FILE = ".fleet-maintenance-outcome.json"
 REGRESSION_FILE = ".fleet-maintenance-regression.json"
 # Advisory targets, then the upkeep kinds filed by maintenance_upkeep.
-TARGET_KINDS = frozenset({"dependency", "application",
-                          "end_of_support", "host_breakage", "owner_decision"})
+TARGET_KINDS = frozenset({"dependency", "application", "end_of_support",
+                          "host_breakage", "owner_decision", "missing_lockfile"})
 
 
 def public_json(url, payload=None):
@@ -179,6 +179,10 @@ def target_from_issue(body):
 
 def _resolved_check(read_file, target, fetch, adapter):
     inventory = adapter.inventory(read_file).raw
+    # Unpinning a dependency must not hide its advisory as "absent".
+    if any(isinstance(row, dict) and row.get("name") == target["component"]
+           for row in inventory.get("unpinned") or []):
+        return False, f"{target['component']} is not pinned to one version"
     matching = [row for row in inventory["modules"] if row["name"] == target["component"]
                 or row.get("original_name") == target["component"]]
     if any(row["name"] != target["component"] for row in matching):
@@ -198,9 +202,9 @@ def verify_dependency_candidate(workspace, target, fetch=public_json, *, ecosyst
     adapter = maintenance_ecosystems.get(ecosystem)
 
     def read_file(name):
-        # A candidate without its manifest is broken, so that read may raise.
+        # A candidate without any manifest is broken; the adapter's inventory raises.
         path = root / name
-        return path.read_text() if name == adapter.manifest or path.exists() else None
+        return path.read_text() if path.is_file() else None
 
     return _resolved_check(read_file, target, fetch, adapter)
 
@@ -233,12 +237,11 @@ def verify_dependency_change(workspace, target, starting_sha, fetch=public_json,
                                 capture_output=True, text=True)
         return None if result.returncode else result.stdout
 
-    base_manifest = show(adapter.manifest)
-    if base_manifest is None:
-        return False, f"cannot read starting {adapter.manifest} for dependency assessment"
-    base_safe, base_detail = _resolved_check(
-        lambda name: base_manifest if name == adapter.manifest else show(name),
-        target, fetch, adapter)
+    manifests = getattr(adapter, "manifests", (adapter.manifest,))
+    if all(show(name) is None for name in manifests):
+        names = manifests[0] if len(manifests) == 1 else "dependency manifest"
+        return False, f"cannot read starting {names} for dependency assessment"
+    base_safe, base_detail = _resolved_check(show, target, fetch, adapter)
     if base_safe:
         return False, (f"already safe: starting commit {starting_sha[:12]} resolved "
                        f"{target['component']} without {target['id']}. {base_detail}")
@@ -397,8 +400,12 @@ def _reachability_text(row, ecosystem="go"):
         return ""
     reach = row.get("reachability")
     if reach is None:
+        tool = getattr(maintenance_ecosystems.ECOSYSTEMS.get(ecosystem),
+                       "reachability_tool", None)
+        if not tool:
+            return "No reachability scan for this finding; reachability unknown.\n"
         prefix = "Go source" if ecosystem == "go" else "Source"
-        return (f"{prefix} reachability: govulncheck did not report this finding; "
+        return (f"{prefix} reachability: {tool} did not report this finding; "
                 "reachability unknown.\n")
     level = int(reach)
     what = {2: "symbol level: a vulnerable function is called",
@@ -610,7 +617,8 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
         inventory["source_commit"] = commit
         result["inventory"] = inventory
         matches = findings(inventory, policy["upstream"], fetch_public, ecosystem=ecosystem)
-        if matches:
+        # A language without a reachability scanner leaves every row unknown.
+        if matches and getattr(adapter, "reachability_tool", None):
             matches = _rank_findings(
                 matches, scan_reachability(repo_info.get("clone_url"), commit, token,
                                            ecosystem))

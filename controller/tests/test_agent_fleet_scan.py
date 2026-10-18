@@ -978,6 +978,7 @@ class IssueSnapshotTests(unittest.TestCase):
                 patch.object(scan, "gitea", side_effect=self.fake_gitea), \
                 patch.object(scan, "project_settings",
                              return_value={"integration_branch": "integration"}), \
+                patch.object(scan, "maintenance_ecosystem", return_value="go"), \
                 patch.object(scan, "spawn", return_value=(worker("conv-1"), "/w", "base")) as spawn, \
                 patch("builtins.print") as printed:
             count = scan.dispatch("token", self.BOT, max_spawn=1, dry_run=False)

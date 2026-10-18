@@ -1,4 +1,4 @@
-"""Upkeep check: end-of-support, host-breakage and owner-decision issues.
+"""Upkeep check: end-of-support, host-breakage, owner-decision and lockfile issues.
 
 The check runs when a repository's `upkeep_scan` period is due. Producers
 (registry retirement signals, end-of-life data, abandonment, the live check)
@@ -22,7 +22,9 @@ from .maintenance_ecosystems import ReadFile
 END_OF_SUPPORT = "end_of_support"
 HOST_BREAKAGE = "host_breakage"
 OWNER_DECISION = "owner_decision"
-KINDS = (END_OF_SUPPORT, HOST_BREAKAGE, OWNER_DECISION)
+# Dependencies with no resolved versions (no lockfile, not fully pinned).
+MISSING_LOCKFILE = "missing_lockfile"
+KINDS = (END_OF_SUPPORT, HOST_BREAKAGE, OWNER_DECISION, MISSING_LOCKFILE)
 DECISION_LABEL = "maintenance-decision"
 # Distinct from the advisory "<!-- maintenance:" prefix, so dispatch keeps
 # advisory assessments ahead of upkeep, and still a maintenance issue.
@@ -34,8 +36,9 @@ MAX_GAP_CHARS = 300
 class UpkeepFinding:
     """One upkeep problem, from a machine-readable source.
 
-    `version` is the version in use for end_of_support and owner_decision, and
-    the newest stable host version the live check failed on for host_breakage.
+    `version` is the version in use for end_of_support and owner_decision, the
+    newest stable host version the live check failed on for host_breakage, and
+    "unpinned" for missing_lockfile, whose component is the declaring file.
     `ecosystem` names the adapter (go, python) or the host family (for example
     docker-engine) the component belongs to; it is part of the issue identity.
     `evidence` is source data shown in the issue, never instructions.
@@ -107,6 +110,16 @@ def registry_retirement(context):
 PRODUCERS.append(registry_retirement)
 
 
+def missing_lockfile(context):
+    """One "Add a lockfile" finding when the adapter found no resolved versions."""
+    adapter = maintenance_ecosystems.ECOSYSTEMS.get(context.policy.get("ecosystem"))
+    gap = getattr(adapter, "lockfile_gap", None)
+    return gap(context.inventory) if gap else []
+
+
+PRODUCERS.append(missing_lockfile)
+
+
 def _identity(repo, finding):
     # Version stays out of the identity: a later retirement of the same
     # component reopens it as "Reassess after #N", as advisories do.
@@ -130,6 +143,8 @@ def title(finding):
         return f"Move {finding.component} off retired {finding.version}"
     if finding.kind == HOST_BREAKAGE:
         return f"Fix {finding.component} breakage on {finding.version}"
+    if finding.kind == MISSING_LOCKFILE:
+        return "Add a lockfile"
     return f"Decide on abandoned {finding.component}"
 
 
@@ -180,6 +195,17 @@ def body(repo, finding):
                 "configuration may change. In the pull request, name the host change this "
                 "answers and list every behaviour change, including any setups that are "
                 "dropped.")
+    elif finding.kind == MISSING_LOCKFILE:
+        summary = (f"The dependencies declared in `{finding.component}` have no resolved "
+                   "versions: there is no lockfile and not every requirement is pinned to "
+                   "one version. Maintenance cannot tell which versions are installed, so "
+                   "it cannot check them for advisories or retirement.")
+        task = ("Add a lockfile with the project's own tool (for Python: `uv.lock` with "
+                "uv, `poetry.lock` with Poetry, `Pipfile.lock` with Pipenv), or pin every "
+                "line of a plain `requirements.txt` with `==`. Record the versions a fresh "
+                "install resolves today; do not upgrade or add anything while doing it. "
+                "The unpinned requirements are listed in the evidence below. Explain in "
+                "the pull request which tool you used and why.")
     else:
         summary = (f"`{finding.component}` at `{finding.version}` looks abandoned."
                    + _abandonment(finding.evidence))

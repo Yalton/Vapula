@@ -54,7 +54,12 @@ class Ecosystem(Protocol):
     dependency_paths: tuple[str, ...]
     # The manifest whose absence makes a starting commit unassessable. It is
     # also part of each finding's issue identity, so it must stay stable.
+    # An adapter that accepts several manifests lists them in an optional
+    # `manifests` tuple; any one of them present makes a commit assessable.
     manifest: str
+    # The reachability scanner named in advisory issues (Go: govulncheck), or
+    # None when the language has none and reachability is always unknown.
+    reachability_tool: Optional[str]
 
     def inventory(self, read_file: ReadFile) -> Inventory: ...
 
@@ -98,3 +103,4 @@ def get(name):
 
 # Adapters register themselves on import.
 from . import maintenance_go  # noqa: E402,F401
+from . import maintenance_python  # noqa: E402,F401
