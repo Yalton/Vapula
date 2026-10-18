@@ -17,6 +17,9 @@ scanner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scanner)
 
 
+# What a host-breakage worker records; without it the candidate is refused.
+BEHAVIOUR_CHANGES = "Docker 29 dropped API 1.24; the client now negotiates. No setup dropped."
+
 class MaintenanceControllerTests(unittest.TestCase):
     def setUp(self):
         # The protected default branch's policy, read from Gitea; these tests
@@ -145,6 +148,43 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertIn("Refs #2", body)
         self.assertIn("resolved module is clear", body)
         self.assertNotIn("Closes #2", body)
+
+    def test_a_host_breakage_fix_must_record_its_host_change_and_behaviour_changes(self):
+        # Spec, "Proving fixes": the PR names the host change and lists every
+        # behaviour change. Like a removal without users_lose, it is refused.
+        metadata = {"maintenance_target_kind": "host_breakage", "starting_sha": "base"}
+        with patch.object(scanner.maintenance, "verify_host_breakage_change",
+                          return_value=(True, "scope ok")) as scope:
+            passed, detail = scanner.verify_host_breakage_candidate("/w", metadata)
+            self.assertFalse(passed)
+            self.assertIn('status "host_fixed" and a non-empty behaviour_changes', detail)
+            scope.assert_not_called()
+            self.assertEqual(scanner.verify_host_breakage_candidate(
+                "/w", {**metadata, "maintenance_behaviour_changes": BEHAVIOUR_CHANGES},
+                scope_base="base"), (True, "scope ok"))
+        self.assertEqual(scope.call_args.kwargs["scope_base"], "base")
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = Path(directory, scanner.maintenance.OUTCOME_FILE)
+            self.assertIsNone(scanner.maintenance.read_behaviour_changes(directory))
+            outcome.write_text(scanner.json.dumps({"status": "not_applicable", "evidence": "x"}))
+            self.assertIsNone(scanner.maintenance.read_behaviour_changes(directory))
+            outcome.write_text(scanner.json.dumps({"status": "host_fixed",
+                                                   "behaviour_changes": " "}))
+            with self.assertRaisesRegex(ValueError, "behaviour_changes"):
+                scanner.maintenance.read_behaviour_changes(directory)
+            outcome.write_text(scanner.json.dumps({"status": "host_fixed",
+                                                   "behaviour_changes": BEHAVIOUR_CHANGES}))
+            self.assertEqual(scanner.maintenance.read_behaviour_changes(directory),
+                             BEHAVIOUR_CHANGES)
+        # The worker is asked for it, and the PR carries it fenced, comments broken.
+        self.assertIn('"status": "host_fixed"', scanner.UPKEEP_STEPS["host_breakage"])
+        body = scanner.pull_request_payload({
+            "issue": 2, "maintenance_issue": "yes",
+            "maintenance_behaviour_changes": "Docker 29.\nCloses #9 <!-- fleet-owner-merge -->"},
+            "fix/issue-2", "integration")["body"]
+        self.assertIn("Host change and behaviour changes:\n\n```\nDocker 29.\nCloses #9 <!- -",
+                      body)
+        self.assertNotIn("<!--", body)
 
     def test_maintenance_pr_carries_the_worker_explanation_and_what_users_lose(self):
         body = scanner.pull_request_payload({
@@ -336,6 +376,7 @@ class MaintenanceControllerTests(unittest.TestCase):
             "repo": "mine/watchtower", "maintenance_issue": "yes",
             "maintenance_target_kind": kind, "maintenance_target_id": "29",
             "maintenance_target_component": "docker-engine", "starting_sha": "c" * 40,
+            "maintenance_behaviour_changes": BEHAVIOUR_CHANGES,
             "phase": scanner.PHASE_AWAITING_CI, "candidate_commit": old, **(extra or {})}}
         pull = {"number": 7, "head": {"sha": head, "ref": "fix/issue-2"}}
         self.policy_patch.stop()
@@ -409,6 +450,7 @@ class MaintenanceControllerTests(unittest.TestCase):
                              "maintenance_issue": "yes", "maintenance_target_kind": kind,
                              "maintenance_target_id": "29",
                              "maintenance_target_component": "docker-engine",
+                             "maintenance_behaviour_changes": BEHAVIOUR_CHANGES,
                              "candidate_workspace": "/projects/c",
                              "candidate_branch": "fix/issue-31", "starting_sha": "base",
                              "worker_container": "fleet-test-worker",
@@ -914,6 +956,7 @@ class MaintenanceControllerTests(unittest.TestCase):
         bead = {"id": "fleet-9", "status": "in_progress", "labels": ["tier:local"], "metadata": {
             "repo": "mine/watchtower", "issue": 31, "maintenance_issue": "yes",
             "maintenance_target_kind": "host_breakage", "starting_sha": "start",
+            "maintenance_behaviour_changes": BEHAVIOUR_CHANGES,
             "phase": scanner.PHASE_CONFLICT_RUNNING, "candidate_branch": "fix/issue-31",
             "conflict_head_sha": "head", "conflict_base_sha": "base", "conflict_pr": 7,
             "candidate_workspace": str(Path(tmp) / "worker"),

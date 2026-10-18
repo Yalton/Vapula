@@ -1367,6 +1367,22 @@ def verify_choice_candidate(workspace, metadata, scope_base=None):
         fork=metadata.get("maintenance_fork_module") or None, scope_base=scope_base)
 
 
+def verify_host_breakage_candidate(workspace, metadata, scope_base=None):
+    """The controller's check of a host-breakage fix; (passed, detail).
+
+    Refused until its worker recorded the host change it answers and every
+    behaviour change (the outcome file's behaviour_changes, kept in
+    maintenance_behaviour_changes), as a removal is without users_lose.
+    """
+    if not (metadata.get("maintenance_behaviour_changes") or "").strip():
+        return False, (f"a host-breakage fix must name the host change it answers and list "
+                       f"every behaviour change: write {maintenance.OUTCOME_FILE} with status "
+                       f"\"{maintenance.HOST_FIXED_STATUS}\" and a non-empty behaviour_changes")
+    return maintenance.verify_host_breakage_change(
+        workspace, metadata["starting_sha"], scope_base=scope_base,
+        ecosystem=metadata.get("maintenance_ecosystem") or "go")
+
+
 def accept_refreshed_head(repo, number, bead, head, detail, token, **fields):
     """Record a verified refreshed head as the candidate, if the PR still points at it.
 
@@ -1514,10 +1530,8 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
                     candidate, python_aware_verifier(metadata),
                     baseline_commit=metadata.get("maintenance_baseline_commit"))
             elif kind == "host_breakage":
-                passed, detail = maintenance.verify_host_breakage_change(
-                    workspace, metadata["starting_sha"],
-                    scope_base=f"origin/{settings['integration_branch']}",
-                    ecosystem=metadata.get("maintenance_ecosystem") or "go")
+                passed, detail = verify_host_breakage_candidate(
+                    workspace, metadata, scope_base=f"origin/{settings['integration_branch']}")
             elif kind in PROVEN_UPKEEP_KINDS:
                 proof = verify_upkeep_change(
                     bead, token, workspace, scope_base=f"origin/{settings['integration_branch']}")
@@ -4261,6 +4275,8 @@ def pull_request_payload(metadata, branch, base):
         # must not link or close anything. Comments are broken too, so it
         # cannot carry a controller marker such as the owner-merge one.
         for heading, key in (("What users lose", "maintenance_users_lose"),
+                             ("Host change and behaviour changes",
+                              "maintenance_behaviour_changes"),
                              ("The worker's explanation", "maintenance_explanation")):
             text = (metadata.get(key) or "").strip().replace("<!--", "<!- -")
             if text:
@@ -4914,6 +4930,20 @@ def _finalize_terminal_candidate(bead, token):
                 beads.set_metadata(bead["id"], maintenance_users_lose=users_lose)
                 metadata = {**metadata, "maintenance_users_lose": users_lose}
                 Path(workspace, maintenance.OUTCOME_FILE).unlink(missing_ok=True)
+        if (metadata.get("maintenance_target_kind") == "host_breakage"
+                and not metadata.get("maintenance_behaviour_changes")):
+            try:
+                changes = maintenance.read_behaviour_changes(workspace)
+            except ValueError as exc:
+                # Dropped: the candidate is refused below until it is recorded.
+                print(f"  {work_name(metadata)}: ignored host-breakage outcome ({exc})",
+                      file=sys.stderr)
+                Path(workspace, maintenance.OUTCOME_FILE).unlink(missing_ok=True)
+                changes = None
+            if changes:
+                beads.set_metadata(bead["id"], maintenance_behaviour_changes=changes)
+                metadata = {**metadata, "maintenance_behaviour_changes": changes}
+                Path(workspace, maintenance.OUTCOME_FILE).unlink(missing_ok=True)
         if metadata.get("maintenance_issue") == "yes":
             # Read and removed before import, so it is never committed. A
             # repair worker that writes none keeps the earlier explanation.
@@ -5033,9 +5063,8 @@ def _finalize_terminal_candidate(bead, token):
                 return True
             beads.set_metadata(bead["id"], maintenance_baseline_commit=candidate.head)
         elif metadata.get("maintenance_target_kind") == "host_breakage":
-            passed, maintenance_check = maintenance.verify_host_breakage_change(
-                candidate.workspace, metadata["starting_sha"],
-                ecosystem=metadata.get("maintenance_ecosystem") or "go")
+            passed, maintenance_check = verify_host_breakage_candidate(candidate.workspace,
+                                                                       metadata)
             if not passed:
                 repair(maintenance_check)
                 return True
@@ -5254,9 +5283,8 @@ def _finalize_conflict_candidate(bead, token):
                 # base it merged, so integration's own changes are not the
                 # candidate's.
                 if metadata.get("maintenance_target_kind") == "host_breakage":
-                    passed, detail = maintenance.verify_host_breakage_change(
-                        candidate.workspace, metadata["starting_sha"], scope_base=base,
-                        ecosystem=metadata.get("maintenance_ecosystem") or "go")
+                    passed, detail = verify_host_breakage_candidate(candidate.workspace,
+                                                                    metadata, scope_base=base)
                     if not passed:
                         mark_repair_stuck(bead, token, detail)
                         return True
@@ -5687,7 +5715,11 @@ UPKEEP_STEPS = {
         "runs on your change against both the oldest supported and the newest stable "
         "host version. Dropping setups outside the supported range is allowed. In your "
         "final report, name the host change this answers (the host version and what "
-        "changed in it) and list every behaviour change, including any dropped setups.\n"),
+        "changed in it) and list every behaviour change, including any dropped setups. "
+        f"Record the same in {maintenance.OUTCOME_FILE} in the workdir as JSON with exactly "
+        f"{{\"status\": \"{maintenance.HOST_FIXED_STATUS}\", \"behaviour_changes\": \"the "
+        "host change, then every behaviour change and dropped setup\"}; behaviour_changes "
+        "is required and must not be empty, or the change is refused.\n"),
     # An owner-decision issue the owner answered: one set of steps per choice.
     "owner_decision:swap": (
         "The owner chose to swap this abandoned dependency for a maintained one: a "

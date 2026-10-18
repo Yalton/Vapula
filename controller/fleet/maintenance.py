@@ -633,6 +633,41 @@ def read_outcome(workspace, kind=None):
     return {"status": outcome["status"], "evidence": outcome["evidence"].strip()}
 
 
+# A host-breakage fix records what it changed for users in the outcome file:
+# {"status": "host_fixed", "behaviour_changes": "..."}, the host change it
+# answers and every behaviour change (upkeep spec, "Proving fixes"). Without
+# it the candidate is refused, as a removal is without users_lose.
+HOST_FIXED_STATUS = "host_fixed"
+MAX_BEHAVIOUR_CHANGES_CHARS = 4000
+
+
+def read_behaviour_changes(workspace):
+    """A host-breakage fix's behaviour changes, from its outcome file; None when it records none.
+
+    A file whose status is not "host_fixed" is left for the ordinary outcome
+    path. One whose `behaviour_changes` is missing, empty or too long raises
+    ValueError: the candidate is refused until the worker records it.
+    """
+    path = Path(workspace) / OUTCOME_FILE
+    if path.is_symlink():
+        raise ValueError("maintenance outcome cannot be a symlink")
+    if not path.exists():
+        return None
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), encoding="utf-8") as handle:
+        if os.fstat(handle.fileno()).st_size > 8192:
+            raise ValueError("maintenance outcome is too large")
+        outcome = json.load(handle)
+    if not isinstance(outcome, dict) or outcome.get("status") != HOST_FIXED_STATUS:
+        return None
+    changes = outcome.get("behaviour_changes")
+    if (not isinstance(changes, str) or not changes.strip()
+            or len(changes.strip()) > MAX_BEHAVIOUR_CHANGES_CHARS):
+        raise ValueError("a host-breakage fix's outcome needs behaviour_changes: the host change "
+                         f"and every behaviour change, at most {MAX_BEHAVIOUR_CHANGES_CHARS} "
+                         "characters")
+    return changes.strip()
+
+
 def read_explanation(workspace):
     """The worker's explanation for the pull request, or "".
 
