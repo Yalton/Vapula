@@ -1629,9 +1629,9 @@ class ScenarioEnrollmentTests(unittest.TestCase):
 
     # The trigger.
 
-    def context(self, policy):
-        return self.upkeep.UpkeepContext("mine/watchtower", "a" * 40, policy, {},
-                                         lambda name: None)
+    def context(self, policy, files=None):
+        files = {"Dockerfile": "FROM scratch\n"} if files is None else files
+        return self.upkeep.UpkeepContext("mine/watchtower", "a" * 40, policy, {}, files.get)
 
     def test_a_policy_without_a_host_list_gets_one_scenario_issue(self):
         rows = self.upkeep.scenario_enrollment(self.context({"ecosystem": "go", "host": []}))
@@ -1655,6 +1655,22 @@ class ScenarioEnrollmentTests(unittest.TestCase):
         target = scanner.maintenance.target_from_issue(issues[0]["body"])
         self.assertEqual(target["kind"], "scenario")
         self.assertIn("scripts/live-check.sh", issues[0]["body"])
+
+    def test_a_repository_that_does_not_run_under_docker_gets_no_scenario_issue(self):
+        # Its scenario would have to name docker-engine; a host list alone is valid.
+        self.assertEqual(self.upkeep.scenario_enrollment(self.context(
+            {"ecosystem": "go"}, files={"go.mod": "module example.test/cli\ngo 1.22\n"})), [])
+        listed = self.upkeep.UpkeepContext(
+            "mine/cli", "a" * 40, {"ecosystem": "go"}, {},
+            {"docker/Dockerfile.ci": "FROM golang:1.22\n"}.get,
+            list_files=lambda directory: {"": ["go.mod"], "docker": ["docker/Dockerfile.ci"]}
+            .get(directory))
+        self.assertEqual([row.kind for row in self.upkeep.scenario_enrollment(listed)],
+                         ["scenario"])
+        empty = self.upkeep.UpkeepContext("mine/cli", "a" * 40, {"ecosystem": "go"}, {},
+                                          {}.get, list_files=lambda directory: {"": []}
+                                          .get(directory))
+        self.assertEqual(self.upkeep.scenario_enrollment(empty), [])
 
     def test_the_trigger_does_not_fire_when_a_host_list_exists(self):
         self.assertEqual(self.upkeep.scenario_enrollment(self.context(

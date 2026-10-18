@@ -143,10 +143,15 @@ PRODUCERS.append(missing_lockfile)
 def scenario_enrollment(context):
     """One "Write the live-check scenario" finding while the policy has no host list.
 
+    Only for a repository that runs under Docker: the scenario must name
+    docker-engine (maintenance_scenario), and a host list without a scenario
+    is valid, so a repository with no Dockerfile is never asked for one.
     The identity and context never change, so a repository gets this issue
     once. Once the owner merges the host list the trigger stops on its own.
     """
     if context.policy.get("host"):
+        return []
+    if not maintenance_host.runs_under_docker(context.read_file, context.list_files):
         return []
     return [UpkeepFinding(SCENARIO, "live-check", ".fleet.json", "missing",
                           {"maintenance.host": None, "maintenance.scenario": None},

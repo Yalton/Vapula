@@ -415,6 +415,10 @@ class IntakeTests(unittest.TestCase):
                                 maintenance_upkeep.abandoned_dependencies)])
         producers.start()
         self.addCleanup(producers.stop)
+        # A Docker program, so the upkeep check asks for its live-check scenario.
+        docker = patch.object(maintenance_host, "runs_under_docker", return_value=True)
+        docker.start()
+        self.addCleanup(docker.stop)
 
     def files(self, repo, path, token, ref=None):
         return {".fleet.json": self.POLICY, "go.mod": "module example.test/pilot\ngo 1.20\n",

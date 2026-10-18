@@ -210,6 +210,15 @@ def _dockerfile_paths(list_files):
     return paths
 
 
+def runs_under_docker(read_file: ReadFile, list_files: Optional[ListFiles] = None) -> bool:
+    """Whether the repository builds under Docker: a Dockerfile where host_components reads them.
+
+    The live check builds the program from its Dockerfile and runs it on a
+    docker-engine, so only such a repository can be given a scenario.
+    """
+    return any(read_file(path) is not None for path in _dockerfile_paths(list_files))
+
+
 def host_components(read_file: ReadFile, list_files: Optional[ListFiles] = None):
     """Every host component the repository declares at its pinned commit.
 
