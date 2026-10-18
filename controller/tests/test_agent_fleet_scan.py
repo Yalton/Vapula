@@ -6456,7 +6456,7 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
         return {**self.bead_pull(**fields), "head": {"ref": "fix/issue-1", "sha": "c1"},
                 "body": "Closes #1"}
 
-    def scan_once(self, queue, gitea_fake):
+    def scan_once(self, queue, gitea_fake, extra_patches=()):
         """Run one whole non-dry-run scan; return the open beads dispatch was offered."""
         offered = []
 
@@ -6500,7 +6500,7 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
             patch.object(scan, "intake_and_dispatch_beads", return_value=(0, False)),
             patch.object(scan, "open_review_pull"),
             patch("builtins.print"), patch("sys.stderr", new_callable=io.StringIO),
-        ]
+        ] + list(extra_patches)
         for active in patches:
             active.start()
         try:
@@ -6539,6 +6539,25 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
         self.assertFalse((state / scan.LIVE_JOB_FILE).exists())
         self.assertGreater((state / scan.SCAN_HEARTBEAT).stat().st_mtime, 1)
         self.assertEqual(deferred.call_args.args[0], held)
+
+    def test_a_scan_removes_a_live_job_marker_left_by_a_killed_scan(self):
+        queue = FakeQueue(self.bead_mirror())
+        gitea_fake = FakeGitea(self.bead_pull())
+        seen = {}
+
+        def leftover(*args, **kwargs):
+            # A SIGKILLed scan's marker, far from expiring.
+            (scan.STATE_DIR / scan.LIVE_JOB_FILE).write_text(
+                json.dumps({"deadline_at": 9_999_999_999}))
+
+        def settings():
+            seen["marker"] = (scan.STATE_DIR / scan.LIVE_JOB_FILE).exists()
+
+        self.scan_once(queue, gitea_fake, extra_patches=[
+            patch.object(scan, "arm_watchdog", side_effect=leftover),
+            patch.object(scan, "load_fleet_settings", side_effect=settings)])
+        self.assertEqual(seen, {"marker": False})
+        self.assertFalse((self.last_state / scan.LIVE_JOB_FILE).exists())
 
     def assert_never_requeued(self, queue, mirror_id, offered):
         self.assertEqual(queue.reopened, [], "merged work must never be reopened")

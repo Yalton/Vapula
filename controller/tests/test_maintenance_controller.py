@@ -547,21 +547,53 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertIn("live-proof record is missing", stuck.call_args.args[2])
         self.assertEqual(stuck.call_args.kwargs["live_proof"], "")
 
-    def test_a_conflict_proof_whose_pull_moved_is_dropped_for_a_fresh_repair(self):
+    def test_a_conflicting_moved_pull_drops_the_proof_for_a_fresh_conflict_repair(self):
         live = scanner.maintenance_live
-        for pull in ({"head": {"sha": "new-head"}, "base": {"sha": "pr-base"}},
-                     {"head": {"sha": "pr-head"}, "base": {"sha": "new-base"}}):
-            run = self.prove_held(self.held("conflict"), live.Proof(live.PASSED, "x"), pull=pull)
+        for pull in ({"head": {"sha": "new-head"}, "base": {"sha": "pr-base", "ref": "integration"},
+                      "mergeable": False},
+                     {"head": {"sha": "pr-head"}, "base": {"sha": "new-base", "ref": "integration"},
+                      "mergeable": False}):
+            with patch.object(scanner.beads, "set_labels") as labels, \
+                    patch.object(scanner, "report_work") as report:
+                run = self.prove_held(self.held("conflict"), live.Proof(live.PASSED, "x"),
+                                      pull=pull)
             run.prove.assert_not_called()
             run.conflict.assert_not_called()
-            run.stuck.assert_not_called()  # not left for a human
-            self.assertEqual(run.gitea.call_args.args[0], "/repos/mine/watchtower/pulls/7")
+            run.stuck.assert_not_called()  # not a repair give-up
+            self.assertEqual(run.gitea.call_args_list[0].args[0],
+                             "/repos/mine/watchtower/pulls/7")
             args, kwargs = run.phase.call_args
-            # The state recover_merge_conflicts launches a new bounded repair from.
+            # Exactly what handle_unmergeable_pull leaves, from which
+            # recover_merge_conflicts launches a new bounded repair.
             self.assertEqual(args[1], scanner.PHASE_STUCK)
             self.assertEqual(kwargs["publication_state"], "merge-conflict")
             self.assertEqual(kwargs["merge_conflict_sha"], pull["head"]["sha"])
+            self.assertEqual(kwargs["stuck_reason"],
+                             "pull request #7 conflicts with integration")
             self.assertEqual(kwargs["live_proof"], "")
+            self.assertIn(scanner.STUCK_LABEL, labels.call_args.args[1])
+            self.assertIn("Merging stopped", report.call_args.args[1])
+            self.assertNotIn("give_up", report.call_args.kwargs)
+
+    def test_a_moved_pull_that_merges_cleanly_returns_to_ci(self):
+        live = scanner.maintenance_live
+        for mergeable in (True, None):  # None: Gitea is still checking
+            pull = {"head": {"sha": "new-head"}, "base": {"sha": "pr-base"},
+                    "mergeable": mergeable}
+            with patch.object(scanner.beads, "set_labels") as labels, \
+                    patch.object(scanner, "report_work") as report:
+                run = self.prove_held(self.held("conflict"), live.Proof(live.PASSED, "x"),
+                                      pull=pull)
+            run.prove.assert_not_called()
+            run.conflict.assert_not_called()
+            labels.assert_not_called()
+            report.assert_not_called()
+            args, kwargs = run.phase.call_args
+            self.assertEqual(args[1], scanner.PHASE_AWAITING_CI)
+            # Back on its published head; the merge gate re-verifies the moved one.
+            self.assertEqual(kwargs["candidate_commit"], "pr-head")
+            self.assertEqual(kwargs["live_proof"], "")
+            self.assertEqual(run.phase.call_count, 1)
 
     def test_a_refresh_proof_whose_head_moved_is_dropped_before_cloning(self):
         live = scanner.maintenance_live

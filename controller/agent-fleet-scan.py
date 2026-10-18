@@ -5745,10 +5745,12 @@ def _head(workspace):
 
 
 def _stale_conflict_proof(bead, token):
-    """Drop a conflict proof whose PR moved; queue a fresh conflict repair.
+    """Drop a conflict proof whose PR moved.
 
     The merge commit answers the PR head and base it was prepared from. If
-    either moved, proving it is pointless: the bead returns to the state
+    either moved, proving it is pointless. A PR that no longer conflicts goes
+    back to awaiting CI on its published head (the merge gate re-verifies a
+    moved head). One that still conflicts gets exactly the stuck state
     handle_unmergeable_pull leaves, from which recover_merge_conflicts
     launches a new bounded repair on the current head and base.
     """
@@ -5758,12 +5760,23 @@ def _stale_conflict_proof(bead, token):
     base = (pull.get("base") or {}).get("sha")
     if head == metadata.get("conflict_head_sha") and base == metadata.get("conflict_base_sha"):
         return False
-    reason = (f"pull request #{metadata.get('conflict_pr')} moved while its conflict "
-              "resolution waited for the live check")
+    number = metadata.get("conflict_pr")
+    moved = f"pull request #{number} moved while its conflict resolution waited for the live check"
+    if pull.get("mergeable") is not False:
+        set_phase(bead, PHASE_AWAITING_CI, candidate_commit=metadata.get("conflict_head_sha"),
+                  publication_state="pr-created", conflict_trusted_workspace="",
+                  **LIVE_PROOF_CLEARED)
+        print(f"  {work_name(metadata)}: {moved} and no longer conflicts; dropped the proof "
+              "and returned it to CI")
+        return True
+    reason = f"pull request #{number} conflicts with {(pull.get('base') or {}).get('ref')}"
+    beads.set_labels(bead["id"], stuck_labels(bead))
     set_phase(bead, PHASE_STUCK, stuck_reason=reason, publication_state="merge-conflict",
               merge_conflict_sha=head or "", **LIVE_PROOF_CLEARED)
-    print(f"  {work_name(metadata)}: {reason}; dropped the proof and queued a fresh "
-          "conflict repair")
+    report_work(bead, f"Merging stopped: {reason}. Resolve the conflict on the branch, "
+                      f"then remove the `{STUCK_LABEL}` label from the bead to resume.", token)
+    print(f"  {work_name(metadata)}: {moved}; dropped the proof, merge conflict stuck "
+          f"({reason})")
     return True
 
 
@@ -5917,6 +5930,9 @@ def _main():
     args = parser.parse_args()
 
     arm_watchdog()
+    # main() holds the controller lock, so no live job of ours is running: a
+    # marker left by a killed scan must not excuse a hang in this one.
+    (STATE_DIR / LIVE_JOB_FILE).unlink(missing_ok=True)
 
     phase("settings")
     try:
