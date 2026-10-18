@@ -341,6 +341,126 @@ def python_inventory(read_file, list_files=None):
             "unpinned": unpinned, "declared_in": declared_in, "gaps": gaps}
 
 
+_PYTHON_BOUND = re.compile(r"^(>=|>|~=|\^|~|===?|)\s*(\d+)\.(\d+)(\.\d+|\.\*)?")
+
+
+def lowest_python(read_file):
+    """The lowest Python minor ("3.10") the repository supports, or None when it does not say.
+
+    Read from pyproject's requires-python, then Poetry's python dependency,
+    then the Pipfile's [requires]. Only lower bounds count; `>3.9` means 3.10.
+    """
+    pyproject = _toml(read_file, "pyproject.toml") or {}
+    project = pyproject.get("project") if isinstance(pyproject.get("project"), dict) else {}
+    poetry = ((pyproject.get("tool") or {}).get("poetry") or {}).get("dependencies") or {}
+    requires = (_toml(read_file, "Pipfile") or {}).get("requires") or {}
+    for spec in (project.get("requires-python"), poetry.get("python") if isinstance(poetry, dict) else None,
+                 requires.get("python_version") if isinstance(requires, dict) else None,
+                 requires.get("python_full_version") if isinstance(requires, dict) else None):
+        if not isinstance(spec, str):
+            continue
+        bounds = []
+        for clause in re.split(r"[,|]", spec):
+            match = _PYTHON_BOUND.match(clause.strip())
+            if not match:
+                continue
+            operator, major, minor, rest = match.groups()
+            major, minor = int(major), int(minor)
+            if operator == ">" and rest in (None, ".*"):
+                minor += 1
+            bounds.append((major, minor))
+        if bounds:
+            return "%d.%d" % max(bounds)
+    return None
+
+
+def _uv_requirements(data):
+    """Pinned requirement lines from uv.lock, each with the markers its dependents give it."""
+    packages = [row for row in data.get("package") or [] if isinstance(row, dict)]
+    edges = {}
+    for row in packages:
+        lists = [row.get("dependencies") or []]
+        for key in ("optional-dependencies", "dev-dependencies"):
+            lists.extend(value for value in (row.get(key) or {}).values() if isinstance(value, list))
+        for items in lists:
+            for edge in items:
+                if isinstance(edge, dict) and isinstance(edge.get("name"), str):
+                    key = (canonical(edge["name"]), edge.get("version"))
+                    edges.setdefault(key, []).append(edge.get("marker"))
+    versions = {}
+    for row in packages:
+        if isinstance(row.get("name"), str):
+            versions.setdefault(canonical(row["name"]), []).append(row)
+    lines = []
+    for row in packages:
+        source = row.get("source") or {}
+        if (source.get("editable") or source.get("virtual") or source.get("directory")
+                or source.get("path") or not isinstance(row.get("version"), str)):
+            continue
+        name = canonical(row["name"])
+        markers = edges.get((name, row["version"]), []) + edges.get((name, None), [])
+        conditions = []
+        if markers and all(markers):
+            conditions.append(" or ".join(f"({marker})" for marker in sorted(set(markers))))
+        forks = row.get("resolution-markers") or []
+        if len(versions[name]) > 1 and forks:
+            conditions.append(" or ".join(f"({marker})" for marker in forks))
+        conditions = list(dict.fromkeys(conditions))
+        marker = conditions[0] if len(conditions) == 1 else " and ".join(
+            f"({condition})" for condition in conditions)
+        lines.append(f"{name}=={row['version']}" + (f" ; {marker}" if marker else ""))
+    return lines
+
+
+def wheelhouse_requirements(read_file, list_files=None):
+    """(requirement lines to prefetch, whether they are a complete resolved set).
+
+    A lockfile gives every package pinned, with its environment markers, so
+    the prefetch needs no resolver (`--no-deps`). Without one the declared
+    requirements are fetched with their dependencies. Local, editable and
+    URL requirements are left out: they are in the checkout or not fetchable.
+    """
+    source = next((path for path in LOCKFILES if read_file(path) is not None), None)
+    if source:
+        text = read_file(source)
+        try:
+            data = json.loads(text) if source == "Pipfile.lock" else tomllib.loads(text)
+        except (ValueError, tomllib.TOMLDecodeError) as exc:
+            raise ValueError(f"invalid {source}: {exc}") from exc
+        if source == "uv.lock":
+            return _uv_requirements(data), True
+        lines = []
+        if source == "poetry.lock":
+            for row in data.get("package") or []:
+                if (row.get("source") or {}).get("type") in ("directory", "file", "git", "url"):
+                    continue
+                marker = row.get("markers") if isinstance(row.get("markers"), str) else ""
+                lines.append(f"{canonical(row['name'])}=={row['version']}"
+                             + (f" ; {marker}" if marker else ""))
+        else:
+            for key in ("default", "develop"):
+                for name, value in (data.get(key) or {}).items():
+                    exact = _EXACT.match(str((value or {}).get("version", "")).strip())
+                    if exact:
+                        marker = (value or {}).get("markers")
+                        lines.append(f"{canonical(name)}=={exact.group(1)}"
+                                     + (f" ; {marker}" if isinstance(marker, str) and marker else ""))
+        return sorted(set(lines)), True
+    declared = _declarations(read_file, requirement_paths=requirements_files(list_files))
+    requirements = [row for row in declared if row["file"] not in DECLARATION_FILES]
+    lines = []
+    for row in requirements or declared:
+        if not row["name"] or row["requirement"].startswith("-") or re.search(r"[a-z+]+://|@|^\.{0,2}/",
+                                                                              row["requirement"]):
+            continue
+        if row["file"] in DECLARATION_FILES and " = " in row["requirement"]:
+            # Poetry or Pipfile tables: only an exact pin carries over.
+            lines.append(row["name"] + (f"=={row['version']}" if row["version"] else ""))
+        else:
+            lines.append(row["requirement"])
+    return sorted(set(lines)), False
+
+
 _IMPORT = re.compile(r"^\s*(?:from\s+([A-Za-z_][\w.]*)\s+import|import\s+([\w., ]+))", re.M)
 
 

@@ -142,14 +142,17 @@ def publication_rejected(candidate: Candidate) -> bool:
     return candidate.detail.startswith(("git diff --check failed", "generated artifacts rejected:"))
 
 
-def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None = None) -> Verification:
+def verify(candidate: Candidate, command: str, *, timeout_seconds: float | None = None,
+           ecosystem: str | None = None) -> Verification:
     """Verify a frozen candidate copy in a fresh no-network container.
 
     *timeout_seconds* is the project's .fleet.json verify_timeout_seconds;
-    None means the fleet-wide limit.
+    None means the fleet-wide limit. *ecosystem* is a maintenance candidate's
+    enrolled ecosystem (isolation.verify); None for every other candidate.
     """
     timeout = VERIFY_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
-    passed, detail = isolation.verify(candidate.workspace, command, timeout_seconds=timeout)
+    passed, detail = isolation.verify(candidate.workspace, command, timeout_seconds=timeout,
+                                      **({"ecosystem": ecosystem} if ecosystem else {}))
     # ``unittest discover`` exits successfully when it finds no tests. That
     # cannot be accepted as evidence that a candidate is fit to publish.
     if passed and "unittest" in command and _ZERO_UNITTESTS.search(detail):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import subprocess
 import tempfile
@@ -300,6 +301,8 @@ class IsolationTests(unittest.TestCase):
             "fleet-verifier-00000000000000aa\t2026-10-04 08:00:00 +0000 UTC\n"
             "fleet-verifier-00000000000000bb\t2026-10-04 09:59:00 +0000 UTC\n"
             "fleet-go-vendor-00000000000000ee\t2026-10-04 07:00:00 +0000 UTC\n"
+            "fleet-py-prefetch-00000000000011\t2026-10-04 07:00:00 +0000 UTC\n"
+            "fleet-py-prefetch-00000000000022\t2026-10-04 09:59:00 +0000 UTC\n"
             "fleet-live-check-0000000000000ff\t2026-10-04 07:00:00 +0000 UTC\n"
             "fleet-worker-00000000000000cc\t2026-10-01 00:00:00 +0000 UTC\n"
             "fleet-verifier-00000000000000dd\tgarbage\n")
@@ -307,7 +310,7 @@ class IsolationTests(unittest.TestCase):
         with patch("fleet.isolation.time.time", return_value=now):
             removed = isolation.reap_stale_verifiers()
         self.assertEqual(removed, ["fleet-verifier-00000000000000aa", "fleet-go-vendor-00000000000000ee",
-                                   "fleet-live-check-0000000000000ff"])
+                                   "fleet-py-prefetch-00000000000011", "fleet-live-check-0000000000000ff"])
         self.assertEqual([c.args[0] for c in stop.call_args_list], removed)
         argv = run.call_args.args[0]
         self.assertIn("--all", argv)
@@ -374,3 +377,186 @@ class IsolationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+PYTHON_FIXTURES = Path(__file__).parent / "fixtures" / "python"
+
+
+class FakeDocker:
+    """subprocess.run for a Docker host: records argv, and a prefetch writes a wheel.
+
+    *present* lists the images already on the host. *on_prefetch(snapshot)*
+    runs when the prefetch container starts, standing in for what it does.
+    """
+
+    def __init__(self, present=(), on_prefetch=None, prefetch_rc=0):
+        self.calls, self.present, self.created = [], set(present), {}
+        self.on_prefetch, self.prefetch_rc = on_prefetch, prefetch_rc
+        self.requirements = None
+
+    def __call__(self, args, **_kwargs):
+        self.calls.append(list(args))
+        if args[0] == "sudo":
+            return subprocess.CompletedProcess(args, 0, "", "")
+        verb = args[1]
+        if verb == "image" and args[2] == "inspect":
+            return subprocess.CompletedProcess(args, 0 if args[3] in self.present else 1, "", "")
+        if verb == "create":
+            self.created[args[args.index("--name") + 1]] = args
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if verb == "start":
+            name = args[-1]
+            launch = self.created[name]
+            if name.startswith("fleet-py-prefetch-"):
+                mounts = [launch[i + 1] for i, arg in enumerate(launch) if arg == "--mount"]
+                src = lambda dst: Path(next(m for m in mounts if f"dst={dst}" in m)
+                                       .split("src=")[1].split(",")[0])
+                wheelhouse = src("/wheelhouse")
+                self.requirements = (wheelhouse / "requirements.txt").read_text()
+                (wheelhouse / "requests-2.31.0-py3-none-any.whl").write_text("wheel")
+                if self.on_prefetch:
+                    self.on_prefetch(src("/workspace"))
+                return subprocess.CompletedProcess(args, self.prefetch_rc, "fetched\n", "")
+            return subprocess.CompletedProcess(args, 0, "1 passed\n", "")
+        if verb == "inspect":
+            return subprocess.CompletedProcess(args, 1, "", "Error: No such object")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def launches(self):
+        return [call for call in self.calls if call[1] == "create"]
+
+
+def python_candidate(directory, fixture="uv"):
+    source = Path(directory) / "source"
+    shutil.copytree(PYTHON_FIXTURES / fixture, source)
+    (source / "test_pilot.py").write_text("def test_pilot():\n    pass\n")
+    return source
+
+
+class PythonVerificationTests(unittest.TestCase):
+    def verify(self, docker, fixture="uv", **kwargs):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("fleet.isolation.subprocess.run", side_effect=docker), \
+                patch("fleet.isolation.time.sleep"):
+            source = python_candidate(directory, fixture)
+            return isolation.verify(source, "python -m pytest -q", **kwargs)
+
+    def test_an_ordinary_python_candidate_still_verifies_in_the_worker_image(self):
+        # The regression guard: only a maintenance candidate's ecosystem switches the path.
+        docker = FakeDocker()
+        passed, _ = self.verify(docker)
+        self.assertTrue(passed)
+        [launch] = docker.launches()
+        self.assertIn(isolation.IMAGE, launch)
+        self.assertEqual(launch[-1], "umask 0007; python -m pytest -q")
+        self.assertFalse(any("python:" in " ".join(call) or "wheelhouse" in " ".join(call)
+                             for call in docker.calls))
+
+    def test_a_python_maintenance_candidate_prefetches_then_verifies_offline(self):
+        docker = FakeDocker()
+        passed, output = self.verify(docker, ecosystem="python")
+        self.assertTrue(passed, output)
+        prefetch, verifier = docker.launches()
+        self.assertTrue(prefetch[prefetch.index("--name") + 1].startswith("fleet-py-prefetch-"))
+        self.assertEqual(prefetch[prefetch.index("--network") + 1], "bridge")
+        # uv.lock says requires-python >=3.10: the lowest supported minor, pinned.
+        self.assertIn("python:3.10-slim", prefetch)
+        self.assertIn("pip wheel --no-deps -r /wheelhouse/requirements.txt -w /wheelhouse", prefetch[-1])
+        self.assertEqual(docker.requirements, "certifi==2024.2.2\npytest==8.1.1\nrequests==2.31.0\n")
+        self.assertEqual(verifier[verifier.index("--network") + 1], "none")
+        self.assertIn("python:3.10-slim", verifier)
+        self.assertTrue(any(arg.endswith("dst=/wheelhouse,readonly") for arg in verifier))
+        self.assertIn("--no-index --find-links /wheelhouse --no-deps", verifier[-1])
+        self.assertTrue(verifier[-1].endswith("; python -m pytest -q"))
+        # Both containers are proven gone and the image this run pulled is removed.
+        removed = [call[-1] for call in docker.calls if call[1] == "rm"]
+        for launch in (prefetch, verifier):
+            self.assertIn(launch[launch.index("--name") + 1], removed)
+        self.assertEqual(docker.calls[-1], [isolation.DOCKER, "image", "rm", "python:3.10-slim"])
+
+    def test_an_image_already_on_the_host_is_kept(self):
+        docker = FakeDocker(present={"python:3.10-slim"})
+        self.assertTrue(self.verify(docker, ecosystem="python")[0])
+        self.assertFalse(any(call[1:3] == ["image", "rm"] for call in docker.calls))
+
+    def test_a_lockfile_changed_during_prefetch_rejects_the_candidate(self):
+        docker = FakeDocker(on_prefetch=lambda snapshot: (snapshot / "uv.lock").write_text("changed"))
+        passed, detail = self.verify(docker, ecosystem="python")
+        self.assertFalse(passed)
+        self.assertEqual(detail, "Python prefetch changed the submitted lockfile or requirements")
+        self.assertEqual(len(docker.launches()), 1)  # no verifier ran
+        self.assertEqual(docker.calls[-1][1:3], ["image", "rm"])
+
+    def test_a_failed_prefetch_rejects_the_candidate_and_cleans_up(self):
+        docker = FakeDocker(prefetch_rc=1)
+        passed, detail = self.verify(docker, ecosystem="python")
+        self.assertFalse(passed)
+        self.assertTrue(detail.startswith("Python dependency prefetch failed:"), detail)
+        [prefetch] = docker.launches()
+        self.assertIn(["docker", "rm", "--force", "--volumes", prefetch[prefetch.index("--name") + 1]],
+                      [[Path(call[0]).name, *call[1:]] for call in docker.calls])
+        self.assertEqual(docker.calls[-1][1:3], ["image", "rm"])
+
+    def test_requirements_without_a_lockfile_prefetch_with_their_dependencies(self):
+        docker = FakeDocker()
+        self.assertTrue(self.verify(docker, fixture="pinned", ecosystem="python")[0])
+        prefetch, verifier = docker.launches()
+        self.assertNotIn("--no-deps", prefetch[-1])
+        self.assertNotIn("--no-deps", verifier[-1])
+        self.assertIn("gradio==3.50.0", docker.requirements)
+
+    def test_without_requires_python_the_newest_supported_cpython_is_used(self):
+        newest = {"cycle": "3.14"}
+        with patch("fleet.eol.EolClient.newest_stable", return_value=newest) as eol:
+            docker = FakeDocker()
+            self.assertTrue(self.verify(docker, fixture="pinned", ecosystem="python")[0])
+        eol.assert_called_once()
+        self.assertEqual(eol.call_args.args[0], "python")
+        self.assertTrue(all("python:3.14-slim" in launch for launch in docker.launches()))
+
+    def test_no_known_cpython_release_fails_before_any_container(self):
+        with patch("fleet.eol.EolClient.newest_stable", return_value=None):
+            docker = FakeDocker()
+            passed, detail = self.verify(docker, fixture="pinned", ecosystem="python")
+        self.assertFalse(passed)
+        self.assertIn("no supported CPython release", detail)
+        self.assertEqual(docker.launches(), [])
+
+    def test_a_manifest_linked_outside_the_candidate_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            outside = Path(directory) / "secret"
+            outside.write_text("token")
+            source = Path(directory) / "source"
+            source.mkdir()
+            (source / "requirements.txt").symlink_to(outside)
+            docker = FakeDocker()
+            with patch("fleet.isolation.subprocess.run", side_effect=docker):
+                passed, detail = isolation.verify(source, "true", ecosystem="python")
+        self.assertFalse(passed)
+        self.assertIn("points outside the candidate", detail)
+        self.assertEqual(docker.launches(), [])
+
+    def test_lowest_supported_minor_picks_the_image(self):
+        for spec, image in ((">=3.11", "python:3.11-slim"), (">3.9", "python:3.10-slim"),
+                            ("^3.8", "python:3.8-slim"), (">=3.9,<4", "python:3.9-slim")):
+            with self.subTest(spec=spec), tempfile.TemporaryDirectory() as directory:
+                (Path(directory) / "pyproject.toml").write_text(
+                    f'[project]\nname = "x"\nrequires-python = "{spec}"\n')
+                self.assertEqual(isolation.python_image(Path(directory)), image)
+
+    @unittest.skipUnless(os.environ.get("FLEET_DOCKER_TESTS") == "1" and shutil.which("docker"),
+                         "set FLEET_DOCKER_TESTS=1 on a Docker host (needs sudo and PyPI)")
+    def test_real_docker_prefetch_then_networkless_import(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            source.mkdir()
+            (source / "pyproject.toml").write_text(
+                '[project]\nname = "pilot"\nversion = "0"\nrequires-python = ">=3.12"\n')
+            (source / "requirements.txt").write_text("six==1.16.0\n")
+            # six must come from the wheelhouse; the verifier has no network.
+            passed, detail = isolation.verify(
+                source, "python -c 'import six, urllib.request as u; print(six.__version__); "
+                "u.urlopen(\"https://pypi.org\", timeout=5)' 2>&1 | tail -3", ecosystem="python")
+        self.assertIn("1.16.0", detail)
+        self.assertIn("URLError", detail)
+        self.assertTrue(passed, detail)

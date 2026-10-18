@@ -561,3 +561,80 @@ class PythonRetirementTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WheelhouseRequirementsTests(unittest.TestCase):
+    def test_each_lockfile_gives_a_complete_pinned_set(self):
+        cases = {
+            "uv": ["certifi==2024.2.2", "pytest==8.1.1", "requests==2.31.0"],
+            "poetry": ["flask==2.3.2", "pytest==8.1.1", "werkzeug==2.3.3"],
+            "pipenv": ["asgiref==3.7.2 ; python_version >= '3.8'", "django==4.2.1", "pytest==8.1.1"]}
+        for fixture, lines in cases.items():
+            with self.subTest(fixture=fixture):
+                self.assertEqual(maintenance_python.wheelhouse_requirements(reader(fixture)),
+                                 (lines, True))
+
+    def test_uv_lock_markers_come_from_the_edges_that_need_the_package(self):
+        lock = """
+version = 1
+[[package]]
+name = "pilot"
+version = "0"
+source = { virtual = "." }
+dependencies = [
+    { name = "pywin32", marker = "sys_platform == 'win32'" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
+    { name = "numpy", version = "1.26.4", marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.1.0", marker = "python_full_version >= '3.12'" },
+]
+[package.optional-dependencies]
+cli = [{ name = "colorama" }]
+[[package]]
+name = "pywin32"
+version = "306"
+source = { registry = "https://pypi.org/simple" }
+[[package]]
+name = "colorama"
+version = "0.4.6"
+source = { registry = "https://pypi.org/simple" }
+[[package]]
+name = "numpy"
+version = "1.26.4"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = ["python_full_version < '3.12'"]
+[[package]]
+name = "numpy"
+version = "2.1.0"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = ["python_full_version >= '3.12'"]
+[[package]]
+name = "vendored"
+version = "1"
+source = { directory = "libs/vendored" }
+"""
+        lines, complete = maintenance_python.wheelhouse_requirements(files({"uv.lock": lock}))
+        self.assertTrue(complete)
+        self.assertEqual(lines, [
+            "pywin32==306 ; (sys_platform == 'win32')",
+            # Needed unconditionally by the cli extra, so no marker.
+            "colorama==0.4.6",
+            "numpy==1.26.4 ; (python_full_version < '3.12')",
+            "numpy==2.1.0 ; (python_full_version >= '3.12')"])
+
+    def test_without_a_lockfile_declared_requirements_are_resolved_by_the_prefetch(self):
+        lines, complete = maintenance_python.wheelhouse_requirements(files({
+            "requirements.txt": "-e .\nrequests>=2\nlocal @ file:///x\n./wheel.whl\nsix==1.16.0\n"}))
+        self.assertFalse(complete)
+        self.assertEqual(lines, ["requests>=2", "six==1.16.0"])
+
+    def test_lowest_python_reads_every_declaration(self):
+        cases = [({"pyproject.toml": '[project]\nrequires-python = ">=3.10,<4"\n'}, "3.10"),
+                 ({"pyproject.toml": '[project]\nrequires-python = ">3.9"\n'}, "3.10"),
+                 ({"pyproject.toml": '[project]\nrequires-python = "~=3.11"\n'}, "3.11"),
+                 ({"pyproject.toml": '[tool.poetry.dependencies]\npython = "^3.8"\n'}, "3.8"),
+                 ({"Pipfile": '[requires]\npython_version = "3.9"\n'}, "3.9"),
+                 ({"pyproject.toml": '[project]\nrequires-python = "<4"\n'}, None),
+                 ({}, None)]
+        for mapping, minor in cases:
+            with self.subTest(mapping=mapping):
+                self.assertEqual(maintenance_python.lowest_python(files(mapping)), minor)
