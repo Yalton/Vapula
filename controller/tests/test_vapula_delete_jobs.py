@@ -1,5 +1,6 @@
 """Deleting finished ticket threads and team jobs (vap-16so)."""
 import sqlite3
+from datetime import datetime, timedelta
 import tempfile
 import unittest
 from pathlib import Path
@@ -101,6 +102,33 @@ class TeamDeleteTests(TeamCase):
         self.assertFalse((ws / f"{self.job}-p1-build1.claude-state").exists())
         self.assertTrue(other.exists())
         self.git.close_pull.assert_not_called()
+
+    def test_checkouts_of_a_team_job_ended_over_a_week_ago_are_removed_and_the_job_kept(self):
+        self.seed()
+        self.finish_job()
+        ws = self.root / "ws"
+        mine = [ws / f"{self.job}-lead1", ws / f"{self.job}-p1-build1", ws / f"{self.job}-p1-build1-controller"]
+        for path in mine:
+            path.mkdir(parents=True, exist_ok=True)
+        other = ws / "j-otherjob-lead1"
+        other.mkdir()
+        week_later = datetime.fromisoformat(self.store.thread(self.job)["updated_at"]) + timedelta(days=8)
+        self.eng.clock = week_later.timestamp
+        self.assertEqual(self.eng.prune_workspaces(), [self.job])
+        for path in mine:
+            self.assertFalse(path.exists(), path)
+        self.assertTrue(other.exists())
+        self.assertEqual(self.store.thread(self.job)["state"], "merged")
+        self.assertEqual(count(self.store, "pieces", self.job), 1)
+
+    def test_a_stopped_team_job_keeps_its_checkouts(self):
+        self.finish_job("stopped")
+        lead = self.root / "ws" / f"{self.job}-lead1"
+        lead.mkdir(parents=True)
+        later = datetime.fromisoformat(self.store.thread(self.job)["updated_at"]) + timedelta(days=30)
+        self.eng.clock = later.timestamp
+        self.assertEqual(self.eng.prune_workspaces(), [])
+        self.assertTrue(lead.exists())
 
     def set_thread(self, **fields):
         with sqlite3.connect(self.store.path) as db:

@@ -904,6 +904,17 @@ named `<job>-lead<n>`, `<job>-<piece>-build<n>`, `<job>-<piece>-review<n>` and
   (`approve` or `gaps`), and the job's other repositories under `.fleet-repos/`.
 - A builder gets only the piece's repository.
 
+Once an hour Vapula removes the workspaces, trusted `-controller` copies and
+side files (`.pr-body.md`, `.bead*.json`, ...) of every chat and team job that
+ended `merged` or `failed` more than 7 days ago (`engine.WORKSPACE_RETENTION`,
+vap-nf4a). The chat or job, its messages and its history stay; Delete still
+forgets it. A `stalled` or `stopped` one can be retried, so its workspaces stay
+until it is deleted. Nothing is removed while one of its workers runs, a
+verification runs in one of its checkouts, or the controller still owes it
+follow-through (review pulls, closing beads, undelivered callbacks).
+One sweep clears at most 10 threads; a backlog is cleared a minute apart. The scanner's own
+workspaces (`<owner>-<repo>-issue-<n>`, `-bead-`, `-pr-`) are not touched.
+
 ### Pieces and pull requests
 
 Each repository has an integration branch (`integration` unless its settings

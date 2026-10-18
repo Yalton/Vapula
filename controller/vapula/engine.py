@@ -19,7 +19,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fleet import isolation, launch, project, recovery, usage
@@ -39,6 +39,9 @@ ASSUMPTIONS = ".fleet-assumptions.md"
 ASSUMPTION_LIMIT = 4000
 MAX_STEP_FAILURES = 5  # consecutive raising steps before a thread is given up...
 GIVE_UP_AFTER_SECONDS = 1800  # ...and only once this long has passed since the first of them
+WORKSPACE_RETENTION = timedelta(days=7)  # how long a merged or failed thread keeps its checkouts
+PRUNABLE = {"merged", "failed"}
+PRUNE_PER_PASS = 10  # threads whose checkouts one sweep removes; a backlog takes several sweeps
 MERGEABILITY_CONFIRM_SECONDS = 120
 MIRROR_LINKS_PER_PASS = 5  # beads whose missing bd dependency links one reconcile pass adds
 REPO_REQUEST = ".fleet-repo-request.json"  # pre-upgrade location, inside the checkout
@@ -1704,46 +1707,7 @@ class Engine:
             if thread["kind"] == "ticket":
                 self.store.delete_thread(thread_id)
                 return
-            root = self.workspace_root.resolve()
-            paths = set()
-            if thread["kind"] == "team":
-                # Every team checkout (lead, build, review, final review and their trusted copies)
-                # is named after the job: workspace_root / f"{job id}-...".
-                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", thread_id):
-                    raise ValueError("team job id is not a safe workspace prefix")
-                paths.update(root.glob(f"{thread_id}-*"))
-            checkouts = {attempt["workspace"] + "-controller" for attempt in self.store.attempts(thread_id)}
-            checkouts.update(str(path) for path in paths)
-            if any(self.verifications.busy(path) for path in sorted(checkouts)):
-                raise ValueError("its verification is still running; delete it when that finishes")
-            attempts = self.store.attempts(thread_id)
-            # One Docker listing, not an inspect per attempt: a long team job has a hundred
-            # attempts, and inspecting each held the engine lock for about ten seconds.
-            unproven = [a["container"] for a in attempts
-                        if a["container"] and a["finished_at"] and not a["cleanup_done"]]
-            states = isolation.container_states(unproven) if unproven else None
-            for attempt in attempts:
-                self._quiesce_attempt(attempt, states)
-            for attempt in self.store.attempts(thread_id):
-                workdir = Path(attempt["workspace"])
-                if workdir.parent.resolve() != root:
-                    raise ValueError("chat workspace is outside the fleet workspace")
-                trusted = Path(str(workdir) + "-controller")
-                self.verifications.forget(trusted)  # a finished run nobody will take
-                paths.update((workdir, trusted, Path(str(workdir) + ".claude-state"),
-                              pr_body_path(workdir), repo_request_path(workdir),
-                              pr_body_path(trusted), repo_request_path(trusted)))
-            for series in range(thread["followups"] + 1 if thread["kind"] == "direct" else 0):
-                repo = root / f"{thread_id}-{series + 1}-thread"
-                paths.update((repo, Path(str(repo) + ".tmp"), assumptions_path(repo),
-                              pr_body_path(repo), repo_request_path(repo)))
-                paths.update(root.glob(f"{repo.name}.bead*.json"))
-            for path in sorted(paths, key=str):
-                if path.is_symlink() or not path.is_dir():
-                    path.unlink(missing_ok=True)
-                else:
-                    isolation.reclaim_candidate(path)
-                    _remove_tree(path)
+            self._remove_workspaces(thread)
             if thread["kind"] == "team":
                 self.team.forget(thread_id)  # before its attempts are gone: it reads their ids
             self.store.delete_thread(thread_id)
@@ -1753,6 +1717,85 @@ class Engine:
             if thread["kind"] == "team":
                 for key in [k for k in self._unmergeable if k.startswith(f"{thread_id}/")]:
                     del self._unmergeable[key]
+
+    def prune_workspaces(self):
+        """Remove the checkouts of chats and team jobs that ended over WORKSPACE_RETENTION ago.
+
+        Only merged and failed ones: a stalled or stopped thread can be retried, so its
+        checkouts stay until the owner deletes it. The thread and its history stay; only
+        delete forgets it. Without this the workspace root grew to 11 GB (vap-nf4a).
+        Each thread's removal holds the engine lock, so one pass removes at most
+        PRUNE_PER_PASS threads' checkouts. Returns the ids whose checkouts were removed."""
+        before = (datetime.fromtimestamp(self.clock(), timezone.utc)
+                  - WORKSPACE_RETENTION).isoformat(timespec="seconds")
+        pruned = []
+        for ended in self.store.ended_threads(PRUNABLE, before):
+            if len(pruned) >= PRUNE_PER_PASS:
+                break
+            with self.lock:  # one thread at a time: the engine's tick waits for one removal at most
+                thread = self.store.thread(ended["id"])
+                if (thread is None or thread["state"] not in PRUNABLE or thread["updated_at"] >= before
+                        or self.store.delete_problem(thread["id"])):
+                    continue
+                try:
+                    if self._remove_workspaces(thread):
+                        pruned.append(thread["id"])
+                except Exception as exc:  # noqa: BLE001 - try again at the next sweep
+                    print(f"vapula: could not remove the checkouts of {thread['id']}: {self._clean(exc)}",
+                          file=sys.stderr)
+        return pruned
+
+    def _remove_workspaces(self, thread):
+        """Remove every checkout and side file the controller made for a finished chat or team job.
+
+        Returns whether anything was there. Raises ValueError, removing nothing, while a
+        verification still runs in one of its checkouts."""
+        thread_id = thread["id"]
+        root = self.workspace_root.resolve()
+        paths = set()
+        if thread["kind"] == "team":
+            # Every team checkout (lead, build, review, final review and their trusted copies)
+            # is named after the job: workspace_root / f"{job id}-...".
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", thread_id):
+                raise ValueError("team job id is not a safe workspace prefix")
+            paths.update(root.glob(f"{thread_id}-*"))
+        attempts = self.store.attempts(thread_id)
+        if any(Path(a["workspace"]).parent.resolve() != root for a in attempts):
+            raise ValueError("chat workspace is outside the fleet workspace")
+        series = range(thread["followups"] + 1 if thread["kind"] == "direct" else 0)
+        thread_repos = [root / f"{thread_id}-{n + 1}-thread" for n in series]
+        checkouts = {attempt["workspace"] + "-controller" for attempt in attempts}
+        checkouts.update(str(path) for path in [*paths, *thread_repos])  # bead verifications run in a thread repo
+        if any(self.verifications.busy(path) for path in sorted(checkouts)):
+            raise ValueError("its verification is still running; delete it when that finishes")
+        # One Docker listing, not an inspect per attempt: a long team job has a hundred
+        # attempts, and inspecting each held the engine lock for about ten seconds.
+        unproven = [a["container"] for a in attempts
+                    if a["container"] and a["finished_at"] and not a["cleanup_done"]]
+        states = isolation.container_states(unproven) if unproven else None
+        for attempt in attempts:
+            self._quiesce_attempt(attempt, states)
+        for attempt in self.store.attempts(thread_id):
+            workdir = Path(attempt["workspace"])
+            trusted = Path(str(workdir) + "-controller")
+            self.verifications.forget(trusted)  # a finished run nobody will take
+            paths.update((workdir, trusted, Path(str(workdir) + ".claude-state"),
+                          pr_body_path(workdir), repo_request_path(workdir),
+                          pr_body_path(trusted), repo_request_path(trusted)))
+        for repo in thread_repos:
+            paths.update((repo, Path(str(repo) + ".tmp"), assumptions_path(repo),
+                          pr_body_path(repo), repo_request_path(repo)))
+            paths.update(root.glob(f"{repo.name}.bead*.json"))
+        found = False
+        for path in sorted(paths, key=str):
+            if path.is_symlink() or not path.is_dir():
+                found = found or path.is_symlink() or path.exists()
+                path.unlink(missing_ok=True)
+            else:
+                found = True
+                isolation.reclaim_candidate(path)
+                _remove_tree(path)
+        return found
 
     def _requeue_stalled(self, thread, reason):
         """Requeue a stalled thread; one that already has a PR gets a fresh branch."""
