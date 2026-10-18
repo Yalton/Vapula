@@ -24,7 +24,10 @@ HOST_BREAKAGE = "host_breakage"
 OWNER_DECISION = "owner_decision"
 # Dependencies with no resolved versions (no lockfile, not fully pinned).
 MISSING_LOCKFILE = "missing_lockfile"
-KINDS = (END_OF_SUPPORT, HOST_BREAKAGE, OWNER_DECISION, MISSING_LOCKFILE)
+# No host list yet: write it and the live-check scenario from the docs, for
+# the owner to review (fleet/maintenance_scenario.py).
+SCENARIO = "scenario"
+KINDS = (END_OF_SUPPORT, HOST_BREAKAGE, OWNER_DECISION, MISSING_LOCKFILE, SCENARIO)
 DECISION_LABEL = "maintenance-decision"
 # Distinct from the advisory "<!-- maintenance:" prefix, so dispatch keeps
 # advisory assessments ahead of upkeep, and still a maintenance issue.
@@ -37,8 +40,9 @@ class UpkeepFinding:
     """One upkeep problem, from a machine-readable source.
 
     `version` is the version in use for end_of_support and owner_decision, the
-    newest stable host version the live check failed on for host_breakage, and
-    "unpinned" for missing_lockfile, whose component is the declaring file.
+    newest stable host version the live check failed on for host_breakage,
+    "unpinned" for missing_lockfile, whose component is the declaring file, and
+    "missing" for scenario, whose component is .fleet.json.
     `ecosystem` names the adapter (go, python) or the host family (for example
     docker-engine) the component belongs to; it is part of the issue identity.
     `evidence` is source data shown in the issue, never instructions.
@@ -120,6 +124,19 @@ def missing_lockfile(context):
 PRODUCERS.append(missing_lockfile)
 
 
+def scenario_enrollment(context):
+    """One "Write the live-check scenario" finding while the policy has no host list.
+
+    The identity and context never change, so a repository gets this issue
+    once. Once the owner merges the host list the trigger stops on its own.
+    """
+    if context.policy.get("host"):
+        return []
+    return [UpkeepFinding(SCENARIO, "live-check", ".fleet.json", "missing",
+                          {"maintenance.host": None, "maintenance.scenario": None},
+                          "maintenance policy")]
+
+
 def _identity(repo, finding):
     # Version stays out of the identity: a later retirement of the same
     # component reopens it as "Reassess after #N", as advisories do.
@@ -145,6 +162,8 @@ def title(finding):
         return f"Fix {finding.component} breakage on {finding.version}"
     if finding.kind == MISSING_LOCKFILE:
         return "Add a lockfile"
+    if finding.kind == SCENARIO:
+        return "Write the live-check scenario"
     return f"Decide on abandoned {finding.component}"
 
 
@@ -206,6 +225,20 @@ def body(repo, finding):
                 "install resolves today; do not upgrade or add anything while doing it. "
                 "The unpinned requirements are listed in the evidence below. Explain in "
                 "the pull request which tool you used and why.")
+    elif finding.kind == SCENARIO:
+        summary = ("This repository's maintenance policy has no host list, so maintenance "
+                   "cannot tell which host versions it supports and has no live check of "
+                   "what working means.")
+        task = ("Read the repository's own documentation (README, docs, install and usage "
+                "instructions) and write, in `.fleet.json`, `maintenance.host` (the host "
+                "components it runs against and the supported range of each) and "
+                "`maintenance.scenario`, plus the scenario script it names (for example "
+                "`scripts/live-check.sh`). Every scenario step cites the document in this "
+                "repository it comes from, such as `README.md#usage`. Change only "
+                "`.fleet.json` and files in the scenario script's directory. The controller "
+                "runs the scenario on the newest stable Docker Engine and opens a pull "
+                "request to the default branch for the owner to review and merge, marked "
+                "failing if the scenario did not pass.")
     else:
         summary = (f"`{finding.component}` at `{finding.version}` looks abandoned."
                    + _abandonment(finding.evidence))
@@ -322,3 +355,6 @@ from . import maintenance_abandoned  # noqa: E402
 from .maintenance_abandoned import abandoned, abandoned_dependencies  # noqa: E402,F401
 
 PRODUCERS.append(abandoned_dependencies)
+
+# Last: the enrollment issue never crowds out a retirement or abandonment one.
+PRODUCERS.append(scenario_enrollment)

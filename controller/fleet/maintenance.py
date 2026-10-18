@@ -36,7 +36,8 @@ OUTCOME_FILE = ".fleet-maintenance-outcome.json"
 REGRESSION_FILE = ".fleet-maintenance-regression.json"
 # Advisory targets, then the upkeep kinds filed by maintenance_upkeep.
 TARGET_KINDS = frozenset({"dependency", "application", "end_of_support",
-                          "host_breakage", "owner_decision", "missing_lockfile"})
+                          "host_breakage", "owner_decision", "missing_lockfile",
+                          "scenario"})
 
 
 def public_json(url, payload=None):

@@ -558,13 +558,15 @@ class IntakeTests(unittest.TestCase):
             first = maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                           directory, now, fetch_public=self.public)
             self.assertEqual(first["created"], 1)
-            self.assertFalse(first["upkeep_created"])
-            self.assertEqual(len(api.issues), 1)
+            # The policy has no host list: the upkeep check asks for one, once.
+            self.assertTrue(first["upkeep_created"])
+            self.assertEqual([issue["title"] for issue in api.issues][1:],
+                             ["Write the live-check scenario"])
             second = maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                            directory, now + timedelta(days=1),
                                            fetch_public=self.public)
             self.assertEqual(second["created"], 0)
-            self.assertEqual(len(api.issues), 1)
+            self.assertEqual(len(api.issues), 2)
         security = api.issues[0]
         self.assertIn("GO-2099-0001", security["body"])
         self.assertIn("Establish applicability", security["body"])
@@ -584,7 +586,9 @@ class IntakeTests(unittest.TestCase):
                                   directory, now, fetch_public=self.public)
             state = json.loads(next(Path(directory).rglob("*.json")).read_text())
         self.assertEqual(state["last_upkeep_period"], "2026-10")
-        self.assertFalse(any("upkeep" in (i.get("body") or "") for i in api.issues))
+        # The only upkeep issue is the request for a host list and scenario.
+        self.assertEqual([i["title"] for i in api.issues if "upkeep" in (i.get("body") or "")],
+                         ["Write the live-check scenario"])
 
     def test_weekly_scan_without_upstream_waits_a_week_and_caps_new_issues(self):
         api = GiteaFixture()
@@ -1013,7 +1017,8 @@ class UpkeepTests(unittest.TestCase):
             "mine/watchtower", "a" * 40, {"ecosystem": "go"}, {}, lambda name: "module x\n")
         done = subprocess.CompletedProcess([], 1, "", "proxy down")
         with patch.object(maintenance_go, "_run_go", return_value=done):
-            result = maintenance_upkeep.check(context, api)
+            result = maintenance_upkeep.check(context, api,
+                                              producers=[maintenance_upkeep.registry_retirement])
         self.assertEqual(result["created"], 0)
         self.assertIn("registry_retirement did not answer", result["gaps"][0])
 

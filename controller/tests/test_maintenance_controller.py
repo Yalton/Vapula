@@ -1120,8 +1120,11 @@ class MaintenanceConcurrencyTests(unittest.TestCase):
             reopened.append(bead_id)
             queue[bead_id]["status"] = "open"
 
+        self.bases = {}
+
         def spawn(repo, issue, *args, **kwargs):
             spawned.append(issue["id"])
+            self.bases[issue["id"]] = kwargs.get("base")
             return SimpleNamespace(conversation="c-" + issue["id"]), "/w", "sha"
 
         gate = patch.object(scanner, "gate_maintenance_concurrency",
@@ -1144,6 +1147,7 @@ class MaintenanceConcurrencyTests(unittest.TestCase):
                 patch.object(scanner, "project_settings", return_value={"integration_branch": "integration"}), \
                 patch.object(scanner, "maintenance_ecosystem", return_value=ecosystem), \
                 patch.object(scanner, "spawn", side_effect=spawn), \
+                patch.object(scanner, "gitea", return_value={"default_branch": "main"}), \
                 patch.object(scanner.isolation, "metadata", return_value={}), \
                 patch("builtins.print"):
             count = scanner.dispatch("token", "bot", max_spawn, False)
@@ -1159,6 +1163,17 @@ class MaintenanceConcurrencyTests(unittest.TestCase):
         self.assertEqual(sorted(spawned), ["a1", "t1"])
         self.assertEqual(self.written["a1"]["maintenance_ecosystem"], "python")
         self.assertEqual(self.written["t1"]["maintenance_ecosystem"], "")
+
+    def test_scenario_work_starts_from_and_targets_the_default_branch(self):
+        from fleet import maintenance_upkeep
+        scenario = _bead("s1", "mine/a", created="1")
+        scenario["description"] = maintenance_upkeep.body("mine/a", maintenance_upkeep.UpkeepFinding(
+            "scenario", "live-check", ".fleet.json", "missing", {}, "maintenance policy"))
+        self.run_dispatch([scenario, _bead("b1", "mine/b", created="2")])
+        self.assertEqual(self.bases, {"s1": "main", "b1": "integration"})
+        self.assertEqual((self.written["s1"]["destination_branch"],
+                          self.written["s1"]["maintenance_target_kind"]), ("main", "scenario"))
+        self.assertEqual(self.written["b1"]["destination_branch"], "integration")
 
     def test_one_maintenance_worker_per_repository_in_a_single_scan(self):
         count, spawned, reopened, queue = self.run_dispatch([
@@ -1341,6 +1356,418 @@ class RealMaintenanceClaimTests(unittest.TestCase):
                 self.assertIn(scanner.MAINTENANCE_WAIT_LABEL, rows[upkeep]["labels"])
                 self.assertIn("tier:local", rows[advisory]["labels"])
 
+
+class ScenarioEnrollmentTests(unittest.TestCase):
+    """A repo with no host list gets its host list and scenario from its docs, as an owner PR."""
+
+    BASE_CONFIG = {"verify_command": "go test ./...",
+                   "maintenance": {"enabled": True, "ecosystems": ["go"]}}
+    HOST = [{"component": "docker-engine", "range": "supported"}]
+    STEPS = [{"name": "Start a labelled container", "source": "README.md#quick-start"},
+             {"name": "Run once and see it replaced", "source": "docs/arguments.md#run-once"}]
+
+    def setUp(self):
+        from fleet import maintenance_scenario, maintenance_upkeep
+        self.scenario = maintenance_scenario
+        self.upkeep = maintenance_upkeep
+        policy = patch.object(scanner, "maintenance_policy", return_value=None)
+        policy.start()
+        self.addCleanup(policy.stop)
+
+    # The trigger.
+
+    def context(self, policy):
+        return self.upkeep.UpkeepContext("mine/watchtower", "a" * 40, policy, {},
+                                         lambda name: None)
+
+    def test_a_policy_without_a_host_list_gets_one_scenario_issue(self):
+        rows = self.upkeep.scenario_enrollment(self.context({"ecosystem": "go", "host": []}))
+        self.assertEqual([(row.kind, row.component) for row in rows], [("scenario", ".fleet.json")])
+        self.assertIn(self.upkeep.scenario_enrollment, self.upkeep.PRODUCERS)
+        issues = []
+        def gitea(path, token, method="GET", payload=None):
+            if "/labels" in path:
+                return [{"id": 1, "name": "agent"}]
+            if method == "POST":
+                issues.append({"number": len(issues) + 1, "state": "open", **payload})
+                return issues[-1]
+            state = "closed" if "state=closed" in path else "open"
+            return [issue for issue in issues if issue["state"] == state] if "page=1" in path else []
+        for _ in range(2):  # published once, open or closed
+            self.upkeep.publish_upkeep("mine/watchtower", rows, "token", gitea)
+            for issue in issues:
+                issue["state"] = "closed"
+        self.assertEqual([(issue["title"], issue["labels"]) for issue in issues],
+                         [("Write the live-check scenario", [1])])
+        target = scanner.maintenance.target_from_issue(issues[0]["body"])
+        self.assertEqual(target["kind"], "scenario")
+        self.assertIn("scripts/live-check.sh", issues[0]["body"])
+
+    def test_the_trigger_does_not_fire_when_a_host_list_exists(self):
+        self.assertEqual(self.upkeep.scenario_enrollment(self.context(
+            {"ecosystem": "go", "host": self.HOST, "scenario": None})), [])
+
+    def test_the_worker_prompt_asks_for_cited_steps_within_scope(self):
+        body = self.upkeep.body("mine/a", self.upkeep.UpkeepFinding(
+            "scenario", "live-check", ".fleet.json", "missing", {}, "maintenance policy"))
+        step = scanner.maintenance_step(body)
+        self.assertEqual(step, scanner.SCENARIO_STEP)
+        for text in ("maintenance.host", "maintenance.scenario", "scripts/live-check.sh",
+                     "ENGINE_VERSION", "REGISTRY", "PROGRAM_IMAGE", "/work",
+                     "cites the documentation", "Never cite a URL", "docker-engine",
+                     "scenario script's directory", "cannot run the live check here",
+                     scanner.maintenance.OUTCOME_FILE):
+            self.assertIn(text, step)
+        prompt = scanner.WORKER_PROMPT.format(
+            number=4, repo="mine/a", workdir="/workspace", issue_title="t", issue_body=body,
+            verify_command="go test ./...", memory_step="", module_step="", maintenance_step=step)
+        self.assertIn("Never cite a URL", prompt)
+
+    # The controller's checks on the candidate.
+
+    def repo(self, directory, change):
+        """A real repository at its base commit, with `change(root)` applied and staged."""
+        root = Path(directory) / "repo"
+        root.mkdir()
+        git = lambda *args: subprocess.run(["git", "-C", str(root), *args], check=True,
+                                           capture_output=True)
+        git("init", "-q")
+        git("config", "user.email", "test@example.test")
+        git("config", "user.name", "Test")
+        (root / "README.md").write_text("# Watchtower\n\n## Quick start\n")
+        (root / "docs").mkdir()
+        (root / "docs" / "arguments.md").write_text("## Run once\n")
+        (root / "main.go").write_text("package main\n")
+        (root / ".fleet.json").write_text(scanner.json.dumps(self.BASE_CONFIG))
+        git("add", "-A")
+        git("commit", "-qm", "base")
+        base = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=True,
+                              capture_output=True, text=True).stdout.strip()
+        change(root)
+        git("add", "-A")
+        return root, base
+
+    def write(self, root, *, steps=None, host=None, path="scripts/live-check.sh", **extra):
+        config = scanner.json.loads(scanner.json.dumps(self.BASE_CONFIG))
+        config.update(extra)
+        config["maintenance"]["host"] = self.HOST if host is None else host
+        config["maintenance"]["scenario"] = {"path": path,
+                                             "steps": self.STEPS if steps is None else steps}
+        (root / ".fleet.json").write_text(scanner.json.dumps(config))
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text("#!/bin/sh\nset -e\n")
+
+    def verify(self, change):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repo(directory, change)
+            return self.scenario.verify_change(root, base)
+
+    def test_a_cited_scenario_within_scope_passes(self):
+        passed, detail, policy = self.verify(lambda root: self.write(root))
+        self.assertTrue(passed, detail)
+        self.assertEqual(policy["host"], self.HOST)
+        self.assertEqual(policy["scenario"]["path"], "scripts/live-check.sh")
+        self.assertIn("2-step scenario", detail)
+
+    def test_a_step_without_a_citation_is_refused(self):
+        passed, detail, _ = self.verify(lambda root: self.write(root, steps=[
+            self.STEPS[0], {"name": "Run once"}]))
+        self.assertFalse(passed)
+        self.assertIn("scenario step 2 (Run once) cites no documentation", detail)
+        passed, detail, _ = self.verify(lambda root: self.write(root, steps=[
+            {"name": "Run once", "source": "  "}]))
+        self.assertIn("cites no documentation", detail)
+
+    def test_a_citation_of_a_missing_or_foreign_file_is_refused(self):
+        passed, detail, _ = self.verify(lambda root: self.write(root, steps=[
+            {"name": "Run once", "source": "docs/usage.md#run-once"}]))
+        self.assertFalse(passed)
+        self.assertIn("cites docs/usage.md, which does not exist in the repository", detail)
+        passed, detail, _ = self.verify(lambda root: self.write(root, steps=[
+            {"name": "Run once", "source": "https://example.test/docs#run"}]))
+        self.assertIn("cite a document in this repository", detail)
+        passed, detail, _ = self.verify(lambda root: self.write(root, steps=[
+            {"name": "Run once", "source": "scripts/live-check.sh"}]))
+        self.assertIn("which the candidate wrote", detail)
+
+    def test_a_policy_that_fails_validation_is_refused(self):
+        passed, detail, _ = self.verify(lambda root: self.write(
+            root, host=[{"component": "kubernetes", "range": "supported"}]))
+        self.assertFalse(passed)
+        self.assertIn("fails maintenance policy validation", detail)
+        def no_host(root):
+            self.write(root)
+            config = scanner.json.loads((root / ".fleet.json").read_text())
+            del config["maintenance"]["host"]
+            (root / ".fleet.json").write_text(scanner.json.dumps(config))
+        passed, detail, _ = self.verify(no_host)
+        self.assertIn("maintenance.scenario requires maintenance.host", detail)
+        passed, detail, _ = self.verify(lambda root: self.write(root, verify_command="true"))
+        self.assertIn("may change only maintenance.host and maintenance.scenario", detail)
+
+    def test_a_change_outside_its_scope_is_refused(self):
+        def outside(root):
+            self.write(root)
+            (root / "main.go").write_text("package main // changed\n")
+        passed, detail, _ = self.verify(outside)
+        self.assertFalse(passed)
+        self.assertIn("changes main.go; only .fleet.json and scripts/ may change", detail)
+        def helper(root):
+            self.write(root)
+            (root / "scripts" / "fixture.json").write_text("{}")
+        self.assertTrue(self.verify(helper)[0])
+        def at_root(root):
+            self.write(root, path="live-check.sh")
+            (root / "helper.sh").write_text("")
+        passed, detail, _ = self.verify(at_root)
+        self.assertIn("only .fleet.json and live-check.sh may change", detail)
+        passed, detail, _ = self.verify(lambda root: None)
+        self.assertIn("does not change .fleet.json", detail)
+
+    def finalize(self, check):
+        candidate = scanner.recovery.Candidate(Path("/projects/c"), "base", True, "dirty")
+        bead = {"id": "fleet-9", "status": "in_progress", "labels": ["tier:local"],
+                "metadata": {"repo": "mine/watchtower", "issue": 31,
+                             "issue_title": "Write the live-check scenario",
+                             "phase": scanner.PHASE_RUNNING, "attempt_kind": "normal",
+                             "maintenance_issue": "yes", "maintenance_target_kind": "scenario",
+                             "maintenance_target_id": "missing",
+                             "maintenance_target_component": ".fleet.json",
+                             "candidate_workspace": "/projects/c",
+                             "candidate_branch": "fix/issue-31", "starting_sha": "base",
+                             "worker_container": "w", "worker_endpoint": "http://127.0.0.1:1",
+                             "worker_key": "k", "conversation_id": "worker-1"}}
+        with contextlib.ExitStack() as stack:
+            def fake(target, name, **kwargs):
+                return stack.enter_context(patch.object(target, name, **kwargs))
+            fake(scanner, "worker_terminal_status", return_value="FINISHED")
+            fake(scanner, "verify_deferred", return_value=False)
+            fake(scanner, "stop_and_revoke")
+            fake(scanner.isolation, "reclaim_candidate")
+            fake(scanner, "ingest_discoveries", return_value=[])
+            fake(scanner.maintenance, "read_outcome", return_value=None)
+            fake(scanner.recovery, "import_candidate", return_value=candidate)
+            fake(scanner, "project_settings", return_value={"verify_command": "go test ./...",
+                                                            "integration_branch": "integration"})
+            fake(scanner, "extend_deadline_for_verify")
+            fake(scanner.recovery, "verify", return_value=scanner.recovery.Verification(True, "ok"))
+            fake(scanner.tamper, "candidate_findings", return_value=[])
+            verify = fake(self.scenario, "verify_change", return_value=check)
+            request = fake(scanner, "live_proof_request",
+                           side_effect=AssertionError("not the default branch's policy"))
+            repair = fake(scanner, "queue_retained_repair")
+            commit = fake(scanner.recovery, "commit", return_value="published-sha")
+            push = fake(scanner.recovery, "push")
+            save = fake(scanner.beads, "set_metadata")
+            fake(scanner.view_registry, "record_alert")
+            fake(scanner, "note_view_result")
+            stack.enter_context(patch("builtins.print"))
+            scanner.finalize_terminal_candidate(bead, "token")
+        return SimpleNamespace(verify=verify, request=request, repair=repair, commit=commit,
+                               push=push, phases=[call.kwargs for call in save.call_args_list])
+
+    def test_a_refused_candidate_goes_to_repair(self):
+        run = self.finalize((False, "scenario step 1 (Run) cites no documentation", None))
+        self.assertEqual(run.verify.call_args.args, (Path("/projects/c"), "base"))
+        self.assertIn("cites no documentation", run.repair.call_args.args[2])
+        run.commit.assert_not_called()
+
+    def test_a_checked_candidate_is_held_for_one_run_of_its_own_scenario(self):
+        run = self.finalize((True, "scenario candidate writes 1 host component(s)", {}))
+        run.repair.assert_not_called()
+        run.push.assert_not_called()
+        held = run.phases[-1]
+        self.assertEqual(held["phase"], scanner.PHASE_AWAITING_LIVE_PROOF)
+        record = scanner.json.loads(held["live_proof"])
+        self.assertEqual((record["kind"], record["path"], record["commit"], record["workspace"]),
+                         ("scenario", "finalize", "published-sha", "/projects/c"))
+
+    # The live phase and the owner pull request.
+
+    def held(self):
+        record = {"path": "finalize", "kind": "scenario", "base": "base", "scope_base": None,
+                  "required": False, "ci": False, "dockerfiles": [], "commit": "published-sha",
+                  "workspace": "/projects/c", "requested_at": "2026-10-17T00:00:00+00:00"}
+        return {"id": "fleet-9", "status": "in_progress", "labels": ["tier:local"], "metadata": {
+            "repo": "mine/watchtower", "issue": 31, "phase": scanner.PHASE_AWAITING_LIVE_PROOF,
+            "issue_title": "Write the live-check scenario",
+            "maintenance_issue": "yes", "maintenance_target_kind": "scenario",
+            "candidate_branch": "fix/issue-31",
+            "maintenance_check": "every step cites documentation in the repository",
+            "live_proof": scanner.json.dumps(record)}}
+
+    def prove(self, proof, head="published-sha"):
+        live = scanner.maintenance_live
+        posted = []
+        def gitea(path, token, method="GET", payload=None):
+            if method == "POST":
+                posted.append((path, payload))
+                return {"number": 12}
+            if path.endswith("/pulls?state=open&limit=50"):
+                return []
+            if path == "/repos/mine/watchtower":
+                return {"default_branch": "main"}
+            raise AssertionError(path)
+        with contextlib.ExitStack() as stack:
+            def fake(target, name, **kwargs):
+                return stack.enter_context(patch.object(target, name, **kwargs))
+            fake(scanner, "_head", return_value=head)
+            candidate_policy = fake(self.scenario, "candidate_policy", return_value={"host": []})
+            run = fake(live, "prove_scenario", return_value=proof)
+            fake(live, "prove", side_effect=AssertionError("not proven at both ends"))
+            fake(scanner, "project_settings", return_value={"integration_branch": "integration"})
+            fake(scanner, "gitea", side_effect=gitea)
+            push = fake(scanner.recovery, "push")
+            phase = fake(scanner, "set_phase")
+            save = fake(scanner.beads, "set_metadata")
+            close = fake(scanner.beads, "close")
+            fake(scanner.maintenance_view, "outcome")
+            stuck = fake(scanner, "mark_repair_stuck")
+            stack.enter_context(patch("builtins.print"))
+            scanner.prove_pending_candidate(self.held(), "token")
+        return SimpleNamespace(run=run, policy=candidate_policy, posted=posted, push=push,
+                               close=close, stuck=stuck,
+                               phases=[(c.args[1], c.kwargs) for c in phase.call_args_list],
+                               saved={k: v for c in save.call_args_list for k, v in c.kwargs.items()})
+
+    def test_a_passing_scenario_is_proposed_to_the_owner_on_the_default_branch(self):
+        live = scanner.maintenance_live
+        run = self.prove(live.Proof(live.PASSED, "passed on docker-engine 29."))
+        self.assertEqual(run.run.call_args.args, ("/projects/c", {"host": []}))
+        run.policy.assert_called_once_with("/projects/c")
+        run.push.assert_called_once_with("/projects/c", "fix/issue-31", token="token")
+        (path, pull), = run.posted
+        self.assertEqual(path, "/repos/mine/watchtower/pulls")
+        self.assertEqual((pull["base"], pull["head"], pull["title"]),
+                         ("main", "fix/issue-31", "Write the live-check scenario"))
+        self.assertIn("Closes #31", pull["body"])
+        self.assertIn("Live check: passed on docker-engine 29.", pull["body"])
+        self.assertIn(self.scenario.OWNER_MERGE_MARKER, pull["body"])
+        # The record is cleared in the first phase write; the bead ends with the proposal.
+        self.assertEqual(run.phases[0][1]["live_proof"], "")
+        self.assertEqual(run.phases[-1][0], scanner.PHASE_OWNER_REVIEW)
+        self.assertEqual(run.phases[-1][1]["owner_pull"], 12)
+        run.close.assert_called_once_with("fleet-9")
+
+    def test_a_failing_scenario_is_still_proposed_marked_failing_with_its_log(self):
+        live = scanner.maintenance_live
+        run = self.prove(live.Proof(live.FAILING, "the scenario failed on docker-engine 29: "
+                                    "container was not replaced",
+                                    log="step 2\ncontainer was not replaced\n```"))
+        (_, pull), = run.posted
+        self.assertEqual(pull["base"], "main")
+        self.assertEqual(pull["title"], "[failing] Write the live-check scenario")
+        self.assertIn("the scenario failed on docker-engine 29", pull["body"])
+        # The log is fenced, and cannot close its fence.
+        self.assertIn("step 2\ncontainer was not replaced\n" + "'" * 3, pull["body"])
+        run.close.assert_called_once_with("fleet-9")
+
+    def test_an_infrastructure_failure_defers_with_backoff(self):
+        live = scanner.maintenance_live
+        run = self.prove(live.Proof(live.DEFERRED, "the live check on docker-engine 29 did not "
+                                    "finish: no sysbox-runc"))
+        self.assertEqual(run.posted, [])
+        run.push.assert_not_called()
+        run.close.assert_not_called()
+        self.assertEqual(run.saved["live_proof_deferrals"], 1)
+        self.assertIn("no sysbox-runc", run.saved["live_proof_result"])
+
+    def test_a_changed_retained_candidate_is_left_for_a_human(self):
+        live = scanner.maintenance_live
+        run = self.prove(live.Proof(live.PASSED, "x"), head="other")
+        run.run.assert_not_called()
+        self.assertIn("missing or changed", run.stuck.call_args.args[2])
+        self.assertEqual(run.posted, [])
+
+    def test_prove_scenario_runs_once_at_the_newest_stable_engine(self):
+        live, check = scanner.maintenance_live, scanner.live_check
+        def result(reason, log=""):
+            return check.LiveResult(reason == check.PASSED, log, "29", reason)
+        def prove(outcome, ends=("25.0", "29")):
+            with patch.object(check, "matrix", return_value=ends), \
+                    patch.object(check, "run_scenario", return_value=outcome) as run:
+                proof = live.prove_scenario("/projects/c", {"host": self.HOST})
+            return proof, run
+        proof, run = prove(result(check.PASSED))
+        self.assertEqual((proof.status, proof.detail), (live.PASSED, "passed on docker-engine 29."))
+        self.assertEqual(run.call_args.args, (Path("/projects/c"), {"host": self.HOST}, "29"))
+        proof, _ = prove(result(check.SCENARIO, "boom\nnot replaced"))
+        self.assertEqual(proof.status, live.FAILING)
+        self.assertIn("failed on docker-engine 29: not replaced", proof.detail)
+        self.assertEqual(proof.log, "boom\nnot replaced")
+        proof, _ = prove(result(check.SETUP, "no Dockerfile"))
+        self.assertEqual(proof.status, live.FAILING)
+        self.assertIn("could not be set up", proof.detail)
+        proof, _ = prove(result(check.INFRASTRUCTURE, "sysbox"))
+        self.assertEqual(proof.status, live.DEFERRED)
+        proof, run = prove(None, ends=None)
+        self.assertEqual(proof.status, live.FAILING)
+        run.assert_not_called()
+
+    # Merging.
+
+    def test_the_merge_gate_never_merges_a_scenario_pull_request(self):
+        payload = self.scenario.pull_request_payload(
+            {"issue": 31, "issue_title": "Write the live-check scenario",
+             "live_proof_status": "passed", "live_proof_result": "passed on docker-engine 29."},
+            "fix/issue-31", "main")
+        merged, pulls = [], []
+        def gitea(path, token, method="GET", payload=None):
+            if path.endswith("/merge"):
+                merged.append(path)
+                return {}
+            if "/pulls?state=open" in path:
+                return pulls
+            if "/status" in path:
+                return {"statuses": [{"status": "success"}]}
+            raise AssertionError(path)
+        # Proposed to the default branch, and (should integration ever be set
+        # to the default branch) skipped for its marker whatever its base.
+        for base in ("main", "integration"):
+            pulls[:] = [{"number": 12, "user": {"login": "bot"}, "base": {"ref": base},
+                         "head": {"sha": "s", "ref": "fix/issue-31"}, "mergeable": True,
+                         "body": payload["body"]}]
+            with patch.object(scanner, "gitea", side_effect=gitea), \
+                    patch.object(scanner.beads, "index_by_external_ref", return_value={}), \
+                    patch("builtins.print"):
+                self.assertEqual(scanner.merge_ready_pulls("mine/watchtower", "integration",
+                                                           "bot", "token"), 0)
+        self.assertEqual(merged, [])
+        # The same pull request without the marker would merge: the marker stops it.
+        pulls[0]["body"] = "Refs #31"
+        with patch.object(scanner, "gitea", side_effect=gitea), \
+                patch.object(scanner.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scanner, "complete_merged_pull"), patch("builtins.print"):
+            scanner.merge_ready_pulls("mine/watchtower", "integration", "bot", "token")
+        self.assertEqual(len(merged), 1)
+    def test_a_proposed_bead_whose_close_failed_is_closed_not_requeued(self):
+        bead = {"id": "fleet-9", "status": "in_progress", "metadata": {
+            "repo": "mine/watchtower", "issue": 31, "phase": scanner.PHASE_OWNER_REVIEW,
+            "maintenance_issue": "yes", "maintenance_target_kind": "scenario",
+            "conversation_id": "worker-1"}}
+        with patch.object(scanner.beads, "list_all", return_value=[bead]), \
+                patch.object(scanner.beads, "close") as close, \
+                patch.object(scanner.beads, "reopen") as reopen, \
+                patch.object(scanner, "finalize_terminal_candidate") as finalize, \
+                patch("builtins.print"):
+            scanner.reconcile("token")
+            scanner.recover_ci_candidates("token")
+        close.assert_called_once_with("fleet-9")
+        reopen.assert_not_called()
+        finalize.assert_not_called()
+
+    def test_the_ci_precheck_never_holds_scenario_work(self):
+        body = self.upkeep.body("mine/a", self.upkeep.UpkeepFinding(
+            "scenario", "live-check", ".fleet.json", "missing", {}, "maintenance policy"))
+        rows = [{"id": "s1", "description": body, "metadata": {"repo": "mine/a"}},
+                {"id": "t1", "description": "plain ticket", "metadata": {"repo": "mine/a"}}]
+        with patch.object(scanner.beads, "ready", return_value=rows), \
+                patch.object(scanner, "project_settings",
+                             return_value={"integration_branch": "integration"}), \
+                patch.object(scanner, "ci_workflow_problem", return_value="no CI workflow"), \
+                patch.object(scanner, "mark_ci_wait_stuck") as stuck:
+            scanner.refuse_unmergeable_work("token", [])
+        self.assertEqual([call.args[0]["id"] for call in stuck.call_args_list], ["t1"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,6 +51,9 @@ REFUSED = "refused"
 UNPROVABLE = "unprovable"
 # Our side failed (Sysbox, a pull, a timeout, endoflife.date): retry later.
 DEFERRED = "deferred"
+# A scenario candidate's own scenario failed or could not be set up: it still
+# goes to the owner, marked failing (prove_scenario).
+FAILING = "failing"
 
 # Detection.status values (besides DEFERRED).
 FOUND, CLEAR, NOTE = "found", "clear", "note"
@@ -62,6 +65,8 @@ class Proof:
     detail: str
     # Dockerfiles a host-breakage fix changed, for its pull request.
     dockerfiles: tuple = ()
+    # The end of the run's log, for a scenario candidate that did not pass.
+    log: str = ""
 
 
 @dataclass(frozen=True)
@@ -227,3 +232,30 @@ def prove(workspace, policy, base, *, scope_base=None, required=False, today=Non
     if checked.dockerfiles:
         detail += f" Dockerfiles changed: {', '.join(checked.dockerfiles)}."
     return Proof(PASSED, detail, checked.dockerfiles)
+
+
+def prove_scenario(workspace, policy, *, today=None, client=None):
+    """Run a scenario candidate's own scenario once, at the newest stable engine.
+
+    Used only for the enrollment candidate (maintenance_scenario), whose
+    policy comes from the candidate itself. PASSED and FAILING (the scenario
+    failed, could not be set up, or no engine cycle is in its range) both go
+    to the owner; DEFERRED (ours) retries with backoff.
+    """
+    try:
+        ends = _engine_range(policy, today, client)
+    except Exception as exc:  # noqa: BLE001 - a feed outage is ours, retried later
+        return Proof(DEFERRED, f"endoflife.date did not answer for docker-engine ({exc})")
+    if ends is None:
+        return Proof(FAILING, f"the live check cannot run: {NO_CYCLE} (the host list needs a "
+                              "docker-engine entry)")
+    newest = ends[1]
+    result = live_check.run_scenario(Path(workspace), policy, newest)
+    if result.passed:
+        return Proof(PASSED, f"passed on docker-engine {newest}.")
+    if result.reason == live_check.INFRASTRUCTURE:
+        return Proof(DEFERRED, f"the live check on docker-engine {newest} did not finish: "
+                               f"{_last_line(result.log)}")
+    what = "failed" if result.host_breakage else "could not be set up"
+    return Proof(FAILING, f"the scenario {what} on docker-engine {newest}: "
+                          f"{_last_line(result.log)}", log=result.log[-LOG_TAIL_CHARS:])
