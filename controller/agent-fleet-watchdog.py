@@ -22,7 +22,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fleet import live_check, project, server_beads, view_registry
+from fleet import project, server_beads, view_registry
 
 
 MARKER = "<!-- agent-fleet-watchdog -->"
@@ -51,11 +51,14 @@ BLOCKED_PHASES = {
 # FLEET_SCAN_DEADLINE; the margin copies agent-fleet-scan.py's, and
 # test_agent_fleet_scan checks they agree.
 #
-# After its heartbeat the scan runs at most one live job (a scenario at both
-# ends of the engine range) under an alarm of live_check.live_job_seconds(),
-# then gets one more margin to finish. The next run cannot start until it
-# ends, so that is added too:
-#   4800 + (2 * 6402 + 300) + 300 = 18204s, stale after 18204 + 1800 = 20004s.
+# After its heartbeat the scan may run one live job (a Docker scenario at both
+# ends of the engine range, hours at worst) under its own alarm. That is not
+# in the bound above: the scanner writes LIVE_JOB_FILE with the job's
+# deadline_at (epoch seconds) for as long as the job runs and touches the
+# heartbeat again afterwards. A stale heartbeat is excused while that marker
+# is present and its deadline plus two scan intervals has not passed, so a
+# marker left behind by a killed scan expires on its own.
+LIVE_JOB_FILE = "live-job.json"  # agent-fleet-scan.py, same name
 SCAN_INTERVAL_SECONDS = 900  # agent-fleet-scan.timer OnUnitActiveSec
 VERIFY_DEADLINE_MARGIN_SECONDS = 300  # agent-fleet-scan.py, same name
 DEFAULT_SCAN_STALE_SECONDS = 2700
@@ -69,8 +72,17 @@ def scan_deadline_seconds() -> int:
 def longest_scan_seconds() -> int:
     """The longest a scan may run when it spends its one deadline extension."""
     return (scan_deadline_seconds() + project.VERIFY_TIMEOUT_RANGE[1]
-            + 2 * VERIFY_DEADLINE_MARGIN_SECONDS
-            + live_check.live_job_seconds(2) + VERIFY_DEADLINE_MARGIN_SECONDS)
+            + 2 * VERIFY_DEADLINE_MARGIN_SECONDS)
+
+
+def live_job_excuses(state: Path, now: float) -> bool:
+    """Whether a live job the scanner recorded still accounts for a stale heartbeat."""
+    try:
+        marker = json.loads((state / LIVE_JOB_FILE).read_text())
+        deadline = float(marker["deadline_at"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    return now <= deadline + 2 * SCAN_INTERVAL_SECONDS
 
 
 def scan_stale_seconds() -> int:
@@ -158,7 +170,7 @@ def detect(now: float | None = None) -> list[str]:
     max_scan_age = scan_stale_seconds()
     try:
         age = max(0, int(now - heartbeat.stat().st_mtime))
-        if age > max_scan_age:
+        if age > max_scan_age and not live_job_excuses(state, now):
             problems.append(f"No successful scanner run for over {max_scan_age // 60} minutes")
     except FileNotFoundError:
         problems.append("No successful scanner heartbeat exists")

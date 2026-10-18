@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -209,16 +210,47 @@ class OpsIssueTests(unittest.TestCase):
         verify, and the margins the scanner adds around it."""
         self.assertEqual(watchdog.project.VERIFY_TIMEOUT_RANGE[1], 3600)
         longest = watchdog.longest_scan_seconds()
-        live = 2 * watchdog.live_check.worst_case_seconds() + 300 + 300
-        self.assertEqual(longest, 600 + 3600 + 2 * 300 + live)
+        self.assertEqual(longest, 600 + 3600 + 2 * 300)
         limit = watchdog.scan_stale_seconds()
         self.assertEqual(limit, longest + 2 * watchdog.SCAN_INTERVAL_SECONDS)
-        self.assertEqual(limit, 6600 + live)
+        self.assertEqual(limit, 6600)
         self.assertGreater(limit, watchdog.DEFAULT_SCAN_STALE_SECONDS)
         # Past the old fixed 45 minutes, inside a worst-case scan plus a scan gap: no alert.
         self.assertEqual(self.scan_age_problems(longest + watchdog.SCAN_INTERVAL_SECONDS), [])
         self.assertEqual(self.scan_age_problems(limit + 1),
                          [f"No successful scanner run for over {limit // 60} minutes"])
+
+    def live_job(self, deadline_at):
+        marker = Path(self.tempdir.name) / watchdog.LIVE_JOB_FILE
+        marker.write_text(json.dumps({"started_at": deadline_at - 13000,
+                                      "deadline_at": deadline_at, "kind": "proof",
+                                      "id": "fleet-9"}))
+        self.addCleanup(marker.unlink, missing_ok=True)
+
+    def test_a_scanner_hung_outside_a_live_job_is_stale_at_6600_seconds(self):
+        stale = ["No successful scanner run for over 110 minutes"]
+        self.assertEqual(self.scan_age_problems(6600), [])
+        self.assertEqual(self.scan_age_problems(6601), stale)
+
+    def test_a_live_job_bounds_staleness_by_its_deadline(self):
+        now = 2_000_000_000
+        self.live_job(now + 3600)  # the job may run another hour
+        self.assertEqual(self.scan_age_problems(15000), [])
+        self.live_job(now - 2 * watchdog.SCAN_INTERVAL_SECONDS)  # deadline + 1800 is now
+        self.assertEqual(self.scan_age_problems(15000), [])
+
+    def test_an_expired_or_unreadable_live_job_marker_is_ignored(self):
+        now = 2_000_000_000
+        stale = ["No successful scanner run for over 110 minutes"]
+        # Left behind by a killed scan: its deadline passed more than 1800 s ago.
+        self.live_job(now - 2 * watchdog.SCAN_INTERVAL_SECONDS - 1)
+        self.assertEqual(self.scan_age_problems(6601), stale)
+        (Path(self.tempdir.name) / watchdog.LIVE_JOB_FILE).write_text("{not json")
+        self.assertEqual(self.scan_age_problems(6601), stale)
+
+    def test_the_watchdog_does_not_import_the_live_check(self):
+        source = Path(watchdog.__file__).read_text()
+        self.assertNotIn("live_check", source)
 
     def test_a_candidate_awaiting_its_live_check_is_active_work(self):
         self.assertIn("awaiting-live-proof", watchdog.ACTIVE_PHASES)
@@ -228,16 +260,15 @@ class OpsIssueTests(unittest.TestCase):
         with patch.dict(os.environ, {"FLEET_SCAN_DEADLINE": "800"}):
             os.environ.pop("FLEET_SCAN_STALE_SECONDS", None)
             self.assertEqual(watchdog.scan_deadline_seconds(), 800)
-            live = watchdog.live_check.live_job_seconds(2) + 300
-            self.assertEqual(watchdog.longest_scan_seconds(), 800 + 3600 + 2 * 300 + live)
-            self.assertEqual(watchdog.scan_stale_seconds(), 5000 + live + 2 * 900)
+            self.assertEqual(watchdog.longest_scan_seconds(), 800 + 3600 + 2 * 300)
+            self.assertEqual(watchdog.scan_stale_seconds(), 5000 + 2 * 900)
         with patch.dict(os.environ, {}):
             os.environ.pop("FLEET_SCAN_DEADLINE", None)
             self.assertEqual(watchdog.scan_deadline_seconds(), 600)
 
     def test_scan_stale_setting_still_raises_the_limit(self):
-        with patch.dict(os.environ, {"FLEET_SCAN_STALE_SECONDS": "30000"}):
-            self.assertEqual(watchdog.scan_stale_seconds(), 30000)
+        with patch.dict(os.environ, {"FLEET_SCAN_STALE_SECONDS": "9000"}):
+            self.assertEqual(watchdog.scan_stale_seconds(), 9000)
         with patch.dict(os.environ, {"FLEET_SCAN_STALE_SECONDS": "60"}):
             self.assertEqual(watchdog.scan_stale_seconds(),
                              watchdog.longest_scan_seconds() + 2 * watchdog.SCAN_INTERVAL_SECONDS)

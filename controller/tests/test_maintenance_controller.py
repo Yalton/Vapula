@@ -404,9 +404,15 @@ class MaintenanceControllerTests(unittest.TestCase):
             "repo": "mine/watchtower", "issue": 31, "phase": phase,
             "maintenance_issue": "yes", "maintenance_target_kind": "host_breakage",
             "candidate_branch": "fix/issue-31", "maintenance_check": "scope ok",
+            "conflict_pr": 7, "conflict_head_sha": "pr-head", "conflict_base_sha": "pr-base",
             "live_proof": scanner.json.dumps(record)}}
 
-    def prove_held(self, bead, proof, head="published-sha"):
+    def prove_held(self, bead, proof, head="published-sha", pull=None):
+        """Run one held bead's live proof; the PR has not moved unless `pull` says so."""
+        record = scanner.json.loads(bead["metadata"]["live_proof"])
+        if pull is None:
+            pull = ({"head": {"sha": "published-sha"}} if record["path"] == "refresh"
+                    else {"head": {"sha": "pr-head"}, "base": {"sha": "pr-base"}})
         self.policy_patch.stop()
         with contextlib.ExitStack() as stack:
             def fake(target, name, **kwargs):
@@ -421,6 +427,7 @@ class MaintenanceControllerTests(unittest.TestCase):
             repair = fake(scanner, "queue_retained_repair")
             stuck = fake(scanner, "mark_repair_stuck")
             accept = fake(scanner, "accept_refreshed_head", return_value=True)
+            gitea = fake(scanner, "gitea", return_value=pull)
             conflict = fake(scanner, "finalize_conflict_candidate", return_value=True)
             phase = fake(scanner, "set_phase")
             save = fake(scanner.beads, "set_metadata")
@@ -428,7 +435,7 @@ class MaintenanceControllerTests(unittest.TestCase):
             scanner.prove_pending_candidate(bead, "token")
         return SimpleNamespace(prove=prove, publish=publish, repair=repair, stuck=stuck,
                                accept=accept, conflict=conflict, phase=phase, save=save,
-                               prepare=prepare,
+                               prepare=prepare, gitea=gitea,
                                saved={k: v for c in save.call_args_list
                                       for k, v in c.kwargs.items()})
 
@@ -443,7 +450,11 @@ class MaintenanceControllerTests(unittest.TestCase):
                          ("/projects/c", "published-sha", "fix/issue-31", False))
         self.assertEqual(args[1]["maintenance_check"],
                          "scope ok Live check passed on docker-engine 25.0 and 29.")
-        self.assertEqual(run.saved["live_proof"], "")
+        # The record is cleared in the publish's first phase write, never alone.
+        self.assertEqual(run.publish.call_args.kwargs["live_proof"], "")
+        self.assertEqual(run.publish.call_args.kwargs["maintenance_check"],
+                         "scope ok Live check passed on docker-engine 25.0 and 29.")
+        run.save.assert_not_called()
         run.repair.assert_not_called()
 
     def test_live_phase_refuses_unproves_and_defers(self):
@@ -501,6 +512,92 @@ class MaintenanceControllerTests(unittest.TestCase):
         run.accept.assert_not_called()
         self.assertEqual(scanner.json.loads(run.saved["live_proof"])["status"], "refused")
         run.repair.assert_not_called()
+
+    def test_every_live_proof_outcome_clears_the_record_in_its_phase_write(self):
+        live = scanner.maintenance_live
+        cleared = {"live_proof": "", "live_proof_deferrals": 0, "live_proof_deferred_at": ""}
+        def assert_cleared(kwargs):
+            for key, value in cleared.items():
+                self.assertEqual(kwargs[key], value)
+        run = self.prove_held(self.held("finalize"), live.Proof(live.REFUSED, "failed"))
+        assert_cleared(run.repair.call_args.kwargs)
+        run.save.assert_not_called()
+        run = self.prove_held(self.held("finalize"), live.Proof(live.UNPROVABLE, "no cycle"))
+        assert_cleared(run.stuck.call_args.kwargs)
+        run.save.assert_not_called()
+        run = self.prove_held(self.held("conflict"), live.Proof(live.PASSED, "passed"))
+        assert_cleared(run.phase.call_args.kwargs)
+        self.assertEqual(run.phase.call_args.args[1], scanner.PHASE_CONFLICT_VERIFYING)
+        run.save.assert_not_called()
+        run = self.prove_held(self.held("refresh", pull=7), live.Proof(live.PASSED, "passed"))
+        assert_cleared(run.accept.call_args.kwargs)
+        run.save.assert_not_called()
+
+    def test_a_held_bead_without_its_record_is_marked_stuck(self):
+        now = scanner.datetime(2026, 10, 17, 12, tzinfo=scanner.timezone.utc)
+        orphan = self.held("finalize")
+        orphan["metadata"]["live_proof"] = ""
+        broken = {**self.held("finalize"), "id": "b"}
+        broken["metadata"]["live_proof"] = "{not json"
+        with patch.object(scanner, "mark_repair_stuck") as stuck:
+            self.assertEqual(scanner.pending_live_proofs([orphan, broken], now), [])
+            stuck.assert_not_called()  # no token: only listing
+            self.assertEqual(scanner.pending_live_proofs([orphan, broken], now, "token"), [])
+        self.assertEqual([c.args[0]["id"] for c in stuck.call_args_list], ["fleet-9", "b"])
+        self.assertIn("live-proof record is missing", stuck.call_args.args[2])
+        self.assertEqual(stuck.call_args.kwargs["live_proof"], "")
+
+    def test_a_conflict_proof_whose_pull_moved_is_dropped_for_a_fresh_repair(self):
+        live = scanner.maintenance_live
+        for pull in ({"head": {"sha": "new-head"}, "base": {"sha": "pr-base"}},
+                     {"head": {"sha": "pr-head"}, "base": {"sha": "new-base"}}):
+            run = self.prove_held(self.held("conflict"), live.Proof(live.PASSED, "x"), pull=pull)
+            run.prove.assert_not_called()
+            run.conflict.assert_not_called()
+            run.stuck.assert_not_called()  # not left for a human
+            self.assertEqual(run.gitea.call_args.args[0], "/repos/mine/watchtower/pulls/7")
+            args, kwargs = run.phase.call_args
+            # The state recover_merge_conflicts launches a new bounded repair from.
+            self.assertEqual(args[1], scanner.PHASE_STUCK)
+            self.assertEqual(kwargs["publication_state"], "merge-conflict")
+            self.assertEqual(kwargs["merge_conflict_sha"], pull["head"]["sha"])
+            self.assertEqual(kwargs["live_proof"], "")
+
+    def test_a_refresh_proof_whose_head_moved_is_dropped_before_cloning(self):
+        live = scanner.maintenance_live
+        run = self.prove_held(self.held("refresh", pull=7), live.Proof(live.PASSED, "x"),
+                              pull={"head": {"sha": "newer"}})
+        run.prepare.assert_not_called()
+        run.prove.assert_not_called()
+        run.accept.assert_not_called()
+        self.assertEqual(run.save.call_args.kwargs["live_proof"], "")
+
+    def test_a_refresh_with_no_live_check_left_is_accepted(self):
+        # The scenario was removed (or the repo unenrolled) while it waited.
+        live = scanner.maintenance_live
+        run = self.prove_held(self.held("refresh", pull=7, check="gone"),
+                              live.Proof(live.NONE, ""))
+        self.assertEqual(run.accept.call_args.args[3:5], ("published-sha", "gone"))
+        self.assertNotIn("live_proof", run.saved)
+
+    def test_a_live_job_marks_its_deadline_for_the_watchdog(self):
+        state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, state, True)
+        seen = {}
+        def job(bead, token):
+            seen.update(scanner.json.loads((state / scanner.LIVE_JOB_FILE).read_text()))
+            raise RuntimeError("sysbox gone")
+        with patch.object(scanner, "STATE_DIR", state), \
+                patch.object(scanner, "_set_alarm"), \
+                patch.object(scanner.time, "time", return_value=1000.0), \
+                patch.object(scanner, "prove_pending_candidate", side_effect=job), \
+                patch.object(scanner, "_defer_live_proof"):
+            scanner.run_live_phase("token", [], False, rows=[self.held("finalize")],
+                                   state_dir=state / "maintenance")
+        self.assertEqual(seen, {"started_at": 1000.0, "kind": "proof", "id": "fleet-9",
+                                "deadline_at": 1000.0 + scanner.live_check.live_job_seconds(2)
+                                + scanner.VERIFY_DEADLINE_MARGIN_SECONDS})
+        self.assertFalse((state / scanner.LIVE_JOB_FILE).exists())
 
     def test_pending_proofs_are_oldest_first_and_back_off(self):
         now = scanner.datetime(2026, 10, 17, 12, tzinfo=scanner.timezone.utc)
