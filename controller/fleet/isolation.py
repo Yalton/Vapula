@@ -384,7 +384,7 @@ def _docker_created_at(value: str) -> float | None:
 
 
 def reap_stale_verifiers(max_age_seconds: float = STALE_VERIFIER_SECONDS) -> list[str]:
-    """Remove verifier and Go vendor containers left Created or Exited too long.
+    """Remove verifier, Go vendor and live-check containers left behind too long.
 
     Verifier names are controller-owned and a live verifier is Running, or
     Created/Exited only for the seconds around its run. One older than
@@ -405,7 +405,8 @@ def reap_stale_verifiers(max_age_seconds: float = STALE_VERIFIER_SECONDS) -> lis
     for line in listing.stdout.splitlines():
         name, _, created = line.partition("\t")
         name, created_at = name.strip(), _docker_created_at(created)
-        if not name.startswith(("fleet-verifier-", "fleet-go-vendor-")) or created_at is None:
+        if (not name.startswith(("fleet-verifier-", "fleet-go-vendor-", "fleet-live-check-"))
+                or created_at is None):
             continue
         if now - created_at < max_age_seconds:
             continue

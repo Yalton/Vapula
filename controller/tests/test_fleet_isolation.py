@@ -300,12 +300,14 @@ class IsolationTests(unittest.TestCase):
             "fleet-verifier-00000000000000aa\t2026-10-04 08:00:00 +0000 UTC\n"
             "fleet-verifier-00000000000000bb\t2026-10-04 09:59:00 +0000 UTC\n"
             "fleet-go-vendor-00000000000000ee\t2026-10-04 07:00:00 +0000 UTC\n"
+            "fleet-live-check-0000000000000ff\t2026-10-04 07:00:00 +0000 UTC\n"
             "fleet-worker-00000000000000cc\t2026-10-01 00:00:00 +0000 UTC\n"
             "fleet-verifier-00000000000000dd\tgarbage\n")
         now = isolation._docker_created_at("2026-10-04 10:00:00 +0000 UTC")
         with patch("fleet.isolation.time.time", return_value=now):
             removed = isolation.reap_stale_verifiers()
-        self.assertEqual(removed, ["fleet-verifier-00000000000000aa", "fleet-go-vendor-00000000000000ee"])
+        self.assertEqual(removed, ["fleet-verifier-00000000000000aa", "fleet-go-vendor-00000000000000ee",
+                                   "fleet-live-check-0000000000000ff"])
         self.assertEqual([c.args[0] for c in stop.call_args_list], removed)
         argv = run.call_args.args[0]
         self.assertIn("--all", argv)
