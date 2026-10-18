@@ -6301,6 +6301,62 @@ def act_on_owner_choices(repos, token, bot):
                       f"({one_line(exc, token)})", file=sys.stderr)
 
 
+MAX_OPEN_PULL_PAGES = 20
+
+
+def open_enable_pulls(repos, token):
+    """Open maintenance-enable PRs on tracked repos, as {repo: [{number, html_url}]}.
+
+    This covers the UI's hashed branches, maintenance_choice's fork branch and
+    PRs opened by hand. Cost: one user-wide search of open PRs per scan, paged
+    50 at a time, instead of a listing per tracked repository. The search
+    omits head refs, so a newly seen PR's head is read once and cached (a
+    PR's head ref never changes); PRs no longer open drop out of the cache.
+    """
+    tracked = set(repos)
+    hits = []
+    for page in range(1, MAX_OPEN_PULL_PAGES + 1):
+        batch = gitea(f"/repos/issues/search?type=pulls&state=open&limit=50&page={page}",
+                      token) or []
+        if not batch:  # a server page size below 50 must not end the search early
+            break
+        hits.extend(row for row in batch
+                    if (row.get("repository") or {}).get("full_name") in tracked)
+    path = STATE_DIR / "maintenance" / "open-pull-heads.json"
+    try:
+        heads = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        heads = {}
+    kept, found = {}, {}
+    try:
+        for row in hits:
+            repo, number = row["repository"]["full_name"], row["number"]
+            key = f"{repo}#{number}"
+            head = heads.get(key)
+            if not isinstance(head, str):
+                try:
+                    pull = gitea(f"/repos/{repo}/pulls/{number}", token) or {}
+                except ScanTimeout:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - retried next scan
+                    print(f"  {repo}#{number}: pull request head unavailable "
+                          f"({one_line(exc, token)})", file=sys.stderr)
+                    continue
+                head = (pull.get("head") or {}).get("ref") or ""
+            kept[key] = head
+            if head.startswith(maintenance_choice.ENROLL_BRANCH):
+                found.setdefault(repo, []).append({"number": number,
+                                                   "html_url": row.get("html_url", "")})
+    finally:
+        # Kept even when the scan deadline cuts this short: the heads read so
+        # far are not read again.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(kept, sort_keys=True))
+        temporary.replace(path)
+    return found
+
+
 def run_maintenance_discovery(repos, token, dry_run, live_detections=None):
     """Scan tracked repos independently and update Vapula maintenance state.
 
@@ -6312,6 +6368,15 @@ def run_maintenance_discovery(repos, token, dry_run, live_detections=None):
         known_maintained = maintenance_view.list_repos()
     except Exception:
         known_maintained = {}
+    enable_pulls = {}
+    if not dry_run:
+        try:
+            enable_pulls = open_enable_pulls(repos, token)
+        except ScanTimeout:
+            raise
+        except Exception as exc:  # noqa: BLE001 - enrollment PRs show up next scan
+            print(f"  maintenance enrollment PR search failed ({one_line(exc, token)})",
+                  file=sys.stderr)
     for repo in repos:
         try:
             view_row = known_maintained.get(repo) or {}
@@ -6356,6 +6421,14 @@ def run_maintenance_discovery(repos, token, dry_run, live_detections=None):
                     pull = gitea(f"/repos/{repo}/pulls/{row['pr_number']}", token) or {}
                     setup_closed = pull.get("state") == "closed" and not (pull.get("merged") or pull.get("merged_at"))
                 maintenance_view.not_enrolled(repo, setup_closed=setup_closed)
+            if not dry_run and result["status"] == "not-enrolled" and enable_pulls.get(repo):
+                # Only while the default branch has not opted in: an active
+                # policy is never shown as pending again.
+                pulls = enable_pulls[repo]
+                row = maintenance_view.list_repos().get(repo) or {}
+                if not (row.get("status") == "pending" and
+                        any(pull["number"] == row.get("pr_number") for pull in pulls)):
+                    maintenance_view.pending(repo, max(pulls, key=lambda pull: pull["number"]))
             if not dry_run and result["status"] == "scanned" and result.get("new_issues"):
                 try:
                     queued = queue_decision_assessments(repo, result["new_issues"], token)

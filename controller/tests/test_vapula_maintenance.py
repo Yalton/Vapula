@@ -33,6 +33,7 @@ class GiteaFixture(Client):
         self.fail_write = False
         self.fail_pull_once = False
         self.branch_files = {}
+        self.root_files = ["go.mod"]
 
     def request(self, path, method="GET", payload=None):
         if path == "/repos/o/go":
@@ -40,8 +41,9 @@ class GiteaFixture(Client):
                     "permissions": {"push": self.push}}
         if path == "/repos/o/go/branches/main":
             return {"protected": self.protected, "commit": {"id": "a" * 40}}
-        if path == "/repos/o/go/contents/go.mod?ref=main":
-            return {"type": "file"}
+        if path == "/repos/o/go/contents?ref=main":
+            return [{"name": name, "type": "file"} for name in self.root_files] + [
+                {"name": "cmd", "type": "dir"}]
         if path.startswith("/repos/o/go/contents/.fleet.json?ref=fleet%2F"):
             branch = unquote(path.split("?ref=", 1)[1])
             if branch not in self.branch_files:
@@ -78,7 +80,7 @@ class GiteaFixture(Client):
                 self.fail_pull_once = False
                 raise GiteaError(503, "pull creation unavailable")
             row = {"number": 7, "state": "open", "head": {"ref": payload["head"]},
-                   "base": {"ref": payload["base"]},
+                   "base": {"ref": payload["base"]}, "body": payload["body"],
                    "html_url": "https://gitea.test/o/go/pulls/7"}
             self.pulls.append(row)
             return row
@@ -212,6 +214,102 @@ class EnrollmentAPITests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual({row["number"]: row["state"] for row in body["issues"]},
                          {2: "not-applicable", 11: "pending-default"})
+
+    def enroll(self, settings):
+        return self.call("POST", "/api/maintenance/repos", {"repo": "o/go", "settings": settings})
+
+    def proposed(self):
+        return json.loads(base64.b64decode(self.git.writes[-1]["content"]))
+
+    def test_preview_detects_python_and_suggests_a_verify_command(self):
+        self.git.root_files = ["README.md", "requirements.txt", "main.py"]
+        status, body = self.call("GET", "/api/maintenance/repos/preview?repo=o%2Fgo")
+        self.assertEqual(status, 200)
+        self.assertEqual((body["ecosystem"], body["ecosystems_available"]), ("python", ["python"]))
+        self.assertEqual(body["verify_command"], "python -m compileall -q .")
+        for manifest in ("pyproject.toml", "Pipfile", "setup.py"):
+            self.git.root_files = [manifest]
+            self.assertEqual(self.call("GET", "/api/maintenance/repos/preview?repo=o%2Fgo")[1][
+                "ecosystem"], "python")
+
+    def test_python_enrollment_writes_ecosystem_and_verify_command(self):
+        self.git.root_files = ["pyproject.toml"]
+        status, _ = self.enroll({"ecosystem": "python",
+                                 "verify_command": "python -m compileall -q main.py modules"})
+        self.assertEqual(status, 201)
+        proposed = self.proposed()
+        self.assertEqual(proposed["maintenance"]["ecosystems"], ["python"])
+        self.assertEqual(proposed["verify_command"], "python -m compileall -q main.py modules")
+        self.assertEqual(project.maintenance_policy(json.dumps(proposed))["ecosystem"], "python")
+        self.assertIn("enables Python dependency", self.git.pulls[0]["body"])
+
+    def test_python_enrollment_defaults_to_the_suggested_verify_command(self):
+        self.git.root_files = ["setup.py"]
+        self.assertEqual(self.enroll({})[0], 201)
+        self.assertEqual(self.proposed()["verify_command"], "python -m compileall -q .")
+
+    def test_existing_verify_command_is_prefilled_and_preserved(self):
+        self.git.root_files = ["requirements.txt"]
+        self.git.files["verify_command"] = "make check"
+        self.assertEqual(self.call("GET", "/api/maintenance/repos/preview?repo=o%2Fgo")[1][
+            "verify_command"], "make check")
+        self.assertEqual(self.enroll({"verify_command": "make check"})[0], 201)
+        self.assertEqual(self.proposed()["verify_command"], "make check")
+        self.git.root_files = ["requirements.txt"]
+        self.git.files["verify_command"] = "  make check"
+        self.git.branch_files.clear()
+        self.git.pulls.clear()
+        self.assertEqual(self.enroll({"verify_command": "make check"})[0], 201)
+        self.assertEqual(self.proposed()["verify_command"], "  make check")
+        self.git.branch_files.clear()
+        self.git.pulls.clear()
+        self.assertEqual(self.enroll({"verify_command": "make test"})[0], 201)
+        self.assertEqual(self.proposed()["verify_command"], "make test")
+
+    def test_go_enrollment_keeps_the_fleet_verify_default(self):
+        self.enroll({})
+        proposed = self.proposed()
+        self.assertEqual(proposed["maintenance"]["ecosystems"], ["go"])
+        self.assertNotIn("verify_command", proposed)
+        self.assertIn("enables Go dependency", self.git.pulls[0]["body"])
+
+    def test_invalid_verify_command_is_rejected(self):
+        self.git.root_files = ["requirements.txt"]
+        for command in ("", "  ", "make\nrm -rf /", "make\rcheck", "make\tcheck", "make\x00",
+                        "make\x7f", "x" * 501, 3):
+            status, body = self.enroll({"verify_command": command})
+            self.assertEqual(status, 400, command)
+            self.assertIn("verify_command", json.dumps(body))
+        self.assertEqual(self.git.writes, [])
+        self.assertEqual(self.enroll({"verify_command": "x" * 500})[0], 201)
+
+    def test_both_ecosystems_require_the_owner_to_choose(self):
+        self.git.root_files = ["go.mod", "requirements.txt"]
+        body = self.call("GET", "/api/maintenance/repos/preview?repo=o%2Fgo")[1]
+        self.assertIsNone(body["ecosystem"])
+        self.assertEqual(body["ecosystems_available"], ["go", "python"])
+        status, reply = self.enroll({})
+        self.assertEqual(status, 400)
+        self.assertIn("Choose Go or Python", json.dumps(reply))
+        self.assertEqual(self.git.writes, [])
+        self.assertEqual(self.enroll({"ecosystem": "go"})[0], 201)
+        self.assertEqual(self.proposed()["maintenance"]["ecosystems"], ["go"])
+
+    def test_undetected_ecosystem_is_rejected(self):
+        self.git.root_files = ["README.md"]
+        status, body = self.call("GET", "/api/maintenance/repos/preview?repo=o%2Fgo")
+        self.assertEqual(status, 400)
+        self.assertIn("Only Go or Python repositories are supported.", json.dumps(body))
+        self.git.root_files = ["go.mod"]
+        for ecosystem in ("python", "rust", ["go"]):
+            self.assertEqual(self.enroll({"ecosystem": ecosystem})[0], 400, ecosystem)
+        self.assertEqual(self.git.writes, [])
+
+    def test_scan_records_the_policy_ecosystem(self):
+        maintenance_view.scan("o/go", {"status": "current", "ecosystem": "python",
+                                        "inventory": {"modules": []}})
+        self.assertEqual(self.call("GET", "/api/maintenance/repos")[1]["repos"]["o/go"][
+            "ecosystem"], "python")
 
     def test_unenroll_pauses_new_work_and_proposes_protected_branch_change(self):
         self.git.files["maintenance"] = {"enabled": True, "ecosystems": ["go"]}

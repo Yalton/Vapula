@@ -829,7 +829,8 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
             if previous.get("live_lead"):
                 live["lead"] = previous["live_lead"]
     if not due and not upkeep_due:
-        current = {"status": "current", "inventory": previous.get("inventory"),
+        current = {"status": "current", "ecosystem": policy["ecosystem"],
+                   "inventory": previous.get("inventory"),
                    "last_scan": previous.get("last_security_scan", ""),
                    "next_scan": next_due,
                    "deferred": previous.get("deferred", 0)}
@@ -838,7 +839,8 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
         if lead_gap:
             current["upkeep_gaps"] = [lead_gap]
         return current
-    result = {"status": "scanned", "inventory": previous.get("inventory"),
+    result = {"status": "scanned", "ecosystem": policy["ecosystem"],
+              "inventory": previous.get("inventory"),
               "created": 0, "upkeep_created": False, "deferred": previous.get("deferred", 0),
               "last_scan": last, "next_scan": next_due}
     if live:

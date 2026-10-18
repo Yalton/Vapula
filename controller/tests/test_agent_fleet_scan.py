@@ -7340,6 +7340,95 @@ class MaintenancePauseTests(unittest.TestCase):
             self.assertEqual(scan.maintenance_view.list_repos()["o/go"]["status"], "maintained")
 
 
+    SEARCH = "/repos/issues/search?type=pulls&state=open&limit=50&page=1"
+    SEARCH_END = "/repos/issues/search?type=pulls&state=open&limit=50&page=2"
+
+    def test_externally_opened_enable_pr_is_shown_pending(self):
+        heads = {"/repos/o/py/pulls/1": "fleet/maintenance-enable",
+                 "/repos/o/py/pulls/2": "feature"}
+        calls = []
+        def api(path, token, method="GET", payload=None):
+            calls.append(path)
+            if path == self.SEARCH_END:
+                return []
+            if path == self.SEARCH:
+                return [{"number": number, "html_url": f"https://gitea.test/{repo}/pulls/{number}",
+                         "repository": {"full_name": repo}}
+                        for repo, number in (("o/py", 1), ("o/py", 2), ("other/x", 3))]
+            if path in heads:
+                return {"head": {"ref": heads[path]}}
+            raise AssertionError(path)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"FLEET_MAINTENANCE_VIEW": str(Path(directory) / "maintenance.json")}), \
+                patch.object(scan, "STATE_DIR", Path(directory)), \
+                patch.object(scan, "fetch_file_for_preflight", return_value=None), \
+                patch.object(scan, "gitea", side_effect=api):
+            self.assertFalse(scan.run_maintenance_discovery(["o/py"], "token", False))
+            self.assertFalse(scan.run_maintenance_discovery(["o/py"], "token", False))
+            row = scan.maintenance_view.list_repos()["o/py"]
+        self.assertEqual((row["status"], row["pr_number"]), ("pending", 1))
+        self.assertEqual(row["pr_url"], "https://gitea.test/o/py/pulls/1")
+        self.assertEqual(len(row["events"]), 1)
+        # Head refs are read once; the later read of #1 is the existing check
+        # whether a pending enrollment PR was closed.
+        self.assertEqual(calls, [self.SEARCH, self.SEARCH_END, "/repos/o/py/pulls/1",
+                                 "/repos/o/py/pulls/2", self.SEARCH, self.SEARCH_END,
+                                 "/repos/o/py/pulls/1"])
+
+    def test_enable_pr_heads_read_before_a_timeout_are_kept(self):
+        def api(path, token, method="GET", payload=None):
+            if path == self.SEARCH:
+                return [{"number": number, "repository": {"full_name": "o/py"}}
+                        for number in (1, 2)]
+            if path == self.SEARCH_END:
+                return []
+            if path == "/repos/o/py/pulls/1":
+                return {"head": {"ref": "feature"}}
+            raise scan.ScanTimeout("deadline")
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(scan, "STATE_DIR", Path(directory)), \
+                patch.object(scan, "gitea", side_effect=api):
+            with self.assertRaises(scan.ScanTimeout):
+                scan.open_enable_pulls(["o/py"], "token")
+            cached = json.loads((Path(directory) / "maintenance" / "open-pull-heads.json").read_text())
+        self.assertEqual(cached, {"o/py#1": "feature"})
+
+    def test_open_enable_pr_does_not_regress_a_maintained_repo(self):
+        from fleet import maintenance_upkeep as upkeep
+        enabled = json.dumps({"maintenance": {"enabled": True, "ecosystems": ["go"]}})
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"FLEET_MAINTENANCE_VIEW": str(Path(directory) / "maintenance.json")}), \
+                patch.object(scan, "STATE_DIR", Path(directory)):
+            scan.maintenance_view.scan("o/go", {"status": "current", "inventory": {"modules": []}})
+            def file_at_ref(repo, path, token, ref=None):
+                return enabled if path == ".fleet.json" else "module o/go\n\ngo 1.20\n"
+            def api(path, token, method="GET", payload=None):
+                if path == self.SEARCH_END:
+                    return []
+                if path == self.SEARCH:
+                    return [{"number": 4, "html_url": "https://gitea.test/o/go/pulls/4",
+                             "repository": {"full_name": "o/go"}}]
+                if path == "/repos/o/go/pulls/4":
+                    return {"head": {"ref": "fleet/maintenance-enable-0123456789ab"}}
+                if path == "/repos/o/go":
+                    return {"default_branch": "main"}
+                if path == "/repos/o/go/branches/main":
+                    return {"protected": True, "commit": {"id": "a" * 40}}
+                raise AssertionError(path)
+            with patch.object(scan, "fetch_file_for_preflight", side_effect=file_at_ref), \
+                    patch.object(scan, "gitea", side_effect=api), \
+                    patch("fleet.maintenance_go.go_inventory", return_value={"modules": []}), \
+                    patch.object(scan.maintenance, "findings", return_value=[]), \
+                    patch.object(scan.maintenance, "pending_findings", return_value=0), \
+                    patch.object(upkeep, "PRODUCERS", [producer for producer in upkeep.PRODUCERS
+                                                       if producer is not upkeep.scenario_enrollment]):
+                self.assertFalse(scan.run_maintenance_discovery(["o/go"], "token", False))
+            row = scan.maintenance_view.list_repos()["o/go"]
+        self.assertEqual(row["status"], "maintained")
+        self.assertEqual(row["ecosystem"], "go")
+        self.assertNotIn("pr_number", row)
+        self.assertFalse(any(event["kind"] == "setup" for event in row["events"]))
+
 class RepoFailureIsolationTests(unittest.TestCase):
     def test_missing_repo_does_not_abort_conflict_recovery(self):
         calls = []

@@ -13,12 +13,29 @@ import re
 from urllib.parse import quote
 
 from fleet import maintenance_view, project
-from fleet import maintenance
+from fleet import maintenance, maintenance_ecosystems
 from vapula.gitea import GiteaError
 
 
 class EnrollmentError(ValueError):
     pass
+
+
+ECOSYSTEM_NAMES = {"go": "Go", "python": "Python"}
+# Prefilled for a Python repository whose .fleet.json names no verify_command;
+# the fleet default runs tests/ with unittest, which many projects lack.
+PYTHON_VERIFY_SUGGESTION = "python -m compileall -q ."
+
+
+MAX_VERIFY_COMMAND = 500
+
+
+def _verify_command(value):
+    if (not isinstance(value, str) or not value.strip() or len(value) > MAX_VERIFY_COMMAND
+            or re.search(r"[\x00-\x1f\x7f]", value)):
+        raise EnrollmentError(f"verify_command must be a non-empty single-line command of at most "
+                              f"{MAX_VERIFY_COMMAND} characters.")
+    return value.strip()
 
 
 def _file(git, repo, branch):
@@ -82,14 +99,12 @@ def preview(git, repo, *, excluded_org="fleet"):
     branch = git.request(f"/repos/{repo}/branches/{quote(default, safe='')}") or {}
     if branch.get("protected") is not True:
         raise EnrollmentError("Protect the default branch in Gitea before enrollment.")
-    try:
-        go_mod = git.request(f"/repos/{repo}/contents/go.mod?ref={quote(default, safe='')}")
-    except GiteaError as exc:
-        if exc.status == 404:
-            raise EnrollmentError("Only Go repositories with go.mod are supported.") from None
-        raise
-    if not isinstance(go_mod, dict) or go_mod.get("type") != "file":
-        raise EnrollmentError("Only Go repositories with a regular go.mod are supported.")
+    root = git.request(f"/repos/{repo}/contents?ref={quote(default, safe='')}") or []
+    names = [row["name"] for row in root if isinstance(row, dict) and row.get("type") == "file"
+             and isinstance(row.get("name"), str)] if isinstance(root, list) else []
+    available = [name for name in maintenance_ecosystems.detect(names) if name in ECOSYSTEM_NAMES]
+    if not available:
+        raise EnrollmentError("Only Go or Python repositories are supported.")
     config, sha = _file(git, repo, default)
     try:
         existing = project.maintenance_policy(json.dumps(config))
@@ -101,7 +116,12 @@ def preview(git, repo, *, excluded_org="fleet"):
         raise EnrollmentError("Could not identify the protected default-branch commit.")
     return {"repo": info["full_name"], "default_branch": default,
             "default_sha": base_sha,
-            "ecosystem": "go", "upstream": ((config.get("maintenance") or {}).get("upstream") or ""),
+            # Both manifests present: no default, the owner chooses.
+            "ecosystem": available[0] if len(available) == 1 else None,
+            "ecosystems_available": available,
+            "verify_command": (config["verify_command"] if isinstance(config.get("verify_command"), str)
+                               else PYTHON_VERIFY_SUGGESTION if "python" in available else ""),
+            "upstream": ((config.get("maintenance") or {}).get("upstream") or ""),
             "enrolled": existing is not None, "config": config, "config_sha": sha}
 
 
@@ -110,9 +130,17 @@ def enroll(git, repo, settings, *, excluded_org="fleet"):
     if checked["enrolled"]:
         raise EnrollmentError("This repository is already maintained.")
     if not isinstance(settings, dict) or set(settings) - {
-            "upstream", "security_scan", "upkeep_scan", "max_new_issues"}:
+            "upstream", "security_scan", "upkeep_scan", "max_new_issues",
+            "ecosystem", "verify_command"}:
         raise EnrollmentError("Invalid maintenance settings.")
-    block = {"enabled": True, "ecosystems": ["go"],
+    ecosystem = settings.get("ecosystem") or checked["ecosystem"]
+    if ecosystem is None:
+        raise EnrollmentError("Choose Go or Python for this repository.")
+    if not isinstance(ecosystem, str) or ecosystem not in checked["ecosystems_available"]:
+        name = ECOSYSTEM_NAMES.get(ecosystem) if isinstance(ecosystem, str) else None
+        raise EnrollmentError(f"No {name} manifest was found at the repository root." if name
+                              else "Only Go or Python repositories are supported.")
+    block = {"enabled": True, "ecosystems": [ecosystem],
              "security_scan": settings.get("security_scan", "daily"),
              "upkeep_scan": settings.get("upkeep_scan", "monthly"),
              "max_new_issues": settings.get("max_new_issues", 5)}
@@ -124,6 +152,16 @@ def enroll(git, repo, settings, *, excluded_org="fleet"):
     except ValueError as exc:
         raise EnrollmentError(str(exc)) from None
     config = {**checked["config"], "maintenance": block}
+    # Python needs a command the verifier can run; Go keeps the fleet default
+    # unless the owner sends one. An unchanged command is left as written.
+    command = settings.get("verify_command")
+    if command is None and ecosystem == "python":
+        command = checked["verify_command"]
+    if command is not None:
+        command = _verify_command(command)
+        existing = checked["config"].get("verify_command")
+        if not (isinstance(existing, str) and existing.strip() == command):
+            config["verify_command"] = command
     default = checked["default_branch"]
     content = (json.dumps(config, indent=2, sort_keys=True) + "\n").encode()
     branch_key = hashlib.sha256(repo.encode() + b"\0" + checked["default_sha"].encode() +
@@ -138,8 +176,9 @@ def enroll(git, repo, settings, *, excluded_org="fleet"):
     _proposal_file(git, repo, checked, head, config, "Propose fleet maintenance enrollment")
     pull = git.open_pull(repo, head=head, base=default,
                          title="Enroll repository in Fleet maintenance",
-                         body=("Owner review required. This PR enables Go dependency and advisory "
-                               "maintenance after it merges into the protected default branch. "
+                         body=(f"Owner review required. This PR enables {ECOSYSTEM_NAMES[ecosystem]} "
+                               "dependency and advisory maintenance after it merges into the "
+                               "protected default branch. "
                                "The fleet will not merge this PR."))
     maintenance_view.pending(repo, pull)
     return pull

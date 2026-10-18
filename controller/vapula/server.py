@@ -352,7 +352,8 @@ class App:
         except GiteaError:
             return self._json(502, {"error": "Could not check the repository in Gitea."})
         return self._json(200, {key: checked[key] for key in (
-            "repo", "default_branch", "ecosystem", "upstream", "enrolled")})
+            "repo", "default_branch", "ecosystem", "ecosystems_available", "verify_command",
+            "upstream", "enrolled")})
 
     def _maintenance_enroll(self, payload=None, query=None):
         if not isinstance(payload, dict) or not isinstance(payload.get("repo"), str):
