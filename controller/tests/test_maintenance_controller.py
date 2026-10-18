@@ -146,6 +146,52 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertIn("resolved module is clear", body)
         self.assertNotIn("Closes #2", body)
 
+    def test_maintenance_pr_carries_the_worker_explanation_and_what_users_lose(self):
+        body = scanner.pull_request_payload({
+            "issue": 2, "maintenance_issue": "yes",
+            "maintenance_check": "live check passed. Dockerfiles changed: Dockerfile.",
+            "maintenance_users_lose": "The --notify flag.",
+            "maintenance_explanation": "Dropped Go 1.21 builds.\nCloses #9\n```\nfixes #10"},
+            "fix/issue-2", "integration")["body"]
+        self.assertTrue(body.startswith("Refs #2\n"))
+        self.assertIn("Dockerfiles changed: Dockerfile.", body)
+        self.assertIn("What users lose:\n\n```\nThe --notify flag.\n```", body)
+        self.assertIn("The worker's explanation:\n\n```\nDropped Go 1.21 builds.", body)
+        # The worker cannot close the fence its text sits in.
+        self.assertEqual(body.count("```"), 4)
+        self.assertTrue(body.rstrip().endswith("fixes #10\n```"))
+        self.assertEqual(scanner.pull_work_ref("mine/a", {"body": body}),
+                         scanner.sync.external_ref("mine/a", 2))
+
+    def test_pr_without_maintenance_text_adds_no_sections(self):
+        body = scanner.pull_request_payload({"issue": 2, "maintenance_issue": "yes",
+                                             "maintenance_explanation": "  "},
+                                            "fix/issue-2", "integration")["body"]
+        self.assertEqual(body, "Refs #2")
+        ordinary = scanner.pull_request_payload({"issue": 2, "maintenance_explanation": "x"},
+                                                "fix/issue-2", "integration")["body"]
+        self.assertEqual(ordinary, "Closes #2")
+
+    def test_read_explanation_removes_the_file_and_ignores_bad_ones(self):
+        name = scanner.maintenance.EXPLANATION_FILE
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, name)
+            self.assertEqual(scanner.maintenance.read_explanation(directory), "")
+            path.write_text("  Why v2.6.1.\n")
+            self.assertEqual(scanner.maintenance.read_explanation(directory), "Why v2.6.1.")
+            self.assertFalse(path.exists())
+            path.write_text("x" * (scanner.maintenance.MAX_EXPLANATION_CHARS + 1))
+            self.assertEqual(scanner.maintenance.read_explanation(directory), "")
+            self.assertFalse(path.exists())
+            target = Path(directory, "secret")
+            target.write_text("not for the pull request")
+            path.symlink_to(target)
+            self.assertEqual(scanner.maintenance.read_explanation(directory), "")
+            self.assertFalse(path.is_symlink())
+            self.assertTrue(target.exists())
+            path.mkdir()
+            self.assertEqual(scanner.maintenance.read_explanation(directory), "")
+
     def test_refreshed_head_requires_source_verification_before_accepting_sha(self):
         old, head = "a" * 40, "b" * 40
         bead = {"id": "b1", "status": "in_progress", "metadata": {
@@ -822,8 +868,12 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertIn("oldest supported host version", broken)
         self.assertIn("name the host change this answers", broken)
         self.assertIn("not change .fleet.json or anything in the live-check scenario script's", broken)
+        for step in (retired, broken):
+            self.assertTrue(step.endswith(scanner.EXPLANATION_STEP))
+            self.assertIn(scanner.maintenance.EXPLANATION_FILE, step)
         advisory = scanner.maintenance_step("<!-- maintenance:abc -->")
         self.assertIn(scanner.maintenance.REGRESSION_FILE, advisory)
+        self.assertNotIn(scanner.maintenance.EXPLANATION_FILE, advisory)
         self.assertNotIn("pre-release", advisory)
         self.assertEqual(scanner.maintenance_step("plain ticket"), "")
 
@@ -2099,6 +2149,8 @@ class OwnerChoiceControllerTests(unittest.TestCase):
             self.assertIn(scanner.UPKEEP_STEPS[f"owner_decision:{choice}"], step)
             self.assertNotIn("recommendation", step.split("\n", 1)[0])
             self.assertIn("unresolved", step)
+            self.assertTrue(step.endswith(scanner.EXPLANATION_STEP))
+        self.assertNotIn(scanner.maintenance.EXPLANATION_FILE, scanner.OWNER_DECISION_STEP)
         self.assertIn("What users lose", scanner.UPKEEP_STEPS["owner_decision:remove"])
         self.assertIn("one new direct dependency", scanner.UPKEEP_STEPS["owner_decision:swap"])
         fork = scanner.maintenance_step(body, {"maintenance_choice": "fork",

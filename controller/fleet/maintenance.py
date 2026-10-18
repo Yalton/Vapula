@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import urllib.error
@@ -34,6 +35,9 @@ GITHUB = "https://api.github.com"
 MAX_NEW_ISSUES = 5
 OUTCOME_FILE = ".fleet-maintenance-outcome.json"
 REGRESSION_FILE = ".fleet-maintenance-regression.json"
+# The worker's explanation of an upkeep change, copied into its pull request.
+EXPLANATION_FILE = ".fleet-maintenance-explanation.md"
+MAX_EXPLANATION_CHARS = 6000
 # Advisory targets, then the upkeep kinds filed by maintenance_upkeep.
 TARGET_KINDS = frozenset({"dependency", "application", "end_of_support",
                           "host_breakage", "owner_decision", "missing_lockfile",
@@ -611,6 +615,34 @@ def read_outcome(workspace, kind=None):
             or not 20 <= len(outcome["evidence"].strip()) <= 4000):
         raise ValueError("invalid maintenance outcome")
     return {"status": outcome["status"], "evidence": outcome["evidence"].strip()}
+
+
+def read_explanation(workspace):
+    """The worker's explanation for the pull request, or "".
+
+    The file is always removed, so it is never committed. A missing, linked,
+    oversized or empty file gives "": the explanation informs the owner and
+    never blocks a candidate.
+    """
+    path = Path(workspace) / EXPLANATION_FILE
+    text = ""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return ""
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return ""
+            text = handle.read(MAX_EXPLANATION_CHARS * 4 + 1)
+    except OSError:
+        return ""
+    finally:
+        try:
+            path.unlink()  # a symlink is removed, never its target
+        except OSError:
+            pass
+    text = text.strip()
+    return text if len(text) <= MAX_EXPLANATION_CHARS else ""
 
 
 def post_assessment(repo, number, bead_id, outcome, token, gitea):

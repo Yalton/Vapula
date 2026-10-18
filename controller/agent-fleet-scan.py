@@ -4173,11 +4173,18 @@ def pull_request_payload(metadata, branch, base):
         return {"title": metadata.get("issue_title") or f"Bead {source[1]}",
                 "body": bead_work.pr_body(source[1]), "head": branch, "base": base}
     maintenance_check = metadata.get("maintenance_check", "")
+    body = (f"{'Refs' if metadata.get('maintenance_issue') == 'yes' else 'Closes'} "
+            f"#{metadata['issue']}" +
+            (f"\n\nMaintenance check: {maintenance_check}" if maintenance_check else ""))
+    if metadata.get("maintenance_issue") == "yes":
+        # Worker text is fenced: an issue reference or closing keyword in it
+        # must not link or close anything.
+        for heading, key in (("What users lose", "maintenance_users_lose"),
+                             ("The worker's explanation", "maintenance_explanation")):
+            if (metadata.get(key) or "").strip():
+                body += f"\n\n{heading}:\n\n{maintenance_scenario.fence(metadata[key].strip())}"
     return {"title": metadata.get("issue_title") or f"Fix issue {metadata['issue']}",
-            "body": (f"{'Refs' if metadata.get('maintenance_issue') == 'yes' else 'Closes'} "
-                     f"#{metadata['issue']}" +
-                     (f"\n\nMaintenance check: {maintenance_check}" if maintenance_check else "")),
-            "head": branch, "base": base}
+            "body": body, "head": branch, "base": base}
 
 
 def commit_subject(metadata, ci):
@@ -4826,6 +4833,12 @@ def _finalize_terminal_candidate(bead, token):
                 metadata = {**metadata, "maintenance_users_lose": users_lose}
                 Path(workspace, maintenance.OUTCOME_FILE).unlink(missing_ok=True)
         if metadata.get("maintenance_issue") == "yes":
+            # Read and removed before import, so it is never committed. A
+            # repair worker that writes none keeps the earlier explanation.
+            explanation = maintenance.read_explanation(workspace)
+            if explanation:
+                beads.set_metadata(bead["id"], maintenance_explanation=explanation)
+                metadata = {**metadata, "maintenance_explanation": explanation}
             if metadata.get("maintenance_outcome_status"):
                 outcome = {"status": metadata["maintenance_outcome_status"],
                            "evidence": metadata["maintenance_outcome_evidence"]}
@@ -5710,6 +5723,16 @@ SCENARIO_STEP = (
     + MAINTENANCE_DISCOVERY_RULE + "\n")
 
 
+# Appended to every upkeep step that changes code: the controller reads the
+# file before import and puts it in the pull request.
+EXPLANATION_STEP = (
+    f"Also write that final-report explanation (everything the steps above ask your "
+    f"final report to name or list) to {maintenance.EXPLANATION_FILE} in the workdir as "
+    f"Markdown, at most {maintenance.MAX_EXPLANATION_CHARS} characters. The controller "
+    "copies it into the pull request description and removes the file, so it is never "
+    "committed.\n")
+
+
 def maintenance_step(body, metadata=None):
     """Worker instructions for a maintenance issue, by its target kind.
 
@@ -5733,7 +5756,7 @@ def maintenance_step(body, metadata=None):
             step += (f"The fork is {metadata.get('maintenance_fork', '')}; clone URL "
                      f"{metadata.get('maintenance_fork_clone', '')}; module path "
                      f"{metadata.get('maintenance_fork_module', '')}.\n")
-        return step
+        return step + EXPLANATION_STEP
     if (maintenance.target_from_issue(body) or {}).get("kind") == maintenance_scenario.KIND:
         return SCENARIO_STEP
     step = ("For this maintenance issue, establish whether the source is affected. "
@@ -5744,7 +5767,7 @@ def maintenance_step(body, metadata=None):
             "Never call an uncertain finding fixed. " + MAINTENANCE_DISCOVERY_RULE + "\n")
     kind = (maintenance.target_from_issue(body) or {}).get("kind")
     if kind in UPKEEP_STEPS:
-        return step + UPKEEP_STEPS[kind]
+        return step + UPKEEP_STEPS[kind] + EXPLANATION_STEP
     if kind != "application":
         step += REACHABILITY_RULES
     return step + ("For an application security patch, add a focused regression check "

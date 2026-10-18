@@ -3173,6 +3173,46 @@ class UnchangedWorkerRetryTests(unittest.TestCase):
             stuck.assert_called_once()
             self.assertIn("owner-decision", stuck.call_args.args[2])
 
+    def test_maintenance_explanation_is_kept_and_never_imported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, scan.maintenance.EXPLANATION_FILE).write_text(
+                "Moved kiloton to v2.6.1, the oldest supported release.\n")
+            bead = self._bead(candidate_workspace=directory, candidate_branch="fix/issue-12",
+                              starting_sha="base", maintenance_issue="yes",
+                              maintenance_target_kind="end_of_support",
+                              **worker_metadata(conversation="worker-12"))
+            imported = []
+
+            def import_candidate(workspace, *args, **kwargs):
+                imported.append(Path(workspace, scan.maintenance.EXPLANATION_FILE).exists())
+
+            with patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
+                 patch.object(scan.isolation, "stop_worker"), \
+                 patch.object(scan.recovery, "import_candidate", side_effect=import_candidate), \
+                 patch("builtins.print"), \
+                 patch.object(scan.beads, "set_metadata") as metadata, \
+                 patch.object(scan, "requeue_unchanged_normal_worker", return_value=True):
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+            self.assertEqual(imported, [False])
+            self.assertIn("Moved kiloton to v2.6.1, the oldest supported release.",
+                          [c.kwargs.get("maintenance_explanation") for c in metadata.call_args_list])
+
+    def test_a_worker_without_an_explanation_keeps_the_earlier_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bead = self._bead(candidate_workspace=directory, candidate_branch="fix/issue-12",
+                              starting_sha="base", maintenance_issue="yes",
+                              maintenance_explanation="From the first worker.",
+                              **worker_metadata(conversation="worker-12"))
+            with patch.object(scan.isolation, "terminal_status", return_value="FINISHED"), \
+                 patch.object(scan.isolation, "stop_worker"), \
+                 patch.object(scan.recovery, "import_candidate", return_value=None), \
+                 patch("builtins.print"), \
+                 patch.object(scan.beads, "set_metadata") as metadata, \
+                 patch.object(scan, "requeue_unchanged_normal_worker", return_value=True):
+                self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+            self.assertFalse(any("maintenance_explanation" in c.kwargs
+                                 for c in metadata.call_args_list))
+
     def test_invalid_maintenance_outcome_requeues_instead_of_replaying(self):
         # vap-10hf: a malformed outcome raised on every scan and never finished.
         with tempfile.TemporaryDirectory() as directory:

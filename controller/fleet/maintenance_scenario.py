@@ -181,7 +181,8 @@ def verify_change(workspace, starting_sha):
                   "documentation in the repository"), policy
 
 
-def _fence(text):
+def fence(text):
+    """*text* in a code block, so Markdown, issue references and closing keywords stay inert."""
     return "```\n" + (text or "").replace("```", "'''") + "\n```"
 
 
@@ -205,6 +206,6 @@ def pull_request_payload(metadata, branch, base):
         lines += ["", f"Controller check: {metadata['maintenance_check']}"]
     lines += ["", f"Live check: {result}"]
     if not passed and metadata.get("live_proof_log"):
-        lines += ["", "End of the live-check log:", _fence(metadata["live_proof_log"])]
+        lines += ["", "End of the live-check log:", fence(metadata["live_proof_log"])]
     lines += ["", OWNER_MERGE_MARKER]
     return {"title": title, "body": "\n".join(lines), "head": branch, "base": base}
