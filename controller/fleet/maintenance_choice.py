@@ -326,6 +326,10 @@ def verify_choice_change(workspace, starting_sha, component, choice, *, ecosyste
         if not fork:
             return False, "the fork this candidate should use is not recorded"
         allowed = frozenset({fork})
+    if choice in (SWAP, FORK):
+        problem = _resolution_problem(changed, show, after)
+        if problem:
+            return False, f"{choice} candidate {problem}"
     refusal = maintenance._growth_refusal(root, adapter, starting_sha, scope_base, paths,
                                           allowed, choice)
     if refusal:
@@ -380,6 +384,38 @@ def _go_replaces(go_mod):
 _PY_DECLARATIONS = re.compile(r"(?:.*/)?(?:pyproject\.toml|Pipfile|setup\.py|setup\.cfg|"
                               r"requirements[^/]*\.txt)")
 _URL = re.compile(r"(?:git\+)?(?:https?|ssh|file)://[^\s\"',;\]\)]+")
+
+
+# Files that change where a dependency resolves from without being the
+# manifest this check reads: go.work overrides go.mod's replaces; uv.toml,
+# pip.conf, pip-tools inputs and constraints files redirect pip or uv.
+_RESOLUTION_FILES = re.compile(r"(?:.*/)?(?:go\.work|uv\.toml|pip\.conf|[^/]*\.in|"
+                               r"constraints[^/]*\.txt)")
+_REQUIREMENTS = re.compile(r"(?:.*/)?requirements[^/]*\.txt")
+# Requirements-file options that pull in another file or another index.
+_REQUIREMENT_OPTION = re.compile(
+    r"\s*(?:-r|-c|-i|-f|--requirement|--constraint|--index-url|--extra-index-url|"
+    r"--find-links)(?:[\s=]|$)")
+
+
+def _resolution_problem(changed, show, after):
+    """Why a swap or fork candidate may change where dependencies resolve from, or "".
+
+    The fork check reads go.mod and the Python declaration files; anything
+    that could redirect resolution around them is refused outright.
+    """
+    touched = [name for name in changed if _RESOLUTION_FILES.fullmatch(name)]
+    if touched:
+        return f"changes dependency resolution files: {', '.join(touched[:5])}"
+    for name in changed:
+        if not _REQUIREMENTS.fullmatch(name):
+            continue
+        before = set((show(name) or "").splitlines())
+        options = [line.strip() for line in (after(name) or "").splitlines()
+                   if line not in before and _REQUIREMENT_OPTION.match(line)]
+        if options:
+            return f"adds requirement options to {name}: {', '.join(options[:3])}"
+    return ""
 
 
 def _normal_url(url):

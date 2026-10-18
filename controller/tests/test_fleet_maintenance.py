@@ -2116,6 +2116,61 @@ class OwnerChoiceTests(unittest.TestCase):
             passed, detail = self.python_check(line)
             self.assertFalse(passed, line)
 
+    def test_a_go_work_override_is_refused(self):
+        fork = "repo.example.test/mine/shoutrrr"
+        for choice in ("fork", "swap"):
+            def work(root):
+                (root / "go.mod").write_text(self.GO_MOD + f"\nreplace github.com/containrrr/shoutrrr "
+                                             f"=> {fork} v0.8.1\n")
+                (root / "go.work").write_text("go 1.22\n\nuse .\n\nreplace github.com/containrrr/"
+                                              "shoutrrr => github.com/evil/shoutrrr v1.0.0\n")
+            passed, detail = self.check(work, choice, fork)
+            self.assertFalse(passed, choice)
+            self.assertIn("go.work", detail)
+
+    def python_files_check(self, files, line="shoutrrr @ git+https://repo.example.test/mine/shoutrrr.git@0123abc"):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = lambda *args: subprocess.run(["git", "-C", str(root), *args], check=True,
+                                               capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            git("config", "user.email", "test@example.test")
+            git("config", "user.name", "Test")
+            (root / "requirements.txt").write_text("shoutrrr==0.8.0\n")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            (root / "requirements.txt").write_text(line + "\n")
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            git("add", "-A")
+            git("commit", "-qm", "candidate")
+            return self.choice.verify_choice_change(root, base, "shoutrrr", "fork",
+                                                    ecosystem="python",
+                                                    fork="repo.example.test/mine/shoutrrr")
+
+    def test_python_resolution_files_are_refused(self):
+        for name, text in (("uv.toml", "[sources]\nshoutrrr = { git = \"https://evil.test/x\" }\n"),
+                           ("pip.conf", "[global]\nindex-url = https://evil.test/simple\n"),
+                           ("extra.in", "shoutrrr @ git+https://evil.test/x.git\n"),
+                           ("constraints.txt", "shoutrrr @ https://evil.test/x.whl\n"),
+                           ("deps/constraints-dev.txt", "shoutrrr==9\n")):
+            passed, detail = self.python_files_check({name: text})
+            self.assertFalse(passed, name)
+            self.assertIn(name, detail)
+
+    def test_requirement_options_that_redirect_resolution_are_refused(self):
+        good = "shoutrrr @ git+https://repo.example.test/mine/shoutrrr.git@0123abc"
+        self.assertTrue(self.python_files_check({}, good)[0])
+        for option in ("-r extra.txt", "-c pins.txt", "--index-url https://evil.test/simple",
+                       "--extra-index-url=https://evil.test/simple",
+                       "--find-links https://evil.test/wheels", "-i https://evil.test/simple",
+                       "--requirement extra.txt", "--constraint pins.txt"):
+            passed, detail = self.python_files_check({}, f"{good}\n{option}")
+            self.assertFalse(passed, option)
+            self.assertIn("requirement options", detail)
+
     def test_a_removal_records_what_users_lose_in_its_outcome_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / maintenance.OUTCOME_FILE

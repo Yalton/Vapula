@@ -5596,8 +5596,11 @@ UPKEEP_STEPS = {
         "from the abandoned module to the fork's module path at a fork commit or tag, or "
         "a module path change to the fork when its go.mod declares the fork's path; for "
         "Python, a direct reference such as `name @ git+https://<fork>.git@<commit>` in "
-        "the dependency manifest, and its lockfile updated to match. The fork's location "
-        "must appear in a changed dependency manifest. Add no other dependency and do not "
+        "the dependency manifest, and its lockfile updated to match. Use the fork's "
+        "repository URL only, not an archive URL. The fork's location must appear in a "
+        "changed dependency manifest. Do not touch go.work, uv.toml, pip.conf, *.in or "
+        "constraints files, and add no -r, -c, index or find-links lines to requirements "
+        "files. Add no other dependency and do not "
         "change .fleet.json or other hidden files. Run the project's tests. In your final "
         "report, name the fork reference you used.\n"),
     "owner_decision:remove": (
