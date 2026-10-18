@@ -353,6 +353,10 @@ class GoEcosystem:
         url = origin.get("URL") if isinstance(origin, dict) else None
         return url if isinstance(url, str) and url else None
 
+    def declared_requirements(self, read_file):
+        """Every module go.mod requires, direct or `// indirect`."""
+        return set(_go_requires(read_file("go.mod")))
+
     def direct_requirements(self, read_file):
         """Modules go.mod requires directly (no `// indirect` comment)."""
         return {module for module, direct in _go_requires(read_file("go.mod")).items() if direct}

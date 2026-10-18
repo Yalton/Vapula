@@ -591,6 +591,8 @@ class PythonEcosystem:
     osv_ecosystem = "PyPI"
     # Part of every advisory's issue identity; it need not exist (see manifests).
     manifest = "pyproject.toml"
+    # Files whose inventory includes transitive packages.
+    lockfiles = LOCKFILES
     # Any of these makes a commit assessable.
     manifests = (*LOCKFILES, *DECLARATION_FILES, *REQUIREMENTS_FILES, "setup.py")
     # Root file names that also make a commit assessable when a listing is available.

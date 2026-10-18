@@ -2709,11 +2709,41 @@ class UpkeepProofTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn("requests 2.32.0 is itself retired", detail)
 
-    def test_a_retirement_lookup_that_does_not_answer_refuses(self):
-        passed, detail = self.check("requests==2.32.3\n", self.pypi(fail={"2.32.3"}))
+    def test_a_retirement_lookup_that_does_not_answer_defers_never_accepts(self):
+        with self.assertRaisesRegex(isolation.InfrastructureError,
+                                    "did not answer.*not shown supported"):
+            self.check("requests==2.32.3\n", self.pypi(fail={"2.32.3"}))
+
+    def candidate(self, files, fetch=None):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.workspace(directory, files)
+            return maintenance_upkeep.verify_end_of_support_candidate(
+                root, self.TARGET, fetch or self.pypi(), ecosystem="python")
+
+    def test_a_component_the_inventory_cannot_read_is_not_absent(self):
+        passed, detail = self.candidate({"Pipfile.lock": json.dumps(
+            {"default": {"requests": {"version": ">=2"}, "flask": {"version": "==3.0.0"}}})})
         self.assertFalse(passed)
-        self.assertIn("did not answer", detail)
-        self.assertIn("not shown supported", detail)
+        self.assertIn("absence is not proven: no pinned version for requests", detail)
+
+    def test_a_component_still_declared_is_not_absent(self):
+        passed, detail = self.candidate({
+            "pyproject.toml": '[project]\nname = "a"\ndependencies = ["requests", "flask"]\n',
+            "uv.lock": 'version = 1\n[[package]]\nname = "flask"\nversion = "3.0.0"\n'})
+        self.assertFalse(passed)
+        self.assertIn("requests is still declared", detail)
+
+    def test_absence_without_a_lockfile_is_not_proven(self):
+        passed, detail = self.candidate({"requirements.txt": "flask==3.0.0\n"})
+        self.assertFalse(passed)
+        self.assertIn("without a lockfile the transitive dependencies are unknown", detail)
+
+    def test_absence_from_a_lockfile_is_accepted(self):
+        passed, detail = self.candidate({
+            "pyproject.toml": '[project]\nname = "a"\ndependencies = ["flask"]\n',
+            "uv.lock": 'version = 1\n[[package]]\nname = "flask"\nversion = "3.0.0"\n'})
+        self.assertTrue(passed, detail)
+        self.assertIn("absent from the resolved dependency graph", detail)
 
     def test_go_candidate_uses_its_resolved_graph_and_go_retirement(self):
         go = maintenance_ecosystems.get("go")
@@ -2743,9 +2773,8 @@ class UpkeepProofTests(unittest.TestCase):
             "go list -m -u -retracted")])
         self.assertFalse(passed)
         self.assertIn("is itself retired", detail)
-        (passed, detail), asked = run("v1.2.1", ValueError("proxy down"))
-        self.assertFalse(passed)
-        self.assertIn("did not answer", detail)
+        with self.assertRaisesRegex(isolation.InfrastructureError, "did not answer"):
+            run("v1.2.1", ValueError("proxy down"))
         (passed, detail), asked = run("v1.2.1", lambda *a, **k: [])
         self.assertTrue(passed, detail)
         # Only the target's rows go to the lookup (indirect ones included).
@@ -2781,9 +2810,8 @@ class UpkeepProofTests(unittest.TestCase):
         passed, detail = self.host("go 1.27", self.endoflife())
         self.assertFalse(passed)
         self.assertIn("not released yet", detail)
-        passed, detail = self.host("go 1.26", self.endoflife(fail=True))
-        self.assertFalse(passed)
-        self.assertIn("did not answer", detail)
+        with self.assertRaisesRegex(isolation.InfrastructureError, "did not answer"):
+            self.host("go 1.26", self.endoflife(fail=True))
         passed, detail = self.host("go 1.26", self.endoflife())
         self.assertTrue(passed, detail)
 
@@ -2830,6 +2858,22 @@ class UpkeepProofTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn("urllib3 (new direct requirement)", detail)
 
+    def test_empty_or_unpinned_lockfile_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.workspace(directory, {
+                "pyproject.toml": '[project]\nname = "a"\ndependencies = ["requests", "flask"]\n',
+                "uv.lock": "version = 1\n"})
+            passed, detail = maintenance_upkeep.verify_lockfile_candidate(root)
+        self.assertFalse(passed)
+        self.assertIn("no pinned version in uv.lock: flask, requests", detail)
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.workspace(directory, {
+                "requirements.txt": "requests\n",
+                "Pipfile.lock": json.dumps({"default": {"requests": {"version": ">=2"}}})})
+            passed, detail = maintenance_upkeep.verify_lockfile_candidate(root)
+        self.assertFalse(passed)
+        self.assertIn("no pinned version for requests in Pipfile.lock", detail)
+
     def test_lockfile_that_does_not_resolve_a_package_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             root = self.workspace(directory, {
@@ -2837,7 +2881,7 @@ class UpkeepProofTests(unittest.TestCase):
                 "uv.lock": 'version = 1\n[[package]]\nname = "requests"\n'})
             passed, detail = maintenance_upkeep.verify_lockfile_candidate(root)
         self.assertFalse(passed)
-        self.assertIn("does not resolve every package", detail)
+        self.assertIn("do not all resolve: unresolved package requests in uv.lock", detail)
 
 
 if __name__ == "__main__":

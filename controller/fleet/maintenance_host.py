@@ -16,7 +16,7 @@ import re
 import tomllib
 from typing import Callable, Optional
 
-from . import eol
+from . import eol, isolation
 from .maintenance_ecosystems import ReadFile
 
 # list_files(directory) returns repository-relative file paths directly in
@@ -282,8 +282,9 @@ def verify_moved(read_file, list_files, component, retired, client, today: date)
     """(passed, detail): the candidate's `component` left cycle `retired` for a supported one.
 
     Every place that still declares it must name a released cycle that
-    endoflife.date supports today. A feed that does not answer, or a version
-    with no cycle, refuses: it never counts as supported.
+    endoflife.date supports today. A version with no cycle refuses; a feed
+    that does not answer raises isolation.InfrastructureError (retry later).
+    Neither ever counts as supported.
     """
     inventory = host_components(read_file, list_files)
     rows = [row for row in inventory.components if row.component == component]
@@ -305,8 +306,10 @@ def verify_moved(read_file, list_files, component, retired, client, today: date)
                                "is itself past its end of life")
             supported = {item["cycle"] for item in client.supported_cycles(row.product, today)}
         except Exception as exc:  # noqa: BLE001 - a feed that fails never proves support
-            return False, (f"endoflife.date {row.product} did not answer, so {component} is "
-                           f"not shown supported: {exc}")
+            # Unknown, not wrong: InfrastructureError defers the candidate.
+            raise isolation.InfrastructureError(
+                f"endoflife.date {row.product} did not answer, so {component} is not shown "
+                f"supported: {exc}") from exc
         if cycle["cycle"] not in supported:
             return False, (f"{row.source} moved to {row.product} {cycle['cycle']}, which is "
                            "not released yet")

@@ -17,7 +17,7 @@ from pathlib import Path
 import re
 from typing import Callable, Iterable, Optional
 
-from . import maintenance, maintenance_ecosystems
+from . import isolation, maintenance, maintenance_ecosystems
 from .maintenance_ecosystems import ReadFile
 
 END_OF_SUPPORT = "end_of_support"
@@ -405,6 +405,21 @@ def verify_end_of_support_candidate(workspace, target, fetch=maintenance.public_
     if any(row["version"] == retired for row in matching):
         return False, f"{component} still resolves retired {retired}"
     if not matching:
+        # The inventory leaves out exactly what it cannot read, so absence
+        # proves nothing while a gap names the component or it is declared.
+        unread = [gap for gap in raw.get("gaps") or [] if _names(gap, component)]
+        if unread:
+            return False, (f"{component} cannot be read in the candidate, so its absence "
+                           f"is not proven: {unread[0][:MAX_GAP_CHARS]}")
+        declared = getattr(adapter, "declared_requirements", adapter.direct_requirements)
+        if component in declared(read_file):
+            return False, (f"{component} is still declared but has no resolved version, so "
+                           "its absence is not proven")
+        lockfiles = getattr(adapter, "lockfiles", None)
+        if lockfiles is not None and raw.get("source") not in lockfiles:
+            return False, (f"{component} is not a direct requirement, but without a lockfile "
+                           "the transitive dependencies are unknown, so its absence is not "
+                           f"proven; add a lockfile ({', '.join(lockfiles)})")
         return True, f"{component} is absent from the resolved dependency graph"
     versions = ", ".join(sorted({row["version"] for row in matching}))
     for row in matching:
@@ -413,15 +428,19 @@ def verify_end_of_support_candidate(workspace, target, fetch=maintenance.public_
             return False, f"cannot read {component} {row['version']} as a {ecosystem} version"
         if prerelease:
             return False, f"{component} {row['version']} is a pre-release"
+    # A lookup that does not answer leaves the result unknown, not the
+    # candidate wrong: InfrastructureError defers it to a later scan.
     try:
         rows = adapter.retirement(read_file, {**raw, "modules": matching}, fetch=fetch)
     except Exception as exc:  # noqa: BLE001 - a lookup that fails never proves support
-        return False, (f"the retirement lookup did not answer, so {component} {versions} "
-                       f"is not shown supported: {str(exc)[:MAX_GAP_CHARS]}")
+        raise isolation.InfrastructureError(
+            f"the retirement lookup did not answer, so {component} {versions} is not shown "
+            f"supported: {str(exc)[:MAX_GAP_CHARS]}") from exc
     gaps = [row.detail for row in rows if isinstance(row, UpkeepGap)]
     if gaps:
-        return False, (f"the retirement lookup did not answer for {component} {versions}, so "
-                       f"it is not shown supported: {gaps[0][:MAX_GAP_CHARS]}")
+        raise isolation.InfrastructureError(
+            f"the retirement lookup did not answer for {component} {versions}, so it is not "
+            f"shown supported: {gaps[0][:MAX_GAP_CHARS]}")
     still = [row for row in rows if isinstance(row, UpkeepFinding) and row.kind == END_OF_SUPPORT]
     if still:
         return False, f"{component} {still[0].version} is itself retired ({still[0].source})"
@@ -460,12 +479,25 @@ def verify_lockfile_candidate(workspace, *, ecosystem="python"):
                     if isinstance(row, dict)]
         return False, ("dependencies still have no resolved versions"
                        + (f": {', '.join(unpinned[:5])} unpinned" if unpinned else ""))
-    unresolved = [item for item in raw.get("gaps") or []
-                  if isinstance(item, str) and item.startswith("unresolved package")]
-    if unresolved:
-        return False, f"the lockfile does not resolve every package: {unresolved[0]}"
+    gaps = [item for item in raw.get("gaps") or [] if isinstance(item, str)]
+    if gaps:
+        return False, f"the dependencies do not all resolve: {gaps[0][:MAX_GAP_CHARS]}"
+    pinned = {row.get("name") for row in raw.get("modules") or []
+              if isinstance(row, dict) and row.get("version")}
+    missing = sorted(adapter.direct_requirements(read_file) - pinned)
+    if missing:
+        return False, (f"declared requirements have no pinned version in "
+                       f"{raw.get('source') or 'the lockfile'}: {', '.join(missing[:5])}")
     return True, (f"dependencies resolve from {raw.get('source') or 'the lockfile'}: "
-                  f"{len(raw.get('modules') or [])} pinned version(s)")
+                  f"{len(pinned)} pinned version(s)")
+
+
+def _names(text, component):
+    """Whether an inventory gap names `component` (case and -_. folded, as PyPI does)."""
+    def fold(name):
+        return re.sub(r"[-_.]+", "-", name).lower()
+    return fold(component) in {fold(token) for token in
+                               re.findall(r"[A-Za-z0-9][A-Za-z0-9._/~+-]*", text or "")}
 
 
 # Host components are not language-specific: every enrolled repository runs it.

@@ -245,6 +245,53 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertEqual(save.call_args.args, ("b1",))
         self.assertEqual(save.call_args.kwargs["candidate_commit"], head)
 
+    def test_an_unanswered_end_of_support_proof_defers_then_goes_stuck_at_the_cap(self):
+        down = scanner.isolation.InfrastructureError("PyPI did not answer for requests")
+        for failures, stuck_expected in ((0, False), (1, False), (2, True)):
+            bead = {"id": "b1", "metadata": {
+                "maintenance_target_kind": "end_of_support", "starting_sha": "base",
+                "maintenance_target_id": "2.31.0", "maintenance_target_component": "requests",
+                "maintenance_ecosystem": "python", "verify_infra_failures": failures}}
+            with patch.object(scanner.maintenance_upkeep, "verify_end_of_support_change",
+                              side_effect=down), \
+                    patch.object(scanner.beads, "set_metadata") as save, \
+                    patch.object(scanner, "mark_repair_stuck") as stuck:
+                if stuck_expected:
+                    self.assertIsNone(scanner.verify_upkeep_change(bead, "t", "/w"))
+                else:
+                    with self.assertRaises(scanner.isolation.InfrastructureError):
+                        scanner.verify_upkeep_change(bead, "t", "/w")
+            save.assert_called_once_with("b1", verify_infra_failures=failures + 1)
+            self.assertEqual(stuck.called, stuck_expected)
+        self.assertIn("did not answer after 3 attempts", stuck.call_args.args[2])
+
+    def test_refreshed_head_whose_proof_source_is_down_is_deferred_not_refused(self):
+        old, head = "a" * 40, "b" * 40
+        bead = {"id": "b1", "status": "in_progress", "metadata": {
+            "repo": "mine/watchtower", "maintenance_issue": "yes",
+            "maintenance_target_kind": "end_of_support", "maintenance_target_id": "v2.5.0",
+            "maintenance_target_component": "example.test/kiloton", "starting_sha": "c" * 40,
+            "phase": scanner.PHASE_AWAITING_CI, "candidate_commit": old}}
+        pull = {"number": 7, "head": {"sha": head, "ref": "fix/issue-2"}}
+        with patch.object(scanner, "verify_deferred", return_value=False), \
+                patch.object(scanner, "project_settings", return_value={
+                    "verify_command": "go test ./...", "integration_branch": "integration"}), \
+                patch.object(scanner, "extend_deadline_for_verify"), \
+                patch.object(scanner.recovery, "is_ancestor", return_value=True), \
+                patch.object(scanner.recovery, "prepare", side_effect=lambda path, *args, **kwargs: (path, head)), \
+                patch.object(scanner.recovery, "verify", return_value=scanner.recovery.Verification(True, "passed")), \
+                patch.object(scanner.tamper, "committed_findings", return_value=[]), \
+                patch.object(scanner.maintenance_upkeep, "verify_end_of_support_change",
+                             side_effect=scanner.isolation.InfrastructureError("proxy down")), \
+                patch.object(scanner, "mark_repair_stuck") as stuck, \
+                patch.object(scanner.beads, "set_metadata") as save, \
+                patch("builtins.print") as printed:
+            self.assertFalse(scanner.reverify_refreshed_maintenance_head(
+                "mine/watchtower", pull, bead, "token"))
+        save.assert_called_once_with("b1", verify_infra_failures=1)
+        stuck.assert_not_called()
+        self.assertIn("refreshed verification deferred", str(printed.call_args_list))
+
     def test_refreshed_upkeep_head_fails_closed_without_raising(self):
         old, head = "a" * 40, "b" * 40
         bead = {"id": "b1", "status": "in_progress", "metadata": {
@@ -936,19 +983,20 @@ class MaintenanceControllerTests(unittest.TestCase):
                     "maintenance_target_component": "python dependencies",
                     "maintenance_ecosystem": "python"}
         upkeep = scanner.maintenance_upkeep
+        bead = {"id": "b1", "metadata": metadata}
         with patch.object(upkeep, "verify_lockfile_change", return_value=(True, "ok")) as lock, \
                 patch.object(upkeep, "verify_lockfile_candidate",
                              return_value=(True, "ok")) as merged:
-            self.assertEqual(scanner.verify_upkeep_change("/w", metadata, scope_base="origin/i"),
+            self.assertEqual(scanner.verify_upkeep_change(bead, "t", "/w", scope_base="origin/i"),
                              (True, "ok"))
-            scanner.verify_upkeep_candidate("/w", metadata)
+            scanner.verify_upkeep_candidate(bead, "t", "/w")
         lock.assert_called_once_with("/w", "base", scope_base="origin/i", ecosystem="python")
         merged.assert_called_once_with("/w", ecosystem="python")
         eos = {**metadata, "maintenance_target_kind": "end_of_support",
                "maintenance_target_id": "2.31.0", "maintenance_target_component": "requests"}
         with patch.object(upkeep, "verify_end_of_support_change",
                           return_value=(False, "no")) as change:
-            scanner.verify_upkeep_change("/w", eos)
+            scanner.verify_upkeep_change({"id": "b1", "metadata": eos}, "t", "/w")
         change.assert_called_once_with("/w", {"id": "2.31.0", "component": "requests"}, "base",
                                        scope_base=None, ecosystem="python")
         # Host breakage keeps its live proof; an owner-decision assessment publishes nothing.

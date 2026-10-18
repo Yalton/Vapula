@@ -1242,24 +1242,38 @@ def maintenance_target(metadata):
             "component": metadata.get("maintenance_target_component") or ""}
 
 
-def verify_upkeep_change(workspace, metadata, scope_base=None):
-    """The controller's check of an end-of-support or lockfile fix; (passed, detail)."""
+def verify_upkeep_change(bead, token, workspace, scope_base=None):
+    """The controller's check of an end-of-support or lockfile fix; (passed, detail).
+
+    None once the bead is stuck: a retirement source that did not answer
+    defers the candidate, counted like a verify's infrastructure failure.
+    """
+    metadata = bead["metadata"]
     ecosystem = metadata.get("maintenance_ecosystem") or "go"
     if metadata.get("maintenance_target_kind") == "missing_lockfile":
         return maintenance_upkeep.verify_lockfile_change(
             workspace, metadata["starting_sha"], scope_base=scope_base, ecosystem=ecosystem)
-    return maintenance_upkeep.verify_end_of_support_change(
-        workspace, maintenance_target(metadata), metadata["starting_sha"],
-        scope_base=scope_base, ecosystem=ecosystem)
+    try:
+        return maintenance_upkeep.verify_end_of_support_change(
+            workspace, maintenance_target(metadata), metadata["starting_sha"],
+            scope_base=scope_base, ecosystem=ecosystem)
+    except isolation.InfrastructureError as exc:
+        return count_infra_failure(bead, token, exc,
+                                   "the end-of-support proof's source did not answer")
 
 
-def verify_upkeep_candidate(workspace, metadata):
+def verify_upkeep_candidate(bead, token, workspace):
     """verify_upkeep_change without the scope check (a conflict resolution's merge)."""
+    metadata = bead["metadata"]
     ecosystem = metadata.get("maintenance_ecosystem") or "go"
     if metadata.get("maintenance_target_kind") == "missing_lockfile":
         return maintenance_upkeep.verify_lockfile_candidate(workspace, ecosystem=ecosystem)
-    return maintenance_upkeep.verify_end_of_support_candidate(
-        workspace, maintenance_target(metadata), ecosystem=ecosystem)
+    try:
+        return maintenance_upkeep.verify_end_of_support_candidate(
+            workspace, maintenance_target(metadata), ecosystem=ecosystem)
+    except isolation.InfrastructureError as exc:
+        return count_infra_failure(bead, token, exc,
+                                   "the end-of-support proof's source did not answer")
 
 
 PROVEN_UPKEEP_KINDS = frozenset({"end_of_support", "missing_lockfile"})
@@ -1396,16 +1410,27 @@ def verify_candidate(bead, candidate, settings, token):
                                        timeout_seconds=settings.get("verify_timeout_seconds"),
                                        **maintenance_verify_options(metadata))
     except isolation.InfrastructureError as exc:
-        failures = int(metadata.get("verify_infra_failures") or 0) + 1
-        beads.set_metadata(bead["id"], verify_infra_failures=failures)
-        if failures < VERIFY_INFRA_ATTEMPTS:
-            raise
-        mark_repair_stuck(bead, token, f"Python verify could not reach PyPI/registry after "
-                                       f"{failures} attempts: {one_line(exc, token)}")
-        return None
+        return count_infra_failure(bead, token, exc,
+                                   "Python verify could not reach PyPI/registry")
     if metadata.get("verify_infra_failures"):
         beads.set_metadata(bead["id"], verify_infra_failures=0)
     return verification
+
+
+def count_infra_failure(bead, token, exc, reason):
+    """Count an InfrastructureError against the bead: re-raise it, or mark stuck and return None.
+
+    The claim is retained and the next scan retries, at most
+    VERIFY_INFRA_ATTEMPTS times per bead (verify and maintenance proof share
+    the count, which starts from the bead's metadata as the scan read it).
+    """
+    failures = int((bead.get("metadata") or {}).get("verify_infra_failures") or 0) + 1
+    beads.set_metadata(bead["id"], verify_infra_failures=failures)
+    if failures < VERIFY_INFRA_ATTEMPTS:
+        raise exc
+    mark_repair_stuck(bead, token, f"{reason} after {failures} attempts: "
+                                   f"{one_line(exc, token)}")
+    return None
 
 
 def python_aware_verifier(metadata):
@@ -1476,8 +1501,11 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
                     scope_base=f"origin/{settings['integration_branch']}",
                     ecosystem=metadata.get("maintenance_ecosystem") or "go")
             elif kind in PROVEN_UPKEEP_KINDS:
-                passed, detail = verify_upkeep_change(
-                    workspace, metadata, scope_base=f"origin/{settings['integration_branch']}")
+                proof = verify_upkeep_change(
+                    bead, token, workspace, scope_base=f"origin/{settings['integration_branch']}")
+                if proof is None:
+                    return False
+                passed, detail = proof
             elif kind in (None, ""):
                 passed, detail = True, ""
             elif owner_choice_bead(metadata):
@@ -5005,7 +5033,10 @@ def _finalize_terminal_candidate(bead, token):
                 repair(maintenance_check)
                 return True
         elif metadata.get("maintenance_target_kind") in PROVEN_UPKEEP_KINDS:
-            passed, maintenance_check = verify_upkeep_change(candidate.workspace, metadata)
+            proof = verify_upkeep_change(bead, token, candidate.workspace)
+            if proof is None:
+                return True
+            passed, maintenance_check = proof
             if not passed:
                 repair(maintenance_check)
                 return True
@@ -5187,7 +5218,10 @@ def _finalize_conflict_candidate(bead, token):
                     mark_repair_stuck(bead, token, detail)
                     return True
             elif metadata.get("maintenance_target_kind") in PROVEN_UPKEEP_KINDS:
-                passed, detail = verify_upkeep_candidate(candidate.workspace, metadata)
+                proof = verify_upkeep_candidate(bead, token, candidate.workspace)
+                if proof is None:
+                    return True
+                passed, detail = proof
                 if not passed:
                     mark_repair_stuck(bead, token, detail)
                     return True
