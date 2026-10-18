@@ -18,7 +18,8 @@ head or pushed as a conflict resolution. The scenario comes from the policy
 on the protected default branch, and nothing under the scenario script's
 directory may change with the candidate (`scope`), so a candidate cannot
 prove itself with a scenario it rewrote. Only host-breakage fixes may change
-Dockerfiles, and when they do it is recorded for the pull request.
+Dockerfiles, and a host end-of-support fix only the image tags of their FROM
+lines (`base_image_change`); when they do it is recorded for the pull request.
 """
 
 from __future__ import annotations
@@ -28,13 +29,15 @@ from datetime import date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 import subprocess
 
-from . import eol, live_check, maintenance, maintenance_scenario
+from . import eol, live_check, maintenance, maintenance_host, maintenance_scenario
 
 SOURCE = "live check"
 # Evidence and refusals carry the end of the run's log, where the failure is.
 LOG_TAIL_CHARS = 4000
 REFUSAL_LOG_CHARS = 1500
 NO_CYCLE = "no supported docker-engine cycle in the policy range"
+# For the pull request of a host end-of-support fix in a repository without one.
+NO_SCENARIO = "No live check: no scenario."
 DRY_RUN_NOTE = "live check skipped in dry run"
 # A deferred live job (ours failed) waits 1 h, then 4 h, then 24 h between tries.
 # agent-fleet-watchdog.py keeps a copy, so a waiting proof is not reported stalled.
@@ -162,14 +165,51 @@ def _dockerfile(path):
     return PurePosixPath(path).name.lower().startswith("dockerfile")
 
 
-def scope(workspace, policy, base, *, scope_base=None, required=False):
+def base_image_change(workspace, base, *, scope_base=None):
+    """(refusal, moves): whether the candidate changed Dockerfiles only in their base images.
+
+    The rule for a host end-of-support fix (upkeep spec, "What a fix may
+    change"): each changed Dockerfile may change only the image tag or digest
+    of its FROM lines (maintenance_host.base_image_moves); a Dockerfile added,
+    deleted or renamed is refused. `moves` lists "path: old -> new".
+    """
+    root = Path(workspace)
+    start = _base(root, base, scope_base)
+    changed = subprocess.run(["git", "-C", str(root), "diff", "--name-status", "--no-renames",
+                              "-z", start, "--"], capture_output=True, text=True) if start else None
+    if changed is None or changed.returncode:
+        return "cannot compare the candidate's Dockerfiles with its starting commit", []
+    fields = [field for field in changed.stdout.split("\0") if field]
+    moves = []
+    for status, path in zip(fields[::2], fields[1::2]):
+        if not _dockerfile(path):
+            continue
+        if status != "M" or (root / path).is_symlink():
+            what = {"A": "adds", "D": "deletes"}.get(status, "replaces")
+            return (f"an end-of-support fix may change only the base image of an existing "
+                    f"Dockerfile, but it {what} {path}"), []
+        before = subprocess.run(["git", "-C", str(root), "show", f"{start}:{path}"],
+                                capture_output=True)
+        if before.returncode:
+            return f"cannot read the starting {path}", []
+        refusal, found = maintenance_host.base_image_moves(path, before.stdout,
+                                                           (root / path).read_bytes())
+        if refusal:
+            return refusal, []
+        moves.extend(f"{path}: {move}" for move in found)
+    return "", moves
+
+
+def scope(workspace, policy, base, *, scope_base=None, required=False, base_image_only=False):
     """What the candidate may not change for its live proof; cheap, no containers.
 
     Returns a Proof: NONE (no live check applies), PASSED (scope is fine;
-    `dockerfiles` lists Dockerfiles a host-breakage fix changed), REFUSED or
-    UNPROVABLE. `base` is the candidate's starting commit; on a refresh or a
-    conflict merge `scope_base` narrows it to the merge base, as the
-    dependency scope check does.
+    `dockerfiles` lists Dockerfiles a host-breakage fix changed, or whose base
+    image a host end-of-support fix moved), REFUSED or UNPROVABLE. `base` is
+    the candidate's starting commit; on a refresh or a conflict merge
+    `scope_base` narrows it to the merge base, as the dependency scope check
+    does. `base_image_only` (a host end-of-support fix) lets Dockerfiles
+    change in their FROM lines' image only (base_image_change).
     """
     scenario = (policy or {}).get("scenario")
     if not scenario:
@@ -196,19 +236,24 @@ def scope(workspace, policy, base, *, scope_base=None, required=False):
                               "and may not change with it")
     dockerfiles = tuple(path for path in paths if _dockerfile(path))
     if dockerfiles and not required:
-        return Proof(REFUSED, f"only host-breakage fixes may change Dockerfiles: "
-                              f"{', '.join(dockerfiles[:5])}")
+        if not base_image_only:
+            return Proof(REFUSED, f"only host-breakage fixes may change Dockerfiles: "
+                                  f"{', '.join(dockerfiles[:5])}")
+        refusal, _ = base_image_change(root, start)
+        if refusal:
+            return Proof(REFUSED, refusal)
     return Proof(PASSED, "", dockerfiles)
 
 
-def prove(workspace, policy, base, *, scope_base=None, required=False, today=None,
-          client=None):
+def prove(workspace, policy, base, *, scope_base=None, required=False, base_image_only=False,
+          today=None, client=None):
     """Run the policy's scenario on a candidate at both ends of its engine range.
 
     The scope check runs first. The newest engine runs before the oldest:
     breakage shows there. Only the live phase calls this.
     """
-    checked = scope(workspace, policy, base, scope_base=scope_base, required=required)
+    checked = scope(workspace, policy, base, scope_base=scope_base, required=required,
+                    base_image_only=base_image_only)
     if checked.status != PASSED:
         return checked
     try:

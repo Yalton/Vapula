@@ -1313,20 +1313,25 @@ def live_proof_request(metadata, workspace, base, token, *, path, scope_base=Non
 
     The scope check (scenario directory, Dockerfiles) refuses a candidate at
     once. A candidate that passes it and needs the live check gets a request
-    for the live phase; the live check itself never runs here.
+    for the live phase; the live check itself never runs here. A host
+    end-of-support fix may move Dockerfile base images only; without a
+    scenario its NONE proof says no live check ran, for its pull request.
     """
     kind = metadata.get("maintenance_target_kind")
+    base_image_only = kind == "end_of_support" and maintenance_host.is_host_component(
+        metadata.get("maintenance_target_component") or "")
     if policy is None:
         policy = maintenance_policy(metadata["repo"], token)
     if not maintenance_live.needs_proof(policy, kind):
-        return maintenance_live.Proof(maintenance_live.NONE, ""), None
+        return maintenance_live.Proof(maintenance_live.NONE, maintenance_live.NO_SCENARIO
+                                      if base_image_only else ""), None
     required = kind == "host_breakage"
     checked = maintenance_live.scope(workspace, policy, base, scope_base=scope_base,
-                                     required=required)
+                                     required=required, base_image_only=base_image_only)
     if checked.status != maintenance_live.PASSED:
         return checked, None
     return checked, {"path": path, "base": base, "scope_base": scope_base,
-                     "required": required, "ci": ci,
+                     "required": required, "base_image_only": base_image_only, "ci": ci,
                      "dockerfiles": list(checked.dockerfiles),
                      "requested_at": datetime.now(timezone.utc).isoformat()}
 
@@ -5108,6 +5113,9 @@ def _finalize_terminal_candidate(bead, token):
                 note_view_result(worker.container, "Candidate retained: the live check cannot "
                                  "prove it.", failed=True)
                 return True
+            if checked.status == maintenance_live.NONE and checked.detail:
+                maintenance_check = " ".join(part for part in (maintenance_check, checked.detail)
+                                             if part)
         if maintenance_check:
             beads.set_metadata(bead["id"], maintenance_check=maintenance_check)
             metadata = {**metadata, "maintenance_check": maintenance_check}
@@ -5695,6 +5703,22 @@ UPKEEP_STEPS = {
         "rc). Change only dependency manifests, lockfiles and tests, and do not add "
         "new direct dependencies. Explain in your final report why the chosen "
         "version is the oldest supported one.\n"),
+    # An end-of-support issue whose component is a host component
+    # (maintenance_host): a Dockerfile base image, go.mod's go line or
+    # pyproject's requires-python.
+    "end_of_support:host": (
+        "This issue reports a retired host component: a Dockerfile base image, the Go "
+        "version go.mod names or the Python version pyproject.toml requires. Move it to "
+        "the oldest stable cycle that is still supported, not the newest, and never to a "
+        "pre-release (alpha, beta, rc). For a Dockerfile base image, change only the tag "
+        "or digest of the image in its FROM line: keep the image name, any --platform "
+        "flag and the AS stage name, change nothing else in any Dockerfile, and do not "
+        "add, delete or rename Dockerfiles. Otherwise change only dependency manifests, "
+        "lockfiles and tests, and do not add new direct dependencies. When the "
+        "repository has a live-check scenario, the controller runs it on your change "
+        "against both the oldest supported and the newest stable host version. Explain "
+        "in your final report what moved from which version to which, and why the "
+        "chosen cycle is the oldest supported one.\n"),
     "missing_lockfile": (
         "This issue reports dependencies with no resolved versions. Add a lockfile "
         "with the tool the project already uses (for Python: uv.lock with uv, "
@@ -5897,7 +5921,11 @@ def maintenance_step(body, metadata=None):
             "{\"status\": \"not_applicable\" or \"unresolved\", "
             "\"evidence\": \"at least 20 characters of concrete source-backed reasoning\"}. "
             "Never call an uncertain finding fixed. " + MAINTENANCE_DISCOVERY_RULE + "\n")
-    kind = (maintenance.target_from_issue(body) or {}).get("kind")
+    target = maintenance.target_from_issue(body) or {}
+    kind = target.get("kind")
+    if kind == "end_of_support" and maintenance_host.is_host_component(
+            str(target.get("component") or "")):
+        kind = "end_of_support:host"
     if kind in UPKEEP_STEPS:
         return step + UPKEEP_STEPS[kind] + EXPLANATION_STEP
     if kind != "application":
@@ -6604,7 +6632,8 @@ def prove_pending_candidate(bead, token):
                 proof = maintenance_live.prove(
                     workspace, policy, record["base"],
                     scope_base=f"origin/{settings['integration_branch']}",
-                    required=bool(record.get("required")))
+                    required=bool(record.get("required")),
+                    base_image_only=bool(record.get("base_image_only")))
     else:
         if record.get("path") == "conflict" and _stale_conflict_proof(bead, token):
             return None
@@ -6616,7 +6645,8 @@ def prove_pending_candidate(bead, token):
         else:
             proof = maintenance_live.prove(workspace, policy, record["base"],
                                            scope_base=record.get("scope_base"),
-                                           required=bool(record.get("required")))
+                                           required=bool(record.get("required")),
+                                           base_image_only=bool(record.get("base_image_only")))
     _resolve_live_proof(bead, record, proof, token)
     return proof
 

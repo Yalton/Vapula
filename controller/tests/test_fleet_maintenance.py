@@ -1803,6 +1803,28 @@ class LiveCheckTests(unittest.TestCase):
         self.assertIn("Dockerfiles changed:\n```\nDockerfile, build/Dockerfile.dev\n```",
                       proof.detail)
 
+    def test_a_host_end_of_support_fix_may_move_only_dockerfile_base_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory)
+            _git(root, "reset", "-q", "--hard")
+            (root / "Dockerfile").write_text("FROM python:3.9-slim AS app\nRUN pip install .\n")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-qm", "dockerfile")
+            base = _git(root, "rev-parse", "HEAD")
+            (root / "Dockerfile").write_text("FROM python:3.10-slim AS app\nRUN pip install .\n")
+            proof = maintenance_live.scope(root, self.POLICY, base)
+            self.assertEqual(proof.status, maintenance_live.REFUSED)
+            proof = maintenance_live.scope(root, self.POLICY, base, base_image_only=True)
+            self.assertEqual((proof.status, proof.dockerfiles),
+                             (maintenance_live.PASSED, ("Dockerfile",)))
+            passed = {"29": self.result("passed"), "25.0": self.result("passed", engine="25.0")}
+            proof, cycles = self.prove(root, base, passed, base_image_only=True)
+            self.assertEqual((proof.status, cycles), (maintenance_live.PASSED, ["29", "25.0"]))
+            (root / "Dockerfile").write_text("FROM python:3.10-slim AS app\nRUN pip install -e .\n")
+            proof, cycles = self.prove(root, base, passed, base_image_only=True)
+        self.assertEqual((proof.status, cycles), (maintenance_live.REFUSED, []))
+        self.assertIn("changes more than the base image", proof.detail)
+
     def test_worker_chosen_dockerfile_names_are_fenced_in_the_proof_detail(self):
         # The names reach the pull request's "Maintenance check:" line.
         with tempfile.TemporaryDirectory() as directory:
@@ -2934,6 +2956,131 @@ class UpkeepProofTests(unittest.TestCase):
                 root, self.TARGET, base, self.pypi(), ecosystem="python")
         self.assertFalse(passed)
         self.assertIn("httpx (new direct requirement)", detail)
+
+    def test_end_of_support_fix_for_a_dependency_may_not_change_a_dockerfile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory, {"requirements.txt": "requests==2.31.0\n",
+                                                     "Dockerfile": "FROM python:3.9-slim\n"})
+            (root / "requirements.txt").write_text("requests==2.32.3\n")
+            (root / "Dockerfile").write_text("FROM python:3.10-slim\n")
+            passed, detail = maintenance_upkeep.verify_end_of_support_change(
+                root, self.TARGET, base, self.pypi(), ecosystem="python")
+        self.assertFalse(passed)
+        self.assertIn("end-of-support candidate includes unrelated files: Dockerfile", detail)
+
+    # A host end-of-support fix: the Python pilot's python:3.9-slim base image.
+
+    PYTHON_IMAGE = {"id": "3.9", "component": "docker-image:python"}
+    DOCKERFILE = ("# syntax=docker/dockerfile:1\n"
+                  "FROM --platform=linux/amd64 python:3.9-slim AS app\n"
+                  "WORKDIR /app\n"
+                  "RUN pip install -r requirements.txt \\\n"
+                  "    && rm -rf /root/.cache\n"
+                  "CMD [\"python\", \"app.py\"]\n")
+
+    @staticmethod
+    def python_cycles(fail=False):
+        def fetch(url):
+            if fail:
+                raise urllib.error.URLError("endoflife.date timed out")
+            assert url == "https://endoflife.date/api/python.json", url
+            return [{"cycle": "3.8", "eol": "2024-10-07", "releaseDate": "2019-10-14"},
+                    {"cycle": "3.9", "eol": "2025-10-31", "releaseDate": "2020-10-05"},
+                    {"cycle": "3.10", "eol": "2026-10-31", "releaseDate": "2021-10-04"},
+                    {"cycle": "3.14", "eol": "2030-10-31", "releaseDate": "2025-10-07"},
+                    {"cycle": "3.15", "eol": "2031-10-31", "releaseDate": "2026-10-01",
+                     "latest": "3.15.0a1"},
+                    {"cycle": "3.16", "eol": "2032-10-31", "releaseDate": "2027-10-01"}]
+        return fetch
+
+    def image_change(self, dockerfile, fetch=None, extra=None):
+        """verify_end_of_support_change of the pilot's base image moved to `dockerfile`."""
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory, {"requirements.txt": "gradio==4.44.1\n",
+                                                     "app.py": "import gradio\n",
+                                                     "Dockerfile": self.DOCKERFILE})
+            if dockerfile is None:
+                (root / "Dockerfile").unlink()
+            else:
+                (root / "Dockerfile").write_text(dockerfile)
+            for name, text in (extra or {}).items():
+                (root / name).write_text(text)
+            _git(root, "add", "-A")  # as the controller's import stages the candidate
+            return maintenance_upkeep.verify_end_of_support_change(
+                root, self.PYTHON_IMAGE, base, fetch or self.python_cycles(),
+                ecosystem="python", today=self.TODAY)
+
+    def bumped(self, tag):
+        return self.DOCKERFILE.replace("python:3.9-slim", f"python:{tag}")
+
+    def test_host_end_of_support_fix_may_move_the_dockerfile_base_image(self):
+        passed, detail = self.image_change(self.bumped("3.10-slim"))
+        self.assertTrue(passed, detail)
+        self.assertIn("docker-image:python moved off retired 3.9 to supported 3.10", detail)
+        # The pull request names the move, fenced: the worker chose the tag.
+        self.assertTrue(detail.endswith(
+            "Base image moved:\n```\nDockerfile: python:3.9-slim -> python:3.10-slim\n```\n"))
+        passed, detail = self.image_change(self.bumped("3.10-slim@sha256:" + "a" * 64))
+        self.assertTrue(passed, detail)
+
+    def test_host_end_of_support_fix_may_change_nothing_else_in_a_dockerfile(self):
+        for dockerfile, expected in (
+                (self.bumped("3.10-slim").replace("WORKDIR /app", "WORKDIR /srv"),
+                 "changes more than the base image"),
+                (self.bumped("3.10-slim").replace("rm -rf", "rm -fr"),
+                 "changes more than the base image"),
+                (self.bumped("3.10-slim").replace("AS app", "AS build"),
+                 "the image name, --platform and the stage name must stay"),
+                (self.bumped("3.10-slim").replace("linux/amd64", "linux/arm64"),
+                 "the image name, --platform and the stage name must stay"),
+                (self.DOCKERFILE.replace("python:3.9-slim", "pypy:3.10-slim"),
+                 "the image name, --platform and the stage name must stay"),
+                (self.bumped("3.10-slim") + "FROM python:3.10-slim\n",
+                 "changes more than the base image"),
+                (self.bumped("3.10-slim").replace("WORKDIR /app\n", "")
+                 .replace("CMD", "WORKDIR /app\nCMD"), "changes more than the base image"),
+                (None, "it deletes Dockerfile")):
+            passed, detail = self.image_change(dockerfile)
+            self.assertFalse(passed, dockerfile)
+            self.assertIn(expected, detail)
+        passed, detail = self.image_change(self.bumped("3.10-slim"),
+                                           extra={"Dockerfile.dev": "FROM python:3.10-slim\n"})
+        self.assertFalse(passed)
+        self.assertIn("it adds Dockerfile.dev", detail)
+        passed, detail = self.image_change(self.bumped("3.10-slim"),
+                                           extra={"app.py": "import gradio  # 3.10\n"})
+        self.assertFalse(passed)
+        self.assertIn("unrelated files: app.py", detail)
+
+    def test_a_renamed_dockerfile_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory, {"Dockerfile": self.DOCKERFILE})
+            _git(root, "mv", "Dockerfile", "Dockerfile.app")
+            (root / "Dockerfile.app").write_text(self.bumped("3.10-slim"))
+            passed, detail = maintenance_upkeep.verify_end_of_support_change(
+                root, self.PYTHON_IMAGE, base, self.python_cycles(), ecosystem="python",
+                today=self.TODAY)
+        self.assertFalse(passed)
+        self.assertIn("it deletes Dockerfile", detail)
+
+    def test_host_end_of_support_fix_must_reach_a_released_supported_cycle(self):
+        passed, detail = self.image_change(self.bumped("3.8-slim"))
+        self.assertFalse(passed)
+        self.assertIn("python 3.8, which is itself past its end of life", detail)
+        passed, detail = self.image_change(self.DOCKERFILE)
+        self.assertFalse(passed)
+        self.assertIn("still uses retired python 3.9", detail)
+        for tag in ("3.16-rc-slim", "3.16-slim"):
+            passed, detail = self.image_change(self.bumped(tag))
+            self.assertFalse(passed, tag)
+            self.assertIn("python 3.16, which is not released yet", detail)
+        passed, detail = self.image_change(self.bumped("3.15.0a1-slim"))
+        self.assertFalse(passed)
+        self.assertIn("could not be read in the candidate", detail)
+        with self.assertRaisesRegex(isolation.InfrastructureError, "did not answer"):
+            self.image_change(self.bumped("3.14-slim"), self.python_cycles(fail=True))
+        passed, detail = self.image_change(self.bumped("3.14-slim"))
+        self.assertTrue(passed, detail)
 
     def test_lockfile_fix_is_proven_by_every_dependency_resolving(self):
         with tempfile.TemporaryDirectory() as directory:

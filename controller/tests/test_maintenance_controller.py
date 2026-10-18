@@ -439,7 +439,7 @@ class MaintenanceControllerTests(unittest.TestCase):
         run.save.assert_not_called()
         self.assertIn("awaits its live check", run.printed)
 
-    def finalize(self, kind, scope, *, policy=None, host=(True, "scope ok")):
+    def finalize(self, kind, scope, *, policy=None, host=(True, "scope ok"), extra=None):
         """Finalize a maintenance candidate of `kind` whose live scope check returns `scope`."""
         candidate = scanner.recovery.Candidate(Path("/projects/c"), "base", True, "dirty")
         bead = {"id": "fleet-9", "title": "Fix docker-engine breakage on 29",
@@ -455,7 +455,8 @@ class MaintenanceControllerTests(unittest.TestCase):
                              "candidate_branch": "fix/issue-31", "starting_sha": "base",
                              "worker_container": "fleet-test-worker",
                              "worker_endpoint": "http://127.0.0.1:1234",
-                             "worker_key": "test-key", "conversation_id": "worker-1"}}
+                             "worker_key": "test-key", "conversation_id": "worker-1",
+                             **(extra or {})}}
         self.policy_patch.stop()
         settings = {"verify_command": "go test ./...", "integration_branch": "integration"}
         with contextlib.ExitStack() as stack:
@@ -493,7 +494,7 @@ class MaintenanceControllerTests(unittest.TestCase):
         phases = [call.kwargs for call in save.call_args_list]
         return SimpleNamespace(handled=handled, prove=prove, scope=live_scope, repair=repair,
                                stuck=stuck, commit=commit, push=push, gitea=gitea,
-                               phases=phases, extend=extend)
+                               phases=phases, extend=extend, save=save)
 
     def test_maintenance_candidate_in_a_scenario_repo_is_held_for_the_live_phase(self):
         run = self.finalize("host_breakage", self.scoped("PASSED", "", ("Dockerfile",)))
@@ -537,6 +538,80 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertIn("need a scenario", run.stuck.call_args.args[2])
         run.commit.assert_not_called()
         run.repair.assert_not_called()
+
+    # A host end-of-support fix: the Python pilot's python:3.9-slim base image.
+    PYTHON_IMAGE = {"maintenance_target_id": "3.9",
+                    "maintenance_target_component": "docker-image:python",
+                    "maintenance_ecosystem": "python"}
+    MOVED = ("docker-image:python moved off retired 3.9 to supported 3.10 Base image moved:\n"
+             "```\nDockerfile: python:3.9-slim -> python:3.10-slim\n```\n")
+
+    def test_a_base_image_bump_in_a_scenario_repo_waits_for_the_live_proof(self):
+        with patch.object(scanner.maintenance_upkeep, "verify_end_of_support_change",
+                          return_value=(True, self.MOVED)):
+            run = self.finalize("end_of_support", self.scoped("PASSED", "", ("Dockerfile",)),
+                                extra=self.PYTHON_IMAGE)
+        run.prove.assert_not_called()
+        run.push.assert_not_called()
+        self.assertEqual(run.scope.call_args.kwargs["base_image_only"], True)
+        self.assertFalse(run.scope.call_args.kwargs["required"])
+        held = run.phases[-1]
+        self.assertEqual(held["phase"], scanner.PHASE_AWAITING_LIVE_PROOF)
+        record = scanner.json.loads(held["live_proof"])
+        self.assertEqual((record["base_image_only"], record["dockerfiles"]),
+                         (True, ["Dockerfile"]))
+        # The live phase proves it at both ends with the same scope, then publishes.
+        live = scanner.maintenance_live
+        bead = self.held("finalize", base_image_only=True, required=False)
+        bead["metadata"].update({"maintenance_target_kind": "end_of_support",
+                                 "maintenance_check": self.MOVED, **self.PYTHON_IMAGE})
+        proved = self.prove_held(bead, live.Proof(
+            live.PASSED, "Live check passed on docker-engine 25.0 and 29."))
+        self.assertEqual(proved.prove.call_args.kwargs,
+                         {"scope_base": None, "required": False, "base_image_only": True})
+        check = proved.publish.call_args.args[1]["maintenance_check"]
+        self.assertEqual(check, self.MOVED + " Live check passed on docker-engine 25.0 and 29.")
+        body = scanner.pull_request_payload({"issue": 31, "maintenance_issue": "yes",
+                                             "maintenance_check": check},
+                                            "fix/issue-31", "integration")["body"]
+        self.assertIn("```\nDockerfile: python:3.9-slim -> python:3.10-slim\n```\n Live check",
+                      body)
+
+    def test_a_base_image_bump_without_a_scenario_publishes_and_says_so(self):
+        with patch.object(scanner.maintenance_upkeep, "verify_end_of_support_change",
+                          return_value=(True, self.MOVED)):
+            run = self.finalize("end_of_support", self.scoped("NONE"), policy={},
+                                extra=self.PYTHON_IMAGE)
+        run.scope.assert_not_called()
+        run.push.assert_called_once()
+        self.assertEqual(run.phases[-1]["phase"], scanner.PHASE_AWAITING_CI)
+        check = next(c["maintenance_check"] for c in run.phases if "maintenance_check" in c)
+        self.assertEqual(check, self.MOVED + " No live check: no scenario.")
+        body = next(c.args[3]["body"] for c in run.gitea.call_args_list
+                    if len(c.args) > 3 and isinstance(c.args[3], dict) and "body" in c.args[3])
+        self.assertIn("No live check: no scenario.", body)
+        self.assertIn("Dockerfile: python:3.9-slim -> python:3.10-slim", body)
+
+    def test_a_base_image_refusal_goes_to_repair(self):
+        refusal = "Dockerfile changes more than the base image in its FROM lines"
+        with patch.object(scanner.maintenance_upkeep, "verify_end_of_support_change",
+                          return_value=(False, refusal)):
+            run = self.finalize("end_of_support", self.scoped("PASSED"),
+                                extra=self.PYTHON_IMAGE)
+        self.assertIn(refusal, run.repair.call_args.args[2])
+        run.scope.assert_not_called()
+        run.commit.assert_not_called()
+
+    def test_a_dependency_end_of_support_fix_keeps_its_scope(self):
+        target = {"maintenance_target_id": "2.31.0", "maintenance_target_component": "requests",
+                  "maintenance_ecosystem": "python"}
+        with patch.object(scanner.maintenance_upkeep, "verify_end_of_support_change",
+                          return_value=(True, "requests moved")):
+            run = self.finalize("end_of_support", self.scoped("PASSED"), extra=target)
+            self.assertEqual(run.scope.call_args.kwargs["base_image_only"], False)
+            run = self.finalize("end_of_support", self.scoped("NONE"), policy={}, extra=target)
+        check = next(c["maintenance_check"] for c in run.phases if "maintenance_check" in c)
+        self.assertEqual(check, "requests moved")
 
     def test_candidate_without_a_scenario_is_published_at_once(self):
         with patch.object(scanner.maintenance, "verify_application_candidate",
@@ -600,7 +675,8 @@ class MaintenanceControllerTests(unittest.TestCase):
         run = self.prove_held(self.held("finalize"), live.Proof(
             live.PASSED, "Live check passed on docker-engine 25.0 and 29."))
         self.assertEqual(run.prove.call_args.args, ("/projects/c", self.LIVE_POLICY, "base"))
-        self.assertEqual(run.prove.call_args.kwargs, {"scope_base": None, "required": True})
+        self.assertEqual(run.prove.call_args.kwargs, {"scope_base": None, "required": True,
+                                                      "base_image_only": False})
         args = run.publish.call_args.args
         self.assertEqual((args[2], args[3], args[4], args[5]),
                          ("/projects/c", "published-sha", "fix/issue-31", False))
@@ -1032,7 +1108,17 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertIn("oldest supported host version", broken)
         self.assertIn("name the host change this answers", broken)
         self.assertIn("not change .fleet.json or anything in the live-check scenario script's", broken)
-        for step in (retired, broken):
+        self.assertIn("Change only dependency manifests, lockfiles and tests", retired)
+        self.assertNotIn("FROM line", retired)
+        image = scanner.maintenance_step(maintenance_upkeep.body(
+            "mine/a", maintenance_upkeep.UpkeepFinding(
+                "end_of_support", "python", "docker-image:python", "3.9", {}, "endoflife.date")))
+        self.assertEqual(image.split("\n", 1)[1],
+                         scanner.UPKEEP_STEPS["end_of_support:host"] + scanner.EXPLANATION_STEP)
+        self.assertIn("oldest stable cycle that is still supported", image)
+        self.assertIn("change only the tag or digest of the image in its FROM line", image)
+        self.assertIn("do not add, delete or rename Dockerfiles", image)
+        for step in (retired, broken, image):
             self.assertTrue(step.endswith(scanner.EXPLANATION_STEP))
             self.assertIn(scanner.maintenance.EXPLANATION_FILE, step)
         advisory = scanner.maintenance_step("<!-- maintenance:abc -->")

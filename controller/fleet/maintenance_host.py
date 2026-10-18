@@ -282,6 +282,78 @@ def end_of_support(components, client, today: date):
     return found, gaps, notes
 
 
+# One FROM instruction: its flags, the image reference, then the rest (AS name).
+_FROM = re.compile(rb"(\s*FROM\s+(?:--\S+\s+)*)(\S+)(.*)", re.IGNORECASE | re.DOTALL)
+_FROM_MARK = b"\0FROM\0"
+
+
+def _from_instructions(data):
+    """(`data` with each FROM instruction replaced by a mark, the FROM instructions).
+
+    A FROM instruction runs on through its continuation lines. A line that
+    continues another instruction is never one, and comment and blank lines
+    do not end a continuation, as Docker reads them.
+    """
+    rest, found, current, continued = [], [], None, False
+    for line in data.splitlines(keepends=True):
+        stripped = line.strip()
+        comment = not stripped or stripped.startswith(b"#")
+        if (not comment and current is None and not continued
+                and re.match(rb"\s*FROM\s", line, re.IGNORECASE)):
+            current = b""
+        if current is None:
+            rest.append(line)
+        else:
+            current += line
+        if comment:
+            continue
+        continued = stripped.endswith(b"\\")
+        if current is not None and not continued:
+            found.append(current)
+            rest.append(_FROM_MARK)
+            current = None
+    if current is not None:
+        found.append(current)
+        rest.append(_FROM_MARK)
+    return b"".join(rest), found
+
+
+def _image_name(reference):
+    """An image reference without its tag and digest."""
+    name = reference.partition(b"@")[0]
+    if b":" in name.rsplit(b"/", 1)[-1]:
+        name = name.rsplit(b":", 1)[0]
+    return name
+
+
+def base_image_moves(path, before, after):
+    """(refusal, moves): whether a Dockerfile changed only its FROM lines' image tags or digests.
+
+    `before` and `after` are the file's bytes. Everything but the FROM lines
+    must be identical, byte for byte and in place; each FROM line may change
+    only the tag or digest of its image, never the image name, its flags
+    (--platform) or its stage name. `moves` lists "old -> new" per changed line.
+    """
+    if re.search(rb"(?im)^\s*#\s*escape\s*=", before + b"\n" + after):
+        return f"{path} sets its own escape character, so its FROM lines cannot be read", []
+    rest_before, old = _from_instructions(before)
+    rest_after, new = _from_instructions(after)
+    if rest_before != rest_after or len(old) != len(new):
+        return f"{path} changes more than the base image in its FROM lines", []
+    moves = []
+    for was, now in zip(old, new):
+        if was == now:
+            continue
+        a, b = _FROM.fullmatch(was), _FROM.fullmatch(now)
+        if (not a or not b or (a.group(1), a.group(3)) != (b.group(1), b.group(3))
+                or _image_name(a.group(2)) != _image_name(b.group(2))):
+            return (f"{path} changes a FROM line beyond its image tag or digest (the image "
+                    "name, --platform and the stage name must stay)"), []
+        moves.append(f"{a.group(2).decode(errors='replace')} -> "
+                     f"{b.group(2).decode(errors='replace')}")
+    return "", moves
+
+
 def is_host_component(component):
     """Whether an end_of_support target names a host component rather than a dependency."""
     return component in ("go", "python") or component.startswith("docker-image:")

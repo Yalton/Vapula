@@ -18,7 +18,8 @@ import re
 import time
 from typing import Callable, Iterable, Optional
 
-from . import isolation, maintenance, maintenance_ecosystems
+from . import (isolation, maintenance, maintenance_ecosystems, maintenance_live,
+               maintenance_scenario)
 from .maintenance_ecosystems import ReadFile
 
 END_OF_SUPPORT = "end_of_support"
@@ -399,22 +400,42 @@ def verify_end_of_support_change(workspace, target, starting_sha, fetch=maintena
                                  today=None):
     """Accept an end-of-support fix only when it moved off the retired version.
 
-    Upkeep spec, "Proving fixes": like a security fix it may change only
-    dependency manifests, lockfiles and tests, and may not grow the
-    dependency set; verify_end_of_support_candidate then proves the move.
-    Git runs only in the controller-owned checkout.
+    Upkeep spec, "What a fix may change" and "Proving fixes": like a security
+    fix it may change only dependency manifests, lockfiles and tests, and may
+    not grow the dependency set; a fix for a host component may also move the
+    base image of an existing Dockerfile, changing only the image tag or
+    digest of its FROM lines (maintenance_live.base_image_change), and the
+    pull request names each move. verify_end_of_support_candidate then proves
+    the move. Git runs only in the controller-owned checkout.
     """
     root = Path(workspace)
     adapter = maintenance_ecosystems.get(ecosystem)
     paths = maintenance._changed_paths(root, starting_sha, scope_base)
     if paths is None:
         return False, "cannot compare end-of-support candidate with its starting commit"
+    moves = []
+    if maintenance_host.is_host_component(target["component"]):
+        # Hidden Dockerfiles stay in `paths`, where the dependency scope refuses them.
+        dockerfiles = [path for path in paths if maintenance_live._dockerfile(path.as_posix())
+                       and not any(part.startswith(".") for part in path.parts)]
+        if dockerfiles:
+            refusal, moves = maintenance_live.base_image_change(root, starting_sha,
+                                                                scope_base=scope_base)
+            if refusal:
+                return False, refusal
+            paths = [path for path in paths if path not in dockerfiles]
     refusal = maintenance.dependency_scope_refusal(root, adapter, starting_sha, scope_base,
                                                    paths, allowed_new, "end-of-support")
     if refusal:
         return False, refusal
-    return verify_end_of_support_candidate(root, target, fetch, ecosystem=ecosystem,
-                                           today=today)
+    passed, detail = verify_end_of_support_candidate(root, target, fetch, ecosystem=ecosystem,
+                                                     today=today)
+    if passed and moves:
+        # The worker chose these names and tags and the detail reaches the pull
+        # request: fenced, with comments broken, ending on its own line.
+        text = "\n".join(moves).replace("<!--", "<!- -")
+        detail += f" Base image moved:\n{maintenance_scenario.fence(text)}\n"
+    return passed, detail
 
 
 def verify_end_of_support_candidate(workspace, target, fetch=maintenance.public_json, *,
