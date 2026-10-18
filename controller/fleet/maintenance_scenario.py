@@ -20,13 +20,17 @@ import json
 from pathlib import Path, PurePosixPath
 import subprocess
 
-from . import maintenance, project
+from . import project
 
 KIND = "scenario"
 # Body marker of a pull request only its owner merges; the merge gate skips it.
 OWNER_MERGE_MARKER = "<!-- fleet-owner-merge -->"
 # The only maintenance keys a scenario candidate may change in .fleet.json.
 WRITTEN_KEYS = ("host", "scenario")
+# CI configuration directories: a scenario script never lives in them.
+CI_DIRECTORIES = (".github", ".gitea", ".forgejo")
+# The live check varies this host component, so the host list must name it.
+ENGINE = "docker-engine"
 
 
 def _read_json(text):
@@ -35,6 +39,25 @@ def _read_json(text):
     except ValueError:
         return None
     return value if isinstance(value, dict) else None
+
+
+def _git_names(root, command, *args):
+    result = subprocess.run(["git", "-C", str(root), command, "-z", *args],
+                            capture_output=True, text=True)
+    return None if result.returncode else [name for name in result.stdout.split("\0") if name]
+
+
+def _candidate_paths(root, starting_sha):
+    """(changed, added) paths against starting_sha, staged or not, untracked files included.
+
+    Untracked files Git ignores are left out: they are never committed.
+    """
+    changed = _git_names(root, "diff", "--name-only", starting_sha, "--")
+    added = _git_names(root, "diff", "--name-only", "--diff-filter=A", starting_sha, "--")
+    untracked = _git_names(root, "ls-files", "--others", "--exclude-standard")
+    if changed is None or added is None or untracked is None:
+        return None, None
+    return (list(dict.fromkeys(changed + untracked)), set(added) | set(untracked))
 
 
 def _base_file(root, base, name):
@@ -81,15 +104,15 @@ def verify_change(workspace, starting_sha):
     Refused, for a repair: no change to .fleet.json, a step with no citation,
     a citation that is a URL or names a file missing from the repository (or
     one the candidate itself wrote), a .fleet.json that fails maintenance
-    policy validation or lacks a host list and scenario, a change to any other
-    .fleet.json setting, a missing scenario script, and any changed path other
-    than .fleet.json and files under the scenario script's directory.
+    policy validation, lacks a host list and scenario or has no docker-engine
+    host entry, a change to any other .fleet.json setting, a scenario script
+    under CI configuration or missing, and any changed path other than
+    .fleet.json, the script, and files new to the script's directory.
     """
     root = Path(workspace)
-    changed = maintenance._changed_paths(root, starting_sha, None)
-    if changed is None:
+    paths, added = _candidate_paths(root, starting_sha)
+    if paths is None:
         return False, "cannot compare the scenario candidate with its starting commit", None
-    paths = [path.as_posix() for path in changed]
     if project.CONFIG_PATH not in paths:
         return False, (f"the scenario candidate does not change {project.CONFIG_PATH}; it must "
                        "write maintenance.host and maintenance.scenario there"), None
@@ -114,16 +137,25 @@ def verify_change(workspace, starting_sha):
     if not policy or not policy.get("host") or not policy.get("scenario"):
         return False, (f"the new {project.CONFIG_PATH} must enable maintenance with both "
                        "maintenance.host and maintenance.scenario"), None
+    if not any(entry["component"] == ENGINE for entry in policy["host"]):
+        return False, (f"maintenance.host has no {ENGINE} entry; the live check runs the "
+                       f"scenario in Docker and varies {ENGINE}, so the host list must name it"), None
     before = _read_json(_base_file(root, starting_sha, project.CONFIG_PATH) or "") or {}
     if _without_written(before) != _without_written(declared):
         return False, (f"the scenario candidate may change only maintenance.host and "
                        f"maintenance.scenario in {project.CONFIG_PATH}"), None
     script = PurePosixPath(policy["scenario"]["path"])
     folder = script.parent.as_posix()
+    if script.parts[0] in CI_DIRECTORIES:
+        return False, (f"the scenario script {script.as_posix()} is in CI configuration "
+                       f"({script.parts[0]}/); put it outside {', '.join(CI_DIRECTORIES)}"), None
+    # Beside the script only new files may appear: an existing file in its
+    # directory (src/, say) is the program, never the scenario's to change.
     outside = [path for path in paths if path != project.CONFIG_PATH and path != script.as_posix()
-               and not (folder != "." and path.startswith(folder + "/"))]
+               and not (folder != "." and path.startswith(folder + "/") and path in added)]
     if outside:
-        where = f"{folder}/" if folder != "." else script.as_posix()
+        where = (f"the script and new files in {folder}/" if folder != "."
+                 else script.as_posix())
         return False, (f"the scenario candidate changes {', '.join(outside[:5])}; only "
                        f"{project.CONFIG_PATH} and {where} may change"), None
     if not _regular_file(root, script.as_posix()):

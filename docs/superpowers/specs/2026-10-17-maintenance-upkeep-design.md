@@ -258,7 +258,8 @@ whether the script exists and runs is the live-check runner's concern.
   the repository-relative path of a shell script. `steps` is a non-empty list
   of `{"name", "source"}`. Every step must cite the documentation it comes
   from: a repository-relative document or an `http(s)` URL, optionally ending
-  in `#anchor`. `images` lists at most 4 pinned image references (for example
+  in `#anchor`. A scenario a worker generates must cite documents in the
+  repository; URL citations are left to the owner. `images` lists at most 4 pinned image references (for example
   `"alpine:3.20"`) that the sandbox's engine pulls during the setup phase, so
   the script can use them with no network. Each is at most 255 characters,
   starts with a letter or digit, and contains no spaces. The cap keeps the

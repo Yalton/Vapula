@@ -1162,8 +1162,13 @@ def merge_ready_pulls(repo, branch, bot, token):
     for pull in gitea(f"/repos/{repo}/pulls?state=open&limit=50", token) or []:
         if (pull.get("user") or {}).get("login") != bot:
             continue
-        if maintenance_scenario.OWNER_MERGE_MARKER in (pull.get("body") or ""):
-            continue  # its owner merges it, whatever its base
+        # Owner-reviewed work is merged by its owner, whatever its base: known
+        # by its bead first, and by its body marker should the bead be gone.
+        owner_ref = pull_work_ref(repo, pull)
+        owner_metadata = (index.get(owner_ref) or {}).get("metadata") or {} if owner_ref else {}
+        if (owner_review(owner_metadata) or owner_metadata.get("phase") == PHASE_OWNER_REVIEW
+                or maintenance_scenario.OWNER_MERGE_MARKER in (pull.get("body") or "")):
+            continue
         if (pull.get("base") or {}).get("ref") != branch:
             continue  # never the default branch
         source_id = bead_work.pull_bead_id(pull)
@@ -1503,6 +1508,8 @@ def recover_merge_conflicts(repos, bot, token, max_spawn, used):
             metadata = (bead or {}).get("metadata") or {}
             if not bead or bead.get("status") != "in_progress":
                 continue
+            if metadata.get("phase") == PHASE_OWNER_REVIEW or owner_review(metadata):
+                continue  # its owner resolves and merges it
             if metadata.get("phase") != PHASE_STUCK or metadata.get("publication_state") != "merge-conflict":
                 continue
             head = (pr.get("head") or {}).get("sha")
@@ -1944,6 +1951,22 @@ def preflight_enrolled_repos(repos, token):
             beads.set_metadata(bead["id"], phase="queued", preflight_blocked="",
                                stuck_reason="")
             print(f"  {work_name(metadata)}: enrollment configuration restored")
+
+
+def integration_settings(repo, token):
+    """*repo*'s settings for the merge phase; refuses an integration branch that is the default.
+
+    The merge gate merges green bot pull requests into the integration
+    branch, so naming the default branch there would let the fleet merge
+    into it, past the owner.
+    """
+    settings = project_settings(repo, token)
+    default = gitea(f"/repos/{repo}", token)["default_branch"]
+    if settings["integration_branch"] == default:
+        raise ValueError(f".fleet.json integration_branch is {default!r}, the default branch; "
+                         "the fleet never merges into the default branch, so set a separate "
+                         "integration branch")
+    return settings
 
 
 def ensure_integration_branch(repo, branch, token):
@@ -5501,6 +5524,10 @@ def remediate_ci_failures(repos, bot, token, dry_run, max_spawn, used):
                 continue
             metadata = bead.get("metadata") or {}
             phase_name = metadata.get("phase")
+            if phase_name == PHASE_OWNER_REVIEW or owner_review(metadata):
+                print(f"  {work_name(metadata)}: CI red on an owner-review pull request; "
+                      "left to its owner")
+                continue
             if phase_name in {PHASE_CI_RUNNING, PHASE_VERIFYING, PHASE_CI_PREPARING}:
                 print(f"  {work_name(bead.get('metadata') or {})}: CI repair already {phase_name}")
                 continue
@@ -6155,7 +6182,7 @@ def _main():
         phase("integration-merge")
         for repo in sorted(enrolled_repos() & set(repos)):
             try:
-                settings = project_settings(repo, token)
+                settings = integration_settings(repo, token)
                 ensure_integration_branch(repo, settings["integration_branch"], token)
                 merge_ready_pulls(repo, settings["integration_branch"], bot, token)
             except Exception as exc:  # noqa: BLE001 - one repo must not stop the scan

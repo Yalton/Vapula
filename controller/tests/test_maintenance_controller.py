@@ -1425,8 +1425,8 @@ class ScenarioEnrollmentTests(unittest.TestCase):
 
     # The controller's checks on the candidate.
 
-    def repo(self, directory, change):
-        """A real repository at its base commit, with `change(root)` applied and staged."""
+    def repo(self, directory, change, *, before=None, stage=True):
+        """A real repository at its base commit, with `change(root)` applied (and staged)."""
         root = Path(directory) / "repo"
         root.mkdir()
         git = lambda *args: subprocess.run(["git", "-C", str(root), *args], check=True,
@@ -1439,12 +1439,15 @@ class ScenarioEnrollmentTests(unittest.TestCase):
         (root / "docs" / "arguments.md").write_text("## Run once\n")
         (root / "main.go").write_text("package main\n")
         (root / ".fleet.json").write_text(scanner.json.dumps(self.BASE_CONFIG))
+        if before:
+            before(root)
         git("add", "-A")
         git("commit", "-qm", "base")
         base = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=True,
                               capture_output=True, text=True).stdout.strip()
         change(root)
-        git("add", "-A")
+        if stage:
+            git("add", "-A")
         return root, base
 
     def write(self, root, *, steps=None, host=None, path="scripts/live-check.sh", **extra):
@@ -1457,9 +1460,9 @@ class ScenarioEnrollmentTests(unittest.TestCase):
         (root / path).parent.mkdir(parents=True, exist_ok=True)
         (root / path).write_text("#!/bin/sh\nset -e\n")
 
-    def verify(self, change):
+    def verify(self, change, **kwargs):
         with tempfile.TemporaryDirectory() as directory:
-            root, base = self.repo(directory, change)
+            root, base = self.repo(directory, change, **kwargs)
             return self.scenario.verify_change(root, base)
 
     def test_a_cited_scenario_within_scope_passes(self):
@@ -1511,7 +1514,8 @@ class ScenarioEnrollmentTests(unittest.TestCase):
             (root / "main.go").write_text("package main // changed\n")
         passed, detail, _ = self.verify(outside)
         self.assertFalse(passed)
-        self.assertIn("changes main.go; only .fleet.json and scripts/ may change", detail)
+        self.assertIn("changes main.go; only .fleet.json and the script and new files in "
+                      "scripts/ may change", detail)
         def helper(root):
             self.write(root)
             (root / "scripts" / "fixture.json").write_text("{}")
@@ -1768,6 +1772,125 @@ class ScenarioEnrollmentTests(unittest.TestCase):
                 patch.object(scanner, "mark_ci_wait_stuck") as stuck:
             scanner.refuse_unmergeable_work("token", [])
         self.assertEqual([call.args[0]["id"] for call in stuck.call_args_list], ["t1"])
+    def test_only_new_files_may_appear_beside_the_script(self):
+        def program(root):
+            (root / "src").mkdir()
+            (root / "src" / "main.py").write_text("print('hi')\n")
+        def edits_program(root):
+            self.write(root, path="src/live-check.sh")
+            (root / "src" / "main.py").write_text("print('changed')\n")
+        passed, detail, _ = self.verify(edits_program, before=program)
+        self.assertFalse(passed)
+        self.assertIn("changes src/main.py; only .fleet.json and the script and new files in "
+                      "src/ may change", detail)
+        def deletes_program(root):
+            self.write(root, path="src/live-check.sh")
+            (root / "src" / "main.py").unlink()
+        self.assertIn("changes src/main.py", self.verify(deletes_program, before=program)[1])
+        def adds_helpers(root):
+            self.write(root, path="src/live-check.sh")
+            (root / "src" / "fixtures").mkdir()
+            (root / "src" / "fixtures" / "compose.yml").write_text("services: {}\n")
+            (root / "src" / "helper.sh").write_text("")
+        passed, detail, _ = self.verify(adds_helpers, before=program)
+        self.assertTrue(passed, detail)
+        def existing_script(root):
+            (root / "scripts").mkdir()
+            (root / "scripts" / "live-check.sh").write_text("#!/bin/sh\n")
+        passed, detail, _ = self.verify(lambda root: self.write(root), before=existing_script)
+        self.assertTrue(passed, detail)
+
+    def test_a_scenario_in_ci_configuration_is_refused(self):
+        for path in (".github/workflows/live-check.sh", ".gitea/live-check.sh"):
+            passed, detail, _ = self.verify(lambda root: self.write(root, path=path))
+            self.assertFalse(passed)
+            self.assertIn("is in CI configuration", detail)
+
+    def test_unstaged_and_untracked_files_are_seen(self):
+        def outside(root):
+            self.write(root)
+            (root / "new-tool.sh").write_text("")
+        passed, detail, _ = self.verify(outside, stage=False)
+        self.assertFalse(passed)
+        self.assertIn("changes new-tool.sh", detail)
+        def helper(root):
+            self.write(root)
+            (root / "scripts" / "helper.sh").write_text("")
+        passed, detail, _ = self.verify(helper, stage=False)
+        self.assertTrue(passed, detail)
+
+    def test_a_host_list_without_docker_engine_is_refused_for_repair(self):
+        passed, detail, _ = self.verify(lambda root: self.write(
+            root, host=[{"component": "python", "range": "supported"}]))
+        self.assertFalse(passed)
+        self.assertIn("maintenance.host has no docker-engine entry", detail)
+
+    def test_an_owner_review_pull_request_gets_no_ci_or_conflict_worker(self):
+        for metadata in ({"phase": scanner.PHASE_OWNER_REVIEW},
+                         {"phase": scanner.PHASE_STUCK, "publication_state": "merge-conflict",
+                          "merge_conflict_sha": "s", "maintenance_issue": "yes",
+                          "maintenance_target_kind": "scenario"}):
+            bead = {"id": "fleet-9", "status": "in_progress", "labels": ["tier:local"],
+                    "metadata": {"repo": "mine/watchtower", "issue": 31, **metadata}}
+            pull = {"number": 12, "user": {"login": "bot"}, "mergeable": False,
+                    "head": {"sha": "s", "ref": "fix/issue-31"}, "base": {"sha": "b", "ref": "main"},
+                    "body": "Closes #31"}
+            with patch.object(scanner.beads, "index_by_external_ref",
+                              return_value={"gitea-mine/watchtower#31": bead}), \
+                    patch.object(scanner, "failing_bot_prs",
+                                 return_value=[(pull, {"statuses": []})]), \
+                    patch.object(scanner, "gitea", return_value=[pull]), \
+                    patch.object(scanner, "spawn_ci_fix") as ci_fix, \
+                    patch.object(scanner, "start_isolated") as conflict, \
+                    patch.object(scanner, "set_phase") as phase, \
+                    patch("builtins.print"):
+                self.assertEqual(scanner.remediate_ci_failures(
+                    ["mine/watchtower"], "bot", "token", False, 5, {}), 0)
+                self.assertEqual(scanner.recover_merge_conflicts(
+                    ["mine/watchtower"], "bot", "token", 5, {}), 0)
+            ci_fix.assert_not_called()
+            conflict.assert_not_called()
+            phase.assert_not_called()
+
+    def test_the_merge_gate_knows_owner_review_work_by_its_bead(self):
+        merged = []
+        pulls = [{"number": 12, "user": {"login": "bot"}, "base": {"ref": "integration"},
+                  "head": {"sha": "s", "ref": "fix/issue-31"}, "mergeable": True,
+                  "body": "Closes #31"}]  # no marker
+        def gitea(path, token, method="GET", payload=None):
+            if path.endswith("/merge"):
+                merged.append(path)
+                return {}
+            if "/pulls?state=open" in path:
+                return pulls
+            if "/status" in path:
+                return {"statuses": [{"status": "success"}]}
+            raise AssertionError(path)
+        for metadata in ({"maintenance_issue": "yes", "maintenance_target_kind": "scenario",
+                          "phase": scanner.PHASE_AWAITING_CI},
+                         {"phase": scanner.PHASE_OWNER_REVIEW}):
+            bead = {"id": "fleet-9", "status": "closed",
+                    "metadata": {"repo": "mine/watchtower", "issue": 31, **metadata}}
+            with patch.object(scanner, "gitea", side_effect=gitea), \
+                    patch.object(scanner.beads, "index_by_external_ref",
+                                 return_value={"gitea-mine/watchtower#31": bead}), \
+                    patch("builtins.print"):
+                self.assertEqual(scanner.merge_ready_pulls("mine/watchtower", "integration",
+                                                           "bot", "token"), 0)
+        self.assertEqual(merged, [])
+
+    def test_an_integration_branch_that_is_the_default_branch_is_refused(self):
+        with patch.object(scanner, "project_settings",
+                          return_value={"integration_branch": "main"}), \
+                patch.object(scanner, "gitea", return_value={"default_branch": "main"}):
+            with self.assertRaisesRegex(ValueError, "integration_branch is 'main', the default "
+                                                    "branch"):
+                scanner.integration_settings("mine/watchtower", "token")
+        with patch.object(scanner, "project_settings",
+                          return_value={"integration_branch": "integration"}), \
+                patch.object(scanner, "gitea", return_value={"default_branch": "main"}):
+            self.assertEqual(scanner.integration_settings("mine/watchtower", "token"),
+                             {"integration_branch": "integration"})
 
 if __name__ == "__main__":
     unittest.main()

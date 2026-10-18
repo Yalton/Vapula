@@ -247,8 +247,9 @@ def prove_scenario(workspace, policy, *, today=None, client=None):
     except Exception as exc:  # noqa: BLE001 - a feed outage is ours, retried later
         return Proof(DEFERRED, f"endoflife.date did not answer for docker-engine ({exc})")
     if ends is None:
-        return Proof(FAILING, f"the live check cannot run: {NO_CYCLE} (the host list needs a "
-                              "docker-engine entry)")
+        # The candidate's host list names docker-engine (maintenance_scenario
+        # refuses one that does not), so its range left no supported cycle.
+        return Proof(FAILING, f"the live check cannot run: {NO_CYCLE}")
     newest = ends[1]
     result = live_check.run_scenario(Path(workspace), policy, newest)
     if result.passed:

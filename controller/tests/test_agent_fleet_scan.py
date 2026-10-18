@@ -6385,6 +6385,8 @@ class FakeGitea:
         self.listed_closed = listed_closed
 
     def __call__(self, path, token, method="GET", payload=None):
+        if path == "/repos/o/r":
+            return {"default_branch": "main"}
         if path.endswith("/pulls?state=open&limit=50"):
             return [p for p in self.pulls.values() if p["state"] == "open"]
         if path.endswith("/pulls?state=closed&limit=50"):
