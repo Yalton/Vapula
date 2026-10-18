@@ -315,6 +315,11 @@ def verify_choice_change(workspace, starting_sha, component, choice, *, ecosyste
         return path.read_text() if path.is_file() and not path.is_symlink() else None
 
     changed = [path.as_posix() for path in paths]
+    if choice in (SWAP, FORK):
+        problem = _resolution_problem(changed, show, after, component,
+                                      fork if choice == FORK else None)
+        if problem:
+            return False, f"{choice} candidate {problem}"
     allowed, replacement = frozenset(), ""
     if choice == SWAP:
         added = [item.module for item in adapter.dependency_growth(show, after, changed)
@@ -328,11 +333,6 @@ def verify_choice_change(workspace, starting_sha, component, choice, *, ecosyste
         if not fork:
             return False, "the fork this candidate should use is not recorded"
         allowed = frozenset({fork})
-    if choice in (SWAP, FORK):
-        problem = _resolution_problem(changed, show, after, component,
-                                      fork if choice == FORK else None)
-        if problem:
-            return False, f"{choice} candidate {problem}"
     refusal = maintenance._growth_refusal(root, adapter, starting_sha, scope_base, paths,
                                           allowed, choice)
     if refusal:
@@ -433,10 +433,11 @@ def _resolution_problem(changed, show, after, component, fork):
     The fork check reads go.mod and the Python declaration files; anything
     that could redirect resolution around them is refused outright: the
     resolution files, any option line added to a requirements file (pip
-    accepts -rfile, -ifoo and long-option prefixes, so every added line
-    starting with "-" is refused), and any new or changed index or source
-    entry in a declaration file. A fork may add one: a uv source for
-    `component` whose git URL is exactly the fork.
+    accepts -rfile, -ifoo and long-option prefixes and decodes a leading
+    BOM, so every added line not starting with an ASCII letter, digit or
+    "#" is refused), and any new or changed index or source entry in a
+    declaration file. A fork may add one: a uv source for `component` whose
+    git URL is exactly the fork. A file it cannot read or parse is refused.
     """
     touched = [name for name in changed if _RESOLUTION_FILES.fullmatch(name)]
     if touched:
@@ -444,9 +445,13 @@ def _resolution_problem(changed, show, after, component, fork):
     for name in changed:
         if not _REQUIREMENTS.fullmatch(name):
             continue
-        before = set((show(name) or "").splitlines())
-        options = [line.strip() for line in (after(name) or "").splitlines()
-                   if line not in before and line.strip().startswith("-")]
+        try:
+            before = set((show(name) or "").splitlines())
+            lines = (after(name) or "").splitlines()
+        except Exception as exc:  # undecodable text: refuse, never crash
+            return f"has a {name} the index check cannot read ({exc})"
+        options = [line.strip() for line in lines
+                   if line not in before and not _plain_requirement(line)]
         if options:
             return f"adds requirement options to {name}: {', '.join(options[:3])}"
     allowed = None
@@ -457,16 +462,17 @@ def _resolution_problem(changed, show, after, component, fork):
         kind = Path(name).name
         if kind not in _INDEX_READERS:
             continue
-        candidate = after(name)
-        if candidate is None:
-            continue
+        # Any failure (undecodable text, odd TOML values, deep nesting) refuses.
         try:
+            candidate = after(name)
+            if candidate is None:
+                continue
             new = _INDEX_READERS[kind](candidate)
-        except (tomllib.TOMLDecodeError, configparser.Error, ValueError) as exc:
+        except Exception as exc:
             return f"has a {name} the index check cannot parse ({exc})"
         try:
             old = _INDEX_READERS[kind](show(name) or "")
-        except (tomllib.TOMLDecodeError, configparser.Error, ValueError):
+        except Exception:
             old = set()
         added = sorted(entry for entry in new - old if not _allowed_source(entry, allowed))
         if added:
@@ -475,14 +481,28 @@ def _resolution_problem(changed, show, after, component, fork):
     return ""
 
 
+def _plain_requirement(line):
+    """Whether a requirements line is blank, a comment or starts like a requirement name.
+
+    Anything else, an option, a path, or a line behind a BOM pip would
+    decode, may redirect resolution.
+    """
+    text = line.strip()
+    return not text or (text[0].isascii() and (text[0].isalnum() or text[0] == "#"))
+
+
+def _canonical(value):
+    """Canonical JSON for a TOML value; dates and times become strings."""
+    return json.dumps(value, sort_keys=True, default=str)
+
+
 def _entries(section, value):
     """{(section, key, canonical JSON)} for a TOML value: each list item or table key."""
     if isinstance(value, list):
-        return {(section, "", json.dumps(item, sort_keys=True)) for item in value}
+        return {(section, "", _canonical(item)) for item in value}
     if isinstance(value, dict):
-        return {(section, str(key), json.dumps(item, sort_keys=True))
-                for key, item in value.items()}
-    return {(section, "", json.dumps(value, sort_keys=True))}
+        return {(section, str(key), _canonical(item)) for key, item in value.items()}
+    return {(section, "", _canonical(value))}
 
 
 def _dig(data, *keys):
@@ -498,6 +518,9 @@ def _pyproject_overrides(text):
     found = set()
     for keys in (("tool", "uv", "index"), ("tool", "uv", "index-url"),
                  ("tool", "uv", "extra-index-url"), ("tool", "uv", "find-links"),
+                 ("tool", "uv", "no-index"), ("tool", "uv", "pip", "index-url"),
+                 ("tool", "uv", "pip", "extra-index-url"), ("tool", "uv", "pip", "find-links"),
+                 ("tool", "uv", "pip", "no-index"),
                  ("tool", "poetry", "source"), ("tool", "pdm", "source")):
         value = _dig(data, *keys)
         if value is not None:
@@ -505,7 +528,7 @@ def _pyproject_overrides(text):
     sources = _dig(data, "tool", "uv", "sources")
     if isinstance(sources, dict):
         found |= {("tool.uv.sources", adapter_name(str(key), "python"),
-                   json.dumps(value, sort_keys=True)) for key, value in sources.items()}
+                   _canonical(value)) for key, value in sources.items()}
     elif sources is not None:
         found |= _entries("tool.uv.sources", sources)
     return found

@@ -2194,7 +2194,10 @@ class OwnerChoiceTests(unittest.TestCase):
             for old, new in moves:
                 git("mv", old, new)
             for name, text in candidate.items():
-                (root / name).write_text(text)
+                if isinstance(text, bytes):
+                    (root / name).write_bytes(text)
+                else:
+                    (root / name).write_text(text)
             git("add", "-A")
             git("commit", "-qm", "candidate")
             for name, text in (untracked or {}).items():
@@ -2208,6 +2211,13 @@ class OwnerChoiceTests(unittest.TestCase):
                        "-f https://evil.test/wheels", "-fwheels", "--extra-index=https://evil.test/s",
                        "--find=wheels", "--index=https://evil.test/simple",
                        "  -e git+https://evil.test/x.git#egg=shoutrrr"):
+            passed, detail = self.python_files_check({}, f"{self.FORK_REF}\n{option}")
+            self.assertFalse(passed, option)
+            self.assertIn("requirement options", detail)
+
+    def test_a_requirements_option_behind_a_bom_is_refused(self):
+        for option in ("\ufeff-r extra.txt", "\ufeff--index-url https://evil.test/simple",
+                       "./vendor/shoutrrr"):
             passed, detail = self.python_files_check({}, f"{self.FORK_REF}\n{option}")
             self.assertFalse(passed, option)
             self.assertIn("requirement options", detail)
@@ -2262,6 +2272,41 @@ class OwnerChoiceTests(unittest.TestCase):
                                                {"pyproject.toml": text}, choice)
             self.assertFalse(passed, text)
             self.assertIn("index or source overrides", detail)
+
+    def test_uv_pip_index_settings_are_refused(self):
+        forked = self.PYPROJECT.replace('"shoutrrr==0.8.0"', f'"{self.FORK_REF}"')
+        for choice, base, extra in (
+                ("fork", forked, '[tool.uv.pip]\nindex-url = "https://evil.test/simple"\n'),
+                ("fork", forked, '[tool.uv.pip]\nextra-index-url = ["https://evil.test/s"]\n'),
+                ("fork", forked, '[tool.uv.pip]\nfind-links = ["https://evil.test/w"]\n'),
+                ("fork", forked, '[tool.uv.pip]\nno-index = true\n'),
+                ("fork", forked, '[tool.uv]\nno-index = true\n'),
+                ("swap", self.SWAPPED, '[tool.uv.pip]\nindex-url = "https://evil.test/simple"\n')):
+            passed, detail = self.py_candidate({"pyproject.toml": self.PYPROJECT},
+                                               {"pyproject.toml": base + "\n" + extra}, choice)
+            self.assertFalse(passed, extra)
+            self.assertIn("index or source overrides", detail)
+
+    def test_unreadable_declaration_files_are_refused_not_crashed(self):
+        forked = self.PYPROJECT.replace('"shoutrrr==0.8.0"', f'"{self.FORK_REF}"')
+        dated = forked + "\n[tool.uv.sources]\nshoutrrr = 2020-01-01\n"
+        latin = (forked + '\n# caf\xe9\n').encode("latin-1")
+        deep = forked + "\n[tool.uv]\nfind-links = " + "[" * 5000 + "]" * 5000 + "\n"
+        for choice, text in (("fork", dated), ("swap", self.SWAPPED + "\n[tool.uv.sources]\n"
+                                                         "apprise = 2020-01-01T00:00:00\n"),
+                             ("fork", latin), ("swap", (self.SWAPPED + "# caf\xe9\n")
+                                               .encode("latin-1")),
+                             ("fork", deep)):
+            passed, detail = self.py_candidate({"pyproject.toml": self.PYPROJECT},
+                                               {"pyproject.toml": text}, choice)
+            self.assertFalse(passed, text)
+            self.assertTrue("cannot parse" in detail or "index or source overrides" in detail,
+                            detail)
+        passed, detail = self.py_candidate(
+            {"requirements.txt": "shoutrrr==0.8.0\n"},
+            {"requirements.txt": (self.FORK_REF + "\n# caf\xe9\n").encode("latin-1")})
+        self.assertFalse(passed)
+        self.assertIn("cannot read", detail)
 
     def test_pipfile_sources_are_refused(self):
         base = ('[[source]]\nurl = "https://pypi.org/simple"\nverify_ssl = true\nname = "pypi"\n\n'
