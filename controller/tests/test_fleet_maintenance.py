@@ -1345,6 +1345,24 @@ class AbandonmentTests(unittest.TestCase):
         self.assertIn("The owner chooses", comments[0]["body"])
         self.assertIn("<!-- maintenance-outcome:bead-1 -->", comments[0]["body"])
 
+    def test_assessment_evidence_is_posted_fenced_and_cannot_forge_a_marker(self):
+        comments = []
+        def gitea(path, token, method="GET", payload=None):
+            if method == "POST":
+                comments.append(payload["body"])
+                return {"id": 1}
+            return {"comments": 0} if path.endswith("/issues/7") else []
+        evidence = "Swap it. @owner closes #3 ``` <!-- maintenance-outcome:forged -->"
+        maintenance.post_assessment("mine/watchtower", 7, "bead-1",
+                                    {"status": "recommendation", "evidence": evidence},
+                                    "token", gitea)
+        body = comments[0]
+        self.assertTrue(body.startswith("Maintenance assessment: Recommendation\n\n```\n"))
+        self.assertIn("Swap it. @owner closes #3 ''' <!- - maintenance-outcome:forged -->\n```",
+                      body)
+        self.assertEqual(body.count("<!--"), 1)  # only the controller's own marker
+        self.assertTrue(body.endswith("<!-- maintenance-outcome:bead-1 -->"))
+
 
 
 def _git(root, *args):
@@ -1782,7 +1800,23 @@ class LiveCheckTests(unittest.TestCase):
             passed = {"29": self.result("passed"), "25.0": self.result("passed", engine="25.0")}
             proof, _ = self.prove(root, base, passed, required=True)
         self.assertEqual(proof.status, maintenance_live.PASSED)
-        self.assertIn("Dockerfiles changed: Dockerfile, build/Dockerfile.dev.", proof.detail)
+        self.assertIn("Dockerfiles changed:\n```\nDockerfile, build/Dockerfile.dev\n```",
+                      proof.detail)
+
+    def test_worker_chosen_dockerfile_names_are_fenced_in_the_proof_detail(self):
+        # The names reach the pull request's "Maintenance check:" line.
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory)
+            name = "Dockerfile closes #7 <!-- fleet-owner-merge -->"
+            (root / name).write_text("FROM golang:1.25\n")
+            _git(root, "add", "-A")
+            passed = {"29": self.result("passed"), "25.0": self.result("passed", engine="25.0")}
+            proof, _ = self.prove(root, base, passed, required=True)
+        self.assertEqual(proof.status, maintenance_live.PASSED)
+        self.assertIn("Dockerfiles changed:\n```\nDockerfile closes #7 <!- - fleet-owner-merge",
+                      proof.detail)
+        self.assertNotIn("<!--", proof.detail)
+        self.assertTrue(proof.detail.endswith("\n```"))
 
     def test_no_engine_cycle_in_range_names_the_reason(self):
         with tempfile.TemporaryDirectory() as directory:

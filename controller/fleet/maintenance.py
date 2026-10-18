@@ -26,7 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import maintenance_ecosystems, project, recovery
+from . import maintenance_ecosystems, maintenance_scenario, project, recovery
 # Moved to the Go adapter; re-exported for existing callers and tests.
 from .maintenance_go import (GO_IMAGE, GOVULNCHECK, _govulncheck_source,  # noqa: F401
                              _json_stream, _reachability_from_json, _run_go, go_inventory)
@@ -718,8 +718,11 @@ def post_assessment(repo, number, bead_id, outcome, token, gitea):
     after = ("The owner chooses; nothing changes until then. The issue remains open."
              if outcome["status"] == "recommendation"
              else "The issue remains open for human review.")
+    # Worker text is fenced, so its Markdown, issue references and mentions
+    # stay inert, and comments are broken, so it cannot forge a marker.
+    evidence = maintenance_scenario.fence(outcome["evidence"].replace("<!--", "<!- -"))
     gitea(f"/repos/{repo}/issues/{number}/comments", token, "POST",
-          {"body": f"Maintenance assessment: {label}\n\n{outcome['evidence']}\n\n"
+          {"body": f"Maintenance assessment: {label}\n\n{evidence}\n\n"
                    f"{after}\n\n{marker}"})
 
 

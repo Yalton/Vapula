@@ -28,7 +28,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 import subprocess
 
-from . import eol, live_check, maintenance
+from . import eol, live_check, maintenance, maintenance_scenario
 
 SOURCE = "live check"
 # Evidence and refusals carry the end of the run's log, where the failure is.
@@ -231,7 +231,10 @@ def prove(workspace, policy, base, *, scope_base=None, required=False, today=Non
     ends_text = newest if oldest == newest else f"{oldest} and {newest}"
     detail = f"Live check passed on docker-engine {ends_text}."
     if checked.dockerfiles:
-        detail += f" Dockerfiles changed: {', '.join(checked.dockerfiles)}."
+        # The worker chose these names and the detail reaches the pull request:
+        # fenced, with comments broken, like other worker text there.
+        names = ", ".join(checked.dockerfiles).replace("<!--", "<!- -")
+        detail += f" Dockerfiles changed:\n{maintenance_scenario.fence(names)}"
     return Proof(PASSED, detail, checked.dockerfiles)
 
 
