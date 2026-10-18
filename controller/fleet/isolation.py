@@ -48,9 +48,11 @@ PYTHON_REQUIREMENTS = "/fleet-requirements.txt"
 PULL_TIMEOUT_SECONDS = 900
 # Manifests larger than this are not read (a lockfile is a few MB at most).
 MANIFEST_LIMIT = 32 * 1024 * 1024
-# pip's own output when PyPI could not be reached, as opposed to a missing wheel.
-_PIP_NETWORK = re.compile(r"Retrying \(|NewConnectionError|ConnectionError|Read timed out|"
-                          r"Temporary failure in name resolution|SSLError|HTTP error 5\d\d")
+# When the prefetch fails, this one fixed wheel is fetched the same way. pip's
+# output echoes the candidate's requirement text, so only this probe, which the
+# candidate cannot influence, decides whether PyPI or the candidate is at fault.
+PYPI_PROBE = "six==1.16.0"
+PROBE_TIMEOUT_SECONDS = 120
 _PIP_MISSING = re.compile(r"Could not find a version that satisfies the requirement (\S+)")
 # Workers run on a dedicated bridge created by deploy.sh with inter-container
 # traffic disabled, so no worker can reach another worker's server.
@@ -424,7 +426,7 @@ def reap_stale_verifiers(max_age_seconds: float = STALE_VERIFIER_SECONDS) -> lis
         name, _, created = line.partition("\t")
         name, created_at = name.strip(), _docker_created_at(created)
         if (not name.startswith(("fleet-verifier-", "fleet-go-vendor-", "fleet-py-prefetch-",
-                                 "fleet-live-check-"))
+                                 "fleet-py-probe-", "fleet-live-check-"))
                 or created_at is None):
             continue
         if now - created_at < max_age_seconds:
@@ -436,6 +438,10 @@ def reap_stale_verifiers(max_age_seconds: float = STALE_VERIFIER_SECONDS) -> lis
             continue
         removed.append(name)
     return removed
+
+
+class InfrastructureError(RuntimeError):
+    """Docker, PyPI or endoflife.date failed, not the candidate: retry it later."""
 
 
 def _snapshot_reader(snapshot: Path):
@@ -474,18 +480,28 @@ def python_image(snapshot: Path, today=None) -> str:
     """The pinned image for a Python candidate: its lowest supported minor.
 
     Without requires-python (or Poetry's or the Pipfile's equivalent) it is the
-    newest CPython endoflife.date lists as supported. A manifest that cannot
-    be read raises ValueError (the candidate's fault); endoflife.date not
-    answering raises anything else (infrastructure).
+    newest CPython endoflife.date lists as supported. A minor that is not a
+    released CPython (`>=3.99`) or a manifest that cannot be read raises
+    ValueError, the candidate's fault; endoflife.date not answering raises
+    InfrastructureError.
     """
+    from datetime import date
     from . import eol, maintenance_python
     minor = maintenance_python.lowest_python(_snapshot_reader(snapshot)[0])
+    today = today or date.today()
+    try:
+        released = [str(row.get("cycle")) for row in eol.client().cycles("python")
+                    if isinstance(row, dict) and eol._released(row, today)]
+        newest = eol.client().newest_stable("python", today) if minor is None else None
+    except Exception as exc:  # noqa: BLE001 - the feed, not the candidate
+        raise InfrastructureError(f"endoflife.date did not answer for CPython: {exc}") from None
     if minor is None:
-        newest = eol.client().newest_stable("python", today)
-        cycle = str((newest or {}).get("cycle") or "")
-        if not re.fullmatch(r"\d+\.\d+", cycle):
-            raise RuntimeError(f"no supported CPython release is known ({cycle or 'none'})")
-        minor = cycle
+        minor = str((newest or {}).get("cycle") or "")
+        if not re.fullmatch(r"\d+\.\d+", minor):
+            raise InfrastructureError(f"no supported CPython release is known ({minor or 'none'})")
+    elif minor not in released:
+        # Released but end-of-life minors still have images; an unreleased one never does.
+        raise ValueError(f"requires-python asks for {minor}, which is not a released CPython")
     return PYTHON_IMAGE.format(minor)
 
 
@@ -516,8 +532,9 @@ def _python_prefetch(snapshot: Path, wheelhouse: Path, requirements: Path, image
     directory is /tmp and pip runs isolated (-I), so nothing from the
     checkout can be imported. --only-binary :all: means no source build
     runs either. Returns (candidate failure or None, whether the lines are a
-    complete pinned set, whether there are any lines). Raises RuntimeError
-    when PyPI or Docker is the problem rather than the candidate.
+    complete pinned set, whether there are any lines). Raises
+    InfrastructureError when PyPI or Docker is the problem rather than the
+    candidate; after a failed download only _pypi_answers decides that.
     """
     from . import maintenance_python
     read_file, list_files = _snapshot_reader(snapshot)
@@ -551,14 +568,16 @@ def _python_prefetch(snapshot: Path, wheelhouse: Path, requirements: Path, image
                            timeout=CREATE_TIMEOUT_SECONDS)
             created = True
         except subprocess.TimeoutExpired:
-            raise RuntimeError("Python prefetch container could not be created in time") from None
+            raise InfrastructureError("Python prefetch container could not be created in time") from None
         except subprocess.CalledProcessError as exc:
-            raise RuntimeError("Python prefetch container failed: "
-                               + (exc.stderr or "")[-2000:]) from None
-        fetched = subprocess.run([DOCKER, "start", "--attach", name], text=True,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("Python dependency prefetch timed out") from None
+            raise InfrastructureError("Python prefetch container failed: "
+                                      + (exc.stderr or "")[-2000:]) from None
+        try:
+            fetched = subprocess.run([DOCKER, "start", "--attach", name], text=True,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Huge pins can outlast any limit; only the probe says whose fault it is.
+            fetched = subprocess.CompletedProcess([], 124, "", f"prefetch timed out after {timeout}s")
     finally:
         if not created:
             _await_container(name, CREATE_GRACE_SECONDS)
@@ -566,8 +585,8 @@ def _python_prefetch(snapshot: Path, wheelhouse: Path, requirements: Path, image
         _reclaim(wheelhouse)
     output = fetched.stdout + fetched.stderr
     if fetched.returncode:
-        if _PIP_NETWORK.search(output):
-            raise RuntimeError("PyPI did not answer the Python prefetch: " + output[-1000:])
+        if not _pypi_answers(wheelhouse.parent, image):
+            raise InfrastructureError("PyPI did not answer the Python prefetch: " + output[-1000:])
         missing = _PIP_MISSING.search(output)
         if missing:
             return (f"{missing.group(1)} has no wheel for {image.split(':')[1].split('-')[0]} "
@@ -579,6 +598,35 @@ def _python_prefetch(snapshot: Path, wheelhouse: Path, requirements: Path, image
     except ValueError as exc:
         return f"Python dependencies could not be read: {exc}", complete, True
     return None, complete, True
+
+
+def _pypi_answers(directory: Path, image: str) -> bool:
+    """Whether PyPI serves one fixed wheel to the prefetch's own container setup.
+
+    Nothing from the candidate takes part: an empty mount, a fixed requirement.
+    A probe that cannot run at all counts as PyPI not answering.
+    """
+    probe = directory / "probe"
+    probe.mkdir(exist_ok=True)
+    make_worker_writable(probe)
+    name = _name("py-probe")
+    args = _hardening_args(name, probe, network="bridge", detached=False, create=True)
+    args[args.index("--workdir") + 1] = "/tmp"
+    args += [*PYTHON_ENV, "--entrypoint", "/bin/sh", image, "-c",
+             f"python -I -m pip download --only-binary :all: --no-deps -d /tmp/probe {PYPI_PROBE}"]
+    created = False
+    try:
+        subprocess.run([DOCKER, *args], text=True, capture_output=True, check=True,
+                       timeout=CREATE_TIMEOUT_SECONDS)
+        created = True
+        return subprocess.run([DOCKER, "start", "--attach", name], text=True, capture_output=True,
+                              timeout=PROBE_TIMEOUT_SECONDS).returncode == 0
+    except (subprocess.SubprocessError, OSError):
+        return False
+    finally:
+        if not created:
+            _await_container(name, CREATE_GRACE_SECONDS)
+        stop_worker(name)
 
 
 def _remove_pulled_image(image: str) -> None:
@@ -633,9 +681,9 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
                     subprocess.run([DOCKER, "pull", "--quiet", image], text=True, capture_output=True,
                                    check=True, timeout=PULL_TIMEOUT_SECONDS)
                 except subprocess.CalledProcessError as exc:
-                    raise RuntimeError(f"could not pull {image}: {(exc.stderr or '')[-500:]}") from None
+                    raise InfrastructureError(f"could not pull {image}: {(exc.stderr or '')[-500:]}") from None
                 except subprocess.TimeoutExpired:
-                    raise RuntimeError(f"pulling {image} took over {PULL_TIMEOUT_SECONDS}s") from None
+                    raise InfrastructureError(f"pulling {image} took over {PULL_TIMEOUT_SECONDS}s") from None
             wheelhouse = Path(directory) / "wheelhouse"
             requirements = Path(directory) / "requirements.txt"
             failure, complete, any_lines = _python_prefetch(snapshot, wheelhouse, requirements,

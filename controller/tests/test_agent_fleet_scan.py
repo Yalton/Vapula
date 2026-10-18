@@ -4869,6 +4869,7 @@ class BeadIntakeTests(unittest.TestCase):
         self.assertEqual(fields["bead_noted_attempts"], 0)
         self.assertEqual(fields["conflict_attempts"], 0)
         self.assertEqual(fields["conflict_finalize_failures"], 0)
+        self.assertEqual(fields["verify_infra_failures"], 0)
         self.assertEqual(fields["phase"], "queued")
         self.assertIn("bead_intake_at", fields)
 
@@ -5428,6 +5429,61 @@ class BeadWorkerTests(unittest.TestCase):
                 self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
             verify.assert_called_once_with(candidate, "python -m pytest -q", timeout_seconds=None,
                                            **expected)
+
+    def test_python_verify_infrastructure_failures_retry_then_stop_after_three(self):
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        settings = dict(self.SETTINGS)
+        down = scan.isolation.InfrastructureError("PyPI did not answer the Python prefetch")
+        for previous in (0, 1):
+            bead = mirror(maintenance_ecosystem="python", verify_infra_failures=previous)
+            with self.subTest(previous=previous), \
+                    patch.object(scan.recovery, "verify", side_effect=down), \
+                    patch.object(scan.beads, "set_metadata") as set_metadata, \
+                    patch.object(scan, "mark_repair_stuck") as stuck:
+                # The claim is retained: the per-bead handler logs it and the next scan retries.
+                with self.assertRaises(scan.isolation.InfrastructureError):
+                    scan.verify_candidate(bead, candidate, settings, "token")
+            set_metadata.assert_called_once_with(bead["id"], verify_infra_failures=previous + 1)
+            stuck.assert_not_called()
+        bead = mirror(maintenance_ecosystem="python", verify_infra_failures=2)
+        with patch.object(scan.recovery, "verify", side_effect=down), \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "mark_repair_stuck") as stuck:
+            self.assertIsNone(scan.verify_candidate(bead, candidate, settings, "token"))
+        self.assertEqual(stuck.call_args.args[2],
+                         "Python verify could not reach PyPI/registry after 3 attempts: "
+                         "PyPI did not answer the Python prefetch")
+
+    def test_a_verify_that_answers_resets_the_infrastructure_count(self):
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        bead = mirror(maintenance_ecosystem="python", verify_infra_failures=2)
+        with patch.object(scan.recovery, "verify",
+                          return_value=scan.recovery.Verification(False, "red")), \
+                patch.object(scan.beads, "set_metadata") as set_metadata:
+            self.assertFalse(scan.verify_candidate(bead, candidate, dict(self.SETTINGS), "token").passed)
+        set_metadata.assert_called_once_with(bead["id"], verify_infra_failures=0)
+
+    def test_finalize_stops_once_the_infrastructure_cap_marks_the_bead_stuck(self):
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        bead = mirror(phase=scan.PHASE_RUNNING, attempt_kind="normal", candidate_workspace="/projects/c",
+                      candidate_branch="bead/vap-1", starting_sha="base", maintenance_ecosystem="python",
+                      verify_infra_failures=2, **worker_metadata())
+        with patch.object(scan, "worker_terminal_status", return_value="FINISHED"), \
+                patch.object(scan.server_beads, "held", return_value=True), \
+                patch.object(scan, "stop_and_revoke"), \
+                patch.object(scan.isolation, "reclaim_candidate"), \
+                patch.object(scan, "ingest_discoveries", return_value=[]), \
+                patch.object(scan.bead_work, "read_learned", return_value=[]), \
+                patch.object(scan.recovery, "import_candidate", return_value=candidate), \
+                patch.object(scan, "project_settings", return_value=dict(self.SETTINGS)), \
+                patch.object(scan.recovery, "verify",
+                             side_effect=scan.isolation.InfrastructureError("could not pull")), \
+                patch.object(scan, "mark_repair_stuck") as stuck, \
+                patch.object(scan, "queue_retained_repair") as repair, \
+                patch.object(scan.beads, "set_metadata"):
+            self.assertTrue(scan.finalize_terminal_candidate(bead, "token"))
+        stuck.assert_called_once()
+        repair.assert_not_called()
 
     def test_application_regressions_run_in_the_maintenance_ecosystem(self):
         self.assertIs(scan.python_aware_verifier({}), scan.isolation.verify)

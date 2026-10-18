@@ -350,8 +350,16 @@ def lowest_python(read_file):
     Read from pyproject's requires-python, then Poetry's python dependency,
     then the Pipfile's [requires]. Within one alternative the highest lower
     bound applies (`>=3.8,>=3.10` is 3.10); across `||` alternatives the
-    lowest does (`^3.8 || ^3.10` is 3.8). `>3.9` means 3.10.
+    lowest does (`^3.8 || ^3.10` is 3.8). `>3.9` means 3.10. Malformed files
+    raise ValueError.
     """
+    try:
+        return _lowest_python(read_file)
+    except (AttributeError, TypeError) as exc:
+        raise ValueError(f"malformed Python version declaration: {exc}") from exc
+
+
+def _lowest_python(read_file):
     pyproject = _toml(read_file, "pyproject.toml") or {}
     project = pyproject.get("project") if isinstance(pyproject.get("project"), dict) else {}
     poetry = ((pyproject.get("tool") or {}).get("poetry") or {}).get("dependencies") or {}
@@ -502,6 +510,14 @@ def wheelhouse_requirements(read_file, list_files=None):
     editable and URL requirements are left out: they are in the checkout or
     not fetchable. Raises ValueError for any line that is not plain.
     """
+    try:
+        return _wheelhouse_requirements(read_file, list_files)
+    except (AttributeError, TypeError, KeyError) as exc:
+        # A lockfile or pyproject of the wrong shape (a list where a table belongs).
+        raise ValueError(f"malformed Python dependency files: {exc}") from exc
+
+
+def _wheelhouse_requirements(read_file, list_files):
     source = next((path for path in LOCKFILES if read_file(path) is not None), None)
     if source:
         text = read_file(source)
@@ -509,7 +525,7 @@ def wheelhouse_requirements(read_file, list_files=None):
             data = json.loads(text) if source == "Pipfile.lock" else tomllib.loads(text)
         except (ValueError, tomllib.TOMLDecodeError) as exc:
             raise ValueError(f"invalid {source}: {exc}") from exc
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or not isinstance(data.get("package", []), list):
             raise ValueError(f"invalid {source}")
         rows = {"uv.lock": _uv_requirements, "poetry.lock": _poetry_requirements,
                 "Pipfile.lock": _pipfile_requirements}[source](data)

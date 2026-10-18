@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -12,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
-from fleet import isolation, project
+from fleet import eol, isolation, project
 
 
 class IsolationTests(unittest.TestCase):
@@ -303,6 +304,7 @@ class IsolationTests(unittest.TestCase):
             "fleet-go-vendor-00000000000000ee\t2026-10-04 07:00:00 +0000 UTC\n"
             "fleet-py-prefetch-00000000000011\t2026-10-04 07:00:00 +0000 UTC\n"
             "fleet-py-prefetch-00000000000022\t2026-10-04 09:59:00 +0000 UTC\n"
+            "fleet-py-probe-0000000000000033\t2026-10-04 07:00:00 +0000 UTC\n"
             "fleet-live-check-0000000000000ff\t2026-10-04 07:00:00 +0000 UTC\n"
             "fleet-worker-00000000000000cc\t2026-10-01 00:00:00 +0000 UTC\n"
             "fleet-verifier-00000000000000dd\tgarbage\n")
@@ -310,7 +312,8 @@ class IsolationTests(unittest.TestCase):
         with patch("fleet.isolation.time.time", return_value=now):
             removed = isolation.reap_stale_verifiers()
         self.assertEqual(removed, ["fleet-verifier-00000000000000aa", "fleet-go-vendor-00000000000000ee",
-                                   "fleet-py-prefetch-00000000000011", "fleet-live-check-0000000000000ff"])
+                                   "fleet-py-prefetch-00000000000011", "fleet-py-probe-0000000000000033",
+                                   "fleet-live-check-0000000000000ff"])
         self.assertEqual([c.args[0] for c in stop.call_args_list], removed)
         argv = run.call_args.args[0]
         self.assertIn("--all", argv)
@@ -395,9 +398,11 @@ class FakeDocker:
     when it starts.
     """
 
-    def __init__(self, present=(), on_prefetch=None, prefetch=(0, "Saved\n"), pull_rc=0):
+    def __init__(self, present=(), on_prefetch=None, prefetch=(0, "Saved\n"), pull_rc=0,
+                 probe_rc=0, pull_stderr="toomanyrequests"):
         self.calls, self.present, self.created = [], set(present), {}
         self.on_prefetch, self.prefetch, self.pull_rc = on_prefetch, prefetch, pull_rc
+        self.probe_rc, self.pull_stderr = probe_rc, pull_stderr
         self.requirements = None
 
     def __call__(self, args, **kwargs):
@@ -409,7 +414,7 @@ class FakeDocker:
             return subprocess.CompletedProcess(args, 0 if args[3] in self.present else 1, "", "")
         if verb == "pull":
             if self.pull_rc:
-                raise subprocess.CalledProcessError(self.pull_rc, args, "", "toomanyrequests")
+                raise subprocess.CalledProcessError(self.pull_rc, args, "", self.pull_stderr)
             return subprocess.CompletedProcess(args, 0, "", "")
         if verb == "create":
             self.created[args[args.index("--name") + 1]] = args
@@ -417,6 +422,8 @@ class FakeDocker:
         if verb == "start":
             name = args[-1]
             launch = self.created[name]
+            if name.startswith("fleet-py-probe-"):
+                return subprocess.CompletedProcess(args, self.probe_rc, "", "")
             if name.startswith("fleet-py-prefetch-"):
                 self.requirements = mount_source(launch, isolation.PYTHON_REQUIREMENTS).read_text()
                 (mount_source(launch, "/wheelhouse") / "six-1.16.0-py2.py3-none-any.whl").write_text("w")
@@ -440,6 +447,14 @@ def python_candidate(directory, fixture="uv"):
 
 
 class PythonVerificationTests(unittest.TestCase):
+    def setUp(self):
+        # endoflife.date answers from the recorded feed: no network in tests.
+        feed = json.loads((Path(__file__).parent / "fixtures" / "endoflife" / "python.json").read_text())
+        recorded = eol.EolClient(lambda url: feed)
+        patcher = patch("fleet.eol.client", return_value=recorded)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def verify(self, docker, fixture="uv", source=None, **kwargs):
         with tempfile.TemporaryDirectory() as directory, \
                 patch("fleet.isolation.subprocess.run", side_effect=docker), \
@@ -513,16 +528,89 @@ class PythonVerificationTests(unittest.TestCase):
         self.assertTrue(detail.startswith("pyyaml==5.4.1 has no wheel for 3.10 on PyPI; "
                                           "source builds are not run"), detail)
 
-    def test_pypi_not_answering_is_infrastructure_not_a_candidate_failure(self):
+    def test_pypi_not_answering_is_decided_by_the_probe_alone(self):
         output = ("WARNING: Retrying (Retry(total=4)) after connection broken by "
                   "'NewConnectionError'\nERROR: Could not find a version that satisfies the "
                   "requirement six==1.16.0\n")
-        with self.assertRaisesRegex(RuntimeError, "PyPI did not answer"):
-            self.verify(FakeDocker(prefetch=(1, output)), ecosystem="python")
+        docker = FakeDocker(prefetch=(1, output), probe_rc=1)
+        with self.assertRaisesRegex(isolation.InfrastructureError, "PyPI did not answer"):
+            self.verify(docker, ecosystem="python")
+        probe = [launch for launch in docker.launches() if "fleet-py-probe-" in " ".join(launch)]
+        self.assertEqual(len(probe), 1)
+        self.assertTrue(probe[0][-1].endswith(f"-d /tmp/probe {isolation.PYPI_PROBE}"))
+        self.assertEqual(probe[0][probe[0].index("--workdir") + 1], "/tmp")
+        # The probe sees nothing from the candidate.
+        self.assertFalse(any("candidate" in arg or "requirements" in arg for arg in probe[0]))
+
+    def test_network_words_in_the_candidates_own_pins_never_make_it_infrastructure(self):
+        # pip echoes requirement text; `six==SSLError` must not pass as PyPI being down.
+        output = ("ERROR: Could not find a version that satisfies the requirement six==SSLError "
+                  "(from versions: none)\nRetrying (ConnectionError) Read timed out\n")
+        docker = FakeDocker(prefetch=(1, output), probe_rc=0)
+        passed, detail = self.verify(docker, ecosystem="python")
+        self.assertFalse(passed)
+        self.assertTrue(detail.startswith("six==SSLError has no wheel for 3.10"), detail)
+
+    def test_a_prefetch_that_times_out_with_pypi_answering_fails_the_candidate(self):
+        docker = FakeDocker()
+        real = docker.__call__
+
+        def slow(args, **kwargs):
+            if args[1] == "start" and args[-1].startswith("fleet-py-prefetch-"):
+                docker.calls.append(list(args))
+                raise subprocess.TimeoutExpired(args, 300)
+            return real(args, **kwargs)
+        passed, detail = self.verify(slow, ecosystem="python")
+        self.assertFalse(passed)
+        self.assertIn("prefetch timed out", detail)
+
+    def test_a_python_minor_that_was_never_released_fails_the_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            source.mkdir()
+            (source / "pyproject.toml").write_text('[project]\nname = "x"\nrequires-python = ">=3.99"\n')
+            (source / "requirements.txt").write_text("six==1.16.0\n")
+            docker = FakeDocker()
+            passed, detail = self.verify(docker, source=source, ecosystem="python")
+        self.assertFalse(passed)
+        self.assertIn("requires-python asks for 3.99, which is not a released CPython", detail)
+        self.assertFalse(any(call[1] in ("pull", "create") for call in docker.calls))
+
+    def test_an_end_of_life_but_released_minor_is_still_used(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "pyproject.toml").write_text(
+                '[project]\nname = "x"\nrequires-python = ">=3.8"\n')
+            self.assertEqual(isolation.python_image(Path(directory)), "python:3.8-slim")
+
+    def test_endoflife_date_not_answering_is_infrastructure(self):
+        with patch("fleet.eol.EolClient.cycles", side_effect=OSError("timed out")), \
+                tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "pyproject.toml").write_text(
+                '[project]\nname = "x"\nrequires-python = ">=3.12"\n')
+            with self.assertRaisesRegex(isolation.InfrastructureError, "endoflife.date"):
+                isolation.python_image(Path(directory))
+
+    def test_a_malformed_lockfile_fails_the_candidate(self):
+        for name, lock in (("uv.lock", 'version = 1\npackage = "oops"\n'),
+                           ("uv.lock", 'version = 1\n[[package]]\nname = "six"\nversion = "1"\nsource = "x"\n'),
+                           ("uv.lock", 'version = 1\n[[package]]\nname = "six"\nversion = "1"\n'
+                                       'wheels = [{ hash = 3 }]\n'),
+                           ("poetry.lock", 'package = ["six"]\n'),
+                           ("Pipfile.lock", '{"default": ["six"]}')):
+            with self.subTest(lock=lock), tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / "source"
+                source.mkdir()
+                (source / "pyproject.toml").write_text('[project]\nname = "x"\nrequires-python = ">=3.12"\n')
+                (source / name).write_text(lock)
+                docker = FakeDocker(present={"python:3.12-slim"})
+                passed, detail = self.verify(docker, source=source, ecosystem="python")
+                self.assertFalse(passed)
+                self.assertIn("Python dependencies could not be read", detail)
+                self.assertEqual(docker.launches(), [])
 
     def test_a_failed_pull_is_infrastructure(self):
         docker = FakeDocker(pull_rc=1)
-        with self.assertRaisesRegex(RuntimeError, "could not pull python:3.10-slim"):
+        with self.assertRaisesRegex(isolation.InfrastructureError, "could not pull python:3.10-slim"):
             self.verify(docker, ecosystem="python")
         self.assertEqual(docker.launches(), [])
 
@@ -553,7 +641,8 @@ class PythonVerificationTests(unittest.TestCase):
         passed, detail = self.verify(docker, ecosystem="python")
         self.assertFalse(passed)
         self.assertTrue(detail.startswith("Python dependency prefetch failed:"), detail)
-        [prefetch] = docker.launches()
+        prefetch, probe = docker.launches()
+        self.assertIn("fleet-py-probe-", probe[probe.index("--name") + 1])
         self.assertIn(["docker", "rm", "--force", "--volumes", prefetch[prefetch.index("--name") + 1]],
                       [[Path(call[0]).name, *call[1:]] for call in docker.calls])
         self.assertEqual(docker.calls[-1][1:3], ["image", "rm"])
@@ -592,7 +681,7 @@ class PythonVerificationTests(unittest.TestCase):
     def test_no_known_cpython_release_is_infrastructure(self):
         with patch("fleet.eol.EolClient.newest_stable", return_value=None):
             docker = FakeDocker()
-            with self.assertRaisesRegex(RuntimeError, "no supported CPython release"):
+            with self.assertRaisesRegex(isolation.InfrastructureError, "no supported CPython release"):
                 self.verify(docker, fixture="pinned", ecosystem="python")
         self.assertEqual(docker.launches(), [])
 

@@ -1348,6 +1348,35 @@ def maintenance_verify_options(metadata):
     return {"ecosystem": ecosystem} if ecosystem else {}
 
 
+VERIFY_INFRA_ATTEMPTS = 3
+
+
+def verify_candidate(bead, candidate, settings, token):
+    """recovery.verify in the bead's maintenance ecosystem, or None once the bead is stuck.
+
+    A Python maintenance verify raises isolation.InfrastructureError when
+    Docker, PyPI or endoflife.date failed rather than the candidate. The claim
+    is retained and the next scan retries, at most VERIFY_INFRA_ATTEMPTS times
+    per bead; then the bead is marked stuck and None is returned.
+    """
+    metadata = bead.get("metadata") or {}
+    try:
+        verification = recovery.verify(candidate, settings["verify_command"],
+                                       timeout_seconds=settings.get("verify_timeout_seconds"),
+                                       **maintenance_verify_options(metadata))
+    except isolation.InfrastructureError as exc:
+        failures = int(metadata.get("verify_infra_failures") or 0) + 1
+        beads.set_metadata(bead["id"], verify_infra_failures=failures)
+        if failures < VERIFY_INFRA_ATTEMPTS:
+            raise
+        mark_repair_stuck(bead, token, f"Python verify could not reach PyPI/registry after "
+                                       f"{failures} attempts: {one_line(exc, token)}")
+        return None
+    if metadata.get("verify_infra_failures"):
+        beads.set_metadata(bead["id"], verify_infra_failures=0)
+    return verification
+
+
 def python_aware_verifier(metadata):
     """isolation.verify for a candidate, in its maintenance ecosystem's sandbox."""
     options = maintenance_verify_options(metadata)
@@ -1386,9 +1415,9 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
             if checked != head:
                 raise RuntimeError("refreshed checkout differs from pull request head")
             candidate = recovery.Candidate(workspace, head, False, "refreshed pull request")
-            verification = recovery.verify(candidate, settings["verify_command"],
-                                           timeout_seconds=settings.get("verify_timeout_seconds"),
-                                           **maintenance_verify_options(metadata))
+            verification = verify_candidate(bead, candidate, settings, token)
+            if verification is None:
+                return False
             if not verification.passed:
                 print(f"  {repo}!{pull['number']}: refreshed source verification failed: "
                       f"{one_line(verification.detail, token)}")
@@ -3172,7 +3201,7 @@ def queue_repo_bead(repo, database, claimed, tier, index, agent=None):
                        bead_give_up="", bead_released="", bead_closed="", bead_noted_pr="",
                        bead_noted_attempts=0, learned="", completion_pr="",
                        conflict_attempts=0, merge_conflict_sha="", recovery_result="",
-                       stuck_reason="", conflict_finalize_failures=0,
+                       stuck_reason="", conflict_finalize_failures=0, verify_infra_failures=0,
                        candidate_commit="", publication_state="", merge_commit_sha="",
                        **{attempts_key(t): 0 for t in project.TIERS})
     print(f"  {repo} {claimed['id']}: requeued as {existing['id']} (tier {tier}{pinned})")
@@ -4862,9 +4891,9 @@ def _finalize_terminal_candidate(bead, token):
         set_phase(bead, PHASE_VERIFYING, candidate_head=candidate.head)
         settings = project_settings(metadata["repo"], token)
         extend_deadline_for_verify(settings.get("verify_timeout_seconds"))
-        verification = recovery.verify(candidate, settings["verify_command"],
-                                       timeout_seconds=settings.get("verify_timeout_seconds"),
-                                       **maintenance_verify_options(metadata))
+        verification = verify_candidate(bead, candidate, settings, token)
+        if verification is None:
+            return True
         if not verification.passed:
             repair(verification.detail)
             # A controller failure must never discard the only candidate by
@@ -5074,9 +5103,9 @@ def _finalize_conflict_candidate(bead, token):
                 return True
             settings = project_settings(repo, token)
             extend_deadline_for_verify(settings.get("verify_timeout_seconds"))
-            verification = recovery.verify(candidate, settings["verify_command"],
-                                           timeout_seconds=settings.get("verify_timeout_seconds"),
-                                           **maintenance_verify_options(metadata))
+            verification = verify_candidate(bead, candidate, settings, token)
+            if verification is None:
+                return True
             if not verification.passed:
                 mark_repair_stuck(bead, token, "conflict resolution failed verification: "
                                   + verification.detail[-1200:])
