@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import tempfile
 import unittest
 from pathlib import Path
@@ -360,6 +361,113 @@ class CiTests(unittest.TestCase):
         self.assertFalse((self.root / f"{self.tid}-1-thread.tmp").exists())
         self.assertEqual((outside / "keep.txt").read_text(), "keep")
         self.git.close_pull.assert_not_called()
+
+    def ended(self, state, days):
+        """Put the chat in *state*, last changed *days* before the engine's clock."""
+        self.store.set_state(self.tid, state)
+        changed = datetime(2026, 10, 2, tzinfo=timezone.utc) - timedelta(days=days)
+        with sqlite3.connect(self.root / "m.db") as db:
+            db.execute("UPDATE threads SET updated_at = ? WHERE id = ?",
+                       (changed.isoformat(timespec="seconds"), self.tid))
+
+    def checkouts(self):
+        workdir = self.root / f"o-r-{self.tid}-1"
+        with sqlite3.connect(self.root / "m.db") as db:
+            db.execute("UPDATE attempts SET workspace = ? WHERE id = ?", (str(workdir), self.aid))
+        made = [workdir, self.root / f"{workdir.name}-controller", self.root / f"{self.tid}-1-thread"]
+        for path in made:
+            path.mkdir()
+            (path / "work.txt").write_text("work")
+        made.append(self.root / f"{workdir.name}-controller.pr-body.md")
+        made[-1].write_text("body")
+        return made
+
+    def test_checkouts_of_a_chat_merged_over_a_week_ago_are_removed_and_the_chat_kept(self):
+        self.store.add_message(self.tid, "remember this")
+        other = self.root / "another-chat"
+        other.mkdir()
+        for state in ("merged", "failed"):
+            with self.subTest(state=state):
+                made = self.checkouts()
+                self.ended(state, days=8)
+                self.assertEqual(self.eng.prune_workspaces(), [self.tid])
+                for path in made:
+                    self.assertFalse(path.exists(), path)
+                self.assertTrue(other.exists())
+                self.assertEqual(self.store.thread(self.tid)["state"], state)
+                self.assertEqual(len(self.store.messages(self.tid)), 1)
+                self.assertEqual(len(self.store.attempts(self.tid)), 1)
+                self.assertEqual(self.eng.prune_workspaces(), [])  # nothing left to remove
+
+    def test_recent_or_retryable_chats_keep_their_checkouts(self):
+        for state, days in (("merged", 6), ("failed", 6), ("stalled", 30), ("stopped", 30)):
+            with self.subTest(state=state, days=days):
+                made = self.checkouts()
+                self.ended(state, days)
+                self.assertEqual(self.eng.prune_workspaces(), [])
+                for path in made:
+                    self.assertTrue(path.exists(), path)
+                    shutil.rmtree(path) if path.is_dir() else path.unlink()
+
+    def test_a_chat_with_a_running_worker_or_verification_keeps_its_checkouts(self):
+        made = self.checkouts()
+        self.ended("merged", days=8)
+        self.store.update_attempt(self.aid, finished_at=None)
+        self.assertEqual(self.eng.prune_workspaces(), [])
+        self.assertTrue(all(path.exists() for path in made))
+        self.store.update_attempt(self.aid, finished_at="t")
+        self.ended("merged", days=8)
+        with patch.object(self.eng.verifications, "busy", return_value=True), \
+                patch("sys.stderr") as err:
+            self.assertEqual(self.eng.prune_workspaces(), [])
+        self.assertTrue(all(path.exists() for path in made))
+        self.assertIn("verification", "".join(str(c) for c in err.write.call_args_list))
+
+    def test_a_bead_verification_in_the_thread_repo_keeps_the_checkouts(self):
+        made = self.checkouts()
+        self.ended("merged", days=8)
+        repo = str(self.root / f"{self.tid}-1-thread")
+        with patch.object(self.eng.verifications, "busy", side_effect=lambda path: str(path) == repo), \
+                patch("sys.stderr"):
+            self.assertEqual(self.eng.prune_workspaces(), [])
+        self.assertTrue(all(path.exists() for path in made))
+
+    def test_a_workspace_outside_the_root_is_refused_before_any_worker_is_touched(self):
+        self.ended("merged", days=8)
+        self.store.update_attempt(self.aid, container="fleet-direct-a")
+        with sqlite3.connect(self.root / "m.db") as db:
+            db.execute("UPDATE attempts SET workspace = '/elsewhere/w' WHERE id = ?", (self.aid,))
+        with patch.object(self.eng, "_quiesce_attempt") as quiesce, patch("sys.stderr") as err:
+            self.assertEqual(self.eng.prune_workspaces(), [])
+        quiesce.assert_not_called()
+        self.assertIn("outside the fleet workspace", "".join(str(c) for c in err.write.call_args_list))
+
+    def test_one_sweep_removes_at_most_a_capped_number_of_threads(self):
+        for n in range(engine.PRUNE_PER_PASS + 2):
+            tid = self.store.create_direct("local", "o/r", f"task {n}")
+            aid = self.store.new_attempt(tid, f"direct/{tid}", str(self.root / f"o-r-{tid}-1"), "local")
+            self.store.update_attempt(aid, finished_at="t")
+            (self.root / f"o-r-{tid}-1").mkdir()
+            self.store.set_state(tid, "merged")
+        with sqlite3.connect(self.root / "m.db") as db:
+            db.execute("UPDATE threads SET updated_at = '2026-09-01T00:00:00+00:00' WHERE state = 'merged'")
+        self.assertEqual(len(self.eng.prune_workspaces()), engine.PRUNE_PER_PASS)
+        self.assertEqual(len(self.eng.prune_workspaces()), 2)
+
+    def test_a_chat_that_changed_since_the_sweep_listed_it_keeps_its_checkouts(self):
+        made = self.checkouts()
+        for state in ("queued", "merged"):  # a follow-up started, or one already merged again
+            with self.subTest(state=state):
+                self.ended("merged", days=8)
+                listed = self.store.ended_threads(engine.PRUNABLE, "2026-10-01T00:00:00+00:00")
+                self.assertEqual([t["id"] for t in listed], [self.tid])
+                self.store.set_state(self.tid, state)
+                with sqlite3.connect(self.root / "m.db") as db:
+                    db.execute("UPDATE threads SET updated_at = ? WHERE id = ?",
+                               ("2026-10-01T12:00:00+00:00", self.tid))
+                with patch.object(self.store, "ended_threads", return_value=listed):
+                    self.assertEqual(self.eng.prune_workspaces(), [])
+                self.assertTrue(all(path.exists() for path in made))
 
     def test_delete_requires_a_terminal_chat(self):
         self.make_running()

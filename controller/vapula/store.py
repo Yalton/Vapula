@@ -624,6 +624,13 @@ class Store:
         return self._rows(f"SELECT * FROM threads WHERE kind = 'direct' AND state IN ({marks})"
                           f" ORDER BY created_at, id", tuple(states))
 
+    def ended_threads(self, states, before):
+        """Chats and team jobs in *states* last changed before *before* (an ISO timestamp from now())."""
+        states = sorted(states)
+        marks = ",".join("?" for _ in states)
+        return self._rows(f"SELECT * FROM threads WHERE kind IN ('direct', 'team') AND state IN ({marks})"
+                          f" AND updated_at < ? ORDER BY updated_at, id", (*states, before))
+
     def set_state(self, thread_id, state, reason="", held=False, pr_closed=False,
                   require_review=False, **fields):
         """Move a thread; *held* marks a queued thread waiting for room, and any
