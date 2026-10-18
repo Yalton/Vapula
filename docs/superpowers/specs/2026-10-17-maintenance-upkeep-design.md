@@ -254,19 +254,29 @@ whether the script exists and runs is the live-check runner's concern.
   `"supported"` or `{"min": "<cycle>", "max": "<cycle>"}`. Either bound may be
   left out, and a missing bound means the edge of the supported range. Cycles
   are strings, written the way endoflife.date names them (`"1.22"`, `"24.04"`).
-- **`scenario`**: `{"path", "steps"}`. `path` is the repository-relative path
-  of a shell script. `steps` is a non-empty list of `{"name", "source"}`. Every
-  step must cite the documentation it comes from: a repository-relative
-  document or an `http(s)` URL, optionally ending in `#anchor`.
+- **`scenario`**: `{"path", "steps"}`, optionally with `"images"`. `path` is
+  the repository-relative path of a shell script. `steps` is a non-empty list
+  of `{"name", "source"}`. Every step must cite the documentation it comes
+  from: a repository-relative document or an `http(s)` URL, optionally ending
+  in `#anchor`. `images` lists at most 4 pinned image references (for example
+  `"alpine:3.20"`) that the sandbox's engine pulls during the setup phase, so
+  the script can use them with no network. Each is at most 255 characters,
+  starts with a letter or digit, and contains no spaces. The cap keeps the
+  live check's worst-case time below the limit after which a leftover sandbox
+  is removed.
 
 The script runs inside the sandbox after the setup phase, with no outside
 network, and receives:
 
 - `ENGINE_VERSION`: the host version under test, for example `27.3`.
 - `REGISTRY`: the address of a registry local to the sandbox.
-- `/work`: the built program.
+- `/work`: the built program, as the repository's files and (when it has a
+  Dockerfile) as the image `PROGRAM_IMAGE` in that registry.
 
-Exit status 0 is a pass and anything else is a failure. The steps in
+Exit status 0 is a pass and anything else is a failure. A failure counts only
+when the script really ran and the sandbox survived it. Docker's own exit 125,
+a script that never started, or a sandbox that stopped or ran out of memory is
+an infrastructure failure, never host breakage. The steps in
 `.fleet.json` list the script's checks in order, so the owner can review each
 against its source. The runner does not enforce that pairing.
 

@@ -398,7 +398,7 @@ def reap_stale_verifiers(max_age_seconds: float = STALE_VERIFIER_SECONDS) -> lis
                         "--format", "{{.Names}}\t{{.CreatedAt}}"])
     except (OSError, subprocess.SubprocessError) as exc:
         detail = (str(exc).splitlines() or [exc.__class__.__name__])[0]
-        print(f"  docker: could not list stale verifiers ({detail})", file=sys.stderr)
+        print(f"  docker: could not list stale verifier and live-check containers ({detail})", file=sys.stderr)
         return []
     now = time.time()
     removed = []
@@ -413,7 +413,7 @@ def reap_stale_verifiers(max_age_seconds: float = STALE_VERIFIER_SECONDS) -> lis
         try:
             stop_worker(name)
         except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
-            print(f"  could not remove stale verifier {name} ({exc})", file=sys.stderr)
+            print(f"  could not remove stale container {name} ({exc})", file=sys.stderr)
             continue
         removed.append(name)
     return removed

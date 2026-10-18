@@ -2239,7 +2239,7 @@ def reap_orphan_workers(dry_run=False):
         except Exception as exc:  # noqa: BLE001 - retried on the next scan
             print(f"  could not reconcile uncertain OpenCode workers ({exc})", file=sys.stderr)
         for name in isolation.reap_stale_verifiers():
-            print(f"  removed stale verifier {name}")
+            print(f"  removed stale container {name}")
     running = isolation.running_workers()
     if not running:
         return

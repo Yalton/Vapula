@@ -31,7 +31,7 @@ import sys
 import time
 import uuid
 
-from . import eol, isolation
+from . import eol, isolation, project
 
 DOCKER = isolation.DOCKER
 RUNTIME = "sysbox-runc"
@@ -46,12 +46,53 @@ PROGRAM_IMAGE = f"{REGISTRY}/program:live-check"
 WORKDIR = "/work"
 
 PULL_TIMEOUT_SECONDS = 600
+REGISTRY_TIMEOUT_SECONDS = 300
+PIN_PULL_TIMEOUT_SECONDS = 300
 CREATE_TIMEOUT_SECONDS = isolation.CREATE_TIMEOUT_SECONDS
 STEP_TIMEOUT_SECONDS = 120
 ENGINE_READY_SECONDS = 120
 BUILD_TIMEOUT_SECONDS = 1200
-SCENARIO_TIMEOUT_SECONDS = int(os.environ.get("FLEET_LIVE_CHECK_TIMEOUT", "600"))
+SCENARIO_TIMEOUT_RANGE = (60, 1200)
+DEFAULT_SCENARIO_TIMEOUT_SECONDS = 600
 LOG_LIMIT = 12000
+# Printed by the wrapper before the script starts: output without it means
+# `docker exec` never ran the script.
+STARTED = "fleet-live-check: scenario started"
+
+
+def scenario_timeout(value):
+    """FLEET_LIVE_CHECK_TIMEOUT as seconds, clamped to SCENARIO_TIMEOUT_RANGE.
+
+    An unset or unreadable value is the default, never an import error.
+    """
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_SCENARIO_TIMEOUT_SECONDS
+    return min(max(seconds, SCENARIO_TIMEOUT_RANGE[0]), SCENARIO_TIMEOUT_RANGE[1])
+
+
+SCENARIO_TIMEOUT_SECONDS = scenario_timeout(os.environ.get("FLEET_LIVE_CHECK_TIMEOUT"))
+
+
+def worst_case_seconds(pinned_images=project.MAX_SCENARIO_IMAGES,
+                       scenario_seconds=SCENARIO_TIMEOUT_RANGE[1]):
+    """The longest run_scenario can take, every docker call timing out.
+
+    It must stay below isolation.STALE_VERIFIER_SECONDS, or the reaper could
+    remove a live check that is still running.
+    """
+    step = STEP_TIMEOUT_SECONDS
+    awaited = step + 1  # _await's last attempt can start just before its deadline.
+    return (step * 2 + PULL_TIMEOUT_SECONDS              # info, image inspect, pull
+            + CREATE_TIMEOUT_SECONDS + step * 2         # create, cp, start
+            + ENGINE_READY_SECONDS + awaited            # inner engine
+            + REGISTRY_TIMEOUT_SECONDS + step + awaited  # registry and its wait
+            + BUILD_TIMEOUT_SECONDS + step              # build, push
+            + PIN_PULL_TIMEOUT_SECONDS * pinned_images
+            + step * 4                                  # disconnect, inspect, info, wget
+            + scenario_seconds + step                   # scenario, inspect after failure
+            + 40 + step)                                # stop_worker, image rm
 
 # LiveResult.reason values.
 PASSED = "passed"
@@ -164,6 +205,25 @@ def _await(args, seconds, log, *, what):
         time.sleep(1)
 
 
+def _scenario_ran(run, name, log):
+    """Raise INFRASTRUCTURE unless a non-zero `docker exec` exit was the script's own.
+
+    Exit 125 is docker's own failure; no start marker means the daemon never
+    ran the script; a sandbox that stopped or was OOM-killed took the script
+    down with it.
+    """
+    if run.returncode == 125:
+        raise _Failed(INFRASTRUCTURE, "docker exec failed to run the scenario (exit 125)")
+    if not run.stdout.startswith(STARTED):
+        raise _Failed(INFRASTRUCTURE, "the scenario never started in the sandbox")
+    state = _docker(["inspect", "--format", "{{.State.Running}} {{.State.OOMKilled}}", name],
+                    STEP_TIMEOUT_SECONDS, log, what="inspect the sandbox after the scenario",
+                    check=False)
+    if state.returncode or state.stdout.split() != ["true", "false"]:
+        raise _Failed(INFRASTRUCTURE, "the sandbox stopped or ran out of memory during the "
+                                      f"scenario ({state.stdout.strip() or 'gone'})")
+
+
 def run_scenario(repo_snapshot: Path, policy, engine_version: str) -> LiveResult:
     """Run the policy's scenario against `engine_version` (a docker-engine cycle)."""
     scenario = (policy or {}).get("scenario")
@@ -177,6 +237,13 @@ def run_scenario(repo_snapshot: Path, policy, engine_version: str) -> LiveResult
             log.append(message)
         return LiveResult(reason == PASSED, "\n".join(log)[-LOG_LIMIT:], engine_version, reason)
 
+    if not project._relative_path(scenario.get("path")):
+        return result(SETUP, f"scenario path {scenario.get('path')!r} is not repository-relative")
+    images = scenario.get("images") or []
+    if (not isinstance(images, list) or len(images) > project.MAX_SCENARIO_IMAGES
+            or not all(project.scenario_image(image) for image in images)):
+        return result(SETUP, f"scenario images must be at most {project.MAX_SCENARIO_IMAGES} "
+                             "image references")
     script = snapshot / scenario["path"]
     if not script.is_file():
         return result(SETUP, f"scenario script {scenario['path']} is not in the repository")
@@ -212,7 +279,7 @@ def run_scenario(repo_snapshot: Path, policy, engine_version: str) -> LiveResult
             raise _Failed(INFRASTRUCTURE, f"inner engine is {version}, not {engine_version}")
         _docker(["exec", name, "docker", "run", "--detach", "--name", "live-check-registry",
                  "--publish", f"{REGISTRY}:5000", REGISTRY_IMAGE],
-                PULL_TIMEOUT_SECONDS, log, what="start the local registry")
+                REGISTRY_TIMEOUT_SECONDS, log, what="start the local registry")
         registry_up = ["exec", name, "wget", "-q", "-O", "/dev/null", f"http://{REGISTRY}/v2/"]
         _await(registry_up, STEP_TIMEOUT_SECONDS, log, what="local registry")
         if (snapshot / "Dockerfile").is_file():
@@ -220,9 +287,9 @@ def run_scenario(repo_snapshot: Path, policy, engine_version: str) -> LiveResult
                     BUILD_TIMEOUT_SECONDS, log, what="build the program", reason=SETUP)
             _docker(["exec", name, "docker", "push", "--quiet", PROGRAM_IMAGE],
                     STEP_TIMEOUT_SECONDS, log, what="push the program to the local registry")
-        for pinned in scenario.get("images") or []:
-            _docker(["exec", name, "docker", "pull", "--quiet", pinned], PULL_TIMEOUT_SECONDS, log,
-                    what=f"pull {pinned}")
+        for pinned in images:
+            _docker(["exec", name, "docker", "pull", "--quiet", "--", pinned],
+                    PIN_PULL_TIMEOUT_SECONDS, log, what=f"pull {pinned}")
 
         # Phase 2: no outside network. Disconnected from its only network the
         # sandbox keeps loopback, which the inner engine and registry use.
@@ -242,9 +309,11 @@ def run_scenario(repo_snapshot: Path, policy, engine_version: str) -> LiveResult
         run = _docker(["exec", "--workdir", WORKDIR,
                        "--env", f"ENGINE_VERSION={engine_version}", "--env", f"REGISTRY={REGISTRY}",
                        "--env", f"PROGRAM_IMAGE={PROGRAM_IMAGE}",
-                       name, "sh", f"{WORKDIR}/{scenario['path']}"],
+                       name, "sh", "-c", f'echo "{STARTED}" && exec sh "$0"',
+                       f"{WORKDIR}/{scenario['path']}"],
                       SCENARIO_TIMEOUT_SECONDS, log, what="scenario", check=False)
         if run.returncode:
+            _scenario_ran(run, name, log)
             return result(SCENARIO, f"scenario failed (exit {run.returncode}) on {image}")
         return result(PASSED, f"scenario passed on {image} (engine {version})")
     except _Failed as exc:

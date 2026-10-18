@@ -139,8 +139,9 @@ def _scenario(declared):
     """
     if declared is None:
         return None
-    if not isinstance(declared, dict) or set(declared) != {"path", "steps"}:
-        raise ValueError("maintenance.scenario must have exactly path and steps")
+    if (not isinstance(declared, dict) or not {"path", "steps"} <= set(declared)
+            or set(declared) - {"path", "steps", "images"}):
+        raise ValueError("maintenance.scenario must have path and steps, and optionally images")
     if not _relative_path(declared["path"]):
         raise ValueError("maintenance.scenario.path must be a repository-relative path")
     steps = declared["steps"]
@@ -154,8 +155,27 @@ def _scenario(declared):
             raise ValueError("maintenance.scenario step must cite a source: a "
                              "repository-relative document or an http(s) URL, "
                              "optionally with #anchor")
-    return {"path": declared["path"],
-            "steps": [{"name": step["name"], "source": step["source"]} for step in steps]}
+    scenario = {"path": declared["path"],
+                "steps": [{"name": step["name"], "source": step["source"]} for step in steps]}
+    if "images" in declared:
+        images = declared["images"]
+        if (not isinstance(images, list) or len(images) > MAX_SCENARIO_IMAGES
+                or not all(scenario_image(image) for image in images)):
+            raise ValueError(f"maintenance.scenario.images must be a list of at most "
+                             f"{MAX_SCENARIO_IMAGES} image references")
+        scenario["images"] = list(images)
+    return scenario
+
+
+# Images the live check pulls before the network is cut. Capped so the live
+# check's worst-case time stays inside the reaper's limit (fleet/live_check.py).
+MAX_SCENARIO_IMAGES = 4
+_IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}")
+
+
+def scenario_image(value):
+    """Whether value is an image reference: no leading '-', no spaces, at most 255 characters."""
+    return isinstance(value, str) and bool(_IMAGE.fullmatch(value))
 
 
 def _citation(source):

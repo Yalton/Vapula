@@ -256,6 +256,23 @@ class MaintenanceLiveCheckTests(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 self.rejects("maintenance.scenario", host=self.HOST, scenario=scenario)
 
+    def test_scenario_images_are_optional_image_references(self):
+        for images in ([], ["registry:2.8.3"], ["ghcr.io/org/app@sha256:" + "a" * 64],
+                       ["alpine:3.20"] * project.MAX_SCENARIO_IMAGES, ["a" * 255]):
+            scenario = {**self.SCENARIO, "images": images}
+            with self.subTest(images=images):
+                self.assertEqual(project.maintenance_policy(
+                    self.policy(host=self.HOST, scenario=scenario))["scenario"], scenario)
+        self.assertNotIn("images", project.maintenance_policy(
+            self.policy(host=self.HOST, scenario=self.SCENARIO))["scenario"])
+
+    def test_bad_scenario_images_are_rejected(self):
+        for images in ("alpine:3.20", [""], ["-q"], ["--privileged"], ["alpine 3"], [3], [None],
+                       ["a" * 256], ["alpine:3.20"] * (project.MAX_SCENARIO_IMAGES + 1)):
+            scenario = {**self.SCENARIO, "images": images}
+            with self.subTest(images=images):
+                self.rejects("maintenance.scenario.images", host=self.HOST, scenario=scenario)
+
     def test_doc_path_and_url_sources_with_anchors_are_accepted(self):
         for source in ("README.md", "README.md#usage", "docs/arguments.md#run-once",
                        "https://containrrr.dev/watchtower/", "http://example.com/a#b"):

@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fleet import eol, isolation, live_check
+from fleet import eol, isolation, live_check, project
 from test_fleet_eol import RecordedEndoflife
 
 TODAY = date(2026, 10, 17)
@@ -43,6 +43,11 @@ FAKE_DOCKER = textwrap.dedent("""\
         sys.exit(0 if os.environ.get("FAKE_IMAGE_PRESENT") else 1)
     elif args[0] == "rm":
         open(removed, "w").close()
+    elif args[0] == "inspect" and "State.Running" in line:
+        if os.environ.get("FAKE_SANDBOX_GONE"):
+            print("Error: No such object: " + args[-1], file=sys.stderr)
+            sys.exit(1)
+        print(os.environ.get("FAKE_SANDBOX_STATE", "true false"))
     elif args[0] == "inspect" and "--format" in args:
         print("{\\"bridge\\":{}}" if os.environ.get("FAKE_STILL_ATTACHED") else "{}")
     elif args[0] == "inspect":
@@ -52,6 +57,10 @@ FAKE_DOCKER = textwrap.dedent("""\
     elif args[0] == "exec" and "version" in args:
         print(os.environ.get("FAKE_ENGINE", "29.9.1"))
     elif args[0] == "exec" and "sh" in args:
+        if os.environ.get("FAKE_NOT_STARTED"):
+            print("Error response from daemon: container is not running", file=sys.stderr)
+            sys.exit(1)
+        print("fleet-live-check: scenario started")
         print("scenario output")
         sys.exit(int(os.environ.get("FAKE_SCENARIO_EXIT", "0")))
     """)
@@ -145,7 +154,8 @@ class RunScenarioTests(unittest.TestCase):
         script = calls[scenario]
         self.assertIn("ENGINE_VERSION=29", script)
         self.assertIn(f"REGISTRY={live_check.REGISTRY}", script)
-        self.assertEqual(script[-2:], ["sh", "/work/scripts/live-check.sh"])
+        self.assertEqual(script[-1], "/work/scripts/live-check.sh")
+        self.assertIn("sh", script)
         self.assertEqual(script[script.index("--workdir") + 1], "/work")
         self.assert_cleaned_up(calls)
 
@@ -156,6 +166,21 @@ class RunScenarioTests(unittest.TestCase):
         self.assertTrue(result.host_breakage)
         self.assertIn("scenario output", result.log)
         self.assert_cleaned_up(self.calls())
+
+    def test_a_failing_exit_from_a_dead_or_broken_sandbox_is_infrastructure(self):
+        cases = {"sandbox gone": {"sandbox_gone": "1"},
+                 "sandbox stopped": {"sandbox_state": "false false"},
+                 "sandbox OOM-killed": {"sandbox_state": "false true"},
+                 "OOM flag on a running sandbox": {"sandbox_state": "true true"},
+                 "docker exec failed": {"scenario_exit": "125"},
+                 "script never started": {"not_started": "1"}}
+        for case, fake in cases.items():
+            with self.subTest(case):
+                (self.state / "removed").unlink(missing_ok=True)
+                result = self.run_scenario(**{"scenario_exit": "1", **fake})
+                self.assertEqual(result.reason, live_check.INFRASTRUCTURE, result.log)
+                self.assertFalse(result.host_breakage)
+                self.assert_cleaned_up(self.calls())
 
     def test_missing_sysbox_is_infrastructure_and_starts_nothing(self):
         result = self.run_scenario(no_sysbox="1")
@@ -228,8 +253,48 @@ class RunScenarioTests(unittest.TestCase):
         self.assertTrue(result.passed, result.log)
         calls = self.calls()
         pull = self.index(calls, lambda c: c[0] == "exec" and "alpine:3.20" in c)
+        self.assertEqual(calls[pull][-2:], ["--", "alpine:3.20"])
         self.assertLess(pull, self.index(calls, lambda c: c[:2] == ["network", "disconnect"]))
         self.assertFalse(any(call[0] == "exec" and "build" in call for call in calls))
+
+
+    def test_an_unsafe_path_or_image_is_setup_and_runs_no_docker(self):
+        bad = [{"path": "../outside.sh"}, {"path": "/etc/passwd"}, {"path": "scripts/../x.sh"},
+               {"images": ["--privileged"]}, {"images": ["a b"]}, {"images": "alpine"},
+               {"images": ["alpine"] * 5}]
+        for change in bad:
+            with self.subTest(change=change):
+                policy = {**POLICY, "scenario": {**POLICY["scenario"], **change}}
+                result = live_check.run_scenario(self.repo, policy, "29")
+                self.assertEqual(result.reason, live_check.SETUP, result.log)
+                self.assertEqual(self.calls(), [])
+
+
+class BudgetTests(unittest.TestCase):
+    def test_the_worst_case_run_ends_before_the_reaper_may_remove_it(self):
+        self.assertLess(live_check.worst_case_seconds(), isolation.STALE_VERIFIER_SECONDS)
+        self.assertEqual(live_check.worst_case_seconds(),
+                         live_check.worst_case_seconds(project.MAX_SCENARIO_IMAGES,
+                                                       live_check.SCENARIO_TIMEOUT_RANGE[1]))
+
+    def test_the_scenario_timeout_is_clamped_and_a_bad_value_is_the_default(self):
+        low, high = live_check.SCENARIO_TIMEOUT_RANGE
+        default = live_check.DEFAULT_SCENARIO_TIMEOUT_SECONDS
+        for value, expected in ((None, default), ("", default), ("ten", default),
+                                ("1.5", default), ("0", low), ("-5", low),
+                                ("900", 900), ("99999", high)):
+            with self.subTest(value=value):
+                self.assertEqual(live_check.scenario_timeout(value), expected)
+        self.assertLessEqual(live_check.SCENARIO_TIMEOUT_SECONDS, high)
+
+    def test_a_bad_environment_value_does_not_break_the_import(self):
+        env = {**os.environ, "FLEET_LIVE_CHECK_TIMEOUT": "not-a-number"}
+        result = subprocess.run([sys.executable, "-c",
+                                 "from fleet import live_check; print(live_check.SCENARIO_TIMEOUT_SECONDS)"],
+                                cwd=Path(__file__).parent.parent, env=env, text=True,
+                                capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), str(live_check.DEFAULT_SCENARIO_TIMEOUT_SECONDS))
 
 
 def _sysbox_installed():
@@ -256,14 +321,17 @@ class LiveSysboxTest(unittest.TestCase):
                 echo "engine $ENGINE_VERSION registry $REGISTRY"
                 docker version --format 'inner server {{.Server.Version}}'
                 docker run --rm --entrypoint cat "$REGISTRY/program:live-check" /built
+                docker run --rm busybox:1.36.1 echo pinned image runs
                 if wget -q -T 5 -O /dev/null http://1.1.1.1; then echo "egress reachable"; exit 1; fi
                 echo "no egress"
                 """))
-            result = live_check.run_scenario(repo, POLICY, "29")
+            policy = {**POLICY, "scenario": {**POLICY["scenario"], "images": ["busybox:1.36.1"]}}
+            result = live_check.run_scenario(repo, policy, "29")
         print(result.log)
         self.assertTrue(result.passed, result.log)
         self.assertIn("no egress", result.log)
         self.assertIn("\nbuilt\n", result.log)
+        self.assertIn("pinned image runs", result.log)
 
 
 if __name__ == "__main__":
