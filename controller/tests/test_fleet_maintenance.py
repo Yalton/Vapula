@@ -562,16 +562,17 @@ class IntakeTests(unittest.TestCase):
             first = maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                           directory, now, fetch_public=self.public)
             self.assertEqual(first["created"], 1)
-            # The policy has no host list: the upkeep check asks for one, once.
+            # The policy has no host list: the upkeep check asks for one, once,
+            # ahead of the advisory.
             self.assertTrue(first["upkeep_created"])
-            self.assertEqual([issue["title"] for issue in api.issues][1:],
+            self.assertEqual([issue["title"] for issue in api.issues][:1],
                              ["Write the live-check scenario"])
             second = maintenance.scan_repo("mine/watchtower", "secret", api, self.files,
                                            directory, now + timedelta(days=1),
                                            fetch_public=self.public)
             self.assertEqual(second["created"], 0)
             self.assertEqual(len(api.issues), 2)
-        security = api.issues[0]
+        security = api.issues[1]
         self.assertIn("GO-2099-0001", security["body"])
         self.assertIn("Establish applicability", security["body"])
         self.assertIn("Pinned source commit: `" + "a" * 40 + "`", security["body"])
@@ -613,7 +614,9 @@ class IntakeTests(unittest.TestCase):
                 patch.object(maintenance_go, "go_inventory", return_value=self.INVENTORY):
             first = maintenance.scan_repo("mine/watchtower", "secret", api, files,
                                           directory, now, fetch_public=public)
-            self.assertEqual((first["created"], first["deferred"]), (1, 1))
+            # The scenario request files first and takes the only slot.
+            self.assertTrue(first["upkeep_created"])
+            self.assertEqual((first["created"], first["deferred"]), (0, 2))
             self.assertEqual(first["next_scan"], (now + timedelta(days=7)).isoformat())
             self.assertEqual(len(first["new_issues"]), 1)
             current = maintenance.scan_repo("mine/watchtower", "secret", api, files,
@@ -1099,9 +1102,56 @@ class UpkeepTests(unittest.TestCase):
                 self.finding("end_of_support", component="example.test/other")]
         with tempfile.TemporaryDirectory() as directory:
             result = self.scan(api, directory, self.NOW, [lambda context: rows])
-        self.assertEqual((result["created"], result["upkeep_deferred"]), (1, 1))
-        self.assertEqual(len(api.issues), 2)
-        self.assertEqual(api.issues[1]["title"], "Move example.test/kiloton off retired v2.5.0")
+        # Upkeep files first; the advisory takes what is left, here nothing.
+        self.assertEqual((result["created"], result["upkeep_deferred"], result["deferred"]),
+                         (0, 0, 1))
+        self.assertEqual([issue["title"] for issue in api.issues],
+                         ["Move example.test/kiloton off retired v2.5.0",
+                          "Move example.test/other off retired v2.5.0"])
+
+    def advisory_backlog(self, count, cap):
+        self.POLICY = json.dumps({"maintenance": {"enabled": True, "ecosystems": ["go"],
+                                                  "upkeep_scan": "weekly",
+                                                  "max_new_issues": cap}})
+        vulns = [{"id": f"GO-{number}", "modified": "2099-01-01T00:00:00Z"}
+                 for number in range(count)]
+        self.public = lambda url, payload=None: {"results": [{"vulns": vulns}]}
+
+    def test_an_advisory_backlog_does_not_starve_upkeep(self):
+        api = GiteaFixture()
+        self.advisory_backlog(8, 5)
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.scan(api, directory, self.NOW,
+                               [lambda context: [self.finding("end_of_support")]])
+            state = json.loads(next(Path(directory).rglob("*.json")).read_text())
+        self.assertEqual(api.issues[0]["title"], "Move example.test/kiloton off retired v2.5.0")
+        # Advisories take only the remaining slots, and the rest stay counted.
+        self.assertEqual((result["upkeep_created"], result["created"], result["deferred"]),
+                         (True, 4, 4))
+        self.assertEqual(len(api.issues), 5)
+        self.assertEqual(state["last_upkeep_period"], "2026-W42")
+
+    def test_upkeep_deferred_by_the_cap_is_filed_by_the_next_scan(self):
+        api = GiteaFixture()
+        self.advisory_backlog(3, 1)
+        rows = [self.finding("end_of_support"),
+                self.finding("end_of_support", component="example.test/other")]
+        with tempfile.TemporaryDirectory() as directory:
+            first = self.scan(api, directory, self.NOW, [lambda context: rows])
+            state = json.loads(next(Path(directory).rglob("*.json")).read_text())
+            self.assertEqual((first["upkeep_deferred"], first["created"]), (1, 0))
+            self.assertEqual(len(api.issues), 1)
+            # The cap is not a failure: no backoff, and the period stays open.
+            self.assertNotIn("last_upkeep_period", state)
+            self.assertNotIn("upkeep_deferrals", state)
+            second = self.scan(api, directory, self.NOW + timedelta(minutes=5),
+                               [lambda context: rows])
+            state = json.loads(next(Path(directory).rglob("*.json")).read_text())
+        # No new commit, so only the retried upkeep check runs.
+        self.assertEqual(second["last_scan"], first["last_scan"])
+        self.assertEqual((second["status"], second["upkeep_deferred"]), ("scanned", 0))
+        self.assertEqual(api.issues[1]["title"], "Move example.test/other off retired v2.5.0")
+        self.assertEqual(state["last_upkeep_period"], "2026-W42")
 
 
 class RecordedGitHub:
