@@ -494,11 +494,13 @@ class PythonVerificationTests(unittest.TestCase):
         self.assertIn("pip install --quiet --no-index --find-links /wheelhouse --no-deps "
                       "-r /fleet-requirements.txt", verifier[-1])
         self.assertTrue(verifier[-1].endswith("; python -m pytest -q"))
-        # Both containers are proven gone and the image this run pulled is removed.
+        # Both containers are proven gone. The image this run pulled is kept,
+        # so a retry the scan deadline cut short does not pull it cold again.
         removed = [call[-1] for call in docker.calls if call[1] == "rm"]
         for launch in (prefetch, verifier):
             self.assertIn(launch[launch.index("--name") + 1], removed)
-        self.assertEqual(docker.calls[-1], [isolation.DOCKER, "image", "rm", "python:3.10-slim"])
+        self.assertIn([isolation.DOCKER, "pull", "--quiet", "python:3.10-slim"], docker.calls)
+        self.assertFalse(any(call[1:3] == ["image", "rm"] for call in docker.calls))
 
     def test_the_prefetch_never_sees_the_candidate(self):
         # pip -m would import a candidate's pip/ or a shadowed stdlib module from the
@@ -623,7 +625,6 @@ class PythonVerificationTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertEqual(detail, "Python prefetch changed the submitted lockfile or requirements")
         self.assertEqual(len(docker.launches()), 1)  # no verifier ran
-        self.assertEqual(docker.calls[-1][1:3], ["image", "rm"])
 
     def test_a_requirements_file_the_prefetch_rewrites_is_never_read_back(self):
         # The wheelhouse is container-writable; the verifier installs from the
@@ -645,7 +646,6 @@ class PythonVerificationTests(unittest.TestCase):
         self.assertIn("fleet-py-probe-", probe[probe.index("--name") + 1])
         self.assertIn(["docker", "rm", "--force", "--volumes", prefetch[prefetch.index("--name") + 1]],
                       [[Path(call[0]).name, *call[1:]] for call in docker.calls])
-        self.assertEqual(docker.calls[-1][1:3], ["image", "rm"])
 
     def test_an_injected_lockfile_line_rejects_the_candidate_before_any_container(self):
         with tempfile.TemporaryDirectory() as directory:

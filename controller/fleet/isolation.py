@@ -9,7 +9,6 @@ a long-lived shared container's mounts.
 
 from __future__ import annotations
 
-import contextlib
 from dataclasses import dataclass
 from datetime import datetime
 import json
@@ -629,15 +628,6 @@ def _pypi_answers(directory: Path, image: str) -> bool:
         stop_worker(name)
 
 
-def _remove_pulled_image(image: str) -> None:
-    """Remove an image this verification pulled; devhost keeps only the worker images."""
-    removed = subprocess.run([DOCKER, "image", "rm", image], text=True, capture_output=True,
-                             check=False, timeout=60)
-    if removed.returncode:
-        print(f"  docker: could not remove pulled image {image} ({removed.stderr.strip()[:200]})",
-              file=sys.stderr)
-
-
 def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None = None,
            ecosystem: str | None = None) -> tuple[bool, str]:
     """Run *command* in a fresh, network-isolated snapshot of a candidate.
@@ -650,8 +640,7 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
     if not isinstance(command, str) or not command.strip():
         return False, "verification command is empty"
     source = Path(workspace)
-    with tempfile.TemporaryDirectory(prefix="fleet-verify-") as directory, \
-            contextlib.ExitStack() as cleanup:
+    with tempfile.TemporaryDirectory(prefix="fleet-verify-") as directory:
         snapshot = Path(directory) / "candidate"
         # LEGACY runtime conversations are not source artifacts and may
         # be unreadable after a worker exits. They are excluded from trusted
@@ -676,7 +665,10 @@ def verify(workspace: str | Path, command: str, *, timeout_seconds: float | None
             present = subprocess.run([DOCKER, "image", "inspect", image], text=True,
                                      capture_output=True, check=False, timeout=20).returncode == 0
             if not present:
-                cleanup.callback(_remove_pulled_image, image)
+                # Kept afterwards: a cold pull can take PULL_TIMEOUT_SECONDS,
+                # outside the verify timeout the scan's deadline allows, so a
+                # retry must not pay it again. Only the lowest supported
+                # minor of each project is pulled: a few slim images at most.
                 try:
                     subprocess.run([DOCKER, "pull", "--quiet", image], text=True, capture_output=True,
                                    check=True, timeout=PULL_TIMEOUT_SECONDS)

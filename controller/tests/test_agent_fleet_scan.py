@@ -5524,7 +5524,39 @@ class BeadWorkerTests(unittest.TestCase):
                           return_value=scan.recovery.Verification(False, "red")), \
                 patch.object(scan.beads, "set_metadata") as set_metadata:
             self.assertFalse(scan.verify_candidate(bead, candidate, dict(self.SETTINGS), "token").passed)
-        set_metadata.assert_called_once_with(bead["id"], verify_infra_failures=0)
+        # The attempt is recorded before the verify, then cleared once it answered.
+        self.assertEqual(set_metadata.call_args_list,
+                         [call(bead["id"], verify_infra_failures=3),
+                          call(bead["id"], verify_infra_failures=0)])
+
+    def test_a_python_verify_the_scan_alarm_cuts_short_counts_and_goes_stuck(self):
+        # Pull, prefetch and probe lie outside the deadline extension: an
+        # interrupted verify must not repeat every scan ahead of dispatch.
+        candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")
+        for previous in (0, 1, 2):
+            bead = mirror(maintenance_ecosystem="python", verify_infra_failures=previous)
+            with patch.object(scan.recovery, "verify", side_effect=scan.ScanTimeout("alarm")), \
+                    patch.object(scan.beads, "set_metadata") as set_metadata, \
+                    patch.object(scan, "mark_repair_stuck") as stuck:
+                with self.assertRaises(scan.ScanTimeout):
+                    scan.verify_candidate(bead, candidate, dict(self.SETTINGS), "token")
+            # Persisted before the verify started, so the alarm cannot lose it.
+            set_metadata.assert_called_once_with(bead["id"], verify_infra_failures=previous + 1)
+            stuck.assert_not_called()
+        bead = mirror(maintenance_ecosystem="python", verify_infra_failures=3)
+        with patch.object(scan.recovery, "verify") as verify, \
+                patch.object(scan.beads, "set_metadata"), \
+                patch.object(scan, "mark_repair_stuck") as stuck:
+            self.assertIsNone(scan.verify_candidate(bead, candidate, dict(self.SETTINGS), "token"))
+        verify.assert_not_called()
+        self.assertIn("did not finish after 3 attempts", stuck.call_args.args[2])
+        # A verify in the worker image is unchanged: nothing recorded up front.
+        bead = mirror(verify_infra_failures=0)
+        with patch.object(scan.recovery, "verify",
+                          return_value=scan.recovery.Verification(True, "ok")), \
+                patch.object(scan.beads, "set_metadata") as set_metadata:
+            self.assertTrue(scan.verify_candidate(bead, candidate, dict(self.SETTINGS), "token").passed)
+        set_metadata.assert_not_called()
 
     def test_finalize_stops_once_the_infrastructure_cap_marks_the_bead_stuck(self):
         candidate = scan.recovery.Candidate(Path("/projects/c"), "before", True, "dirty")

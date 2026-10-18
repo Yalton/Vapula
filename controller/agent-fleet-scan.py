@@ -1403,29 +1403,47 @@ def verify_candidate(bead, candidate, settings, token):
     Docker, PyPI or endoflife.date failed rather than the candidate. The claim
     is retained and the next scan retries, at most VERIFY_INFRA_ATTEMPTS times
     per bead; then the bead is marked stuck and None is returned.
+
+    Its pull, prefetch and probe come on top of the verify timeout the scan's
+    deadline extension allows, so a Python verify is counted as failed before
+    it starts: one the scan's alarm cuts short (ScanTimeout is not an
+    Exception) still counts, and reaching the cap marks the bead stuck instead
+    of repeating it every scan ahead of dispatch.
     """
     metadata = bead.get("metadata") or {}
+    failures = int(metadata.get("verify_infra_failures") or 0)
+    counted = metadata.get("maintenance_ecosystem") == "python"
+    if counted:
+        if failures >= VERIFY_INFRA_ATTEMPTS:
+            mark_repair_stuck(bead, token, f"Python verify did not finish after {failures} "
+                                           "attempts (cut short by the scan deadline)")
+            return None
+        beads.set_metadata(bead["id"], verify_infra_failures=failures + 1)
     try:
         verification = recovery.verify(candidate, settings["verify_command"],
                                        timeout_seconds=settings.get("verify_timeout_seconds"),
                                        **maintenance_verify_options(metadata))
     except isolation.InfrastructureError as exc:
+        # The attempt recorded above is this failure, not a second one.
         return count_infra_failure(bead, token, exc,
-                                   "Python verify could not reach PyPI/registry")
-    if metadata.get("verify_infra_failures"):
+                                   "Python verify could not reach PyPI/registry",
+                                   recorded=counted)
+    if counted or failures:
         beads.set_metadata(bead["id"], verify_infra_failures=0)
     return verification
 
 
-def count_infra_failure(bead, token, exc, reason):
+def count_infra_failure(bead, token, exc, reason, *, recorded=False):
     """Count an InfrastructureError against the bead: re-raise it, or mark stuck and return None.
 
     The claim is retained and the next scan retries, at most
     VERIFY_INFRA_ATTEMPTS times per bead (verify and maintenance proof share
     the count, which starts from the bead's metadata as the scan read it).
+    `recorded`: the attempt was already counted before it started.
     """
     failures = int((bead.get("metadata") or {}).get("verify_infra_failures") or 0) + 1
-    beads.set_metadata(bead["id"], verify_infra_failures=failures)
+    if not recorded:
+        beads.set_metadata(bead["id"], verify_infra_failures=failures)
     if failures < VERIFY_INFRA_ATTEMPTS:
         raise exc
     mark_repair_stuck(bead, token, f"{reason} after {failures} attempts: "
