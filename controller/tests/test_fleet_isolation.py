@@ -375,9 +375,6 @@ class IsolationTests(unittest.TestCase):
         self.assertNotIn("readonly", " ".join(args))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 PYTHON_FIXTURES = Path(__file__).parent / "fixtures" / "python"
 
@@ -560,3 +557,7 @@ class PythonVerificationTests(unittest.TestCase):
         self.assertIn("1.16.0", detail)
         self.assertIn("URLError", detail)
         self.assertTrue(passed, detail)
+
+
+if __name__ == "__main__":
+    unittest.main()

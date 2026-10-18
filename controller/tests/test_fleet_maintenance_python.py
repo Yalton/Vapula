@@ -458,7 +458,6 @@ class PythonVerifyChangeTests(unittest.TestCase):
         self.assertEqual(detail, "cannot read starting dependency manifest for dependency assessment")
 
 
-
 PYPI_FIXTURES = Path(__file__).parent / "fixtures" / "pypi"
 
 
@@ -558,11 +557,6 @@ class PythonRetirementTests(unittest.TestCase):
         self.assertEqual(set(made), {"Move requests off retired 2.32.0",
                                      "Decide on abandoned pytest-runner"})
 
-
-if __name__ == "__main__":
-    unittest.main()
-
-
 class WheelhouseRequirementsTests(unittest.TestCase):
     def test_each_lockfile_gives_a_complete_pinned_set(self):
         cases = {
@@ -638,3 +632,7 @@ source = { directory = "libs/vendored" }
         for mapping, minor in cases:
             with self.subTest(mapping=mapping):
                 self.assertEqual(maintenance_python.lowest_python(files(mapping)), minor)
+
+
+if __name__ == "__main__":
+    unittest.main()
