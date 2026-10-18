@@ -43,7 +43,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fleet import bead_work, beads, broker_client, isolation, launch, maintenance, maintenance_live, maintenance_view, merge, vapula_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
+from fleet import bead_work, beads, broker_client, isolation, launch, live_check, maintenance, maintenance_live, maintenance_view, merge, vapula_client, project, recovery, server_beads, subscription, sync, tamper, usage, view_registry
 from fleet import settings as fleet_settings
 
 # Configuration comes from the environment when present, so tests and the host
@@ -104,6 +104,10 @@ PHASE_REPAIR_PREPARED = "repair-prepared"
 PHASE_CONFLICT_PREPARING = "conflict-preparing"
 PHASE_CONFLICT_RUNNING = "conflict-running"
 PHASE_CONFLICT_VERIFYING = "conflict-verifying"
+# A verified maintenance candidate whose live check (both ends of the
+# supported range) the scan's live phase has not run yet. Nothing else
+# touches it: no reconcile, no repair, no republication.
+PHASE_AWAITING_LIVE_PROOF = "awaiting-live-proof"
 REPAIR_PREPARED_STUCK = "repair launch interrupted before it was marked running"
 MAX_CONFLICT_REPAIRS = 2  # one expert-guided retry after a fenced failed attempt
 
@@ -1223,12 +1227,62 @@ def merge_ready_pulls(repo, branch, bot, token):
 UNPROVEN_TARGET_KINDS = frozenset({"end_of_support", "owner_decision", "missing_lockfile"})
 
 
-class LiveCheckDeferred(RuntimeError):
-    """The live check could not run on our side; the candidate waits for the next scan."""
+def live_proof_record(metadata):
+    """The pending live proof recorded on a bead, or None."""
+    try:
+        record = json.loads(metadata.get("live_proof") or "null")
+    except ValueError:
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def live_proof_request(metadata, workspace, base, token, *, path, scope_base=None, ci=False,
+                       policy=None):
+    """The cheap part of the live proof, inline: (scope Proof, request or None).
+
+    The scope check (scenario directory, Dockerfiles) refuses a candidate at
+    once. A candidate that passes it and needs the live check gets a request
+    for the live phase; the live check itself never runs here.
+    """
+    kind = metadata.get("maintenance_target_kind")
+    if policy is None:
+        policy = maintenance_policy(metadata["repo"], token)
+    if not maintenance_live.needs_proof(policy, kind):
+        return maintenance_live.Proof(maintenance_live.NONE, ""), None
+    required = kind == "host_breakage"
+    checked = maintenance_live.scope(workspace, policy, base, scope_base=scope_base,
+                                     required=required)
+    if checked.status != maintenance_live.PASSED:
+        return checked, None
+    return checked, {"path": path, "base": base, "scope_base": scope_base,
+                     "required": required, "ci": ci,
+                     "dockerfiles": list(checked.dockerfiles),
+                     "requested_at": datetime.now(timezone.utc).isoformat()}
+
+
+def hold_for_live_proof(bead, record, **fields):
+    """Retain a verified candidate until the live phase proves it."""
+    set_phase(bead, PHASE_AWAITING_LIVE_PROOF, live_proof=json.dumps(record, sort_keys=True),
+              live_proof_deferrals=0, live_proof_deferred_at="", **fields)
+    print(f"  {work_name(bead.get('metadata') or {})}: awaiting its live check")
 
 
 def unproven_target(kind):
     return f"no controller check proves {kind.replace('_', '-')} fixes yet"
+
+
+def accept_refreshed_head(repo, number, bead, head, detail, token):
+    """Record a verified refreshed head as the candidate, if the PR still points at it."""
+    metadata = (bead or {}).get("metadata") or {}
+    current = gitea(f"/repos/{repo}/pulls/{number}", token)
+    if (current.get("head") or {}).get("sha") != head:
+        print(f"  {repo}!{number}: head moved during verification")
+        return False
+    beads.set_metadata(bead["id"], candidate_commit=head,
+                       verification_result="passed", maintenance_check=detail or
+                       metadata.get("maintenance_check", ""))
+    print(f"  {repo}!{number}: independently verified refreshed head {head[:12]}")
+    return True
 
 
 def reverify_refreshed_maintenance_head(repo, pull, bead, token):
@@ -1240,16 +1294,21 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
             or metadata.get("phase") != PHASE_AWAITING_CI or not old or not head):
         print(f"  {repo}!{pull['number']}: refreshed maintenance head lacks an active candidate")
         return False
+    pending = live_proof_record(metadata)
+    if pending and pending.get("path") == "refresh" and pending.get("commit") == head:
+        # Verified already; the live phase proves it (or refused it) and
+        # then records the head as the candidate.
+        print(f"  {repo}!{pull['number']}: refreshed head {pending.get('status') or 'awaits its live check'}")
+        return False
     if verify_deferred(bead, token):
         return False
     try:
         settings = project_settings(repo, token)
-        policy = maintenance_policy(repo, token)
-        extend_deadline_for_verify(live_proof_timeout(settings.get("verify_timeout_seconds"),
-                                                      policy))
+        extend_deadline_for_verify(settings.get("verify_timeout_seconds"))
         if not recovery.is_ancestor(repo_url(repo), old, head, token=token):
             print(f"  {repo}!{pull['number']}: refreshed head lost verified candidate")
             return False
+        live_proof = None
         with tempfile.TemporaryDirectory(prefix="fleet-maintenance-refresh-") as directory:
             workspace, checked = recovery.prepare(
                 Path(directory) / "candidate", repo_url(repo),
@@ -1295,27 +1354,26 @@ def reverify_refreshed_maintenance_head(repo, pull, bead, token):
                 print(f"  {repo}!{pull['number']}: refreshed maintenance check failed: "
                       f"{one_line(detail, token)}")
                 return False
-            if kind == "host_breakage" or maintenance_live.declares_scenario(policy):
-                proof = maintenance_live.prove(
-                    workspace, policy, metadata.get("starting_sha"),
-                    scope_base=f"origin/{settings['integration_branch']}",
-                    required=kind == "host_breakage")
-                if proof.status != maintenance_live.PASSED:
-                    # Deferred (ours) retries on the next scan; any other
-                    # status leaves the head unmerged like a failed check.
-                    print(f"  {repo}!{pull['number']}: refreshed live check {proof.status}: "
-                          f"{one_line(proof.detail, token)}")
+            policy = maintenance_policy(repo, token)
+            if maintenance_live.needs_proof(policy, kind):
+                checked, live_proof = live_proof_request(
+                    metadata, workspace, metadata.get("starting_sha"), token, path="refresh",
+                    scope_base=f"origin/{settings['integration_branch']}", policy=policy)
+                if checked.status in (maintenance_live.REFUSED, maintenance_live.UNPROVABLE):
+                    print(f"  {repo}!{pull['number']}: refreshed live check {checked.status}: "
+                          f"{one_line(checked.detail, token)}")
                     return False
-                detail = " ".join(part for part in (detail, proof.detail) if part)
-        current = gitea(f"/repos/{repo}/pulls/{pull['number']}", token)
-        if (current.get("head") or {}).get("sha") != head:
-            print(f"  {repo}!{pull['number']}: head moved during verification")
+        if live_proof:
+            # The phase stays awaiting-ci; the live phase re-checks out this
+            # exact head, proves it and accepts it (accept_refreshed_head).
+            beads.set_metadata(bead["id"], live_proof=json.dumps(
+                {**live_proof, "commit": head, "pull": pull["number"],
+                 "ref": (pull.get("head") or {}).get("ref") or "candidate",
+                 "check": detail}, sort_keys=True),
+                live_proof_deferrals=0, live_proof_deferred_at="")
+            print(f"  {repo}!{pull['number']}: refreshed head {head[:12]} awaits its live check")
             return False
-        beads.set_metadata(bead["id"], candidate_commit=head,
-                           verification_result="passed", maintenance_check=detail or
-                           metadata.get("maintenance_check", ""))
-        print(f"  {repo}!{pull['number']}: independently verified refreshed head {head[:12]}")
-        return True
+        return accept_refreshed_head(repo, pull["number"], bead, head, detail, token)
     except ScanTimeout:
         raise
     except Exception as exc:
@@ -1816,18 +1874,6 @@ def maintenance_policy(repo, token):
 def maintenance_ecosystem(repo, token):
     """The ecosystem *repo* enrolled for maintenance, or "" when it is not enrolled."""
     return (maintenance_policy(repo, token) or {}).get("ecosystem", "")
-
-
-def live_proof_timeout(timeout_seconds, policy):
-    """The verify timeout to make room for, plus the live check when one will run.
-
-    Capped at the longest verify a project may ask for, so the scan's
-    worst-case duration (and the watchdog's bound on it) does not change.
-    """
-    if not maintenance_live.declares_scenario(policy):
-        return timeout_seconds
-    return min(_effective_verify_timeout(timeout_seconds) + maintenance_live.PROOF_SECONDS,
-               project.VERIFY_TIMEOUT_RANGE[1])
 
 
 def preflight_enrolled_repos(repos, token):
@@ -2379,6 +2425,8 @@ def reconcile(token):
             # retained in a trusted checkout. Replay publication independently
             # of the old worker conversation's later status.
             continue
+        if metadata.get("phase") == PHASE_AWAITING_LIVE_PROOF:
+            continue  # the live phase owns it; its worker was already stopped
         if metadata.get("phase") == PHASE_RETRY_PENDING:
             requeue_unchanged_normal_worker(bead, token)
             continue
@@ -4085,7 +4133,7 @@ def ci_phase_allows_retry(bead, pull):
     phase = metadata.get("phase")
     if phase in {PHASE_CI_RUNNING, PHASE_VERIFYING, PHASE_STUCK,
                  PHASE_CONFLICT_PREPARING, PHASE_CONFLICT_RUNNING, PHASE_CONFLICT_VERIFYING,
-                 PHASE_QUIESCENCE_PENDING, PHASE_QUIESCENCE_BLOCKED}:
+                 PHASE_AWAITING_LIVE_PROOF, PHASE_QUIESCENCE_PENDING, PHASE_QUIESCENCE_BLOCKED}:
         return False
     if phase == PHASE_AWAITING_CI:
         return metadata.get("candidate_commit") == (pull.get("head") or {}).get("sha")
@@ -4549,10 +4597,7 @@ def _finalize_terminal_candidate(bead, token):
             return True
         set_phase(bead, PHASE_VERIFYING, candidate_head=candidate.head)
         settings = project_settings(metadata["repo"], token)
-        maintenance_issue = metadata.get("maintenance_issue") == "yes"
-        policy = maintenance_policy(metadata["repo"], token) if maintenance_issue else None
-        extend_deadline_for_verify(live_proof_timeout(settings.get("verify_timeout_seconds"),
-                                                      policy))
+        extend_deadline_for_verify(settings.get("verify_timeout_seconds"))
         verification = recovery.verify(candidate, settings["verify_command"],
                                        timeout_seconds=settings.get("verify_timeout_seconds"))
         if not verification.passed:
@@ -4610,40 +4655,33 @@ def _finalize_terminal_candidate(bead, token):
             note_view_result(worker.container, "Candidate retained: no controller check proves "
                              "this upkeep fix yet.", failed=True)
             return True
-        if maintenance_issue:
-            proof = maintenance_live.prove(
-                candidate.workspace, policy, metadata["starting_sha"],
-                required=metadata.get("maintenance_target_kind") == "host_breakage")
-            if proof.status == maintenance_live.DEFERRED:
-                # Ours, not the candidate's: keep it unpublished and replay the
-                # finalize on a later scan (the handler below records why).
-                raise LiveCheckDeferred(proof.detail)
-            if proof.status == maintenance_live.REFUSED:
-                repair(proof.detail)
+        live_proof = None
+        if metadata.get("maintenance_issue") == "yes":
+            checked, live_proof = live_proof_request(metadata, candidate.workspace,
+                                                     metadata["starting_sha"], token,
+                                                     path="finalize", ci=ci)
+            if checked.status == maintenance_live.REFUSED:
+                repair(checked.detail)
                 return True
-            if proof.status == maintenance_live.UNPROVABLE:
-                mark_repair_stuck(bead, token, proof.detail)
+            if checked.status == maintenance_live.UNPROVABLE:
+                mark_repair_stuck(bead, token, checked.detail)
                 note_view_result(worker.container, "Candidate retained: the live check cannot "
                                  "prove it.", failed=True)
                 return True
-            maintenance_check = " ".join(part for part in (maintenance_check, proof.detail)
-                                         if part)
         if maintenance_check:
             beads.set_metadata(bead["id"], maintenance_check=maintenance_check)
             metadata = {**metadata, "maintenance_check": maintenance_check}
         commit = recovery.commit(candidate, commit_subject(metadata, ci))
-        set_phase(bead, PHASE_VERIFYING, candidate_commit=commit,
-                  publication_state="committed", verification_result="passed")
-        recovery.push(candidate.workspace, branch, token=token)
-        set_phase(bead, PHASE_VERIFYING, candidate_commit=commit, publication_state="pushed")
-        if not ci and not has_open_work_pr(metadata, token):
-            settings = project_settings(metadata["repo"], token)
-            gitea(f"/repos/{metadata['repo']}/pulls", token, "POST",
-                  pull_request_payload(metadata, branch, settings["integration_branch"]))
-        set_phase(bead, PHASE_AWAITING_CI, candidate_commit=commit,
-                  publication_state="pr-created" if not ci else "pushed")
-        print(f"  {work_name(metadata)}: verified and published {commit[:12]}")
-        note_view_result(worker.container, "Candidate verified and published for CI review.")
+        if live_proof:
+            # The live phase proves the committed candidate after dispatch and
+            # then publishes it, refuses it or defers it.
+            hold_for_live_proof(bead, {**live_proof, "commit": commit,
+                                       "workspace": str(candidate.workspace)})
+            note_view_result(worker.container, "Candidate verified; waiting for its live check "
+                             "at both ends of the supported range.")
+            return True
+        publish_committed_candidate(bead, metadata, candidate.workspace, commit, branch, ci,
+                                    token, worker.container)
         return True
     except Exception as exc:  # noqa: BLE001 - candidate metadata permits safe replay
         detail = str(exc).replace(token, "[redacted]")[-2000:]
@@ -4655,6 +4693,23 @@ def _finalize_terminal_candidate(bead, token):
             pass  # Visibility failure must not discard the retained candidate.
         print(f"could not finalize {bead['id']} ({detail})", file=sys.stderr)
         return True
+
+
+def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, token, container):
+    """Push a verified, committed candidate and open its pull request."""
+    set_phase(bead, PHASE_VERIFYING, candidate_commit=commit,
+              publication_state="committed", verification_result="passed")
+    recovery.push(workspace, branch, token=token)
+    set_phase(bead, PHASE_VERIFYING, candidate_commit=commit, publication_state="pushed")
+    if not ci and not has_open_work_pr(metadata, token):
+        settings = project_settings(metadata["repo"], token)
+        gitea(f"/repos/{metadata['repo']}/pulls", token, "POST",
+              pull_request_payload(metadata, branch, settings["integration_branch"]))
+    set_phase(bead, PHASE_AWAITING_CI, candidate_commit=commit,
+              publication_state="pr-created" if not ci else "pushed")
+    print(f"  {work_name(metadata)}: verified and published {commit[:12]}")
+    if container:
+        note_view_result(container, "Candidate verified and published for CI review.")
 
 
 def finalize_conflict_candidate(bead, token):
@@ -4734,6 +4789,32 @@ def _finalize_conflict_candidate(bead, token):
                 return True
             commit = recovery.commit_conflict(candidate, head, base,
                                               f"Resolve integration conflict for {subject}")
+            if metadata.get("maintenance_issue") == "yes":
+                # Scope is judged on the merge commit against the integration
+                # base it merged, so integration's own changes are not the
+                # candidate's.
+                if metadata.get("maintenance_target_kind") == "host_breakage":
+                    passed, detail = maintenance.verify_host_breakage_change(
+                        candidate.workspace, metadata["starting_sha"], scope_base=base,
+                        ecosystem=metadata.get("maintenance_ecosystem") or "go")
+                    if not passed:
+                        mark_repair_stuck(bead, token, detail)
+                        return True
+                checked, live_proof = live_proof_request(
+                    metadata, candidate.workspace, metadata.get("starting_sha"), token,
+                    path="conflict", scope_base=base)
+                if checked.status in (maintenance_live.REFUSED, maintenance_live.UNPROVABLE):
+                    mark_repair_stuck(bead, token, checked.detail)
+                    return True
+                if live_proof:
+                    # The live phase proves the merge commit, then returns the
+                    # bead to conflict-verifying, which pushes it.
+                    hold_for_live_proof(bead, {**live_proof, "commit": commit,
+                                               "workspace": str(trusted)},
+                                        candidate_commit=commit,
+                                        conflict_trusted_workspace=str(trusted),
+                                        publication_state="conflict-committed")
+                    return True
             set_phase(bead, PHASE_CONFLICT_VERIFYING, candidate_commit=commit,
                       conflict_trusted_workspace=str(trusted), publication_state="conflict-committed")
             metadata = {**metadata, "candidate_commit": commit,
@@ -4795,6 +4876,8 @@ def recover_ci_candidates(token):
         if metadata.get("phase") in {PHASE_CONFLICT_RUNNING, PHASE_CONFLICT_VERIFYING}:
             finalize_conflict_candidate(bead, token)
             continue
+        if metadata.get("phase") == PHASE_AWAITING_LIVE_PROOF:
+            continue  # the live phase owns it
         if metadata.get("phase") == PHASE_REPAIR_PREPARING:
             # Worker creation has no idempotency key. Replaying an unknown
             # launch could create duplicate repair agents, so retain the
@@ -5133,7 +5216,8 @@ UPKEEP_STEPS = {
         "host component. Make it work there while still working on the oldest "
         "supported host version. Source, build files (Dockerfiles, toolchain "
         "directives) and CI configuration may change; do not add dependencies, and do "
-        "not change .fleet.json or the live-check scenario script, which the controller "
+        "not change .fleet.json or anything in the live-check scenario script's "
+        "directory, which the controller "
         "runs on your change against both the oldest supported and the newest stable "
         "host version. Dropping setups outside the supported range is allowed. In your "
         "final report, name the host change this answers (the host version and what "
@@ -5408,8 +5492,12 @@ def queue_decision_assessments(repo, new_issues, token):
     return created
 
 
-def run_maintenance_discovery(repos, token, dry_run):
-    """Scan tracked repos independently and update Vapula maintenance state."""
+def run_maintenance_discovery(repos, token, dry_run, live_detections=None):
+    """Scan tracked repos independently and update Vapula maintenance state.
+
+    Live-check detections a repository has due are appended to
+    `live_detections` for the live phase; none runs here.
+    """
     maintenance_failed = False
     try:
         known_maintained = maintenance_view.list_repos()
@@ -5437,6 +5525,8 @@ def run_maintenance_discovery(repos, token, dry_run):
             result = maintenance.scan_repo(
                 repo, token, gitea, fetch_file_for_preflight,
                 STATE_DIR / "maintenance", dry_run=dry_run)
+            if live_detections is not None and (result.get("live_detection") or {}).get("repo"):
+                live_detections.append(result["live_detection"])
             if not dry_run and result["status"] in {"scanned", "current"}:
                 try:
                     if view_row.get("suppressed") is True and view_row.get("status") in {
@@ -5497,6 +5587,241 @@ def run_maintenance_discovery(repos, token, dry_run):
     return maintenance_failed
 
 
+# The live phase: live checks (Docker-in-Sysbox scenario runs, up to
+# live_check.worst_case_seconds each) never run under the scan's own deadline,
+# where one would abort sync or dispatch. After everything else, and after the
+# heartbeat, the scan runs at most one live job: a pending proof first (the
+# oldest that is not backing off), otherwise one due detection, chosen
+# round-robin across repositories. Its alarm is re-armed to
+# live_check.live_job_seconds() for that job. agent-fleet-watchdog.py adds
+# the same bound to the longest scan it waits for.
+LIVE_ROTATION_FILE = "live-rotation.json"
+
+
+def _live_deferral(metadata):
+    return int(metadata.get("live_proof_deferrals") or 0), metadata.get("live_proof_deferred_at") or ""
+
+
+def pending_live_proofs(rows, now):
+    """Beads whose live proof is due, oldest request first."""
+    due = []
+    for bead in rows:
+        metadata = bead.get("metadata") or {}
+        if bead.get("status") != "in_progress":
+            continue
+        record = live_proof_record(metadata)
+        if not record or record.get("status"):
+            continue
+        held = metadata.get("phase") == PHASE_AWAITING_LIVE_PROOF
+        refresh = (metadata.get("phase") == PHASE_AWAITING_CI and record.get("path") == "refresh")
+        if not (held or refresh):
+            continue
+        if not maintenance_live.backoff_due(*_live_deferral(metadata), now):
+            continue
+        due.append((record.get("requested_at") or "", bead["id"], bead))
+    return [bead for _, _, bead in sorted(due, key=lambda item: item[:2])]
+
+
+def next_live_detection(detections, state_dir):
+    """One due detection, round-robin: the first repository after the last one run."""
+    if not detections:
+        return None
+    try:
+        last = json.loads((Path(state_dir) / LIVE_ROTATION_FILE).read_text()).get("last") or ""
+    except (FileNotFoundError, ValueError, AttributeError):
+        last = ""
+    ordered = sorted(detections, key=lambda request: request["repo"])
+    return next((request for request in ordered if request["repo"] > last), ordered[0])
+
+
+def _note_live_rotation(state_dir, repo):
+    state_dir = Path(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / LIVE_ROTATION_FILE).write_text(json.dumps({"last": repo}))
+
+
+def _clear_live_proof(bead, **fields):
+    beads.set_metadata(bead["id"], live_proof="", live_proof_deferrals=0,
+                       live_proof_deferred_at="", **fields)
+
+
+def _defer_live_proof(bead, detail, token):
+    metadata = bead.get("metadata") or {}
+    count = _live_deferral(metadata)[0] + 1
+    now = datetime.now(timezone.utc)
+    beads.set_metadata(bead["id"], live_proof_deferrals=count,
+                       live_proof_deferred_at=now.isoformat(),
+                       live_proof_result=one_line(detail, token)[:2000])
+    when = maintenance_live.retry_at(count, now.isoformat())
+    print(f"  {work_name(metadata)}: live check deferred ({one_line(detail, token)}); "
+          f"retry after {when:%Y-%m-%d %H:%M} UTC")
+
+
+def _resolve_live_proof(bead, record, proof, token):
+    """Publish, refuse or hold a candidate after its live proof."""
+    metadata = bead.get("metadata") or {}
+    path = record.get("path")
+    if proof.status == maintenance_live.DEFERRED:
+        _defer_live_proof(bead, proof.detail, token)
+        return
+    if path == "refresh":
+        if proof.status == maintenance_live.PASSED:
+            check = " ".join(part for part in (record.get("check"), proof.detail) if part)
+            _clear_live_proof(bead)
+            accept_refreshed_head(metadata["repo"], record["pull"], bead, record["commit"],
+                                  check, token)
+        else:
+            # The head stays unmerged, as after a failed refreshed check; a
+            # new head is verified (and proved) afresh.
+            beads.set_metadata(bead["id"], live_proof=json.dumps(
+                {**record, "status": proof.status}, sort_keys=True),
+                live_proof_result=one_line(proof.detail, token)[:2000])
+            print(f"  {metadata['repo']}!{record['pull']}: refreshed live check "
+                  f"{proof.status}: {one_line(proof.detail, token)}")
+        return
+    if proof.status == maintenance_live.UNPROVABLE or (
+            path == "conflict" and proof.status == maintenance_live.REFUSED):
+        _clear_live_proof(bead)
+        mark_repair_stuck(bead, token, proof.detail)
+        return
+    if proof.status == maintenance_live.REFUSED:
+        _clear_live_proof(bead)
+        queue_retained_repair(bead, token, proof.detail)
+        return
+    check = " ".join(part for part in (metadata.get("maintenance_check"), proof.detail) if part)
+    _clear_live_proof(bead, maintenance_check=check, live_proof_result=proof.detail)
+    metadata = {**metadata, "maintenance_check": check}
+    bead = {**bead, "metadata": metadata}
+    if path == "conflict":
+        set_phase(bead, PHASE_CONFLICT_VERIFYING, candidate_commit=record["commit"],
+                  conflict_trusted_workspace=record["workspace"],
+                  publication_state="conflict-committed")
+        finalize_conflict_candidate({**bead, "metadata": {
+            **metadata, "phase": PHASE_CONFLICT_VERIFYING,
+            "candidate_commit": record["commit"],
+            "conflict_trusted_workspace": record["workspace"]}}, token)
+        return
+    publish_committed_candidate(bead, metadata, record["workspace"], record["commit"],
+                                metadata["candidate_branch"], bool(record.get("ci")), token,
+                                None)
+
+
+def _head(workspace):
+    result = subprocess.run(["git", "-C", str(workspace), "rev-parse", "HEAD"],
+                            capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def prove_pending_candidate(bead, token):
+    """Run one bead's pending live proof at both ends of the range."""
+    metadata = bead.get("metadata") or {}
+    record = live_proof_record(metadata)
+    policy = maintenance_policy(metadata["repo"], token)
+    if record.get("path") == "refresh":
+        settings = project_settings(metadata["repo"], token)
+        with tempfile.TemporaryDirectory(prefix="fleet-live-proof-") as directory:
+            workspace, checked = recovery.prepare(
+                Path(directory) / "candidate", repo_url(metadata["repo"]),
+                record.get("ref") or "candidate", token=token, source=record["commit"])
+            if checked != record["commit"]:
+                proof = maintenance_live.Proof(maintenance_live.REFUSED,
+                                               "the refreshed head changed before its live check")
+            else:
+                proof = maintenance_live.prove(
+                    workspace, policy, record["base"],
+                    scope_base=f"origin/{settings['integration_branch']}",
+                    required=bool(record.get("required")))
+    else:
+        workspace = record.get("workspace") or ""
+        if not workspace or _head(workspace) != record.get("commit"):
+            proof = maintenance_live.Proof(
+                maintenance_live.UNPROVABLE,
+                "the retained candidate for its live check is missing or changed")
+        else:
+            proof = maintenance_live.prove(workspace, policy, record["base"],
+                                           scope_base=record.get("scope_base"),
+                                           required=bool(record.get("required")))
+    _resolve_live_proof(bead, record, proof, token)
+    return proof
+
+
+def run_live_detection(request, token, state_dir):
+    """Run one due detection and publish host breakage through the upkeep path."""
+    from fleet import maintenance_upkeep
+    repo, now = request["repo"], datetime.now(timezone.utc)
+    _note_live_rotation(state_dir, repo)
+    found = maintenance_live.detect(repo, request["commit"], request["policy"],
+                                    request["clone_url"], token)
+    if found.status == maintenance_live.DEFERRED:
+        maintenance.record_live_detection(state_dir, repo, request["period"], now, deferred=True)
+        print(f"  {repo}: live check deferred ({one_line(found.detail, token)})")
+        return found
+    if found.status == maintenance_live.FOUND:
+        created = maintenance_upkeep.publish_upkeep(repo, [found.finding], token, gitea)
+        print(f"  {repo}: host breakage on docker-engine {found.finding.version}; "
+              f"{created} issue(s) filed")
+    elif found.status == maintenance_live.NOTE:
+        print(f"  {repo}: live check note ({one_line(found.detail, token)})", file=sys.stderr)
+        try:
+            view_registry.record_alert(f"{repo}: live check note ({found.detail})")
+        except Exception:
+            pass
+    else:
+        print(f"  {repo}: {found.detail or 'live check passed'}")
+    maintenance.record_live_detection(state_dir, repo, request["period"], now)
+    return found
+
+
+@contextmanager
+def live_job_deadline(runs):
+    """The live job's own alarm; afterwards the scan gets one margin to finish."""
+    seconds = live_check.live_job_seconds(runs)
+    armed = _deadline["at"] is not None
+    if armed:
+        _deadline["limit"] = f"the {seconds}s armed for one live job"
+        _set_alarm(seconds)
+    try:
+        yield
+    finally:
+        if armed:
+            _deadline["limit"] = (f"the {VERIFY_DEADLINE_MARGIN_SECONDS}s left after its "
+                                  "live job")
+            _set_alarm(VERIFY_DEADLINE_MARGIN_SECONDS)
+
+
+def run_live_phase(token, detections, dry_run, *, rows=None,
+                   state_dir=None):
+    """Run at most one live job; return what ran ("proof", "detection" or None)."""
+    if dry_run:
+        print(f"  {maintenance_live.DRY_RUN_NOTE}")
+        return None
+    state_dir = Path(state_dir or STATE_DIR / "maintenance")
+    now = datetime.now(timezone.utc)
+    pending = pending_live_proofs(beads.list_all() if rows is None else rows, now)
+    if pending:
+        bead = pending[0]
+        try:
+            with live_job_deadline(2):
+                prove_pending_candidate(bead, token)
+        except ScanTimeout as expired:
+            _defer_live_proof(bead, str(expired), token)
+        except Exception as exc:  # noqa: BLE001 - ours; the candidate waits with backoff
+            _defer_live_proof(bead, str(exc), token)
+        return "proof"
+    request = next_live_detection(detections, state_dir)
+    if not request:
+        return None
+    try:
+        with live_job_deadline(1):
+            run_live_detection(request, token, state_dir)
+    except (ScanTimeout, Exception) as exc:  # noqa: BLE001 - ours; retried with backoff
+        maintenance.record_live_detection(state_dir, request["repo"], request["period"],
+                                          datetime.now(timezone.utc), deferred=True)
+        print(f"  {request['repo']}: live check deferred ({one_line(exc, token)})",
+              file=sys.stderr)
+    return "detection"
+
+
 def _main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true",
@@ -5533,7 +5858,9 @@ def _main():
     print(f"bot {bot} tracks {len(repos)} repo(s): {', '.join(repos)}")
 
     phase("maintenance-discovery")
-    maintenance_failed = run_maintenance_discovery(repos, token, args.dry_run)
+    live_detections = []
+    maintenance_failed = run_maintenance_discovery(repos, token, args.dry_run,
+                                                   live_detections)
 
     # Gitea is projected into Beads first, so the queue this scan dispatches from
     # reflects issues and dependencies as they are right now. Reconcile then hands
@@ -5645,6 +5972,13 @@ def _main():
     # reading as a quiet scan that found nothing to do.
     if not args.dry_run and not queue_failed:
         (STATE_DIR / SCAN_HEARTBEAT).touch()
+    # Last: sync and dispatch have finished and the heartbeat is recorded, so
+    # a slow or hung live job cannot hold either up.
+    phase("live-check")
+    try:
+        run_live_phase(token, live_detections, args.dry_run)
+    except Exception as exc:  # noqa: BLE001 - this scan's work is already done
+        print(f"live phase failed ({one_line(exc, token)})", file=sys.stderr)
     return 1 if queue_failed or maintenance_failed else 0
 
 

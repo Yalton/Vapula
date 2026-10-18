@@ -211,8 +211,12 @@ class MaintenanceControllerTests(unittest.TestCase):
                    "scenario": {"path": "scripts/live-check.sh",
                                 "steps": [{"name": "Run once", "source": "README.md"}]}}
 
-    def refresh(self, kind, proof, extra=None):
-        """Reverify a refreshed head of `kind` whose live proof returns `proof`."""
+    def scoped(self, status, detail="", dockerfiles=()):
+        live = scanner.maintenance_live
+        return live.Proof(getattr(live, status), detail, dockerfiles)
+
+    def refresh(self, kind, scope, extra=None):
+        """Reverify a refreshed head of `kind` whose live scope check returns `scope`."""
         old, head = "a" * 40, "b" * 40
         bead = {"id": "b1", "status": "in_progress", "metadata": {
             "repo": "mine/watchtower", "maintenance_issue": "yes",
@@ -228,53 +232,60 @@ class MaintenanceControllerTests(unittest.TestCase):
                 patch.object(scanner, "extend_deadline_for_verify") as extend, \
                 patch.object(scanner.recovery, "is_ancestor", return_value=True), \
                 patch.object(scanner.recovery, "prepare", side_effect=lambda path, *args, **kwargs: (path, head)), \
-                patch.object(scanner.recovery, "verify", return_value=scanner.recovery.Verification(True, "passed")), \
+                patch.object(scanner.recovery, "verify", return_value=scanner.recovery.Verification(True, "passed")) as verify, \
                 patch.object(scanner.tamper, "committed_findings", return_value=[]), \
                 patch.object(scanner.maintenance, "verify_host_breakage_change",
-                             return_value=(True, "scope ok")) as scope, \
+                             return_value=(True, "scope ok")) as host_scope, \
                 patch.object(scanner.maintenance, "verify_dependency_change",
                              return_value=(True, "gone")), \
-                patch.object(scanner.maintenance_live, "prove", return_value=proof) as prove, \
+                patch.object(scanner.maintenance_live, "scope", return_value=scope) as live_scope, \
+                patch.object(scanner.maintenance_live, "prove",
+                             side_effect=AssertionError("no live check inline")) as prove, \
                 patch.object(scanner, "gitea", return_value={"head": {"sha": head}}), \
                 patch.object(scanner.beads, "set_metadata") as save, \
                 patch("builtins.print") as printed:
             accepted = scanner.reverify_refreshed_maintenance_head(
                 "mine/watchtower", pull, bead, "token")
-        return SimpleNamespace(accepted=accepted, save=save, prove=prove, scope=scope,
+        return SimpleNamespace(accepted=accepted, save=save, prove=prove, scope=live_scope,
+                               host_scope=host_scope, verify=verify,
                                printed=str(printed.call_args_list), extend=extend)
 
-    def test_refreshed_host_breakage_head_needs_the_live_check_at_both_ends(self):
-        live = scanner.maintenance_live
-        run = self.refresh("host_breakage", live.Proof(live.PASSED,
-                                                       "Live check passed on docker-engine 25.0 and 29."))
-        self.assertTrue(run.accepted)
-        self.assertEqual(run.scope.call_args.kwargs["scope_base"], "origin/integration")
-        self.assertEqual(run.prove.call_args.args[1:], (self.LIVE_POLICY, "c" * 40))
-        self.assertEqual(run.prove.call_args.kwargs, {"scope_base": "origin/integration",
-                                                      "required": True})
-        self.assertIn("Live check passed", run.save.call_args.kwargs["maintenance_check"])
-        # Room for both live-check runs on top of the verifier's own timeout.
-        self.assertEqual(run.extend.call_args.args[0],
-                         scanner.recovery.VERIFY_TIMEOUT_SECONDS + live.PROOF_SECONDS)
-        for status in (live.REFUSED, live.DEFERRED, live.UNPROVABLE):
-            run = self.refresh("host_breakage", live.Proof(status, "engine 25.0 failed"))
+    def test_refreshed_head_in_a_scenario_repo_waits_for_the_live_phase(self):
+        for kind, required in (("host_breakage", True), ("dependency", False)):
+            run = self.refresh(kind, self.scoped("PASSED"),
+                               {"maintenance_target_component": "golang.org/x/text"}
+                               if kind == "dependency" else None)
             self.assertFalse(run.accepted)
-            run.save.assert_not_called()
-            self.assertIn(f"refreshed live check {status}", run.printed)
+            run.prove.assert_not_called()
+            self.assertNotIn("candidate_commit", run.save.call_args.kwargs)
+            record = scanner.json.loads(run.save.call_args.kwargs["live_proof"])
+            self.assertEqual((record["path"], record["commit"], record["pull"], record["ref"]),
+                             ("refresh", "b" * 40, 7, "fix/issue-2"))
+            self.assertEqual((record["base"], record["scope_base"], record["required"]),
+                             ("c" * 40, "origin/integration", required))
+            self.assertEqual(run.scope.call_args.kwargs["scope_base"], "origin/integration")
+            # The verify gets its own budget only; the live check is not in it.
+            self.assertIsNone(run.extend.call_args.args[0])
+        self.assertEqual(run.host_scope.call_count, 0)
 
-    def test_refreshed_advisory_head_in_a_scenario_repo_needs_the_live_check(self):
-        live = scanner.maintenance_live
-        run = self.refresh("dependency", live.Proof(live.DEFERRED, "no sysbox-runc"),
-                           {"maintenance_target_component": "golang.org/x/text"})
+    def test_refreshed_head_outside_its_live_scope_is_not_merged(self):
+        run = self.refresh("host_breakage", self.scoped(
+            "REFUSED", "the candidate changes scripts/fixture.yml in the live-check scenario's "
+                       "scripts/"))
         self.assertFalse(run.accepted)
         run.save.assert_not_called()
-        self.assertFalse(run.prove.call_args.kwargs["required"])
-        run = self.refresh("dependency", live.Proof(live.PASSED, "Live check passed."),
-                           {"maintenance_target_component": "golang.org/x/text"})
-        self.assertTrue(run.accepted)
+        self.assertIn("refreshed live check refused", run.printed)
 
-    def finalize(self, kind, proof, *, policy=None, scope=(True, "scope ok")):
-        """Finalize a maintenance candidate of `kind` whose live proof returns `proof`."""
+    def test_refreshed_head_awaiting_its_proof_is_not_verified_again(self):
+        record = scanner.json.dumps({"path": "refresh", "commit": "b" * 40})
+        run = self.refresh("host_breakage", self.scoped("PASSED"), {"live_proof": record})
+        self.assertFalse(run.accepted)
+        run.verify.assert_not_called()
+        run.save.assert_not_called()
+        self.assertIn("awaits its live check", run.printed)
+
+    def finalize(self, kind, scope, *, policy=None, host=(True, "scope ok")):
+        """Finalize a maintenance candidate of `kind` whose live scope check returns `scope`."""
         candidate = scanner.recovery.Candidate(Path("/projects/c"), "base", True, "dirty")
         bead = {"id": "fleet-9", "title": "Fix docker-engine breakage on 29",
                 "description": "x", "status": "in_progress", "labels": ["tier:local"],
@@ -304,12 +315,14 @@ class MaintenanceControllerTests(unittest.TestCase):
             fake(scanner.maintenance, "read_outcome", return_value=None)
             fake(scanner.recovery, "import_candidate", return_value=candidate)
             fake(scanner, "project_settings", return_value=settings)
-            fake(scanner, "extend_deadline_for_verify")
+            extend = fake(scanner, "extend_deadline_for_verify")
             fake(scanner.recovery, "verify",
                  return_value=scanner.recovery.Verification(True, "ok"))
             fake(scanner.tamper, "candidate_findings", return_value=[])
-            fake(scanner.maintenance, "verify_host_breakage_change", return_value=scope)
-            prove = fake(scanner.maintenance_live, "prove", return_value=proof)
+            fake(scanner.maintenance, "verify_host_breakage_change", return_value=host)
+            live_scope = fake(scanner.maintenance_live, "scope", return_value=scope)
+            prove = fake(scanner.maintenance_live, "prove",
+                         side_effect=AssertionError("no live check inline"))
             repair = fake(scanner, "queue_retained_repair")
             stuck = fake(scanner, "mark_repair_stuck")
             fake(scanner, "has_open_work_pr", return_value=False)
@@ -322,74 +335,348 @@ class MaintenanceControllerTests(unittest.TestCase):
             stack.enter_context(patch("builtins.print"))
             handled = scanner.finalize_terminal_candidate(bead, "token")
         phases = [call.kwargs for call in save.call_args_list]
-        return SimpleNamespace(handled=handled, prove=prove, repair=repair, stuck=stuck,
-                               commit=commit, push=push, gitea=gitea, phases=phases)
+        return SimpleNamespace(handled=handled, prove=prove, scope=live_scope, repair=repair,
+                               stuck=stuck, commit=commit, push=push, gitea=gitea,
+                               phases=phases, extend=extend)
 
-    def test_host_breakage_candidate_is_published_after_both_ends_pass(self):
-        live = scanner.maintenance_live
-        run = self.finalize("host_breakage", live.Proof(
-            live.PASSED, "Live check passed on docker-engine 25.0 and 29."))
+    def test_maintenance_candidate_in_a_scenario_repo_is_held_for_the_live_phase(self):
+        run = self.finalize("host_breakage", self.scoped("PASSED", "", ("Dockerfile",)))
         self.assertTrue(run.handled)
-        self.assertEqual(run.prove.call_args.args, (Path("/projects/c"), self.LIVE_POLICY, "base"))
-        self.assertEqual(run.prove.call_args.kwargs, {"required": True})
+        run.prove.assert_not_called()
+        self.assertEqual(run.scope.call_args.args, (Path("/projects/c"), self.LIVE_POLICY, "base"))
+        self.assertTrue(run.scope.call_args.kwargs["required"])
+        # Committed in the retained controller checkout, but neither pushed nor proposed.
         run.commit.assert_called_once()
-        run.push.assert_called_once()
-        payload = [call.args[3] for call in run.gitea.call_args_list
-                   if call.args[0].endswith("/pulls") and call.args[2] == "POST"][0]
-        self.assertIn("Live check passed on docker-engine 25.0 and 29.", payload["body"])
-        self.assertEqual(run.phases[-1]["phase"], scanner.PHASE_AWAITING_CI)
-
-    def test_host_breakage_candidate_failing_one_end_goes_to_repair(self):
-        live = scanner.maintenance_live
-        run = self.finalize("host_breakage", live.Proof(
-            live.REFUSED, "the live-check scenario failed on docker-engine 25.0:\nlog"))
-        self.assertTrue(run.handled)
-        self.assertIn("docker-engine 25.0", run.repair.call_args.args[2])
-        run.commit.assert_not_called()
         run.push.assert_not_called()
-        run.stuck.assert_not_called()
+        run.gitea.assert_not_called()
+        held = run.phases[-1]
+        self.assertEqual(held["phase"], scanner.PHASE_AWAITING_LIVE_PROOF)
+        record = scanner.json.loads(held["live_proof"])
+        self.assertEqual((record["path"], record["workspace"], record["commit"], record["base"]),
+                         ("finalize", "/projects/c", "published-sha", "base"))
+        self.assertEqual((record["required"], record["dockerfiles"]), (True, ["Dockerfile"]))
+        self.assertEqual(held["live_proof_deferrals"], 0)
+        self.assertIsNone(run.extend.call_args.args[0])
+
+    def test_candidate_outside_its_live_scope_goes_to_repair_unproven(self):
+        with patch.object(scanner.maintenance, "verify_application_candidate",
+                          return_value=(True, "regression proven")):
+            run = self.finalize("application", self.scoped(
+                "REFUSED", "only host-breakage fixes may change Dockerfiles: Dockerfile"))
+        self.assertIn("Dockerfiles", run.repair.call_args.args[2])
+        run.commit.assert_not_called()
+        self.assertFalse(run.scope.call_args.kwargs["required"])
 
     def test_host_breakage_candidate_outside_its_paths_goes_to_repair_unproven(self):
-        live = scanner.maintenance_live
-        run = self.finalize("host_breakage", live.Proof(live.PASSED, "passed"),
-                            scope=(False, "host-breakage candidate changes files it may not: "
-                                          ".fleet.json"))
+        run = self.finalize("host_breakage", self.scoped("PASSED"),
+                            host=(False, "host-breakage candidate changes files it may not: "
+                                         ".fleet.json"))
         self.assertIn(".fleet.json", run.repair.call_args.args[2])
-        run.prove.assert_not_called()
+        run.scope.assert_not_called()
         run.commit.assert_not_called()
-
-    def test_infrastructure_failure_retains_the_candidate_for_a_later_scan(self):
-        live = scanner.maintenance_live
-        run = self.finalize("host_breakage", live.Proof(
-            live.DEFERRED, "the live check on docker-engine 25.0 did not finish: no sysbox-runc"))
-        self.assertTrue(run.handled)
-        run.commit.assert_not_called()
-        run.push.assert_not_called()
-        run.repair.assert_not_called()
-        run.stuck.assert_not_called()
-        # Back to a phase the next scan finalizes again, with the reason recorded.
-        self.assertEqual(run.phases[-1]["phase"], scanner.PHASE_RUNNING)
-        self.assertIn("no sysbox-runc", run.phases[-1]["recovery_result"])
 
     def test_unprovable_host_breakage_candidate_is_left_for_a_human(self):
-        live = scanner.maintenance_live
-        run = self.finalize("host_breakage", live.Proof(
-            live.UNPROVABLE, "host-breakage fixes need a scenario in .fleet.json to prove them"))
+        run = self.finalize("host_breakage", self.scoped(
+            "UNPROVABLE", "host-breakage fixes need a scenario in .fleet.json to prove them"))
         self.assertIn("need a scenario", run.stuck.call_args.args[2])
         run.commit.assert_not_called()
         run.repair.assert_not_called()
 
-    def test_any_maintenance_candidate_in_a_scenario_repo_needs_both_ends(self):
-        live = scanner.maintenance_live
+    def test_candidate_without_a_scenario_is_published_at_once(self):
         with patch.object(scanner.maintenance, "verify_application_candidate",
                           return_value=(True, "regression proven")):
-            run = self.finalize("application", live.Proof(
-                live.REFUSED, "the live-check scenario failed on docker-engine 29:\nlog"))
-            self.assertFalse(run.prove.call_args.kwargs["required"])
-            run.commit.assert_not_called()
-            self.assertIn("docker-engine 29", run.repair.call_args.args[2])
-            run = self.finalize("application", live.Proof(live.NONE, ""), policy={})
-            run.commit.assert_called_once()
+            run = self.finalize("application", self.scoped("NONE"), policy={})
+        run.scope.assert_not_called()
+        run.commit.assert_called_once()
+        run.push.assert_called_once()
+        self.assertEqual(run.phases[-1]["phase"], scanner.PHASE_AWAITING_CI)
+
+    # The live phase.
+
+    def held(self, path, **extra):
+        record = {"path": path, "base": "base", "scope_base": None, "required": True,
+                  "ci": False, "dockerfiles": [], "commit": "published-sha",
+                  "workspace": "/projects/c", "requested_at": "2026-10-17T00:00:00+00:00",
+                  **extra}
+        phase = (scanner.PHASE_AWAITING_CI if path == "refresh"
+                 else scanner.PHASE_AWAITING_LIVE_PROOF)
+        return {"id": "fleet-9", "status": "in_progress", "labels": ["tier:local"], "metadata": {
+            "repo": "mine/watchtower", "issue": 31, "phase": phase,
+            "maintenance_issue": "yes", "maintenance_target_kind": "host_breakage",
+            "candidate_branch": "fix/issue-31", "maintenance_check": "scope ok",
+            "live_proof": scanner.json.dumps(record)}}
+
+    def prove_held(self, bead, proof, head="published-sha"):
+        self.policy_patch.stop()
+        with contextlib.ExitStack() as stack:
+            def fake(target, name, **kwargs):
+                return stack.enter_context(patch.object(target, name, **kwargs))
+            fake(scanner, "maintenance_policy", return_value=self.LIVE_POLICY)
+            fake(scanner, "project_settings", return_value={"integration_branch": "integration"})
+            fake(scanner, "_head", return_value=head)
+            prepare = fake(scanner.recovery, "prepare",
+                           side_effect=lambda path, *args, **kwargs: (path, "published-sha"))
+            prove = fake(scanner.maintenance_live, "prove", return_value=proof)
+            publish = fake(scanner, "publish_committed_candidate")
+            repair = fake(scanner, "queue_retained_repair")
+            stuck = fake(scanner, "mark_repair_stuck")
+            accept = fake(scanner, "accept_refreshed_head", return_value=True)
+            conflict = fake(scanner, "finalize_conflict_candidate", return_value=True)
+            phase = fake(scanner, "set_phase")
+            save = fake(scanner.beads, "set_metadata")
+            stack.enter_context(patch("builtins.print"))
+            scanner.prove_pending_candidate(bead, "token")
+        return SimpleNamespace(prove=prove, publish=publish, repair=repair, stuck=stuck,
+                               accept=accept, conflict=conflict, phase=phase, save=save,
+                               prepare=prepare,
+                               saved={k: v for c in save.call_args_list
+                                      for k, v in c.kwargs.items()})
+
+    def test_live_phase_publishes_a_candidate_proven_at_both_ends(self):
+        live = scanner.maintenance_live
+        run = self.prove_held(self.held("finalize"), live.Proof(
+            live.PASSED, "Live check passed on docker-engine 25.0 and 29."))
+        self.assertEqual(run.prove.call_args.args, ("/projects/c", self.LIVE_POLICY, "base"))
+        self.assertEqual(run.prove.call_args.kwargs, {"scope_base": None, "required": True})
+        args = run.publish.call_args.args
+        self.assertEqual((args[2], args[3], args[4], args[5]),
+                         ("/projects/c", "published-sha", "fix/issue-31", False))
+        self.assertEqual(args[1]["maintenance_check"],
+                         "scope ok Live check passed on docker-engine 25.0 and 29.")
+        self.assertEqual(run.saved["live_proof"], "")
+        run.repair.assert_not_called()
+
+    def test_live_phase_refuses_unproves_and_defers(self):
+        live = scanner.maintenance_live
+        run = self.prove_held(self.held("finalize"), live.Proof(
+            live.REFUSED, "the live-check scenario failed on docker-engine 25.0:\nlog"))
+        self.assertIn("docker-engine 25.0", run.repair.call_args.args[2])
+        run.publish.assert_not_called()
+        run = self.prove_held(self.held("finalize"), live.Proof(
+            live.UNPROVABLE, f"the live check cannot run: {live.NO_CYCLE}"))
+        self.assertIn("no supported docker-engine cycle in the policy range",
+                      run.stuck.call_args.args[2])
+        run.publish.assert_not_called()
+        run = self.prove_held(self.held("finalize"), live.Proof(
+            live.DEFERRED, "the live check on docker-engine 25.0 did not finish: no sysbox-runc"))
+        run.publish.assert_not_called()
+        run.repair.assert_not_called()
+        run.stuck.assert_not_called()
+        self.assertEqual(run.saved["live_proof_deferrals"], 1)
+        self.assertIn("no sysbox-runc", run.saved["live_proof_result"])
+        self.assertNotIn("live_proof", run.saved)  # still held
+
+    def test_live_phase_holds_a_retained_candidate_that_changed(self):
+        live = scanner.maintenance_live
+        run = self.prove_held(self.held("finalize"), live.Proof(live.PASSED, "x"),
+                              head="other-sha")
+        run.prove.assert_not_called()
+        self.assertIn("missing or changed", run.stuck.call_args.args[2])
+
+    def test_live_phase_returns_a_proven_conflict_merge_to_be_pushed(self):
+        live = scanner.maintenance_live
+        bead = self.held("conflict", scope_base="integration-base",
+                         workspace="/projects/c-controller")
+        run = self.prove_held(bead, live.Proof(live.PASSED, "Live check passed."))
+        self.assertEqual(run.prove.call_args.kwargs["scope_base"], "integration-base")
+        self.assertEqual(run.phase.call_args.args[1], scanner.PHASE_CONFLICT_VERIFYING)
+        self.assertEqual(run.phase.call_args.kwargs["candidate_commit"], "published-sha")
+        pushed = run.conflict.call_args.args[0]["metadata"]
+        self.assertEqual(pushed["phase"], scanner.PHASE_CONFLICT_VERIFYING)
+        self.assertEqual(pushed["conflict_trusted_workspace"], "/projects/c-controller")
+        run = self.prove_held(bead, live.Proof(live.REFUSED, "failed on docker-engine 29"))
+        run.conflict.assert_not_called()
+        self.assertIn("docker-engine 29", run.stuck.call_args.args[2])
+
+    def test_live_phase_accepts_or_holds_a_refreshed_head(self):
+        live = scanner.maintenance_live
+        bead = self.held("refresh", pull=7, ref="fix/issue-31", check="regression proven",
+                         scope_base="origin/integration")
+        run = self.prove_held(bead, live.Proof(live.PASSED, "Live check passed."))
+        self.assertEqual(run.prepare.call_args.kwargs["source"], "published-sha")
+        self.assertEqual(run.prove.call_args.kwargs["scope_base"], "origin/integration")
+        self.assertEqual(run.accept.call_args.args[1:5],
+                         (7, bead, "published-sha", "regression proven Live check passed."))
+        run = self.prove_held(bead, live.Proof(live.REFUSED, "failed on docker-engine 29"))
+        run.accept.assert_not_called()
+        self.assertEqual(scanner.json.loads(run.saved["live_proof"])["status"], "refused")
+        run.repair.assert_not_called()
+
+    def test_pending_proofs_are_oldest_first_and_back_off(self):
+        now = scanner.datetime(2026, 10, 17, 12, tzinfo=scanner.timezone.utc)
+        old = self.held("finalize", requested_at="2026-10-17T01:00:00+00:00")
+        new = {**self.held("finalize", requested_at="2026-10-17T02:00:00+00:00"), "id": "b"}
+        refresh = {**self.held("refresh"), "id": "r"}
+        refused = {**self.held("refresh", status="refused"), "id": "x"}
+        backing = {**self.held("finalize", requested_at="2026-10-17T00:00:00+00:00"), "id": "w"}
+        backing["metadata"].update(live_proof_deferrals=2,
+                                   live_proof_deferred_at="2026-10-17T09:00:00+00:00")
+        rows = [new, refused, backing, old, refresh]
+        self.assertEqual([b["id"] for b in scanner.pending_live_proofs(rows, now)],
+                         ["r", "fleet-9", "b"])
+        # Four hours after the second deferral it is due again.
+        later = now + scanner.timedelta(hours=1)
+        self.assertEqual(scanner.pending_live_proofs([backing], later)[0]["id"], "w")
+
+    def test_live_phase_runs_one_job_under_its_own_alarm(self):
+        bead = self.held("finalize")
+        alarms = []
+        with patch.object(scanner, "_set_alarm", side_effect=alarms.append), \
+                patch.dict(scanner._deadline, {"at": 1.0}), \
+                patch.object(scanner, "prove_pending_candidate") as prove, \
+                patch.object(scanner, "run_live_detection") as detect:
+            ran = scanner.run_live_phase("token", [{"repo": "mine/a"}], False, rows=[bead],
+                                         state_dir=tempfile.mkdtemp())
+        self.assertEqual(ran, "proof")
+        prove.assert_called_once()
+        detect.assert_not_called()  # one live job per scan, proofs first
+        self.assertEqual(alarms, [scanner.live_check.live_job_seconds(2),
+                                  scanner.VERIFY_DEADLINE_MARGIN_SECONDS])
+        self.assertEqual(scanner.live_check.live_job_seconds(2),
+                         2 * scanner.live_check.worst_case_seconds() + 300)
+
+    def test_a_live_job_that_outlives_its_alarm_is_deferred_not_fatal(self):
+        bead = self.held("finalize")
+        with patch.object(scanner, "_set_alarm"), \
+                patch.object(scanner, "prove_pending_candidate",
+                             side_effect=scanner.ScanTimeout("scan exceeded")), \
+                patch.object(scanner.beads, "set_metadata") as save, \
+                patch("builtins.print"):
+            self.assertEqual(scanner.run_live_phase("token", [], False, rows=[bead],
+                                                    state_dir=tempfile.mkdtemp()), "proof")
+        self.assertEqual(save.call_args.kwargs["live_proof_deferrals"], 1)
+
+    def test_detections_rotate_across_repositories(self):
+        state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state, True)
+        due = [{"repo": name, "period": "2026-W42"} for name in ("mine/c", "mine/a", "mine/b")]
+        ran = []
+        with patch.object(scanner, "_set_alarm"), \
+                patch.object(scanner.maintenance_live, "detect",
+                             side_effect=lambda repo, *args, **kwargs: ran.append(repo)
+                             or scanner.maintenance_live.Detection("clear", "")), \
+                patch.object(scanner.maintenance, "record_live_detection") as record, \
+                patch("builtins.print"):
+            for _ in range(4):
+                scanner.run_live_phase("token", [dict(row, commit="c", policy={}, clone_url="u")
+                                                 for row in due], False, rows=[],
+                                       state_dir=state)
+        self.assertEqual(ran, ["mine/a", "mine/b", "mine/c", "mine/a"])
+        self.assertEqual(record.call_args.kwargs, {})  # finished: the period is done
+
+    def test_detected_host_breakage_is_published_and_a_deferral_recorded(self):
+        live = scanner.maintenance_live
+        state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state, True)
+        finding = SimpleNamespace(version="29")
+        request = {"repo": "mine/a", "commit": "c", "policy": {}, "clone_url": "u",
+                   "period": "2026-W42"}
+        with patch.object(live, "detect", return_value=live.Detection(live.FOUND, "x", finding)), \
+                patch("fleet.maintenance_upkeep.publish_upkeep", return_value=1) as publish, \
+                patch.object(scanner.maintenance, "record_live_detection") as record, \
+                patch("builtins.print"):
+            scanner.run_live_detection(request, "token", state)
+        self.assertEqual(publish.call_args.args[:2], ("mine/a", [finding]))
+        self.assertEqual(record.call_args.args[:3], (state, "mine/a", "2026-W42"))
+        self.assertEqual(record.call_args.kwargs, {})
+        with patch.object(live, "detect", return_value=live.Detection(live.DEFERRED, "pull")), \
+                patch("fleet.maintenance_upkeep.publish_upkeep") as publish, \
+                patch.object(scanner.maintenance, "record_live_detection") as record, \
+                patch("builtins.print"):
+            scanner.run_live_detection(request, "token", state)
+        publish.assert_not_called()
+        self.assertEqual(record.call_args.kwargs, {"deferred": True})
+
+    def test_dry_run_skips_the_live_phase_with_a_note(self):
+        bead = self.held("finalize")
+        with patch.object(scanner, "prove_pending_candidate") as prove, \
+                patch("builtins.print") as printed:
+            self.assertIsNone(scanner.run_live_phase("token", [], True, rows=[bead]))
+        prove.assert_not_called()
+        self.assertIn("live check skipped in dry run", str(printed.call_args_list))
+
+    def test_held_candidates_are_left_to_the_live_phase(self):
+        bead = self.held("finalize")
+        self.assertFalse(scanner.ci_phase_allows_retry(bead, {"head": {"sha": "x"}}))
+        with patch.object(scanner.beads, "list_all", return_value=[bead]), \
+                patch.object(scanner, "finalize_terminal_candidate") as finalize, \
+                patch.object(scanner, "finalize_conflict_candidate") as conflict, \
+                patch.object(scanner, "stop_and_revoke") as stop:
+            scanner.recover_ci_candidates("token")
+            with patch.object(scanner.beads, "reopen") as reopen, \
+                    patch.object(scanner.isolation, "terminal_status",
+                                 side_effect=AssertionError("not inspected")):
+                scanner.reconcile("token")
+            reopen.assert_not_called()
+        finalize.assert_not_called()
+        conflict.assert_not_called()
+        stop.assert_not_called()
+
+    def conflict(self, scope, policy=None):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        bead = {"id": "fleet-9", "status": "in_progress", "labels": ["tier:local"], "metadata": {
+            "repo": "mine/watchtower", "issue": 31, "maintenance_issue": "yes",
+            "maintenance_target_kind": "host_breakage", "starting_sha": "start",
+            "phase": scanner.PHASE_CONFLICT_RUNNING, "candidate_branch": "fix/issue-31",
+            "conflict_head_sha": "head", "conflict_base_sha": "base", "conflict_pr": 7,
+            "candidate_workspace": str(Path(tmp) / "worker"),
+            "worker_container": "w", "worker_endpoint": "http://127.0.0.1:1",
+            "worker_key": "k", "conflict_conversation_id": "c1"}}
+        candidate = scanner.recovery.Candidate(Path(tmp) / "worker-controller", "head", True,
+                                               "candidate changes found")
+        self.policy_patch.stop()
+        with contextlib.ExitStack() as stack:
+            def fake(target, name, **kwargs):
+                return stack.enter_context(patch.object(target, name, **kwargs))
+            fake(scanner, "maintenance_policy",
+                 return_value=self.LIVE_POLICY if policy is None else policy)
+            fake(scanner, "worker_terminal_status", return_value="FINISHED")
+            fake(scanner, "verify_deferred", return_value=False)
+            fake(scanner, "stop_and_revoke")
+            fake(scanner.isolation, "reclaim_candidate")
+            fake(scanner.recovery, "import_candidate", return_value=candidate)
+            fake(scanner, "project_settings", return_value={"verify_command": "true"})
+            fake(scanner.recovery, "verify", return_value=scanner.recovery.Verification(True, "ok"))
+            fake(scanner.tamper, "conflict_findings", return_value=[])
+            host = fake(scanner.maintenance, "verify_host_breakage_change",
+                        return_value=(True, "scope ok"))
+            live_scope = fake(scanner.maintenance_live, "scope", return_value=scope)
+            prove = fake(scanner.maintenance_live, "prove",
+                         side_effect=AssertionError("no live check inline"))
+            fake(scanner.recovery, "commit_conflict", return_value="merge-sha")
+            push = fake(scanner.recovery, "push")
+            stuck = fake(scanner, "mark_repair_stuck")
+            fake(scanner, "gitea", return_value={})
+            save = fake(scanner.beads, "set_metadata")
+            stack.enter_context(patch("builtins.print"))
+            scanner.finalize_conflict_candidate(bead, "token")
+        return SimpleNamespace(host=host, scope=live_scope, prove=prove, push=push,
+                               stuck=stuck, phases=[c.kwargs for c in save.call_args_list])
+
+    def test_conflict_repair_of_a_maintenance_fix_waits_for_its_live_proof(self):
+        run = self.conflict(self.scoped("PASSED"))
+        run.prove.assert_not_called()
+        run.push.assert_not_called()
+        self.assertEqual(run.host.call_args.kwargs["scope_base"], "base")
+        self.assertEqual(run.scope.call_args.kwargs["scope_base"], "base")
+        held = run.phases[-1]
+        self.assertEqual(held["phase"], scanner.PHASE_AWAITING_LIVE_PROOF)
+        self.assertEqual(held["candidate_commit"], "merge-sha")
+        record = scanner.json.loads(held["live_proof"])
+        self.assertEqual((record["path"], record["commit"], record["scope_base"]),
+                         ("conflict", "merge-sha", "base"))
+        self.assertTrue(record["workspace"].endswith("worker-controller"))
+        self.assertFalse(any(p.get("phase") == scanner.PHASE_CONFLICT_VERIFYING
+                             for p in run.phases))
+
+    def test_conflict_repair_outside_its_live_scope_is_left_for_a_human(self):
+        run = self.conflict(self.scoped("REFUSED", "the candidate changes scripts/live-check.sh"))
+        self.assertIn("scripts/live-check.sh", run.stuck.call_args.args[2])
+        run.push.assert_not_called()
+        self.assertFalse(any(p.get("phase") in (scanner.PHASE_CONFLICT_VERIFYING,
+                                                scanner.PHASE_AWAITING_LIVE_PROOF)
+                             for p in run.phases))
 
     def test_worker_prompt_carries_upkeep_instructions_by_target_kind(self):
         from fleet import maintenance_upkeep
@@ -405,7 +692,7 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertIn("list every behaviour change", broken)
         self.assertIn("oldest supported host version", broken)
         self.assertIn("name the host change this answers", broken)
-        self.assertIn("not change .fleet.json or the live-check scenario script", broken)
+        self.assertIn("not change .fleet.json or anything in the live-check scenario script's", broken)
         advisory = scanner.maintenance_step("<!-- maintenance:abc -->")
         self.assertIn(scanner.maintenance.REGRESSION_FILE, advisory)
         self.assertNotIn("pre-release", advisory)

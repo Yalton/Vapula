@@ -94,6 +94,17 @@ def worst_case_seconds(pinned_images=project.MAX_SCENARIO_IMAGES,
             + scenario_seconds + step                   # scenario, inspect after failure
             + 40 + step)                                # stop_worker, image rm
 
+# The scanner's live phase runs one live job per scan, under its own alarm: a
+# proof (both ends of the range, two runs) at most. agent-fleet-watchdog.py
+# adds the same bound to the longest scan it waits for.
+LIVE_JOB_MARGIN_SECONDS = 300
+
+
+def live_job_seconds(runs=2):
+    """The alarm for a live job of `runs` scenario runs, and its bookkeeping after."""
+    return runs * worst_case_seconds() + LIVE_JOB_MARGIN_SECONDS
+
+
 # LiveResult.reason values.
 PASSED = "passed"
 # The scenario ran and exited non-zero: the only reason that may be host breakage.

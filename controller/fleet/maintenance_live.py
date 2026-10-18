@@ -1,24 +1,31 @@
 """The live check in maintenance: noticing host breakage and proving fixes.
 
+Live checks never run inside the scan's ordinary deadline. The scanner's
+live phase (agent-fleet-scan.py, after dispatch) runs at most one live job
+per scan under its own alarm: a pending proof first, otherwise one due
+detection. Everything here is what that phase calls.
+
 Noticing (upkeep spec, "Noticing problems"): once per upkeep period, an
 enrolled repository with a scenario runs it against the newest stable Docker
-Engine. Only a scenario that really ran and failed is host breakage; a run
-that failed on our side is a gap (the period is retried), and a repository
-that cannot be set up is a note.
+Engine (`detect`). Only a scenario that really ran and failed is host
+breakage; a run that failed on our side is deferred with backoff, and a
+repository that cannot be set up is a note.
 
 Proving ("Proving fixes"): every maintenance candidate in a repository with a
 scenario, and every host-breakage fix, must pass the scenario at both ends of
-the supported range before it is published or a refreshed head is merged.
-The scenario comes from the policy on the protected default branch and its
-script must be the one the candidate started from, so a candidate cannot
-prove itself with a scenario it rewrote.
+the supported range (`prove`) before it is published, merged as a refreshed
+head or pushed as a conflict resolution. The scenario comes from the policy
+on the protected default branch, and nothing under the scenario script's
+directory may change with the candidate (`scope`), so a candidate cannot
+prove itself with a scenario it rewrote. Only host-breakage fixes may change
+Dockerfiles, and when they do it is recorded for the pull request.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
-from pathlib import Path
+from datetime import date, datetime, timedelta
+from pathlib import Path, PurePosixPath
 import subprocess
 
 from . import eol, live_check, maintenance
@@ -27,15 +34,17 @@ SOURCE = "live check"
 # Evidence and refusals carry the end of the run's log, where the failure is.
 LOG_TAIL_CHARS = 4000
 REFUSAL_LOG_CHARS = 1500
-# Room a scan makes for both proof runs (two engines, one image pull) on top
-# of the verifier's own timeout.
-PROOF_SECONDS = 600
+NO_CYCLE = "no supported docker-engine cycle in the policy range"
+DRY_RUN_NOTE = "live check skipped in dry run"
+# A deferred live job (ours failed) waits 1 h, then 4 h, then 24 h between tries.
+BACKOFF_SECONDS = (3600, 4 * 3600, 24 * 3600)
 
 # Proof.status values.
 PASSED = "passed"
 # No live check applies: the repository has no scenario.
 NONE = "none"
-# The candidate failed the scenario, or could not be set up: a repair's job.
+# The candidate failed the scenario, could not be set up, or changed what it
+# may not: a repair's job.
 REFUSED = "refused"
 # No repair can make it provable (no scenario for a host-breakage fix, no
 # supported engine cycle, an unreadable base): left for a human.
@@ -43,11 +52,49 @@ UNPROVABLE = "unprovable"
 # Our side failed (Sysbox, a pull, a timeout, endoflife.date): retry later.
 DEFERRED = "deferred"
 
+# Detection.status values (besides DEFERRED).
+FOUND, CLEAR, NOTE = "found", "clear", "note"
+
 
 @dataclass(frozen=True)
 class Proof:
     status: str
     detail: str
+    # Dockerfiles a host-breakage fix changed, for its pull request.
+    dockerfiles: tuple = ()
+
+
+@dataclass(frozen=True)
+class Detection:
+    status: str
+    detail: str
+    finding: object = None
+
+
+def retry_at(deferrals, deferred_at):
+    """When a job deferred `deferrals` times, last at `deferred_at` (ISO), may run again."""
+    if not deferrals or not deferred_at:
+        return None
+    try:
+        last = datetime.fromisoformat(deferred_at)
+    except (TypeError, ValueError):
+        return None
+    delay = BACKOFF_SECONDS[min(int(deferrals), len(BACKOFF_SECONDS)) - 1]
+    return last + timedelta(seconds=delay)
+
+
+def backoff_due(deferrals, deferred_at, now):
+    when = retry_at(deferrals, deferred_at)
+    return when is None or now >= when
+
+
+def declares_scenario(policy):
+    return bool((policy or {}).get("scenario"))
+
+
+def needs_proof(policy, kind):
+    """Whether a maintenance candidate of `kind` must pass the live check."""
+    return kind == "host_breakage" or declares_scenario(policy)
 
 
 def _last_line(log):
@@ -55,46 +102,46 @@ def _last_line(log):
     return lines[-1].strip() if lines else "no output"
 
 
-def live_host_breakage(context):
-    """Upkeep producer: the scenario at the newest stable Docker Engine.
+def _engine_range(policy, today, client):
+    return live_check.matrix(policy, today, client or eol.client())
 
-    One run per period. A scenario failure is a host_breakage finding whose
-    evidence is the log tail; a setup failure is the repository's own problem
-    (a note); an infrastructure failure, including a scenario timeout, is a
-    gap that leaves the period unchecked.
+
+def detect(repo, commit, policy, clone_url, token, *, today=None, client=None):
+    """One detection run: the scenario at the newest stable engine, at `commit`.
+
+    FOUND carries a host_breakage finding whose evidence is the log tail.
+    NOTE (the repository cannot be set up, or no engine cycle is in range)
+    and CLEAR finish the period; DEFERRED (ours, including a scenario
+    timeout) retries it with backoff.
     """
-    from .maintenance_upkeep import HOST_BREAKAGE, UpkeepFinding, UpkeepGap
-    policy = context.policy or {}
-    scenario = policy.get("scenario")
+    from .maintenance_upkeep import HOST_BREAKAGE, UpkeepFinding
+    scenario = (policy or {}).get("scenario")
     if not scenario:
-        return []
-    today = context.now.date() if context.now else date.today()
-    ends = live_check.matrix(policy, today, eol.client(context.fetch))
+        return Detection(CLEAR, "")
+    try:
+        ends = _engine_range(policy, today or date.today(), client)
+    except Exception as exc:  # noqa: BLE001 - a feed outage is ours, retried later
+        return Detection(DEFERRED, f"endoflife.date did not answer for docker-engine ({exc})")
     if ends is None:
-        return [UpkeepGap("the scenario has no supported docker-engine cycle to run against",
-                          blocks_period=False)]
+        return Detection(NOTE, NO_CYCLE)
     newest = ends[1]
-    with maintenance.pinned_checkout(context.clone_url, context.commit, context.token,
+    with maintenance.pinned_checkout(clone_url, commit, token,
                                      "fleet-live-check-source-") as snapshot:
         result = live_check.run_scenario(snapshot, policy, newest)
     if result.passed:
-        return []
+        return Detection(CLEAR, f"live check passed on docker-engine {newest}")
     if result.host_breakage:
-        return [UpkeepFinding(
+        return Detection(FOUND, f"live check failed on docker-engine {newest}", UpkeepFinding(
             HOST_BREAKAGE, live_check.COMPONENT, live_check.COMPONENT, newest,
             {"engine_version": result.engine_version, "image": live_check.dind_image(newest),
-             "scenario": scenario["path"], "commit": context.commit,
+             "scenario": scenario["path"], "commit": commit,
              "log_tail": result.log[-LOG_TAIL_CHARS:]},
-            SOURCE)]
+            SOURCE))
     if result.reason == live_check.SETUP:
-        return [UpkeepGap(f"the scenario could not be set up on docker-engine {newest}: "
-                          f"{_last_line(result.log)}", blocks_period=False)]
-    return [UpkeepGap(f"the live check on docker-engine {newest} did not finish: "
-                      f"{_last_line(result.log)}")]
-
-
-def declares_scenario(policy):
-    return bool((policy or {}).get("scenario"))
+        return Detection(NOTE, f"the scenario could not be set up on docker-engine {newest}: "
+                               f"{_last_line(result.log)}")
+    return Detection(DEFERRED, f"the live check on docker-engine {newest} did not finish: "
+                               f"{_last_line(result.log)}")
 
 
 def _base(root, base, scope_base):
@@ -105,16 +152,18 @@ def _base(root, base, scope_base):
     return merged.stdout.strip() if merged.returncode == 0 else None
 
 
-def prove(workspace, policy, base, *, scope_base=None, required=False, today=None,
-          client=None):
-    """Run the policy's scenario on a candidate at both ends of its engine range.
+def _dockerfile(path):
+    return PurePosixPath(path).name.lower().startswith("dockerfile")
 
-    `policy` is the maintenance policy from the protected default branch.
-    `base` is the candidate's starting commit; on a refresh `scope_base`
-    (origin/<integration>) narrows it to the merge base, as the dependency
-    scope check does. `required` makes a missing scenario UNPROVABLE rather
-    than NONE (host-breakage fixes need one). The newest engine runs first:
-    breakage shows there.
+
+def scope(workspace, policy, base, *, scope_base=None, required=False):
+    """What the candidate may not change for its live proof; cheap, no containers.
+
+    Returns a Proof: NONE (no live check applies), PASSED (scope is fine;
+    `dockerfiles` lists Dockerfiles a host-breakage fix changed), REFUSED or
+    UNPROVABLE. `base` is the candidate's starting commit; on a refresh or a
+    conflict merge `scope_base` narrows it to the merge base, as the
+    dependency scope check does.
     """
     scenario = (policy or {}).get("scenario")
     if not scenario:
@@ -124,24 +173,47 @@ def prove(workspace, policy, base, *, scope_base=None, required=False, today=Non
         return Proof(NONE, "")
     root = Path(workspace)
     start = _base(root, base, scope_base)
-    changed = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "-z", start, "--",
-                              scenario["path"]], capture_output=True, text=True) if start else None
+    changed = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "-z", start, "--"],
+                             capture_output=True, text=True) if start else None
     if changed is None or changed.returncode:
-        return Proof(UNPROVABLE, "cannot compare the scenario script with the candidate's "
-                                 "starting commit")
-    if changed.stdout.strip("\0"):
-        return Proof(REFUSED, f"the candidate changes the live-check scenario {scenario['path']}; "
-                              "the scenario proves the fix and may not change with it")
+        return Proof(UNPROVABLE, "cannot compare the candidate with its starting commit for "
+                                 "the live check")
+    paths = [name for name in changed.stdout.split("\0") if name]
+    script = PurePosixPath(scenario["path"])
+    folder = script.parent.as_posix()
+    protected = [path for path in paths if path == script.as_posix()
+                 or (folder not in ("", ".") and path.startswith(folder + "/"))]
+    if protected:
+        where = f"{folder}/" if folder not in ("", ".") else script.as_posix()
+        return Proof(REFUSED, f"the candidate changes {', '.join(protected[:5])} in the "
+                              f"live-check scenario's {where}; the scenario proves the fix "
+                              "and may not change with it")
+    dockerfiles = tuple(path for path in paths if _dockerfile(path))
+    if dockerfiles and not required:
+        return Proof(REFUSED, f"only host-breakage fixes may change Dockerfiles: "
+                              f"{', '.join(dockerfiles[:5])}")
+    return Proof(PASSED, "", dockerfiles)
+
+
+def prove(workspace, policy, base, *, scope_base=None, required=False, today=None,
+          client=None):
+    """Run the policy's scenario on a candidate at both ends of its engine range.
+
+    The scope check runs first. The newest engine runs before the oldest:
+    breakage shows there. Only the live phase calls this.
+    """
+    checked = scope(workspace, policy, base, scope_base=scope_base, required=required)
+    if checked.status != PASSED:
+        return checked
     try:
-        ends = live_check.matrix(policy, today, client or eol.client())
+        ends = _engine_range(policy, today, client)
     except Exception as exc:  # noqa: BLE001 - a feed outage is ours, retried later
         return Proof(DEFERRED, f"endoflife.date did not answer for docker-engine ({exc})")
     if ends is None:
-        return Proof(UNPROVABLE, "the scenario has no supported docker-engine cycle to run "
-                                 "against")
+        return Proof(UNPROVABLE, f"the live check cannot run: {NO_CYCLE}")
     oldest, newest = ends
     for cycle in dict.fromkeys((newest, oldest)):
-        result = live_check.run_scenario(root, policy, cycle)
+        result = live_check.run_scenario(Path(workspace), policy, cycle)
         if result.passed:
             continue
         if result.reason == live_check.INFRASTRUCTURE:
@@ -151,4 +223,7 @@ def prove(workspace, policy, base, *, scope_base=None, required=False, today=Non
         return Proof(REFUSED, f"the live-check scenario {what} on docker-engine {cycle}:\n"
                               f"{result.log[-REFUSAL_LOG_CHARS:]}")
     ends_text = newest if oldest == newest else f"{oldest} and {newest}"
-    return Proof(PASSED, f"Live check passed on docker-engine {ends_text}.")
+    detail = f"Live check passed on docker-engine {ends_text}."
+    if checked.dockerfiles:
+        detail += f" Dockerfiles changed: {', '.join(checked.dockerfiles)}."
+    return Proof(PASSED, detail, checked.dockerfiles)

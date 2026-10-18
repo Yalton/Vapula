@@ -1331,26 +1331,36 @@ class LiveCheckTests(unittest.TestCase):
     def result(reason, log="", engine="29"):
         return live_check.LiveResult(reason == live_check.PASSED, log, engine, reason)
 
-    def test_live_check_is_the_last_upkeep_producer(self):
-        self.assertIs(maintenance_upkeep.PRODUCERS[-1], maintenance_live.live_host_breakage)
+    def detect(self, policy=None):
+        return maintenance_live.detect("mine/watchtower", "a" * 40,
+                                       self.POLICY if policy is None else policy,
+                                       "https://repo.example.test/mine/watchtower.git", "secret",
+                                       today=self.NOW.date(), client=object())
+
+    def test_the_live_check_is_not_an_upkeep_producer(self):
+        # A scenario run can take an hour and a half; upkeep producers run
+        # inside the scan's deadline, so detection is the live phase's job.
+        names = [producer.__name__ for producer in maintenance_upkeep.PRODUCERS]
+        self.assertFalse(any("live" in name for name in names), names)
+        self.assertFalse(hasattr(maintenance_live, "live_host_breakage"))
 
     def test_no_scenario_runs_nothing(self):
         with patch.object(live_check, "run_scenario") as run:
-            self.assertEqual(maintenance_live.live_host_breakage(
-                self.context({**self.POLICY, "scenario": None})), [])
+            found = self.detect({**self.POLICY, "scenario": None})
+        self.assertEqual(found.status, maintenance_live.CLEAR)
         run.assert_not_called()
         self.assertEqual(self.checkouts, [])
 
     def test_watchtower_api_default_on_engine_29_is_host_breakage(self):
         with patch.object(live_check, "run_scenario",
                           return_value=self.result("scenario", self.WATCHTOWER_LOG)) as run:
-            rows = maintenance_live.live_host_breakage(self.context())
+            found = self.detect()
         # One run, at the newest stable engine only, on the pinned commit.
         run.assert_called_once_with(Path("/snapshot"), self.POLICY, "29")
         self.assertEqual(self.checkouts, [("https://repo.example.test/mine/watchtower.git",
                                            "a" * 40, "secret")])
-        self.assertEqual(len(rows), 1)
-        finding = rows[0]
+        self.assertEqual(found.status, maintenance_live.FOUND)
+        finding = found.finding
         self.assertEqual((finding.kind, finding.ecosystem, finding.component, finding.version),
                          ("host_breakage", "docker-engine", "docker-engine", "29"))
         self.assertEqual(finding.evidence["engine_version"], "29")
@@ -1358,58 +1368,128 @@ class LiveCheckTests(unittest.TestCase):
         self.assertIn("client version 1.25 is too old", finding.evidence["log_tail"])
         self.assertEqual(maintenance_upkeep.title(finding), "Fix docker-engine breakage on 29")
 
-    def test_host_breakage_is_filed_as_an_agent_issue(self):
+    def test_host_breakage_is_filed_as_an_agent_issue_through_the_upkeep_path(self):
         api = GiteaFixture()
         with patch.object(live_check, "run_scenario",
                           return_value=self.result("scenario", self.WATCHTOWER_LOG)):
-            result = maintenance_upkeep.check(self.context(), api,
-                                              producers=[maintenance_live.live_host_breakage])
-        self.assertEqual((result["created"], result["incomplete"]), (1, False))
+            found = self.detect()
+        self.assertEqual(maintenance_upkeep.publish_upkeep(
+            "mine/watchtower", [found.finding], "secret", api), 1)
         issue = api.issues[0]
         self.assertEqual(issue["title"], "Fix docker-engine breakage on 29")
         self.assertEqual(issue["labels"], [1])
         self.assertIn("client version 1.25 is too old", issue["body"])
         self.assertIn("list every behaviour change", issue["body"])
+        # The same breakage is not filed twice.
+        self.assertEqual(maintenance_upkeep.publish_upkeep(
+            "mine/watchtower", [found.finding], "secret", api), 0)
 
     def test_passing_scenario_files_nothing(self):
         with patch.object(live_check, "run_scenario", return_value=self.result("passed")):
-            self.assertEqual(maintenance_live.live_host_breakage(self.context()), [])
+            self.assertEqual(self.detect().status, maintenance_live.CLEAR)
 
-    def test_infrastructure_failure_is_a_gap_and_the_period_is_retried(self):
-        api = GiteaFixture()
+    def test_infrastructure_failure_and_a_feed_outage_defer_the_detection(self):
         # A scenario timeout is infrastructure in the runner; it stays that way.
         log = "$ docker exec ...\nscenario timed out after 600s"
         with patch.object(live_check, "run_scenario",
                           return_value=self.result("infrastructure", log)):
-            result = maintenance_upkeep.check(self.context(), api,
-                                              producers=[maintenance_live.live_host_breakage])
-        self.assertTrue(result["incomplete"])
-        self.assertEqual(api.issues, [])
-        self.assertEqual(result["gaps"], ["live_host_breakage gap: the live check on "
-                                          "docker-engine 29 did not finish: scenario timed "
-                                          "out after 600s"])
-
-    def test_setup_failure_is_a_note_not_breakage(self):
-        api = GiteaFixture()
-        with patch.object(live_check, "run_scenario", return_value=self.result(
-                "setup", "scenario script scripts/live-check.sh is not in the repository")):
-            result = maintenance_upkeep.check(self.context(), api,
-                                              producers=[maintenance_live.live_host_breakage])
-        self.assertFalse(result["incomplete"])
-        self.assertEqual(api.issues, [])
-        self.assertTrue(result["gaps"][0].startswith("live_host_breakage note: "))
-
-    def test_unanswered_engine_range_is_a_gap_and_an_empty_one_a_note(self):
-        api = GiteaFixture()
+            found = self.detect()
+        self.assertEqual(found.status, maintenance_live.DEFERRED)
+        self.assertEqual(found.detail, "the live check on docker-engine 29 did not finish: "
+                                       "scenario timed out after 600s")
         with patch.object(live_check, "matrix", side_effect=OSError("endoflife.date down")), \
                 patch.object(live_check, "run_scenario") as run:
-            result = maintenance_upkeep.check(self.context(), api,
-                                              producers=[maintenance_live.live_host_breakage])
-        self.assertTrue(result["incomplete"])
+            self.assertEqual(self.detect().status, maintenance_live.DEFERRED)
         run.assert_not_called()
+
+    def test_setup_failure_and_an_empty_engine_range_are_notes(self):
+        with patch.object(live_check, "run_scenario", return_value=self.result(
+                "setup", "scenario script scripts/live-check.sh is not in the repository")):
+            found = self.detect()
+        self.assertEqual(found.status, maintenance_live.NOTE)
+        self.assertIn("could not be set up", found.detail)
         with patch.object(live_check, "matrix", return_value=None):
-            rows = maintenance_live.live_host_breakage(self.context())
-        self.assertEqual([row.blocks_period for row in rows], [False])
+            found = self.detect()
+        self.assertEqual((found.status, found.detail),
+                         (maintenance_live.NOTE,
+                          "no supported docker-engine cycle in the policy range"))
+
+    # When a detection is due.
+
+    def due_scan(self, directory, now, state=None, dry_run=False):
+        """scan_repo on a repository whose security and upkeep scans are current."""
+        api = GiteaFixture()
+        period = f"{now.isocalendar().year}-W{now.isocalendar().week:02d}"
+        Path(directory).mkdir(exist_ok=True)
+        path = maintenance._state_path(directory, "mine/watchtower")
+        path.write_text(json.dumps({"source_commit": "a" * 40, "policy": self.POLICY,
+                                    "last_security_scan": now.isoformat(),
+                                    "last_upkeep_period": period, **(state or {})}))
+        with patch.object(project, "maintenance_policy", return_value=self.POLICY):
+            result = maintenance.scan_repo("mine/watchtower", "secret", api,
+                                           lambda *args, **kwargs: "{}", directory, now,
+                                           dry_run=dry_run)
+        return result, period
+
+    def test_a_scan_reports_a_due_detection_and_never_runs_it(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(live_check, "run_scenario") as run:
+            result, period = self.due_scan(directory, self.NOW)
+            self.assertEqual(result["status"], "current")
+            self.assertEqual(result["live_detection"]["repo"], "mine/watchtower")
+            self.assertEqual(result["live_detection"]["commit"], "a" * 40)
+            self.assertEqual(result["live_detection"]["period"], period)
+            # Not done until the live phase records it, so the next scan reports it again.
+            result, _ = self.due_scan(directory, self.NOW)
+            self.assertIn("live_detection", result)
+            maintenance.record_live_detection(directory, "mine/watchtower", period, self.NOW)
+            result, _ = self.due_scan(directory, self.NOW,
+                                      {"live_detection_period": period})
+            self.assertNotIn("live_detection", result)
+        run.assert_not_called()
+
+    def test_a_dry_run_skips_the_live_check_with_a_note(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(live_check, "run_scenario") as run:
+            result, _ = self.due_scan(directory, self.NOW, dry_run=True)
+        run.assert_not_called()
+        self.assertEqual(result["live_detection"], {"skipped": "live check skipped in dry run"})
+
+    def test_deferred_detections_back_off_one_four_then_twenty_four_hours(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, period = self.due_scan(directory, self.NOW)
+            waits = []
+            when = self.NOW
+            for attempt in range(4):
+                maintenance.record_live_detection(directory, "mine/watchtower", period, when,
+                                                  deferred=True)
+                state = json.loads(maintenance._state_path(directory, "mine/watchtower")
+                                   .read_text())
+                self.assertEqual(state["live_detection_deferrals"], attempt + 1)
+                self.assertNotIn("live_detection_period", state)
+                wait = maintenance_live.retry_at(state["live_detection_deferrals"],
+                                                 state["live_detection_deferred_at"]) - when
+                waits.append(wait.total_seconds())
+                almost = maintenance_live.backoff_due(attempt + 1, when.isoformat(),
+                                                      when + wait - timedelta(seconds=1))
+                self.assertFalse(almost)
+                when = when + wait
+            self.assertEqual(waits, [3600, 4 * 3600, 24 * 3600, 24 * 3600])
+            # Backing off, the scan does not report it due.
+            path = maintenance._state_path(directory, "mine/watchtower")
+            state = json.loads(path.read_text())
+            state["live_detection_deferred_at"] = self.NOW.isoformat()
+            path.write_text(json.dumps(state))
+            with patch.object(project, "maintenance_policy", return_value=self.POLICY):
+                result = maintenance.scan_repo("mine/watchtower", "secret", GiteaFixture(),
+                                               lambda *args, **kwargs: "{}", directory,
+                                               self.NOW + timedelta(hours=1))
+            self.assertNotIn("live_detection", result)
+            # A finished run completes the period and clears the backoff.
+            maintenance.record_live_detection(directory, "mine/watchtower", period, self.NOW)
+            state = json.loads(path.read_text())
+            self.assertEqual(state["live_detection_period"], period)
+            self.assertNotIn("live_detection_deferrals", state)
 
     # Proof.
 
@@ -1497,6 +1577,48 @@ class LiveCheckTests(unittest.TestCase):
             # Without the merge base, the owner's edit looks like the candidate's.
             proof, _ = self.prove(root, base, passed)
             self.assertEqual(proof.status, maintenance_live.REFUSED)
+
+    def test_nothing_in_the_scenario_directory_may_change_for_any_kind(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory)
+            (root / "scripts" / "fixture.yml").write_text("services: {}\n")
+            _git(root, "add", "-A")
+            for required in (False, True):
+                proof = maintenance_live.scope(root, self.POLICY, base, required=required)
+                self.assertEqual(proof.status, maintenance_live.REFUSED)
+                self.assertIn("scripts/fixture.yml", proof.detail)
+                self.assertIn("scripts/", proof.detail)
+            with patch.object(live_check, "run_scenario") as run:
+                self.assertEqual(maintenance_live.prove(root, self.POLICY, base).status,
+                                 maintenance_live.REFUSED)
+            run.assert_not_called()
+
+    def test_only_host_breakage_fixes_may_change_dockerfiles_and_it_is_recorded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory)
+            (root / "Dockerfile").write_text("FROM golang:1.25\n")
+            (root / "build").mkdir()
+            (root / "build" / "Dockerfile.dev").write_text("FROM golang:1.25\n")
+            _git(root, "add", "-A")
+            proof = maintenance_live.scope(root, self.POLICY, base)
+            self.assertEqual(proof.status, maintenance_live.REFUSED)
+            self.assertIn("only host-breakage fixes may change Dockerfiles", proof.detail)
+            self.assertIn("build/Dockerfile.dev", proof.detail)
+            proof = maintenance_live.scope(root, self.POLICY, base, required=True)
+            self.assertEqual(proof.status, maintenance_live.PASSED)
+            self.assertEqual(proof.dockerfiles, ("Dockerfile", "build/Dockerfile.dev"))
+            passed = {"29": self.result("passed"), "25.0": self.result("passed", engine="25.0")}
+            proof, _ = self.prove(root, base, passed, required=True)
+        self.assertEqual(proof.status, maintenance_live.PASSED)
+        self.assertIn("Dockerfiles changed: Dockerfile, build/Dockerfile.dev.", proof.detail)
+
+    def test_no_engine_cycle_in_range_names_the_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, base = self.repository(directory)
+            with patch.object(live_check, "matrix", return_value=None):
+                proof, cycles = self.prove(root, base, {})
+        self.assertEqual((proof.status, cycles), (maintenance_live.UNPROVABLE, []))
+        self.assertIn("no supported docker-engine cycle in the policy range", proof.detail)
 
     def test_without_a_scenario_only_host_breakage_is_unprovable(self):
         with patch.object(live_check, "run_scenario") as run:

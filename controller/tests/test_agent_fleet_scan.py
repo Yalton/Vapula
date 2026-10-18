@@ -6509,6 +6509,29 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
                 active.stop()
         return offered
 
+    def test_a_slow_live_job_cannot_hold_up_sync_or_dispatch(self):
+        """The live phase runs last, after the heartbeat; a job that outlives
+        its alarm is deferred and the scan still ends normally."""
+        queue = FakeQueue(self.bead_mirror())
+        gitea_fake = FakeGitea(self.bead_pull())
+        seen = {}
+        held = {"id": "fleet-live", "status": "in_progress", "metadata": {
+            "repo": "o/r", "phase": scan.PHASE_AWAITING_LIVE_PROOF,
+            "live_proof": json.dumps({"path": "finalize", "commit": "c"})}}
+
+        def slow(bead, token):
+            seen["synced"] = scan.sync_all_safely.called
+            seen["dispatched"] = scan.dispatch_safely.called
+            seen["heartbeat"] = (scan.STATE_DIR / scan.SCAN_HEARTBEAT).exists()
+            raise scan.ScanTimeout("scan exceeded the live job's alarm")
+
+        with patch.object(scan, "pending_live_proofs", return_value=[held]), \
+                patch.object(scan, "prove_pending_candidate", side_effect=slow), \
+                patch.object(scan, "_defer_live_proof") as deferred:
+            self.scan_once(queue, gitea_fake)
+        self.assertEqual(seen, {"synced": True, "dispatched": True, "heartbeat": True})
+        self.assertEqual(deferred.call_args.args[0], held)
+
     def assert_never_requeued(self, queue, mirror_id, offered):
         self.assertEqual(queue.reopened, [], "merged work must never be reopened")
         self.assertEqual(offered, [], "merged work must never be offered to dispatch again")
@@ -6831,14 +6854,15 @@ class ScannerVerifyDeadlineTests(unittest.TestCase):
         watchdog = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(watchdog)
         longest = (scan.SCAN_DEADLINE_SECONDS + scan.project.VERIFY_TIMEOUT_RANGE[1]
-                   + 2 * scan.VERIFY_DEADLINE_MARGIN_SECONDS)
+                   + 2 * scan.VERIFY_DEADLINE_MARGIN_SECONDS
+                   + scan.live_check.live_job_seconds(2) + scan.VERIFY_DEADLINE_MARGIN_SECONDS)
         # The watchdog reads the scanner's deadline setting and copies its
         # margin rather than importing it.
         self.assertEqual(watchdog.scan_deadline_seconds(), scan.SCAN_DEADLINE_SECONDS)
         self.assertEqual(watchdog.VERIFY_DEADLINE_MARGIN_SECONDS, scan.VERIFY_DEADLINE_MARGIN_SECONDS)
         self.assertEqual(watchdog.longest_scan_seconds(), longest)
         if "FLEET_SCAN_DEADLINE" not in os.environ:
-            self.assertEqual(longest, 600 + 3600 + 2 * 300)
+            self.assertEqual(longest, 600 + 3600 + 2 * 300 + 2 * scan.live_check.worst_case_seconds() + 600)
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("FLEET_SCAN_STALE_SECONDS", None)
             # A worst-case scan, then one full interval before the next scan

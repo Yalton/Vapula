@@ -22,7 +22,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fleet import project, server_beads, view_registry
+from fleet import live_check, project, server_beads, view_registry
 
 
 MARKER = "<!-- agent-fleet-watchdog -->"
@@ -30,6 +30,7 @@ ACTIVE_PHASES = {
     "running", "ci-running", "verifying", "awaiting-ci", "conflict-running",
     "conflict-verifying", "conflict-preparing", "repair-preparing", "repair-prepared",
     "retry-pending", "preparing", "ci-preparing", "verification-failed",
+    "awaiting-live-proof",
 }
 BLOCKED_PHASES = {
     "stuck", "quiescence-pending", "quiescence-blocked",
@@ -49,6 +50,12 @@ BLOCKED_PHASES = {
 # intervals: 4800 + 2 * 900 = 6600s. The deadline comes from the scanner's own
 # FLEET_SCAN_DEADLINE; the margin copies agent-fleet-scan.py's, and
 # test_agent_fleet_scan checks they agree.
+#
+# After its heartbeat the scan runs at most one live job (a scenario at both
+# ends of the engine range) under an alarm of live_check.live_job_seconds(),
+# then gets one more margin to finish. The next run cannot start until it
+# ends, so that is added too:
+#   4800 + (2 * 6402 + 300) + 300 = 18204s, stale after 18204 + 1800 = 20004s.
 SCAN_INTERVAL_SECONDS = 900  # agent-fleet-scan.timer OnUnitActiveSec
 VERIFY_DEADLINE_MARGIN_SECONDS = 300  # agent-fleet-scan.py, same name
 DEFAULT_SCAN_STALE_SECONDS = 2700
@@ -62,7 +69,8 @@ def scan_deadline_seconds() -> int:
 def longest_scan_seconds() -> int:
     """The longest a scan may run when it spends its one deadline extension."""
     return (scan_deadline_seconds() + project.VERIFY_TIMEOUT_RANGE[1]
-            + 2 * VERIFY_DEADLINE_MARGIN_SECONDS)
+            + 2 * VERIFY_DEADLINE_MARGIN_SECONDS
+            + live_check.live_job_seconds(2) + VERIFY_DEADLINE_MARGIN_SECONDS)
 
 
 def scan_stale_seconds() -> int:

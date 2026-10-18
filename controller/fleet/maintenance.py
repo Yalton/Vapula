@@ -661,7 +661,7 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
         raise ValueError("maintenance policy changed while pinning source")
     now = now or datetime.now(timezone.utc)
     state_dir = Path(state_dir)
-    state_path = state_dir / (hashlib.sha256(repo.encode()).hexdigest() + ".json")
+    state_path = _state_path(state_dir, repo)
     try:
         previous = json.loads(state_path.read_text())
     except (FileNotFoundError, ValueError):
@@ -685,14 +685,31 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
               else f"{now.isocalendar().year}-W{now.isocalendar().week:02d}")
     last_upkeep = previous.get("last_upkeep_period", previous.get("last_upkeep_month"))
     upkeep_due = last_upkeep != period
+    # The live-check detection is the scanner's live phase's job, never this
+    # scan's: it is only reported as due here, and its period is recorded by
+    # record_live_detection once it ran, or left a note.
+    live = None
+    if policy.get("scenario") and previous.get("live_detection_period") != period:
+        from . import maintenance_live  # imports this module
+        if dry_run:
+            live = {"skipped": maintenance_live.DRY_RUN_NOTE}
+        elif maintenance_live.backoff_due(previous.get("live_detection_deferrals", 0),
+                                          previous.get("live_detection_deferred_at", ""), now):
+            live = {"repo": repo, "commit": commit, "policy": policy, "period": period,
+                    "clone_url": repo_info.get("clone_url") or ""}
     if not due and not upkeep_due:
-        return {"status": "current", "inventory": previous.get("inventory"),
-                "last_scan": previous.get("last_security_scan", ""),
-                "next_scan": next_due,
-                "deferred": previous.get("deferred", 0)}
+        current = {"status": "current", "inventory": previous.get("inventory"),
+                   "last_scan": previous.get("last_security_scan", ""),
+                   "next_scan": next_due,
+                   "deferred": previous.get("deferred", 0)}
+        if live:
+            current["live_detection"] = live
+        return current
     result = {"status": "scanned", "inventory": previous.get("inventory"),
               "created": 0, "upkeep_created": False, "deferred": previous.get("deferred", 0),
               "last_scan": last, "next_scan": next_due}
+    if live:
+        result["live_detection"] = live
     if due:
         ecosystem = policy["ecosystem"]
         adapter = maintenance_ecosystems.get(ecosystem)
@@ -748,9 +765,40 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
         # commit, so retrying them would only repeat them.
         if not upkeep["incomplete"]:
             previous["last_upkeep_period"] = period
+    if live and live.get("skipped"):
+        result.setdefault("upkeep_gaps", []).append(live["skipped"])
     if not dry_run:
-        state_dir.mkdir(parents=True, exist_ok=True)
-        temporary = state_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(previous, sort_keys=True))
-        temporary.replace(state_path)
+        _write_state(state_dir, state_path, previous)
     return result
+
+
+def _state_path(state_dir, repo):
+    return Path(state_dir) / (hashlib.sha256(repo.encode()).hexdigest() + ".json")
+
+
+def _write_state(state_dir, state_path, state):
+    Path(state_dir).mkdir(parents=True, exist_ok=True)
+    temporary = state_path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state, sort_keys=True))
+    temporary.replace(state_path)
+
+
+def record_live_detection(state_dir, repo, period, now, *, deferred=False):
+    """Record a live-check detection the scanner's live phase ran for `period`.
+
+    A finished run (a finding, a pass or a note) completes the period; a
+    deferred one (ours failed) counts toward the backoff and leaves it due.
+    """
+    state_path = _state_path(state_dir, repo)
+    try:
+        state = json.loads(state_path.read_text())
+    except (FileNotFoundError, ValueError):
+        state = {}
+    if deferred:
+        state["live_detection_deferrals"] = int(state.get("live_detection_deferrals") or 0) + 1
+        state["live_detection_deferred_at"] = now.isoformat()
+    else:
+        state["live_detection_period"] = period
+        state.pop("live_detection_deferrals", None)
+        state.pop("live_detection_deferred_at", None)
+    _write_state(state_dir, state_path, state)

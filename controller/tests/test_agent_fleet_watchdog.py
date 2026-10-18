@@ -209,29 +209,35 @@ class OpsIssueTests(unittest.TestCase):
         verify, and the margins the scanner adds around it."""
         self.assertEqual(watchdog.project.VERIFY_TIMEOUT_RANGE[1], 3600)
         longest = watchdog.longest_scan_seconds()
-        self.assertEqual(longest, 600 + 3600 + 2 * 300)
+        live = 2 * watchdog.live_check.worst_case_seconds() + 300 + 300
+        self.assertEqual(longest, 600 + 3600 + 2 * 300 + live)
         limit = watchdog.scan_stale_seconds()
         self.assertEqual(limit, longest + 2 * watchdog.SCAN_INTERVAL_SECONDS)
-        self.assertEqual(limit, 6600)
+        self.assertEqual(limit, 6600 + live)
         self.assertGreater(limit, watchdog.DEFAULT_SCAN_STALE_SECONDS)
         # Past the old fixed 45 minutes, inside a worst-case scan plus a scan gap: no alert.
         self.assertEqual(self.scan_age_problems(longest + watchdog.SCAN_INTERVAL_SECONDS), [])
         self.assertEqual(self.scan_age_problems(limit + 1),
                          [f"No successful scanner run for over {limit // 60} minutes"])
 
+    def test_a_candidate_awaiting_its_live_check_is_active_work(self):
+        self.assertIn("awaiting-live-proof", watchdog.ACTIVE_PHASES)
+        self.assertNotIn("awaiting-live-proof", watchdog.BLOCKED_PHASES)
+
     def test_scan_stale_limit_follows_the_scanner_deadline_setting(self):
         with patch.dict(os.environ, {"FLEET_SCAN_DEADLINE": "800"}):
             os.environ.pop("FLEET_SCAN_STALE_SECONDS", None)
             self.assertEqual(watchdog.scan_deadline_seconds(), 800)
-            self.assertEqual(watchdog.longest_scan_seconds(), 800 + 3600 + 2 * 300)
-            self.assertEqual(watchdog.scan_stale_seconds(), 5000 + 2 * 900)
+            live = watchdog.live_check.live_job_seconds(2) + 300
+            self.assertEqual(watchdog.longest_scan_seconds(), 800 + 3600 + 2 * 300 + live)
+            self.assertEqual(watchdog.scan_stale_seconds(), 5000 + live + 2 * 900)
         with patch.dict(os.environ, {}):
             os.environ.pop("FLEET_SCAN_DEADLINE", None)
             self.assertEqual(watchdog.scan_deadline_seconds(), 600)
 
     def test_scan_stale_setting_still_raises_the_limit(self):
-        with patch.dict(os.environ, {"FLEET_SCAN_STALE_SECONDS": "9000"}):
-            self.assertEqual(watchdog.scan_stale_seconds(), 9000)
+        with patch.dict(os.environ, {"FLEET_SCAN_STALE_SECONDS": "30000"}):
+            self.assertEqual(watchdog.scan_stale_seconds(), 30000)
         with patch.dict(os.environ, {"FLEET_SCAN_STALE_SECONDS": "60"}):
             self.assertEqual(watchdog.scan_stale_seconds(),
                              watchdog.longest_scan_seconds() + 2 * watchdog.SCAN_INTERVAL_SECONDS)
