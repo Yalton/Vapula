@@ -81,6 +81,8 @@ def scan(repo, result, *, error=""):
             event = {"kind": "error", "text": f"Scan incomplete: {error}"}
         else:
             row["status"] = "maintained"
+            if result.get("ecosystem"):
+                row["ecosystem"] = result["ecosystem"]
             if result["status"] == "current":
                 inventory = result.get("inventory") or {}
                 row.update(modules=len(inventory.get("modules") or []),

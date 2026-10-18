@@ -27,7 +27,7 @@ test("maintained repos show pilot outcomes and allow enrollment through a review
         pr_url: "https://gitea.test/yalt/watchtower/pulls/8" } });
     }
     return route.fulfill({ json: { gitea_url: "https://gitea.test", repos: {
-      "yalt/watchtower": { status: stopped ? "unenroll-pending" : "maintained", modules: 145, deferred: 98,
+      "yalt/watchtower": { status: stopped ? "unenroll-pending" : "maintained", ecosystem: "go", modules: 145, deferred: 98,
         ...(stopped ? { unenroll_pr_number: 8, unenroll_pr_url: "https://gitea.test/yalt/watchtower/pulls/8" } : {}),
         last_scan: "2026-10-15T12:00:00Z", events: [] },
       ...(enrolled ? { "yalt/another": { status: "pending", pr_number: 7,
@@ -41,6 +41,7 @@ test("maintained repos show pilot outcomes and allow enrollment through a review
   await expect(page.getByRole("heading", { name: "yalt/watchtower" })).toBeVisible();
   await expect(page.getByText("Not applicable proposed; human review remains")).toBeVisible();
   await expect(page.getByText("Fix merged to integration; waiting for default-branch review")).toBeVisible();
+  await expect(page.getByText("145 Go modules")).toBeVisible();
   page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "Stop maintaining this repo" }).click();
   await expect(page.getByRole("link", { name: /Review unenrollment PR #8/ })).toBeVisible();

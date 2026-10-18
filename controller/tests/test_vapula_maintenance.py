@@ -213,6 +213,12 @@ class EnrollmentAPITests(unittest.TestCase):
         self.assertEqual({row["number"]: row["state"] for row in body["issues"]},
                          {2: "not-applicable", 11: "pending-default"})
 
+    def test_scan_records_the_policy_ecosystem(self):
+        maintenance_view.scan("o/go", {"status": "current", "ecosystem": "python",
+                                        "inventory": {"modules": []}})
+        self.assertEqual(self.call("GET", "/api/maintenance/repos")[1]["repos"]["o/go"][
+            "ecosystem"], "python")
+
     def test_unenroll_pauses_new_work_and_proposes_protected_branch_change(self):
         self.git.files["maintenance"] = {"enabled": True, "ecosystems": ["go"]}
         maintenance_view.scan("o/go", {"status": "current", "inventory": {"modules": []}})

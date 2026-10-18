@@ -1,9 +1,14 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { ExternalLink, Plus, RefreshCw, ShieldCheck, X } from "lucide-react";
-import { api, isAuthLost, MaintainedRepo, MaintenanceIssue, MaintenancePreview } from "./api";
+import { api, isAuthLost, MaintainedRepo, MaintenanceEcosystem, MaintenanceIssue, MaintenancePreview } from "./api";
 
 type Settings = { upstream?: string; security_scan: "daily" | "weekly";
   upkeep_scan: "weekly" | "monthly"; max_new_issues: number };
+
+/** What a repository's dependency count counts; neutral when the ecosystem is not known. */
+function dependencyLabel(ecosystem?: MaintenanceEcosystem) {
+  return ecosystem === "python" ? "Python packages" : ecosystem === "go" ? "Go modules" : "dependencies";
+}
 
 function when(value?: string) {
   if (!value) return "Not scanned yet";
@@ -159,7 +164,7 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
           className="mt-6 block rounded-xl border border-rose-300/20 px-4 py-2 text-sm text-rose-200 hover:bg-rose-300/10 disabled:opacity-50">
           {stopping ? "Opening PR…" : "Stop maintaining this repo"}</button>}
         {["maintained", "scan-failed"].includes(current.status) && <div className="mt-6 flex gap-4 text-sm text-slate-300">
-          <span>{current.modules ?? 0} Go modules</span><span>{current.deferred ?? 0} findings held for later scans</span>
+          <span>{current.modules ?? 0} {dependencyLabel(current.ecosystem)}</span><span>{current.deferred ?? 0} findings held for later scans</span>
         </div>}
         {["maintained", "scan-failed"].includes(current.status) && <section className="mt-9">
           <h3 className="text-sm font-semibold text-slate-200">Open maintenance issues</h3>

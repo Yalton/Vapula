@@ -74,8 +74,9 @@ export type MaintenanceEvent = { at: string; kind: "setup" | "scan" | "error" | 
   url?: string; modules?: number; created?: number; deferred?: number; upkeep_created?: boolean;
   issue?: number; status?: string; evidence?: string;
   new_issues?: { number: number; id: string; component: string; version: string; source: string; reason: string }[] };
+export type MaintenanceEcosystem = "go" | "python";
 export type MaintainedRepo = { status: "pending" | "maintained" | "scan-failed" | "setup-closed" | "unenroll-pending" | "unenrolled"; pr_number?: number;
-  pr_url?: string; unenroll_pr_number?: number; unenroll_pr_url?: string; modules?: number; deferred?: number; last_scan?: string; next_scan?: string; events: MaintenanceEvent[] };
+  ecosystem?: MaintenanceEcosystem; pr_url?: string; unenroll_pr_number?: number; unenroll_pr_url?: string; modules?: number; deferred?: number; last_scan?: string; next_scan?: string; events: MaintenanceEvent[] };
 export type MaintenancePreview = { repo: string; default_branch: string; ecosystem: "go";
   upstream: string; enrolled: boolean };
 export type MaintenanceIssue = { number: number; title: string; url: string;
