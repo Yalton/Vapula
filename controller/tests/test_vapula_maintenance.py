@@ -36,8 +36,11 @@ class GiteaFixture(Client):
         self.root_files = ["go.mod"]
         self.has_actions = True
         self.workflow_branches = {"main"}
+        self.uncertain_workflow_branches = set()
 
-    def has_workflows(self, repo, ref):
+    def has_workflows(self, repo, ref, *, assume_on_limit=True):
+        if ref in self.uncertain_workflow_branches:
+            return True if assume_on_limit else None
         return ref in self.workflow_branches
 
     def request(self, path, method="GET", payload=None):
@@ -209,6 +212,17 @@ class EnrollmentAPITests(unittest.TestCase):
         self.git.has_actions = False
         self.git.workflow_branches.clear()
         self.assertEqual(self.call("DELETE", "/api/maintenance/repos/o/go")[0], 200)
+
+    def test_enrollment_refuses_an_incomplete_workflow_listing(self):
+        self.git.workflow_branches.clear()
+        self.git.uncertain_workflow_branches.add("main")
+        status, body = self.call("GET", "/api/maintenance/repos/preview?repo=o%2Fgo")
+        self.assertEqual(status, 400)
+        self.assertIn("too many subdirectories", json.dumps(body))
+        self.assertEqual(self.enroll({})[0], 400)
+        self.assertEqual(self.git.writes, [])
+        self.git.workflow_branches.add("integration")
+        self.assertEqual(self.call("GET", "/api/maintenance/repos/preview?repo=o%2Fgo")[0], 200)
 
     def test_new_repo_without_fleet_file_gets_a_proposed_config(self):
         self.git.files = None

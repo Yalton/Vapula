@@ -206,7 +206,7 @@ class Client:
         status = self.request(f"/repos/{repo}/commits/{sha}/status") or {}
         return merge.check_state(status.get("statuses") or [])
 
-    def has_workflows(self, repo, ref):
+    def has_workflows(self, repo, ref, *, assume_on_limit=True):
         """True when *ref* holds a workflow file, by Gitea 1.27's own rule.
 
         modules/actions/workflows.go ListWorkflows takes the first directory of WORKFLOW_DIRS
@@ -217,7 +217,9 @@ class Client:
         directory counts, so a .gitea/workflows that holds no workflow beside a
         .github/workflows/ci.yml still reads as CI. The fleet must never post fleet/verify beside
         what may be real CI (another WORKFLOW_DIRS setting, a Gitea version that reads both).
+        Enrollment sets assume_on_limit=False so an incomplete listing returns None.
         """
+        unknown = False
         for top in WORKFLOW_DIRS:
             try:
                 found = self._contents(repo, top, ref)
@@ -228,6 +230,7 @@ class Client:
             if not isinstance(found, list):
                 continue  # a file, not a directory: Gitea's SubTree fails on it and tries the next
             pending, listed = [found], 1
+            top_unknown = False
             while pending:
                 for entry in pending.pop():
                     if not isinstance(entry, dict):
@@ -238,10 +241,15 @@ class Client:
                     if entry.get("type") == "dir" and path:
                         listed += 1
                         if listed > WORKFLOW_LISTINGS:
-                            return True  # too many to list: assume CI, so the fleet never posts beside it
+                            if assume_on_limit:
+                                return True  # the fleet must not post beside possible CI
+                            unknown = top_unknown = True
+                            break
                         listing = self._contents(repo, path, ref)
                         pending.append(listing if isinstance(listing, list) else [])
-        return False
+                if top_unknown:
+                    break
+        return None if unknown else False
 
     def _contents(self, repo, path, ref):
         return self.request(f"/repos/{repo}/contents/{quote(path)}?ref={quote(ref, safe='')}")
