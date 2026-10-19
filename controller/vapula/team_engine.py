@@ -320,7 +320,7 @@ class TeamRunner:
                     return
 
     def recover(self):
-        """After a restart: unlaunched or OpenCode workers are finished (their pieces restart);
+        """After a restart: unlaunched workers are finished (their pieces restart);
         an unfinished lead run is run again. Fleet workers keep running and are watched again,
         so their team tokens keep working; every finished attempt's token is revoked."""
         self._retry_stopping()
@@ -331,7 +331,9 @@ class TeamRunner:
         for job in self.store.open_team():
             for attempt in self.store.live_attempts(job["id"]):
                 launched = attempt["container"] and attempt["endpoint"] and attempt["conversation"]
-                if launched and attempt["runtime"] != "opencode":
+                if launched and (attempt["runtime"] != "opencode" or
+                                 (self.e.opencode_runtime is not None and
+                                  not self.e.opencode_runtime.interrupted_by_restart(attempt))):
                     continue
                 if attempt["runtime"] == "opencode" and attempt["status"] in {"FINISHED", "ERROR"}:
                     continue  # a settled turn still needs its normal role handler; settling revoked its token

@@ -1,6 +1,6 @@
 """Say what Vapula's store knows about each running fleet-direct container.
 
-deploy.sh defers a Vapula restart while any fleet-direct-* container runs.
+deploy.sh can restart Vapula with a recorded, reattachable OpenCode turn.
 Vapula reaps only containers its store recorded and finished (Docker is
 shared), so a container started before names were recorded, or by a
 Vapula that crashed before recording it, blocks restarts forever. This
@@ -9,7 +9,8 @@ can be removed by hand instead of waited on. It never stops anything.
 
 Usage on devhost: PYTHONPATH=~/agent-fleet/controller python3 -m vapula.direct_containers NAME...
 Prints one "NAME<TAB>STATE" line per name, STATE being:
-  live        an unfinished attempt owns it: a real direct task, wait for it
+  reattachable  an unfinished OpenCode turn has durable session and turn IDs
+  live        an unfinished attempt owns it but cannot yet be reattached
   finished    its attempt is over: the running Vapula reaps it within a minute
   unrecorded  the store never named it: not reaped; remove it by hand if no
               Vapula thread or debugging session still needs it
@@ -35,11 +36,21 @@ def classify(names: list[str], db: Path) -> dict[str, str]:
     if not db.exists():
         return {name: "unrecorded" for name in names}
     with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
-        rows = conn.execute("SELECT container, finished_at FROM attempts WHERE container != ''").fetchall()
-    live = {container for container, finished in rows if finished is None}
-    recorded = {container for container, _ in rows}
-    return {name: "live" if name in live else "finished" if name in recorded else "unrecorded"
-            for name in names}
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(attempts)")}
+        durable = {"runtime", "endpoint", "key", "conversation", "opencode_user_id"} <= columns
+        fields = ("container, finished_at, runtime, endpoint, key, conversation, opencode_user_id"
+                  if durable else "container, finished_at")
+        rows = conn.execute(f"SELECT {fields} FROM attempts WHERE container != ''").fetchall()
+    states = {}
+    for row in rows:
+        name, finished = row[:2]
+        if finished is not None:
+            states[name] = "finished"
+        elif durable and row[2] == "opencode" and all(row[3:]):
+            states[name] = "reattachable"
+        else:
+            states[name] = "live"
+    return {name: states.get(name, "unrecorded") for name in names}
 
 
 def main(argv: list[str]) -> int:

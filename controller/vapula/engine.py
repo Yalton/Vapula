@@ -672,7 +672,7 @@ class Engine:
             return
         self._launch_failures.pop(thread["id"], None)
         for message in pending:
-            self.store.mark_delivered(message["id"], attempt_id)
+            self.store.mark_delivered(message["id"], attempt_id, via="prompt")
         if not use_opencode:
             self.record_worker(attempt_id, worker)
         if quota_source is not None:
@@ -957,6 +957,12 @@ class Engine:
 
     def _resume_starting(self, thread, attempt):
         if attempt and attempt["runtime"] == "opencode":
+            if (attempt["container"] and attempt["endpoint"] and attempt["conversation"]
+                    and self.opencode_runtime is not None):
+                # recover() attached the observer before touching state. The
+                # prompt may already have been accepted when the old process died.
+                self.store.set_state(thread["id"], "running")
+                return
             if attempt["container"]:
                 self._stop_attempt(attempt)
             self.store.update_attempt(attempt["id"], status=self._restart_status(attempt), finished_at=now())
@@ -1855,6 +1861,9 @@ class Engine:
     def recover(self):
         """Resume every unfinished thread after a restart; never drop a candidate."""
         with self.lock:
+            if self.opencode_runtime is not None:
+                for attempt in self.store.unfinished_opencode_attempts():
+                    self.opencode_runtime.recover_attempt(attempt)
             for thread in self.store.open_direct():
                 if thread["state"] == "starting":
                     self._resume_starting(thread, self.store.current_attempt(thread["id"]))

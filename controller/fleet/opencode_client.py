@@ -74,6 +74,18 @@ class OpenCodeClient:
             raise RuntimeError("OpenCode returned invalid messages")
         return result
 
+    async def session_status(self, session_id: str) -> dict[str, Any] | None:
+        """OpenCode lists a session only while it is busy or retrying."""
+        response = await self.http.get(f"{self.base_url}/session/status")
+        response.raise_for_status()
+        statuses = response.json()
+        if not isinstance(statuses, dict):
+            raise RuntimeError("OpenCode returned invalid session statuses")
+        status = statuses.get(session_id)
+        if status is not None and not isinstance(status, dict):
+            raise RuntimeError("OpenCode returned invalid session status")
+        return status
+
     async def events(self, *, inactivity_timeout: float = 60) -> AsyncIterator[dict[str, Any]]:
         """Yield decoded LF-framed SSE data; silence has a bounded timeout."""
         if inactivity_timeout <= 0:

@@ -875,6 +875,34 @@ class DeployTests(unittest.TestCase):
         self.assertFalse([line for line in log if "restart vapula.service" in line])
         self.assertIn("vapula restart pending", result.stderr)
 
+    def test_vapula_restarts_with_a_reattachable_opencode_direct_worker(self):
+        from vapula.store import Store
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "vapula.db"
+            store = Store(db)
+            thread = store.create_direct("local", "lab/repo", "task")
+            attempt = store.new_attempt(thread, "main", "/w", "local", runtime="opencode")
+            store.update_attempt(attempt, container="fleet-direct-live", endpoint="http://host:4096",
+                                 key="secret", conversation="ses-test", opencode_user_id="msg-test")
+            with unittest.mock.patch.dict(os.environ, {"VAPULA_DB": str(db)}):
+                result, log = self.deploy(direct="fleet-direct-live")
+        self.assertIn("vapula restarted", result.stdout)
+        self.assertTrue(any("restart vapula.service" in line for line in log))
+
+    def test_vapula_defers_when_one_direct_worker_is_not_reattachable(self):
+        from vapula.store import Store
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "vapula.db"
+            store = Store(db)
+            thread = store.create_direct("local", "lab/repo", "task")
+            attempt = store.new_attempt(thread, "main", "/w", "local", runtime="opencode")
+            store.update_attempt(attempt, container="fleet-direct-live", endpoint="http://host:4096",
+                                 key="secret", conversation="ses-test", opencode_user_id="msg-test")
+            with unittest.mock.patch.dict(os.environ, {"VAPULA_DB": str(db)}):
+                result, log = self.deploy(direct="fleet-direct-live\nfleet-direct-unknown")
+        self.assertIn("vapula restart pending", result.stderr)
+        self.assertFalse(any("restart vapula.service" in line for line in log))
+
     def test_pending_messenger_restart_names_blockers_and_unrecorded_ones(self):
         from vapula.store import Store
         with tempfile.TemporaryDirectory() as tmp:

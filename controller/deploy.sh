@@ -412,8 +412,8 @@ ssh "$HOST" "mkdir -p \$HOME/.local/state/agent-fleet \
 # Vapula. The UI is built here, never on the host, and only dist/ is
 # shipped. The unit starts only once ~/.config/vapula/config.json
 # exists: contacts and password hashes are the owner's to create. Unfinished
-# OpenCode turns cannot resume after a Vapula restart, so the restart waits
-# while any direct worker runs, and also when that cannot be checked.
+# Recorded OpenCode turns with durable session IDs can be reattached after a
+# restart. Other direct workers still defer it, as does an uncertain listing.
 # Agent pictures live in ~/agent-fleet/avatars, outside the UI directory that
 # each deploy replaces. On first start Vapula writes
 # ~/.config/agent-fleet/fleet-settings.json from config.json and the
@@ -441,7 +441,23 @@ if [[ "$vapula_state" == *"vapula: enabled"* || "$vapula_state" == *"vapula: mig
   if ! direct_workers="$(ssh "$HOST" "docker ps --format '{{.Names}}' --filter name=^fleet-direct-")"; then
     direct_workers="unknown"
   fi
-  if [ -z "$direct_workers" ]; then
+  report=""
+  names="$(tr -s '[:space:]' ' ' <<<"$direct_workers")"
+  if [ -n "$direct_workers" ] && [ "$direct_workers" != unknown ] \
+      && [[ "$names" =~ ^[A-Za-z0-9_.\ -]+$ ]]; then
+    report="$(ssh "$HOST" "PYTHONPATH=${DEST} python3 -m vapula.direct_containers ${names}")" || report=""
+  fi
+  reattachable=no
+  if [ -n "$report" ] && [[ "$vapula_state" != *"vapula: migrate"* ]]; then
+    expected="$(wc -w <<<"$names")"
+    actual="$(wc -l <<<"$report")"
+    if [ "$actual" -eq "$expected" ] && awk -F '\t' \
+        'NF != 2 || $1 !~ /^[A-Za-z0-9_.-]+$/ || ($2 != "reattachable" && $2 != "finished") { exit 1 }' \
+        <<<"$report"; then
+      reattachable=yes
+    fi
+  fi
+  if [ -z "$direct_workers" ] || [ "$reattachable" = yes ]; then
     if [[ "$vapula_state" == *"vapula: migrate"* ]]; then
       # Each move happens once: a target that exists is never overwritten,
       # so a re-run after a partial move picks up where it stopped.
@@ -474,16 +490,11 @@ if [[ "$vapula_state" == *"vapula: enabled"* || "$vapula_state" == *"vapula: mig
     # still imports from it lazily.
     ssh "$HOST" "sudo rm -rf ${DEST}/messenger ${DEST}/fleet/messenger_client.py"
   else
-    echo "vapula restart pending: direct workers are running and would be interrupted." >&2
+    echo "vapula restart pending: direct workers cannot all be reattached." >&2
     # Name each blocker and say whether Vapula's store knows it. Vapula
     # reaps only containers it recorded (Docker is shared), so an unrecorded
     # one (started before names were recorded, or lost in a crash) would
     # block every restart; it is reported, never removed, here.
-    names="$(tr -s '[:space:]' ' ' <<<"$direct_workers")"
-    report=""
-    if [ "$direct_workers" != unknown ] && [[ "$names" =~ ^[A-Za-z0-9_.\ -]+$ ]]; then
-      report="$(ssh "$HOST" "PYTHONPATH=${DEST} python3 -m vapula.direct_containers ${names}")" || report=""
-    fi
     if [ -n "$report" ]; then
       sed 's/^/  /' <<<"$report" >&2
       if grep -q 'unrecorded$' <<<"$report"; then
