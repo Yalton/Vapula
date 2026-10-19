@@ -24,6 +24,7 @@ PUSH_RETRY_SECONDS = 30  # after a refused or uncertain push, the session starts
 PUSH_DRAIN_SECONDS = PUSH_POST_TIMEOUT + 5  # how long settling waits for in-flight pushes
 PUSH_NOTICE_TOOL = "fleet: urgent message"
 EMPTY_TURN_GRACE_SECONDS = 30
+MISSING_SESSION_GRACE_SECONDS = 30
 
 
 def _why(exc: BaseException) -> str:
@@ -177,7 +178,7 @@ class OpenCodeRuntime:
                 # cancelled) now, so its acceptance is judged against the turn it joined.
                 await self._drain_pushes(session)
                 following = None
-                if not session.delivery_uncertain:
+                if (outcome.success or outcome.cancelled) and not session.delivery_uncertain:
                     try:
                         following = session.messages.get_nowait()
                     except asyncio.QueueEmpty:
@@ -187,6 +188,9 @@ class OpenCodeRuntime:
                     item = following
                     self._event(session, terminal)
                     continue
+                if not outcome.success and not outcome.cancelled:
+                    current = int(message_id.removeprefix("messenger-")) if message_id.startswith("messenger-") else 0
+                    self.store.release_steered_messages(session.attempt_id, from_id=current + 1)
                 session.accepting = False
                 await self._drain_pushes(session)  # one may have started since
                 self._unsteer_unanswered(session)
@@ -234,6 +238,7 @@ class OpenCodeRuntime:
         ambiguous_since: float | None = None
         unanswered_since: float | None = None
         idle_incomplete_since: float | None = None
+        missing_since: float | None = None
         unanswered: list[str] = []
         try:
             while True:
@@ -243,7 +248,14 @@ class OpenCodeRuntime:
                         outcome = TurnOutcome(success=False, error="OpenCode container ended during recovery")
                         break
                     if not await session.harness.resume_session(conversation):
-                        raise RuntimeError("OpenCode session is not yet available")
+                        if missing_since is None:
+                            missing_since = time.monotonic()
+                        elif time.monotonic() - missing_since >= MISSING_SESSION_GRACE_SECONDS:
+                            outcome = TurnOutcome(success=False, error="OpenCode session disappeared during recovery")
+                            break
+                        await asyncio.sleep(2)
+                        continue
+                    missing_since = None
                     messages = await client.messages(conversation)
                     attempt = self.store.attempt(attempt_id)
                     turn_id = attempt["opencode_turn_id"]
@@ -318,7 +330,12 @@ class OpenCodeRuntime:
                             outcome = TurnOutcome(success=False, cancelled=True)
                             break
                         if last and last.get("error"):
-                            outcome = TurnOutcome(success=False, error="OpenCode turn failed")
+                            error = last["error"]
+                            if (queued and isinstance(error, dict)
+                                    and error.get("name") == "MessageAbortedError"):
+                                outcome = TurnOutcome(success=False, cancelled=True)
+                            else:
+                                outcome = TurnOutcome(success=False, error="OpenCode turn failed")
                             break
                         if (last and last.get("finish") == "stop"
                                 and (last.get("time") or {}).get("completed")):
@@ -364,6 +381,7 @@ class OpenCodeRuntime:
                             outcome = TurnOutcome(success=False, error="OpenCode stayed idle without a completed answer")
                             break
                 except Exception as exc:  # noqa: BLE001 - a transient API loss cannot kill the turn
+                    missing_since = None
                     if time.monotonic() - last_warning > 60:
                         print(f"vapula: observing {session.worker.container}: {_why(exc)}", file=sys.stderr)
                         last_warning = time.monotonic()
@@ -376,9 +394,9 @@ class OpenCodeRuntime:
                         self.store.unsteer_agent_message(push["id"], attempt_id)
             terminal = TurnSettlement(turn_id).terminal_event(outcome)
             terminal["timestamp"] = now()
-            if outcome.success or outcome.cancelled or self.store.steered_messages(attempt_id):
-                current = int(turn_id.removeprefix("messenger-")) if turn_id.startswith("messenger-") else 0
-                next_messages = [row for row in self.store.steered_messages(attempt_id) if row["id"] > current]
+            current = int(turn_id.removeprefix("messenger-")) if turn_id.startswith("messenger-") else 0
+            next_messages = [row for row in self.store.steered_messages(attempt_id) if row["id"] > current]
+            if outcome.success or outcome.cancelled:
                 if next_messages:
                     # Steering may have aborted a model before its first streamed
                     # part. A fresh harness cannot remember that in-memory flag.
@@ -390,6 +408,8 @@ class OpenCodeRuntime:
                         session.messages.put_nowait((f"messenger-{row['id']}", row["text"]))
                     await self._work(session, (f"messenger-{next_messages[0]['id']}", next_messages[0]["text"]))
                     return
+            elif next_messages:
+                self.store.release_steered_messages(attempt_id, from_id=current + 1)
             self.store.settle_opencode_attempt(attempt_id, session.thread_id, terminal,
                                                "FINISHED" if outcome.success else "ERROR",
                                                bead_seq=session.bead_seq, series=session.series,

@@ -475,6 +475,8 @@ async def reconcile_transcript(client: OpenCodeClient, session_id: str, prompt_u
     translator = OpenCodeEventTranslator(session_id, prompt_user_id, message_id,
                                          prompt_started_epoch_ms=started_epoch_ms)
     same_turn_users = same_turn_users or set()
+    replay_inputs: set[str] = set()
+    replay_allowed = False
     started = False
     last_assistant: dict[str, Any] | None = None
     children: set[str] = set()
@@ -498,7 +500,15 @@ async def reconcile_transcript(client: OpenCodeClient, session_id: str, prompt_u
             # continuation and compaction request still belong to this one.
             if info.get("id") not in same_turn_users and not any(
                     part.get("type") == "compaction" or part.get("synthetic") is True for part in parts):
-                break
+                copied = [part.get("text") for part in parts if part.get("type") == "text"]
+                if not (replay_allowed and copied and all(text in replay_inputs for text in copied)):
+                    break
+                replay_allowed = False
+        if info.get("role") == "user" and (info.get("id") == prompt_user_id or info.get("id") in same_turn_users):
+            for part in parts:
+                if part.get("type") == "text" and isinstance(part.get("text"), str):
+                    translator.register_input(info["id"], part["text"])
+                    replay_inputs.add(part["text"])
         await feed({"type": "message.updated", "properties": {"sessionID": session_id, "info": info}})
         for part in parts:
             child = task_child_session(part)
@@ -508,8 +518,10 @@ async def reconcile_transcript(client: OpenCodeClient, session_id: str, prompt_u
         if info.get("role") == "assistant":
             if info.get("summary") is True and (info.get("time") or {}).get("completed"):
                 await feed({"type": "session.compacted", "properties": {"sessionID": session_id}})
+                replay_allowed = True
             elif info.get("summary") is not True:
                 last_assistant = info
+                replay_allowed = False
 
     for child in children:
         try:

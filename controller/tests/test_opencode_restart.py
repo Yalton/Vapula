@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from fleet import isolation
 from fleet.opencode_client import OpenCodeClient
@@ -29,6 +29,38 @@ FIXTURES = Path(__file__).parent / "fixtures/opencode"
 
 
 class TranscriptRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_overflow_copied_input_replays_final_answer_and_covers_push(self):
+        base = 1791150957035
+        def user(uid, text, at, *, kind="text"):
+            return {"info": {"id": uid, "role": "user", "time": {"created": at}},
+                    "parts": [{"id": f"part-{uid}", "messageID": uid, "type": kind, "text": text}]}
+        messages = [user("original", "First request", base),
+                    user("urgent", "Urgent copied request", base + 1),
+                    user("compact", "", base + 2, kind="compaction"),
+                    {"info": {"id": "summary", "role": "assistant", "parentID": "compact",
+                              "summary": True, "finish": "stop",
+                              "time": {"created": base + 3, "completed": base + 4}}, "parts": []},
+                    user("replay", "Urgent copied request", base + 5),
+                    {"info": {"id": "final", "role": "assistant", "parentID": "replay",
+                              "finish": "stop", "time": {"created": base + 6, "completed": base + 7}},
+                     "parts": [{"id": "part-final", "messageID": "final", "type": "text", "text": "DONE"}]}]
+        events = []
+        async def emit(event):
+            events.append(event)
+        unanswered = []
+        last = await reconcile_transcript(MagicMock(), "ses-test", "original", "initial", base - 1,
+                                          messages, emit, same_turn_users={"urgent"}, unanswered=unanswered)
+        self.assertEqual(last["id"], "final")
+        self.assertEqual(unanswered, [])
+        self.assertTrue(any(event.get("content") == "DONE" for event in events))
+        later = user("later", "A different request", base + 8)
+        after = {"info": {"id": "other", "role": "assistant", "parentID": "later",
+                          "finish": "stop", "time": {"created": base + 9, "completed": base + 10}},
+                 "parts": [{"id": "part-other", "messageID": "other", "type": "text", "text": "OTHER"}]}
+        last = await reconcile_transcript(MagicMock(), "ses-test", "original", "initial", base - 1,
+                                          [*messages, later, after], emit, same_turn_users={"urgent"})
+        self.assertEqual(last["id"], "final")
+
     async def test_accepted_urgent_user_and_its_answer_remain_in_same_turn(self):
         original = json.loads((FIXTURES / "streaming/messages.json").read_text())
         user, answer = copy.deepcopy(original)
@@ -94,6 +126,66 @@ class TranscriptRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReattachedRuntimeTests(unittest.TestCase):
+    def test_missing_container_with_queued_steering_settles_without_disposal(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Store(Path(root) / "vapula.db")
+            thread_id = store.create_direct("local", "o/r", "answer")
+            attempt_id = store.new_attempt(thread_id, "direct/test", root, "local", runtime="opencode")
+            message_id = store.add_message(thread_id, "queued steering")
+            store.mark_delivered(message_id, attempt_id, via="steered")
+            store.update_attempt(attempt_id, container="fleet-direct-missing", endpoint="http://127.0.0.1:4096",
+                                 key="secret", conversation="ses-test", opencode_turn_id="initial",
+                                 opencode_user_id="original", opencode_started_ms=1)
+            store.set_state(thread_id, "running")
+            client = MagicMock()
+            client.aclose = AsyncMock()
+            runtime = OpenCodeRuntime(store)
+            try:
+                with patch("fleet.isolation.container_state", return_value=""), \
+                     patch("fleet.opencode_docker.OpenCodeDockerWorker.client", return_value=client):
+                    runtime.recover_attempt(store.attempt(attempt_id))
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and store.attempt(attempt_id)["status"] != "ERROR":
+                        time.sleep(0.05)
+                self.assertEqual(store.attempt(attempt_id)["status"], "ERROR")
+                self.assertEqual([row["id"] for row in store.pending_messages(thread_id)], [message_id])
+                self.assertEqual(sum(row["event"]["type"] == "execution_complete"
+                                     for row in store.events(thread_id)), 1)
+                client.dispose_instance.assert_not_called()
+            finally:
+                runtime.close()
+
+    def test_permanently_missing_session_settles_after_grace(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Store(Path(root) / "vapula.db")
+            thread_id = store.create_direct("local", "o/r", "answer")
+            attempt_id = store.new_attempt(thread_id, "direct/test", root, "local", runtime="opencode")
+            store.update_attempt(attempt_id, container="fleet-direct-missing-session",
+                                 endpoint="http://127.0.0.1:4096", key="secret", conversation="ses-gone",
+                                 opencode_turn_id="initial", opencode_user_id="original", opencode_started_ms=1)
+            store.set_state(thread_id, "running")
+            class Client:
+                async def session_exists(self, _session_id):
+                    return False
+                async def aclose(self):
+                    pass
+            runtime = OpenCodeRuntime(store)
+            try:
+                with patch("fleet.isolation.container_state", return_value="running"), \
+                     patch("fleet.opencode_docker.OpenCodeDockerWorker.client", return_value=Client()), \
+                     patch("vapula.opencode_runtime.MISSING_SESSION_GRACE_SECONDS", 0), \
+                     patch("vapula.opencode_runtime.asyncio.sleep", new=AsyncMock()):
+                    runtime.recover_attempt(store.attempt(attempt_id))
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and store.attempt(attempt_id)["status"] != "ERROR":
+                        time.sleep(0.05)
+                self.assertEqual(store.attempt(attempt_id)["status"], "ERROR")
+                events = [row["event"] for row in store.events(thread_id)]
+                self.assertEqual(sum(event["type"] == "execution_complete" for event in events), 1)
+                self.assertIn("session disappeared", events[-1].get("error", ""))
+            finally:
+                runtime.close()
+
     def test_unposted_steering_returns_current_and_later_messages_for_retry(self):
         with tempfile.TemporaryDirectory() as root:
             store = Store(Path(root) / "vapula.db")
@@ -197,6 +289,63 @@ class ReattachedRuntimeTests(unittest.TestCase):
             self.assertTrue(store.unsteer_agent_message(message_id, attempt_id))
             self.assertEqual(store.attempt_pushes(attempt_id, "turn-1"), [])
 
+    def test_failed_recovered_turn_returns_unanswered_push_to_inbox(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Store(Path(root) / "vapula.db")
+            thread_id = store.create_direct("local", "o/r", "answer")
+            attempt_id = store.new_attempt(thread_id, "direct/test", root, "local",
+                                           runtime="opencode", role="builder", piece_id="p1")
+            messages = json.loads((FIXTURES / "streaming/messages.json").read_text())
+            user, answer = copy.deepcopy(messages)
+            answer["info"]["error"] = {"name": "ProviderError", "message": "failed"}
+            push = copy.deepcopy(user)
+            push["info"]["id"] = "msg_urgent"
+            push["info"]["time"]["created"] += 10
+            push["parts"][0]["id"] = "part_urgent"
+            push["parts"][0]["messageID"] = "msg_urgent"
+            messages = [user, answer, push]
+            turn_id = f"attempt-{attempt_id}-initial"
+            store.update_attempt(attempt_id, container="fleet-direct-test",
+                                 endpoint="http://127.0.0.1:4096", key="secret", conversation="ses-test",
+                                 opencode_turn_id=turn_id, opencode_user_id=user["info"]["id"],
+                                 opencode_started_ms=user["info"]["time"]["created"] - 1)
+            store.set_state(thread_id, "running")
+            steering_id = store.add_message(thread_id, "queued after provider error")
+            store.mark_delivered(steering_id, attempt_id, via="steered")
+            with sqlite3.connect(Path(root) / "vapula.db") as db:
+                push_id = db.execute(
+                    "INSERT INTO agent_messages (thread_id, from_role, from_piece, from_attempt,"
+                    " to_role, to_piece, text, urgent, created_at) VALUES (?, 'owner', '', 0,"
+                    " 'builder', 'p1', 'urgent', 1, 'now')", (thread_id,)).lastrowid
+            self.assertTrue(store.reserve_agent_push(push_id, attempt_id, "msg_urgent", turn_id))
+            self.assertTrue(store.finish_agent_push(push_id, attempt_id, "msg_urgent", accepted=True))
+
+            class Client:
+                async def session_exists(self, _session_id):
+                    return True
+                async def messages(self, _session_id):
+                    return messages
+                async def session_status(self, _session_id):
+                    return {"type": "idle"}
+                async def aclose(self):
+                    pass
+
+            runtime = OpenCodeRuntime(store)
+            try:
+                with patch("fleet.isolation.container_state", return_value="running"), \
+                     patch("fleet.opencode_docker.OpenCodeDockerWorker.client", return_value=Client()):
+                    runtime.recover_attempt(store.attempt(attempt_id))
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and store.attempt(attempt_id)["status"] != "ERROR":
+                        time.sleep(0.05)
+                self.assertEqual(store.attempt(attempt_id)["status"], "ERROR")
+                self.assertEqual([row["id"] for row in store.pending_messages(thread_id)], [steering_id])
+                with sqlite3.connect(Path(root) / "vapula.db") as db:
+                    row = db.execute("SELECT delivered_attempt FROM agent_messages WHERE id = ?", (push_id,)).fetchone()
+                self.assertIsNone(row[0])
+            finally:
+                runtime.close()
+
     def test_acknowledged_steering_is_submitted_once_after_restart(self):
         with tempfile.TemporaryDirectory() as root:
             store = Store(Path(root) / "vapula.db")
@@ -249,6 +398,111 @@ class ReattachedRuntimeTests(unittest.TestCase):
             finally:
                 runtime.close()
 
+    def test_recovered_early_abort_disposes_then_submits_steering_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Store(Path(root) / "vapula.db")
+            thread_id = store.create_direct("local", "o/r", "answer")
+            attempt_id = store.new_attempt(thread_id, "direct/test", root, "local", runtime="opencode")
+            user = copy.deepcopy(json.loads((FIXTURES / "streaming/messages.json").read_text())[0])
+            store.update_attempt(attempt_id, container="fleet-direct-test",
+                                 endpoint="http://127.0.0.1:4096", key="secret", conversation="ses-test",
+                                 opencode_turn_id=f"attempt-{attempt_id}-initial",
+                                 opencode_user_id=user["info"]["id"],
+                                 opencode_started_ms=user["info"]["time"]["created"] - 1)
+            store.set_state(thread_id, "running")
+            message_id = store.add_message(thread_id, "steer after abort")
+            store.mark_delivered(message_id, attempt_id, via="steered")
+
+            class Client:
+                disposes = 0
+                async def session_exists(self, _session_id):
+                    return True
+                async def messages(self, _session_id):
+                    return [user]
+                async def session_status(self, _session_id):
+                    return {"type": "idle"}
+                async def dispose_instance(self):
+                    self.disposes += 1
+                async def aclose(self):
+                    pass
+
+            client = Client()
+            prompts = []
+            async def run_prompt(_harness, prompt, _emit, **_kwargs):
+                prompts.append(prompt.text)
+                return TurnOutcome(success=True)
+            runtime = OpenCodeRuntime(store)
+            try:
+                with patch("fleet.isolation.container_state", return_value="running"), \
+                     patch("fleet.opencode_docker.OpenCodeDockerWorker.client", return_value=client), \
+                     patch("fleet.opencode_harness.OpenCodeHarness.run_prompt", run_prompt):
+                    runtime.recover_attempt(store.attempt(attempt_id))
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and store.attempt(attempt_id)["status"] != "FINISHED":
+                        time.sleep(0.05)
+                self.assertEqual(store.attempt(attempt_id)["status"], "FINISHED")
+                self.assertEqual(client.disposes, 1)
+                self.assertEqual(prompts, ["steer after abort"])
+                self.assertEqual(sum(row["event"]["type"] == "execution_complete"
+                                     for row in store.events(thread_id)), 2)
+            finally:
+                runtime.close()
+
+    def test_recovered_message_aborted_error_resumes_queued_steering(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Store(Path(root) / "vapula.db")
+            thread_id = store.create_direct("local", "o/r", "answer")
+            attempt_id = store.new_attempt(thread_id, "direct/test", root, "local", runtime="opencode")
+            user = copy.deepcopy(json.loads((FIXTURES / "streaming/messages.json").read_text())[0])
+            answer = {"info": {"id": "aborted", "role": "assistant", "parentID": user["info"]["id"],
+                               "error": {"name": "MessageAbortedError", "message": "aborted"},
+                               "time": {"created": user["info"]["time"]["created"] + 1,
+                                        "completed": user["info"]["time"]["created"] + 2}}, "parts": []}
+            store.update_attempt(attempt_id, container="fleet-direct-test", endpoint="http://127.0.0.1:4096",
+                                 key="secret", conversation="ses-test",
+                                 opencode_turn_id=f"attempt-{attempt_id}-initial",
+                                 opencode_user_id=user["info"]["id"],
+                                 opencode_started_ms=user["info"]["time"]["created"] - 1)
+            store.set_state(thread_id, "running")
+            message_id = store.add_message(thread_id, "steer after abort error")
+            store.mark_delivered(message_id, attempt_id, via="steered")
+
+            class Client:
+                def __init__(self):
+                    self.disposes = 0
+                async def session_exists(self, _session_id):
+                    return True
+                async def messages(self, _session_id):
+                    return [user, answer]
+                async def session_status(self, _session_id):
+                    return {"type": "idle"}
+                async def dispose_instance(self):
+                    self.disposes += 1
+                async def aclose(self):
+                    pass
+
+            client = Client()
+            prompts = []
+            async def run_prompt(_harness, prompt, _emit, **_kwargs):
+                prompts.append(prompt.text)
+                return TurnOutcome(success=True)
+            runtime = OpenCodeRuntime(store)
+            try:
+                with patch("fleet.isolation.container_state", return_value="running"), \
+                     patch("fleet.opencode_docker.OpenCodeDockerWorker.client", return_value=client), \
+                     patch("fleet.opencode_harness.OpenCodeHarness.run_prompt", run_prompt):
+                    runtime.recover_attempt(store.attempt(attempt_id))
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and store.attempt(attempt_id)["status"] != "FINISHED":
+                        time.sleep(0.05)
+                self.assertEqual(store.attempt(attempt_id)["status"], "FINISHED")
+                self.assertEqual(store.attempt(attempt_id)["container"], "fleet-direct-test")
+                self.assertEqual(store.attempt(attempt_id)["conversation"], "ses-test")
+                self.assertEqual(client.disposes, 1)
+                self.assertEqual(prompts, ["steer after abort error"])
+            finally:
+                runtime.close()
+
     def test_existing_busy_turn_settles_once_without_a_new_prompt(self):
         with tempfile.TemporaryDirectory() as root:
             store = Store(Path(root) / "vapula.db")
@@ -266,8 +520,12 @@ class ReattachedRuntimeTests(unittest.TestCase):
             class Client:
                 idle = False
                 posts = 0
+                lookups = 0
 
                 async def session_exists(self, _session_id):
+                    self.lookups += 1
+                    if self.lookups == 1:
+                        raise ConnectionError("transient API outage")
                     return True
 
                 async def messages(self, _session_id):
@@ -297,6 +555,7 @@ class ReattachedRuntimeTests(unittest.TestCase):
                         time.sleep(0.05)
                 self.assertEqual(store.attempt(attempt_id)["status"], "FINISHED")
                 self.assertEqual(client.posts, 0)
+                self.assertGreaterEqual(client.lookups, 2)
                 events = [row["event"] for row in store.events(thread_id)]
                 self.assertEqual(sum(event["type"] == "execution_complete" for event in events), 1)
                 self.assertTrue(any(event["type"] == "token" for event in events))
@@ -331,7 +590,7 @@ class RealWorkerRestartTests(unittest.TestCase):
             model = os.environ.get("FLEET_TEST_OLLAMA_MODEL", "ornith-1.5-q4")
             name = "fleet-direct-restarttest"
             runtime = OpenCodeRuntime(store, model=model, base_url=os.environ["FLEET_TEST_OLLAMA_URL"],
-                                      image=os.environ["FLEET_TEST_OPENCODE_IMAGE"])
+                                      image=os.environ["FLEET_TEST_OPENCODE_IMAGE"], network="bridge")
             restarted = None
             worker = None
             try:
@@ -363,7 +622,7 @@ class RealWorkerRestartTests(unittest.TestCase):
                 runtime = None
                 self.assertEqual(isolation.container_state(name), "running")
                 restarted = OpenCodeRuntime(store, model=model, base_url=os.environ["FLEET_TEST_OLLAMA_URL"],
-                                            image=os.environ["FLEET_TEST_OPENCODE_IMAGE"])
+                                            image=os.environ["FLEET_TEST_OPENCODE_IMAGE"], network="bridge")
                 controller = engine.Engine(store, cfg, MagicMock(), MagicMock(), workspace_root=Path(root),
                                            token="test-token", opencode_runtime=restarted)
                 controller.recover()
