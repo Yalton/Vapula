@@ -335,6 +335,67 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("also update the README", start.call_args.args[1])
         self.assertEqual(self.store.pending_messages(tid), [])
 
+    def _unpublished(self, tid, name, status="FINISHED"):
+        workspace = Path(self.dir.name) / name
+        workspace.mkdir()
+        attempt = self.store.new_attempt(tid, f"direct/{tid}", str(workspace), "local")
+        self.store.update_attempt(attempt, status=status, starting_sha=f"sha-{name}", finished_at=now())
+        return attempt, workspace
+
+    def relaunch(self, tid, imported):
+        worker = Worker("fleet-direct-0123456789abcdef", "http://e", "k", "conv")
+        with patch("fleet.recovery.prepare", return_value=(Path("/w"), "sha0")) as prep, \
+             patch("fleet.recovery.import_candidate", side_effect=imported) as imp, \
+             patch("fleet.isolation.running_containers", return_value=set()), \
+             patch("fleet.isolation.new_direct_name", return_value=worker.container), \
+             patch("fleet.launch.start", return_value=(worker, "")) as start:
+            self.eng.step(self.store.thread(tid))
+        return prep, imp, start
+
+    def test_an_owner_reply_continues_the_unpublished_work_of_the_stopped_run(self):
+        tid = self.store.create_direct("local", "o/r", "build the milestone")
+        old, workspace = self._unpublished(tid, "old")
+        self.store.set_state(tid, "queued", "new instructions received")
+        self.store.add_message(tid, "the repo is at ssh://g/o/r.git")
+        prep, imp, start = self.relaunch(tid, lambda *a, **k: MagicMock(changed=True))
+        prep.assert_not_called()
+        self.assertEqual(imp.call_args.args[0], str(workspace))
+        self.assertEqual(imp.call_args.kwargs["starting_sha"], "sha-old")
+        attempt = self.store.current_attempt(tid)
+        self.assertNotEqual(attempt["id"], old)
+        self.assertEqual(attempt["starting_sha"], "sha-old")
+        self.assertIn(engine.CARRIED_WORK, start.call_args.args[1])
+        self.assertIn(f"carry-over-{attempt['id']}", [e["event"]["id"] for e in self.store.events(tid)])
+
+    def test_a_carry_over_skips_runs_that_left_no_change(self):
+        tid = self.store.create_direct("local", "o/r", "x")
+        self._unpublished(tid, "worked")
+        self._unpublished(tid, "stopped-early", status="stopped")
+        self.store.set_state(tid, "queued", engine.RETRY_REQUESTED)
+        results = iter([None, MagicMock(changed=True)])
+        prep, imp, _ = self.relaunch(tid, lambda *a, **k: next(results))
+        prep.assert_not_called()
+        self.assertEqual([c.kwargs["starting_sha"] for c in imp.call_args_list], ["sha-stopped-early", "sha-worked"])
+        self.assertEqual(self.store.current_attempt(tid)["starting_sha"], "sha-worked")
+
+    def test_published_or_automatic_relaunches_start_from_a_fresh_clone(self):
+        for case in ("published", "automatic"):
+            with self.subTest(case=case):
+                tid = self.store.create_direct("local", "o/r", "x")
+                old, _ = self._unpublished(tid, f"old-{case}")
+                if case == "published":
+                    self.store.update_attempt(old, commit_sha="abc")
+                    self.store.set_state(tid, "queued", engine.RETRY_REQUESTED)
+                else:
+                    self.store.set_state(tid, "queued", "verification failed")
+                prep, imp, start = self.relaunch(tid, lambda *a, **k: MagicMock(changed=True))
+                prep.assert_called_once()
+                imp.assert_not_called()
+                self.assertNotIn(engine.CARRIED_WORK, start.call_args.args[1])
+                # Free the single worker slot for the next case.
+                self.store.update_attempt(self.store.current_attempt(tid)["id"], finished_at=now())
+                self.store.set_state(tid, "stopped")
+
     def test_a_repository_gone_from_gitea_fails_the_thread(self):
         from vapula.gitea import GiteaError
         tid = self.store.create_direct("local", "o/r", "x")

@@ -26,7 +26,7 @@ from fleet import isolation, launch, project, recovery, usage
 from vapula import naming, plan, tidy, worker_events
 from vapula.config import Contact
 from vapula.gitea import GiteaError
-from vapula.prompts import bead_prompt, direct_prompt, planning_prompt, screenshot_instruction
+from vapula.prompts import CARRIED_WORK, bead_prompt, direct_prompt, planning_prompt, screenshot_instruction
 from vapula import screenshots
 from vapula.store import FINAL, TEAM_FINISHED, now
 
@@ -49,6 +49,8 @@ PR_BODY = ".fleet-pr-body.md"  # pre-upgrade location, inside the checkout
 NAME_ATTEMPTS = 3
 PUSH_REJECTED = ("[rejected]", "non-fast-forward", "fetch first")
 RETRY_REQUESTED = "retry requested"
+# Earlier unpublished attempts an owner-requested relaunch looks through for work to carry over.
+CARRY_LOOKBACK = 3
 # Verifier output meaning the agent's tests were not where the verify command looks.
 NO_TESTS_SIGNS = ("discovered zero tests", "Ran 0 tests", "NO TESTS RAN", "Start directory is not importable")
 # git stderr meaning the remote was unreachable or failing, not that the repository is wrong.
@@ -581,6 +583,9 @@ class Engine:
                             and previous["status"] != "launch-failed" else "")
         bead = self._current_bead(thread)
         agent = thread["contact"]
+        # The owner replied to, or retried, a stopped or stalled thread: continue its unpublished work.
+        owner_relaunch = (quota_source is None and previous is not None
+                          and (thread["reason"] == RETRY_REQUESTED or self.store.pending_messages(thread["id"])))
         if bead is None:
             n = 0
             workdir = self.workspace_root / f"{repo.replace('/', '-')}-{thread['id']}-{thread['followups'] + 1}"
@@ -627,6 +632,7 @@ class Engine:
         name = isolation.new_direct_name()
         # Recorded before Docker can run it: the reaper stops only containers this store knows.
         self.store.update_attempt(attempt_id, container=name)
+        carried = None
         try:
             if quota_source is not None:
                 if not Path(quota_source["workspace"]).is_dir():
@@ -634,6 +640,8 @@ class Engine:
                 recovery.import_candidate(quota_source["workspace"], workdir, clone, branch,
                                           token=self.token, starting_sha=quota_source["starting_sha"])
                 starting_sha = quota_source["starting_sha"]
+            elif carried := (owner_relaunch and self._carry_over(thread, n, workdir, clone, branch)):
+                starting_sha = carried["starting_sha"]
             else:
                 _, starting_sha = recovery.prepare(workdir, clone, branch, token=self.token, source=source)
             self.store.update_attempt(attempt_id, starting_sha=starting_sha)
@@ -655,6 +663,8 @@ class Engine:
                 prompt += ("\n\nThe frontier subscription reached its usage limit. Continue this same task "
                            "from the files already present in this workspace. Check the existing edits and "
                            "finish the unfinished work; do not repeat completed beads.")
+            elif carried:
+                prompt += CARRIED_WORK
             worker = self.spawn(attempt_id, workdir, name, prompt, provider, resolved, settings,
                                 use_opencode=use_opencode, resumable=True)
         except Exception as exc:  # noqa: BLE001 - hand the thread back to the queue
@@ -682,7 +692,39 @@ class Engine:
                                                    "type": "fleet.say",
                                                    "text": f"Frontier usage exhausted; continuing this task on local model {model}."}],
                                   bead_seq=n, series=thread["followups"])
+        elif carried:
+            self.store.add_events(thread["id"], [{"id": f"carry-over-{attempt_id}", "timestamp": now(),
+                                                   "type": "fleet.say",
+                                                   "text": "Continuing from the unpublished work of the "
+                                                           "previous run instead of starting over."}],
+                                  bead_seq=n, series=thread["followups"])
         self.store.set_state(thread["id"], "running")
+
+    def _carry_over(self, thread, n, workdir, clone, branch):
+        """Import the newest unpublished work of this series and bead into *workdir*.
+
+        Returns the attempt it came from, or None when no earlier attempt left
+        changes; *workdir* is then absent, for recovery.prepare to clone afresh.
+        """
+        sources = [a for a in reversed(self.store.attempts(thread["id"]))
+                   if a["series"] == thread["followups"] and a["bead_seq"] == n and not a["role"]
+                   and not a["commit_sha"] and a["starting_sha"]
+                   and a["status"] not in {"launch-failed", "continued"} and Path(a["workspace"]).is_dir()]
+        for source in sources[:CARRY_LOOKBACK]:
+            try:
+                candidate = recovery.import_candidate(source["workspace"], workdir, clone, branch,
+                                                      token=self.token, starting_sha=source["starting_sha"])
+            except Exception as exc:  # noqa: BLE001 - an unimportable leftover is skipped, not fatal
+                if self._network(exc):
+                    raise
+                print(f"vapula: {thread['id']} could not carry over attempt {source['id']}: "
+                      f"{self._clean(exc)}", file=sys.stderr)
+                candidate = None
+            if candidate and candidate.changed:
+                return source
+            if workdir.exists() or workdir.is_symlink():
+                _remove_tree(workdir)
+        return None
 
     def quota_fallback(self, thread, attempt, agent=None):
         """A terminal frontier attempt may continue locally only after an explicit usage-limit error."""

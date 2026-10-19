@@ -26,8 +26,11 @@ NAME_PATTERN = r"fleet-(?:opencode|direct|worker)-[a-zA-Z0-9_-]+"
 # umask 0007, as for Claude Code workers (claude_worker.COMMAND): what the
 # agent and its tools create stays writable by the controller's group, which
 # the checkout is mounted with. Without it a Godot import left 0755 directories
-# owned by UID 10001 that the controller could not remove.
-SERVE_COMMAND = "umask 0007; exec opencode serve --hostname 0.0.0.0 --port 4096"
+# owned by UID 10001 that the controller could not remove. safe.directory
+# accepts the controller-owned checkout: without it git refuses /workspace
+# (dubious ownership), so the agent sees no repository and cannot commit.
+SERVE_COMMAND = ("umask 0007; git config --global --add safe.directory /workspace; "
+                 "exec opencode serve --hostname 0.0.0.0 --port 4096")
 # A timed-out `docker run` may still be committed by the daemon afterwards, so
 # one proof of absence is not enough until this long after the name was noted.
 SETTLE_SECONDS = 600

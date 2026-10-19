@@ -42,6 +42,12 @@ The previous attempt was not published because: {reason}
 Avoid repeating that. Do not leave trailing whitespace or whitespace-only lines in files you write.
 """
 
+CARRIED_WORK = """
+An earlier run of this task stopped before its work was published. Its files are already in this
+workspace as uncommitted changes. Check them with `git status` and `git diff`, keep what is done, and
+finish the remaining work. Do not start over.
+"""
+
 
 def screenshot_instruction(attempt_id):
     """One capture location per execution attempt; planning never receives it."""

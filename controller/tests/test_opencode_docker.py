@@ -235,7 +235,9 @@ class OpenCodeDockerCancellationTests(unittest.IsolatedAsyncioTestCase):
             args = await self._run_args(str(Path(directory) / "absent"))
         self.assertEqual(args[args.index("--entrypoint") + 1], "/bin/sh")
         self.assertEqual(args[-2:], ["-c", SERVE_COMMAND])
-        self.assertTrue(SERVE_COMMAND.startswith("umask 0007; exec opencode serve "))
+        self.assertTrue(SERVE_COMMAND.startswith("umask 0007; "))
+        self.assertIn("git config --global --add safe.directory /workspace; exec opencode serve ",
+                      SERVE_COMMAND)
         self.assertIn("--hostname 0.0.0.0 --port 4096", SERVE_COMMAND)
 
     async def test_missing_skills_checkout_launches_without_the_mount(self):
