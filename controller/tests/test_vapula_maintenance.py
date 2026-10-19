@@ -34,11 +34,19 @@ class GiteaFixture(Client):
         self.fail_pull_once = False
         self.branch_files = {}
         self.root_files = ["go.mod"]
+        self.has_actions = True
+        self.workflow_branches = {"main"}
+        self.uncertain_workflow_branches = set()
+
+    def has_workflows(self, repo, ref, *, assume_on_limit=True):
+        if ref in self.uncertain_workflow_branches:
+            return True if assume_on_limit else None
+        return ref in self.workflow_branches
 
     def request(self, path, method="GET", payload=None):
         if path == "/repos/o/go":
             return {"full_name": "o/go", "default_branch": "main", "empty": False,
-                    "permissions": {"push": self.push}}
+                    "permissions": {"push": self.push}, "has_actions": self.has_actions}
         if path == "/repos/o/go/branches/main":
             return {"protected": self.protected, "commit": {"id": "a" * 40}}
         if path == "/repos/o/go/contents?ref=main":
@@ -175,6 +183,46 @@ class EnrollmentAPITests(unittest.TestCase):
             setattr(self.git, field, True)
         self.assertEqual(self.git.writes, [])
         self.assertEqual(self.call("GET", "/api/maintenance/repos", auth=False)[0], 401)
+
+    def test_enrollment_requires_actions_and_ci_on_either_branch(self):
+        for manifest in ("go.mod", "requirements.txt"):
+            self.git.root_files = [manifest]
+            self.git.has_actions = False
+            status, body = self.call("GET", "/api/maintenance/repos/preview?repo=o%2Fgo")
+            self.assertEqual(status, 400)
+            self.assertIn("Enable Gitea Actions", json.dumps(body))
+            self.assertEqual(self.enroll({})[0], 400)
+            self.git.has_actions = True
+            self.git.workflow_branches.clear()
+            status, body = self.call("GET", "/api/maintenance/repos/preview?repo=o%2Fgo")
+            self.assertEqual(status, 400)
+            self.assertIn("Add a CI workflow", json.dumps(body))
+            self.assertEqual(self.enroll({})[0], 400)
+            self.git.workflow_branches.add("integration")
+            self.assertEqual(self.call("GET", "/api/maintenance/repos/preview?repo=o%2Fgo")[0], 200)
+            self.git.workflow_branches.clear()
+        self.assertEqual(self.git.writes, [])
+        self.git.root_files = ["go.mod"]
+        self.git.workflow_branches.add("integration")
+        self.assertEqual(self.enroll({})[0], 201)
+        self.assertEqual(len(self.git.writes), 1)
+
+    def test_existing_enrollment_can_be_removed_without_ci(self):
+        self.git.files["maintenance"] = {"enabled": True, "ecosystems": ["go"]}
+        self.git.has_actions = False
+        self.git.workflow_branches.clear()
+        self.assertEqual(self.call("DELETE", "/api/maintenance/repos/o/go")[0], 200)
+
+    def test_enrollment_refuses_an_incomplete_workflow_listing(self):
+        self.git.workflow_branches.clear()
+        self.git.uncertain_workflow_branches.add("main")
+        status, body = self.call("GET", "/api/maintenance/repos/preview?repo=o%2Fgo")
+        self.assertEqual(status, 400)
+        self.assertIn("too many subdirectories", json.dumps(body))
+        self.assertEqual(self.enroll({})[0], 400)
+        self.assertEqual(self.git.writes, [])
+        self.git.workflow_branches.add("integration")
+        self.assertEqual(self.call("GET", "/api/maintenance/repos/preview?repo=o%2Fgo")[0], 200)
 
     def test_new_repo_without_fleet_file_gets_a_proposed_config(self):
         self.git.files = None

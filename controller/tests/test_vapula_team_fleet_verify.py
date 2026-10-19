@@ -390,6 +390,23 @@ class GiteaStatusTests(unittest.TestCase):
         with patch.object(self.client, "request", side_effect=replies):
             self.assertFalse(self.client.has_workflows("o/r", "abc"))  # only .yml and .yaml
 
+    def test_workflow_listing_limit_is_unknown_for_enrollment(self):
+        root = [{"type": "dir", "name": str(index),
+                 "path": f".gitea/workflows/{index}"} for index in range(gitea.WORKFLOW_LISTINGS)]
+        with patch.object(self.client, "request", return_value=root):
+            self.assertTrue(self.client.has_workflows("o/r", "main"))
+        with patch.object(self.client, "request", return_value=root):
+            self.assertIsNone(self.client.has_workflows("o/r", "main", assume_on_limit=False))
+        workflow = [{"type": "file", "name": "ci.yml", "path": ".github/workflows/ci.yml"}]
+        def listing(path):
+            if path.endswith("/.gitea/workflows?ref=main"):
+                return root
+            if path.endswith("/.github/workflows?ref=main"):
+                return workflow
+            return []
+        with patch.object(self.client, "request", side_effect=listing):
+            self.assertTrue(self.client.has_workflows("o/r", "main", assume_on_limit=False))
+
     def test_merge_pins_the_head_commit(self):
         with patch.object(self.client, "request") as req:
             self.client.merge("o/r", 3, head="abc")

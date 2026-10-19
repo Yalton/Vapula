@@ -461,11 +461,12 @@ class IntakeTests(unittest.TestCase):
         self.reachability_patch = patch.object(maintenance, "scan_reachability", return_value={})
         self.reachability_patch.start()
         self.addCleanup(self.reachability_patch.stop)
-        # These scans exercise advisories; host end of life and abandonment
-        # have their own tests.
+        # These scans exercise advisories; registry retirement, host end of life
+        # and abandonment have their own tests. Retirement calls the Go proxy.
         producers = patch.object(maintenance_upkeep, "PRODUCERS", [
             producer for producer in maintenance_upkeep.PRODUCERS
-            if producer not in (maintenance_host.host_end_of_support,
+            if producer not in (maintenance_upkeep.registry_retirement,
+                                maintenance_host.host_end_of_support,
                                 maintenance_upkeep.abandoned_dependencies)])
         producers.start()
         self.addCleanup(producers.stop)

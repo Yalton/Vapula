@@ -199,7 +199,7 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
     {adding && <div role="dialog" aria-modal="true" aria-label="Add maintained repository" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
       <form onSubmit={submit} className="w-full max-w-lg rounded-2xl border border-white/10 bg-(--surface-band) p-6 shadow-2xl">
         <div className="flex items-start justify-between"><div><h2 className="text-xl font-semibold text-white">Add maintained repository</h2>
-          <p className="mt-1 text-sm text-slate-400">The fleet starts scanning only after you merge its settings PR.</p></div>
+          <p className="mt-1 text-sm text-slate-400">Requires Gitea Actions and a CI workflow on the default or integration branch. Scanning starts after you merge the settings PR.</p></div>
           <button type="button" onClick={closeAdd} aria-label="Close" className="text-slate-400 hover:text-white"><X size={20} /></button></div>
         <label className="mt-6 block text-sm text-slate-200">Repository
           <input value={name} onChange={(e) => { previewRequest.current++; setName(e.target.value); setPreview(null); setChecking(false); }} placeholder="owner/name" autoFocus
