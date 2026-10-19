@@ -110,6 +110,14 @@ def preview(git, repo, *, excluded_org="fleet"):
         existing = project.maintenance_policy(json.dumps(config))
     except ValueError as exc:
         raise EnrollmentError(str(exc)) from None
+    if existing is None:
+        if info.get("has_actions") is not True:
+            raise EnrollmentError("Enable Gitea Actions for this repository before enrollment.")
+        integration = config.get("integration_branch") or project.DEFAULTS["integration_branch"]
+        branches = (default,) if integration == default else (default, integration)
+        if not any(git.has_workflows(repo, ref) for ref in branches):
+            raise EnrollmentError("Add a CI workflow (.gitea/workflows or .github/workflows) "
+                                  "on the default or integration branch before enrollment.")
     base_sha = ((branch.get("commit") or {}).get("id") or
                 (branch.get("commit") or {}).get("sha") or "")
     if not isinstance(base_sha, str) or len(base_sha) < 40:
