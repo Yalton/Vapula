@@ -14,14 +14,17 @@ from fleet.harness_contract import HarnessPrompt, TurnOutcome, TurnSettlement
 from fleet import settings as fleet_settings
 from fleet.opencode_config import local_model_config
 from fleet.opencode_docker import OpenCodeDockerWorker, start_opencode_worker
-from fleet.opencode_harness import OpenCodeHarness
+from fleet.opencode_harness import OpenCodeHarness, reconcile_transcript
 from fleet.opencode_identifier import OpenCodeIdentifier
+from fleet import isolation
 from vapula.store import now
 
 PUSH_POST_TIMEOUT = 60  # an urgent push's own budget for OpenCode to accept its prompt
 PUSH_RETRY_SECONDS = 30  # after a refused or uncertain push, the session starts none for this long
 PUSH_DRAIN_SECONDS = PUSH_POST_TIMEOUT + 5  # how long settling waits for in-flight pushes
 PUSH_NOTICE_TOOL = "fleet: urgent message"
+EMPTY_TURN_GRACE_SECONDS = 30
+MISSING_SESSION_GRACE_SECONDS = 30
 
 
 def _why(exc: BaseException) -> str:
@@ -58,6 +61,7 @@ class _Session:
     refusal_noted: set[int] = field(default_factory=set)  # message ids with a refusal notice
     task: asyncio.Task | None = None
     accepting: bool = False
+    recovered: bool = False
 
 
 class OpenCodeRuntime:
@@ -155,7 +159,14 @@ class OpenCodeRuntime:
                 async def emit(event):
                     self._event(session, event)
                 try:
-                    outcome = await session.harness.run_prompt(HarnessPrompt(message_id, text), emit)
+                    # A restart must know which accepted OpenCode user and logical
+                    # turn to observe. Commit this before posting the prompt.
+                    user_id = OpenCodeIdentifier.ascending("message")
+                    started_ms = int(time.time() * 1000)
+                    self.store.update_attempt(session.attempt_id, opencode_turn_id=message_id,
+                                              opencode_user_id=user_id, opencode_started_ms=started_ms)
+                    outcome = await session.harness.run_prompt(HarnessPrompt(message_id, text), emit,
+                                                               user_id=user_id, started_epoch_ms=started_ms)
                 except Exception as exc:
                     outcome = TurnOutcome(success=False, error=f"OpenCode turn failed: {str(exc)[:300]}")
                 if session.delivery_uncertain:
@@ -167,7 +178,7 @@ class OpenCodeRuntime:
                 # cancelled) now, so its acceptance is judged against the turn it joined.
                 await self._drain_pushes(session)
                 following = None
-                if outcome.success or outcome.cancelled:
+                if (outcome.success or outcome.cancelled) and not session.delivery_uncertain:
                     try:
                         following = session.messages.get_nowait()
                     except asyncio.QueueEmpty:
@@ -177,6 +188,9 @@ class OpenCodeRuntime:
                     item = following
                     self._event(session, terminal)
                     continue
+                if not outcome.success and not outcome.cancelled:
+                    current = int(message_id.removeprefix("messenger-")) if message_id.startswith("messenger-") else 0
+                    self.store.release_steered_messages(session.attempt_id, from_id=current + 1)
                 session.accepting = False
                 await self._drain_pushes(session)  # one may have started since
                 self._unsteer_unanswered(session)
@@ -193,6 +207,218 @@ class OpenCodeRuntime:
             if self.wake is not None:
                 self.wake.set()
 
+    def recover_attempt(self, attempt) -> None:
+        """Attach an observer to a persisted OpenCode attempt without submitting a prompt."""
+        self._call(self._recover_attempt(attempt), timeout=10)
+
+    async def _recover_attempt(self, attempt) -> None:
+        name = attempt["container"]
+        if name in self._sessions:
+            return
+        worker = OpenCodeDockerWorker(name, attempt["endpoint"], attempt["key"])
+        harness = OpenCodeHarness(worker.client(), provider="fleet",
+                                  model=attempt.get("model") or self.model,
+                                  max_duration_seconds=None)
+        session = _Session(worker, harness, attempt["thread_id"], attempt["id"],
+                           attempt["bead_seq"], attempt["series"], attempt["piece_id"], attempt["role"])
+        # Owner messages stay pending for a later turn. An observer never
+        # acknowledges a message it cannot durably submit after a restart.
+        session.accepting = False
+        session.recovered = True
+        self._sessions[name] = session
+        session.task = asyncio.create_task(self._observe(session))
+
+    async def _observe(self, session: _Session) -> None:
+        """Reconcile durable parts until the existing session reaches an idle final answer."""
+        attempt_id = session.attempt_id
+        conversation = self.store.attempt(attempt_id)["conversation"]
+        client = session.harness.client
+        last_warning = 0.0
+        empty_since: float | None = None
+        ambiguous_since: float | None = None
+        unanswered_since: float | None = None
+        idle_incomplete_since: float | None = None
+        missing_since: float | None = None
+        unanswered: list[str] = []
+        try:
+            while True:
+                try:
+                    state = await asyncio.to_thread(isolation.container_state, session.worker.container)
+                    if state != "running":
+                        outcome = TurnOutcome(success=False, error="OpenCode container ended during recovery")
+                        break
+                    if not await session.harness.resume_session(conversation):
+                        if missing_since is None:
+                            missing_since = time.monotonic()
+                        elif time.monotonic() - missing_since >= MISSING_SESSION_GRACE_SECONDS:
+                            outcome = TurnOutcome(success=False, error="OpenCode session disappeared during recovery")
+                            break
+                        await asyncio.sleep(2)
+                        continue
+                    missing_since = None
+                    messages = await client.messages(conversation)
+                    attempt = self.store.attempt(attempt_id)
+                    turn_id = attempt["opencode_turn_id"]
+                    user_id = attempt["opencode_user_id"]
+                    started_ms = attempt["opencode_started_ms"]
+                    if not user_id:
+                        # Legacy attempts predate the durable turn fields. Infer
+                        # only an unambiguous initial prompt; never guess a
+                        # steered turn's identity or resend it.
+                        users = [entry["info"] for entry in messages if isinstance(entry, dict)
+                                 and isinstance(entry.get("info"), dict)
+                                 and entry["info"].get("role") == "user"
+                                 and not any(part.get("type") == "compaction" or part.get("synthetic") is True
+                                             for part in entry.get("parts") or [] if isinstance(part, dict))]
+                        if len(users) == 1:
+                            user_id = users[0]["id"]
+                            started_ms = int((users[0].get("time") or {}).get("created") or 0) - 1
+                            turn_id = f"attempt-{attempt_id}-initial"
+                            self.store.update_attempt(attempt_id, opencode_turn_id=turn_id,
+                                                      opencode_user_id=user_id,
+                                                      opencode_started_ms=started_ms)
+                        elif len(users) > 1:
+                            if ambiguous_since is None:
+                                ambiguous_since = time.monotonic()
+                            elif time.monotonic() - ambiguous_since >= EMPTY_TURN_GRACE_SECONDS:
+                                outcome = TurnOutcome(success=False,
+                                                      error="Legacy OpenCode turn cannot be identified after restart")
+                                break
+                            await asyncio.sleep(2)
+                            continue
+                    pushes = self.store.attempt_pushes(attempt_id, turn_id)
+                    known_pushes = {row["push_id"] for row in pushes}
+                    present_users = {entry["info"].get("id") for entry in messages
+                                     if isinstance(entry, dict) and isinstance(entry.get("info"), dict)
+                                     and entry["info"].get("role") == "user"}
+                    for push in pushes:
+                        if push["push_attempt"] == attempt_id and push["push_id"] in present_users:
+                            self.store.finish_agent_push(push["id"], attempt_id, push["push_id"], accepted=True)
+                    recovered_events = []
+                    async def emit(event):
+                        recovered_events.append({**event, "timestamp": now()})
+                    unanswered = []
+                    last = (await reconcile_transcript(client, conversation,
+                                                      user_id, turn_id, started_ms, messages, emit,
+                                                      same_turn_users=known_pushes, unanswered=unanswered)
+                            if user_id else None)
+                    self.store.add_events(session.thread_id, recovered_events,
+                                          bead_seq=session.bead_seq, series=session.series,
+                                          piece_id=session.piece_id, role=session.role)
+                    status = await client.session_status(conversation)
+                    if status and status.get("type") != "idle":
+                        session.harness.last_activity_at = time.monotonic()
+                        unanswered_since = None
+                        idle_incomplete_since = None
+                    if status is None or status.get("type") == "idle":
+                        if not user_id or user_id not in present_users:
+                            if empty_since is None:
+                                empty_since = time.monotonic()
+                            elif time.monotonic() - empty_since >= EMPTY_TURN_GRACE_SECONDS:
+                                current_id = (int(turn_id.removeprefix("messenger-"))
+                                              if turn_id.startswith("messenger-") else 0)
+                                self.store.release_steered_messages(attempt_id, from_id=current_id)
+                                outcome = TurnOutcome(success=False, error="OpenCode prompt was not accepted before restart")
+                                break
+                            await asyncio.sleep(2)
+                            continue
+                        empty_since = None
+                        current_message = int(turn_id.removeprefix("messenger-")) if turn_id.startswith("messenger-") else 0
+                        queued = any(row["id"] > current_message
+                                     for row in self.store.steered_messages(attempt_id))
+                        if last is None and queued:
+                            outcome = TurnOutcome(success=False, cancelled=True)
+                            break
+                        if last and last.get("error"):
+                            error = last["error"]
+                            if (queued and isinstance(error, dict)
+                                    and error.get("name") == "MessageAbortedError"):
+                                outcome = TurnOutcome(success=False, cancelled=True)
+                            else:
+                                outcome = TurnOutcome(success=False, error="OpenCode turn failed")
+                            break
+                        if (last and last.get("finish") == "stop"
+                                and (last.get("time") or {}).get("completed")):
+                            if unanswered:
+                                if unanswered_since is None:
+                                    unanswered_since = time.monotonic()
+                                if time.monotonic() - unanswered_since < session.harness.push_grace_seconds:
+                                    await asyncio.sleep(2)
+                                    continue
+                            # A second read closes the race between the last
+                            # transcript snapshot and the busy->idle transition.
+                            latest = await client.messages(conversation)
+                            recovered_events.clear()
+                            unanswered.clear()
+                            last = await reconcile_transcript(client, conversation,
+                                                              user_id, turn_id, started_ms, latest, emit,
+                                                              same_turn_users=known_pushes, unanswered=unanswered)
+                            self.store.add_events(session.thread_id, recovered_events,
+                                                  bead_seq=session.bead_seq, series=session.series,
+                                                  piece_id=session.piece_id, role=session.role)
+                            latest_users = {entry["info"].get("id") for entry in latest
+                                            if isinstance(entry, dict) and isinstance(entry.get("info"), dict)
+                                            and entry["info"].get("role") == "user"}
+                            if any(push_id in latest_users for push_id in unanswered):
+                                # The accepted push was unanswered. Restore its inbox state;
+                                # the answer to an earlier user is still a successful turn.
+                                for push in pushes:
+                                    if push["push_id"] in unanswered:
+                                        self.store.unsteer_agent_message(push["id"], attempt_id)
+                            for push in pushes:
+                                if push["push_attempt"] == attempt_id and push["push_id"] not in latest_users:
+                                    self.store.release_agent_push(push["id"], attempt_id, push["push_id"])
+                            outcome = TurnOutcome(success=bool(last and last.get("finish") == "stop"))
+                            break
+                        if idle_incomplete_since is None:
+                            idle_incomplete_since = time.monotonic()
+                        elif time.monotonic() - idle_incomplete_since >= EMPTY_TURN_GRACE_SECONDS:
+                            for push in pushes:
+                                if push["delivered_attempt"] == attempt_id:
+                                    self.store.unsteer_agent_message(push["id"], attempt_id)
+                                elif push["push_attempt"] == attempt_id:
+                                    self.store.release_agent_push(push["id"], attempt_id, push["push_id"])
+                            outcome = TurnOutcome(success=False, error="OpenCode stayed idle without a completed answer")
+                            break
+                except Exception as exc:  # noqa: BLE001 - a transient API loss cannot kill the turn
+                    missing_since = None
+                    if time.monotonic() - last_warning > 60:
+                        print(f"vapula: observing {session.worker.container}: {_why(exc)}", file=sys.stderr)
+                        last_warning = time.monotonic()
+                await asyncio.sleep(2)
+            attempt = self.store.attempt(attempt_id)
+            turn_id = attempt["opencode_turn_id"] or f"attempt-{attempt_id}-initial"
+            if not outcome.success:
+                for push in self.store.attempt_pushes(attempt_id, turn_id):
+                    if push["push_id"] in unanswered and push["delivered_attempt"] == attempt_id:
+                        self.store.unsteer_agent_message(push["id"], attempt_id)
+            terminal = TurnSettlement(turn_id).terminal_event(outcome)
+            terminal["timestamp"] = now()
+            current = int(turn_id.removeprefix("messenger-")) if turn_id.startswith("messenger-") else 0
+            next_messages = [row for row in self.store.steered_messages(attempt_id) if row["id"] > current]
+            if outcome.success or outcome.cancelled:
+                if next_messages:
+                    # Steering may have aborted a model before its first streamed
+                    # part. A fresh harness cannot remember that in-memory flag.
+                    await client.dispose_instance()
+                    self._event(session, terminal)
+                    session.recovered = False
+                    session.accepting = True
+                    for row in next_messages[1:]:
+                        session.messages.put_nowait((f"messenger-{row['id']}", row["text"]))
+                    await self._work(session, (f"messenger-{next_messages[0]['id']}", next_messages[0]["text"]))
+                    return
+            elif next_messages:
+                self.store.release_steered_messages(attempt_id, from_id=current + 1)
+            self.store.settle_opencode_attempt(attempt_id, session.thread_id, terminal,
+                                               "FINISHED" if outcome.success else "ERROR",
+                                               bead_seq=session.bead_seq, series=session.series,
+                                               piece_id=session.piece_id, role=session.role)
+        finally:
+            await client.aclose()
+            if self.wake is not None:
+                self.wake.set()
+
     def status(self, attempt) -> str | None:
         row = self.store.attempt(attempt["id"])
         if row["status"] in {"FINISHED", "ERROR"}:
@@ -201,6 +427,12 @@ class OpenCodeRuntime:
         if session is None:
             return "ERROR"  # Unsettled attempt after service restart.
         if session.task and session.task.done():
+            if session.recovered:
+                # A failed read or store write must not turn a still-running
+                # container into a failed attempt. Rebuild its observer.
+                self._sessions.pop(attempt["container"], None)
+                self.recover_attempt(attempt)
+                return None
             return "ERROR"  # Crash before durable settlement.
         return None
 
@@ -245,7 +477,8 @@ class OpenCodeRuntime:
             if not session.accepting or asyncio.get_running_loop().time() < session.push_retry_at:
                 return False
             push_id = OpenCodeIdentifier.ascending("message")
-            if not self.store.reserve_agent_push(message_id, attempt_id, push_id):
+            if not self.store.reserve_agent_push(message_id, attempt_id, push_id,
+                                                 self.store.attempt(attempt_id)["opencode_turn_id"]):
                 return False
             session.push_messages[push_id] = message_id
             task = asyncio.create_task(self._deliver_push(session, message_id, push_id, text))
@@ -369,12 +602,12 @@ class OpenCodeRuntime:
         if message_id in session.accepted_message_ids:
             # Reconcile an interrupted or failed delivery write, even after
             # the accepted turn has finished. Never submit the prompt twice.
-            self.store.mark_delivered(message_id, session.attempt_id)
+            self.store.mark_delivered(message_id, session.attempt_id, via="steered")
             return True
         if not session.accepting:
             return False
         try:
-            self.store.mark_delivered(message_id, session.attempt_id)
+            self.store.mark_delivered(message_id, session.attempt_id, via="steered")
         except Exception:
             # The database commit may have happened despite its failed reply.
             # Never submit an unconfirmed instruction or publish this attempt.

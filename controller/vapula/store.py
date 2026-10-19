@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS attempts (
   runtime TEXT NOT NULL DEFAULT 'openhands', model TEXT NOT NULL DEFAULT '',
   agent TEXT NOT NULL DEFAULT '',
   endpoint TEXT NOT NULL DEFAULT '', key TEXT NOT NULL DEFAULT '', conversation TEXT NOT NULL DEFAULT '',
+  opencode_turn_id TEXT NOT NULL DEFAULT '', opencode_user_id TEXT NOT NULL DEFAULT '',
+  opencode_started_ms INTEGER NOT NULL DEFAULT 0,
   starting_sha TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT '', commit_sha TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
   finished_at TEXT, bead_seq INTEGER NOT NULL DEFAULT 0,
@@ -77,7 +79,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   team_token_hash TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, text TEXT NOT NULL,
-  created_at TEXT NOT NULL, attempt_id INTEGER);
+  created_at TEXT NOT NULL, attempt_id INTEGER, delivery_kind TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS events (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, event_id TEXT NOT NULL,
   timestamp TEXT, body TEXT NOT NULL, bead_seq INTEGER NOT NULL DEFAULT 0,
@@ -141,7 +143,7 @@ CREATE TABLE IF NOT EXISTS agent_messages (
   to_role TEXT NOT NULL, to_piece TEXT NOT NULL DEFAULT '',
   text TEXT NOT NULL, urgent INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL, delivered_attempt INTEGER, delivered_at TEXT, delivered_by TEXT,
-  push_attempt INTEGER, push_id TEXT);
+  push_attempt INTEGER, push_id TEXT, push_turn_id TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS agent_messages_to ON agent_messages (thread_id, to_role, to_piece, id);
 CREATE INDEX IF NOT EXISTS agent_messages_from ON agent_messages (from_attempt);
 -- Team MCP tool calls of team attempts, one row per call ID, written by add_events as the
@@ -156,7 +158,8 @@ CREATE TABLE IF NOT EXISTS deleted_tickets (
   thread_id TEXT NOT NULL, started_at TEXT NOT NULL, deleted_at TEXT NOT NULL,
   PRIMARY KEY (thread_id, started_at));
 """
-ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation", "starting_sha", "stage",
+ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation",
+                  "opencode_turn_id", "opencode_user_id", "opencode_started_ms", "starting_sha", "stage",
                   "commit_sha", "status", "detail", "finished_at", "runtime", "model", "agent", "repo_shas_json"}
 THREAD_FIELDS = {"retries_used", "pr_number", "pr_url", "followups", "planner", "bead_seq",
                  "lead_runs", "invalid_batches", "final_rounds", "readable_repos_json", "bases_json", "bd_parent", "bd_closed",
@@ -193,6 +196,11 @@ MIGRATIONS = {
                 "reviewed_shas_json": "TEXT NOT NULL DEFAULT '{}'", "merged_at": "TEXT NOT NULL DEFAULT ''"},
     "attempts": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                  "runtime": "TEXT NOT NULL DEFAULT 'openhands'",
+                 # Written before each OpenCode prompt submission so a new process can observe,
+                 # without resending, the same logical turn and deduplicate its activity.
+                 "opencode_turn_id": "TEXT NOT NULL DEFAULT ''",
+                 "opencode_user_id": "TEXT NOT NULL DEFAULT ''",
+                 "opencode_started_ms": "INTEGER NOT NULL DEFAULT 0",
                  # The model the attempt launched with; steering and resumes keep it.
                  "model": "TEXT NOT NULL DEFAULT ''",
                  # Actual team worker contact, including a substitute reviewer.
@@ -209,6 +217,7 @@ MIGRATIONS = {
                  "team_token_hash": "TEXT NOT NULL DEFAULT ''"},
     "events": {"bead_seq": "INTEGER NOT NULL DEFAULT 0", "series": "INTEGER NOT NULL DEFAULT 0",
                "piece_id": "TEXT NOT NULL DEFAULT ''", "role": "TEXT NOT NULL DEFAULT ''"},
+    "messages": {"delivery_kind": "TEXT NOT NULL DEFAULT ''"},
     # The planner's tier for the bead. Unused since the local-small tier was retired: older
     # rows may say 'local-small', and every bead runs on the thread's own agent.
     "beads": {"tier": "TEXT NOT NULL DEFAULT ''"},
@@ -224,7 +233,8 @@ MIGRATIONS = {
     # A push owns an unread message until OpenCode definitely accepts or refuses it.
     # Keep an ambiguous submission reserved across process restarts rather than
     # exposing the same instruction to read_inbox or another worker attempt.
-    "agent_messages": {"tool_send": "INTEGER", "push_attempt": "INTEGER", "push_id": "TEXT"},
+    "agent_messages": {"tool_send": "INTEGER", "push_attempt": "INTEGER", "push_id": "TEXT",
+                       "push_turn_id": "TEXT NOT NULL DEFAULT ''"},
 }
 # After MIGRATIONS: an upgraded database has no api_client column until then.
 INDEXES = """
@@ -845,6 +855,11 @@ class Store:
         return self._rows("SELECT * FROM attempts WHERE thread_id = ? AND finished_at IS NULL ORDER BY id",
                           (thread_id,))
 
+    def unfinished_opencode_attempts(self):
+        """Attempts whose already-submitted turns a new controller must observe."""
+        return self._rows("SELECT * FROM attempts WHERE runtime = 'opencode' AND finished_at IS NULL"
+                          " AND container != '' AND endpoint != '' AND conversation != '' ORDER BY id")
+
     def live_team_attempts(self):
         """Unfinished attempts of team jobs: workers that count against the fleet limit."""
         return self._rows("SELECT COUNT(*) AS n FROM attempts JOIN threads ON threads.id = attempts.thread_id"
@@ -1437,16 +1452,29 @@ class Store:
         return self._rows("SELECT * FROM messages WHERE thread_id = ? AND attempt_id IS NULL ORDER BY id",
                           (thread_id,))
 
-    def mark_delivered(self, message_id, attempt_id):
+    def mark_delivered(self, message_id, attempt_id, *, via=""):
         with closing(self._connect()) as db, db:
             row = db.execute("SELECT thread_id FROM messages WHERE id = ?", (message_id,)).fetchone()
-            db.execute("UPDATE messages SET attempt_id = ? WHERE id = ?", (attempt_id, message_id))
+            db.execute("UPDATE messages SET attempt_id = ?, delivery_kind = ? WHERE id = ?",
+                       (attempt_id, via, message_id))
             if row:  # a version bump tells streaming clients the message was delivered
                 v = self._bump(db)
                 db.execute("UPDATE threads SET version = ? WHERE id = ?", (v, row["thread_id"]))
 
     def messages(self, thread_id):
         return self._rows("SELECT * FROM messages WHERE thread_id = ? ORDER BY id", (thread_id,))
+
+    def steered_messages(self, attempt_id):
+        """Owner messages acknowledged for this attempt, including turns still queued in RAM."""
+        return self._rows("SELECT * FROM messages WHERE attempt_id = ? AND delivery_kind = 'steered'"
+                          " ORDER BY id", (attempt_id,))
+
+    def release_steered_messages(self, attempt_id, *, from_id=0):
+        """Return acknowledged turns that OpenCode never accepted to the pending inbox."""
+        with closing(self._connect()) as db, db:
+            return db.execute("UPDATE messages SET attempt_id = NULL, delivery_kind = ''"
+                              " WHERE attempt_id = ? AND delivery_kind = 'steered' AND id >= ?",
+                              (attempt_id, from_id)).rowcount
 
     def latest_message_id(self, thread_id):
         return self._rows("SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE thread_id = ?",
@@ -1802,7 +1830,7 @@ class Store:
                        f" WHERE {where}", (attempt_id, now(), how, *args))
         return marked
 
-    def reserve_agent_push(self, message_id, attempt_id, push_id):
+    def reserve_agent_push(self, message_id, attempt_id, push_id, turn_id=""):
         """Exclusively claim an unread message for one live worker's network submission."""
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -1810,10 +1838,10 @@ class Store:
                                  " AND finished_at IS NULL", (attempt_id,)).fetchone()
             if attempt is None or attempt["status"] in SESSION_ENDED:
                 return False
-            return db.execute("UPDATE agent_messages SET push_attempt = ?, push_id = ? WHERE id = ?"
+            return db.execute("UPDATE agent_messages SET push_attempt = ?, push_id = ?, push_turn_id = ? WHERE id = ?"
                               " AND thread_id = ? AND to_role = ? AND to_piece = ?"
                               " AND delivered_attempt IS NULL AND push_attempt IS NULL",
-                              (attempt_id, push_id, message_id, attempt["thread_id"],
+                              (attempt_id, push_id, turn_id, message_id, attempt["thread_id"],
                                attempt["role"], attempt["piece_id"])).rowcount == 1
 
     def finish_agent_push(self, message_id, attempt_id, push_id, *, accepted):
@@ -1821,8 +1849,8 @@ class Store:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             fields = ("delivered_attempt = ?, delivered_at = ?, delivered_by = 'steered', "
-                      "push_attempt = NULL, push_id = NULL" if accepted else
-                      "push_attempt = NULL, push_id = NULL")
+                      "push_attempt = NULL" if accepted else
+                      "push_attempt = NULL, push_id = NULL, push_turn_id = ''")
             values = (attempt_id, now()) if accepted else ()
             return db.execute(f"UPDATE agent_messages SET {fields} WHERE id = ?"
                               " AND push_attempt = ? AND push_id = ? AND delivered_attempt IS NULL",
@@ -1833,8 +1861,23 @@ class Store:
         the message is unread again. Returns whether it was."""
         with closing(self._connect()) as db, db:
             return db.execute("UPDATE agent_messages SET delivered_attempt = NULL, delivered_at = NULL,"
-                              " delivered_by = NULL WHERE id = ? AND delivered_attempt = ?"
+                              " delivered_by = NULL, push_id = NULL, push_turn_id = ''"
+                              " WHERE id = ? AND delivered_attempt = ?"
                               " AND delivered_by = 'steered'", (message_id, attempt_id)).rowcount == 1
+
+    def attempt_pushes(self, attempt_id, turn_id):
+        """Accepted and uncertain urgent pushes; their OpenCode user ID survives acceptance."""
+        return self._rows("SELECT * FROM agent_messages WHERE push_id IS NOT NULL AND push_id != ''"
+                          " AND push_turn_id = ? AND (delivered_attempt = ? OR push_attempt = ?) ORDER BY id",
+                          (turn_id, attempt_id, attempt_id))
+
+    def release_agent_push(self, message_id, attempt_id, push_id):
+        """Return a reserved push that never appeared in OpenCode's completed turn."""
+        with closing(self._connect()) as db, db:
+            return db.execute("UPDATE agent_messages SET push_attempt = NULL, push_id = NULL, push_turn_id = ''"
+                              " WHERE id = ? AND push_attempt = ? AND push_id = ?"
+                              " AND delivered_attempt IS NULL",
+                              (message_id, attempt_id, push_id)).rowcount == 1
 
     def release_agent_messages(self, attempt_id, how):
         """Undo mark_agent_delivered(*how*) for a finished attempt that never had them: its messages

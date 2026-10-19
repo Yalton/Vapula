@@ -13,6 +13,25 @@ from team_fixture import TeamCase, piece
 
 
 class RecoveryTests(TeamCase):
+    def test_attached_opencode_builder_keeps_attempt_and_token(self):
+        self.tick()
+        self.lead_says({"add_pieces": [piece("p1")]})
+        attempt = self.live("builder", "p1")
+        self.store.update_attempt(attempt["id"], runtime="opencode")
+        token = self.store.attempt(attempt["id"])["team_token_hash"]
+        runtime = MagicMock()
+        runtime.interrupted_by_restart.return_value = False
+        self.eng = engine.Engine(self.store, self.cfg, self.git, self.cap, workspace_root=self.root / "ws",
+                                 token="T", opencode_runtime=runtime)
+        with patch.object(engine.Engine, "_stop_attempt") as stop:
+            self.eng.recover()
+        stop.assert_not_called()
+        runtime.recover_attempt.assert_called_once()
+        recovered = self.store.attempt(attempt["id"])
+        self.assertIsNone(recovered["finished_at"])
+        self.assertEqual(recovered["container"], attempt["container"])
+        self.assertEqual(recovered["team_token_hash"], token)
+
     def restart(self):
         self.eng = engine.Engine(self.store, self.cfg, self.git, self.cap, workspace_root=self.root / "ws",
                                  token="T")

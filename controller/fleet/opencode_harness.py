@@ -462,6 +462,89 @@ class OpenCodeEventTranslator:
         return [(source_id, activity)]
 
 
+async def reconcile_transcript(client: OpenCodeClient, session_id: str, prompt_user_id: str,
+                               message_id: str, started_epoch_ms: int, messages: list[dict[str, Any]],
+                               emit: EventSink, *, same_turn_users: set[str] | None = None,
+                               unanswered: list[str] | None = None) -> dict[str, Any] | None:
+    """Replay durable OpenCode parts under the original turn's activity IDs.
+
+    This observes an existing turn. It never posts or aborts a prompt. The store's
+    event ID constraint deduplicates parts already delivered by the old process.
+    The returned assistant info is evidence for settlement only after status is idle.
+    """
+    translator = OpenCodeEventTranslator(session_id, prompt_user_id, message_id,
+                                         prompt_started_epoch_ms=started_epoch_ms)
+    same_turn_users = same_turn_users or set()
+    replay_inputs: set[str] = set()
+    replay_allowed = False
+    started = False
+    last_assistant: dict[str, Any] | None = None
+    children: set[str] = set()
+
+    async def feed(event: dict[str, Any]) -> None:
+        activities, _ = translator.feed(event)
+        for source_id, activity in activities:
+            await forward_activity(activity, emit, message_id=message_id, source_event_id=source_id)
+
+    for entry in messages:
+        info = entry.get("info") if isinstance(entry, dict) else None
+        if not isinstance(info, dict):
+            continue
+        if info.get("id") == prompt_user_id:
+            started = True
+        if not started:
+            continue
+        parts = [part for part in entry.get("parts") or [] if isinstance(part, dict)]
+        if info.get("role") == "user" and info.get("id") != prompt_user_id:
+            # A real later user starts a separate turn. Compaction's synthetic
+            # continuation and compaction request still belong to this one.
+            if info.get("id") not in same_turn_users and not any(
+                    part.get("type") == "compaction" or part.get("synthetic") is True for part in parts):
+                copied = [part.get("text") for part in parts if part.get("type") == "text"]
+                if not (replay_allowed and copied and all(text in replay_inputs for text in copied)):
+                    break
+                replay_allowed = False
+        if info.get("role") == "user" and (info.get("id") == prompt_user_id or info.get("id") in same_turn_users):
+            for part in parts:
+                if part.get("type") == "text" and isinstance(part.get("text"), str):
+                    translator.register_input(info["id"], part["text"])
+                    replay_inputs.add(part["text"])
+        await feed({"type": "message.updated", "properties": {"sessionID": session_id, "info": info}})
+        for part in parts:
+            child = task_child_session(part)
+            if child:
+                children.add(child)
+            await feed({"type": "message.part.updated", "properties": {"sessionID": session_id, "part": part}})
+        if info.get("role") == "assistant":
+            if info.get("summary") is True and (info.get("time") or {}).get("completed"):
+                await feed({"type": "session.compacted", "properties": {"sessionID": session_id}})
+                replay_allowed = True
+            elif info.get("summary") is not True:
+                last_assistant = info
+                replay_allowed = False
+
+    for child in children:
+        try:
+            child_messages = await client.messages(child)
+        except (httpx.HTTPError, RuntimeError):
+            continue  # The parent task part still reports its state.
+        for entry in child_messages:
+            info = entry.get("info") if isinstance(entry, dict) else None
+            if not isinstance(info, dict):
+                continue
+            await feed({"type": "message.updated", "properties": {"sessionID": child, "info": info}})
+            for part in entry.get("parts") or []:
+                if isinstance(part, dict):
+                    await feed({"type": "message.part.updated", "properties": {"sessionID": child,
+                                                                                  "part": part}})
+    if unanswered is not None:
+        accepted = [entry["info"]["id"] for entry in messages if isinstance(entry, dict)
+                    and isinstance(entry.get("info"), dict)
+                    and entry["info"].get("id") in same_turn_users]
+        unanswered[:] = translator.unanswered_pushes(accepted)
+    return last_assistant if started else None
+
+
 @dataclass
 class _TurnState:
     session_id: str
@@ -601,7 +684,8 @@ class OpenCodeHarness:
         unanswered, self._unanswered_pushes = self._unanswered_pushes, []
         return unanswered
 
-    async def run_prompt(self, prompt: HarnessPrompt, emit: EventSink) -> TurnOutcome:
+    async def run_prompt(self, prompt: HarnessPrompt, emit: EventSink, *,
+                         user_id: str | None = None, started_epoch_ms: int | None = None) -> TurnOutcome:
         if not self.session_id:
             raise RuntimeError("create or resume an OpenCode session before prompting")
         if self._turn is not None:
@@ -622,11 +706,11 @@ class OpenCodeHarness:
         duration = min(caps) if caps else None
         stream = self.client.events(inactivity_timeout=min(duration or self.inactivity_timeout_seconds,
                                                            self.inactivity_timeout_seconds))
-        user_id = OpenCodeIdentifier.ascending("message")
+        user_id = user_id or OpenCodeIdentifier.ascending("message")
         # Taken before posting: after compaction, the turn's assistants are the
         # ones OpenCode created strictly after this instant.
         translator = OpenCodeEventTranslator(self.session_id, user_id, prompt.message_id,
-                                             prompt_started_epoch_ms=int(time.time() * 1000))
+                                             prompt_started_epoch_ms=started_epoch_ms or int(time.time() * 1000))
         turn.translator = translator
         translator.register_input(user_id, prompt.text)
         model = prompt.model or self.model

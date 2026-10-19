@@ -323,6 +323,15 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                 runtime.close()
 
     def test_api_thread_launches_worker_and_persists_steering(self):
+        from fleet.settings import ResolvedEngine
+
+        class LocalConfig(Config):
+            def engine_for(self, agent, provider):
+                if agent == "local" and provider == "local":
+                    return ResolvedEngine("opencode", "local", os.environ["FLEET_TEST_OLLAMA_MODEL"],
+                                          os.environ["FLEET_TEST_OLLAMA_URL"])
+                return super().engine_for(agent, provider)
+
         with tempfile.TemporaryDirectory() as temp:
             store = Store(Path(temp) / "messenger.db")
             wake = threading.Event()
@@ -331,8 +340,8 @@ class OpenCodeRuntimeTests(unittest.TestCase):
                 base_url=os.environ["FLEET_TEST_OLLAMA_URL"],
                 image=os.environ["FLEET_TEST_OPENCODE_IMAGE"], network="bridge",
             )
-            cfg = Config((Contact("local", "Local", "local", None, ("direct",)),),
-                         ("lab/repo",), config.hash_password("pw"), 1)
+            cfg = LocalConfig((Contact("local", "Local", "local", None, ("direct",)),),
+                              ("lab/repo",), config.hash_password("pw"), 1)
             git = MagicMock()
             git.settings.return_value = {"integration_branch": "integration", "verify_command": "true",
                                          "broker_budget": 10, "broker_deadline_seconds": 60}
@@ -780,7 +789,7 @@ class RuntimeModelTests(unittest.TestCase):
             order.append("push recorded")
             return finish(*args, **kwargs)
 
-        async def turn(prompt, _emit):
+        async def turn(prompt, _emit, **_kwargs):
             order.append(f"turn {prompt.message_id}")
             if prompt.message_id == "m1":
                 session.messages.put_nowait(("m2", "steered"))  # the owner steered meanwhile
@@ -864,7 +873,7 @@ class RuntimeModelTests(unittest.TestCase):
         harness.resume_session = AsyncMock(return_value=True)
         harness.client.aclose = AsyncMock()
 
-        async def run_prompt(prompt, emit):
+        async def run_prompt(prompt, emit, **_kwargs):
             await emit({"id": "e1", "type": "token", "content": "work"})
             return TurnOutcome(success=True)
 
