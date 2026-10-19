@@ -50,8 +50,8 @@ def read_only_permission(writable: tuple[str, ...] = (), *, local: bool = False,
     `edit` covers OpenCode's write, edit and patch tools; its patterns match
     the path relative to OpenCode's worktree, and the last matching rule wins,
     so the named files stay writable and nothing else is. The worktree is
-    /workspace only when git accepts the checkout; the controller owns it, so
-    git usually refuses (dubious ownership) and OpenCode falls back to "/",
+    /workspace when git accepts the checkout (SERVE_COMMAND sets
+    safe.directory for it); should git refuse it, OpenCode falls back to "/",
     making the path `workspace/<name>`. Both spellings are allowed.
 
     Bash is denied outright rather than allowlisted: read, glob and grep cover
