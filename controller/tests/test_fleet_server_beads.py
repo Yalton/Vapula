@@ -575,6 +575,14 @@ class RealServerTests(_RealServerCase):
             thread.join(60)
         self.assertEqual(sum(1 for row in results if row), 1)
 
+    def test_delegation_attach_never_initializes_a_missing_database(self):
+        with self.as_stub(0):
+            with self.assertRaises(server_beads.NotEnrolled):
+                server_beads.existing_stub("missing")
+            self.assertFalse((server_beads.stub_path("missing") / ".beads").exists())
+            task = server_beads.run("itest", ["create", "Already enrolled", "--silent"]).strip()
+            self.assertEqual(server_beads.run_existing_json("itest", ["show", task])[0]["id"], task)
+
     def test_guarded_live_transfer_has_one_winner_and_fences_scanner(self):
         """Real Beads 1.3 server: dependencies, scanner claim, two writers, stale guard."""
         with self.as_stub(0):

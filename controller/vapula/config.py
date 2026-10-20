@@ -117,6 +117,7 @@ class CoordinationPrincipal:
     repos: tuple[str, ...]
     scopes: tuple[str, ...]
     contacts: tuple[str, ...] = ()
+    beads_actor: str = ""
 
     def may_use_repo(self, repo):
         return any(fnmatchcase(repo, pattern) for pattern in self.repos)
@@ -265,7 +266,8 @@ def _coordination(raw) -> CoordinationConfig:
         raise ConfigError("coordination.principals must be a list")
     principals = []
     for entry in raw_principals:
-        if not isinstance(entry, dict) or set(entry) - {"id", "token_sha256", "repos", "scopes", "contacts"}:
+        if not isinstance(entry, dict) or set(entry) - {"id", "token_sha256", "repos", "scopes", "contacts",
+                                                      "beads_actor"}:
             raise ConfigError("coordination principal must have id, token_sha256, repos and scopes")
         pid, digest = entry.get("id"), entry.get("token_sha256")
         repos, scopes = entry.get("repos"), entry.get("scopes")
@@ -286,9 +288,18 @@ def _coordination(raw) -> CoordinationConfig:
                                                   for c in contacts) or len(set(contacts)) != len(contacts)
                 or ("spawn:request" in scopes and not contacts)):
             raise ConfigError(f"coordination principal {pid}: spawn:request needs explicit contacts")
-        principals.append(CoordinationPrincipal(pid, digest, tuple(repos), tuple(scopes), tuple(contacts)))
+        beads_actor = entry.get("beads_actor", "")
+        if (not isinstance(beads_actor, str) or beads_actor in {"fleet", "vapula"}
+                or (beads_actor and not CLIENT_NAME.fullmatch(beads_actor))
+                or ("delegate:offer" in scopes and not beads_actor)):
+            raise ConfigError(f"coordination principal {pid}: delegation needs a trusted beads_actor")
+        principals.append(CoordinationPrincipal(pid, digest, tuple(repos), tuple(scopes), tuple(contacts),
+                                                beads_actor))
     if len({p.id for p in principals}) != len(principals) or len({p.token_sha256 for p in principals}) != len(principals):
         raise ConfigError("duplicate coordination principal or token")
+    actors = [p.beads_actor for p in principals if p.beads_actor]
+    if len(actors) != len(set(actors)):
+        raise ConfigError("duplicate coordination beads_actor")
     return CoordinationConfig(enabled, heartbeat, lease, tuple(principals))
 
 

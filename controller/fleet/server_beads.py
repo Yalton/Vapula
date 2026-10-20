@@ -24,7 +24,7 @@ from pathlib import Path
 
 import re
 
-from . import beads, server_stub
+from . import beads, project, server_stub
 from . import settings as fleet_settings
 
 HOST = os.environ.get("BEADS_SERVER_HOST", "192.168.1.154")
@@ -57,6 +57,10 @@ PINNED_REGEX = r"^(agent:.+|team:.+)$"
 
 class Unreachable(RuntimeError):
     """The beads server is not accepting connections."""
+
+
+class NotEnrolled(RuntimeError):
+    """A delegation target has no existing, trusted Beads database."""
 
 
 class MarkConflict(ValueError):
@@ -94,6 +98,54 @@ def stub(database):
                        timeout=beads.TIMEOUT_SECONDS,
                        init_args=("--skip-hooks", "--skip-agents", "--quiet"))
     return path
+
+
+def existing_stub(database):
+    """Attach to an enrolled database without ever invoking `bd init`."""
+    if not isinstance(database, str) or not project.BEADS_DATABASE.fullmatch(database):
+        raise NotEnrolled("invalid Beads database name")
+    if not reachable():
+        raise Unreachable(f"beads server {HOST}:{PORT} is unreachable")
+    path = stub_path(database)
+    metadata = path / ".beads" / "metadata.json"
+    created = False
+    if not metadata.is_file():
+        try:
+            server_stub.write(path, host=HOST, port=PORT, user=USER, database=database)
+            created = True
+        except FileExistsError:
+            pass  # another caller attached; validate its complete stub below
+    verified = False
+    try:
+        observed = json.loads(metadata.read_text())
+        if (observed.get("dolt_database") != database or observed.get("dolt_server_host") != HOST
+                or observed.get("dolt_server_user") != USER
+                or (path / ".beads" / "dolt-server.port").read_text().strip() != str(PORT)
+                or "dolt.auto-start: false" not in (path / ".beads" / "config.yaml").read_text()):
+            raise NotEnrolled("Beads stub does not match the enrolled server")
+        if not server_stub.has_database(beads.BD_BIN, path, database, timeout=beads.TIMEOUT_SECONDS):
+            raise NotEnrolled("repository Beads database is not enrolled")
+        verified = True
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        raise NotEnrolled("repository Beads enrollment cannot be verified") from exc
+    finally:
+        if created and not verified:
+            shutil.rmtree(path / ".beads", ignore_errors=True)
+    return path
+
+
+def run_existing(database, args, *, actor=None, stdin=None):
+    """Run against an existing enrolled database; missing databases stay missing."""
+    command = [beads.BD_BIN, "-C", str(existing_stub(database))]
+    if actor:
+        command += ["--actor", actor]
+    return subprocess.run(command + args, capture_output=True, text=True, check=True,
+                          timeout=beads.TIMEOUT_SECONDS, input=stdin).stdout
+
+
+def run_existing_json(database, args, *, actor=None):
+    out = run_existing(database, args + ["--json"], actor=actor).strip()
+    return json.loads(out) if out else []
 
 
 def run(database, args, *, actor=None, stdin=None):

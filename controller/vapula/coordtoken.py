@@ -20,6 +20,8 @@ def main(argv=None, path=None):
                         help="allowed operation; repeatable")
     parser.add_argument("--contact", action="append", default=None,
                         help="managed contact allowed for spawn:request; repeatable")
+    parser.add_argument("--beads-actor", default=None,
+                        help="trusted Beads assignee for delegation; unique per principal")
     parser.add_argument("--enable", action="store_true", help="enable coordination routes")
     parser.add_argument("--revoke", action="store_true", help="remove the principal and invalidate sessions on restart")
     args = parser.parse_args(argv)
@@ -46,6 +48,8 @@ def main(argv=None, path=None):
             entry["scopes"] = args.scope
         if args.contact is not None:
             entry["contacts"] = args.contact
+        if args.beads_actor is not None:
+            entry["beads_actor"] = args.beads_actor
         entry.setdefault("scopes", ["register", "discover"])
         token, entry["token_sha256"] = config.new_token()
     if args.enable:

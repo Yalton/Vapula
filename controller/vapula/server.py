@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
-from fleet import maintenance_view, usage, view_registry
+from fleet import maintenance_view, project, server_beads, usage, view_registry
 from vapula import avatars, capacity, config, jobs, maintenance_repos, mcp, models, spec_uploads, team, team_messages, tickets
 from vapula.gitea import GiteaError
 from vapula.store import TEAM_FINISHED, JobLimit, Store
@@ -315,6 +315,33 @@ class App:
             return None, self._json(403, {"error": "repository not authorized"})
         return canonical, None
 
+    def _coord_delegation_source(self, repo, bead_id):
+        """Read only the origin repository's enrolled Beads database."""
+        try:
+            settings = self.engine.git.settings(repo)
+            database = project.beads_database(settings) if isinstance(settings, dict) else None
+            if not database:
+                return None, None, self._json(409, {"code": "BEADS_NOT_ENROLLED",
+                                                    "error": "origin repository has no enrolled Beads database"})
+            rows = server_beads.run_existing_json(database, ["show", bead_id])
+        except (server_beads.NotEnrolled, server_beads.Unreachable, OSError, ValueError) as exc:
+            return None, None, self._json(503, {"code": "BEADS_UNAVAILABLE", "error": str(exc)})
+        except Exception:
+            return None, None, self._json(503, {"code": "BEADS_UNAVAILABLE",
+                                                "error": "origin Beads cannot be verified"})
+        row = rows[0] if isinstance(rows, list) and rows else None
+        if not isinstance(row, dict) or row.get("id") != bead_id:
+            return None, None, self._json(404, {"code": "BEAD_UNAVAILABLE", "error": "Bead unavailable"})
+        return database, row, None
+
+    @staticmethod
+    def _coord_delegation_view(row):
+        return {"delegationId": row["id"], "repository": row["repo"], "beadId": row["bead_id"],
+                "from": {"agentId": row["sender_principal"], "sessionId": row["sender_session"]},
+                "to": {"agentId": row["receiver_principal"], "sessionId": row["receiver_session"]},
+                "state": row["state"], "reason": row["reason"], "errorCode": row["error_code"] or None,
+                "expiresAt": row["expires_at"]}
+
     def _coord_api(self, method, path, headers, body, *, query=None):
         coordination = self.cfg.coordination
         if not coordination.enabled:
@@ -359,6 +386,84 @@ class App:
         session, principal = self._coord_session(token)
         if session is None:
             return self.unauthorized()
+        if path == "/api/v1/coordination/delegations" and method == "POST":
+            if not principal.allows("delegate:offer") or not principal.beads_actor:
+                return self._json(403, {"code": "DELEGATION_NOT_ALLOWED", "error": "delegation not allowed"})
+            try:
+                payload = json.loads(body or b"null")
+            except ValueError:
+                return self._json(400, {"error": "invalid JSON"})
+            if not isinstance(payload, dict) or set(payload) != {"repository", "beadId", "toSessionId",
+                                                                "reason", "clientRef"}:
+                return self._json(400, {"error": "invalid delegation offer"})
+            bead_id, target_id = payload["beadId"], payload["toSessionId"]
+            reason, client_ref = payload["reason"], payload["clientRef"]
+            if (not isinstance(bead_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", bead_id)
+                    or not isinstance(target_id, str) or not re.fullmatch(r"cs-[0-9a-f]+", target_id)
+                    or not isinstance(reason, str) or not reason.strip() or len(reason) > 4000
+                    or not isinstance(client_ref, str) or not 1 <= len(client_ref) <= 128
+                    or not client_ref.isprintable()):
+                return self._json(400, {"error": "invalid delegation offer"})
+            repo, error = self._coord_repo(payload["repository"], principal)
+            if error:
+                return error
+            fingerprint = hashlib.sha256(json.dumps([repo, bead_id, target_id, reason.strip()],
+                                                    separators=(",", ":")).encode()).hexdigest()
+            old = self.store.coordination_delegation_existing(principal.id, client_ref,
+                                                              clock=self.coord_clock)
+            if old:
+                if old["fingerprint"] != fingerprint:
+                    return self._json(409, {"code": "CLIENT_REF_CONFLICT", "error": "clientRef already used"})
+                return self._json(200, {"created": False, **self._coord_delegation_view(old)})
+            target = next((row for row in self.store.coordination_live(at=self.coord_clock())
+                           if row["id"] == target_id), None)
+            recipient = coordination.principal(target["principal_id"]) if target else None
+            if (recipient is None or target_id == session["id"] or not recipient.allows("delegate:accept")
+                    or not recipient.beads_actor or not recipient.may_use_repo(repo)
+                    or not hmac.compare_digest(recipient.token_sha256, target["credential_hash"])):
+                return self._json(404, {"code": "RECIPIENT_UNAVAILABLE", "error": "recipient unavailable"})
+            try:
+                writable = self.can_write(repo)
+            except GiteaError:
+                writable = False
+            if not writable:
+                return self._json(403, {"code": "REPOSITORY_UNAVAILABLE",
+                                        "error": "repository unavailable"})
+            _, row, error = self._coord_delegation_source(repo, bead_id)
+            if error:
+                return error
+            if row.get("status") != "in_progress" or row.get("assignee") != principal.beads_actor:
+                return self._json(409, {"code": "NOT_BEAD_OWNER", "error": "sender does not own Bead"})
+            result, offered = self.store.coordination_delegation_offer(
+                session, target, repo=repo, bead_id=bead_id, sender_actor=principal.beads_actor,
+                receiver_actor=recipient.beads_actor, client_ref=client_ref, fingerprint=fingerprint,
+                reason=reason.strip(), clock=self.coord_clock)
+            if result != "created" and result != "replayed":
+                code = {"conflict": "CLIENT_REF_CONFLICT", "busy": "BEAD_DELEGATION_BUSY",
+                        "receiver_expired": "RECIPIENT_UNAVAILABLE",
+                        "sender_expired": "SESSION_EXPIRED"}[result]
+                return self._json(409, {"code": code, "error": "delegation unavailable"})
+            return self._json(201 if result == "created" else 200,
+                              {"created": result == "created", **self._coord_delegation_view(offered)})
+        match = re.fullmatch(r"/api/v1/coordination/delegations/(cd-[0-9a-f]+)(?:/(accept|decline))?", path)
+        if match and (method == "GET" and not match.group(2) or method == "POST" and match.group(2)):
+            row = self.store.coordination_delegation(match.group(1), clock=self.coord_clock)
+            if (row is None or session["id"] not in (row["sender_session"], row["receiver_session"])
+                    or not principal.may_use_repo(row["repo"])):
+                return self._json(404, {"error": "delegation unavailable"})
+            if method == "GET":
+                return self._json(200, self._coord_delegation_view(row))
+            if session["id"] != row["receiver_session"] or not principal.allows("delegate:accept"):
+                return self._json(403, {"error": "recipient only"})
+            action = match.group(2)
+            if action == "accept":
+                return self._json(409, {"code": "UNSUPPORTED_RUNTIME",
+                                        "error": "trusted sender checkpoint and receiver workspace gate unavailable"})
+            result, changed = self.store.coordination_delegation_transition(
+                row["id"], session["id"], "declined", clock=self.coord_clock)
+            if result in ("missing", "expired", "conflict", "receiver_expired"):
+                return self._json(409, {"code": "OFFER_UNAVAILABLE", "error": "offer unavailable"})
+            return self._json(200, self._coord_delegation_view(changed))
         match = re.fullmatch(r"/api/v1/coordination/help/(d-[0-9a-f]+)", path)
         if method == "GET" and match:
             if not principal.allows("spawn:request"):

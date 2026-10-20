@@ -419,6 +419,117 @@ class PresenceTests(unittest.TestCase):
                        capture_output=True, text=True, check=True, timeout=30)
 
 
+class DelegationOfferTests(unittest.TestCase):
+    call = PresenceTests.call
+    register = PresenceTests.register
+    def setUp(self):
+        PresenceTests.setUp(self)
+        self.app.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
+                                  ("register", "delegate:offer"), beads_actor="alice"),
+            CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
+                                  ("register", "delegate:accept"), beads_actor="bob"),
+            CoordinationPrincipal("other", digest(OTHER_TOKEN), ("other/*",),
+                                  ("register", "delegate:accept"), beads_actor="charlie"),
+        )))
+        self.app.engine.git.settings.return_value = {"beads": {"database": "watchtower"}}
+        self.bead = {"id": "watchtower-1", "status": "in_progress", "assignee": "alice"}
+        self.read = patch("vapula.server.server_beads.run_existing_json", side_effect=lambda *_: [self.bead])
+        self.read.start()
+        self.addCleanup(self.read.stop)
+
+    def offer(self, sender, receiver, ref="handoff-1", repo="yalt/watchtower"):
+        return self.call("POST", "/api/v1/coordination/delegations", sender["sessionToken"], {
+            "repository": repo, "beadId": "watchtower-1", "toSessionId": receiver["sessionId"],
+            "reason": "Implement the parser", "clientRef": ref})
+
+    def test_offer_is_fenced_idempotent_and_acceptance_fails_closed(self):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        status, offered = self.offer(sender, receiver)
+        self.assertEqual((status, offered["state"], offered["created"]), (201, "proposed", True))
+        self.assertEqual(self.offer(sender, receiver)[0], 200)
+        self.assertEqual(self.offer(sender, receiver, ref="another")[1]["code"], "BEAD_DELEGATION_BUSY")
+        path = f'/api/v1/coordination/delegations/{offered["delegationId"]}'
+        self.assertEqual(self.call("POST", path + "/accept", receiver["sessionToken"])[1]["code"],
+                         "UNSUPPORTED_RUNTIME")
+        self.assertEqual(self.call("GET", path, sender["sessionToken"])[1]["state"], "proposed")
+        self.assertEqual(self.call("POST", path + "/decline", sender["sessionToken"])[0], 403)
+        self.assertEqual(self.call("POST", path + "/decline", receiver["sessionToken"])[1]["state"],
+                         "declined")
+        self.assertEqual(self.offer(sender, receiver, ref="another")[0], 201)
+
+    def test_offer_rejects_untrusted_owner_and_cross_repo_recipient(self):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        self.bead["assignee"] = "fleet"
+        self.assertEqual(self.offer(sender, receiver)[1]["code"], "NOT_BEAD_OWNER")
+        self.bead["assignee"] = "alice"
+        _, outsider = self.register("outsider", token=OTHER_TOKEN, repo="other/project")
+        self.assertEqual(self.offer(sender, outsider)[1]["code"], "RECIPIENT_UNAVAILABLE")
+
+    def test_concurrent_offers_reserve_one_bead_and_survive_store_reopen(self):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        results = []
+        workers = [threading.Thread(target=lambda ref=ref: results.append(self.offer(sender, receiver, ref)))
+                   for ref in ("race-1", "race-2")]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(3)
+            self.assertFalse(worker.is_alive())
+        self.assertEqual(sorted(status for status, _ in results), [201, 409])
+        created = next(body for status, body in results if status == 201)
+        reopened = Store(self.store.path)
+        try:
+            self.assertEqual(reopened.coordination_delegation(created["delegationId"])["state"], "proposed")
+        finally:
+            reopened.close()
+
+    def test_disconnected_recipient_and_expired_offer_never_transfer_owner(self):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        _, offered = self.offer(sender, receiver)
+        path = f'/api/v1/coordination/delegations/{offered["delegationId"]}'
+        self.assertEqual(self.call("DELETE", f'/api/v1/coordination/sessions/{receiver["sessionId"]}',
+                                   receiver["sessionToken"])[0], 200)
+        self.assertEqual(self.call("POST", path + "/accept", receiver["sessionToken"])[0], 401)
+        self.now[0] += 901
+        _, fresh = self.register("fresh")
+        self.assertEqual(self.call("GET", path, fresh["sessionToken"])[0], 404)
+        self.assertEqual(self.store.coordination_delegation(offered["delegationId"],
+                                                            clock=lambda: self.now[0])["state"], "expired")
+        self.assertEqual(self.bead["assignee"], "alice")
+
+    def test_expired_offer_retry_returns_expired_state(self):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        _, offered = self.offer(sender, receiver)
+        self.now[0] += 901
+        _, reconnected = self.register("sender")
+        status, replay = self.offer(reconnected, receiver)
+        self.assertEqual((status, replay["delegationId"], replay["state"]),
+                         (200, offered["delegationId"], "expired"))
+
+    def test_recipient_retired_between_authentication_and_decline_cannot_change_offer(self):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        _, offered = self.offer(sender, receiver)
+        path = f'/api/v1/coordination/delegations/{offered["delegationId"]}'
+        original = self.store.coordination_delegation
+
+        def retire_after_lookup(delegation_id, **kwargs):
+            row = original(delegation_id, **kwargs)
+            self.store.coordination_disconnect(receiver["sessionId"], digest(receiver["sessionToken"]),
+                                               clock=lambda: self.now[0])
+            return row
+
+        with patch.object(self.store, "coordination_delegation", side_effect=retire_after_lookup):
+            self.assertEqual(self.call("POST", path + "/decline", receiver["sessionToken"])[0], 409)
+        self.assertEqual(original(offered["delegationId"])["state"], "proposed")
+
+
 class CredentialTests(unittest.TestCase):
     def test_cli_mints_hash_only_and_revokes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -433,6 +544,25 @@ class CredentialTests(unittest.TestCase):
             with patch.object(coordtoken.apitoken, "_agent_ids", return_value=set()):
                 coordtoken.main(["laptop", "--revoke"], path=path)
             self.assertIsNone(config.load(path, agent_ids=set()).coordination.bearer(token))
+
+    def test_delegation_principal_needs_a_unique_trusted_beads_actor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({"password_scrypt": "x:y"}))
+            with patch.object(coordtoken.apitoken, "_agent_ids", return_value=set()), redirect_stdout(StringIO()):
+                with self.assertRaisesRegex(SystemExit, "trusted beads_actor"):
+                    coordtoken.main(["sender", "--repo", "owner/*", "--scope", "register",
+                                     "--scope", "delegate:offer"], path=path)
+                coordtoken.main(["sender", "--repo", "owner/*", "--scope", "register",
+                                 "--scope", "delegate:offer", "--beads-actor", "agent-sender"], path=path)
+            loaded = config.load(path, agent_ids=set())
+            self.assertEqual(loaded.coordination.principals[0].beads_actor, "agent-sender")
+            raw = json.loads(path.read_text())
+            raw["coordination"]["principals"].append({**raw["coordination"]["principals"][0],
+                                                           "id": "other", "token_sha256": digest(OTHER_TOKEN)})
+            path.write_text(json.dumps(raw))
+            with self.assertRaisesRegex(config.ConfigError, "duplicate coordination beads_actor"):
+                config.load(path, agent_ids=set())
 
 
 if __name__ == "__main__":

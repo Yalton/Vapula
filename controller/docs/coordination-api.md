@@ -16,6 +16,30 @@ The adapter sends `POST /api/v1/coordination/sessions/{sessionId}/heartbeat` wit
 
 Beads handoff and other harness adapters are tracked under `vap-c07t` and have their own acceptance gates.
 
+## Delegation offers (handoff gated)
+
+An owner provisioned with `delegate:offer` needs a unique trusted Beads assignee, for example
+`--scope register --scope delegate:offer --beads-actor alice`. The recipient needs
+`delegate:accept` and its own unique `--beads-actor`. These bindings are set by the Vapula
+operator; a session's reported `beadId` is never used as ownership evidence.
+
+`POST /api/v1/coordination/delegations` accepts a live session token and:
+
+```json
+{"repository":"yalt/watchtower","beadId":"watchtower-1","toSessionId":"cs-...","reason":"Implement the parser","clientRef":"parser-handoff-1"}
+```
+
+Vapula resolves the origin repository, requires its existing Beads server database, and
+checks the sender's authoritative Beads assignee. One active offer per origin Bead is
+persisted for 15 minutes. A matching `clientRef` replays the same offer; a different
+request using it returns `CLIENT_REF_CONFLICT`. Sender and recipient can read
+`GET /api/v1/coordination/delegations/{id}`; the recipient can call
+`POST /api/v1/coordination/delegations/{id}/decline`.
+
+`POST /api/v1/coordination/delegations/{id}/accept` currently returns
+`UNSUPPORTED_RUNTIME` and does not change Beads ownership. The handoff gate remains closed
+until the sender pause and origin workspace execution path are verified.
+
 ## Managed help
 
 A principal granted `spawn:request` must also have an explicit contact allowlist. Provision it with

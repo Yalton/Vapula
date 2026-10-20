@@ -188,6 +188,22 @@ CREATE TABLE IF NOT EXISTS coordination_help_reservations (
   slot_key TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
   released_at REAL, UNIQUE (principal_id, client_ref));
 CREATE INDEX IF NOT EXISTS coordination_help_live ON coordination_help_reservations (released_at, expires_at);
+CREATE TABLE IF NOT EXISTS coordination_delegations (
+  id TEXT PRIMARY KEY, repo TEXT NOT NULL, bead_id TEXT NOT NULL,
+  sender_principal TEXT NOT NULL, sender_session TEXT NOT NULL,
+  sender_actor TEXT NOT NULL, receiver_principal TEXT NOT NULL,
+  receiver_session TEXT NOT NULL, receiver_actor TEXT NOT NULL,
+  client_ref TEXT NOT NULL, fingerprint TEXT NOT NULL,
+  reason TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'proposed',
+  error_code TEXT NOT NULL DEFAULT '', error_detail TEXT NOT NULL DEFAULT '',
+  workspace TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL,
+  expires_at REAL NOT NULL, updated_at REAL NOT NULL,
+  UNIQUE (sender_principal, client_ref));
+CREATE UNIQUE INDEX IF NOT EXISTS coordination_delegation_active
+  ON coordination_delegations (repo, bead_id)
+  WHERE state IN ('proposed', 'accepted', 'preparing', 'committed');
+CREATE INDEX IF NOT EXISTS coordination_delegation_expiry
+  ON coordination_delegations (state, expires_at);
 """
 ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation",
                   "opencode_turn_id", "opencode_user_id", "opencode_started_ms", "starting_sha", "stage",
@@ -604,6 +620,88 @@ class Store:
     def coordination_live(self, *, at):
         return self._rows("SELECT * FROM coordination_sessions WHERE ended_at IS NULL AND expires_at > ? "
                           "ORDER BY repo, started_at, id", (at,))
+
+    def coordination_delegation(self, delegation_id, *, clock=None):
+        if clock is not None:
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                at = clock()
+                db.execute("UPDATE coordination_delegations SET state = 'expired', updated_at = ? "
+                           "WHERE id = ? AND state = 'proposed' AND expires_at <= ?",
+                           (at, delegation_id, at))
+        rows = self._rows("SELECT * FROM coordination_delegations WHERE id = ?", (delegation_id,))
+        return rows[0] if rows else None
+
+    def coordination_delegation_existing(self, principal_id, client_ref, *, clock=None):
+        if clock is not None:
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                at = clock()
+                db.execute("UPDATE coordination_delegations SET state = 'expired', updated_at = ? "
+                           "WHERE sender_principal = ? AND client_ref = ? AND state = 'proposed' "
+                           "AND expires_at <= ?", (at, principal_id, client_ref, at))
+        rows = self._rows("SELECT * FROM coordination_delegations WHERE sender_principal = ? "
+                          "AND client_ref = ?", (principal_id, client_ref))
+        return rows[0] if rows else None
+
+    def coordination_delegation_offer(self, sender, receiver, *, repo, bead_id, sender_actor,
+                                      receiver_actor, client_ref, fingerprint, reason, clock):
+        """Reserve one live offer per origin Bead; references replay their original result."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            at = clock()
+            db.execute("UPDATE coordination_delegations SET state = 'expired', updated_at = ? "
+                       "WHERE state = 'proposed' AND expires_at <= ?", (at, at))
+            old = db.execute("SELECT * FROM coordination_delegations WHERE sender_principal = ? "
+                             "AND client_ref = ?", (sender["principal_id"], client_ref)).fetchone()
+            if old:
+                return ("replayed" if old["fingerprint"] == fingerprint else "conflict"), dict(old)
+            for role, participant in (("sender", sender), ("receiver", receiver)):
+                live = db.execute("SELECT id FROM coordination_sessions WHERE id = ? "
+                                  "AND credential_hash = ? AND ended_at IS NULL AND expires_at > ?",
+                                  (participant["id"], participant["credential_hash"], at)).fetchone()
+                if not live:
+                    return f"{role}_expired", None
+            try:
+                delegation_id = f"cd-{secrets.token_hex(12)}"
+                db.execute("INSERT INTO coordination_delegations (id, repo, bead_id, sender_principal, "
+                           "sender_session, sender_actor, receiver_principal, receiver_session, receiver_actor, "
+                           "client_ref, fingerprint, reason, created_at, expires_at, updated_at) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (delegation_id, repo, bead_id, sender["principal_id"], sender["id"],
+                            sender_actor, receiver["principal_id"], receiver["id"], receiver_actor,
+                            client_ref, fingerprint, reason, at, at + 900, at))
+            except sqlite3.IntegrityError:
+                return "busy", None
+            return "created", dict(db.execute("SELECT * FROM coordination_delegations WHERE id = ?",
+                                              (delegation_id,)).fetchone())
+
+    def coordination_delegation_transition(self, delegation_id, receiver_session, action, *, clock):
+        """A recipient can decline, or acknowledge an offer without changing Beads."""
+        assert action in ("accepted", "declined")
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            at = clock()
+            row = db.execute("SELECT * FROM coordination_delegations WHERE id = ?",
+                             (delegation_id,)).fetchone()
+            if row is None or row["receiver_session"] != receiver_session:
+                return "missing", None
+            live = db.execute("SELECT id FROM coordination_sessions WHERE id = ? AND ended_at IS NULL "
+                              "AND expires_at > ?", (receiver_session, at)).fetchone()
+            if not live:
+                return "receiver_expired", None
+            if row["state"] == action:
+                return "replayed", dict(row)
+            if row["state"] != "proposed":
+                return "conflict", dict(row)
+            if row["expires_at"] <= at:
+                db.execute("UPDATE coordination_delegations SET state = 'expired', updated_at = ? "
+                           "WHERE id = ?", (at, delegation_id))
+                return "expired", None
+            db.execute("UPDATE coordination_delegations SET state = ?, updated_at = ? WHERE id = ?",
+                       (action, at, delegation_id))
+            return "changed", dict(db.execute("SELECT * FROM coordination_delegations WHERE id = ?",
+                                              (delegation_id,)).fetchone())
 
     def coordination_mail_send(self, sender, recipient_key, body, priority, client_ref, thread_id, *,
                                clock, recipient_session=None):
