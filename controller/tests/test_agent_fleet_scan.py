@@ -6859,6 +6859,60 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
         self.assertEqual(queue.rows["fleet-9"]["metadata"]["merge_commit_sha"], "m64")
         self.server.close.assert_called_once_with("vap", "vap-1", "https://g/o/r/pulls/64")
 
+    def test_failed_merge_fetch_fences_one_repo_until_next_scan(self):
+        retained = self.bead_mirror()
+        healthy = self.bead_mirror()
+        healthy["id"] = "fleet-10"
+        healthy["external_ref"] = "bead-o/s#vap-2"
+        healthy["metadata"].update(repo="o/s", source_bead="vap-2")
+        pending_proof = self.bead_mirror(
+            phase=scan.PHASE_AWAITING_LIVE_PROOF,
+            candidate_branch="bead/vap-3", candidate_commit="c3",
+            live_proof=json.dumps({"path": "finalize", "commit": "c3",
+                                   "requested_at": "2026-10-01T00:00:00+00:00"}))
+        pending_proof["id"] = "fleet-11"
+        pending_proof["external_ref"] = "bead-o/r#vap-3"
+        pending_proof["metadata"]["source_bead"] = "vap-3"
+        queue = FakeQueue(retained, healthy, pending_proof)
+        merged = self.bead_pull(state="closed", merged=True, merge_commit_sha="m64")
+        failing_gitea = FakeGitea(merged)
+        healthy_gitea = FakeGitea()
+
+        def gitea_by_repo(path, token, method="GET", payload=None):
+            if path.startswith("/repos/o/s"):
+                return healthy_gitea(path.replace("/repos/o/s", "/repos/o/r", 1),
+                                    token, method, payload)
+            return failing_gitea(path, token, method, payload)
+
+        fail_fetch = True
+
+        def ancestry(url, ancestor, branch, *, token):
+            if fail_fetch:
+                raise subprocess.CalledProcessError(128, ["git", "fetch"])
+            return True
+
+        overrides = [patch.object(scan, "tracked_repos", return_value=["o/r", "o/s"]),
+                     patch.object(scan, "enrolled_repos", return_value={"o/r", "o/s"}),
+                     patch.object(scan, "known_repos", return_value={"o/r", "o/s"}),
+                     patch.object(scan.recovery, "is_ancestor", side_effect=ancestry)]
+        with patch.object(scan, "finalize_terminal_candidate", return_value=False) as publish, \
+                patch.object(scan, "prove_pending_candidate") as prove:
+            offered = self.scan_once(queue, gitea_by_repo, extra_patches=overrides)
+            self.assertEqual(offered, [])  # claims cannot exclude the failed repo
+            self.assertEqual(queue.rows["fleet-9"]["status"], "in_progress")
+            self.assertEqual(queue.rows["fleet-9"]["metadata"]["candidate_commit"], "c1")
+            self.assertEqual(queue.reopened, ["fleet-10"])  # healthy repo still reconciled
+            self.assertTrue(all(call.args[0]["id"] != "fleet-9" for call in publish.call_args_list))
+            prove.assert_not_called()
+
+            fail_fetch = False
+            offered = self.scan_once(queue, gitea_by_repo, extra_patches=overrides)
+            self.assertEqual(prove.call_args.args[0]["id"], "fleet-11")
+        self.assertEqual(queue.rows["fleet-9"]["status"], "closed")
+        self.assertEqual(queue.rows["fleet-9"]["metadata"]["publication_state"], "merged")
+        self.assertNotIn("fleet-9", offered)
+        self.assertEqual(queue.reopened, ["fleet-10"])
+
     def test_a_merged_pull_of_another_commit_still_requeues(self):
         queue = FakeQueue(self.bead_mirror())
         older = self.bead_pull(state="closed", merged=True, merge_commit_sha="m64",
