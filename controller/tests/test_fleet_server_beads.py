@@ -21,7 +21,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).parent))
 
 from fleet import beads, server_beads
-from vapula import config as vapula_config, server as vapula_server
+from vapula import config as vapula_config, coordclaims, server as vapula_server
 from vapula.store import Store
 from real_bd import native_bd
 
@@ -744,6 +744,55 @@ class RealServerTests(_RealServerCase):
             self.assertEqual(call("POST", f"/api/v1/coordination/beads/{task}/heartbeat", other_token,
                                   {"repository": "yalt/shared"})[1]["code"], "BEAD_NOT_HELD")
             self.assertIsNone(server_beads.show("itest", blocked).get("assignee"))
+
+            # A committed Beads claim whose HTTP-side result is lost must stay
+            # pending after restart. Inspection shows ownership but cannot
+            # falsely infer which clientRef created it.
+            committed_task = server_beads.run("itest", ["create", "Lost reply task", "--silent"]).strip()
+            original_run = server_beads.run_existing
+
+            def commit_then_lose(database, args, **kwargs):
+                original_run(database, args, **kwargs)
+                raise TimeoutError("response lost after commit")
+
+            with patch("vapula.server.server_beads.run_existing", side_effect=commit_then_lose):
+                status, failed = call("POST", "/api/v1/coordination/beads/claim", owner_token,
+                                      {"repository": "yalt/shared", "clientRef": "committed-lost"})
+            self.assertEqual((status, failed["code"]), (503, "CLAIM_UNCERTAIN"))
+            self.assertEqual(server_beads.show("itest", committed_task)["assignee"],
+                             claimed["bead"]["assignee"])
+            restarted = Store(store_path)
+            self.addCleanup(restarted.close)
+            report = coordclaims.inspect(store_path, claimed["bead"]["assignee"], "committed-lost", "itest")
+            self.assertEqual(report["outcome"], "pending")
+            self.assertIn(committed_task, [row["beadId"] for row in report["heldBeads"]])
+            self.assertEqual(restarted.coordination_claim(claimed["bead"]["assignee"],
+                                                          "committed-lost")["state"], "pending")
+
+            # An unrelated direct client can make the same apparent ownership
+            # change after an attempt that did not commit. Recovery must treat
+            # this indistinguishable history as uncertain too.
+            other_name = "bob" if claimed["bead"]["assignee"] == "alice" else "alice"
+            other_ref = "uncommitted-lost"
+            other_task = server_beads.run("itest", ["create", "Other client task", "--silent"]).strip()
+            with patch("vapula.server.server_beads.run_existing", side_effect=TimeoutError):
+                status, failed = call("POST", "/api/v1/coordination/beads/claim", other_token,
+                                      {"repository": "yalt/shared", "clientRef": other_ref})
+            self.assertEqual((status, failed["code"]), (503, "CLAIM_UNCERTAIN"))
+            self.assertEqual(server_beads.run_existing_json("itest", ["ready", "--claim"],
+                                                             actor=other_name)[0]["id"], other_task)
+            report = coordclaims.inspect(store_path, other_name, other_ref, "itest")
+            self.assertEqual(report["outcome"], "pending")
+            self.assertIn(other_task, [row["beadId"] for row in report["heldBeads"]])
+            self.assertEqual(restarted.coordination_claim(other_name, other_ref)["state"], "pending")
+            restarted_app = vapula_server.App(cfg, restarted, engine, wake=threading.Event(), ui_dir=None,
+                                              resolve_coord_repo=lambda repo: repo)
+            for ref in (other_ref, "fresh-ref"):
+                status, failed = call("POST", "/api/v1/coordination/beads/claim", other_token,
+                                      {"repository": "yalt/shared", "clientRef": ref},
+                                      current=restarted_app)
+                self.assertEqual((status, failed["code"]), (409, "CLAIM_UNCERTAIN"))
+            self.assertEqual(server_beads.show("itest", other_task)["assignee"], other_name)
 
     def test_a_claim_skips_an_epic_for_the_task_behind_it(self):
         with self.as_stub(0):
