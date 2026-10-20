@@ -32,11 +32,12 @@ Tests run from this directory:
 
 ```bash
 python3 -m unittest discover -q -s tests
-python3 -m pytest tests -q -p no:cacheprovider
+python3 -m pytest tests -q -p no:cacheprovider -n auto
 ```
 
-CI (`.gitea/workflows/ci.yml`) runs the pytest suite here. The Vapula UI
-builds with `npm ci && npm run build` in `vapula-ui/`.
+The parallel pytest command needs `pytest-xdist` from `ci-requirements.txt`.
+CI (`.gitea/workflows/ci.yml`) runs the pytest suite here with four workers.
+The Vapula UI builds with `npm ci && npm run build` in `vapula-ui/`.
 
 Deploy only after review and tests: `bash controller/deploy.sh`. It ships the
 git-tracked modules only, so commit first.
