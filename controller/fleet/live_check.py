@@ -267,6 +267,9 @@ def run_scenario(repo_snapshot: Path, policy, engine_version: str) -> LiveResult
 
     if not project._relative_path(scenario.get("path")):
         return result(SETUP, f"scenario path {scenario.get('path')!r} is not repository-relative")
+    dockerfile = scenario.get("dockerfile", "Dockerfile")
+    if not project._relative_path(dockerfile):
+        return result(SETUP, f"scenario dockerfile {dockerfile!r} is not repository-relative")
     images = scenario.get("images") or []
     if (not isinstance(images, list) or len(images) > project.MAX_SCENARIO_IMAGES
             or not all(project.scenario_image(image) for image in images)):
@@ -275,6 +278,8 @@ def run_scenario(repo_snapshot: Path, policy, engine_version: str) -> LiveResult
     script = snapshot / scenario["path"]
     if not script.is_file():
         return result(SETUP, f"scenario script {scenario['path']} is not in the repository")
+    if "dockerfile" in scenario and not (snapshot / dockerfile).is_file():
+        return result(SETUP, f"scenario dockerfile {dockerfile} is not in the repository")
     image = dind_image(engine_version)
     name = f"fleet-live-check-{uuid.uuid4().hex[:16]}"
     pulled = created = False
@@ -310,8 +315,9 @@ def run_scenario(repo_snapshot: Path, policy, engine_version: str) -> LiveResult
                 REGISTRY_TIMEOUT_SECONDS, log, what="start the local registry")
         registry_up = ["exec", name, "wget", "-q", "-O", "/dev/null", f"http://{REGISTRY}/v2/"]
         _await(registry_up, STEP_TIMEOUT_SECONDS, log, what="local registry")
-        if (snapshot / "Dockerfile").is_file():
-            _docker(["exec", "--workdir", WORKDIR, name, "docker", "build", "--tag", PROGRAM_IMAGE, "."],
+        if (snapshot / dockerfile).is_file():
+            _docker(["exec", "--workdir", WORKDIR, name, "docker", "build", "--file", dockerfile,
+                     "--tag", PROGRAM_IMAGE, "."],
                     BUILD_TIMEOUT_SECONDS, log, what="build the program", reason=SETUP)
             _docker(["exec", name, "docker", "push", "--quiet", PROGRAM_IMAGE],
                     STEP_TIMEOUT_SECONDS, log, what="push the program to the local registry")

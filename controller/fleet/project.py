@@ -140,10 +140,12 @@ def _scenario(declared):
     if declared is None:
         return None
     if (not isinstance(declared, dict) or not {"path", "steps"} <= set(declared)
-            or set(declared) - {"path", "steps", "images"}):
-        raise ValueError("maintenance.scenario must have path and steps, and optionally images")
+            or set(declared) - {"path", "steps", "images", "dockerfile"}):
+        raise ValueError("maintenance.scenario must have path and steps, and optionally images and dockerfile")
     if not _relative_path(declared["path"]):
         raise ValueError("maintenance.scenario.path must be a repository-relative path")
+    if "dockerfile" in declared and not _relative_path(declared["dockerfile"]):
+        raise ValueError("maintenance.scenario.dockerfile must be a repository-relative path")
     steps = declared["steps"]
     if not isinstance(steps, list) or not steps:
         raise ValueError("maintenance.scenario.steps must be a non-empty list")
@@ -157,6 +159,8 @@ def _scenario(declared):
                              "optionally with #anchor")
     scenario = {"path": declared["path"],
                 "steps": [{"name": step["name"], "source": step["source"]} for step in steps]}
+    if "dockerfile" in declared:
+        scenario["dockerfile"] = declared["dockerfile"]
     if "images" in declared:
         images = declared["images"]
         if (not isinstance(images, list) or len(images) > MAX_SCENARIO_IMAGES
