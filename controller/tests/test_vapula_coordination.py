@@ -8,6 +8,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -230,6 +231,102 @@ class PresenceTests(unittest.TestCase):
         status, _, raw = restarted.handle("GET", "/api/v1/coordination/agents",
                                            {"Authorization": f'Bearer {issued["sessionToken"]}'}, b"")
         self.assertEqual((status, len(json.loads(raw))), (200, 1))
+
+    def test_generic_bridge_through_real_http_listener(self):
+        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),
+            CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),
+        )))
+        self.app.cfg = self.cfg
+        ready = []
+        thread = threading.Thread(target=server.serve, args=(self.app, "127.0.0.1", 0),
+                                  kwargs={"on_ready": ready.append}, daemon=True)
+        thread.start()
+        for _ in range(1000):
+            if ready:
+                break
+            threading.Event().wait(.001)
+        self.assertTrue(ready)
+        self.addCleanup(ready[0].server_close)
+        self.addCleanup(ready[0].shutdown)
+        bridge = Path(__file__).resolve().parents[2] / "adapters/coordination-bridge/bridge.py"
+        base = f"http://127.0.0.1:{ready[0].server_port}"
+
+        def bridge_call(state, command, *extra):
+            result = subprocess.run([sys.executable, str(bridge), "--url", base,
+                                     "--token-file", str(Path(self.tmp.name) / ("peer.token" if state == "peer" else "sender.token")),
+                                     "--state-file", str(Path(self.tmp.name) / (state + ".json")),
+                                     command, *extra], text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        (Path(self.tmp.name) / "sender.token").write_text(PRINCIPAL_TOKEN)
+        (Path(self.tmp.name) / "peer.token").write_text(PEER_TOKEN)
+        for name in ("sender", "peer"):
+            bridge_call(name, "start", "--instance-id", "bridge:" + name, "--runtime", "generic",
+                        "--provider", "test", "--model", "test-model", "--repository", "yalt/watchtower")
+        self.assertEqual((Path(self.tmp.name) / "sender.json").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(bridge_call("sender", "agents")), 2)
+        self.assertTrue(bridge_call("peer", "heartbeat", "--status", "working")["ok"])
+        self.assertEqual(next(row for row in bridge_call("sender", "agents")
+                              if row["agentId"] == "peer")["status"], "working")
+        sent = bridge_call("sender", "send", "--to-agent", "peer", "--body", "Please inspect parser",
+                           "--client-ref", "bridge-1")
+        replay = bridge_call("peer", "inbox", "--after", "0")
+        self.assertEqual(replay["messages"][0]["messageId"], sent["messageId"])
+        self.assertEqual(bridge_call("peer", "ack", sent["messageId"])["state"], "surfaced")
+        self.assertEqual(bridge_call("peer", "inbox")["messages"], [])
+        self.assertEqual(bridge_call("peer", "inbox", "--after", "0")["messages"][0]["messageId"],
+                         sent["messageId"])
+        self.assertEqual(bridge_call("sender", "disconnect"), {"ok": True})
+        self.assertFalse((Path(self.tmp.name) / "sender.json").exists())
+
+    def test_generic_bridge_does_not_forward_credential_on_redirect(self):
+        seen = []
+
+        class Target(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        target = ThreadingHTTPServer(("127.0.0.1", 0), Target)
+        threading.Thread(target=target.serve_forever, daemon=True).start()
+        self.addCleanup(target.server_close)
+        self.addCleanup(target.shutdown)
+
+        class Redirect(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{target.server_port}/capture")
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        source = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+        threading.Thread(target=source.serve_forever, daemon=True).start()
+        self.addCleanup(source.server_close)
+        self.addCleanup(source.shutdown)
+        bridge = Path(__file__).resolve().parents[2] / "adapters/coordination-bridge/bridge.py"
+        credential = Path(self.tmp.name) / "principal.token"
+        credential.write_text(PRINCIPAL_TOKEN)
+        state = Path(self.tmp.name) / "bridge.json"
+        result = subprocess.run([sys.executable, str(bridge), "--url",
+                                 f"http://127.0.0.1:{source.server_port}",
+                                 "--token-file", str(credential), "--state-file", str(state),
+                                 "start", "--instance-id", "bridge:test", "--runtime", "generic",
+                                 "--provider", "test", "--model", "test"],
+                                text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("HTTP 302", result.stderr)
+        self.assertEqual(seen, [])
+        self.assertFalse(state.exists())
 
     def test_mailbox_replay_scopes_idempotency_and_retention(self):
         self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
@@ -458,6 +555,20 @@ class DelegationOfferTests(unittest.TestCase):
         self.assertEqual(self.call("POST", path + "/decline", receiver["sessionToken"])[1]["state"],
                          "declined")
         self.assertEqual(self.offer(sender, receiver, ref="another")[0], 201)
+
+    def test_self_reported_pause_capability_cannot_authorize_handoff(self):
+        _, sender = self.call("POST", "/api/v1/coordination/sessions", PRINCIPAL_TOKEN, {
+            "schemaVersion": 1, "instanceId": "opencode:sender", "runtime": "opencode",
+            "model": {"provider": "openai", "id": "example-model"},
+            "repository": "yalt/watchtower",
+            "capabilities": {"runtimeVersion": "2.0.32", "supportsSafePause": True}})
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        _, offered = self.offer(sender, receiver)
+        path = f'/api/v1/coordination/delegations/{offered["delegationId"]}'
+        status, response = self.call("POST", path + "/accept", receiver["sessionToken"])
+        self.assertEqual((status, response["code"]), (409, "UNSUPPORTED_RUNTIME"))
+        self.assertEqual(self.store.coordination_delegation(offered["delegationId"])["state"], "proposed")
+        self.assertEqual(self.bead["assignee"], "alice")
 
     def test_offer_rejects_untrusted_owner_and_cross_repo_recipient(self):
         _, sender = self.register("sender")
