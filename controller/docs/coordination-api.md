@@ -2,7 +2,7 @@
 
 Coordination is disabled by default. The owner provisions a separate coordination principal in `~/.config/vapula/config.json` with `python3 -m vapula.coordtoken laptop --repo 'yalt/*' --enable`. The default scopes are `register` and `discover`; to replace them, list every desired scope, for example `--scope register --scope discover`. The command prints the credential once, stores only its SHA-256 hash and requires a Vapula restart. Running it again rotates that principal's credential; `--revoke` removes it. Existing job API clients and team worker tokens get no coordination rights.
 
-The coordinator runs on Vapula's existing main port. A client bearer token with `register` scope calls `POST /api/v1/coordination/sessions` with JSON:
+The coordinator runs on Vapula's existing main port. The [pilot runbook](coordination-pilot.md) covers enrollment, recovery, revocation and read-only metrics. A client bearer token with `register` scope calls `POST /api/v1/coordination/sessions` with JSON:
 
 ```json
 {"schemaVersion":1,"instanceId":"opencode-session-123","runtime":"opencode","repository":"yalt/watchtower","model":{"provider":"gemini","id":"example-model"},"capabilities":{"supportsSafePause":false}}

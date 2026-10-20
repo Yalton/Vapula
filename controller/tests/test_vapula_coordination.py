@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from vapula import config, coordtoken, gitea, server
+from vapula import config, coordmetrics, coordtoken, gitea, server
 from vapula.config import Config, CoordinationConfig, CoordinationPrincipal
 from vapula.store import Store
 
@@ -109,6 +109,31 @@ class PresenceTests(unittest.TestCase):
         for token in (None, JOB_TOKEN):
             self.assertEqual(self.register("x", token=token)[0], 401)
         self.assertEqual(self.register("x", repo="private/project")[0], 403)
+
+    def test_revoked_principal_loses_active_session_after_config_reload(self):
+        _, old = self.register("revoked")
+        _, peer = self.register("kept", token=PEER_TOKEN)
+        self.assertEqual(len(self.call("GET", "/api/coordination/agents", cookie=True)[1]), 2)
+        self.app.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),
+        )))
+        self.assertEqual(self.call("GET", "/api/v1/coordination/agents", old["sessionToken"])[0], 401)
+        self.assertEqual(self.call("POST", f'/api/v1/coordination/sessions/{old["sessionId"]}/heartbeat',
+                                   old["sessionToken"], {"status": "idle"})[0], 401)
+        visible = self.call("GET", "/api/coordination/agents", cookie=True)[1]
+        self.assertEqual([row["sessionId"] for row in visible], [peer["sessionId"]])
+
+    def test_coordination_metrics_are_read_only(self):
+        self.register("observed")
+        before = self.store._rows("SELECT COUNT(*) AS n FROM coordination_sessions")[0]["n"]
+        first = coordmetrics.snapshot(self.store.path, at=self.now[0])
+        self.assertEqual(first["sessions"], {"active": 1, "stale": 0})
+        self.assertEqual(first["mailRecipients"]["queued"], 0)
+        self.now[0] += 31
+        second = coordmetrics.snapshot(self.store.path, at=self.now[0])
+        self.assertEqual(second["sessions"], {"active": 0, "stale": 1})
+        self.assertEqual(self.store._rows("SELECT COUNT(*) AS n FROM coordination_sessions")[0]["n"], before)
         _, first = self.register("x")
         _, second = self.register("z", token=OTHER_TOKEN, repo="other/project")
         self.assertEqual(len(self.call("GET", "/api/v1/coordination/agents", first["sessionToken"])[1]), 1)
