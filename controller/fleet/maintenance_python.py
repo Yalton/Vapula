@@ -22,7 +22,6 @@ import tomllib
 import urllib.error
 import urllib.parse
 
-from . import maintenance
 from .maintenance_ecosystems import ECOSYSTEMS, Component, DependencyGrowth, Inventory
 
 log = logging.getLogger(__name__)
@@ -638,7 +637,9 @@ class PythonEcosystem:
         is a note.
         """
         from .maintenance_upkeep import END_OF_SUPPORT, OWNER_DECISION, UpkeepFinding, UpkeepGap
-        fetch = fetch or maintenance.public_json
+        if fetch is None:
+            from .maintenance import public_json
+            fetch = public_json
         rows, answers, missing = [], {}, set()
 
         def info(url, name):

@@ -60,6 +60,14 @@ class GiteaFixture:
 
 
 class PolicyTests(unittest.TestCase):
+    def test_go_adapter_imports_first_in_fresh_process(self):
+        controller = Path(__file__).resolve().parents[1]
+        result = subprocess.run(
+            [sys.executable, "-I", "-c",
+             'import sys; sys.path.insert(0, "."); import fleet.maintenance_go'],
+            cwd=controller, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_owner_frequencies_issue_cap_and_optional_upstream_are_validated(self):
         block = {"enabled": True, "ecosystems": ["go"], "security_scan": "weekly",
                  "upkeep_scan": "weekly", "max_new_issues": 3}
