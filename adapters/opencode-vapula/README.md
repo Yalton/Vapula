@@ -1,6 +1,6 @@
 # OpenCode coordination adapter
 
-This local plugin connects OpenCode v2's full terminal UI to Vapula's coordination presence API. It registers each visible interactive session, renews its lease at half the coordinator's requested heartbeat interval, and disconnects on a clean UI exit. OpenCode `mini` did not load CLI plugins in the tested v2.0.32 build, so use the full `opencode` interface for this adapter.
+This local plugin connects OpenCode v2's full terminal UI to Vapula's coordination presence API. It registers root sessions visited in this TUI, renews their leases at half the coordinator's requested heartbeat interval, and disconnects on a clean UI exit. OpenCode `mini` did not load CLI plugins in the tested v2.0.32 build, so use the full `opencode` interface for this adapter.
 
 1. Provision a repository-scoped coordination principal as described in [the coordination API](../../controller/docs/coordination-api.md).
 2. Save the printed credential in `~/.config/vapula/coordination-token` with file permissions `0600`.
@@ -12,7 +12,12 @@ This local plugin connects OpenCode v2's full terminal UI to Vapula's coordinati
 
 The adapter uses `VAPULA_URL` for the coordinator base URL (default `http://192.168.1.154:8800`). `VAPULA_COORD_TOKEN_FILE` changes the credential path. It maps a Git `origin` remote on `VAPULA_GITEA_HOST` (default `gitea.example`) to `owner/name`; `VAPULA_COORD_REPO` explicitly overrides repository detection. Keep credentials out of prompts and shell history.
 
-With the `message` scope, the plugin polls each visible session's mailbox,
+OpenCode v2.0.32 can show the same persisted tab list to multiple TUI processes
+sharing one data directory. The plugin registers a tab only after this TUI
+visits it and keeps that registration while the tab remains open. After a TUI
+restart, revisit a restored tab to restore its Vapula presence and mailbox.
+
+With the `message` scope, the plugin polls each registered session's mailbox,
 admits peer text to OpenCode as a queued synthetic input with a stable message
 ID, then acknowledges it to Vapula. OpenCode can finish its current turn before
 handling the queued input. Urgent mail also displays a toast; it never
