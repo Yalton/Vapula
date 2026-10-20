@@ -2807,6 +2807,29 @@ class OwnerChoiceTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn("cannot read", detail)
 
+    def test_remove_refuses_unreadable_requirements_instead_of_crashing(self):
+        passed, detail = self.py_candidate(
+            {"requirements.txt": "shoutrrr==0.8.0\n"},
+            {"requirements.txt": b"\xff\n"}, "remove")
+        self.assertFalse(passed)
+        self.assertIn("cannot parse", detail)
+
+        passed, detail = self.py_candidate(
+            {"pyproject.toml": self.PYPROJECT},
+            {"pyproject.toml": "[project\n"}, "remove")
+        self.assertFalse(passed)
+        self.assertIn("cannot parse", detail)
+
+    def test_remove_refuses_unreadable_declarations_after_growth_check(self):
+        # The final direct-requirements read must also fail closed when an
+        # earlier growth check found no new dependency.
+        with patch.object(self.choice.maintenance, "_growth_refusal", return_value=""):
+            passed, detail = self.py_candidate(
+                {"requirements.txt": "shoutrrr==0.8.0\n"},
+                {"requirements.txt": b"\xff\n"}, "remove")
+        self.assertFalse(passed)
+        self.assertIn("cannot parse", detail)
+
     def test_pipfile_sources_are_refused(self):
         base = ('[[source]]\nurl = "https://pypi.org/simple"\nverify_ssl = true\nname = "pypi"\n\n'
                 '[packages]\nshoutrrr = "==0.8.0"\n')
