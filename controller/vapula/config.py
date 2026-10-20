@@ -47,7 +47,7 @@ TEAM_LIMITS = {"pieces": 12, "lead_runs": 25, "invalid_batches": 2, "review_roun
 MAX_MESSAGE_CHARS = 16000
 TEAM_ALIASES = {"budget": "worker_budget"}  # the old name of a key, still accepted
 MAX_OPEN_JOBS = 10  # a client's default cap on jobs that are not done
-COORD_SCOPES = {"register", "discover", "message", "delegate:offer", "delegate:accept", "spawn:request"}
+COORD_SCOPES = {"register", "discover", "message", "beads:claim", "delegate:offer", "delegate:accept", "spawn:request"}
 
 
 class ConfigError(ValueError):
@@ -291,8 +291,8 @@ def _coordination(raw) -> CoordinationConfig:
         beads_actor = entry.get("beads_actor", "")
         if (not isinstance(beads_actor, str) or beads_actor in {"fleet", "vapula"}
                 or (beads_actor and not CLIENT_NAME.fullmatch(beads_actor))
-                or ("delegate:offer" in scopes and not beads_actor)):
-            raise ConfigError(f"coordination principal {pid}: delegation needs a trusted beads_actor")
+                or (("delegate:offer" in scopes or "beads:claim" in scopes) and not beads_actor)):
+            raise ConfigError(f"coordination principal {pid}: Beads work needs a trusted beads_actor")
         principals.append(CoordinationPrincipal(pid, digest, tuple(repos), tuple(scopes), tuple(contacts),
                                                 beads_actor))
     if len({p.id for p in principals}) != len(principals) or len({p.token_sha256 for p in principals}) != len(principals):

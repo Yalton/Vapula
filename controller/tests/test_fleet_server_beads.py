@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import shutil
 import socket
@@ -12,12 +13,16 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
 from fleet import beads, server_beads
+from vapula import config as vapula_config, server as vapula_server
+from vapula.store import Store
 from real_bd import native_bd
 
 REAL_BD = native_bd()
@@ -639,6 +644,106 @@ class RealServerTests(_RealServerCase):
             self.assertEqual(server_beads.show("itest", task)["assignee"], "receiver")
             self.assertFalse(server_beads.guarded_transfer_existing("itest", task, "sender", "other"))
             self.assertEqual(server_beads.show("itest", task)["assignee"], "receiver")
+
+    def test_coordinator_sessions_share_blocker_aware_claim(self):
+        with self.as_stub(0):
+            blocker = server_beads.run("itest", ["create", "Active prerequisite", "--silent"]).strip()
+            server_beads.run("itest", ["update", blocker, "--claim"], actor="fleet")
+            blocked = server_beads.run("itest", ["create", "Blocked work", "-p", "0", "--silent"]).strip()
+            server_beads.run("itest", ["dep", "add", blocked, blocker])
+            task = server_beads.run("itest", ["create", "Shared task", "-p", "1", "--silent"]).strip()
+            token_a, token_b = "shared-a-secret", "shared-b-secret"
+            principals = tuple(vapula_config.CoordinationPrincipal(
+                name, hashlib.sha256(token.encode()).hexdigest(), ("yalt/shared",),
+                ("register", "beads:claim"), beads_actor=name)
+                for name, token in (("alice", token_a), ("bob", token_b)))
+            cfg = vapula_config.Config((), (), "x:y", 2,
+                                        coordination=vapula_config.CoordinationConfig(True, 10, 30, principals))
+            store_path = self.root / "coordination.db"
+            store = Store(store_path)
+            self.addCleanup(store.close)
+            engine = MagicMock()
+            engine.git.settings.return_value = {"beads": {"database": "itest"}}
+            app = vapula_server.App(cfg, store, engine, wake=threading.Event(), ui_dir=None,
+                                    resolve_coord_repo=lambda repo: repo)
+            listeners = []
+            listener_thread = threading.Thread(target=vapula_server.serve, args=(app, "127.0.0.1", 0),
+                                               kwargs={"on_ready": listeners.append}, daemon=True)
+            listener_thread.start()
+            for _ in range(1000):
+                if listeners:
+                    break
+                time.sleep(.001)
+            self.assertTrue(listeners)
+            self.addCleanup(listeners[0].server_close)
+            self.addCleanup(listeners[0].shutdown)
+            base = f"http://127.0.0.1:{listeners[0].server_port}"
+
+            def call(method, path, token, body=None, *, current=app):
+                headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+                data = json.dumps(body).encode() if body is not None else None
+                if current is not app:
+                    status, _, response = current.handle(method, path, headers, data or b"")
+                    return status, json.loads(response)
+                request = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+                try:
+                    with urllib.request.urlopen(request, timeout=20) as response:
+                        return response.status, json.load(response)
+                except urllib.error.HTTPError as error:
+                    try:
+                        return error.code, json.load(error)
+                    finally:
+                        error.close()
+
+            sessions = []
+            for name, token in (("alice", token_a), ("bob", token_b)):
+                status, issued = call("POST", "/api/v1/coordination/sessions", token, {
+                    "schemaVersion": 1, "instanceId": name, "runtime": "opencode",
+                    "repository": "yalt/shared", "model": {}, "capabilities": {}})
+                self.assertEqual(status, 201)
+                sessions.append(issued["sessionToken"])
+            for token in sessions:
+                status, ready = call("GET", "/api/v1/coordination/beads/ready?repository=yalt/shared", token)
+                self.assertEqual(status, 200)
+                self.assertIn(task, [row["beadId"] for row in ready["beads"]])
+                self.assertNotIn(blocked, [row["beadId"] for row in ready["beads"]])
+            barrier = threading.Barrier(2)
+            results = []
+
+            def claim(token, ref):
+                barrier.wait()
+                results.append((token, ref, call("POST", "/api/v1/coordination/beads/claim", token,
+                                                 {"repository": "yalt/shared", "clientRef": ref})))
+
+            workers = [threading.Thread(target=claim, args=(token, f"claim-{index}"))
+                       for index, token in enumerate(sessions)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(35)
+                self.assertFalse(worker.is_alive())
+            self.assertEqual([result[2][0] for result in results], [200, 200])
+            self.assertEqual(sum(result[2][1]["bead"] is not None for result in results), 1)
+            owner_token, owner_ref, (_, claimed) = next(result for result in results if result[2][1]["bead"])
+            self.assertEqual(claimed["bead"]["beadId"], task)
+            other_token = next(token for token in sessions if token != owner_token)
+            for token in sessions:
+                status, visible = call("GET", f"/api/v1/coordination/beads/{task}?repository=yalt/shared", token)
+                self.assertEqual(status, 200)
+                self.assertEqual(visible["bead"]["assignee"], claimed["bead"]["assignee"])
+            self.assertEqual(server_beads.show("itest", task)["assignee"], claimed["bead"]["assignee"])
+            reopened = Store(store_path)
+            self.addCleanup(reopened.close)
+            restarted_app = vapula_server.App(cfg, reopened, engine, wake=threading.Event(), ui_dir=None,
+                                              resolve_coord_repo=lambda repo: repo)
+            self.assertEqual(call("POST", "/api/v1/coordination/beads/claim", owner_token,
+                                  {"repository": "yalt/shared", "clientRef": owner_ref},
+                                  current=restarted_app)[1]["bead"]["beadId"], task)
+            self.assertEqual(call("POST", f"/api/v1/coordination/beads/{task}/heartbeat", owner_token,
+                                  {"repository": "yalt/shared"})[0], 200)
+            self.assertEqual(call("POST", f"/api/v1/coordination/beads/{task}/heartbeat", other_token,
+                                  {"repository": "yalt/shared"})[1]["code"], "BEAD_NOT_HELD")
+            self.assertIsNone(server_beads.show("itest", blocked).get("assignee"))
 
     def test_a_claim_skips_an_epic_for_the_task_behind_it(self):
         with self.as_stub(0):

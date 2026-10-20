@@ -19,7 +19,7 @@ import threading
 import time
 import weakref
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -204,6 +204,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS coordination_delegation_active
   WHERE state IN ('proposed', 'accepted', 'preparing', 'committed');
 CREATE INDEX IF NOT EXISTS coordination_delegation_expiry
   ON coordination_delegations (state, expires_at);
+CREATE TABLE IF NOT EXISTS coordination_claims (
+  principal_id TEXT NOT NULL, client_ref TEXT NOT NULL, repo TEXT NOT NULL,
+  session_id TEXT NOT NULL, actor TEXT NOT NULL, state TEXT NOT NULL,
+  bead_id TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL,
+  PRIMARY KEY (principal_id, client_ref));
+CREATE UNIQUE INDEX IF NOT EXISTS coordination_claim_pending
+  ON coordination_claims (principal_id) WHERE state = 'pending';
 """
 ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation",
                   "opencode_turn_id", "opencode_user_id", "opencode_started_ms", "starting_sha", "stage",
@@ -620,6 +627,60 @@ class Store:
     def coordination_live(self, *, at):
         return self._rows("SELECT * FROM coordination_sessions WHERE ended_at IS NULL AND expires_at > ? "
                           "ORDER BY repo, started_at, id", (at,))
+
+    @contextmanager
+    def _durable_claim_transaction(self):
+        """Sync claim ledger commits before/after a separate Beads mutation."""
+        with closing(self._connect()) as db:
+            db.execute("PRAGMA synchronous=FULL")
+            if db.execute("PRAGMA synchronous").fetchone()[0] != 2:
+                raise RuntimeError("durable claim ledger unavailable")
+            try:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    yield db
+            finally:
+                db.execute("PRAGMA synchronous=NORMAL")
+
+    def coordination_claim_begin(self, session, repo, actor, client_ref, *, clock):
+        """Reserve one external Beads claim attempt before invoking bd.
+
+        A pending row is intentionally not retried after a crash or lost bd
+        reply: the claim may already have committed in the other database.
+        """
+        with self._durable_claim_transaction() as db:
+            at = clock()
+            old = db.execute("SELECT * FROM coordination_claims WHERE principal_id = ? AND client_ref = ?",
+                             (session["principal_id"], client_ref)).fetchone()
+            if old:
+                row = dict(old)
+                return ("replayed" if row["repo"] == repo and row["actor"] == actor else "conflict"), row
+            live = db.execute("SELECT 1 FROM coordination_sessions WHERE id = ? AND credential_hash = ? "
+                              "AND ended_at IS NULL AND expires_at > ? AND repo = ?",
+                              (session["id"], session["credential_hash"], at, repo)).fetchone()
+            if not live:
+                return "session_expired", None
+            try:
+                db.execute("INSERT INTO coordination_claims (principal_id, client_ref, repo, session_id, actor, "
+                           "state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+                           (session["principal_id"], client_ref, repo, session["id"], actor, at, at))
+            except sqlite3.IntegrityError:
+                return "pending", None
+            return "created", None
+
+    def coordination_claim_finish(self, principal_id, client_ref, state, bead_id, *, clock):
+        assert state in {"claimed", "empty"}
+        with self._durable_claim_transaction() as db:
+            changed = db.execute("UPDATE coordination_claims SET state = ?, bead_id = ?, updated_at = ? "
+                                 "WHERE principal_id = ? AND client_ref = ? AND state = 'pending'",
+                                 (state, bead_id, clock(), principal_id, client_ref))
+            if changed.rowcount != 1:
+                raise RuntimeError("claim reservation vanished before result was recorded")
+
+    def coordination_claim(self, principal_id, client_ref):
+        rows = self._rows("SELECT * FROM coordination_claims WHERE principal_id = ? AND client_ref = ?",
+                          (principal_id, client_ref))
+        return rows[0] if rows else None
 
     def coordination_delegation(self, delegation_id, *, clock=None):
         if clock is not None:

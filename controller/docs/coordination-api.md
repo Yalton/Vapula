@@ -40,6 +40,35 @@ request using it returns `CLIENT_REF_CONFLICT`. Sender and recipient can read
 `UNSUPPORTED_RUNTIME` and does not change Beads ownership. The handoff gate remains closed
 until the sender pause and origin workspace execution path are verified.
 
+## Shared Beads claims
+
+For an enrolled repository, principals with `beads:claim` and a unique operator-set
+`beads_actor` can use the coordinator as their Beads client. Every call resolves the
+origin repository and uses its **existing shared server database**. A local Beads
+copy that syncs later does not provide the same immediate claim visibility.
+
+- `GET /api/v1/coordination/beads/ready?repository=owner/name` lists ready tasks.
+- `POST /api/v1/coordination/beads/claim` with
+  `{"repository":"owner/name","clientRef":"unique-request-id"}` atomically claims the
+  first ready non-epic task for the trusted actor. It returns `{"bead":null}` when
+  none is ready. Reuse the same `clientRef` after a lost response; it will not
+  claim another task.
+- `GET /api/v1/coordination/beads/{beadId}?repository=owner/name` reads the
+  authoritative status and assignee, visible to every authorized session.
+- While working, `POST /api/v1/coordination/beads/{beadId}/heartbeat` with
+  `{"repository":"owner/name"}` renews that actor's Beads lease. A `BEAD_NOT_HELD`
+  response means the agent must stop editing and reconcile ownership.
+
+The session must be live and registered to that repository, and claims require
+repository write authorization. If a claim's outcome is uncertain across the
+Beads/SQLite boundary, the coordinator returns `CLAIM_UNCERTAIN` and will not
+repeat it automatically. A pending result also blocks that principal's new
+claim requests; an operator must inspect Beads and reconcile the record before
+that principal can claim again. Automatic repair is not yet available.
+Presence heartbeats and Beads lease heartbeats are separate. External harnesses
+must call the latter while editing. A claim does not enable live handoff:
+`/delegations/{id}/accept` remains unsupported until the strict sender drain is proven.
+
 ## Managed help
 
 A principal granted `spawn:request` must also have an explicit contact allowlist. Provision it with

@@ -17,6 +17,7 @@ import hmac
 import mimetypes
 import re
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -342,6 +343,11 @@ class App:
                 "state": row["state"], "reason": row["reason"], "errorCode": row["error_code"] or None,
                 "expiresAt": row["expires_at"]}
 
+    @staticmethod
+    def _coord_bead_view(row):
+        return {"beadId": row["id"], "title": row.get("title", ""), "status": row.get("status", ""),
+                "assignee": row.get("assignee") or None}
+
     def _coord_api(self, method, path, headers, body, *, query=None):
         coordination = self.cfg.coordination
         if not coordination.enabled:
@@ -386,6 +392,118 @@ class App:
         session, principal = self._coord_session(token)
         if session is None:
             return self.unauthorized()
+        bead_match = re.fullmatch(r"/api/v1/coordination/beads/([A-Za-z0-9_.-]{1,128})(?:/(heartbeat))?", path)
+        ready = method == "GET" and path == "/api/v1/coordination/beads/ready"
+        show_bead = method == "GET" and bead_match and not bead_match.group(2) and not ready
+        heartbeat_bead = method == "POST" and bead_match and bead_match.group(2) == "heartbeat"
+        claim_bead = method == "POST" and path == "/api/v1/coordination/beads/claim"
+        if ready or show_bead or heartbeat_bead or claim_bead:
+            if not principal.allows("beads:claim") or not principal.beads_actor:
+                return self._json(403, {"code": "BEADS_NOT_ALLOWED", "error": "Beads access not allowed"})
+            if ready or show_bead:
+                values = (query or {}).get("repository", [])
+                if len(values) != 1 or set(query or {}) != {"repository"}:
+                    return self._json(400, {"error": "repository required"})
+                requested_repo = values[0]
+            else:
+                try:
+                    payload = json.loads(body or b"null")
+                except ValueError:
+                    return self._json(400, {"error": "invalid JSON"})
+                expected = {"repository", "clientRef"} if claim_bead else {"repository"}
+                if not isinstance(payload, dict) or set(payload) != expected:
+                    return self._json(400, {"error": "invalid Beads request"})
+                requested_repo = payload["repository"]
+                if claim_bead and (not isinstance(payload["clientRef"], str)
+                                   or not 1 <= len(payload["clientRef"]) <= 128
+                                   or not payload["clientRef"].isprintable()):
+                    return self._json(400, {"error": "invalid clientRef"})
+            repo, error = self._coord_repo(requested_repo, principal)
+            if error:
+                return error
+            if not repo or session["repo"] != repo:
+                return self._json(403, {"code": "REPOSITORY_UNAVAILABLE", "error": "repository unavailable"})
+            try:
+                settings = self.engine.git.settings(repo)
+                database = project.beads_database(settings) if isinstance(settings, dict) else None
+                if not database:
+                    return self._json(409, {"code": "BEADS_NOT_ENROLLED", "error": "origin Beads not enrolled"})
+                if claim_bead or heartbeat_bead:
+                    try:
+                        writable = self.can_write(repo)
+                    except GiteaError:
+                        writable = False
+                    if not writable:
+                        return self._json(403, {"code": "REPOSITORY_UNAVAILABLE",
+                                                "error": "repository unavailable"})
+                if claim_bead:
+                    # Reject a missing origin database before recording a pending
+                    # external mutation. This probe never initializes Beads.
+                    server_beads.existing_stub(database)
+                    result, prior = self.store.coordination_claim_begin(
+                        session, repo, principal.beads_actor, payload["clientRef"], clock=self.coord_clock)
+                    if result == "conflict":
+                        return self._json(409, {"code": "CLIENT_REF_CONFLICT", "error": "clientRef already used"})
+                    if result == "session_expired":
+                        return self._json(409, {"code": "SESSION_EXPIRED", "error": "session expired"})
+                    if result == "pending" or result == "replayed" and prior["state"] == "pending":
+                        return self._json(409, {"code": "CLAIM_UNCERTAIN",
+                                                "error": "prior claim outcome needs reconciliation"})
+                    if result == "replayed" and prior["state"] == "empty":
+                        return self._json(200, {"bead": None, "created": False})
+                    if result == "replayed":
+                        rows = server_beads.run_existing_json(database, ["show", prior["bead_id"]])
+                    else:
+                        raw = server_beads.run_existing(
+                            database, ["ready", "--claim", "--exclude-type", "epic", "--exclude-label",
+                                       ",".join(server_beads.EXCLUDED_LABELS), "--json"],
+                            actor=principal.beads_actor)
+                        # A successful command with no usable reply may have
+                        # committed a claim. Only explicit JSON [] means empty.
+                        if not raw.strip():
+                            return self._json(503, {"code": "CLAIM_UNCERTAIN", "error": "empty claim reply"})
+                        rows = json.loads(raw)
+                        if not isinstance(rows, list) or len(rows) > 1:
+                            return self._json(503, {"code": "CLAIM_UNCERTAIN", "error": "invalid claim result"})
+                        row = rows[0] if rows else None
+                        if rows and (not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                                     or row.get("status") != "in_progress"
+                                     or row.get("assignee") != principal.beads_actor):
+                            return self._json(503, {"code": "CLAIM_UNCERTAIN", "error": "invalid claim result"})
+                        self.store.coordination_claim_finish(
+                            principal.id, payload["clientRef"], "claimed" if row else "empty",
+                            row["id"] if row else "", clock=self.coord_clock)
+                    row = rows[0] if isinstance(rows, list) and rows else None
+                    if result == "replayed" and (not isinstance(row, dict) or row.get("id") != prior["bead_id"]
+                                                 or row.get("status") != "in_progress"
+                                                 or row.get("assignee") != principal.beads_actor):
+                        return self._json(409, {"code": "CLAIM_NO_LONGER_HELD", "error": "claim no longer held"})
+                    return self._json(200, {"bead": None if row is None else self._coord_bead_view(row),
+                                            "created": result == "created"})
+                if heartbeat_bead:
+                    try:
+                        server_beads.run_existing(database, ["heartbeat", bead_match.group(1)],
+                                                  actor=principal.beads_actor)
+                    except subprocess.CalledProcessError:
+                        return self._json(409, {"code": "BEAD_NOT_HELD", "error": "Bead claim not held"})
+                    return self._json(200, {"ok": True})
+                rows = server_beads.run_existing_json(
+                    database, ["ready", "--exclude-type", "epic", "--exclude-label",
+                               ",".join(server_beads.EXCLUDED_LABELS)] if ready else ["show", bead_match.group(1)])
+            except server_beads.NotEnrolled:
+                return self._json(409, {"code": "BEADS_NOT_ENROLLED", "error": "Beads database not enrolled"})
+            except Exception:
+                return self._json(503, {"code": "CLAIM_UNCERTAIN" if claim_bead else "BEADS_UNAVAILABLE",
+                                        "error": "origin Beads unavailable"})
+            if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                                                  for row in rows):
+                return self._json(503, {"code": "BEADS_UNAVAILABLE", "error": "invalid Beads response"})
+            if ready:
+                return self._json(200, {"beads": [self._coord_bead_view(row) for row in rows]})
+            row = rows[0] if rows else None
+            if row is None or row["id"] != bead_match.group(1):
+                return self._json(404, {"code": "BEAD_UNAVAILABLE", "error": "Bead unavailable"})
+            return self._json(200, {"bead": self._coord_bead_view(row)})
         if path == "/api/v1/coordination/delegations" and method == "POST":
             if not principal.allows("delegate:offer") or not principal.beads_actor:
                 return self._json(403, {"code": "DELEGATION_NOT_ALLOWED", "error": "delegation not allowed"})

@@ -21,7 +21,7 @@ def main(argv=None, path=None):
     parser.add_argument("--contact", action="append", default=None,
                         help="managed contact allowed for spawn:request; repeatable")
     parser.add_argument("--beads-actor", default=None,
-                        help="trusted Beads assignee for delegation; unique per principal")
+                        help="trusted Beads assignee for claims and delegation; unique per principal")
     parser.add_argument("--enable", action="store_true", help="enable coordination routes")
     parser.add_argument("--revoke", action="store_true", help="remove the principal and invalidate sessions on restart")
     args = parser.parse_args(argv)

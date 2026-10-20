@@ -541,6 +541,99 @@ class PresenceTests(unittest.TestCase):
                        capture_output=True, text=True, check=True, timeout=30)
 
 
+class SharedBeadsApiTests(unittest.TestCase):
+    call = PresenceTests.call
+    register = PresenceTests.register
+
+    def setUp(self):
+        PresenceTests.setUp(self)
+        self.app.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
+                                  ("register", "beads:claim"), beads_actor="alice"),
+            CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",), ("register",)),
+        )))
+        self.app.engine.git.settings.return_value = {"beads": {"database": "watchtower"}}
+
+    def test_claim_requires_scope_matching_session_repository_and_enrollment(self):
+        _, owner = self.register("owner")
+        _, peer = self.register("peer", token=PEER_TOKEN)
+        claim = {"repository": "yalt/watchtower", "clientRef": "first-claim"}
+        path = "/api/v1/coordination/beads/claim"
+        self.assertEqual(self.call("POST", path, peer["sessionToken"], claim)[1]["code"],
+                         "BEADS_NOT_ALLOWED")
+        _, elsewhere = self.register("elsewhere", repo="yalt/other")
+        self.assertEqual(self.call("POST", path, elsewhere["sessionToken"], claim)[1]["code"],
+                         "REPOSITORY_UNAVAILABLE")
+        self.assertEqual(self.call("POST", path, owner["sessionToken"],
+                                   {"repository": "other/project", "clientRef": "first-claim"})[0], 403)
+        self.app.engine.git.settings.return_value = {}
+        self.assertEqual(self.call("POST", path, owner["sessionToken"], claim)[1]["code"],
+                         "BEADS_NOT_ENROLLED")
+        self.assertEqual(self.call("GET", "/api/v1/coordination/beads/ready?repository=yalt/watchtower",
+                                   owner["sessionToken"])[1]["code"], "BEADS_NOT_ENROLLED")
+        self.app.engine.git.settings.return_value = {"beads": {"database": "missing"}}
+        with patch("vapula.server.server_beads.existing_stub", side_effect=server.server_beads.NotEnrolled):
+            self.assertEqual(self.call("POST", path, owner["sessionToken"], claim)[1]["code"],
+                             "BEADS_NOT_ENROLLED")
+        self.assertIsNone(self.store.coordination_claim("workstation", "first-claim"))
+
+    def test_uncertain_external_claim_is_not_retried(self):
+        _, owner = self.register("owner")
+        claim = {"repository": "yalt/watchtower", "clientRef": "lost-reply"}
+        with patch("vapula.server.server_beads.existing_stub"), patch(
+                "vapula.server.server_beads.run_existing", side_effect=TimeoutError):
+            self.assertEqual(self.call("POST", "/api/v1/coordination/beads/claim",
+                                       owner["sessionToken"], claim)[1]["code"], "CLAIM_UNCERTAIN")
+        self.assertEqual(self.call("POST", "/api/v1/coordination/beads/claim",
+                                   owner["sessionToken"], claim)[1]["code"], "CLAIM_UNCERTAIN")
+        self.assertEqual(self.call("POST", "/api/v1/coordination/beads/claim", owner["sessionToken"],
+                                   {**claim, "clientRef": "new-request"})[1]["code"], "CLAIM_UNCERTAIN")
+
+    def test_blank_claim_reply_is_uncertain_but_explicit_empty_list_is_final(self):
+        _, owner = self.register("owner")
+        path = "/api/v1/coordination/beads/claim"
+        with patch("vapula.server.server_beads.existing_stub"), patch(
+                "vapula.server.server_beads.run_existing", return_value="") as claim_command:
+            first = {"repository": "yalt/watchtower", "clientRef": "blank-reply"}
+            self.assertEqual(self.call("POST", path, owner["sessionToken"], first)[1]["code"],
+                             "CLAIM_UNCERTAIN")
+            self.assertEqual(self.call("POST", path, owner["sessionToken"], first)[1]["code"],
+                             "CLAIM_UNCERTAIN")
+            self.assertEqual(self.call("POST", path, owner["sessionToken"],
+                                       {**first, "clientRef": "another"})[1]["code"], "CLAIM_UNCERTAIN")
+            self.assertEqual(claim_command.call_count, 1)
+        self.assertEqual(self.store.coordination_claim("workstation", "blank-reply")["state"], "pending")
+
+        # A different principal can still get an explicitly empty ready queue.
+        self.app.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            *self.app.cfg.coordination.principals,
+            CoordinationPrincipal("second", digest(OTHER_TOKEN), ("yalt/*",),
+                                  ("register", "beads:claim"), beads_actor="bob"),
+        )))
+        _, second = self.register("second", token=OTHER_TOKEN)
+        with patch("vapula.server.server_beads.existing_stub"), patch(
+                "vapula.server.server_beads.run_existing", return_value="[]"):
+            response = self.call("POST", path, second["sessionToken"],
+                                 {"repository": "yalt/watchtower", "clientRef": "nothing-ready"})
+        self.assertEqual(response, (200, {"bead": None, "created": True}))
+        self.assertEqual(self.store.coordination_claim("second", "nothing-ready")["state"], "empty")
+
+    def test_nonempty_malformed_claim_reply_stays_uncertain(self):
+        _, owner = self.register("owner")
+        path = "/api/v1/coordination/beads/claim"
+        body = {"repository": "yalt/watchtower", "clientRef": "null-row"}
+        with patch("vapula.server.server_beads.existing_stub"), patch(
+                "vapula.server.server_beads.run_existing", return_value="[null]") as claim_command:
+            self.assertEqual(self.call("POST", path, owner["sessionToken"], body)[1]["code"],
+                             "CLAIM_UNCERTAIN")
+            self.assertEqual(self.call("POST", path, owner["sessionToken"], body)[1]["code"],
+                             "CLAIM_UNCERTAIN")
+            self.assertEqual(self.call("POST", path, owner["sessionToken"],
+                                       {**body, "clientRef": "later"})[1]["code"], "CLAIM_UNCERTAIN")
+            self.assertEqual(claim_command.call_count, 1)
+        self.assertEqual(self.store.coordination_claim("workstation", "null-row")["state"], "pending")
+
+
 class DelegationOfferTests(unittest.TestCase):
     call = PresenceTests.call
     register = PresenceTests.register
@@ -691,8 +784,14 @@ class CredentialTests(unittest.TestCase):
                                      "--scope", "delegate:offer"], path=path)
                 coordtoken.main(["sender", "--repo", "owner/*", "--scope", "register",
                                  "--scope", "delegate:offer", "--beads-actor", "agent-sender"], path=path)
+                with self.assertRaisesRegex(SystemExit, "trusted beads_actor"):
+                    coordtoken.main(["claimer", "--repo", "owner/*", "--scope", "register",
+                                     "--scope", "beads:claim"], path=path)
+                coordtoken.main(["claimer", "--repo", "owner/*", "--scope", "register",
+                                 "--scope", "beads:claim", "--beads-actor", "agent-claimer"], path=path)
             loaded = config.load(path, agent_ids=set())
-            self.assertEqual(loaded.coordination.principals[0].beads_actor, "agent-sender")
+            self.assertEqual({p.beads_actor for p in loaded.coordination.principals},
+                             {"agent-sender", "agent-claimer"})
             raw = json.loads(path.read_text())
             raw["coordination"]["principals"].append({**raw["coordination"]["principals"][0],
                                                            "id": "other", "token_sha256": digest(OTHER_TOKEN)})
