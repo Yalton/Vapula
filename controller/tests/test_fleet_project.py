@@ -227,6 +227,15 @@ class MaintenanceLiveCheckTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.rejects("maintenance.scenario.path", host=self.HOST, scenario=scenario)
 
+    def test_scenario_dockerfile_is_an_optional_repository_relative_path(self):
+        scenario = {**self.SCENARIO, "dockerfile": "scripts/live-check.Dockerfile"}
+        self.assertEqual(project.maintenance_policy(
+            self.policy(host=self.HOST, scenario=scenario))["scenario"], scenario)
+        for path in ("", "/Dockerfile", "../Dockerfile", "scripts/../Dockerfile", 3, None):
+            with self.subTest(path=path):
+                self.rejects("maintenance.scenario.dockerfile", host=self.HOST,
+                             scenario={**self.SCENARIO, "dockerfile": path})
+
     def test_scenario_needs_at_least_one_step(self):
         for steps in ([], None, "start it", {"name": "x", "source": "README.md"}):
             scenario = {**self.SCENARIO, "steps": steps}

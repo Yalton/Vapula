@@ -295,9 +295,30 @@ class RunScenarioTests(unittest.TestCase):
         self.assertLess(pull, self.index(calls, lambda c: c[:2] == ["network", "disconnect"]))
         self.assertFalse(any(call[0] == "exec" and "build" in call for call in calls))
 
+    def test_explicit_dockerfile_builds_the_checked_out_program_before_network_cut(self):
+        (self.repo / "Dockerfile").unlink()
+        (self.repo / "scripts" / "live-check.Dockerfile").write_text("FROM scratch\n")
+        policy = {**POLICY, "scenario": {**POLICY["scenario"],
+                                        "dockerfile": "scripts/live-check.Dockerfile"}}
+        result = live_check.run_scenario(self.repo, policy, "29")
+        self.assertTrue(result.passed, result.log)
+        calls = self.calls()
+        build = self.index(calls, lambda c: c[0] == "exec" and "build" in c)
+        self.assertEqual(calls[build][-6:], ["build", "--file", "scripts/live-check.Dockerfile",
+                                           "--tag", live_check.PROGRAM_IMAGE, "."])
+        self.assertLess(build, self.index(calls, lambda c: c[:2] == ["network", "disconnect"]))
+
+    def test_missing_explicit_dockerfile_is_setup_before_sandbox_creation(self):
+        policy = {**POLICY, "scenario": {**POLICY["scenario"],
+                                        "dockerfile": "scripts/missing.Dockerfile"}}
+        result = live_check.run_scenario(self.repo, policy, "29")
+        self.assertEqual(result.reason, live_check.SETUP)
+        self.assertEqual(self.calls(), [])
+
 
     def test_an_unsafe_path_or_image_is_setup_and_runs_no_docker(self):
         bad = [{"path": "../outside.sh"}, {"path": "/etc/passwd"}, {"path": "scripts/../x.sh"},
+               {"dockerfile": "../outside.Dockerfile"},
                {"images": ["--privileged"]}, {"images": ["a b"]}, {"images": "alpine"},
                {"images": ["alpine"] * 5}]
         for change in bad:
