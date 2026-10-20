@@ -17,8 +17,10 @@ presence.request = async (...args) => {
 }
 const client = { session: { async synthetic(input) {
   const output = execFileSync("opencode", ["api", "--standalone", "session.synthetic",
-    "--param", `sessionID=${input.path.sessionID}`,
-    "--data", JSON.stringify({ ...input.body, resume: false })], { encoding: "utf8" })
+    "--param", `sessionID=${input.sessionID}`,
+    "--data", JSON.stringify({ id: input.id, text: input.text,
+      description: input.description, metadata: input.metadata,
+      delivery: input.delivery, resume: false })], { encoding: "utf8" })
   return JSON.parse(output)
 } } }
 const mailbox = new Mailbox({ presence, client })

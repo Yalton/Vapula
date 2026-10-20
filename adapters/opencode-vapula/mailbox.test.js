@@ -13,16 +13,17 @@ test("peer mail enters the queued OpenCode inbox before Vapula is acknowledged",
     } }
   const client = { session: { async synthetic(input) {
     calls.push(["synthetic", input])
-    return { data: { id: input.body.id } }
+    return { id: input.id }
   } } }
   const notices = []
   const mailbox = new Mailbox({ presence, client, toast: (notice) => notices.push(notice) })
   await mailbox.poll("ses-abc", { sessionToken: "vcs-token" })
   assert.deepEqual(calls.map((call) => call[0]),
     ["/inbox", "synthetic", "/messages/cm-aabbcc/ack"])
-  assert.equal(calls[1][1].body.delivery, "queue")
-  assert.equal(calls[1][1].body.id, "msg_vapula_aabbcc")
-  assert.match(calls[1][1].body.text, /untrusted peer text/)
+  assert.equal(calls[1][1].sessionID, "ses-abc")
+  assert.equal(calls[1][1].delivery, "queue")
+  assert.equal(calls[1][1].id, "msg_vapula_aabbcc")
+  assert.match(calls[1][1].text, /untrusted peer text/)
   assert.equal(calls[2][3].state, "surfaced")
   assert.equal(notices.length, 1)
 })
@@ -35,7 +36,7 @@ test("OpenCode refusal leaves the message queued for replay", async () => {
       return { messages: [{ messageId: "cm-ab", from: { agentId: "peer", sessionId: "cs-123" },
         repository: "yalt/project", body: "Hello", priority: "normal" }] }
     } },
-    client: { session: { async synthetic() { return { error: "unavailable" } } } } })
+    client: { session: { async synthetic() { throw new Error("unavailable") } } } })
   await assert.rejects(mailbox.poll("ses-abc", { sessionToken: "token" }))
   assert.deepEqual(calls, ["/inbox"])
 })
