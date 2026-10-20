@@ -575,6 +575,53 @@ class RealServerTests(_RealServerCase):
             thread.join(60)
         self.assertEqual(sum(1 for row in results if row), 1)
 
+    def test_guarded_live_transfer_has_one_winner_and_fences_scanner(self):
+        """Real Beads 1.3 server: dependencies, scanner claim, two writers, stale guard."""
+        with self.as_stub(0):
+            blocker = server_beads.run("itest", ["create", "Finish prerequisite", "--silent"]).strip()
+            task = server_beads.run("itest", ["create", "Transfer candidate", "--silent"]).strip()
+            server_beads.run("itest", ["dep", "add", task, blocker])
+            self.assertNotIn(task, [row["id"] for row in server_beads.run_json("itest", ["ready"])])
+            server_beads.run("itest", ["close", blocker])
+            claimed = server_beads.claim("itest")
+            self.assertEqual(claimed["id"], task)
+            self.assertTrue(server_beads.heartbeat("itest", task))
+        with self.as_stub(1):
+            server_beads.stub("itest")
+        stubs = [root / "server-itest" for root in self.roots]
+        barrier = threading.Barrier(2)
+        outcomes = []
+
+        def transfer(index):
+            actor = f"agent-{index}"
+            barrier.wait()
+            result = subprocess.run(
+                [REAL_BD, "-C", str(stubs[index]), "--actor", actor, "update", task,
+                 "--if-assignee", "fleet", "-a", actor],
+                capture_output=True, text=True, timeout=30)
+            outcomes.append((actor, result.returncode, result.stderr))
+
+        threads = [threading.Thread(target=transfer, args=(index,)) for index in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(35)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(sorted(result[1] for result in outcomes), [0, 13], outcomes)
+        winner = next(actor for actor, code, _ in outcomes if code == 0)
+        with self.as_stub(0):
+            self.assertEqual(server_beads.show("itest", task)["assignee"], winner)
+            self.assertFalse(server_beads.heartbeat("itest", task))
+            self.assertFalse(server_beads.release("itest", task, "stale scanner"))
+            self.assertIsNone(server_beads.claim("itest"))
+        stale = subprocess.run(
+            [REAL_BD, "-C", str(stubs[0]), "--actor", "outsider", "update", task,
+             "--if-assignee", "fleet", "-a", "outsider"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(stale.returncode, 13)
+        with self.as_stub(0):
+            self.assertEqual(server_beads.show("itest", task)["assignee"], winner)
+
     def test_a_claim_skips_an_epic_for_the_task_behind_it(self):
         with self.as_stub(0):
             server_beads.run("itest", ["create", "Big epic", "-p", "0", "-t", "epic"])
