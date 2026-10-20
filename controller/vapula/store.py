@@ -167,6 +167,21 @@ CREATE TABLE IF NOT EXISTS coordination_sessions (
   UNIQUE (principal_id, instance_id, generation));
 CREATE INDEX IF NOT EXISTS coordination_live ON coordination_sessions (expires_at, ended_at);
 CREATE INDEX IF NOT EXISTS coordination_instance ON coordination_sessions (principal_id, instance_id, generation);
+CREATE TABLE IF NOT EXISTS coordination_mail (
+  id TEXT PRIMARY KEY, sender_session TEXT NOT NULL, sender_principal TEXT NOT NULL,
+  repo TEXT NOT NULL, body TEXT, priority TEXT NOT NULL, client_ref TEXT NOT NULL,
+  thread_id TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL, expires_at REAL NOT NULL,
+  UNIQUE (sender_principal, client_ref));
+CREATE INDEX IF NOT EXISTS coordination_mail_retention ON coordination_mail (expires_at);
+CREATE INDEX IF NOT EXISTS coordination_mail_rate ON coordination_mail (sender_principal, created_at);
+CREATE TABLE IF NOT EXISTS coordination_mail_recipients (
+  event_seq INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT NOT NULL,
+  recipient_key TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
+  surfaced_at REAL, read_at REAL, UNIQUE (message_id, recipient_key));
+CREATE INDEX IF NOT EXISTS coordination_mail_inbox ON coordination_mail_recipients (recipient_key, event_seq);
+CREATE TABLE IF NOT EXISTS coordination_mail_cursors (
+  recipient_key TEXT PRIMARY KEY, event_seq INTEGER NOT NULL DEFAULT 0);
 """
 ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation",
                   "opencode_turn_id", "opencode_user_id", "opencode_started_ms", "starting_sha", "stage",
@@ -569,6 +584,7 @@ class Store:
                                  "last_heartbeat_at = ?, expires_at = ? WHERE id = ? AND token_hash = ? "
                                  "AND generation = ? AND ended_at IS NULL AND expires_at > ?",
                                  (status, repo, bead_id, at, at + lease, session_id, token_hash, generation, at))
+            self._coordination_mail_prune(db, at)
             return changed.rowcount == 1
 
     def coordination_disconnect(self, session_id, token_hash, *, clock):
@@ -582,6 +598,127 @@ class Store:
     def coordination_live(self, *, at):
         return self._rows("SELECT * FROM coordination_sessions WHERE ended_at IS NULL AND expires_at > ? "
                           "ORDER BY repo, started_at, id", (at,))
+
+    def coordination_mail_send(self, sender, recipient_key, body, priority, client_ref, thread_id, *,
+                               clock, recipient_session=None):
+        """Commit a message and its recipient event together; retrying client_ref is safe."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            at = clock()
+            live = db.execute("SELECT id, repo, credential_hash FROM coordination_sessions "
+                              "WHERE id = ? AND ended_at IS NULL "
+                              "AND expires_at > ?", (sender["id"], at)).fetchone()
+            if live is None or live["repo"] != sender["repo"] or live["credential_hash"] != sender["credential_hash"]:
+                return "expired", None
+            old = db.execute("SELECT * FROM coordination_mail WHERE sender_principal = ? AND client_ref = ?",
+                             (sender["principal_id"], client_ref)).fetchone()
+            if old is not None:
+                receipt = db.execute("SELECT recipient_key FROM coordination_mail_recipients WHERE message_id = ?",
+                                     (old["id"],)).fetchone()
+                if (old["repo"], old["body"], old["priority"], old["thread_id"],
+                        receipt["recipient_key"]) != (
+                        sender["repo"], body, priority, thread_id, recipient_key):
+                    return "conflict", None
+                return "existing", old["id"]
+            if recipient_session is not None:
+                target = db.execute("SELECT id FROM coordination_sessions WHERE id = ? AND repo = ? "
+                                    "AND ended_at IS NULL AND expires_at > ?",
+                                    (recipient_session, sender["repo"], at)).fetchone()
+                if target is None:
+                    return "unavailable", None
+            recent = db.execute("SELECT COUNT(*) FROM coordination_mail WHERE sender_principal = ? "
+                                "AND created_at > ?", (sender["principal_id"], at - 3600)).fetchone()[0]
+            backlog = db.execute("SELECT COUNT(*) FROM coordination_mail_recipients WHERE recipient_key = ? "
+                                 "AND state = 'queued'", (recipient_key,)).fetchone()[0]
+            if recent >= 60 or backlog >= 500:
+                return "quota", None
+            if thread_id:
+                thread_count = db.execute("SELECT COUNT(*) FROM coordination_mail WHERE sender_principal = ? "
+                                          "AND thread_id = ?", (sender["principal_id"], thread_id)).fetchone()[0]
+                if thread_count >= 200:
+                    return "quota", None
+            message_id = f"cm-{secrets.token_hex(12)}"
+            db.execute("INSERT INTO coordination_mail VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (message_id, sender["id"], sender["principal_id"], sender["repo"], body,
+                        priority, client_ref, thread_id, at, at + 30 * 86400))
+            db.execute("INSERT INTO coordination_mail_recipients (message_id, recipient_key) VALUES (?, ?)",
+                       (message_id, recipient_key))
+            db.execute("INSERT OR IGNORE INTO coordination_mail_cursors (recipient_key) VALUES (?)",
+                       (recipient_key,))
+            return "created", message_id
+
+    def coordination_mail_existing(self, principal_id, client_ref):
+        rows = self._rows("SELECT id FROM coordination_mail WHERE sender_principal = ? AND client_ref = ?",
+                          (principal_id, client_ref))
+        return rows[0]["id"] if rows else None
+
+    def coordination_mail_inbox(self, session, recipient_keys, *, clock, limit=50, after=None):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            at = clock()
+            live = db.execute("SELECT id FROM coordination_sessions WHERE id = ? AND credential_hash = ? "
+                              "AND repo = ? AND ended_at IS NULL AND expires_at > ?",
+                              (session["id"], session["credential_hash"], session["repo"], at)).fetchone()
+            if live is None:
+                return None
+            self._coordination_mail_prune(db, at)
+            placeholders = ",".join("?" for _ in recipient_keys)
+            rows = db.execute(
+                "SELECT r.event_seq, r.recipient_key, r.state, m.id, m.sender_session, "
+                "m.sender_principal, m.repo, m.body, m.priority, m.thread_id, m.created_at, m.expires_at "
+                "FROM coordination_mail_recipients r JOIN coordination_mail m ON m.id = r.message_id "
+                f"WHERE r.recipient_key IN ({placeholders}) AND m.repo = ? AND "
+                + ("r.state = 'queued' " if after is None else "r.event_seq > ? AND r.state != 'expired' ")
+                + "ORDER BY r.event_seq LIMIT ?",
+                (*recipient_keys, session["repo"], *((after,) if after is not None else ()), limit)).fetchall()
+            return [dict(row) for row in rows]
+
+    @staticmethod
+    def _coordination_mail_prune(db, at):
+        db.execute("UPDATE coordination_mail SET body = NULL WHERE expires_at <= ? AND body IS NOT NULL", (at,))
+        db.execute("UPDATE coordination_mail_recipients SET state = 'expired' WHERE state = 'queued' "
+                   "AND message_id IN (SELECT id FROM coordination_mail WHERE body IS NULL)")
+
+    def coordination_mail_prune(self, *, clock):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._coordination_mail_prune(db, clock())
+
+    def coordination_mail_ack(self, session, recipient_keys, message_id, state, *, clock):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            at = clock()
+            live = db.execute("SELECT id FROM coordination_sessions WHERE id = ? AND credential_hash = ? "
+                              "AND repo = ? AND ended_at IS NULL AND expires_at > ?",
+                              (session["id"], session["credential_hash"], session["repo"], at)).fetchone()
+            if live is None:
+                return "expired"
+            placeholders = ",".join("?" for _ in recipient_keys)
+            row = db.execute("SELECT r.event_seq, r.recipient_key, r.state "
+                             "FROM coordination_mail_recipients r JOIN coordination_mail m ON m.id = r.message_id "
+                             f"WHERE r.message_id = ? AND r.recipient_key IN ({placeholders}) AND m.repo = ?",
+                             (message_id, *recipient_keys, session["repo"])).fetchone()
+            if row is None:
+                return None
+            if state == "surfaced" and row["state"] == "queued":
+                db.execute("UPDATE coordination_mail_recipients SET state = 'surfaced', surfaced_at = ? "
+                           "WHERE event_seq = ?", (at, row["event_seq"]))
+            elif state == "read":
+                db.execute("UPDATE coordination_mail_recipients SET state = 'read', "
+                           "surfaced_at = COALESCE(surfaced_at, ?), read_at = ? WHERE event_seq = ?",
+                           (at, at, row["event_seq"]))
+            pending = db.execute("SELECT MIN(event_seq) FROM coordination_mail_recipients "
+                                 "WHERE recipient_key = ? AND state = 'queued'",
+                                 (row["recipient_key"],)).fetchone()[0]
+            contiguous = db.execute("SELECT COALESCE(MAX(event_seq), 0) FROM coordination_mail_recipients "
+                                    "WHERE recipient_key = ? AND state IN ('surfaced', 'read', 'expired') "
+                                    "AND (? IS NULL OR event_seq < ?)",
+                                    (row["recipient_key"], pending, pending)).fetchone()[0]
+            db.execute("UPDATE coordination_mail_cursors SET event_seq = MAX(event_seq, ?) "
+                       "WHERE recipient_key = ?", (contiguous, row["recipient_key"]))
+            actual = db.execute("SELECT state FROM coordination_mail_recipients WHERE event_seq = ?",
+                                (row["event_seq"],)).fetchone()[0]
+            return {"messageId": message_id, "state": actual, "eventSeq": row["event_seq"]}
 
     def create_direct(self, contact, repo, instruction, *, api_client="", client_ref="", callback_url=""):
         with closing(self._connect()) as db, db:

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -24,6 +27,7 @@ from vapula.store import Store
 
 PRINCIPAL_TOKEN = "principal-credential-for-test"
 OTHER_TOKEN = "another-principal-credential"
+PEER_TOKEN = "peer-principal-credential"
 JOB_TOKEN = "old-job-client-token"
 
 
@@ -43,6 +47,8 @@ class PresenceTests(unittest.TestCase):
             coordination=CoordinationConfig(True, 10, 30, (
                 CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",), ("register", "discover")),
                 CoordinationPrincipal("other", digest(OTHER_TOKEN), ("other/*",), ("register", "discover")),
+                CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
+                                      ("register", "discover", "message")),
             )))
         self.app = server.App(self.cfg, self.store, MagicMock(), wake=threading.Event(), ui_dir=None,
                               resolve_coord_repo=lambda repo: repo, coord_clock=lambda: self.now[0])
@@ -224,6 +230,193 @@ class PresenceTests(unittest.TestCase):
         status, _, raw = restarted.handle("GET", "/api/v1/coordination/agents",
                                            {"Authorization": f'Bearer {issued["sessionToken"]}'}, b"")
         self.assertEqual((status, len(json.loads(raw))), (200, 1))
+
+    def test_mailbox_replay_scopes_idempotency_and_retention(self):
+        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),
+            CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),
+            CoordinationPrincipal("other", digest(OTHER_TOKEN), ("other/*",),
+                                  ("register", "discover", "message")),
+        )))
+        self.app.cfg = self.cfg
+        _, sender = self.register("writer")
+        _, target = self.register("reader", token=PEER_TOKEN)
+        _, outsider = self.register("outsider", token=OTHER_TOKEN, repo="other/private")
+        payload = {"to": {"sessionId": target["sessionId"]}, "body": "Can you inspect the parser?",
+                   "priority": "urgent", "clientRef": "request-1"}
+        path = "/api/v1/coordination/messages"
+        self.assertEqual(self.call("POST", path, outsider["sessionToken"], payload)[0], 404)
+        self.assertEqual(self.call("POST", path, sender["sessionToken"],
+                                   {**payload, "to": {"sessionId": outsider["sessionId"]}})[0], 404)
+        status, first = self.call("POST", path, sender["sessionToken"], payload)
+        self.assertEqual(status, 201)
+        self.assertEqual(self.call("POST", path, sender["sessionToken"], payload),
+                         (200, {"messageId": first["messageId"], "created": False}))
+        self.assertEqual(self.call("POST", path, sender["sessionToken"],
+                                   {**payload, "body": "different"})[0], 409)
+        self.assertEqual(self.call("GET", "/api/v1/coordination/inbox", outsider["sessionToken"])[1],
+                         {"messages": [], "nextCursor": 0})
+        inbox = self.call("GET", "/api/v1/coordination/inbox", target["sessionToken"])[1]["messages"]
+        self.assertEqual([(m["messageId"], m["body"]) for m in inbox],
+                         [(first["messageId"], payload["body"])])
+        rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "read_peer_inbox", "arguments": {}}}
+        status, _, raw = self.app.handle("POST", "/coordination-mcp",
+                                          {"Authorization": f'Bearer {target["sessionToken"]}',
+                                           "Content-Type": "application/json"}, json.dumps(rpc).encode())
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["result"]["structuredContent"]["messages"][0]["messageId"],
+                         first["messageId"])
+        self.assertEqual(self.app.handle("POST", "/mcp",
+                                         {"Authorization": f'Bearer {target["sessionToken"]}',
+                                          "Content-Type": "application/json"}, json.dumps(rpc).encode())[0], 401)
+        restarted = server.App(self.cfg, Store(Path(self.tmp.name) / "vapula.db"), MagicMock(),
+                               wake=threading.Event(), ui_dir=None, resolve_coord_repo=lambda repo: repo,
+                               coord_clock=lambda: self.now[0])
+        self.addCleanup(restarted.store.close)
+        status, _, raw = restarted.handle("GET", "/api/v1/coordination/inbox",
+                                          {"Authorization": f'Bearer {target["sessionToken"]}'}, b"")
+        self.assertEqual((status, len(json.loads(raw)["messages"])), (200, 1))
+        ack = f'/api/v1/coordination/messages/{first["messageId"]}/ack'
+        self.assertEqual(self.call("POST", ack, sender["sessionToken"], {"state": "surfaced"})[0], 404)
+        self.assertEqual(self.call("POST", ack, target["sessionToken"], {"state": "surfaced"})[0], 200)
+        self.assertEqual(self.call("GET", "/api/v1/coordination/inbox", target["sessionToken"])[1],
+                         {"messages": [], "nextCursor": 0})
+        replay = self.call("GET", "/api/v1/coordination/inbox?after=0", target["sessionToken"])[1]
+        self.assertEqual(replay["messages"][0]["state"], "surfaced")
+        self.assertGreater(replay["nextCursor"], 0)
+        self.assertEqual(self.call("DELETE", f'/api/v1/coordination/sessions/{target["sessionId"]}',
+                                   target["sessionToken"])[0], 200)
+        self.assertEqual(self.call("POST", path, sender["sessionToken"], payload),
+                         (200, {"messageId": first["messageId"], "created": False}))
+        self.assertEqual(self.call("POST", path, sender["sessionToken"],
+                                   {**payload, "clientRef": "new-after-disconnect"})[0], 404)
+        self.now[0] += 30 * 86400 + 1
+        self.store.coordination_mail_prune(clock=self.app.coord_clock)
+        with sqlite3.connect(self.store.path) as db:
+            self.assertIsNone(db.execute("SELECT body FROM coordination_mail WHERE id = ?",
+                                         (first["messageId"],)).fetchone()[0])
+
+    def test_mailbox_repository_switch_revocation_and_cursor_bound(self):
+        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),)))
+        self.app.cfg = self.cfg
+        _, sender = self.register("switch-sender")
+        _, target = self.register("switch-target")
+        payload = {"to": {"sessionId": target["sessionId"]}, "body": "Private project A",
+                   "clientRef": "switch-1"}
+        status, sent = self.call("POST", "/api/v1/coordination/messages", sender["sessionToken"], payload)
+        self.assertEqual(status, 201)
+        heartbeat = f'/api/v1/coordination/sessions/{target["sessionId"]}/heartbeat'
+        self.assertEqual(self.call("POST", heartbeat, target["sessionToken"],
+                                   {"repository": "yalt/project-b"})[0], 200)
+        self.assertEqual(self.call("GET", "/api/v1/coordination/inbox", target["sessionToken"])[1]["messages"], [])
+        self.assertEqual(self.call("GET", "/api/v1/coordination/inbox?after=0",
+                                   target["sessionToken"])[1]["messages"], [])
+        ack = f'/api/v1/coordination/messages/{sent["messageId"]}/ack'
+        self.assertEqual(self.call("POST", ack, target["sessionToken"], {"state": "surfaced"})[0], 404)
+        self.assertEqual(self.call("GET", "/api/v1/coordination/inbox?after=9223372036854775808",
+                                   sender["sessionToken"])[0], 400)
+        self.assertEqual(self.call("GET", "/api/v1/coordination/inbox?after=9223372036854775807",
+                                   sender["sessionToken"])[0], 200)
+        narrowed = CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/project-b",),
+                                         ("register", "discover", "message"))
+        self.app.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (narrowed,)))
+        self.assertEqual(self.call("GET", "/api/v1/coordination/inbox", sender["sessionToken"])[0], 401)
+        self.assertEqual(self.call("POST", "/api/v1/coordination/messages",
+                                   sender["sessionToken"], payload)[0], 401)
+        self.assertEqual(self.call("POST", ack, sender["sessionToken"], {"state": "read"})[0], 401)
+
+    def test_mailbox_through_http_listener(self):
+        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),)))
+        self.app.cfg = self.cfg
+        ready = []
+        thread = threading.Thread(target=server.serve, args=(self.app, "127.0.0.1", 0),
+                                  kwargs={"on_ready": ready.append}, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: ready[0].server_close())
+        self.addCleanup(lambda: ready[0].shutdown())
+        for _ in range(1000):
+            if ready:
+                break
+            threading.Event().wait(.001)
+        self.assertTrue(ready)
+        base = f"http://127.0.0.1:{ready[0].server_port}"
+
+        def request(method, path, token, payload=None):
+            raw = json.dumps(payload).encode() if payload is not None else None
+            req = urllib.request.Request(base + path, data=raw, method=method,
+                                         headers={"Authorization": f"Bearer {token}",
+                                                  "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=5) as response:
+                return response.status, json.load(response)
+
+        def register(instance):
+            return request("POST", "/api/v1/coordination/sessions", PRINCIPAL_TOKEN, {
+                "schemaVersion": 1, "instanceId": instance, "runtime": "opencode",
+                "repository": "yalt/watchtower"})[1]
+
+        sender, target = register("http-sender"), register("http-target")
+        status, sent = request("POST", "/api/v1/coordination/messages", sender["sessionToken"], {
+            "to": {"sessionId": target["sessionId"]}, "body": "Check parser",
+            "clientRef": "http-check"})
+        self.assertEqual(status, 201)
+        _, inbox = request("GET", "/api/v1/coordination/inbox", target["sessionToken"])
+        self.assertEqual(inbox["messages"][0]["messageId"], sent["messageId"])
+        status, ack = request("POST", f'/api/v1/coordination/messages/{sent["messageId"]}/ack',
+                              target["sessionToken"], {"state": "surfaced"})
+        self.assertEqual((status, ack["state"]), (200, "surfaced"))
+
+    @unittest.skipUnless(shutil.which("opencode") and shutil.which("node"),
+                         "OpenCode v2 and Node required for the adapter integration")
+    def test_real_adapter_opencode_queue_and_lost_ack_replay(self):
+        version = subprocess.run(["opencode", "--version"], capture_output=True, text=True, check=True).stdout
+        if "v2." not in version:
+            self.skipTest("OpenCode v2 required")
+        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),)))
+        self.app.cfg = self.cfg
+        ready = []
+        thread = threading.Thread(target=server.serve, args=(self.app, "127.0.0.1", 0),
+                                  kwargs={"on_ready": ready.append}, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: ready[0].server_close())
+        self.addCleanup(lambda: ready[0].shutdown())
+        for _ in range(1000):
+            if ready:
+                break
+            threading.Event().wait(.001)
+        self.assertTrue(ready)
+        base = f"http://127.0.0.1:{ready[0].server_port}"
+        env = {**os.environ, **{
+            f"XDG_{kind}_HOME": str(Path(self.tmp.name) / kind.lower())
+            for kind in ("DATA", "CONFIG", "STATE", "CACHE")}}
+        created = subprocess.run(["opencode", "api", "--standalone", "session.create", "--data",
+                                  '{"title":"Vapula adapter integration"}'],
+                                 cwd=Path(__file__).resolve().parents[2], env=env,
+                                 capture_output=True, text=True, check=True, timeout=30)
+        open_code_id = json.loads(created.stdout)["data"]["id"]
+        _, sender = self.register("integration-sender")
+        _, target = self.register("integration-target")
+        payload = json.dumps({"to": {"sessionId": target["sessionId"]},
+                              "body": "Inspect parser through the real adapter",
+                              "clientRef": "adapter-integration"}).encode()
+        req = urllib.request.Request(base + "/api/v1/coordination/messages", data=payload,
+                                     headers={"Authorization": f'Bearer {sender["sessionToken"]}',
+                                              "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as response:
+            self.assertEqual(response.status, 201)
+            sent = json.load(response)
+        driver = Path(__file__).resolve().parents[2] / "adapters/opencode-vapula/mailbox.integration.mjs"
+        subprocess.run(["node", str(driver), base, target["sessionToken"], open_code_id,
+                        sent["messageId"]], cwd=driver.parent, env=env,
+                       capture_output=True, text=True, check=True, timeout=30)
 
 
 class CredentialTests(unittest.TestCase):

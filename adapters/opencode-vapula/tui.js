@@ -4,6 +4,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { execFileSync } from "node:child_process"
 import { Presence } from "./presence.js"
+import { Mailbox } from "./mailbox.js"
 import { repositoryFromRemote } from "./repository.js"
 
 function repositoryFor(directory) {
@@ -26,6 +27,8 @@ export default Plugin.define({
     const baseURL = process.env.VAPULA_URL ?? "http://192.168.1.154:8800"
     const presence = new Presence({ baseURL, credential, version: context.app.version, repository: repositoryFor(
       context.location?.directory ?? context.data.location.default().directory) })
+    const mailbox = new Mailbox({ presence, client: context.client,
+      toast: (notice) => context.ui.toast.show(notice) })
     let closed = false
     let running = Promise.resolve()
     let timer
@@ -47,7 +50,10 @@ export default Plugin.define({
           const status = context.data.session.status(id) === "running" ? "working" : "idle"
           const model = route.type === "session" && route.sessionID === id
             ? context.ui.model.current() ?? info.model : info.model
-          try { await presence.sync(id, model, status) }
+          try {
+            const registered = await presence.sync(id, model, status)
+            await mailbox.poll(id, registered)
+          }
           catch { /* The next heartbeat retries; this plugin never stops the agent. */ }
         }
         for (const id of [...presence.sessions.keys()]) {

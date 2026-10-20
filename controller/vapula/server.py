@@ -181,6 +181,7 @@ class App:
         self.verify_commands = {}  # attempt id -> its verify command, for the publishing status line
         self.login_lock = threading.Lock()  # one scrypt check at a time
         self.mcp = mcp.Server(self)
+        self.coordination_mcp = mcp.CoordinationServer(self)
 
     # -- helpers
     def _json(self, status, body, headers=None):
@@ -198,8 +199,10 @@ class App:
         query = parse_qs(url.query)
         if url.path == mcp.PATH:
             return self.mcp.handle(method, headers, body)
+        if url.path == mcp.CoordinationServer.PATH:
+            return self.coordination_mcp.handle(method, headers, body)
         if url.path.startswith("/api/v1/coordination/"):
-            return self._coord_api(method, url.path, headers, body)
+            return self._coord_api(method, url.path, headers, body, query=query)
         if url.path.startswith("/api/v1/"):
             return self._job_api(method, url.path, query, headers, body)
         if method in ("POST", "PUT", "DELETE"):
@@ -290,6 +293,8 @@ class App:
         principal = self.cfg.coordination.principal(row["principal_id"]) if row else None
         if principal is None or not hmac.compare_digest(principal.token_sha256, row["credential_hash"]):
             return None, None
+        if row["repo"] and not principal.may_use_repo(row["repo"]):
+            return None, None
         return row, principal
 
     def _coord_repo(self, repo, principal):
@@ -310,7 +315,7 @@ class App:
             return None, self._json(403, {"error": "repository not authorized"})
         return canonical, None
 
-    def _coord_api(self, method, path, headers, body):
+    def _coord_api(self, method, path, headers, body, *, query=None):
         coordination = self.cfg.coordination
         if not coordination.enabled:
             return self._json(404, {"error": "not found"})
@@ -354,6 +359,100 @@ class App:
         session, principal = self._coord_session(token)
         if session is None:
             return self.unauthorized()
+        if path == "/api/v1/coordination/messages" and method == "POST":
+            if not principal.allows("message") or not session["repo"]:
+                return self._json(403, {"error": "messaging not allowed"})
+            try:
+                payload = json.loads(body or b"null")
+            except ValueError:
+                return self._json(400, {"error": "invalid JSON"})
+            if not isinstance(payload, dict) or set(payload) - {
+                    "to", "body", "priority", "clientRef", "threadId"}:
+                return self._json(400, {"error": "invalid message"})
+            target, message = payload.get("to"), payload.get("body")
+            priority, client_ref = payload.get("priority", "normal"), payload.get("clientRef")
+            thread_id = payload.get("threadId", "")
+            try:
+                message_bytes = len(message.encode("utf8")) if isinstance(message, str) else 0
+            except UnicodeError:
+                message_bytes = 16385
+            if (not isinstance(target, dict) or set(target) not in ({"agentId"}, {"sessionId"})
+                    or not isinstance(message, str) or not message.strip()
+                    or message_bytes > 16384 or priority not in ("normal", "urgent")
+                    or not isinstance(thread_id, str) or len(thread_id) > 128
+                    or (thread_id and not thread_id.isprintable())
+                    or not isinstance(client_ref, str) or not 1 <= len(client_ref) <= 128
+                    or not client_ref.isprintable()):
+                return self._json(400, {"error": "invalid message"})
+            recipient_session = None
+            if "agentId" in target:
+                agent_id = target["agentId"]
+                other = coordination.principal(agent_id) if isinstance(agent_id, str) else None
+                if other is None or not other.allows("message") or not other.may_use_repo(session["repo"]):
+                    return self._json(404, {"error": "recipient unavailable"})
+                recipient_key = f"p:{agent_id}:{session['repo']}"
+            else:
+                recipient_session = target["sessionId"]
+                if not isinstance(recipient_session, str) or not re.fullmatch(r"cs-[0-9a-f]+", recipient_session):
+                    return self._json(400, {"error": "invalid message"})
+                visible = next((row for row in self.store.coordination_live(at=self.coord_clock())
+                                if row["id"] == recipient_session and row["repo"] == session["repo"]), None)
+                other = coordination.principal(visible["principal_id"]) if visible else None
+                if (other is None or not other.allows("message") or not other.may_use_repo(session["repo"])
+                        or not hmac.compare_digest(other.token_sha256, visible["credential_hash"])):
+                    if self.store.coordination_mail_existing(principal.id, client_ref) is None:
+                        return self._json(404, {"error": "recipient unavailable"})
+                recipient_key = f"s:{recipient_session}"
+            outcome, message_id = self.store.coordination_mail_send(
+                session, recipient_key, message, priority, client_ref, thread_id, clock=self.coord_clock,
+                recipient_session=recipient_session)
+            if outcome in ("expired", "unavailable"):
+                return self._json(409 if outcome == "expired" else 404,
+                                  {"error": "session expired" if outcome == "expired" else "recipient unavailable"})
+            if outcome == "quota":
+                return self._json(429, {"error": "mailbox quota exceeded"})
+            if outcome == "conflict":
+                return self._json(409, {"error": "clientRef already used"})
+            return self._json(201 if outcome == "created" else 200,
+                              {"messageId": message_id, "created": outcome == "created"})
+        if path == "/api/v1/coordination/inbox" and method == "GET":
+            if not principal.allows("message"):
+                return self._json(403, {"error": "messaging not allowed"})
+            after = None
+            if query and "after" in query:
+                raw_after = query["after"][0]
+                if not raw_after.isdecimal() or len(raw_after) > 19 or int(raw_after) > 2**63 - 1:
+                    return self._json(400, {"error": "invalid cursor"})
+                after = int(raw_after)
+            keys = (f"s:{session['id']}", f"p:{principal.id}:{session['repo']}")
+            rows = self.store.coordination_mail_inbox(session, keys, clock=self.coord_clock, after=after)
+            if rows is None:
+                return self._json(409, {"error": "session expired"})
+            messages = [
+                {"messageId": row["id"], "eventSeq": row["event_seq"], "from": {
+                    "agentId": row["sender_principal"], "sessionId": row["sender_session"]},
+                 "repository": row["repo"], "body": row["body"], "priority": row["priority"],
+                 "threadId": row["thread_id"] or None,
+                 "state": row["state"], "createdAt": row["created_at"], "expiresAt": row["expires_at"]}
+                for row in rows if row["body"] is not None]
+            return self._json(200, {"messages": messages,
+                                    "nextCursor": max((row["event_seq"] for row in rows), default=after or 0)})
+        match = re.fullmatch(r"/api/v1/coordination/messages/(cm-[0-9a-f]+)/ack", path)
+        if method == "POST" and match:
+            if not principal.allows("message"):
+                return self._json(403, {"error": "messaging not allowed"})
+            try:
+                payload = json.loads(body or b"null")
+            except ValueError:
+                return self._json(400, {"error": "invalid JSON"})
+            if not isinstance(payload, dict) or payload.get("state") not in ("surfaced", "read"):
+                return self._json(400, {"error": "state must be surfaced or read"})
+            keys = (f"s:{session['id']}", f"p:{principal.id}:{session['repo']}")
+            result = self.store.coordination_mail_ack(session, keys, match.group(1), payload["state"],
+                                                      clock=self.coord_clock)
+            if result == "expired":
+                return self._json(409, {"error": "session expired"})
+            return self._json(200, result) if result else self._json(404, {"error": "message unavailable"})
         if method == "GET" and path == "/api/v1/coordination/agents":
             if not principal.allows("discover"):
                 return self._json(403, {"error": "discovery not allowed"})

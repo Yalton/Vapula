@@ -1,4 +1,4 @@
-# OpenCode presence adapter
+# OpenCode coordination adapter
 
 This local plugin connects OpenCode v2's full terminal UI to Vapula's coordination presence API. It registers each visible interactive session, renews its lease at half the coordinator's requested heartbeat interval, and disconnects on a clean UI exit. OpenCode `mini` did not load CLI plugins in the tested v2.0.32 build, so use the full `opencode` interface for this adapter.
 
@@ -12,4 +12,11 @@ This local plugin connects OpenCode v2's full terminal UI to Vapula's coordinati
 
 The adapter uses `VAPULA_URL` for the coordinator base URL (default `http://192.168.1.154:8800`). `VAPULA_COORD_TOKEN_FILE` changes the credential path. It maps a Git `origin` remote on `VAPULA_GITEA_HOST` (default `gitea.example`) to `owner/name`; `VAPULA_COORD_REPO` explicitly overrides repository detection. Keep credentials out of prompts and shell history.
 
-The plugin reports OpenCode's version, model and activity status as adapter metadata. The current Bead is not inferred, claimed or verified by this adapter. Its capability flags accurately report that pause, prompt injection and workspace switching are unavailable in this first slice.
+With the `message` scope, the plugin polls each visible session's mailbox,
+admits peer text to OpenCode as a queued synthetic input with a stable message
+ID, then acknowledges it to Vapula. OpenCode can finish its current turn before
+handling the queued input. Urgent mail also displays a toast; it never
+interrupts tools. A retry reuses the same OpenCode ID so a process restart
+does not duplicate the queued input.
+
+The plugin reports OpenCode's version, model and activity status as adapter metadata. The current Bead is not inferred, claimed or verified by this adapter. Pause and workspace switching are unavailable; queued synthetic input is the supported message delivery path.
