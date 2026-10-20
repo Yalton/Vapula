@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from broker.proxy import MODEL_PREFIXES
 from fleet import settings as fleet_settings
-from fleet import maintenance_view, view_registry
+from fleet import maintenance_view, usage, view_registry
 from vapula import avatars, capacity, config, jobs, maintenance_repos, mcp, models, spec_uploads, team, team_messages, tickets
 from vapula.gitea import GiteaError
 from vapula.store import TEAM_FINISHED, JobLimit, Store
@@ -359,6 +359,100 @@ class App:
         session, principal = self._coord_session(token)
         if session is None:
             return self.unauthorized()
+        match = re.fullmatch(r"/api/v1/coordination/help/(d-[0-9a-f]+)", path)
+        if method == "GET" and match:
+            if not principal.allows("spawn:request"):
+                return self._json(403, {"error": "managed help not allowed"})
+            reservation = self.store.coordination_help_reservation(match.group(1))
+            thread = self.store.thread(match.group(1)) if reservation else None
+            if (reservation is None or thread is None or reservation["principal_id"] != principal.id
+                    or thread["repo"] != session["repo"]):
+                return self._json(404, {"error": "help request unavailable"})
+            return self._json(200, {"reservationId": reservation["id"], "job": self._job(thread),
+                                    "answer": thread["completion_summary"] or None})
+        if path == "/api/v1/coordination/help" and method == "POST":
+            if not principal.allows("spawn:request") or not session["repo"]:
+                return self._json(403, {"code": "HELP_NOT_ALLOWED", "error": "managed help not allowed"})
+            try:
+                payload = json.loads(body or b"null")
+            except ValueError:
+                return self._json(400, {"error": "invalid JSON"})
+            if not isinstance(payload, dict) or set(payload) - {"contact", "task", "clientRef", "kind"}:
+                return self._json(400, {"error": "invalid help request"})
+            contact_id, task, client_ref = payload.get("contact"), payload.get("task"), payload.get("clientRef")
+            kind = payload.get("kind", "question")
+            if (not isinstance(contact_id, str) or contact_id not in principal.contacts
+                    or self.cfg.contact(contact_id) is None):
+                return self._json(404, {"code": "CONTACT_UNAVAILABLE", "error": "contact unavailable"})
+            if (not isinstance(task, str) or not task.strip() or len(task) > 8000
+                    or not isinstance(client_ref, str) or not 1 <= len(client_ref) <= 128
+                    or not client_ref.isprintable() or kind not in ("question", "review")):
+                return self._json(400, {"error": "invalid help request"})
+            contact = self.cfg.contact(contact_id)
+            if contact.archived or "direct" not in contact.modes:
+                return self._json(403, {"code": "CONTACT_UNAVAILABLE", "error": "contact unavailable"})
+            repo = session["repo"]
+            try:
+                writable = principal.may_use_repo(repo) and self.can_write(repo)
+            except GiteaError:
+                writable = False
+            if not writable:
+                return self._json(403, {"code": "REPOSITORY_UNAVAILABLE", "error": "repository unavailable"})
+            instruction = f"{kind.title()} requested by coordination agent {principal.id}:\n\n{task.strip()}"
+            fingerprint = hashlib.sha256(json.dumps(
+                [contact_id, repo, instruction], separators=(",", ":")).encode()).hexdigest()
+            old = self.store.coordination_help_existing(principal.id, client_ref)
+            if old:
+                if old["fingerprint"] != fingerprint:
+                    return self._json(409, {"code": "CLIENT_REF_CONFLICT", "error": "clientRef already used"})
+                return self._json(200, {"created": False, "reservationId": old["id"],
+                                        "job": self._job(self.store.thread(old["thread_id"]))})
+            with self.engine.lock:
+                old = self.store.coordination_help_existing(principal.id, client_ref)
+                if old:
+                    if old["fingerprint"] != fingerprint:
+                        return self._json(409, {"code": "CLIENT_REF_CONFLICT", "error": "clientRef already used"})
+                    return self._json(200, {"created": False, "reservationId": old["id"],
+                                            "job": self._job(self.store.thread(old["thread_id"]))})
+                self.engine.capacity.refresh()
+                provider, reason = self.engine.capacity.decide(contact)
+                if provider is None:
+                    code = "BROKER_UNAVAILABLE" if "broker unavailable" in reason else "FRONTIER_UNAVAILABLE"
+                    return self._json(503 if code == "BROKER_UNAVAILABLE" else 409,
+                                      {"code": code, "error": reason})
+                try:
+                    resolved = self.cfg.engine_for(contact_id, provider)
+                except ValueError:
+                    resolved = None
+                if resolved is None:
+                    return self._json(503, {"code": "ENGINE_UNAVAILABLE", "error": "contact engine unavailable"})
+                local_free, slot_key = None, ""
+                if provider in usage.LOCAL_TIERS:
+                    try:
+                        local_free = self.engine.capacity.strict_local_free(resolved.model, resolved.endpoint)
+                    except capacity.CapacityUnavailable as exc:
+                        return self._json(503, {"code": "LOCAL_HEALTH_UNKNOWN", "error": str(exc)})
+                    slot_key = f"{resolved.endpoint}|{resolved.model}"
+                try:
+                    outcome, thread_id = self.store.coordination_help_create(
+                        session, principal.id, client_ref, fingerprint, contact_id, repo, instruction,
+                        provider, slot_key, running_count=self.engine.running_count(),
+                        worker_limit=self.cfg.max_direct_workers, local_free=local_free, clock=self.coord_clock)
+                except JobLimit:
+                    return self._json(429, {"code": "REQUEST_LIMIT", "error": "too many open help requests"})
+                if outcome == "session_expired":
+                    return self._json(409, {"code": "SESSION_EXPIRED", "error": "session expired"})
+                if outcome == "conflict":
+                    return self._json(409, {"code": "CLIENT_REF_CONFLICT", "error": "clientRef already used"})
+                if outcome in ("workers_busy", "local_busy"):
+                    code = "WORKER_LIMIT" if outcome == "workers_busy" else "LOCAL_BUSY"
+                    return self._json(409, {"code": code, "error": "capacity unavailable"})
+                reservation = self.store.coordination_help_reservation(thread_id)
+                if outcome == "created":
+                    self.wake.set()
+                return self._json(201 if outcome == "created" else 200,
+                                  {"created": outcome == "created", "reservationId": reservation["id"],
+                                   "job": self._job(self.store.thread(thread_id))})
         if path == "/api/v1/coordination/messages" and method == "POST":
             if not principal.allows("message") or not session["repo"]:
                 return self._json(403, {"error": "messaging not allowed"})

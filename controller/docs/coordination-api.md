@@ -14,7 +14,33 @@ The adapter sends `POST /api/v1/coordination/sessions/{sessionId}/heartbeat` wit
 
 `GET /api/v1/coordination/agents` requires a live session token whose principal has `discover` scope. It returns live sessions only in repositories that both the caller and target principal may use. The owner's cookie-authenticated `GET /api/coordination/agents` returns the full live roster. Both return public session metadata without credential hashes or local paths. The owner UI shows this roster on the Connected agents page. The [OpenCode adapter](../../adapters/opencode-vapula/README.md) registers ordinary full-TUI sessions.
 
-Beads handoff, managed-help admission and other harness adapters are tracked under `vap-c07t` and have their own acceptance gates.
+Beads handoff and other harness adapters are tracked under `vap-c07t` and have their own acceptance gates.
+
+## Managed help
+
+A principal granted `spawn:request` must also have an explicit contact allowlist. Provision it with
+`--scope register --scope discover --scope spawn:request --contact local` (repeat `--contact` for
+additional managed contacts). The principal's repository scope and the selected contact's direct
+mode also apply. A live session registered to a writable repository sends:
+
+```json
+{"contact":"local","kind":"question","task":"Where is the parser used?","clientRef":"parser-question-1"}
+```
+
+to `POST /api/v1/coordination/help`. `kind` is `question` (default) or `review`. The response
+contains `reservationId`, `created`, and the normal job projection. The same principal and
+`clientRef` are idempotent for identical content; different content returns
+`CLIENT_REF_CONFLICT`. Poll `GET /api/v1/coordination/help/{job-id}` for the job state and
+`answer`. This route is scoped to the submitting principal and repository. The helper gets a
+read-only task prompt; its answer returns in the job result without a branch push or pull request.
+The worker is launched with read-only tool permissions, and the requesting agent retains any
+Bead assignment.
+
+Admission checks the broker or local model's `/slots` response before creating a job. A busy or
+unhealthy provider, unauthorized repository, or exhausted worker limit returns a structured
+`code` with no queued job. The accepted request reserves capacity for two minutes while queued;
+if it cannot start in that time, the job fails and its reservation is released. Reservations also
+release when the worker finishes or fails.
 
 ## Agent mailbox
 

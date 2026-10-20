@@ -21,6 +21,10 @@ USAGE_STEP = 5  # a gate reason shows usage to this many percent, so a poll rewr
 LOCAL_SLOT_WAIT = "waiting for a free model slot"
 
 
+class CapacityUnavailable(RuntimeError):
+    """Strict managed-help admission cannot prove that a local slot is free."""
+
+
 def read_slots(model, endpoint):
     """Read llama-server's slots for one local model, bypassing the OpenAI /v1 path."""
     parts = urllib.parse.urlsplit(endpoint)
@@ -49,6 +53,19 @@ class Capacity:
     def begin_tick(self):
         """Forget provisional admissions; live slot state is read again on this tick."""
         self._slot_reservations.clear()
+
+    def strict_local_free(self, model, endpoint):
+        """Count free slots; unlike ordinary jobs, invalid or missing data is a refusal."""
+        if not model or not endpoint:
+            raise CapacityUnavailable("local model endpoint unavailable")
+        try:
+            slots = self._slots(model, endpoint)
+        except (OSError, ValueError, TypeError, http.client.HTTPException) as exc:
+            raise CapacityUnavailable("local model slot health unavailable") from exc
+        if not isinstance(slots, list) or not slots or not all(
+                isinstance(slot, dict) and isinstance(slot.get("is_processing"), bool) for slot in slots):
+            raise CapacityUnavailable("local model slot health unavailable")
+        return sum(not slot["is_processing"] for slot in slots)
 
     def local_wait(self, model, endpoint):
         """Reserve a free local slot for this tick, or return a visible wait reason.

@@ -182,6 +182,12 @@ CREATE TABLE IF NOT EXISTS coordination_mail_recipients (
 CREATE INDEX IF NOT EXISTS coordination_mail_inbox ON coordination_mail_recipients (recipient_key, event_seq);
 CREATE TABLE IF NOT EXISTS coordination_mail_cursors (
   recipient_key TEXT PRIMARY KEY, event_seq INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS coordination_help_reservations (
+  id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, client_ref TEXT NOT NULL,
+  fingerprint TEXT NOT NULL, thread_id TEXT NOT NULL UNIQUE, provider TEXT NOT NULL,
+  slot_key TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+  released_at REAL, UNIQUE (principal_id, client_ref));
+CREATE INDEX IF NOT EXISTS coordination_help_live ON coordination_help_reservations (released_at, expires_at);
 """
 ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation",
                   "opencode_turn_id", "opencode_user_id", "opencode_started_ms", "starting_sha", "stage",
@@ -720,6 +726,81 @@ class Store:
                                 (row["event_seq"],)).fetchone()[0]
             return {"messageId": message_id, "state": actual, "eventSeq": row["event_seq"]}
 
+    @staticmethod
+    def _help_reconcile(db, at):
+        for row in db.execute(
+                "SELECT r.thread_id FROM coordination_help_reservations r JOIN threads t ON t.id = r.thread_id "
+                "WHERE r.released_at IS NULL AND r.expires_at <= ? AND t.state = 'queued'", (at,)).fetchall():
+            db.execute("UPDATE threads SET state = 'failed', reason = 'help reservation expired', "
+                       "updated_at = ?, version = (SELECT v + 1 FROM meta WHERE k = 'version') "
+                       "WHERE id = ?", (now(), row["thread_id"]))
+            db.execute("UPDATE meta SET v = v + 1 WHERE k = 'version'")
+        db.execute("UPDATE coordination_help_reservations SET released_at = ? WHERE released_at IS NULL "
+                   "AND thread_id IN (SELECT id FROM threads WHERE state IN "
+                   "('merged', 'stalled', 'failed', 'stopped', 'needs-you'))", (at,))
+
+    def coordination_help_reconcile(self, *, clock):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._help_reconcile(db, clock())
+
+    def coordination_help_existing(self, principal_id, client_ref):
+        rows = self._rows("SELECT * FROM coordination_help_reservations "
+                          "WHERE principal_id = ? AND client_ref = ?", (principal_id, client_ref))
+        return rows[0] if rows else None
+
+    def coordination_help_reservation(self, thread_id):
+        rows = self._rows("SELECT * FROM coordination_help_reservations WHERE thread_id = ?", (thread_id,))
+        return rows[0] if rows else None
+
+    def coordination_help_answer(self, thread_id, after_seq):
+        rows = self._rows("SELECT body FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq",
+                          (thread_id, after_seq))
+        return "".join(str(event.get("content", "")) for row in rows
+                       if (event := json.loads(row["body"])).get("type") == "token")[-8000:].strip()
+
+    def coordination_help_create(self, session, principal_id, client_ref, fingerprint, contact, repo, instruction,
+                                 provider, slot_key, *, running_count, worker_limit, local_free, clock):
+        """Reserve capacity and insert the direct job under one SQLite write lock."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            at = clock()
+            self._help_reconcile(db, at)
+            live = db.execute("SELECT id FROM coordination_sessions WHERE id = ? AND credential_hash = ? "
+                              "AND repo = ? AND ended_at IS NULL AND expires_at > ?",
+                              (session["id"], session["credential_hash"], repo, at)).fetchone()
+            if live is None:
+                return "session_expired", None
+            old = db.execute("SELECT * FROM coordination_help_reservations "
+                             "WHERE principal_id = ? AND client_ref = ?", (principal_id, client_ref)).fetchone()
+            if old:
+                return ("existing", old["thread_id"]) if old["fingerprint"] == fingerprint else ("conflict", None)
+            queued = db.execute("SELECT COUNT(*) FROM coordination_help_reservations r "
+                                "JOIN threads t ON t.id = r.thread_id "
+                                "WHERE r.released_at IS NULL AND r.expires_at > ? AND t.state = 'queued'",
+                                (at,)).fetchone()[0]
+            if running_count + queued >= worker_limit:
+                return "workers_busy", None
+            if local_free is not None:
+                # A running helper may be idle between model calls, so /slots alone
+                # cannot prove that its reserved slot is free for another helper.
+                # Count all active reservations conservatively until completion.
+                reserved = db.execute("SELECT COUNT(*) FROM coordination_help_reservations r "
+                                      "JOIN threads t ON t.id = r.thread_id "
+                                      "WHERE r.released_at IS NULL "
+                                      "AND r.slot_key = ? AND t.state IN ('queued', 'starting', 'running')",
+                                      (slot_key,)).fetchone()[0]
+                if reserved >= local_free:
+                    return "local_busy", None
+            scope = f"coord:{principal_id}"
+            self._claim_job(db, scope, client_ref, 4)
+            thread_id = self._insert_direct(db, contact, repo, instruction, scope, client_ref, "")
+            reservation_id = f"cr-{secrets.token_hex(12)}"
+            db.execute("INSERT INTO coordination_help_reservations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                       (reservation_id, principal_id, client_ref, fingerprint, thread_id, provider, slot_key,
+                        at, at + 120))
+            return "created", thread_id
+
     def create_direct(self, contact, repo, instruction, *, api_client="", client_ref="", callback_url=""):
         with closing(self._connect()) as db, db:
             return self._insert_direct(db, contact, repo, instruction, api_client, client_ref, callback_url)
@@ -823,7 +904,10 @@ class Store:
 
     def open_direct(self):
         return self._rows("SELECT * FROM threads WHERE kind = 'direct' AND state NOT IN"
-                          " ('merged', 'stalled', 'failed', 'stopped') ORDER BY created_at, rowid")
+                          " ('merged', 'stalled', 'failed', 'stopped') "
+                          "ORDER BY CASE WHEN state = 'queued' AND EXISTS "
+                          "(SELECT 1 FROM coordination_help_reservations r WHERE r.thread_id = threads.id "
+                          "AND r.released_at IS NULL) THEN 0 ELSE 1 END, created_at, rowid")
 
     def direct_threads_in(self, states):
         states = sorted(states)
@@ -865,6 +949,9 @@ class Store:
             db.execute(f"UPDATE threads SET state = ?, reason = ?, held = ?, updated_at = ?, version = ?"
                        f"{', ' + sets if sets else ''} WHERE id = ?",
                        (state, reason, 1 if held else 0, now(), v, *fields.values(), thread_id))
+            if state in JOB_DONE:
+                db.execute("UPDATE coordination_help_reservations SET released_at = COALESCE(released_at, ?) "
+                           "WHERE thread_id = ?", (time.time(), thread_id))
             self._track_pull(db, thread_id, state, before["pr_number"], pr_closed)
             if before["callback_url"] and state in CALLBACK_EVENTS and before["state"] != state:
                 row = dict(db.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone())

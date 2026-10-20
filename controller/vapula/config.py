@@ -116,6 +116,7 @@ class CoordinationPrincipal:
     token_sha256: str
     repos: tuple[str, ...]
     scopes: tuple[str, ...]
+    contacts: tuple[str, ...] = ()
 
     def may_use_repo(self, repo):
         return any(fnmatchcase(repo, pattern) for pattern in self.repos)
@@ -264,7 +265,7 @@ def _coordination(raw) -> CoordinationConfig:
         raise ConfigError("coordination.principals must be a list")
     principals = []
     for entry in raw_principals:
-        if not isinstance(entry, dict) or set(entry) - {"id", "token_sha256", "repos", "scopes"}:
+        if not isinstance(entry, dict) or set(entry) - {"id", "token_sha256", "repos", "scopes", "contacts"}:
             raise ConfigError("coordination principal must have id, token_sha256, repos and scopes")
         pid, digest = entry.get("id"), entry.get("token_sha256")
         repos, scopes = entry.get("repos"), entry.get("scopes")
@@ -280,7 +281,12 @@ def _coordination(raw) -> CoordinationConfig:
             raise ConfigError(f"coordination principal {pid}: invalid scopes")
         if len(set(scopes)) != len(scopes):
             raise ConfigError(f"coordination principal {pid}: duplicate scope")
-        principals.append(CoordinationPrincipal(pid, digest, tuple(repos), tuple(scopes)))
+        contacts = entry.get("contacts", [])
+        if (not isinstance(contacts, list) or any(not isinstance(c, str) or not CLIENT_NAME.fullmatch(c)
+                                                  for c in contacts) or len(set(contacts)) != len(contacts)
+                or ("spawn:request" in scopes and not contacts)):
+            raise ConfigError(f"coordination principal {pid}: spawn:request needs explicit contacts")
+        principals.append(CoordinationPrincipal(pid, digest, tuple(repos), tuple(scopes), tuple(contacts)))
     if len({p.id for p in principals}) != len(principals) or len({p.token_sha256 for p in principals}) != len(principals):
         raise ConfigError("duplicate coordination principal or token")
     return CoordinationConfig(enabled, heartbeat, lease, tuple(principals))

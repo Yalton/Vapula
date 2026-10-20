@@ -18,6 +18,8 @@ def main(argv=None, path=None):
     parser.add_argument("--repo", action="append", default=None, help="allowed owner/name glob; repeatable")
     parser.add_argument("--scope", action="append", default=None, choices=sorted(config.COORD_SCOPES),
                         help="allowed operation; repeatable")
+    parser.add_argument("--contact", action="append", default=None,
+                        help="managed contact allowed for spawn:request; repeatable")
     parser.add_argument("--enable", action="store_true", help="enable coordination routes")
     parser.add_argument("--revoke", action="store_true", help="remove the principal and invalidate sessions on restart")
     args = parser.parse_args(argv)
@@ -42,6 +44,8 @@ def main(argv=None, path=None):
             entry["repos"] = args.repo
         if args.scope is not None:
             entry["scopes"] = args.scope
+        if args.contact is not None:
+            entry["contacts"] = args.contact
         entry.setdefault("scopes", ["register", "discover"])
         token, entry["token_sha256"] = config.new_token()
     if args.enable:

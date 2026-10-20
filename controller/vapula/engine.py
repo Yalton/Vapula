@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fleet import isolation, launch, project, recovery, usage
-from vapula import naming, plan, tidy, worker_events
+from vapula import capacity, naming, plan, tidy, worker_events
 from vapula.config import Contact
 from vapula.gitea import GiteaError
 from vapula.prompts import CARRIED_WORK, bead_prompt, direct_prompt, planning_prompt, screenshot_instruction
@@ -476,8 +476,22 @@ class Engine:
         if self.running_count() >= self.cfg.max_direct_workers:
             self._wait(thread, f"waiting: direct worker limit ({self.cfg.max_direct_workers}) reached")
             return
-        quota_prior = self.store.continuation_source(thread["id"], thread["followups"], thread["bead_seq"])
-        provider, reason = ("local", "") if quota_prior else self.capacity.decide(contact)
+        help_reservation = self.store.coordination_help_reservation(thread["id"])
+        if help_reservation and help_reservation["released_at"] is not None:
+            self.store.set_state(thread["id"], "failed", "help reservation is no longer active")
+            return
+        quota_prior = (None if help_reservation else
+                       self.store.continuation_source(thread["id"], thread["followups"], thread["bead_seq"]))
+        if help_reservation:
+            self.capacity.refresh()
+            current, reason = self.capacity.decide(contact)
+            if current != help_reservation["provider"]:
+                self.store.set_state(thread["id"], "failed",
+                                     f"help capacity changed before launch: {reason or 'provider changed'}")
+                return
+            provider = current
+        else:
+            provider, reason = ("local", "") if quota_prior else self.capacity.decide(contact)
         if provider is None:
             self._wait(thread, reason)
             return
@@ -492,7 +506,8 @@ class Engine:
         Only the model differs: a frontier thread's planner and beads run the
         same planning, per-bead worker, verification and landing path.
         """
-        return bool(self.beads and self.cfg.contact(thread["contact"]) is not None)
+        return bool(self.beads and self.cfg.contact(thread["contact"]) is not None
+                    and self.store.coordination_help_reservation(thread["id"]) is None)
 
     def _settings(self, thread):
         """The repository's settings, with a created repository held to the defaults.
@@ -575,7 +590,9 @@ class Engine:
             return
         settings, base, branch = target
         previous = self.store.current_attempt(thread["id"])
-        quota_source = self.store.continuation_source(thread["id"], thread["followups"], thread["bead_seq"])
+        is_help = self.store.coordination_help_reservation(thread["id"]) is not None
+        quota_source = (None if is_help else
+                        self.store.continuation_source(thread["id"], thread["followups"], thread["bead_seq"]))
         if quota_source is not None:
             provider = "local"
         # Tell a retry why its predecessor was refused; launch failures say nothing useful to an agent.
@@ -602,7 +619,9 @@ class Engine:
             clone, source = str(thread_repo), self._head(thread_repo)
             if previous and previous["bead_seq"] != n:
                 previous_failure = ""  # another bead's (or the planner's) outcome
-        use_opencode = provider in usage.LOCAL_TIERS and self.opencode_runtime is not None
+        # The service-owned OpenCode runtime has no read-only launch contract;
+        # fleet.launch does, so helpers must take that restricted worker path.
+        use_opencode = provider in usage.LOCAL_TIERS and self.opencode_runtime is not None and not is_help
         # The agent's engine from the fleet settings. Without one nothing runs: the owner sees why and
         # retries once the agent is back (a runtime's default model never stands in for an agent).
         live_agent, live_settings = self._live_agent(agent)
@@ -620,6 +639,13 @@ class Engine:
             self.store.set_state(thread["id"], "stalled", f"{refused}; restore the agent, then retry")
             return
         model = resolved.model
+        if self.store.coordination_help_reservation(thread["id"]) and provider in usage.LOCAL_TIERS:
+            try:
+                if self.capacity.strict_local_free(model, resolved.endpoint) <= 0:
+                    raise capacity.CapacityUnavailable("local model is busy")
+            except capacity.CapacityUnavailable as exc:
+                self.store.set_state(thread["id"], "failed", f"help capacity changed before launch: {exc}")
+                return
         wait = self.local_slot_wait(provider, resolved)
         if wait:
             self._wait(thread, wait)
@@ -652,13 +678,18 @@ class Engine:
                                        verify_command=settings["verify_command"], new_repo=created,
                                        existing_work=self._existing_work(thread),
                                        previous_failure=previous_failure)
+                if self.store.coordination_help_reservation(thread["id"]):
+                    prompt = (f"You are assisting another agent in {repo}. Read the repository and answer "
+                              "the request with concrete evidence. Do not edit files, commit, push, or open "
+                              f"a pull request.\n\n{thread['instruction']}")
             else:
                 prompt = bead_prompt(repo=repo, task_line=thread["instruction"].splitlines()[0],
                                      bead=beads[n - 1], n=n, total=len(beads),
                                      done_titles=[b["title"] for b in beads if b["state"] == "done"],
                                      verify_command=settings["verify_command"], new_repo=created,
                                      follow_ups=follow_ups, previous_failure=previous_failure)
-            prompt += screenshot_instruction(attempt_id)
+            if not is_help:
+                prompt += screenshot_instruction(attempt_id)
             if quota_source is not None:
                 prompt += ("\n\nThe frontier subscription reached its usage limit. Continue this same task "
                            "from the files already present in this workspace. Check the existing edits and "
@@ -666,9 +697,12 @@ class Engine:
             elif carried:
                 prompt += CARRIED_WORK
             worker = self.spawn(attempt_id, workdir, name, prompt, provider, resolved, settings,
-                                use_opencode=use_opencode, resumable=True)
+                                use_opencode=use_opencode, resumable=True, read_only=is_help)
         except Exception as exc:  # noqa: BLE001 - hand the thread back to the queue
             reason = f"launch failed: {self.abort_spawn(attempt_id, name, exc, use_opencode=use_opencode)}"
+            if self.store.coordination_help_reservation(thread["id"]):
+                self.store.set_state(thread["id"], "failed", reason)
+                return
             # step() never sees this failure, so count it here: a launch that
             # always fails (bad clone, broken image) must not relaunch forever.
             count, first_at = self._launch_failures.get(thread["id"], (0, self.clock()))
@@ -1139,7 +1173,8 @@ class Engine:
         self.store.update_attempt(attempt["id"], status=status,
                                   detail=fallback_detail if switched else attempt["detail"])
         self._stop_attempt(attempt)
-        isolation.reclaim_candidate(attempt["workspace"])
+        if not self.store.coordination_help_reservation(thread["id"]):
+            isolation.reclaim_candidate(attempt["workspace"])
         try:
             captured = screenshots.read(attempt["workspace"], attempt["id"])
         except screenshots.ScreenshotError as exc:
@@ -1288,8 +1323,13 @@ class Engine:
                 and self._resume_claude(thread, attempt)):
             return
         # StopFailed propagates to step(): an unquiesced checkout is never imported.
-        switched = self.finish_worker(thread, attempt, status, fallback_agent=thread["contact"])
+        switched = self.finish_worker(
+            thread, attempt, status,
+            fallback_agent=None if self.store.coordination_help_reservation(thread["id"]) else thread["contact"])
         if status != "FINISHED":
+            if self.store.coordination_help_reservation(thread["id"]):
+                self.store.set_state(thread["id"], "failed", f"managed helper ended {status}")
+                return
             if switched:
                 self.store.set_state(thread["id"], "queued",
                                      "frontier usage exhausted; continuing on local fallback")
@@ -1306,6 +1346,8 @@ class Engine:
         and the messages stay pending, becoming a follow-up task as before.
         """
         from fleet import claude_worker
+        if self.store.coordination_help_reservation(thread["id"]):
+            return False  # a helper is one read-only turn; no unrestricted resume
         pending = self.store.pending_messages(thread["id"])
         token = self._grants.get(attempt["container"])
         state = claude_worker.state_dir(attempt["workspace"])
@@ -1330,6 +1372,15 @@ class Engine:
     # publishing -> awaiting-ci (resumable by stage)
     def _on_publishing(self, thread):
         attempt = self.store.current_attempt(thread["id"])
+        if self.store.coordination_help_reservation(thread["id"]):
+            answer = self.store.coordination_help_answer(thread["id"], attempt["event_seq"])
+            if not answer:
+                self.store.set_state(thread["id"], "failed", "managed helper returned no answer")
+                return
+            self.store.update_attempt(attempt["id"], stage="help-complete")
+            self.store.set_state(thread["id"], "merged", "managed help complete",
+                                 completion_summary=answer)
+            return
         repo, branch = thread["repo"], attempt["branch"]
         settings = self._settings(thread)
         beaded = self.beaded(thread) and attempt["bead_seq"] >= 1
@@ -1876,6 +1927,8 @@ class Engine:
 
     def _start_follow_ups(self):
         for thread in self.store.direct_threads_in({"merged", "stalled", "stopped"}):
+            if self.store.coordination_help_reservation(thread["id"]):
+                continue
             pending = self.store.pending_messages(thread["id"])
             if thread["state"] == "stopped":
                 pending = [message for message in pending if message["id"] > thread["stop_message_id"]]
@@ -1893,6 +1946,7 @@ class Engine:
 
     def tick(self):
         with self.lock:
+            self.store.coordination_help_reconcile(clock=self.clock)
             self.capacity.begin_tick()
             self._start_follow_ups()
             for thread in self.store.open_direct():
