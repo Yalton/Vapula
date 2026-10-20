@@ -1932,17 +1932,38 @@ def reconcile_merged_pulls(repo, branch, bot, token):
         # A reset may leave historical closed PRs in Gitea while a new Bead has
         # the same issue reference.  Only a merge reachable from *current*
         # integration proves that this Bead was actually completed.
-        if not merge_sha or not recovery.is_ancestor(repo_url(repo), merge_sha, branch, token=token):
+        try:
+            reachable = merge_sha and recovery.is_ancestor(repo_url(repo), merge_sha, branch,
+                                                            token=token)
+        except subprocess.CalledProcessError as exc:
+            raise MergeAncestryUnavailable(one_line(exc, token)) from exc
+        if not reachable:
             continue
         complete_merged_pull(repo, pull, index, token)
 
 
+class MergeAncestryUnavailable(Exception):
+    """The current integration tip could not be fetched to prove a merge."""
+
+
 def reconcile_known_merges(repos, bot, token):
-    """Repair completed work before any retained worker can publish again."""
+    """Repair completed work; return repos whose merge proof must wait."""
+    deferred = set()
     for repo in sorted(known_repos() & set(repos)):
         try:
             settings = project_settings(repo, token)
             reconcile_merged_pulls(repo, settings["integration_branch"], bot, token)
+        except MergeAncestryUnavailable as exc:
+            # Publication and requeue paths fence this repo for the rest of
+            # the scan. The next scan retries its merge proof from scratch.
+            reason = one_line(exc, token)
+            print(f"  {repo}: merged pull reconciliation deferred ({reason})", file=sys.stderr)
+            try:
+                view_registry.record_alert(f"Could not reconcile merged pulls for {repo}: {reason}")
+            except Exception:  # the stderr report must not lose the other repos
+                pass
+            deferred.add(repo)
+            continue
         except Exception as exc:
             view_registry.record_alert(f"Could not reconcile merged pulls for {repo}: {exc}")
             raise
@@ -1955,6 +1976,7 @@ def reconcile_known_merges(repos, bot, token):
         except Exception as exc:  # noqa: BLE001 - alert and continue
             view_registry.record_alert(f"Could not close promoted maintenance findings for {repo}: {exc}")
             print(f"  {repo}: maintenance default reconciliation failed ({exc})", file=sys.stderr)
+    return deferred
 
 
 MAINTENANCE_DEFAULT_CLOSED = "maintenance_default_closed"
@@ -2664,7 +2686,7 @@ def legacy_canvas_claim(metadata):
             or metadata.get("phase") in {PHASE_QUIESCENCE_PENDING, PHASE_QUIESCENCE_BLOCKED})
 
 
-def reconcile(token):
+def reconcile(token, deferred_repos=()):
     """Hand back beads whose worker died without producing a pull request.
 
     isolation.terminal_status reads each runtime and normalizes its status;
@@ -2676,6 +2698,8 @@ def reconcile(token):
         if bead.get("status") != "in_progress":
             continue
         metadata = bead.get("metadata") or {}
+        if metadata.get("repo") in deferred_repos:
+            continue
         if completed_by_merge(metadata):
             continue  # merged: finish_merged_mirrors closes it, nothing reopens it
         if retained_repair_owns(metadata):
@@ -3698,12 +3722,14 @@ def advance_team(repo, database, team, mirrors, token):
         hand_to_team_job(batch, job_id, team)
 
 
-def advance_team_jobs(token):
+def advance_team_jobs(token, deferred_repos=()):
     """Once per scan: move every open team mirror along (vap-nwzg.6). Vapula
     or the beads server being down only delays this to the next scan."""
     groups = {}
     for row in beads.list_all():
         metadata = row.get("metadata") or {}
+        if metadata.get("repo") in deferred_repos:
+            continue
         if row.get("status") == "in_progress" and metadata.get("phase") == PHASE_TEAM and bead_source(metadata):
             groups.setdefault((metadata["repo"], metadata["source_database"], metadata.get("team") or ""),
                               []).append(row)
@@ -4457,13 +4483,15 @@ def project_one_bead_status(mirror, token):
             beads.set_metadata(mirror["id"], bead_noted_pr=pull["number"])
 
 
-def project_bead_status(token):
+def project_bead_status(token, deferred_repos=()):
     """Mirror bead-sourced progress onto the shared server, once per scan.
 
     Nothing writes to the server mid-lifecycle; this pass derives every note,
     close and hand-back from queue state, so a server outage only delays it.
     """
-    pending = [row for row in beads.list_all() if _bead_status_pending(row)]
+    pending = [row for row in beads.list_all()
+               if (row.get("metadata") or {}).get("repo") not in deferred_repos
+               and _bead_status_pending(row)]
     if not pending:
         return
     if not server_beads.reachable():
@@ -5363,9 +5391,11 @@ def _finalize_conflict_candidate(bead, token):
     return True
 
 
-def recover_ci_candidates(token):
+def recover_ci_candidates(token, deferred_repos=()):
     for bead in beads.list_all():
         metadata = bead.get("metadata") or {}
+        if metadata.get("repo") in deferred_repos:
+            continue
         if bead.get("status") != "in_progress":
             continue
         if completed_by_merge(metadata):
@@ -6912,22 +6942,30 @@ def _main():
         # A merge may have happened outside this controller. Settle it before
         # considering any retained candidate for publication again.
         phase("merged-reconcile")
-        reconcile_known_merges(repos, bot, token)
+        deferred_repos = set(reconcile_known_merges(repos, bot, token) or ())
         finish_merged_mirrors(token)
         phase("reconcile")
-        reconcile(token)
-        recover_ci_candidates(token)
+        if deferred_repos:
+            reconcile(token, deferred_repos)
+            recover_ci_candidates(token, deferred_repos)
+        else:
+            reconcile(token)
+            recover_ci_candidates(token)
         reap_orphan_workers()
     else:
+        deferred_repos = set()
         phase("reconcile")
         reap_orphan_workers(dry_run=True)
+
+    healthy_repos = set(repos) - deferred_repos
+    healthy_enrolled = sorted(enrolled_repos() & healthy_repos)
 
     # The integration branch is the one branch the scheduler owns. Workers build
     # on it and their merged work accumulates there, so a dependent clones a base
     # that already contains its prerequisite rather than stacking on its branch.
     if not args.dry_run:
         phase("integration-merge")
-        for repo in sorted(enrolled_repos() & set(repos)):
+        for repo in healthy_enrolled:
             try:
                 settings = integration_settings(repo, token)
                 ensure_integration_branch(repo, settings["integration_branch"], token)
@@ -6940,7 +6978,10 @@ def _main():
     if not args.dry_run:
         phase("bead-status")
         try:
-            project_bead_status(token)
+            if deferred_repos:
+                project_bead_status(token, deferred_repos)
+            else:
+                project_bead_status(token)
         except ScanTimeout:
             raise
         except Exception as exc:  # noqa: BLE001 - visibility must not stop the scan
@@ -6950,22 +6991,30 @@ def _main():
     used = provider_usage()
     if not args.dry_run:
         phase("conflict-recovery")
-        spawned += recover_merge_conflicts(sorted(enrolled_repos() & set(repos)), bot,
+        spawned += recover_merge_conflicts(healthy_enrolled, bot,
                                            token, args.max_spawn, used)
         phase("issue-health")
-        project_issue_health(sorted(enrolled_repos() & set(repos)), token)
+        project_issue_health(healthy_enrolled, token)
     phase("ci-remediation")
-    spawned += remediate_ci_failures(repos, bot, token, args.dry_run,
+    spawned += remediate_ci_failures([repo for repo in repos if repo in healthy_repos],
+                                    bot, token, args.dry_run,
                                     args.max_spawn - spawned, used)
 
     # Dependency ordering lives in the queue, not here: bd only returns a bead
     # whose blockers are all closed, and claims it in the same transaction.
     phase("dispatch")
-    claimed, queue_failed = dispatch_safely(token, bot, args.max_spawn - spawned, args.dry_run, used)
+    if deferred_repos:
+        # ready_claim cannot atomically exclude a repository. Defer all new
+        # claims for this pass rather than claim unsafe work and reopen it.
+        print(f"  new dispatch deferred: merge proof unavailable for {', '.join(sorted(deferred_repos))}")
+        claimed, queue_failed = 0, False
+    else:
+        claimed, queue_failed = dispatch_safely(token, bot, args.max_spawn - spawned,
+                                                args.dry_run, used)
     spawned += claimed
     # Repo beads from the shared server (vap-y6j.6) fill what Gitea work left
     # of the budget. A dry run never claims, so it skips intake entirely.
-    if not args.dry_run and not queue_failed and spawned < args.max_spawn:
+    if not args.dry_run and not queue_failed and not deferred_repos and spawned < args.max_spawn:
         phase("bead-intake")
         claimed, queue_failed = intake_and_dispatch_beads(repos, token, bot,
                                                           args.max_spawn - spawned, used)
@@ -6973,7 +7022,10 @@ def _main():
     if not args.dry_run:
         phase("team-jobs")
         try:
-            advance_team_jobs(token)
+            if deferred_repos:
+                advance_team_jobs(token, deferred_repos)
+            else:
+                advance_team_jobs(token)
         except ScanTimeout:
             raise
         except Exception as exc:  # noqa: BLE001 - team jobs must not stop the scan
@@ -6987,7 +7039,7 @@ def _main():
         for bead in beads.list_all():
             if bead.get("status") != "closed":
                 outstanding.add(((bead.get("metadata") or {}).get("repo")))
-        finished = (known_repos() & set(repos)) - outstanding
+        finished = (known_repos() & healthy_repos) - outstanding
         for repo in sorted(finished):
             try:
                 settings = project_settings(repo, token)
@@ -7007,7 +7059,14 @@ def _main():
     # a slow or hung live job cannot hold either up.
     phase("live-check")
     try:
-        ran = run_live_phase(token, live_detections, args.dry_run)
+        if deferred_repos:
+            safe_detections = [item for item in live_detections
+                               if item["repo"] not in deferred_repos]
+            safe_rows = [row for row in beads.list_all()
+                         if (row.get("metadata") or {}).get("repo") not in deferred_repos]
+            ran = run_live_phase(token, safe_detections, args.dry_run, rows=safe_rows)
+        else:
+            ran = run_live_phase(token, live_detections, args.dry_run)
     except Exception as exc:  # noqa: BLE001 - this scan's work is already done
         ran = None
         print(f"live phase failed ({one_line(exc, token)})", file=sys.stderr)

@@ -141,6 +141,29 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertEqual(seen, ["mine/a", "mine/b"])
         self.assertEqual(alert.call_count, 2)
 
+    def test_ancestry_fetch_failure_reports_repo_and_reconciles_next_repo(self):
+        pull = {"number": 7, "user": {"login": "bot"},
+                "base": {"ref": "integration"}, "merged": True,
+                "merge_commit_sha": "merge-sha"}
+        def ancestry(url, ancestor, branch, *, token):
+            if "mine/a" in url:
+                raise subprocess.CalledProcessError(128, ["git", "fetch"])
+            return True
+        with patch.object(scanner, "known_repos", return_value={"mine/a", "mine/b"}), \
+                patch.object(scanner, "project_settings", return_value={"integration_branch": "integration"}), \
+                patch.object(scanner, "gitea", return_value=[pull]), \
+                patch.object(scanner.beads, "index_by_external_ref", return_value={}), \
+                patch.object(scanner.recovery, "is_ancestor", side_effect=ancestry), \
+                patch.object(scanner, "complete_merged_pull") as complete, \
+                patch.object(scanner, "reconcile_maintenance_default") as default, \
+                patch.object(scanner.view_registry, "record_alert") as alert, \
+                patch("builtins.print") as output:
+            scanner.reconcile_known_merges(["mine/a", "mine/b"], "bot", "token")
+        complete.assert_called_once_with("mine/b", pull, {}, "token")
+        default.assert_called_once_with("mine/b", "token")
+        self.assertIn("mine/a", alert.call_args.args[0])
+        self.assertTrue(any("mine/a" in str(call.args[0]) for call in output.call_args_list))
+
 
     def test_maintenance_pr_references_issue_without_autoclose(self):
         body = scanner.pull_request_payload({"issue": 2, "maintenance_issue": "yes",
