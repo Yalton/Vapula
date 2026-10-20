@@ -630,6 +630,16 @@ class RealServerTests(_RealServerCase):
         with self.as_stub(0):
             self.assertEqual(server_beads.show("itest", task)["assignee"], winner)
 
+    def test_guarded_transfer_existing_verifies_owner_and_rejects_stale_guard(self):
+        with self.as_stub(0):
+            task = server_beads.run("itest", ["create", "Guarded handoff", "--silent"]).strip()
+            self.assertEqual(server_beads.run_existing_json("itest", ["update", task, "--claim"],
+                                                            actor="sender")[0]["assignee"], "sender")
+            self.assertTrue(server_beads.guarded_transfer_existing("itest", task, "sender", "receiver"))
+            self.assertEqual(server_beads.show("itest", task)["assignee"], "receiver")
+            self.assertFalse(server_beads.guarded_transfer_existing("itest", task, "sender", "other"))
+            self.assertEqual(server_beads.show("itest", task)["assignee"], "receiver")
+
     def test_a_claim_skips_an_epic_for_the_task_behind_it(self):
         with self.as_stub(0):
             server_beads.run("itest", ["create", "Big epic", "-p", "0", "-t", "epic"])

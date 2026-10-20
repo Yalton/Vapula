@@ -148,6 +148,33 @@ def run_existing_json(database, args, *, actor=None):
     return json.loads(out) if out else []
 
 
+class TransferVerificationFailed(RuntimeError):
+    """A guarded update returned, but its resulting owner could not be proved."""
+
+
+def guarded_transfer_existing(database, bead_id, sender, receiver):
+    """Compare and swap one live claim in an already enrolled origin database.
+
+    False means Beads rejected a stale owner/status guard without writing. All
+    other failures are uncertain to the caller: it must reread Beads before
+    deciding whether to retry or release either worker.
+    """
+    if not bead_id or not sender or not receiver or sender == receiver:
+        raise ValueError("transfer needs a bead and two distinct actors")
+    try:
+        run_existing_json(database, ["update", bead_id, "--if-assignee", sender,
+                                     "--if-status", "in_progress", "--assignee", receiver], actor=sender)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 13:
+            return False
+        raise
+    rows = run_existing_json(database, ["show", bead_id])
+    row = rows[0] if isinstance(rows, list) and rows else None
+    if not isinstance(row, dict) or row.get("id") != bead_id or row.get("status") != "in_progress" or row.get("assignee") != receiver:
+        raise TransferVerificationFailed("guarded transfer returned without a verified recipient claim")
+    return True
+
+
 def run(database, args, *, actor=None, stdin=None):
     """Invoke bd against *database* on the server and return stdout."""
     if not reachable():
