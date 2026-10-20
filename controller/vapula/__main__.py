@@ -154,7 +154,7 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
     threading.Thread(target=_loop, args=("callbacks", 5, None, deliverer.run_once, eng._clean), daemon=True).start()
     app = server.App(cfg, store, eng, wake=wake, ui_dir=os.environ.get("VAPULA_UI"),
                      can_write=can_write_override(client), gitea_url=gitea_url,
-                     model_list=models.ModelList())
+                     model_list=models.ModelList(), resolve_coord_repo=client.canonical_repo)
     server.serve(app, os.environ.get("VAPULA_HOST", "0.0.0.0"),
                  int(os.environ.get("VAPULA_PORT", "8800")))
 

@@ -1,12 +1,14 @@
 import { ReactNode, useEffect, useState } from "react";
-import { Archive, ChevronRight, Settings as SettingsIcon, ShieldCheck, Users } from "lucide-react";
+import { Archive, ChevronRight, Network, Settings as SettingsIcon, ShieldCheck, Users } from "lucide-react";
 import { Contact } from "./api";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
 
-export function Contacts({ contacts, selected, onSelect, alerts, onSettings, onTeamJobs, teamActive = false, onMaintained, maintainedActive = false }:
+export function Contacts({ contacts, selected, onSelect, alerts, onSettings, onTeamJobs, teamActive = false, onMaintained, maintainedActive = false,
+  onConnected, connectedActive = false, connectedCount = 0 }:
   { contacts: Contact[]; selected: Contact | null; onSelect: (c: Contact) => void; alerts?: ReactNode;
     onSettings?: () => void; onTeamJobs?: () => void; teamActive?: boolean;
-    onMaintained?: () => void; maintainedActive?: boolean }) {
+    onMaintained?: () => void; maintainedActive?: boolean;
+    onConnected?: () => void; connectedActive?: boolean; connectedCount?: number }) {
   const archived = contacts.filter((c) => c.archived);
   const [archiveOpen, setArchiveOpen] = useState(false);
   // A selected archived agent (e.g. from a deep link) must be visible in the list.
@@ -42,6 +44,14 @@ export function Contacts({ contacts, selected, onSelect, alerts, onSettings, onT
       <span className="flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-2xl bg-violet-400/15 text-violet-200 ring-1 ring-violet-300/20"><ShieldCheck size={20} aria-hidden="true" /></span>
       <span className="min-w-0 max-lg:hidden"><span className="block truncate text-sm font-semibold text-slate-100">Maintained repos</span>
         <span className="block truncate text-xs text-slate-400">Scans and enrollment</span></span>
+    </button>}
+    {onConnected && <button onClick={onConnected} aria-current={connectedActive ? "page" : undefined} aria-label="Connected agents" title="Connected agents"
+      className={`mb-4 flex w-full items-center gap-3 rounded-2xl px-2.5 py-2.5 text-left transition max-lg:justify-center max-lg:px-1.5 ${connectedActive ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
+      <span className="flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-2xl bg-violet-400/15 text-violet-200 ring-1 ring-violet-300/20"><Network size={20} aria-hidden="true" /></span>
+      <span className="min-w-0 max-lg:hidden">
+        <span className="block truncate text-sm font-semibold text-slate-100">Connected agents ({connectedCount})</span>
+        <span className="block truncate text-xs text-slate-400">Live sessions across repositories</span>
+      </span>
     </button>}
     <div className="px-3 pb-3 text-[11px] font-semibold uppercase tracking-[.16em] text-slate-500 max-lg:hidden">Your agents</div>
     <div className="space-y-1.5">

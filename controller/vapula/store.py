@@ -157,6 +157,16 @@ CREATE INDEX IF NOT EXISTS team_tool_calls_attempt ON team_tool_calls (attempt_i
 CREATE TABLE IF NOT EXISTS deleted_tickets (
   thread_id TEXT NOT NULL, started_at TEXT NOT NULL, deleted_at TEXT NOT NULL,
   PRIMARY KEY (thread_id, started_at));
+CREATE TABLE IF NOT EXISTS coordination_sessions (
+  id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, instance_id TEXT NOT NULL,
+  generation INTEGER NOT NULL, token_hash TEXT NOT NULL UNIQUE, credential_hash TEXT NOT NULL,
+  runtime TEXT NOT NULL, model_provider TEXT NOT NULL DEFAULT '', model_id TEXT NOT NULL DEFAULT '',
+  repo TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle', bead_id TEXT NOT NULL DEFAULT '',
+  capabilities_json TEXT NOT NULL DEFAULT '{}', started_at REAL NOT NULL, last_heartbeat_at REAL NOT NULL,
+  expires_at REAL NOT NULL, ended_at REAL,
+  UNIQUE (principal_id, instance_id, generation));
+CREATE INDEX IF NOT EXISTS coordination_live ON coordination_sessions (expires_at, ended_at);
+CREATE INDEX IF NOT EXISTS coordination_instance ON coordination_sessions (principal_id, instance_id, generation);
 """
 ATTEMPT_FIELDS = {"cleanup_done", "review_scope_hash", "container", "endpoint", "key", "conversation",
                   "opencode_turn_id", "opencode_user_id", "opencode_started_ms", "starting_sha", "stage",
@@ -522,6 +532,56 @@ class Store:
     def _rows(self, sql, args=()):
         with closing(self._connect()) as db:
             return [dict(r) for r in db.execute(sql, args).fetchall()]
+
+    def coordination_register(self, principal_id, credential_hash, instance_id, runtime, model_provider,
+                              model_id, repo, capabilities, *, clock, lease):
+        """Replace this runtime instance's old connection and issue a fresh fenced session."""
+        session_id = f"cs-{secrets.token_hex(12)}"
+        token = f"vcs_{secrets.token_urlsafe(32)}"
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            at = clock()  # sample only after the write lock: contention must not backdate a lease
+            generation = db.execute("SELECT COALESCE(MAX(generation), 0) + 1 FROM coordination_sessions "
+                                    "WHERE principal_id = ? AND instance_id = ?",
+                                    (principal_id, instance_id)).fetchone()[0]
+            db.execute("UPDATE coordination_sessions SET ended_at = ? WHERE principal_id = ? AND instance_id = ? "
+                       "AND ended_at IS NULL", (at, principal_id, instance_id))
+            db.execute("INSERT INTO coordination_sessions (id, principal_id, instance_id, generation, token_hash, "
+                       "credential_hash, runtime, model_provider, model_id, repo, capabilities_json, "
+                       "started_at, last_heartbeat_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (session_id, principal_id, instance_id, generation, digest, credential_hash, runtime,
+                        model_provider, model_id, repo, json.dumps(capabilities), at, at, at + lease))
+        return {"sessionId": session_id, "sessionToken": token, "generation": generation}
+
+    def coordination_session(self, token_hash, *, at):
+        rows = self._rows("SELECT * FROM coordination_sessions WHERE token_hash = ? AND ended_at IS NULL "
+                          "AND expires_at > ?", (token_hash, at))
+        return rows[0] if rows else None
+
+    def coordination_heartbeat(self, session_id, token_hash, generation, status, repo, bead_id, *, clock, lease):
+        """An expired, replaced or disconnected session cannot become live again."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            at = clock()
+            changed = db.execute("UPDATE coordination_sessions SET status = COALESCE(?, status), "
+                                 "repo = COALESCE(?, repo), bead_id = COALESCE(?, bead_id), "
+                                 "last_heartbeat_at = ?, expires_at = ? WHERE id = ? AND token_hash = ? "
+                                 "AND generation = ? AND ended_at IS NULL AND expires_at > ?",
+                                 (status, repo, bead_id, at, at + lease, session_id, token_hash, generation, at))
+            return changed.rowcount == 1
+
+    def coordination_disconnect(self, session_id, token_hash, *, clock):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            at = clock()
+            changed = db.execute("UPDATE coordination_sessions SET ended_at = ? WHERE id = ? AND token_hash = ? "
+                                 "AND ended_at IS NULL AND expires_at > ?", (at, session_id, token_hash, at))
+            return changed.rowcount == 1
+
+    def coordination_live(self, *, at):
+        return self._rows("SELECT * FROM coordination_sessions WHERE ended_at IS NULL AND expires_at > ? "
+                          "ORDER BY repo, started_at, id", (at,))
 
     def create_direct(self, contact, repo, instruction, *, api_client="", client_ref="", callback_url=""):
         with closing(self._connect()) as db, db:

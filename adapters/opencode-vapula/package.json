@@ -1,0 +1,9 @@
+{
+  "name": "vapula-opencode-coordination",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./tui": "./tui.js"
+  }
+}

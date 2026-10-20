@@ -8,6 +8,12 @@ export type Contact = {
   /** Archived agents are listed only so their threads stay reachable. */
   archived?: boolean;
 };
+export type ConnectedAgent = {
+  sessionId: string; agentId: string; runtime: string;
+  model: { provider: string; id: string }; repository: string | null;
+  status: string; beadId: string | null; currentWorkVerified: boolean;
+  capabilities: Record<string, unknown>; lastHeartbeatAt: number; expiresAt: number;
+};
 export type Thread = {
   id: string; kind: "direct" | "ticket" | "team"; contact: string | null; repo: string; title: string | null;
   issue: number | null;
@@ -144,6 +150,7 @@ export const api = {
   login: (password: string) => call<{ ok: true }>("/login", { method: "POST", body: JSON.stringify({ password }) }),
   contacts: () => call<Contact[]>("/api/contacts"),
   alerts: () => call<Alert[]>("/api/alerts"),
+  connectedAgents: () => call<ConnectedAgent[]>("/api/coordination/agents"),
   maintenanceRepos: () => call<{ repos: Record<string, MaintainedRepo>; gitea_url: string }>("/api/maintenance/repos"),
   maintenancePreview: (repo: string) => call<MaintenancePreview>(
     `/api/maintenance/repos/preview?repo=${encodeURIComponent(repo)}`),

@@ -12,6 +12,8 @@ never sent by a browser on its own, so CSRF does not apply.
 from __future__ import annotations
 
 import json
+import hashlib
+import hmac
 import mimetypes
 import re
 import secrets
@@ -160,7 +162,7 @@ def _after(query):
 class App:
     def __init__(self, cfg, store, engine, *, wake, ui_dir, can_write=lambda repo: True, live_usage=None,
                  gitea_url="", settings_path=None, model_list=None, avatars_dir=None,
-                 frontier_models=None):
+                 frontier_models=None, resolve_coord_repo=None, coord_clock=time.time):
         self.cfg, self.store, self.engine, self.wake = cfg, store, engine, wake
         self.gitea_url = gitea_url
         self.settings_path = settings_path  # None: fleet_settings.default_path()
@@ -173,6 +175,8 @@ class App:
         self.live_usage = live_usage or capacity.LiveUsage()
         self.ui_dir = Path(ui_dir) if ui_dir else None
         self.can_write = can_write
+        self.resolve_coord_repo = resolve_coord_repo
+        self.coord_clock = coord_clock
         self.sessions = set()
         self.verify_commands = {}  # attempt id -> its verify command, for the publishing status line
         self.login_lock = threading.Lock()  # one scrypt check at a time
@@ -194,6 +198,8 @@ class App:
         query = parse_qs(url.query)
         if url.path == mcp.PATH:
             return self.mcp.handle(method, headers, body)
+        if url.path.startswith("/api/v1/coordination/"):
+            return self._coord_api(method, url.path, headers, body)
         if url.path.startswith("/api/v1/"):
             return self._job_api(method, url.path, query, headers, body)
         if method in ("POST", "PUT", "DELETE"):
@@ -213,6 +219,7 @@ class App:
         except ValueError:
             return self._json(400, {"error": "invalid JSON"})
         routes = [
+            ("GET", r"/api/coordination/agents", self._coord_owner_agents),
             ("GET", r"/api/contacts", self._contacts),
             ("GET", r"/api/settings", self._settings),
             ("PUT", r"/api/settings", self._put_settings),
@@ -250,6 +257,149 @@ class App:
                     return handler(*match.groups(), payload=payload, query=query)
                 except BadInput as exc:
                     return self._json(400, {"error": exc.message, "field": exc.field})
+        return self._json(404, {"error": "not found"})
+
+    @staticmethod
+    def _coord_public(row):
+        return {"sessionId": row["id"], "agentId": row["principal_id"], "runtime": row["runtime"],
+                "model": {"provider": row["model_provider"], "id": row["model_id"]},
+                "repository": row["repo"] or None, "status": row["status"],
+                "beadId": row["bead_id"] or None, "currentWorkVerified": False,
+                "capabilities": json.loads(row["capabilities_json"]), "lastHeartbeatAt": row["last_heartbeat_at"],
+                "expiresAt": row["expires_at"]}
+
+    def _coord_owner_agents(self, payload=None, query=None):
+        coordination = self.cfg.coordination
+        if not coordination.enabled:
+            return self._json(404, {"error": "not found"})
+        rows = self.store.coordination_live(at=self.coord_clock())
+        rows = [row for row in rows if (p := coordination.principal(row["principal_id"]))
+                and hmac.compare_digest(p.token_sha256, row["credential_hash"])]
+        return self._json(200, [self._coord_public(row) for row in rows])
+
+    @staticmethod
+    def _coord_bearer(headers):
+        h = {k.lower(): v for k, v in headers.items()}
+        scheme, _, token = (h.get("authorization") or "").partition(" ")
+        return token.strip() if scheme.lower() == "bearer" else ""
+
+    def _coord_session(self, token):
+        if not token or not token.startswith("vcs_"):
+            return None, None
+        row = self.store.coordination_session(hashlib.sha256(token.encode()).hexdigest(), at=self.coord_clock())
+        principal = self.cfg.coordination.principal(row["principal_id"]) if row else None
+        if principal is None or not hmac.compare_digest(principal.token_sha256, row["credential_hash"]):
+            return None, None
+        return row, principal
+
+    def _coord_repo(self, repo, principal):
+        if repo is None or repo == "":
+            return "", None
+        if not isinstance(repo, str) or not config.REPO.fullmatch(repo):
+            return None, self._json(400, {"error": "repository must be owner/name"})
+        if not principal.may_use_repo(repo):
+            return None, self._json(403, {"error": "repository not authorized"})
+        if self.resolve_coord_repo is None:
+            return None, self._json(503, {"error": "repository resolver unavailable"})
+        try:
+            canonical = self.resolve_coord_repo(repo)
+        except GiteaError as exc:
+            return None, self._json(404 if exc.status == 404 else 503,
+                                    {"error": "repository unavailable"})
+        if not isinstance(canonical, str) or not config.REPO.fullmatch(canonical) or not principal.may_use_repo(canonical):
+            return None, self._json(403, {"error": "repository not authorized"})
+        return canonical, None
+
+    def _coord_api(self, method, path, headers, body):
+        coordination = self.cfg.coordination
+        if not coordination.enabled:
+            return self._json(404, {"error": "not found"})
+        h = {k.lower(): v for k, v in headers.items()}
+        if method == "POST" and not (h.get("content-type") or "").lower().startswith("application/json"):
+            return self._json(415, {"error": "Content-Type must be application/json"})
+        token = self._coord_bearer(headers)
+        if method == "POST" and path == "/api/v1/coordination/sessions":
+            principal = coordination.bearer(token)
+            if principal is None:
+                return self.unauthorized()
+            if not principal.allows("register"):
+                return self._json(403, {"error": "registration not allowed"})
+            try:
+                payload = json.loads(body or b"null")
+            except ValueError:
+                return self._json(400, {"error": "invalid JSON"})
+            if not isinstance(payload, dict) or type(payload.get("schemaVersion")) is not int or payload["schemaVersion"] != 1:
+                return self._json(400, {"error": "schemaVersion 1 required"})
+            instance_id, runtime = payload.get("instanceId"), payload.get("runtime")
+            if not isinstance(instance_id, str) or not 1 <= len(instance_id) <= 128 or not instance_id.isprintable():
+                return self._json(400, {"error": "instanceId required"})
+            if not isinstance(runtime, str) or not 1 <= len(runtime) <= 64 or not runtime.isprintable():
+                return self._json(400, {"error": "runtime required"})
+            model, capabilities = payload.get("model") or {}, payload.get("capabilities") or {}
+            if not isinstance(model, dict) or not isinstance(capabilities, dict) or len(json.dumps(capabilities)) > 4096:
+                return self._json(400, {"error": "invalid model or capabilities"})
+            provider, model_id = model.get("provider", ""), model.get("id", "")
+            if any(not isinstance(v, str) or len(v) > 128 or not v.isprintable() for v in (provider, model_id)):
+                return self._json(400, {"error": "invalid model"})
+            repo, error = self._coord_repo(payload.get("repository"), principal)
+            if error:
+                return error
+            issued = self.store.coordination_register(principal.id, principal.token_sha256, instance_id,
+                                                       runtime, provider, model_id, repo, capabilities,
+                                                       clock=self.coord_clock, lease=coordination.lease_seconds)
+            return self._json(201, {"agentId": principal.id, **issued,
+                                    "heartbeatIntervalSeconds": coordination.heartbeat_seconds,
+                                    "leaseSeconds": coordination.lease_seconds,
+                                    "repository": repo or None})
+        session, principal = self._coord_session(token)
+        if session is None:
+            return self.unauthorized()
+        if method == "GET" and path == "/api/v1/coordination/agents":
+            if not principal.allows("discover"):
+                return self._json(403, {"error": "discovery not allowed"})
+            rows = self.store.coordination_live(at=self.coord_clock())
+            visible = [row for row in rows if row["repo"] and principal.may_use_repo(row["repo"])
+                       and (other := coordination.principal(row["principal_id"])) is not None
+                       and other.may_use_repo(row["repo"])
+                       and hmac.compare_digest(other.token_sha256, row["credential_hash"])]
+            return self._json(200, [self._coord_public(row) for row in visible])
+        match = re.fullmatch(r"/api/v1/coordination/sessions/(cs-[0-9a-f]+)/heartbeat", path)
+        if method == "POST" and match:
+            if match.group(1) != session["id"]:
+                return self._json(404, {"error": "session not found"})
+            try:
+                payload = json.loads(body or b"null")
+            except ValueError:
+                return self._json(400, {"error": "invalid JSON"})
+            if not isinstance(payload, dict):
+                return self._json(400, {"error": "body must be an object"})
+            status, bead_id = payload.get("status"), payload.get("beadId")
+            bad_status = "status" in payload and (not isinstance(status, str) or status not in {
+                "idle", "working", "blocked", "awaiting_reply"})
+            bad_bead = "beadId" in payload and (not isinstance(bead_id, str) or len(bead_id) > 128
+                                                or not bead_id.isprintable())
+            if bad_status or bad_bead:
+                return self._json(400, {"error": "invalid status or beadId"})
+            repo = None
+            if "repository" in payload:
+                requested_repo = payload["repository"]
+                if requested_repo == session["repo"]:
+                    repo = session["repo"]
+                else:
+                    repo, error = self._coord_repo(requested_repo, principal)
+                    if error:
+                        return error
+            ok = self.store.coordination_heartbeat(session["id"], hashlib.sha256(token.encode()).hexdigest(),
+                                                   session["generation"], status, repo, bead_id,
+                                                   clock=self.coord_clock, lease=coordination.lease_seconds)
+            return self._json(200 if ok else 409, {"ok": ok} if ok else {"error": "session expired"})
+        match = re.fullmatch(r"/api/v1/coordination/sessions/(cs-[0-9a-f]+)", path)
+        if method == "DELETE" and match:
+            if match.group(1) != session["id"]:
+                return self._json(404, {"error": "session not found"})
+            ok = self.store.coordination_disconnect(session["id"], hashlib.sha256(token.encode()).hexdigest(),
+                                                    clock=self.coord_clock)
+            return self._json(200 if ok else 409, {"ok": ok} if ok else {"error": "session expired"})
         return self._json(404, {"error": "not found"})
 
     def precheck(self, method, path, headers):
