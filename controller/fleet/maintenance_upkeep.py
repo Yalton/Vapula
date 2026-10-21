@@ -395,6 +395,36 @@ def check(context, gitea, *, producers=None, dry_run=False, limit=maintenance.MA
             "incomplete": incomplete, "new_issues": new_issues}
 
 
+def _go_major_successors(root, target, adapter):
+    """Direct /vN paths under the retired Go module's stem."""
+    component = target["component"]
+    version = re.match(r"v(0|[1-9]\d*)\.", target["id"])
+    if not version:
+        return frozenset()
+    major = int(version.group(1))
+    suffix = re.search(r"/v([2-9]|[1-9]\d+)$", component)
+    if suffix and int(suffix.group(1)) != major:
+        return frozenset()
+    stem = component[:suffix.start()] if suffix else component
+    read_file, _ = maintenance.workspace_files(root)
+    successors = []
+    for name in adapter.direct_requirements(read_file):
+        match = re.fullmatch(rf"{re.escape(stem)}/v([2-9]|[1-9]\d+)", name)
+        if match and int(match.group(1)) > major:
+            successors.append(name)
+    return frozenset(successors)
+
+
+def _go_major_successor(root, target, adapter):
+    """Allow one successor as growth only when the original is undeclared."""
+    successors = _go_major_successors(root, target, adapter)
+    read_file, _ = maintenance.workspace_files(root)
+    declared = getattr(adapter, "declared_requirements", adapter.direct_requirements)
+    if len(successors) != 1 or target["component"] in declared(read_file):
+        return frozenset()
+    return successors
+
+
 def verify_end_of_support_change(workspace, target, starting_sha, fetch=maintenance.public_json,
                                  *, scope_base=None, ecosystem="go", allowed_new=frozenset(),
                                  today=None):
@@ -425,6 +455,8 @@ def verify_end_of_support_change(workspace, target, starting_sha, fetch=maintena
             if refusal:
                 return False, refusal
             paths = [path for path in paths if path not in dockerfiles]
+    if ecosystem == "go" and not maintenance_host.is_host_component(target["component"]):
+        allowed_new = frozenset(allowed_new) | _go_major_successor(root, target, adapter)
     refusal = maintenance.dependency_scope_refusal(root, adapter, starting_sha, scope_base,
                                                    paths, allowed_new, "end-of-support")
     if refusal:
@@ -456,6 +488,15 @@ def verify_end_of_support_candidate(workspace, target, fetch=maintenance.public_
         return maintenance_host.verify_moved(read_file, list_files, component, retired,
                                              eol.EolClient(fetch), today or date.today())
     adapter = maintenance_ecosystems.get(ecosystem)
+    successors = _go_major_successors(Path(workspace), target, adapter) \
+        if ecosystem == "go" else frozenset()
+    if len(successors) > 1:
+        return False, f"{component} has multiple major successors; the supported move is unclear"
+    successor = next(iter(successors), None)
+    if successor:
+        declared = getattr(adapter, "declared_requirements", adapter.direct_requirements)
+        if component in declared(read_file):
+            return False, f"{component} is still declared alongside {successor}"
     raw = adapter.inventory(read_file, list_files).raw
     unpinned = [row for row in raw.get("unpinned") or [] if isinstance(row, dict)]
     if any(row.get("name") == component for row in unpinned):
@@ -470,6 +511,8 @@ def verify_end_of_support_candidate(workspace, target, fetch=maintenance.public_
                        "the owner's choice")
     if any(row["version"] == retired for row in matching):
         return False, f"{component} still resolves retired {retired}"
+    if successor and matching:
+        return False, f"{component} still resolves alongside its major successor {successor}"
     if not matching:
         # The inventory leaves out exactly what it cannot read, so absence
         # proves nothing while a gap names the component or it is declared.
@@ -486,7 +529,21 @@ def verify_end_of_support_candidate(workspace, target, fetch=maintenance.public_
             return False, (f"{component} is not a direct requirement, but without a lockfile "
                            "the transitive dependencies are unknown, so its absence is not "
                            f"proven; add a lockfile ({', '.join(lockfiles)})")
-        return True, f"{component} is absent from the resolved dependency graph"
+        if not successor:
+            return True, f"{component} is absent from the resolved dependency graph"
+        matching = [row for row in raw["modules"] if row["name"] == successor
+                    or row.get("original_name") == successor]
+        unread = [gap for gap in raw.get("gaps") or [] if _names(gap, successor)]
+        if unread or not matching:
+            return False, (f"{successor} has no proven resolved version"
+                           + (f": {unread[0][:MAX_GAP_CHARS]}" if unread else ""))
+        if any(row["name"] != successor or row.get("replacement") for row in matching):
+            return False, f"{successor} has a replacement; its support is not proven"
+        major = successor.rsplit("/v", 1)[1]
+        if any(not re.match(rf"v{re.escape(major)}\.", row["version"])
+               for row in matching):
+            return False, f"{successor} does not resolve a version in major v{major}"
+        component = successor
     versions = ", ".join(sorted({row["version"] for row in matching}))
     for row in matching:
         prerelease = adapter.is_prerelease(row["version"])

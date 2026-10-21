@@ -3094,6 +3094,103 @@ class UpkeepProofTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn("httpx (new direct requirement)", detail)
 
+    def test_go_end_of_support_allows_only_retired_modules_major_successor(self):
+        module = "example.test/kiloton"
+        target = {"id": "v1.9.0", "component": module}
+        go = maintenance_ecosystems.get("go")
+        raw = {"modules": [{"name": module + "/v2", "original_name": module + "/v2",
+                             "version": "v2.1.0", "indirect": False}], "gaps": []}
+        def inventory():
+            return maintenance_ecosystems.Inventory([], [], raw)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(go, "inventory", side_effect=lambda *a: inventory()), \
+                patch.object(go, "retirement", return_value=[]) as retirement:
+            root, base = self.repository(directory, {
+                "go.mod": f"module example.test/app\n\ngo 1.23\n\nrequire {module} v1.9.0\n"})
+
+            def verify(replacement):
+                (root / "go.mod").write_text(
+                    f"module example.test/app\n\ngo 1.23\n\nrequire {replacement} v2.1.0\n")
+                return maintenance_upkeep.verify_end_of_support_change(
+                    root, target, base, ecosystem="go")
+
+            passed, detail = verify(module + "/v2")
+            self.assertTrue(passed, detail)
+            self.assertEqual(retirement.call_args.args[1]["modules"], raw["modules"])
+            raw["modules"][0]["version"] = "v2.1.0-rc.1"
+            passed, detail = verify(module + "/v2")
+            self.assertFalse(passed)
+            self.assertIn("pre-release", detail)
+            raw["modules"][0]["version"] = "v2.1.0"
+            retirement.return_value = [maintenance_upkeep.UpkeepFinding(
+                "end_of_support", "go", module + "/v2", "v2.1.0",
+                {"retracted": ["withdrawn"]}, "go list -m -u -retracted")]
+            passed, detail = verify(module + "/v2")
+            self.assertFalse(passed)
+            self.assertIn("is itself retired", detail)
+            retirement.return_value = []
+            raw["modules"][0].update(name="example.test/other", replacement=True)
+            passed, detail = verify(module + "/v2")
+            self.assertFalse(passed)
+            self.assertIn("has a replacement", detail)
+            raw["modules"] = []
+            raw["gaps"] = [f"local replacement for {module}/v2"]
+            passed, detail = verify(module + "/v2")
+            self.assertFalse(passed)
+            self.assertIn("no proven resolved version", detail)
+            raw["modules"] = [{"name": module + "/v2", "original_name": module + "/v2",
+                               "version": "v2.1.0", "indirect": False}]
+            raw["gaps"] = []
+            raw["modules"].append({"name": module, "original_name": module,
+                                   "version": "v1.10.0", "indirect": True})
+            passed, detail = verify(module + "/v2")
+            self.assertFalse(passed)
+            self.assertIn("still resolves alongside", detail)
+            raw["modules"].pop()
+            (root / "go.mod").write_text(
+                "module example.test/app\n\ngo 1.23\n\nrequire (\n"
+                f"    {module} v1.10.0\n    {module}/v2 v2.1.0\n)\n")
+            passed, detail = maintenance_upkeep.verify_end_of_support_change(
+                root, target, base, ecosystem="go")
+            self.assertFalse(passed)
+            self.assertIn("new direct requirement", detail)
+            passed, detail = maintenance_upkeep.verify_end_of_support_candidate(
+                root, target, ecosystem="go")
+            self.assertFalse(passed)
+            self.assertIn("still declared alongside", detail)
+            passed, detail = verify("example.test/other/v2")
+            self.assertFalse(passed)
+            self.assertIn("example.test/other/v2 (new direct requirement)", detail)
+            passed, detail = verify(module + "-other/v2")
+            self.assertFalse(passed)
+            self.assertIn("example.test/kiloton-other/v2 (new direct requirement)", detail)
+            (root / "go.mod").write_text(
+                "module example.test/app\n\ngo 1.23\n\nrequire (\n"
+                f"    {module}/v2 v2.1.0\n    {module}/v3 v3.1.0\n)\n")
+            passed, detail = maintenance_upkeep.verify_end_of_support_change(
+                root, target, base, ecosystem="go")
+            self.assertFalse(passed)
+            self.assertIn("new direct requirement", detail)
+            passed, detail = maintenance_upkeep.verify_end_of_support_candidate(
+                root, target, ecosystem="go")
+            self.assertFalse(passed)
+            self.assertIn("multiple major successors", detail)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(go, "inventory", return_value=maintenance_ecosystems.Inventory(
+                    [], [], {"modules": [{"name": module + "/v3",
+                                        "original_name": module + "/v3",
+                                        "version": "v3.1.0", "indirect": False}],
+                             "gaps": []})), \
+                patch.object(go, "retirement", return_value=[]):
+            root, base = self.repository(directory, {
+                "go.mod": f"module example.test/app\n\ngo 1.23\n\nrequire {module}/v2 v2.9.0\n"})
+            (root / "go.mod").write_text(
+                f"module example.test/app\n\ngo 1.23\n\nrequire {module}/v3 v3.1.0\n")
+            passed, detail = maintenance_upkeep.verify_end_of_support_change(
+                root, {"id": "v2.9.0", "component": module + "/v2"}, base, ecosystem="go")
+            self.assertTrue(passed, detail)
+
     def test_end_of_support_fix_for_a_dependency_may_not_change_a_dockerfile(self):
         with tempfile.TemporaryDirectory() as directory:
             root, base = self.repository(directory, {"requirements.txt": "requests==2.31.0\n",
