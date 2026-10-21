@@ -1,0 +1,407 @@
+"""Host-owned local OpenCode handoff. External sessions cannot create bindings."""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import httpx
+import json
+import os
+import secrets
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from fleet.opencode_docker import OpenCodeDockerWorker
+from fleet import beads, server_beads
+from vapula import handoff_opencode
+from vapula.handoff_runner import HandoffRunner, RunnerError, _docker
+
+
+class HandoffFailure(RuntimeError):
+    pass
+
+
+class LocalHandoff:
+    """One host coordinator. Its file lock excludes another process during side effects."""
+
+    def __init__(self, store, runner: HandoffRunner, state_root, *, image, writer_image,
+                 plugin_dir, model_config, network="bridge", clock=time.time):
+        self.store, self.runner = store, runner
+        self.root = Path(state_root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._sync_dir(self.root)
+        self._sync_dir(self.root.parent)
+        self.image, self.writer_image = image, writer_image
+        self.plugin = Path(plugin_dir).resolve(strict=True)
+        self.model_config, self.network, self.clock = model_config, network, clock
+        self.app = None
+        self._brokers = []
+
+    def close(self):
+        for broker in self._brokers:
+            if broker.poll() is None:
+                broker.terminate()
+                broker.wait(timeout=10)
+
+    def bind_sender(self, session_id, gate_id, opencode_session):
+        """Called by the trusted host after start_sender, never by a public API."""
+        if self.app is None:
+            raise HandoffFailure("handoff service is not attached to the API")
+        session = next((row for row in self.store.coordination_live(at=self.clock())
+                        if row["id"] == session_id), None)
+        if session is None:
+            raise HandoffFailure("sender coordination session is not live")
+        principal = self.app.cfg.coordination.principal(session["principal_id"])
+        if (principal is None or not principal.allows("delegate:offer") or not principal.beads_actor
+                or not principal.may_use_repo(session["repo"]) or
+                principal.token_sha256 != session["credential_hash"]):
+            raise HandoffFailure("sender principal is not authorized")
+        gate = self.runner.gate(gate_id)
+        self.runner.require_session(gate_id, opencode_session)
+        database, row, error = self.app._coord_delegation_source(session["repo"], gate["bead_id"])
+        if (error or gate["state"] != "open" or gate["sender"] != principal.beads_actor or
+                gate["database_name"] != database or row.get("assignee") != principal.beads_actor or
+                row.get("status") != "in_progress"):
+            raise HandoffFailure("sender gate does not match the live origin claim")
+        self.store.coordination_handoff_bind(
+            session, bead_id=gate["bead_id"], database=database, gate_id=gate_id,
+            opencode_session=opencode_session, workspace=gate["workspace"], clock=self.clock)
+
+    def supports(self, row):
+        binding = self.store.coordination_handoff_sender(row["sender_session"])
+        if not binding or any((binding["repo"] != row["repo"], binding["bead_id"] != row["bead_id"],
+                               binding["principal_id"] != row["sender_principal"])):
+            return False
+        try:
+            gate = self.runner.gate(binding["gate_id"])
+            self.runner.require_session(binding["gate_id"], binding["opencode_session"])
+        except (RunnerError, OSError):
+            return False
+        return (gate["database_name"] == binding["database_name"] and
+                gate["workspace"] == binding["workspace"] and gate["sender"] == row["sender_actor"] and
+                gate["receiver"] == row["receiver_actor"] and gate["bead_id"] == row["bead_id"])
+
+    def _source(self, row):
+        database, bead, error = self.app._coord_delegation_source(row["repo"], row["bead_id"])
+        if error:
+            raise HandoffFailure("origin Beads cannot be verified")
+        binding = self.store.coordination_handoff_sender(row["sender_session"])
+        if not binding or binding["database_name"] != database or not self.supports(row):
+            raise HandoffFailure("trusted sender binding changed")
+        return database, bead, binding
+
+    @staticmethod
+    def _ready(bead, owner):
+        if bead.get("status") != "in_progress" or bead.get("assignee") != owner:
+            return False
+        dependencies = bead.get("dependencies", [])
+        return isinstance(dependencies, list) and all(
+            isinstance(dep, dict) and (dep.get("dependency_type") != "blocks" or
+                                       dep.get("status") == "closed") for dep in dependencies)
+
+    def _workspace(self, row, binding):
+        target = self.root / row["id"] / "origin"
+        source = Path(binding["workspace"]).resolve(strict=True)
+        if target.is_relative_to(source) or source.is_relative_to(self.root):
+            raise HandoffFailure("handoff state overlaps the sender workspace")
+        if target.exists():
+            if not target.is_dir() or not (target / ".git").exists():
+                raise HandoffFailure("prepared origin checkout is invalid")
+            # A previous process may have died after rename but before fsync.
+            self._sync_dir(target.parent)
+            return target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self._sync_dir(self.root)
+        temp = target.parent / "origin.partial"
+        if temp.exists():
+            shutil.rmtree(temp)
+        if not (source / ".git").is_dir():
+            raise HandoffFailure("sender workspace is not an isolated Git checkout")
+        shutil.copytree(source, temp, symlinks=True)
+        self._sync_tree(temp)
+        temp.rename(target)
+        self._sync_dir(target.parent)
+        return target
+
+    @staticmethod
+    def _sync_dir(path):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _sync_tree(self, root):
+        for directory, _, files in os.walk(root, followlinks=False):
+            for name in files:
+                path = Path(directory) / name
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    continue
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            self._sync_dir(directory)
+
+    def _recipient_session_live(self, row):
+        session = next((item for item in self.store.coordination_live(at=self.clock())
+                        if item["id"] == row["receiver_session"]), None)
+        principal = self.app.cfg.coordination.principal(row["receiver_principal"])
+        return bool(session and principal and session["principal_id"] == row["receiver_principal"]
+                and session["credential_hash"] == principal.token_sha256
+                and principal.allows("delegate:accept") and principal.beads_actor == row["receiver_actor"]
+                and principal.may_use_repo(row["repo"]))
+
+    def _recipient_live(self, row):
+        return self._recipient_session_live(row) and bool(self.app.can_write(row["repo"]))
+
+    def _advance(self, row):
+        database, bead, binding = self._source(row)
+        if row["state"] == "accepted":
+            checkpoint = self.runner.checkpoint(binding["gate_id"])
+            if checkpoint["state"] != "drained":
+                return
+            workspace = self._workspace(row, binding)
+            self.store.coordination_delegation_stage(row["id"], "accepted", "preparing",
+                                                     workspace=str(workspace), clock=self.clock)
+            row = self.store.coordination_delegation(row["id"])
+        if row["state"] == "preparing":
+            if self.runner.checkpoint(binding["gate_id"])["state"] != "drained":
+                return
+            workspace = self._workspace(row, binding)
+            if str(workspace) != row["workspace"] or not self._recipient_live(row):
+                raise HandoffFailure("recipient or prepared origin workspace unavailable")
+            # An uncertain CAS result is resolved from the origin Bead before retry.
+            if self._ready(bead, row["sender_actor"]):
+                try:
+                    changed = server_beads.guarded_transfer_existing(
+                        database, row["bead_id"], row["sender_actor"], row["receiver_actor"])
+                except Exception:
+                    changed = None
+                if changed is False:
+                    raise HandoffFailure("origin claim changed before guarded transfer")
+                database, bead, _ = self._source(row)
+            if not self._ready(bead, row["receiver_actor"]):
+                raise HandoffFailure("origin owner or blockers cannot be verified after transfer")
+            self.store.coordination_delegation_stage(row["id"], "preparing", "committed", clock=self.clock)
+            row = self.store.coordination_delegation(row["id"])
+        if row["state"] == "committed":
+            if not self._recipient_live(row):
+                receipt = self.store.coordination_handoff_receiver(row["id"])
+                if receipt and not self._recipient_session_live(row):
+                    self.runner.checkpoint(receipt["gate_id"])
+                raise HandoffFailure("recipient unavailable before release")
+            if not self._ready(bead, row["receiver_actor"]):
+                raise HandoffFailure("origin owner or blockers unavailable before release")
+            self._launch_recipient(row, database)
+            database, current, _ = self._source(row)
+            if not self._recipient_live(row):
+                receipt = self.store.coordination_handoff_receiver(row["id"])
+                if receipt and not self._recipient_session_live(row):
+                    self.runner.checkpoint(receipt["gate_id"])
+                raise HandoffFailure("recipient changed during worker startup")
+            if not self._ready(current, row["receiver_actor"]):
+                raise HandoffFailure("origin owner or blockers changed during worker startup")
+            self.runner.activate("recipient-" + row["id"])
+            self.store.coordination_delegation_stage(row["id"], "committed", "released", clock=self.clock)
+
+    def tick(self):
+        """Advance recoverable handoffs once; unresolved evidence keeps both writers fenced."""
+        with (self.root / "coordinator.lock").open("a+") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            for row in self.store.coordination_delegations_pending():
+                try:
+                    self._advance(row)
+                except Exception as exc:
+                    # Keep accepted/preparing/committed active for later evidence-based recovery.
+                    current = self.store.coordination_delegation(row["id"])
+                    if current["state"] not in ("accepted", "preparing", "committed"):
+                        continue
+                    self.store.coordination_delegation_stage(
+                        row["id"], current["state"], current["state"], error_code="HANDOFF_UNCERTAIN",
+                        error_detail=f"{type(exc).__name__}: {exc}", clock=self.clock)
+            for row in self.store.coordination_delegations_released():
+                try:
+                    self._recover_released_broker(row)
+                except Exception:
+                    # A missing broker denies writes; another tick can recover it.
+                    pass
+
+    def _launch_recipient(self, row, database):
+        workspace = Path(row["workspace"]).resolve(strict=True)
+        gate_id = "recipient-" + row["id"]
+        existing = self.store.coordination_handoff_receiver_reserve(
+            row["id"], gate_id=gate_id, container_name="fleet-opencode-recipient-" + row["id"][3:],
+            password=secrets.token_urlsafe(32), clock=self.clock)
+        try:
+            gate = self.runner.gate(gate_id)
+        except RunnerError:
+            self.runner.register(gate_id, database, row["bead_id"], row["receiver_actor"],
+                                 row["sender_actor"], workspace, self.writer_image, held=True)
+            gate = self.runner.gate(gate_id)
+        if (gate["database_name"] != database or gate["bead_id"] != row["bead_id"] or
+                gate["sender"] != row["receiver_actor"] or gate["receiver"] != row["sender_actor"] or
+                gate["workspace"] != str(workspace) or gate["state"] not in ("held", "open")):
+            raise HandoffFailure("recipient runner gate identity changed")
+        broker_dir = self.root / row["id"] / "broker"
+        broker_dir.mkdir(mode=0o755, exist_ok=True)
+        self._sync_dir(broker_dir.parent)
+        broker_dir.chmod(0o755)
+        token_file = broker_dir / "token"
+        if not token_file.exists():
+            fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as stream:
+                stream.write(secrets.token_urlsafe(48))
+                stream.flush()
+                os.fsync(stream.fileno())
+        fd = os.open(token_file, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+            token = os.read(fd, 256).decode().strip()
+        finally:
+            os.close(fd)
+        # Covers a process death after token creation but before directory sync.
+        self._sync_dir(broker_dir)
+        if len(token) < 32:
+            raise HandoffFailure("recipient broker token is invalid")
+        socket_path = broker_dir / "handoff.sock"
+        self._ensure_broker(gate_id, socket_path, token_file)
+        worker = self._existing_worker(existing, workspace, broker_dir)
+        if worker is None:
+            worker, session = asyncio.run(handoff_opencode.start_sender(
+                self.runner, gate_id, workspace, self.image, broker_dir, token, self.plugin,
+                self.model_config, network=self.network, name=existing["container_name"],
+                password=existing["password"]))
+        else:
+            session = asyncio.run(handoff_opencode.bind_worker(self.runner, gate_id, worker))
+        self.store.coordination_handoff_receiver_started(row["id"], session, worker.endpoint)
+
+    def _recover_released_broker(self, row):
+        receipt = self.store.coordination_handoff_receiver(row["id"])
+        if receipt and (receipt["prompt_state"] == "submitting" or
+                        (receipt["prompt_state"] == "uncertain" and
+                         row["error_code"] != "RECIPIENT_PROMPT_UNCERTAIN")):
+            self._prompt_uncertain(row)
+            receipt = self.store.coordination_handoff_receiver(row["id"])
+        if not receipt or not receipt["opencode_session"] or not receipt["endpoint"]:
+            return
+        try:
+            _, bead, _ = self._source(row)
+            live = self._recipient_live(row)
+        except Exception:
+            # Uncertain source/config evidence is reversible: admission checks
+            # the live Bead before every new write and fails closed on outage.
+            self.runner.hold(receipt["gate_id"])
+            return
+        if bead.get("assignee") != row["receiver_actor"] or not self._recipient_session_live(row):
+            self.runner.checkpoint(receipt["gate_id"])
+            return
+        if not live:
+            self.runner.hold(receipt["gate_id"])
+            return
+        if not self._ready(bead, row["receiver_actor"]):
+            self.runner.hold(receipt["gate_id"])
+            return
+        gate = self.runner.gate(receipt["gate_id"])
+        if gate["state"] not in ("open", "held") or gate["workspace"] != row["workspace"]:
+            return
+        self.runner.require_session(receipt["gate_id"], receipt["opencode_session"])
+        if gate["state"] == "held":
+            self.runner.activate(receipt["gate_id"])
+        broker_dir = self.root / row["id"] / "broker"
+        token_file = broker_dir / "token"
+        if not token_file.exists() or len(token_file.read_text().strip()) < 32:
+            return
+        if self._existing_worker(receipt, Path(row["workspace"]), broker_dir) is None:
+            return
+        self._ensure_broker(receipt["gate_id"], broker_dir / "handoff.sock", token_file)
+        self._deliver_prompt(row, receipt)
+
+    def _deliver_prompt(self, row, receipt):
+        if receipt["prompt_state"] == "submitting":
+            self._prompt_uncertain(row)
+            return
+        if receipt["prompt_state"] != "pending" or not self.store.coordination_handoff_prompt_transition(
+                row["id"], "pending", "submitting"):
+            return
+        prompt = (f"Handoff {row['id']}: continue Bead {row['bead_id']} in origin repository "
+                  f"{row['repo']}. {row['reason']}")
+        try:
+            with httpx.Client(auth=("opencode", receipt["password"]), timeout=15) as http:
+                response = http.post(receipt["endpoint"] + "/api/session/" +
+                                     receipt["opencode_session"] + "/prompt", json={"text": prompt})
+                response.raise_for_status()
+        except Exception:
+            # The request may already have been accepted. Never submit it twice.
+            self._prompt_uncertain(row)
+            return
+        self.store.coordination_handoff_prompt_transition(row["id"], "submitting", "submitted")
+
+    def _prompt_uncertain(self, row):
+        self.store.coordination_handoff_prompt_uncertain(row["id"], clock=self.clock)
+
+    def _ensure_broker(self, gate_id, socket_path, token_file):
+        def listening():
+            probe = socket.socket(socket.AF_UNIX)
+            try:
+                probe.settimeout(.5)
+                probe.connect(str(socket_path))
+                return True
+            except OSError:
+                return False
+            finally:
+                probe.close()
+
+        if listening():
+            return
+        process = subprocess.Popen(
+            [sys.executable, "-m", "vapula.handoff_broker", "--db", str(self.runner.path),
+             "--id", gate_id, "--socket", str(socket_path), "--token-file", str(token_file)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env={**os.environ, "BEADS_SERVER_HOST": server_beads.HOST,
+                 "BEADS_SERVER_PORT": str(server_beads.PORT), "BEADS_SERVER_USER": server_beads.USER,
+                 "BEADS_ROOT": str(server_beads.STUB_ROOT), "BD_BIN": beads.BD_BIN},
+            start_new_session=True)
+        self._brokers.append(process)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if listening():
+                return
+            if process.poll() is not None:
+                break
+            time.sleep(.05)
+        raise HandoffFailure("recipient broker did not become ready")
+
+    def _existing_worker(self, receipt, workspace, broker_dir):
+        inspected = _docker("inspect", receipt["container_name"], check=False)
+        if inspected.returncode:
+            return None
+        rows = json.loads(inspected.stdout)
+        if not isinstance(rows, list) or len(rows) != 1:
+            raise HandoffFailure("recipient Docker inspect is ambiguous")
+        info = rows[0]
+        image_id = _docker("image", "inspect", "--format", "{{.Id}}", self.image).stdout.strip()
+        mounts = {mount.get("Destination"): mount for mount in info.get("Mounts", [])}
+        for destination, source in (("/workspace", workspace), ("/run/vapula", broker_dir),
+                                    ("/opt/vapula-handoff", self.plugin)):
+            mount = mounts.get(destination)
+            if not mount or mount.get("Source") != str(source) or mount.get("RW"):
+                raise HandoffFailure("recipient container mounts changed")
+        if (not info.get("State", {}).get("Running") or info.get("Image") != image_id or
+                info.get("HostConfig", {}).get("RestartPolicy", {}).get("Name") not in ("", "no") or
+                "OPENCODE_SERVER_PASSWORD=" + receipt["password"] not in info.get("Config", {}).get("Env", [])):
+            raise HandoffFailure("recipient container identity changed")
+        ports = info.get("NetworkSettings", {}).get("Ports", {}).get("4096/tcp")
+        if not ports or ports[0].get("HostIp") not in ("127.0.0.1", "::1"):
+            raise HandoffFailure("recipient endpoint is not loopback-only")
+        return OpenCodeDockerWorker(receipt["container_name"],
+                                    "http://127.0.0.1:" + ports[0]["HostPort"], receipt["password"])

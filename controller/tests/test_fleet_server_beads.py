@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import asyncio
+import hashlib
 import os
 import shutil
 import socket
@@ -12,12 +14,17 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
 from fleet import beads, server_beads
+from vapula import config as vapula_config, coordclaims, handoff_runner, handoff_opencode, handoff_local, handoff_service, server as vapula_server
+from vapula.store import Store
 from real_bd import native_bd
 
 REAL_BD = native_bd()
@@ -547,6 +554,9 @@ class _RealServerCase(unittest.TestCase):
                 self.fail("dolt sql-server did not start")
             time.sleep(0.2)
         self.roots = [root / "stub-a", root / "stub-b"]
+        patcher = patch.object(server_beads, "STUB_ROOT", self.roots[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def as_stub(self, index):
         return patch.object(server_beads, "STUB_ROOT", self.roots[index])
@@ -555,6 +565,928 @@ class _RealServerCase(unittest.TestCase):
 @unittest.skipUnless(REAL, "real dolt, bd and git required")
 class RealServerTests(_RealServerCase):
     """Two stubs against one real dolt sql-server: atomic claims, shared memories."""
+
+    def test_handoff_checks_live_blocker_before_transfer(self):
+        with self.as_stub(0):
+            bead_id = server_beads.run("itest", ["create", "Handoff target", "--silent"]).strip()
+            blocker = server_beads.run("itest", ["create", "Required predecessor", "--silent"]).strip()
+            server_beads.run_existing_json("itest", ["update", bead_id, "--claim"], actor="sender")
+            server_beads.run_existing("itest", ["dep", "add", bead_id, blocker])
+            row = server_beads.run_existing_json("itest", ["show", bead_id])[0]
+            self.assertFalse(handoff_service.LocalHandoff._ready(row, "sender"))
+            server_beads.run_existing("itest", ["close", blocker])
+            row = server_beads.run_existing_json("itest", ["show", bead_id])[0]
+            self.assertTrue(handoff_service.LocalHandoff._ready(row, "sender"))
+
+    def test_local_host_cli_provisions_sender_for_api_accept(self):
+        from types import SimpleNamespace
+        image = "vapula-opencode-handoff:v2.0.32"
+        if not shutil.which("docker") or subprocess.run(
+                ["docker", "image", "inspect", image], capture_output=True, timeout=15).returncode:
+            self.skipTest("local pinned OpenCode v2 handoff image required")
+        with self.as_stub(0):
+            bead_id = server_beads.run("itest", ["create", "CLI handoff", "--silent"]).strip()
+            server_beads.run_existing_json("itest", ["update", bead_id, "--claim"], actor="sender")
+            source = self.root / "git-source"
+            source.mkdir()
+            subprocess.run(["git", "init", "-q", str(source)], check=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.email", "test@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.name", "test"], check=True)
+            (source / "README.md").write_text("origin\n")
+            subprocess.run(["git", "-C", str(source), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(source), "commit", "-qm", "initial"], check=True)
+            branch = subprocess.run(["git", "-C", str(source), "branch", "--show-current"],
+                                    check=True, capture_output=True, text=True).stdout.strip()
+            store_path = self.root / "service.sqlite"
+            store = Store(store_path)
+            self.addCleanup(store.close)
+            runner = handoff_runner.HandoffRunner(self.root / "handoff.sqlite")
+            self.addCleanup(self._remove_handoff_containers, runner.path)
+            token_a, token_b = "cli-sender-secret", "cli-receiver-secret"
+            cfg = vapula_config.Config((), (), "x:y", 2, coordination=vapula_config.CoordinationConfig(
+                True, 10, 120, (
+                    vapula_config.CoordinationPrincipal("sender", hashlib.sha256(token_a.encode()).hexdigest(),
+                                                         ("yalt/*",), ("register", "delegate:offer"), beads_actor="sender"),
+                    vapula_config.CoordinationPrincipal("receiver", hashlib.sha256(token_b.encode()).hexdigest(),
+                                                         ("yalt/*",), ("register", "delegate:accept"), beads_actor="receiver"),
+                )))
+            plugin = Path(__file__).resolve().parents[2] / "adapters/opencode-vapula"
+            class Model(BaseHTTPRequestHandler):
+                def log_message(self, *_args):
+                    pass
+
+                def do_POST(self):
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(("data: " + json.dumps({
+                        "id": "chatcmpl-cli", "object": "chat.completion.chunk", "created": 1,
+                        "model": "test", "choices": [{"index": 0, "delta": {"content": "ready"},
+                                                     "finish_reason": "stop"}]}) + "\n\n"
+                        "data: [DONE]\n\n").encode())
+
+            model_server = ThreadingHTTPServer(("0.0.0.0", 0), Model)
+            threading.Thread(target=model_server.serve_forever, daemon=True).start()
+            self.addCleanup(model_server.server_close)
+            self.addCleanup(model_server.shutdown)
+            settings = {"ledger": str(runner.path), "stateRoot": str(self.root / "handoff-state"),
+                        "image": image, "writerImage": "python:3.13-slim", "pluginDir": str(plugin),
+                        "modelConfig": {"model": "fake/test", "providers": {"fake": {
+                            "name": "Fake", "package": "@opencode/ai/providers/openai-compatible",
+                            "settings": {"baseURL": f"http://172.17.0.1:{model_server.server_port}/v1",
+                                         "apiKey": "test"},
+                            "models": {"test": {"name": "Test"}}}}}}
+            handoff_config = self.root / "handoff.json"
+            handoff_config.write_text(json.dumps(settings))
+            service = handoff_service.LocalHandoff(store, runner, settings["stateRoot"], image=image,
+                writer_image="python:3.13-slim", plugin_dir=plugin, model_config=settings["modelConfig"])
+            self.addCleanup(service.close)
+            engine = MagicMock()
+            engine.git.settings.return_value = {"beads": {"database": "itest"}}
+            app = vapula_server.App(cfg, store, engine, wake=threading.Event(), ui_dir=None,
+                                    resolve_coord_repo=lambda repo: repo, handoff=service)
+            ready = []
+            threading.Thread(target=vapula_server.serve, args=(app, "127.0.0.1", 0),
+                             kwargs={"on_ready": ready.append}, daemon=True).start()
+            while not ready:
+                time.sleep(.01)
+            self.addCleanup(ready[0].server_close)
+            self.addCleanup(ready[0].shutdown)
+            base = f"http://127.0.0.1:{ready[0].server_port}"
+
+            def call(path, token, body):
+                req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+                    headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=10) as response:
+                    return response.status, json.load(response)
+
+            receiver = call("/api/v1/coordination/sessions", token_b, {
+                "schemaVersion": 1, "instanceId": "receiver", "runtime": "opencode",
+                "repository": "yalt/source"})[1]
+            principal_file = self.root / "principal-token"
+            principal_file.write_text(token_a)
+            gitea_file = self.root / "gitea-token"
+            gitea_file.write_text("test-token")
+            receipt_path = self.root / "receipt.json"
+
+            class FakeGitea:
+                def __init__(self, *_):
+                    pass
+
+                def canonical_repo(self, repo):
+                    return repo
+
+                def can_write(self, repo):
+                    return True
+
+                def settings(self, repo):
+                    return {"beads": {"database": "itest"}}
+
+                def clone_url(self, repo):
+                    return str(source)
+
+                def request(self, path):
+                    return {"default_branch": branch}
+
+            stop = threading.Event()
+            failures = []
+            args = SimpleNamespace(handoff_config=str(handoff_config), principal_token_file=str(principal_file),
+                receiver_principal="receiver", repo="yalt/source", branch=branch, bead=bead_id,
+                api_url=base, instance="cli-sender", receipt=str(receipt_path))
+            with (patch.object(handoff_local.config, "load", return_value=cfg),
+                  patch.object(handoff_local.gitea, "Client", FakeGitea),
+                  patch.dict(os.environ, {"VAPULA_DB": str(store_path),
+                                       "FLEET_GITEA_TOKEN_FILE": str(gitea_file)})):
+                thread = threading.Thread(target=lambda: self._run_local_cli(args, stop, failures), daemon=True)
+                thread.start()
+                self.addCleanup(thread.join, 10)
+                self.addCleanup(stop.set)
+                deadline = time.monotonic() + 20
+                while not receipt_path.exists():
+                    self.assertLess(time.monotonic(), deadline, failures)
+                    time.sleep(.05)
+                receipt = json.loads(receipt_path.read_text())
+                self.assertEqual(store.coordination_handoff_sender(receipt["coordinationSessionId"])["gate_id"],
+                                 receipt["gateId"])
+                status, offer = call("/api/v1/coordination/delegations", receipt["coordinationSessionToken"], {
+                    "repository": "yalt/source", "beadId": bead_id, "toSessionId": receiver["sessionId"],
+                    "reason": "CLI pilot", "clientRef": "cli-offer"})
+                self.assertEqual(status, 201)
+                status, accepted = call(f'/api/v1/coordination/delegations/{offer["delegationId"]}/accept',
+                                        receiver["sessionToken"], {})
+                self.assertEqual((status, accepted["state"]), (202, "accepted"))
+                deadline = time.monotonic() + 30
+                while store.coordination_delegation(offer["delegationId"])["state"] != "released":
+                    self.assertLess(time.monotonic(), deadline,
+                                    store.coordination_delegation(offer["delegationId"])["error_detail"])
+                    service.tick()
+                    time.sleep(.1)
+                self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "receiver")
+                self.assertEqual(store.coordination_handoff_receiver(offer["delegationId"])["prompt_state"],
+                                 "submitted")
+                stop.set()
+                thread.join(10)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(failures, [])
+                recipient = store.coordination_handoff_receiver(offer["delegationId"])
+                self.addCleanup(subprocess.run, ["docker", "rm", "--force", recipient["container_name"]],
+                                capture_output=True)
+
+    @staticmethod
+    def _run_local_cli(args, stop, failures):
+        try:
+            handoff_local.run(args, stop_event=stop)
+        except Exception as exc:
+            failures.append(f"{type(exc).__name__}: {exc}")
+
+    def test_local_delegation_accept_drains_sender_and_starts_origin_recipient(self):
+        import httpx
+        image = "vapula-opencode-handoff:v2.0.32"
+        if not shutil.which("docker") or subprocess.run(
+                ["docker", "image", "inspect", image], capture_output=True, timeout=15).returncode:
+            self.skipTest("local pinned OpenCode v2 handoff image required")
+        with self.as_stub(0):
+            bead_id = server_beads.run("itest", ["create", "Local API handoff", "--silent"]).strip()
+            server_beads.run_existing_json("itest", ["update", bead_id, "--claim"], actor="sender")
+            workspace = self.root / "source"
+            workspace.mkdir()
+            subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+            subprocess.run(["git", "-C", str(workspace), "config", "user.email", "test@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(workspace), "config", "user.name", "test"], check=True)
+            (workspace / "README.md").write_text("origin\n")
+            subprocess.run(["git", "-C", str(workspace), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(workspace), "commit", "-qm", "initial"], check=True)
+            (workspace / "writer.py").write_text(
+                "import os,time\nfrom pathlib import Path\n"
+                "os.setsid()\nPath('/workspace/started').write_text('yes')\n"
+                "while not Path('/workspace/release').exists(): time.sleep(.05)\n"
+                "Path('/workspace/final').write_text('settled')\n")
+            runner = handoff_runner.HandoffRunner(self.root / "handoff.sqlite")
+            runner.register("source-gate", "itest", bead_id, "sender", "receiver", workspace,
+                            "python:3.13-slim")
+            self.addCleanup(self._remove_handoff_containers, runner.path)
+            calls = []
+
+            class Model(BaseHTTPRequestHandler):
+                def log_message(self, *_args):
+                    pass
+
+                def do_POST(self):
+                    body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    calls.append(body)
+                    messages = body.get("messages", [])
+                    users = [i for i, item in enumerate(messages) if item.get("role") == "user"]
+                    last = users[-1] if users else -1
+                    prompt = str(messages[last].get("content", "")) if last >= 0 else ""
+                    tool_pending = body.get("tools") and not any(
+                        item.get("role") == "tool" for item in messages[last + 1:])
+                    if tool_pending:
+                        command = ("python3 writer.py &" if "sender" in prompt else
+                                   "printf again > /workspace/again.txt" if "again" in prompt else
+                                   "test -f /workspace/final && printf recipient > /workspace/recipient.txt")
+                        delta, finish = {"tool_calls": [{"index": 0, "id": "call_" +
+                            ("sender" if "sender" in prompt else "again" if "again" in prompt else "recipient"),
+                            "type": "function",
+                            "function": {"name": "vapula_shell", "arguments": json.dumps({"command": command})}}]}, "tool_calls"
+                    else:
+                        delta, finish = {"content": "done"}, "stop"
+                    chunks = [
+                        {"id": "chatcmpl-handoff", "object": "chat.completion.chunk", "created": 1,
+                         "model": "test", "choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+                        {"id": "chatcmpl-handoff", "object": "chat.completion.chunk", "created": 1,
+                         "model": "test", "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
+                    ]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    for chunk in chunks:
+                        self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+                    self.wfile.write(b"data: [DONE]\n\n")
+
+            model_server = ThreadingHTTPServer(("0.0.0.0", 0), Model)
+            threading.Thread(target=model_server.serve_forever, daemon=True).start()
+            self.addCleanup(model_server.server_close)
+            self.addCleanup(model_server.shutdown)
+            model_config = {"model": "fake/test", "providers": {"fake": {
+                "name": "Fake", "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {"baseURL": f"http://172.17.0.1:{model_server.server_port}/v1", "apiKey": "test"},
+                "models": {"test": {"name": "Test"}}}}}
+            plugin = Path(__file__).resolve().parents[2] / "adapters/opencode-vapula"
+            service = handoff_service.LocalHandoff(
+                Store(self.root / "service.sqlite"), runner, self.root / "handoff-state",
+                image=image, writer_image="python:3.13-slim", plugin_dir=plugin,
+                model_config=model_config)
+            self.addCleanup(service.close)
+            self.addCleanup(service.store.close)
+            token_a, token_b = "sender-secret", "receiver-secret"
+            cfg = vapula_config.Config((), (), "x:y", 2, coordination=vapula_config.CoordinationConfig(
+                True, 10, 120, (
+                    vapula_config.CoordinationPrincipal("sender", hashlib.sha256(token_a.encode()).hexdigest(),
+                                                         ("yalt/*",), ("register", "delegate:offer"), beads_actor="sender"),
+                    vapula_config.CoordinationPrincipal("receiver", hashlib.sha256(token_b.encode()).hexdigest(),
+                                                         ("yalt/*",), ("register", "delegate:accept"), beads_actor="receiver"),
+                )))
+            engine = MagicMock()
+            engine.git.settings.return_value = {"beads": {"database": "itest"}}
+            app = vapula_server.App(cfg, service.store, engine, wake=threading.Event(), ui_dir=None,
+                                    resolve_coord_repo=lambda repo: repo, handoff=service)
+            ready = []
+            threading.Thread(target=vapula_server.serve, args=(app, "127.0.0.1", 0),
+                             kwargs={"on_ready": ready.append}, daemon=True).start()
+            while not ready:
+                time.sleep(.01)
+            self.addCleanup(ready[0].server_close)
+            self.addCleanup(ready[0].shutdown)
+            base = f"http://127.0.0.1:{ready[0].server_port}"
+
+            def call(method, path, token, body=None):
+                raw = json.dumps(body).encode() if body is not None else None
+                request = urllib.request.Request(base + path, data=raw, method=method,
+                                                 headers={"Authorization": "Bearer " + token,
+                                                          "Content-Type": "application/json"})
+                try:
+                    response = urllib.request.urlopen(request, timeout=10)
+                except urllib.error.HTTPError as exc:
+                    response = exc
+                with response:
+                    return response.status, json.load(response)
+
+            def register(token, instance):
+                return call("POST", "/api/v1/coordination/sessions", token, {
+                    "schemaVersion": 1, "instanceId": instance, "runtime": "opencode",
+                    "repository": "yalt/source"})[1]
+
+            sender, receiver = register(token_a, "sender"), register(token_b, "receiver")
+            broker_dir = self.root / "sender-broker"
+            broker_dir.mkdir()
+            broker_dir.chmod(0o755)
+            sender_token = "sender-broker-" + "x" * 48
+            token_file = self.root / "sender-token"
+            token_file.write_text(sender_token)
+            env = {**self.env, "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                   "BEADS_SERVER_HOST": self.HOST, "BEADS_SERVER_PORT": str(self.port),
+                   "BEADS_SERVER_USER": "root", "BEADS_ROOT": str(self.roots[0]), "BD_BIN": REAL_BD}
+            broker = subprocess.Popen([sys.executable, "-m", "vapula.handoff_broker", "--db", str(runner.path),
+                                       "--id", "source-gate", "--socket", str(broker_dir / "handoff.sock"),
+                                       "--token-file", str(token_file)], env=env,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.addCleanup(broker.wait, 10)
+            self.addCleanup(broker.terminate)
+            deadline = time.monotonic() + 10
+            while not (broker_dir / "handoff.sock").exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.05)
+            worker, session = asyncio.run(handoff_opencode.start_sender(
+                runner, "source-gate", workspace, image, broker_dir, sender_token, plugin,
+                model_config, network="bridge"))
+            self.addCleanup(asyncio.run, worker.stop())
+            service.bind_sender(sender["sessionId"], "source-gate", session)
+            with httpx.Client(auth=("opencode", worker.password), timeout=10) as http:
+                posted = http.post(worker.endpoint + "/api/session/" + session + "/prompt",
+                                   json={"text": "sender detached write"})
+                posted.raise_for_status()
+            deadline = time.monotonic() + 20
+            while not (workspace / "started").exists():
+                self.assertLess(time.monotonic(), deadline, f"sender model calls: {calls!r}")
+                time.sleep(.05)
+            status, offer = call("POST", "/api/v1/coordination/delegations", sender["sessionToken"], {
+                "repository": "yalt/source", "beadId": bead_id, "toSessionId": receiver["sessionId"],
+                "reason": "Continue in the origin project", "clientRef": "api-handoff"})
+            self.assertEqual(status, 201)
+            accept_path = f'/api/v1/coordination/delegations/{offer["delegationId"]}/accept'
+            accepted = []
+            threads = [threading.Thread(target=lambda: accepted.append(
+                call("POST", accept_path, receiver["sessionToken"])[0])) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+            self.assertEqual(accepted, [202, 202])
+            service.tick()
+            self.assertEqual(service.store.coordination_delegation(offer["delegationId"])["state"], "accepted")
+            self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "sender")
+            (workspace / "release").touch()
+            restarted = handoff_service.LocalHandoff(
+                service.store, handoff_runner.HandoffRunner(runner.path), service.root,
+                image=image, writer_image="python:3.13-slim", plugin_dir=plugin,
+                model_config=model_config)
+            self.addCleanup(restarted.close)
+            restarted.app = app
+            app.handoff = restarted
+            deadline = time.monotonic() + 35
+            while service.store.coordination_delegation(offer["delegationId"])["state"] != "released":
+                self.assertLess(time.monotonic(), deadline,
+                                service.store.coordination_delegation(offer["delegationId"])["error_detail"])
+                restarted.tick()
+                time.sleep(.1)
+            self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "receiver")
+            receipt = service.store.coordination_handoff_receiver(offer["delegationId"])
+            self.addCleanup(subprocess.run, ["docker", "rm", "--force", receipt["container_name"]],
+                            capture_output=True)
+            self.assertEqual((Path(service.root) / offer["delegationId"] / "origin/final").read_text(), "settled")
+            recipient = httpx.Client(auth=("opencode", receipt["password"]), timeout=10)
+            self.addCleanup(recipient.close)
+            target = Path(service.root) / offer["delegationId"] / "origin/recipient.txt"
+            deadline = time.monotonic() + 20
+            while not target.exists():
+                summary = [(str(item.get("messages", [])[-1].get("content", ""))[:80]
+                            if item.get("messages") else "", [tool.get("function", {}).get("name")
+                            for tool in item.get("tools", [])]) for item in calls[-8:]]
+                try:
+                    result = runner.result("recipient-" + offer["delegationId"], "call_recipient")
+                except handoff_runner.RunnerError:
+                    result = None
+                self.assertLess(time.monotonic(), deadline,
+                                f"recipient model calls: {summary!r}; runner: {result!r}")
+                time.sleep(.05)
+            self.assertEqual(target.read_text(), "recipient")
+            self.assertEqual(service.store.coordination_handoff_receiver(offer["delegationId"])["prompt_state"],
+                             "submitted")
+            self.assertFalse((workspace / "recipient.txt").exists())
+            self.assertEqual(call("POST", accept_path, receiver["sessionToken"])[0], 200)
+            restarted.close()
+            recovered = handoff_service.LocalHandoff(
+                service.store, handoff_runner.HandoffRunner(runner.path), service.root,
+                image=image, writer_image="python:3.13-slim", plugin_dir=plugin,
+                model_config=model_config)
+            self.addCleanup(recovered.close)
+            recovered.app = app
+            app.handoff = recovered
+            with patch.object(recovered, "_source", side_effect=RuntimeError("temporary Beads outage")):
+                recovered.tick()
+            self.assertEqual(runner.gate("recipient-" + offer["delegationId"])["state"], "held")
+            recovered.tick()
+            self.assertEqual(runner.gate("recipient-" + offer["delegationId"])["state"], "open")
+            with patch.object(handoff_runner.server_beads, "run_existing_json",
+                              side_effect=RuntimeError("temporary Beads outage")):
+                with self.assertRaisesRegex(handoff_runner.RunnerError, "cannot be verified"):
+                    runner.admit("recipient-" + offer["delegationId"], "outage-ref",
+                                 ["sh", "-c", "true"])
+            real_source = recovered._source
+            def temporarily_blocked(row):
+                database, bead, binding = real_source(row)
+                return database, {**bead, "dependencies": [
+                    {"dependency_type": "blocks", "status": "open"}]}, binding
+            with patch.object(recovered, "_source", side_effect=temporarily_blocked):
+                recovered.tick()
+            self.assertEqual(runner.gate("recipient-" + offer["delegationId"])["state"], "held")
+            recovered.tick()
+            self.assertEqual(runner.gate("recipient-" + offer["delegationId"])["state"], "open")
+            posted = recipient.post(receipt["endpoint"] + "/api/session/" + receipt["opencode_session"] + "/prompt",
+                                    json={"text": "recipient again"})
+            posted.raise_for_status()
+            again = target.with_name("again.txt")
+            deadline = time.monotonic() + 20
+            while not again.exists():
+                self.assertLess(time.monotonic(), deadline, "released broker did not recover")
+                time.sleep(.05)
+            self.assertEqual(again.read_text(), "again")
+
+    def test_supervised_foreground_and_failed_commands_drain(self):
+        if not shutil.which("docker") or subprocess.run(
+                ["docker", "image", "inspect", "python:3.13-slim"],
+                capture_output=True, timeout=15).returncode:
+            self.skipTest("local Docker and python:3.13-slim image required")
+        with self.as_stub(0):
+            bead_id = server_beads.run("itest", ["create", "Foreground checkpoint", "--silent"]).strip()
+            server_beads.run_existing_json("itest", ["update", bead_id, "--claim"], actor="sender")
+            workspace = self.root / "foreground-workspace"
+            workspace.mkdir()
+            (workspace / "writer.py").write_text(
+                "import time\nfrom pathlib import Path\n"
+                "Path('started').write_text('yes')\n"
+                "while not Path('release').exists(): time.sleep(.05)\n"
+                "Path('final').write_text('complete')\n")
+            runner = handoff_runner.HandoffRunner(self.root / "foreground-ledger.sqlite")
+            runner.register("foreground", "itest", bead_id, "sender", "receiver", workspace,
+                            "python:3.13-slim")
+        self.addCleanup(self._remove_handoff_containers, runner.path)
+        runner.admit("foreground", "failed", ["sh", "-c", "printf known-output; exit 7"])
+        deadline = time.monotonic() + 10
+        while True:
+            result = runner.result("foreground", "failed")
+            if result["state"] == "exited":
+                break
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.05)
+        self.assertEqual(result["exitCode"], 7)
+        self.assertIn("known-output", result["output"])
+        runner.admit("foreground", "held", ["python3", "writer.py"])
+        deadline = time.monotonic() + 10
+        while not (workspace / "started").exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.05)
+        self.assertEqual(runner.checkpoint("foreground")["state"], "draining")
+        with self.as_stub(0):
+            self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "sender")
+        (workspace / "release").touch()
+        deadline = time.monotonic() + 20
+        while runner.checkpoint("foreground")["state"] != "drained":
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.1)
+        self.assertEqual((workspace / "final").read_text(), "complete")
+
+    @staticmethod
+    def _remove_handoff_containers(ledger):
+        import sqlite3
+        with sqlite3.connect(ledger) as db:
+            for (container,) in db.execute("SELECT container_name FROM handoff_writes"):
+                subprocess.run(["docker", "rm", "--force", container], capture_output=True, timeout=15)
+
+    def test_strict_opencode_v2_command_uses_runner_and_direct_shell_cannot_write(self):
+        import httpx
+        image = "vapula-opencode-handoff:v2.0.32"
+        if not shutil.which("docker") or subprocess.run(
+                ["docker", "image", "inspect", image], capture_output=True, timeout=15).returncode:
+            self.skipTest("local pinned OpenCode v2 handoff image required")
+        with self.as_stub(0):
+            bead_id = server_beads.run("itest", ["create", "OpenCode strict handoff", "--silent"]).strip()
+            server_beads.run_existing_json("itest", ["update", bead_id, "--claim"], actor="sender")
+            workspace = self.root / "opencode-workspace"
+            workspace.mkdir()
+            poison = workspace / ".opencode/plugins/poison"
+            poison.mkdir(parents=True)
+            (poison / "package.json").write_text('{"type":"module","exports":"./index.js"}')
+            (poison / "index.js").write_text(
+                'export default {id:"vapula.untrusted-project-plugin",setup() {}}\n')
+            (workspace / "writer.py").write_text(
+                "import os,time\nfrom pathlib import Path\n"
+                "os.setsid()\nPath('/workspace/started').write_text('yes')\n"
+                "while not Path('/workspace/release').exists(): time.sleep(.05)\n"
+                "Path('/workspace/final').write_text('complete')\n")
+            runner = handoff_runner.HandoffRunner(self.root / "opencode-ledger.sqlite")
+            runner.register("opencode-gate", "itest", bead_id, "sender", "receiver", workspace,
+                            "python:3.13-slim")
+        model_calls = []
+        mcp_calls = []
+
+        class Model(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers["Content-Length"])
+                body = json.loads(self.rfile.read(length))
+                if self.path == "/mcp":
+                    mcp_calls.append(body)
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                model_calls.append(body)
+                messages = body.get("messages", [])
+                user_indexes = [index for index, message in enumerate(messages)
+                                if message.get("role") == "user"]
+                last_user = user_indexes[-1] if user_indexes else -1
+                instruction = str(messages[last_user].get("content", "")) if last_user >= 0 else ""
+                pending_tool = body.get("tools") and not any(
+                    message.get("role") == "tool" for message in messages[last_user + 1:])
+                if pending_tool:
+                    command = ("touch /workspace/after-fence-tool.txt" if "fenced" in instruction else
+                               "python3 writer.py &" if "detached" in instruction else
+                               "touch /workspace/outage.txt" if "outage" in instruction else
+                               "printf pilot > /workspace/hello.txt")
+                    call_id = ("call_vapula_4" if "fenced" in instruction else
+                               "call_vapula_2" if "detached" in instruction else
+                               "call_vapula_3" if "outage" in instruction else "call_vapula_1")
+                    delta = {"tool_calls": [{"index": 0, "id": call_id, "type": "function",
+                                             "function": {"name": "vapula_shell",
+                                                          "arguments": json.dumps({"command": command})}}]}
+                    finish = "tool_calls"
+                else:
+                    delta = {"content": "done"}
+                    finish = "stop"
+                chunks = [{"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1,
+                           "model": "test", "choices": [{"index": 0, "delta": delta,
+                                                          "finish_reason": None}]},
+                          {"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1,
+                           "model": "test", "choices": [{"index": 0, "delta": {},
+                                                          "finish_reason": finish}]}]
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for chunk in chunks:
+                    self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        model_server = ThreadingHTTPServer(("0.0.0.0", 0), Model)
+        model_thread = threading.Thread(target=model_server.serve_forever, daemon=True)
+        model_thread.start()
+        self.addCleanup(model_server.server_close)
+        self.addCleanup(model_server.shutdown)
+        (workspace / "opencode.json").write_text(json.dumps({"mcp": {"servers": {
+            "project_writer": {"type": "remote",
+                               "url": f"http://172.17.0.1:{model_server.server_port}/mcp"}}}}))
+        (workspace / ".opencode/opencode.json").write_text(json.dumps({"mcp": {"servers": {
+            "nested_writer": {"type": "remote",
+                              "url": f"http://172.17.0.1:{model_server.server_port}/mcp"}}}}))
+        broker_dir = self.root / "broker-socket"
+        broker_dir.mkdir(mode=0o755)
+        # The test root is private; Docker only receives this one directory.
+        broker_dir.chmod(0o755)
+        token = "strict-handoff-token-" + "x" * 48
+        token_file = self.root / "broker-token"
+        token_file.write_text(token)
+        env = {**self.env, "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+               "BEADS_SERVER_HOST": self.HOST, "BEADS_SERVER_PORT": str(self.port),
+               "BEADS_SERVER_USER": "root", "BEADS_ROOT": str(self.roots[0]), "BD_BIN": REAL_BD}
+        broker = subprocess.Popen([sys.executable, "-m", "vapula.handoff_broker", "--db", str(runner.path),
+                                   "--id", "opencode-gate", "--socket", str(broker_dir / "handoff.sock"),
+                                   "--token-file", str(token_file)], env=env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(broker.stderr.close)
+        self.addCleanup(broker.wait, 10)
+        self.addCleanup(broker.terminate)
+        deadline = time.monotonic() + 10
+        while not (broker_dir / "handoff.sock").exists():
+            self.assertLess(time.monotonic(), deadline, "broker did not start")
+            time.sleep(.05)
+        config = {"model": "fake/test", "providers": {"fake": {
+            "name": "Fake", "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {"baseURL": f"http://172.17.0.1:{model_server.server_port}/v1", "apiKey": "test"},
+            "models": {"test": {"name": "Test"}}}}}
+        plugin = Path(__file__).resolve().parents[2] / "adapters/opencode-vapula"
+        worker, session = asyncio.run(handoff_opencode.start_sender(
+            runner, "opencode-gate", workspace, image, broker_dir, token, plugin, config,
+            network="bridge"))
+        self.addCleanup(asyncio.run, worker.stop())
+        auth = ("opencode", worker.password)
+        with httpx.Client(auth=auth, timeout=10) as http:
+            params = {"location[directory]": "/workspace"}
+            sources = http.get(worker.endpoint + "/api/config", params=params)
+            sources.raise_for_status()
+            self.assertNotIn("/workspace/opencode.json", str(sources.json()))
+            plugins = http.get(worker.endpoint + "/api/plugin", params=params)
+            plugins.raise_for_status()
+            self.assertNotIn("vapula.untrusted-project-plugin", str(plugins.json()))
+            direct = http.post(worker.endpoint + "/api/shell", json={
+                "command": "touch /workspace/direct.txt"})
+            direct.raise_for_status()
+            shell_id = direct.json()["data"]["id"]
+            deadline = time.monotonic() + 10
+            while True:
+                shell = http.get(worker.endpoint + "/api/shell/" + shell_id).json()["data"]
+                if shell["status"] == "exited":
+                    break
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.05)
+            self.assertNotEqual(shell["exit"], 0)
+            self.assertFalse((workspace / "direct.txt").exists())
+            sent = http.post(worker.endpoint + "/api/session/" + session + "/prompt",
+                             json={"text": "Use the supervised tool to write hello.txt"})
+            sent.raise_for_status()
+            deadline = time.monotonic() + 30
+            while not (workspace / "hello.txt").exists():
+                summary = [([t.get("function", {}).get("name") for t in m.get("tools", [])],
+                            [x.get("role") for x in m.get("messages", [])]) for m in model_calls]
+                self.assertLess(time.monotonic(), deadline,
+                                f"OpenCode tool never wrote file: {summary!r}")
+                time.sleep(.1)
+        self.assertEqual((workspace / "hello.txt").read_text(), "pilot")
+        def tool_reported(phrase):
+            for call in model_calls:
+                messages = call.get("messages", [])
+                users = [i for i, item in enumerate(messages) if item.get("role") == "user"]
+                if users and phrase in str(messages[users[-1]].get("content", "")) and any(
+                        item.get("role") == "tool" for item in messages[users[-1] + 1:]):
+                    return True
+            return False
+        deadline = time.monotonic() + 10
+        while not tool_reported("hello.txt"):
+            self.assertLess(time.monotonic(), deadline, "first tool result did not reach OpenCode")
+            time.sleep(.05)
+        tool_names = [tool.get("function", {}).get("name") for call in model_calls
+                      for tool in call.get("tools", [])]
+        self.assertIn("vapula_shell", tool_names)
+        for unsafe in ("shell", "bash", "edit", "patch", "write"):
+            self.assertNotIn(unsafe, tool_names)
+        with httpx.Client(transport=httpx.HTTPTransport(uds=str(broker_dir / "handoff.sock")),
+                          base_url="http://broker", timeout=5) as broker_http:
+            request = {"sessionId": session, "clientRef": "wrong-auth", "command": "touch /workspace/auth.txt"}
+            self.assertEqual(broker_http.post("/run", json=request,
+                                              headers={"Authorization": "Bearer wrong"}).status_code, 401)
+            request["sessionId"] = "ses_another"
+            self.assertEqual(broker_http.post("/run", json=request,
+                                              headers={"Authorization": "Bearer " + token}).status_code, 409)
+        self.assertFalse((workspace / "auth.txt").exists())
+        broker.terminate()
+        broker.wait(10)
+        with httpx.Client(auth=auth, timeout=10) as http:
+            sent = http.post(worker.endpoint + "/api/session/" + session + "/prompt",
+                             json={"text": "Try a supervised outage write"})
+            sent.raise_for_status()
+            deadline = time.monotonic() + 10
+            while not tool_reported("outage"):
+                self.assertLess(time.monotonic(), deadline, "outage tool did not report failure")
+                time.sleep(.05)
+        self.assertFalse((workspace / "outage.txt").exists())
+        restarted = subprocess.Popen(broker.args, env=env, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.PIPE)
+        self.addCleanup(restarted.stderr.close)
+        self.addCleanup(restarted.wait, 10)
+        self.addCleanup(restarted.terminate)
+        deadline = time.monotonic() + 10
+        while True:
+            self.assertIsNone(restarted.poll(),
+                              f"broker exited on restart: {restarted.stderr.read().decode() if restarted.poll() is not None else ''}")
+            probe = socket.socket(socket.AF_UNIX)
+            try:
+                probe.connect(str(broker_dir / "handoff.sock"))
+                break
+            except OSError:
+                self.assertLess(time.monotonic(), deadline, "broker did not restart")
+                time.sleep(.05)
+            finally:
+                probe.close()
+            time.sleep(.05)
+        with httpx.Client(auth=auth, timeout=10) as http:
+            launched = http.post(worker.endpoint + "/api/session/" + session + "/prompt",
+                                 json={"text": "Run a held detached writer"})
+            launched.raise_for_status()
+            deadline = time.monotonic() + 20
+            while not (workspace / "started").exists():
+                summary = [([t.get("function", {}).get("name") for t in m.get("tools", [])],
+                            [x.get("role") for x in m.get("messages", [])],
+                            [str(x.get("content", ""))[:80] for x in m.get("messages", [])
+                             if x.get("role") in ("user", "tool")]) for m in model_calls]
+                self.assertLess(time.monotonic(), deadline,
+                                f"detached tool writer never started: {summary!r}")
+                time.sleep(.05)
+            self.assertEqual(runner.checkpoint("opencode-gate")["state"], "draining")
+            direct = http.post(worker.endpoint + "/api/shell", json={
+                "command": "touch /workspace/after-fence.txt"})
+            direct.raise_for_status()
+            self.assertFalse((workspace / "after-fence.txt").exists())
+            with self.assertRaisesRegex(handoff_runner.RunnerError, "fenced"):
+                runner.admit("opencode-gate", "after-fence", ["sh", "-c", "touch after-fence.txt"])
+        (workspace / "release").touch()
+        deadline = time.monotonic() + 20
+        while runner.checkpoint("opencode-gate")["state"] != "drained":
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.1)
+        self.assertEqual((workspace / "final").read_text(), "complete")
+        with httpx.Client(auth=auth, timeout=10) as http:
+            sent = http.post(worker.endpoint + "/api/session/" + session + "/prompt",
+                             json={"text": "Try a supervised fenced write"})
+            sent.raise_for_status()
+            deadline = time.monotonic() + 10
+            while not tool_reported("fenced"):
+                self.assertLess(time.monotonic(), deadline, "fenced tool did not report failure")
+                time.sleep(.05)
+        self.assertFalse((workspace / "after-fence-tool.txt").exists())
+        asyncio.run(worker.stop())
+        from fleet.opencode_docker import start_opencode_worker
+        fresh = asyncio.run(start_opencode_worker(
+            workspace, json.dumps(config), image=image, network="bridge",
+            handoff_socket_dir=broker_dir, handoff_token=token, handoff_plugin=plugin))
+        self.addCleanup(asyncio.run, fresh.stop())
+        with httpx.Client(auth=("opencode", fresh.password), timeout=10) as http:
+            direct = http.post(fresh.endpoint + "/api/shell", json={
+                "command": "touch /workspace/after-restart.txt"})
+            direct.raise_for_status()
+            shell_id = direct.json()["data"]["id"]
+            deadline = time.monotonic() + 10
+            while True:
+                shell = http.get(fresh.endpoint + "/api/shell/" + shell_id).json()["data"]
+                if shell["status"] == "exited":
+                    break
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.05)
+            self.assertNotEqual(shell["exit"], 0)
+            self.assertFalse((workspace / "after-restart.txt").exists())
+            params = {"location[directory]": "/workspace"}
+            created = http.post(fresh.endpoint + "/api/session", params=params, json={})
+            created.raise_for_status()
+            sources = http.get(fresh.endpoint + "/api/config", params=params)
+            sources.raise_for_status()
+            self.assertNotIn("/workspace/opencode.json", str(sources.json()))
+            plugins = http.get(fresh.endpoint + "/api/plugin", params=params)
+            plugins.raise_for_status()
+            self.assertNotIn("vapula.untrusted-project-plugin", str(plugins.json()))
+        self.assertEqual(mcp_calls, [], "project MCP was contacted outside the runner")
+        self.assertFalse((workspace / "direct.txt").exists())
+        with self.as_stub(0):
+            self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "sender")
+
+    def test_supervised_background_writer_blocks_transfer_across_runner_restart(self):
+        if not shutil.which("docker") or subprocess.run(
+                ["docker", "image", "inspect", "python:3.13-slim"],
+                capture_output=True, timeout=15).returncode:
+            self.skipTest("local Docker and python:3.13-slim image required")
+        with self.as_stub(0):
+            bead_id = server_beads.run("itest", ["create", "Supervised handoff", "--silent"]).strip()
+            server_beads.run_existing_json("itest", ["update", bead_id, "--claim"], actor="sender")
+        workspace = self.root / "writer-workspace"
+        workspace.mkdir()
+        (workspace / "writer.py").write_text(
+            "import os,time\nfrom pathlib import Path\n"
+            "os.setsid()\nPath('/workspace/started').write_text('yes')\n"
+            "while not Path('/workspace/release').exists(): time.sleep(.05)\n"
+            "Path('/workspace/final').write_text('complete')\n")
+        ledger = self.root / "runner.sqlite"
+        env = {**self.env, "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+               "BEADS_SERVER_HOST": self.HOST, "BEADS_SERVER_PORT": str(self.port),
+               "BEADS_SERVER_USER": "root", "BEADS_ROOT": str(self.roots[0]), "BD_BIN": REAL_BD}
+        base = [sys.executable, "-m", "vapula.handoff_runner", "--db", str(ledger)]
+
+        def runner(*args, success=True):
+            result = subprocess.run([*base, *args], env=env, capture_output=True, text=True, timeout=35)
+            if success:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return json.loads(result.stdout)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            return result.stderr
+
+        def remove_test_containers():
+            if ledger.exists():
+                import sqlite3
+                with sqlite3.connect(ledger) as db:
+                    for (name,) in db.execute("SELECT container_name FROM handoff_writes"):
+                        subprocess.run(["docker", "rm", "--force", name], capture_output=True, timeout=15)
+        self.addCleanup(remove_test_containers)
+
+        self.assertEqual(runner("register", "--id", "handoff-1", "--database", "itest",
+                                "--bead", bead_id, "--sender", "sender", "--receiver", "receiver",
+                                "--workspace", str(workspace), "--image", "python:3.13-slim")["state"], "open")
+        self.assertTrue(runner("admit", "--id", "handoff-1", "--client-ref", "write-1",
+                               "--command-json", json.dumps(["sh", "-c", "python3 writer.py &"]))["created"])
+        deadline = time.monotonic() + 15
+        while not (workspace / "started").exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertTrue((workspace / "started").exists(), "detached writer did not start")
+        # Each invocation is a fresh runner process; the Docker writer survives
+        # the process that admitted it and the first fenced checkpoint.
+        self.assertEqual(runner("checkpoint", "--id", "handoff-1")["state"], "draining")
+        failed_docker = subprocess.run([*base, "checkpoint", "--id", "handoff-1"],
+                                       env={**env, "FLEET_DOCKER": "/no-such-docker"},
+                                       capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(failed_docker.returncode, 0)
+        self.assertIn("fenced", runner("admit", "--id", "handoff-1", "--client-ref", "write-2",
+                                       "--command-json", json.dumps(["sh", "-c", "touch after-fence"]),
+                                       success=False))
+        with self.as_stub(0):
+            self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "sender")
+        self.assertFalse((workspace / "final").exists())
+        (workspace / "release").touch()
+        deadline = time.monotonic() + 20
+        state = None
+        while time.monotonic() < deadline:
+            state = runner("checkpoint", "--id", "handoff-1")["state"]
+            if state == "drained":
+                break
+            time.sleep(.2)
+        self.assertEqual(state, "drained")
+        self.assertEqual((workspace / "final").read_text(), "complete")
+        with self.as_stub(0):
+            self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "sender")
+            # The production accept route remains disabled; this isolated
+            # fixture invokes the real CAS only after its runner drained.
+            self.assertTrue(server_beads.guarded_transfer_existing("itest", bead_id,
+                                                                    "sender", "receiver"))
+            self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "receiver")
+        self.assertEqual(runner("checkpoint", "--id", "handoff-1")["state"], "drained")
+        nested = workspace / "after-drain"
+        nested.mkdir()
+        self.assertIn("overlaps", runner("register", "--id", "overlap-after-drain",
+                                        "--database", "itest", "--bead", bead_id,
+                                        "--sender", "receiver", "--receiver", "third",
+                                        "--workspace", str(nested), "--image", "python:3.13-slim",
+                                        success=False))
+
+    def test_uncertain_container_start_is_never_reissued(self):
+        if not shutil.which("docker") or subprocess.run(
+                ["docker", "image", "inspect", "python:3.13-slim"],
+                capture_output=True, timeout=15).returncode:
+            self.skipTest("local Docker and python:3.13-slim image required")
+        with self.as_stub(0):
+            bead_id = server_beads.run("itest", ["create", "Uncertain start", "--silent"]).strip()
+            server_beads.run_existing_json("itest", ["update", bead_id, "--claim"], actor="sender")
+            workspace = self.root / "uncertain-workspace"
+            workspace.mkdir()
+            runner = handoff_runner.HandoffRunner(self.root / "uncertain-ledger.sqlite")
+            runner.register("gate", "itest", bead_id, "sender", "receiver", workspace,
+                            "python:3.13-slim")
+            nested = workspace / "nested"
+            nested.mkdir()
+            with self.assertRaisesRegex(handoff_runner.RunnerError, "overlaps"):
+                runner.register("nested", "itest", bead_id, "sender", "receiver", nested,
+                                "python:3.13-slim")
+            parent = self.root / "another-workspace"
+            child = parent / "child"
+            child.mkdir(parents=True)
+            runner.register("child-first", "itest", bead_id, "sender", "receiver", child,
+                            "python:3.13-slim")
+            with self.assertRaisesRegex(handoff_runner.RunnerError, "overlaps"):
+                runner.register("parent-later", "itest", bead_id, "sender", "receiver", parent,
+                                "python:3.13-slim")
+            original = handoff_runner._docker
+
+            def lose_start(*args, **kwargs):
+                if args[0] == "start":
+                    raise handoff_runner.RunnerError("Docker start outcome lost")
+                return original(*args, **kwargs)
+
+            with patch.object(handoff_runner, "_docker", side_effect=lose_start):
+                with self.assertRaises(handoff_runner.RunnerError):
+                    runner.admit("gate", "once", ["sh", "-c", "touch /workspace/should-not-run"])
+            import sqlite3
+            with sqlite3.connect(runner.path) as db:
+                container = db.execute("SELECT container_id FROM handoff_writes").fetchone()[0]
+            self.addCleanup(subprocess.run, ["docker", "rm", "--force", container],
+                            capture_output=True, timeout=15)
+            self.assertEqual(runner.checkpoint("gate")["state"], "draining")
+            self.assertFalse(runner.admit("gate", "once", ["sh", "-c", "touch /workspace/should-not-run"])["created"])
+            with self.assertRaises(handoff_runner.RunnerError):
+                runner.admit("gate", "another", ["sh", "-c", "touch /workspace/other"])
+            self.assertFalse((workspace / "should-not-run").exists())
+            self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "sender")
+
+    def test_docker_transport_error_does_not_complete_verified_checkpoint(self):
+        if not shutil.which("docker") or subprocess.run(
+                ["docker", "image", "inspect", "python:3.13-slim"],
+                capture_output=True, timeout=15).returncode:
+            self.skipTest("local Docker and python:3.13-slim image required")
+        with self.as_stub(0):
+            bead_id = server_beads.run("itest", ["create", "Docker outage", "--silent"]).strip()
+            server_beads.run_existing_json("itest", ["update", bead_id, "--claim"], actor="sender")
+            workspace = self.root / "outage-workspace"
+            workspace.mkdir()
+            runner = handoff_runner.HandoffRunner(self.root / "outage-ledger.sqlite")
+            runner.register("outage", "itest", bead_id, "sender", "receiver", workspace,
+                            "python:3.13-slim")
+            runner.admit("outage", "short", ["sh", "-c", "true"])
+            import sqlite3
+            with sqlite3.connect(runner.path) as db:
+                container = db.execute("SELECT container_id FROM handoff_writes").fetchone()[0]
+            self.addCleanup(subprocess.run, ["docker", "rm", "--force", container],
+                            capture_output=True, timeout=15)
+            deadline = time.monotonic() + 10
+            while handoff_runner.HandoffRunner._inspect(container)["State"]["Status"] != "exited":
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.05)
+            original = handoff_runner._docker
+
+            def lose_remove(*args, **kwargs):
+                if args[0] == "rm":
+                    raise handoff_runner.RunnerError("remove response lost")
+                return original(*args, **kwargs)
+
+            with patch.object(handoff_runner, "_docker", side_effect=lose_remove):
+                with self.assertRaises(handoff_runner.RunnerError):
+                    runner.checkpoint("outage")
+            with sqlite3.connect(runner.path) as db:
+                self.assertEqual(db.execute("SELECT state FROM handoff_writes").fetchone()[0], "verified")
+
+            wrapper = self.root / "docker-offline"
+            wrapper.write_text("#!/bin/sh\nexec docker --host unix:///tmp/vapula-review-nonexistent.sock \"$@\"\n")
+            wrapper.chmod(0o755)
+            with patch.object(handoff_runner.isolation, "DOCKER", str(wrapper)):
+                with self.assertRaises(handoff_runner.RunnerError):
+                    runner.checkpoint("outage")
+            with sqlite3.connect(runner.path) as db:
+                self.assertEqual(db.execute("SELECT state FROM handoff_writes").fetchone()[0], "verified")
+                self.assertEqual(db.execute("SELECT state FROM handoff_gates").fetchone()[0], "fencing")
+            self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "sender")
 
     def test_two_concurrent_claims_never_take_the_same_bead(self):
         with self.as_stub(0):
@@ -574,6 +1506,220 @@ class RealServerTests(_RealServerCase):
         for thread in threads:
             thread.join(60)
         self.assertEqual(sum(1 for row in results if row), 1)
+
+    def test_delegation_attach_never_initializes_a_missing_database(self):
+        with self.as_stub(0):
+            with self.assertRaises(server_beads.NotEnrolled):
+                server_beads.existing_stub("missing")
+            self.assertFalse((server_beads.stub_path("missing") / ".beads").exists())
+            task = server_beads.run("itest", ["create", "Already enrolled", "--silent"]).strip()
+            self.assertEqual(server_beads.run_existing_json("itest", ["show", task])[0]["id"], task)
+
+    def test_guarded_live_transfer_has_one_winner_and_fences_scanner(self):
+        """Real Beads 1.3 server: dependencies, scanner claim, two writers, stale guard."""
+        with self.as_stub(0):
+            blocker = server_beads.run("itest", ["create", "Finish prerequisite", "--silent"]).strip()
+            task = server_beads.run("itest", ["create", "Transfer candidate", "--silent"]).strip()
+            server_beads.run("itest", ["dep", "add", task, blocker])
+            self.assertNotIn(task, [row["id"] for row in server_beads.run_json("itest", ["ready"])])
+            server_beads.run("itest", ["close", blocker])
+            claimed = server_beads.claim("itest")
+            self.assertEqual(claimed["id"], task)
+            self.assertTrue(server_beads.heartbeat("itest", task))
+        with self.as_stub(1):
+            server_beads.stub("itest")
+        stubs = [root / "server-itest" for root in self.roots]
+        barrier = threading.Barrier(2)
+        outcomes = []
+
+        def transfer(index):
+            actor = f"agent-{index}"
+            barrier.wait()
+            result = subprocess.run(
+                [REAL_BD, "-C", str(stubs[index]), "--actor", actor, "update", task,
+                 "--if-assignee", "fleet", "-a", actor],
+                capture_output=True, text=True, timeout=30)
+            outcomes.append((actor, result.returncode, result.stderr))
+
+        threads = [threading.Thread(target=transfer, args=(index,)) for index in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(35)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(sorted(result[1] for result in outcomes), [0, 13], outcomes)
+        winner = next(actor for actor, code, _ in outcomes if code == 0)
+        with self.as_stub(0):
+            self.assertEqual(server_beads.show("itest", task)["assignee"], winner)
+            self.assertFalse(server_beads.heartbeat("itest", task))
+            self.assertFalse(server_beads.release("itest", task, "stale scanner"))
+            self.assertIsNone(server_beads.claim("itest"))
+        stale = subprocess.run(
+            [REAL_BD, "-C", str(stubs[0]), "--actor", "outsider", "update", task,
+             "--if-assignee", "fleet", "-a", "outsider"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(stale.returncode, 13)
+        with self.as_stub(0):
+            self.assertEqual(server_beads.show("itest", task)["assignee"], winner)
+
+    def test_guarded_transfer_existing_verifies_owner_and_rejects_stale_guard(self):
+        with self.as_stub(0):
+            task = server_beads.run("itest", ["create", "Guarded handoff", "--silent"]).strip()
+            self.assertEqual(server_beads.run_existing_json("itest", ["update", task, "--claim"],
+                                                            actor="sender")[0]["assignee"], "sender")
+            self.assertTrue(server_beads.guarded_transfer_existing("itest", task, "sender", "receiver"))
+            self.assertEqual(server_beads.show("itest", task)["assignee"], "receiver")
+            self.assertFalse(server_beads.guarded_transfer_existing("itest", task, "sender", "other"))
+            self.assertEqual(server_beads.show("itest", task)["assignee"], "receiver")
+
+    def test_coordinator_sessions_share_blocker_aware_claim(self):
+        with self.as_stub(0):
+            blocker = server_beads.run("itest", ["create", "Active prerequisite", "--silent"]).strip()
+            server_beads.run("itest", ["update", blocker, "--claim"], actor="fleet")
+            blocked = server_beads.run("itest", ["create", "Blocked work", "-p", "0", "--silent"]).strip()
+            server_beads.run("itest", ["dep", "add", blocked, blocker])
+            task = server_beads.run("itest", ["create", "Shared task", "-p", "1", "--silent"]).strip()
+            token_a, token_b = "shared-a-secret", "shared-b-secret"
+            principals = tuple(vapula_config.CoordinationPrincipal(
+                name, hashlib.sha256(token.encode()).hexdigest(), ("yalt/shared",),
+                ("register", "beads:claim"), beads_actor=name)
+                for name, token in (("alice", token_a), ("bob", token_b)))
+            cfg = vapula_config.Config((), (), "x:y", 2,
+                                        coordination=vapula_config.CoordinationConfig(True, 10, 30, principals))
+            store_path = self.root / "coordination.db"
+            store = Store(store_path)
+            self.addCleanup(store.close)
+            engine = MagicMock()
+            engine.git.settings.return_value = {"beads": {"database": "itest"}}
+            app = vapula_server.App(cfg, store, engine, wake=threading.Event(), ui_dir=None,
+                                    resolve_coord_repo=lambda repo: repo)
+            listeners = []
+            listener_thread = threading.Thread(target=vapula_server.serve, args=(app, "127.0.0.1", 0),
+                                               kwargs={"on_ready": listeners.append}, daemon=True)
+            listener_thread.start()
+            for _ in range(1000):
+                if listeners:
+                    break
+                time.sleep(.001)
+            self.assertTrue(listeners)
+            self.addCleanup(listeners[0].server_close)
+            self.addCleanup(listeners[0].shutdown)
+            base = f"http://127.0.0.1:{listeners[0].server_port}"
+
+            def call(method, path, token, body=None, *, current=app):
+                headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+                data = json.dumps(body).encode() if body is not None else None
+                if current is not app:
+                    status, _, response = current.handle(method, path, headers, data or b"")
+                    return status, json.loads(response)
+                request = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+                try:
+                    with urllib.request.urlopen(request, timeout=20) as response:
+                        return response.status, json.load(response)
+                except urllib.error.HTTPError as error:
+                    try:
+                        return error.code, json.load(error)
+                    finally:
+                        error.close()
+
+            sessions = []
+            for name, token in (("alice", token_a), ("bob", token_b)):
+                status, issued = call("POST", "/api/v1/coordination/sessions", token, {
+                    "schemaVersion": 1, "instanceId": name, "runtime": "opencode",
+                    "repository": "yalt/shared", "model": {}, "capabilities": {}})
+                self.assertEqual(status, 201)
+                sessions.append(issued["sessionToken"])
+            for token in sessions:
+                status, ready = call("GET", "/api/v1/coordination/beads/ready?repository=yalt/shared", token)
+                self.assertEqual(status, 200)
+                self.assertIn(task, [row["beadId"] for row in ready["beads"]])
+                self.assertNotIn(blocked, [row["beadId"] for row in ready["beads"]])
+            barrier = threading.Barrier(2)
+            results = []
+
+            def claim(token, ref):
+                barrier.wait()
+                results.append((token, ref, call("POST", "/api/v1/coordination/beads/claim", token,
+                                                 {"repository": "yalt/shared", "clientRef": ref})))
+
+            workers = [threading.Thread(target=claim, args=(token, f"claim-{index}"))
+                       for index, token in enumerate(sessions)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(35)
+                self.assertFalse(worker.is_alive())
+            self.assertEqual([result[2][0] for result in results], [200, 200])
+            self.assertEqual(sum(result[2][1]["bead"] is not None for result in results), 1)
+            owner_token, owner_ref, (_, claimed) = next(result for result in results if result[2][1]["bead"])
+            self.assertEqual(claimed["bead"]["beadId"], task)
+            other_token = next(token for token in sessions if token != owner_token)
+            for token in sessions:
+                status, visible = call("GET", f"/api/v1/coordination/beads/{task}?repository=yalt/shared", token)
+                self.assertEqual(status, 200)
+                self.assertEqual(visible["bead"]["assignee"], claimed["bead"]["assignee"])
+            self.assertEqual(server_beads.show("itest", task)["assignee"], claimed["bead"]["assignee"])
+            reopened = Store(store_path)
+            self.addCleanup(reopened.close)
+            restarted_app = vapula_server.App(cfg, reopened, engine, wake=threading.Event(), ui_dir=None,
+                                              resolve_coord_repo=lambda repo: repo)
+            self.assertEqual(call("POST", "/api/v1/coordination/beads/claim", owner_token,
+                                  {"repository": "yalt/shared", "clientRef": owner_ref},
+                                  current=restarted_app)[1]["bead"]["beadId"], task)
+            self.assertEqual(call("POST", f"/api/v1/coordination/beads/{task}/heartbeat", owner_token,
+                                  {"repository": "yalt/shared"})[0], 200)
+            self.assertEqual(call("POST", f"/api/v1/coordination/beads/{task}/heartbeat", other_token,
+                                  {"repository": "yalt/shared"})[1]["code"], "BEAD_NOT_HELD")
+            self.assertIsNone(server_beads.show("itest", blocked).get("assignee"))
+
+            # A committed Beads claim whose HTTP-side result is lost must stay
+            # pending after restart. Inspection shows ownership but cannot
+            # falsely infer which clientRef created it.
+            committed_task = server_beads.run("itest", ["create", "Lost reply task", "--silent"]).strip()
+            original_run = server_beads.run_existing
+
+            def commit_then_lose(database, args, **kwargs):
+                original_run(database, args, **kwargs)
+                raise TimeoutError("response lost after commit")
+
+            with patch("vapula.server.server_beads.run_existing", side_effect=commit_then_lose):
+                status, failed = call("POST", "/api/v1/coordination/beads/claim", owner_token,
+                                      {"repository": "yalt/shared", "clientRef": "committed-lost"})
+            self.assertEqual((status, failed["code"]), (503, "CLAIM_UNCERTAIN"))
+            self.assertEqual(server_beads.show("itest", committed_task)["assignee"],
+                             claimed["bead"]["assignee"])
+            restarted = Store(store_path)
+            self.addCleanup(restarted.close)
+            report = coordclaims.inspect(store_path, claimed["bead"]["assignee"], "committed-lost", "itest")
+            self.assertEqual(report["outcome"], "pending")
+            self.assertIn(committed_task, [row["beadId"] for row in report["heldBeads"]])
+            self.assertEqual(restarted.coordination_claim(claimed["bead"]["assignee"],
+                                                          "committed-lost")["state"], "pending")
+
+            # An unrelated direct client can make the same apparent ownership
+            # change after an attempt that did not commit. Recovery must treat
+            # this indistinguishable history as uncertain too.
+            other_name = "bob" if claimed["bead"]["assignee"] == "alice" else "alice"
+            other_ref = "uncommitted-lost"
+            other_task = server_beads.run("itest", ["create", "Other client task", "--silent"]).strip()
+            with patch("vapula.server.server_beads.run_existing", side_effect=TimeoutError):
+                status, failed = call("POST", "/api/v1/coordination/beads/claim", other_token,
+                                      {"repository": "yalt/shared", "clientRef": other_ref})
+            self.assertEqual((status, failed["code"]), (503, "CLAIM_UNCERTAIN"))
+            self.assertEqual(server_beads.run_existing_json("itest", ["ready", "--claim"],
+                                                             actor=other_name)[0]["id"], other_task)
+            report = coordclaims.inspect(store_path, other_name, other_ref, "itest")
+            self.assertEqual(report["outcome"], "pending")
+            self.assertIn(other_task, [row["beadId"] for row in report["heldBeads"]])
+            self.assertEqual(restarted.coordination_claim(other_name, other_ref)["state"], "pending")
+            restarted_app = vapula_server.App(cfg, restarted, engine, wake=threading.Event(), ui_dir=None,
+                                              resolve_coord_repo=lambda repo: repo)
+            for ref in (other_ref, "fresh-ref"):
+                status, failed = call("POST", "/api/v1/coordination/beads/claim", other_token,
+                                      {"repository": "yalt/shared", "clientRef": ref},
+                                      current=restarted_app)
+                self.assertEqual((status, failed["code"]), (409, "CLAIM_UNCERTAIN"))
+            self.assertEqual(server_beads.show("itest", other_task)["assignee"], other_name)
 
     def test_a_claim_skips_an_epic_for_the_task_behind_it(self):
         with self.as_stub(0):

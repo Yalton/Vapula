@@ -40,7 +40,10 @@ class Client:
                 body = resp.read().decode()
                 return json.loads(body) if body else None
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")
+            try:
+                detail = exc.read().decode(errors="replace")
+            finally:
+                exc.close()
             if self.token:
                 detail = detail.replace(self.token, "[redacted]")  # before truncation can split it
             detail = detail[:300]
@@ -57,6 +60,15 @@ class Client:
         except GiteaError:
             return False
         return bool((found.get("permissions") or {}).get("push"))
+
+    def canonical_repo(self, repo):
+        """Resolve an owner/name against Gitea; never use a caller-supplied path as identity."""
+        owner, name = repo.split("/", 1)
+        found = self.request(f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}")
+        full_name = found.get("full_name") if isinstance(found, dict) else None
+        if not isinstance(full_name, str) or full_name.casefold() != repo.casefold():
+            raise GiteaError(0, "repository lookup returned an unexpected identity")
+        return full_name
 
     def repo_exists(self, repo):
         """False only when Gitea answers 404 for the repository itself."""

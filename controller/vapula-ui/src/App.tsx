@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { MessageCircleMore, Sparkles } from "lucide-react";
 import "./shims/i18n";
-import { api, Contact, isAuthLost, Thread } from "./api";
+import { api, ConnectedAgent, Contact, isAuthLost, Thread } from "./api";
 import { Login } from "./Login";
 import { Contacts } from "./Contacts";
 import { Alerts } from "./Alerts";
@@ -10,6 +10,7 @@ import { ThreadView } from "./ThreadView";
 import { Settings } from "./Settings";
 import { TeamJobs } from "./TeamJobs";
 import { MaintainedRepos } from "./MaintainedRepos";
+import { ConnectedAgents } from "./ConnectedAgents";
 
 const firstActive = (list: Contact[]) => list.find((c) => !c.archived) ?? list[0] ?? null;
 
@@ -19,8 +20,10 @@ export function App() {
   const [contact, setContact] = useState<Contact | null>(null);
   const [thread, setThread] = useState<Thread | null>(null);
   const [listVersion, setListVersion] = useState(0);
+  const [connectedAgents, setConnectedAgents] = useState<ConnectedAgent[] | null>(null);
+  const [connectedError, setConnectedError] = useState("");
   // The middle column: one agent's chats, or the team jobs.
-  const [pane, setPane] = useState<"agents" | "team" | "maintained">("agents");
+  const [pane, setPane] = useState<"agents" | "team" | "maintained" | "connected">("agents");
   const [page, setPage] = useState<"main" | "settings">(window.location.pathname === "/settings" ? "settings" : "main");
 
   useEffect(() => {
@@ -33,6 +36,22 @@ export function App() {
     if (authed !== null) return;
     api.contacts().then((c) => { setContacts(c); setContact(firstActive(c)); setAuthed(true); openLinked(c); })
       .catch(() => setAuthed(false));
+  }, [authed]);
+
+  useEffect(() => {
+    if (authed !== true) return;
+    let active = true;
+    const refresh = () => api.connectedAgents().then((rows) => {
+      if (active) { setConnectedAgents(rows); setConnectedError(""); }
+    }).catch((err) => {
+      if (!active) return;
+      if (isAuthLost(err)) setAuthed(false);
+      else if (err?.status === 404) setConnectedAgents(null);
+      else setConnectedError("Could not refresh connected agents. Showing the last known roster.");
+    });
+    refresh();
+    const timer = window.setInterval(refresh, 5000);
+    return () => { active = false; window.clearInterval(timer); };
   }, [authed]);
 
   // Keep a job link through login until its thread opens.
@@ -84,10 +103,13 @@ export function App() {
       onSelect={(c) => { setContact(c); setThread(null); setPane("agents"); go("main"); }} onSettings={() => go("settings")}
       onTeamJobs={() => { setThread(null); setPane("team"); go("main"); }} teamActive={page === "main" && pane === "team"}
       onMaintained={() => { setThread(null); setPane("maintained"); go("main"); }} maintainedActive={page === "main" && pane === "maintained"}
+      onConnected={connectedAgents === null ? undefined : () => { setThread(null); setPane("connected"); go("main"); }}
+      connectedActive={page === "main" && pane === "connected"} connectedCount={connectedAgents?.length ?? 0}
       alerts={<Alerts onOpenThread={(contactId, threadId) => { go("main"); openThread(contactId, threadId); }} onAuthLost={() => setAuthed(false)} />} />}
     {page === "settings" ? <div className="col-span-2 min-h-0 min-w-0 max-sm:col-span-1">
       <Settings contacts={contacts} onBack={() => go("main")} onSaved={refreshContacts} onAuthLost={() => setAuthed(false)} />
-    </div> : pane === "maintained" ? <MaintainedRepos onAuthLost={() => setAuthed(false)} /> : <>
+    </div> : pane === "maintained" ? <MaintainedRepos onAuthLost={() => setAuthed(false)} /> : pane === "connected" ?
+      <ConnectedAgents agents={connectedAgents ?? []} error={connectedError} /> : <>
     {!focusedTeam && (pane === "team" ? <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>
       <TeamJobs contacts={contacts} selected={thread} onSelect={setThread} onAuthLost={() => setAuthed(false)} />
     </div> : contact && <div className={`min-h-0 ${thread ? "max-sm:hidden" : ""}`}>

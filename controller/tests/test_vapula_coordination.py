@@ -1,0 +1,935 @@
+"""Coordination presence through the real HTTP listener and SQLite store."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from contextlib import redirect_stdout
+from io import StringIO
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from vapula import config, coordmetrics, coordtoken, gitea, handoff_service, server
+from vapula.config import Config, CoordinationConfig, CoordinationPrincipal
+from vapula.store import Store
+
+
+PRINCIPAL_TOKEN = "principal-credential-for-test"
+OTHER_TOKEN = "another-principal-credential"
+PEER_TOKEN = "peer-principal-credential"
+JOB_TOKEN = "old-job-client-token"
+
+
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+class PresenceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "vapula.db")
+        self.addCleanup(self.store.close)
+        self.now = [1000.0]
+        self.cfg = Config((), (), "x:y", 2, api_clients=(
+            config.ApiClient("job", digest(JOB_TOKEN), (), ("yalt/*",)),),
+            coordination=CoordinationConfig(True, 10, 30, (
+                CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",), ("register", "discover")),
+                CoordinationPrincipal("other", digest(OTHER_TOKEN), ("other/*",), ("register", "discover")),
+                CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
+                                      ("register", "discover", "message")),
+            )))
+        self.app = server.App(self.cfg, self.store, MagicMock(), wake=threading.Event(), ui_dir=None,
+                              resolve_coord_repo=lambda repo: repo, coord_clock=lambda: self.now[0])
+        self.app.sessions.add("owner-test")
+
+    def call(self, method, path, token=None, body=None, cookie=False):
+        headers = {"Content-Type": "application/json", "Host": "127.0.0.1"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        if cookie:
+            headers["Cookie"] = "fm_session=owner-test"
+        raw = json.dumps(body).encode() if body is not None else b""
+        status, _, result = self.app.handle(method, path, headers, raw)
+        return status, json.loads(result)
+
+    def register(self, instance, token=PRINCIPAL_TOKEN, repo="yalt/watchtower"):
+        return self.call("POST", "/api/v1/coordination/sessions", token, {
+            "schemaVersion": 1, "instanceId": instance, "runtime": "opencode",
+            "model": {"provider": "gemini", "id": "example-model"}, "repository": repo,
+            "capabilities": {"supportsSafePause": False}})
+
+    def test_two_instances_reconnect_disconnection_and_expiry(self):
+        status, a = self.register("runtime-a")
+        self.assertEqual(status, 201)
+        status, b = self.register("runtime-b")
+        self.assertEqual(status, 201)
+        self.assertNotEqual(a["sessionId"], b["sessionId"])
+        self.assertEqual(len(self.call("GET", "/api/v1/coordination/agents", a["sessionToken"])[1]), 2)
+        status, reconnect = self.register("runtime-a")
+        self.assertEqual((status, reconnect["generation"]), (201, 2))
+        self.assertNotEqual(a["sessionId"], reconnect["sessionId"])
+        self.assertEqual(self.call("POST", f'/api/v1/coordination/sessions/{a["sessionId"]}/heartbeat',
+                                   a["sessionToken"], {"status": "working"})[0], 401)
+        self.assertEqual(len(self.call("GET", "/api/v1/coordination/agents", reconnect["sessionToken"])[1]), 2)
+        self.assertEqual(self.call("DELETE", f'/api/v1/coordination/sessions/{b["sessionId"]}',
+                                   b["sessionToken"])[0], 200)
+        self.assertEqual(len(self.call("GET", "/api/v1/coordination/agents", reconnect["sessionToken"])[1]), 1)
+        self.now[0] += 31
+        self.assertEqual(self.call("GET", "/api/v1/coordination/agents", reconnect["sessionToken"])[0], 401)
+        self.assertEqual(self.call("GET", "/api/coordination/agents", cookie=True), (200, []))
+
+    def test_heartbeat_status_and_wrong_session_token(self):
+        _, a = self.register("a")
+        _, b = self.register("b")
+        path = f'/api/v1/coordination/sessions/{a["sessionId"]}/heartbeat'
+        self.assertEqual(self.call("POST", path, b["sessionToken"], {"status": "working"})[0], 404)
+        self.now[0] += 9
+        self.assertEqual(self.call("POST", path, a["sessionToken"],
+                                   {"status": "working", "beadId": "vap-123"})[0], 200)
+        self.now[0] += 25
+        rows = self.call("GET", "/api/coordination/agents", cookie=True)[1]
+        self.assertEqual([(r["status"], r["beadId"], r["currentWorkVerified"]) for r in rows],
+                         [("working", "vap-123", False)])
+        self.assertEqual(self.call("POST", path, a["sessionToken"], {"status": []})[0], 400)
+
+    def test_old_tokens_revocation_and_repo_scope(self):
+        for token in (None, JOB_TOKEN):
+            self.assertEqual(self.register("x", token=token)[0], 401)
+        self.assertEqual(self.register("x", repo="private/project")[0], 403)
+
+    def test_revoked_principal_loses_active_session_after_config_reload(self):
+        _, old = self.register("revoked")
+        _, peer = self.register("kept", token=PEER_TOKEN)
+        self.assertEqual(len(self.call("GET", "/api/coordination/agents", cookie=True)[1]), 2)
+        self.app.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),
+        )))
+        self.assertEqual(self.call("GET", "/api/v1/coordination/agents", old["sessionToken"])[0], 401)
+        self.assertEqual(self.call("POST", f'/api/v1/coordination/sessions/{old["sessionId"]}/heartbeat',
+                                   old["sessionToken"], {"status": "idle"})[0], 401)
+        visible = self.call("GET", "/api/coordination/agents", cookie=True)[1]
+        self.assertEqual([row["sessionId"] for row in visible], [peer["sessionId"]])
+
+    def test_coordination_metrics_are_read_only(self):
+        self.register("observed")
+        before = self.store._rows("SELECT COUNT(*) AS n FROM coordination_sessions")[0]["n"]
+        first = coordmetrics.snapshot(self.store.path, at=self.now[0])
+        self.assertEqual(first["sessions"], {"active": 1, "stale": 0})
+        self.assertEqual(first["mailRecipients"]["queued"], 0)
+        self.now[0] += 31
+        second = coordmetrics.snapshot(self.store.path, at=self.now[0])
+        self.assertEqual(second["sessions"], {"active": 0, "stale": 1})
+        self.assertEqual(self.store._rows("SELECT COUNT(*) AS n FROM coordination_sessions")[0]["n"], before)
+        _, first = self.register("x")
+        _, second = self.register("z", token=OTHER_TOKEN, repo="other/project")
+        self.assertEqual(len(self.call("GET", "/api/v1/coordination/agents", first["sessionToken"])[1]), 1)
+        self.assertEqual(len(self.call("GET", "/api/v1/coordination/agents", second["sessionToken"])[1]), 1)
+        self.assertEqual(self.call("GET", "/api/v1/jobs", first["sessionToken"])[0], 401)
+        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest("rotated"), ("yalt/*",), ("register", "discover")),)))
+        self.app.cfg = self.cfg
+        self.assertEqual(self.call("GET", "/api/v1/coordination/agents", first["sessionToken"])[0], 401)
+        self.assertEqual(self.call("GET", "/api/coordination/agents", cookie=True), (200, []))
+
+    def test_disabled_by_default(self):
+        self.app.cfg = Config((), (), "x:y", 2)
+        self.assertEqual(self.register("x")[0], 404)
+        self.assertEqual(self.call("GET", "/api/coordination/agents", cookie=True)[0], 404)
+
+    def test_heartbeat_cannot_revive_a_lease_expired_while_waiting_for_write_lock(self):
+        _, issued = self.register("contended")
+        path = f'/api/v1/coordination/sessions/{issued["sessionId"]}/heartbeat'
+        blocker = sqlite3.connect(self.store.path)
+        blocker.execute("BEGIN IMMEDIATE")
+        started, result = threading.Event(), []
+
+        def heartbeat():
+            started.set()
+            result.append(self.call("POST", path, issued["sessionToken"], {"status": "working"})[0])
+
+        worker = threading.Thread(target=heartbeat)
+        worker.start()
+        self.assertTrue(started.wait(2))
+        time.sleep(.05)
+        self.now[0] = 1031
+        blocker.rollback()
+        blocker.close()
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(result, [409])
+        self.assertEqual(self.call("GET", "/api/coordination/agents", cookie=True)[1], [])
+
+    def test_disjoint_concurrent_heartbeats_keep_both_updates(self):
+        _, issued = self.register("parallel")
+        path = f'/api/v1/coordination/sessions/{issued["sessionId"]}/heartbeat'
+        blocker = sqlite3.connect(self.store.path)
+        blocker.execute("BEGIN IMMEDIATE")
+        results = []
+        threads = [threading.Thread(target=lambda body=body: results.append(
+            self.call("POST", path, issued["sessionToken"], body)[0]))
+            for body in ({"status": "working"}, {"beadId": "vap-123"})]
+        for thread in threads:
+            thread.start()
+        time.sleep(.05)
+        blocker.rollback()
+        blocker.close()
+        for thread in threads:
+            thread.join(3)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(sorted(results), [200, 200])
+        row = self.call("GET", "/api/coordination/agents", cookie=True)[1][0]
+        self.assertEqual((row["status"], row["beadId"]), ("working", "vap-123"))
+
+    def test_registration_resolves_real_gitea_lookup_and_rejects_bad_identity(self):
+        class GiteaFixture(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/api/v1/repos/yalt/watchtower":
+                    status, body = 200, {"full_name": "yalt/WatchTower"}
+                elif self.path == "/api/v1/repos/yalt/wrong":
+                    status, body = 200, {"full_name": "other/private"}
+                else:
+                    status, body = 404, {"message": "not found"}
+                raw = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_):
+                pass
+
+        fixture = ThreadingHTTPServer(("127.0.0.1", 0), GiteaFixture)
+        thread = threading.Thread(target=fixture.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(fixture.server_close)
+        self.addCleanup(fixture.shutdown)
+        self.app.resolve_coord_repo = gitea.Client(f"http://127.0.0.1:{fixture.server_port}", "fixture").canonical_repo
+        status, issued = self.register("canonical")
+        self.assertEqual(status, 201)
+        self.assertEqual(issued["repository"], "yalt/WatchTower")
+        self.assertEqual(self.call("GET", "/api/coordination/agents", cookie=True)[1][0]["repository"],
+                         "yalt/WatchTower")
+        self.assertEqual(self.register("wrong", repo="yalt/wrong")[0], 503)
+        self.assertEqual(self.register("missing", repo="yalt/missing")[0], 404)
+
+    def test_real_http_route_and_restart(self):
+        ready = []
+        thread = threading.Thread(target=server.serve,
+                                  args=(self.app, "127.0.0.1", 0),
+                                  kwargs={"on_ready": ready.append}, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: ready[0].server_close())
+        self.addCleanup(lambda: ready[0].shutdown())
+        for _ in range(1000):
+            if ready:
+                break
+            threading.Event().wait(.001)
+        self.assertTrue(ready)
+        base = f"http://127.0.0.1:{ready[0].server_port}"
+        payload = json.dumps({"schemaVersion": 1, "instanceId": "actual-http", "runtime": "opencode",
+                              "repository": "yalt/watchtower"}).encode()
+        request = urllib.request.Request(base + "/api/v1/coordination/sessions", data=payload,
+                                         headers={"Authorization": f"Bearer {PRINCIPAL_TOKEN}",
+                                                  "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            self.assertEqual(response.status, 201)
+            issued = json.load(response)
+        restarted = server.App(self.cfg, Store(Path(self.tmp.name) / "vapula.db"), MagicMock(),
+                               wake=threading.Event(), ui_dir=None, resolve_coord_repo=lambda repo: repo,
+                               coord_clock=lambda: self.now[0])
+        self.addCleanup(restarted.store.close)
+        restarted.sessions.add("owner-test")
+        status, _, raw = restarted.handle("GET", "/api/v1/coordination/agents",
+                                           {"Authorization": f'Bearer {issued["sessionToken"]}'}, b"")
+        self.assertEqual((status, len(json.loads(raw))), (200, 1))
+
+    def test_generic_bridge_through_real_http_listener(self):
+        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),
+            CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),
+        )))
+        self.app.cfg = self.cfg
+        ready = []
+        thread = threading.Thread(target=server.serve, args=(self.app, "127.0.0.1", 0),
+                                  kwargs={"on_ready": ready.append}, daemon=True)
+        thread.start()
+        for _ in range(1000):
+            if ready:
+                break
+            threading.Event().wait(.001)
+        self.assertTrue(ready)
+        self.addCleanup(ready[0].server_close)
+        self.addCleanup(ready[0].shutdown)
+        bridge = Path(__file__).resolve().parents[2] / "adapters/coordination-bridge/bridge.py"
+        base = f"http://127.0.0.1:{ready[0].server_port}"
+
+        def bridge_call(state, command, *extra):
+            result = subprocess.run([sys.executable, str(bridge), "--url", base,
+                                     "--token-file", str(Path(self.tmp.name) / ("peer.token" if state == "peer" else "sender.token")),
+                                     "--state-file", str(Path(self.tmp.name) / (state + ".json")),
+                                     command, *extra], text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        (Path(self.tmp.name) / "sender.token").write_text(PRINCIPAL_TOKEN)
+        (Path(self.tmp.name) / "peer.token").write_text(PEER_TOKEN)
+        for name in ("sender", "peer"):
+            bridge_call(name, "start", "--instance-id", "bridge:" + name, "--runtime", "generic",
+                        "--provider", "test", "--model", "test-model", "--repository", "yalt/watchtower")
+        self.assertEqual((Path(self.tmp.name) / "sender.json").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(bridge_call("sender", "agents")), 2)
+        self.assertTrue(bridge_call("peer", "heartbeat", "--status", "working")["ok"])
+        self.assertEqual(next(row for row in bridge_call("sender", "agents")
+                              if row["agentId"] == "peer")["status"], "working")
+        sent = bridge_call("sender", "send", "--to-agent", "peer", "--body", "Please inspect parser",
+                           "--client-ref", "bridge-1")
+        replay = bridge_call("peer", "inbox", "--after", "0")
+        self.assertEqual(replay["messages"][0]["messageId"], sent["messageId"])
+        self.assertEqual(bridge_call("peer", "ack", sent["messageId"])["state"], "surfaced")
+        self.assertEqual(bridge_call("peer", "inbox")["messages"], [])
+        self.assertEqual(bridge_call("peer", "inbox", "--after", "0")["messages"][0]["messageId"],
+                         sent["messageId"])
+        self.assertEqual(bridge_call("sender", "disconnect"), {"ok": True})
+        self.assertFalse((Path(self.tmp.name) / "sender.json").exists())
+
+    def test_generic_bridge_does_not_forward_credential_on_redirect(self):
+        seen = []
+
+        class Target(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        target = ThreadingHTTPServer(("127.0.0.1", 0), Target)
+        threading.Thread(target=target.serve_forever, daemon=True).start()
+        self.addCleanup(target.server_close)
+        self.addCleanup(target.shutdown)
+
+        class Redirect(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{target.server_port}/capture")
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        source = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+        threading.Thread(target=source.serve_forever, daemon=True).start()
+        self.addCleanup(source.server_close)
+        self.addCleanup(source.shutdown)
+        bridge = Path(__file__).resolve().parents[2] / "adapters/coordination-bridge/bridge.py"
+        credential = Path(self.tmp.name) / "principal.token"
+        credential.write_text(PRINCIPAL_TOKEN)
+        state = Path(self.tmp.name) / "bridge.json"
+        result = subprocess.run([sys.executable, str(bridge), "--url",
+                                 f"http://127.0.0.1:{source.server_port}",
+                                 "--token-file", str(credential), "--state-file", str(state),
+                                 "start", "--instance-id", "bridge:test", "--runtime", "generic",
+                                 "--provider", "test", "--model", "test"],
+                                text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("HTTP 302", result.stderr)
+        self.assertEqual(seen, [])
+        self.assertFalse(state.exists())
+
+    def test_mailbox_replay_scopes_idempotency_and_retention(self):
+        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),
+            CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),
+            CoordinationPrincipal("other", digest(OTHER_TOKEN), ("other/*",),
+                                  ("register", "discover", "message")),
+        )))
+        self.app.cfg = self.cfg
+        _, sender = self.register("writer")
+        _, target = self.register("reader", token=PEER_TOKEN)
+        _, outsider = self.register("outsider", token=OTHER_TOKEN, repo="other/private")
+        payload = {"to": {"sessionId": target["sessionId"]}, "body": "Can you inspect the parser?",
+                   "priority": "urgent", "clientRef": "request-1"}
+        path = "/api/v1/coordination/messages"
+        self.assertEqual(self.call("POST", path, outsider["sessionToken"], payload)[0], 404)
+        self.assertEqual(self.call("POST", path, sender["sessionToken"],
+                                   {**payload, "to": {"sessionId": outsider["sessionId"]}})[0], 404)
+        status, first = self.call("POST", path, sender["sessionToken"], payload)
+        self.assertEqual(status, 201)
+        self.assertEqual(self.call("POST", path, sender["sessionToken"], payload),
+                         (200, {"messageId": first["messageId"], "created": False}))
+        self.assertEqual(self.call("POST", path, sender["sessionToken"],
+                                   {**payload, "body": "different"})[0], 409)
+        self.assertEqual(self.call("GET", "/api/v1/coordination/inbox", outsider["sessionToken"])[1],
+                         {"messages": [], "nextCursor": 0})
+        inbox = self.call("GET", "/api/v1/coordination/inbox", target["sessionToken"])[1]["messages"]
+        self.assertEqual([(m["messageId"], m["body"]) for m in inbox],
+                         [(first["messageId"], payload["body"])])
+        rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "read_peer_inbox", "arguments": {}}}
+        status, _, raw = self.app.handle("POST", "/coordination-mcp",
+                                          {"Authorization": f'Bearer {target["sessionToken"]}',
+                                           "Content-Type": "application/json"}, json.dumps(rpc).encode())
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["result"]["structuredContent"]["messages"][0]["messageId"],
+                         first["messageId"])
+        self.assertEqual(self.app.handle("POST", "/mcp",
+                                         {"Authorization": f'Bearer {target["sessionToken"]}',
+                                          "Content-Type": "application/json"}, json.dumps(rpc).encode())[0], 401)
+        restarted = server.App(self.cfg, Store(Path(self.tmp.name) / "vapula.db"), MagicMock(),
+                               wake=threading.Event(), ui_dir=None, resolve_coord_repo=lambda repo: repo,
+                               coord_clock=lambda: self.now[0])
+        self.addCleanup(restarted.store.close)
+        status, _, raw = restarted.handle("GET", "/api/v1/coordination/inbox",
+                                          {"Authorization": f'Bearer {target["sessionToken"]}'}, b"")
+        self.assertEqual((status, len(json.loads(raw)["messages"])), (200, 1))
+        ack = f'/api/v1/coordination/messages/{first["messageId"]}/ack'
+        self.assertEqual(self.call("POST", ack, sender["sessionToken"], {"state": "surfaced"})[0], 404)
+        self.assertEqual(self.call("POST", ack, target["sessionToken"], {"state": "surfaced"})[0], 200)
+        self.assertEqual(self.call("GET", "/api/v1/coordination/inbox", target["sessionToken"])[1],
+                         {"messages": [], "nextCursor": 0})
+        replay = self.call("GET", "/api/v1/coordination/inbox?after=0", target["sessionToken"])[1]
+        self.assertEqual(replay["messages"][0]["state"], "surfaced")
+        self.assertGreater(replay["nextCursor"], 0)
+        self.assertEqual(self.call("DELETE", f'/api/v1/coordination/sessions/{target["sessionId"]}',
+                                   target["sessionToken"])[0], 200)
+        self.assertEqual(self.call("POST", path, sender["sessionToken"], payload),
+                         (200, {"messageId": first["messageId"], "created": False}))
+        self.assertEqual(self.call("POST", path, sender["sessionToken"],
+                                   {**payload, "clientRef": "new-after-disconnect"})[0], 404)
+        self.now[0] += 30 * 86400 + 1
+        self.store.coordination_mail_prune(clock=self.app.coord_clock)
+        with sqlite3.connect(self.store.path) as db:
+            self.assertIsNone(db.execute("SELECT body FROM coordination_mail WHERE id = ?",
+                                         (first["messageId"],)).fetchone()[0])
+
+    def test_mailbox_repository_switch_revocation_and_cursor_bound(self):
+        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),)))
+        self.app.cfg = self.cfg
+        _, sender = self.register("switch-sender")
+        _, target = self.register("switch-target")
+        payload = {"to": {"sessionId": target["sessionId"]}, "body": "Private project A",
+                   "clientRef": "switch-1"}
+        status, sent = self.call("POST", "/api/v1/coordination/messages", sender["sessionToken"], payload)
+        self.assertEqual(status, 201)
+        heartbeat = f'/api/v1/coordination/sessions/{target["sessionId"]}/heartbeat'
+        self.assertEqual(self.call("POST", heartbeat, target["sessionToken"],
+                                   {"repository": "yalt/project-b"})[0], 200)
+        self.assertEqual(self.call("GET", "/api/v1/coordination/inbox", target["sessionToken"])[1]["messages"], [])
+        self.assertEqual(self.call("GET", "/api/v1/coordination/inbox?after=0",
+                                   target["sessionToken"])[1]["messages"], [])
+        ack = f'/api/v1/coordination/messages/{sent["messageId"]}/ack'
+        self.assertEqual(self.call("POST", ack, target["sessionToken"], {"state": "surfaced"})[0], 404)
+        self.assertEqual(self.call("GET", "/api/v1/coordination/inbox?after=9223372036854775808",
+                                   sender["sessionToken"])[0], 400)
+        self.assertEqual(self.call("GET", "/api/v1/coordination/inbox?after=9223372036854775807",
+                                   sender["sessionToken"])[0], 200)
+        narrowed = CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/project-b",),
+                                         ("register", "discover", "message"))
+        self.app.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (narrowed,)))
+        self.assertEqual(self.call("GET", "/api/v1/coordination/inbox", sender["sessionToken"])[0], 401)
+        self.assertEqual(self.call("POST", "/api/v1/coordination/messages",
+                                   sender["sessionToken"], payload)[0], 401)
+        self.assertEqual(self.call("POST", ack, sender["sessionToken"], {"state": "read"})[0], 401)
+
+    def test_mailbox_through_http_listener(self):
+        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),)))
+        self.app.cfg = self.cfg
+        ready = []
+        thread = threading.Thread(target=server.serve, args=(self.app, "127.0.0.1", 0),
+                                  kwargs={"on_ready": ready.append}, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: ready[0].server_close())
+        self.addCleanup(lambda: ready[0].shutdown())
+        for _ in range(1000):
+            if ready:
+                break
+            threading.Event().wait(.001)
+        self.assertTrue(ready)
+        base = f"http://127.0.0.1:{ready[0].server_port}"
+
+        def request(method, path, token, payload=None):
+            raw = json.dumps(payload).encode() if payload is not None else None
+            req = urllib.request.Request(base + path, data=raw, method=method,
+                                         headers={"Authorization": f"Bearer {token}",
+                                                  "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=5) as response:
+                return response.status, json.load(response)
+
+        def register(instance):
+            return request("POST", "/api/v1/coordination/sessions", PRINCIPAL_TOKEN, {
+                "schemaVersion": 1, "instanceId": instance, "runtime": "opencode",
+                "repository": "yalt/watchtower"})[1]
+
+        sender, target = register("http-sender"), register("http-target")
+        status, sent = request("POST", "/api/v1/coordination/messages", sender["sessionToken"], {
+            "to": {"sessionId": target["sessionId"]}, "body": "Check parser",
+            "clientRef": "http-check"})
+        self.assertEqual(status, 201)
+        _, inbox = request("GET", "/api/v1/coordination/inbox", target["sessionToken"])
+        self.assertEqual(inbox["messages"][0]["messageId"], sent["messageId"])
+        status, ack = request("POST", f'/api/v1/coordination/messages/{sent["messageId"]}/ack',
+                              target["sessionToken"], {"state": "surfaced"})
+        self.assertEqual((status, ack["state"]), (200, "surfaced"))
+
+    @unittest.skipUnless(shutil.which("opencode") and shutil.which("node"),
+                         "OpenCode v2 and Node required for the adapter integration")
+    def test_real_adapter_opencode_queue_and_lost_ack_replay(self):
+        version = subprocess.run(["opencode", "--version"], capture_output=True, text=True, check=True).stdout
+        if "v2." not in version:
+            self.skipTest("OpenCode v2 required")
+        self.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
+                                  ("register", "discover", "message")),)))
+        self.app.cfg = self.cfg
+        ready = []
+        thread = threading.Thread(target=server.serve, args=(self.app, "127.0.0.1", 0),
+                                  kwargs={"on_ready": ready.append}, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: ready[0].server_close())
+        self.addCleanup(lambda: ready[0].shutdown())
+        for _ in range(1000):
+            if ready:
+                break
+            threading.Event().wait(.001)
+        self.assertTrue(ready)
+        base = f"http://127.0.0.1:{ready[0].server_port}"
+        env = {**os.environ, **{
+            f"XDG_{kind}_HOME": str(Path(self.tmp.name) / kind.lower())
+            for kind in ("DATA", "CONFIG", "STATE", "CACHE")}}
+        created = subprocess.run(["opencode", "api", "--standalone", "session.create", "--data",
+                                  '{"title":"Vapula adapter integration"}'],
+                                 cwd=Path(__file__).resolve().parents[2], env=env,
+                                 capture_output=True, text=True, check=True, timeout=30)
+        open_code_id = json.loads(created.stdout)["data"]["id"]
+        _, sender = self.register("integration-sender")
+        _, target = self.register("integration-target")
+        payload = json.dumps({"to": {"sessionId": target["sessionId"]},
+                              "body": "Inspect parser through the real adapter",
+                              "clientRef": "adapter-integration"}).encode()
+        req = urllib.request.Request(base + "/api/v1/coordination/messages", data=payload,
+                                     headers={"Authorization": f'Bearer {sender["sessionToken"]}',
+                                              "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as response:
+            self.assertEqual(response.status, 201)
+            sent = json.load(response)
+        driver = Path(__file__).resolve().parents[2] / "adapters/opencode-vapula/mailbox.integration.mjs"
+        subprocess.run(["node", str(driver), base, target["sessionToken"], open_code_id,
+                        sent["messageId"]], cwd=driver.parent, env=env,
+                       capture_output=True, text=True, check=True, timeout=30)
+
+
+class SharedBeadsApiTests(unittest.TestCase):
+    call = PresenceTests.call
+    register = PresenceTests.register
+
+    def setUp(self):
+        PresenceTests.setUp(self)
+        self.app.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
+                                  ("register", "beads:claim"), beads_actor="alice"),
+            CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",), ("register",)),
+        )))
+        self.app.engine.git.settings.return_value = {"beads": {"database": "watchtower"}}
+
+    def test_claim_requires_scope_matching_session_repository_and_enrollment(self):
+        _, owner = self.register("owner")
+        _, peer = self.register("peer", token=PEER_TOKEN)
+        claim = {"repository": "yalt/watchtower", "clientRef": "first-claim"}
+        path = "/api/v1/coordination/beads/claim"
+        self.assertEqual(self.call("POST", path, peer["sessionToken"], claim)[1]["code"],
+                         "BEADS_NOT_ALLOWED")
+        _, elsewhere = self.register("elsewhere", repo="yalt/other")
+        self.assertEqual(self.call("POST", path, elsewhere["sessionToken"], claim)[1]["code"],
+                         "REPOSITORY_UNAVAILABLE")
+        self.assertEqual(self.call("POST", path, owner["sessionToken"],
+                                   {"repository": "other/project", "clientRef": "first-claim"})[0], 403)
+        self.app.engine.git.settings.return_value = {}
+        self.assertEqual(self.call("POST", path, owner["sessionToken"], claim)[1]["code"],
+                         "BEADS_NOT_ENROLLED")
+        self.assertEqual(self.call("GET", "/api/v1/coordination/beads/ready?repository=yalt/watchtower",
+                                   owner["sessionToken"])[1]["code"], "BEADS_NOT_ENROLLED")
+        self.app.engine.git.settings.return_value = {"beads": {"database": "missing"}}
+        with patch("vapula.server.server_beads.existing_stub", side_effect=server.server_beads.NotEnrolled):
+            self.assertEqual(self.call("POST", path, owner["sessionToken"], claim)[1]["code"],
+                             "BEADS_NOT_ENROLLED")
+        self.assertIsNone(self.store.coordination_claim("workstation", "first-claim"))
+
+    def test_uncertain_external_claim_is_not_retried(self):
+        _, owner = self.register("owner")
+        claim = {"repository": "yalt/watchtower", "clientRef": "lost-reply"}
+        with patch("vapula.server.server_beads.existing_stub"), patch(
+                "vapula.server.server_beads.run_existing", side_effect=TimeoutError):
+            self.assertEqual(self.call("POST", "/api/v1/coordination/beads/claim",
+                                       owner["sessionToken"], claim)[1]["code"], "CLAIM_UNCERTAIN")
+        self.assertEqual(self.store.coordination_claim("workstation", "lost-reply")["state"], "pending")
+        for failure in (server.server_beads.NotEnrolled, server.server_beads.Unreachable):
+            with (patch("vapula.server.server_beads.existing_stub", side_effect=failure) as probe,
+                  patch("vapula.server.server_beads.run_existing") as claim_command):
+                for ref in ("lost-reply", "new-request"):
+                    status, body = self.call("POST", "/api/v1/coordination/beads/claim",
+                                             owner["sessionToken"], {**claim, "clientRef": ref})
+                    self.assertEqual((status, body["code"]), (409, "CLAIM_UNCERTAIN"))
+                probe.assert_not_called()
+                claim_command.assert_not_called()
+
+    def test_blank_claim_reply_is_uncertain_but_explicit_empty_list_is_final(self):
+        _, owner = self.register("owner")
+        path = "/api/v1/coordination/beads/claim"
+        with patch("vapula.server.server_beads.existing_stub"), patch(
+                "vapula.server.server_beads.run_existing", return_value="") as claim_command:
+            first = {"repository": "yalt/watchtower", "clientRef": "blank-reply"}
+            self.assertEqual(self.call("POST", path, owner["sessionToken"], first)[1]["code"],
+                             "CLAIM_UNCERTAIN")
+            self.assertEqual(self.call("POST", path, owner["sessionToken"], first)[1]["code"],
+                             "CLAIM_UNCERTAIN")
+            self.assertEqual(self.call("POST", path, owner["sessionToken"],
+                                       {**first, "clientRef": "another"})[1]["code"], "CLAIM_UNCERTAIN")
+            self.assertEqual(claim_command.call_count, 1)
+        self.assertEqual(self.store.coordination_claim("workstation", "blank-reply")["state"], "pending")
+
+        # A different principal can still get an explicitly empty ready queue.
+        self.app.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            *self.app.cfg.coordination.principals,
+            CoordinationPrincipal("second", digest(OTHER_TOKEN), ("yalt/*",),
+                                  ("register", "beads:claim"), beads_actor="bob"),
+        )))
+        _, second = self.register("second", token=OTHER_TOKEN)
+        with patch("vapula.server.server_beads.existing_stub"), patch(
+                "vapula.server.server_beads.run_existing", return_value="[]"):
+            response = self.call("POST", path, second["sessionToken"],
+                                 {"repository": "yalt/watchtower", "clientRef": "nothing-ready"})
+        self.assertEqual(response, (200, {"bead": None, "created": True}))
+        self.assertEqual(self.store.coordination_claim("second", "nothing-ready")["state"], "empty")
+
+    def test_nonempty_malformed_claim_reply_stays_uncertain(self):
+        _, owner = self.register("owner")
+        path = "/api/v1/coordination/beads/claim"
+        body = {"repository": "yalt/watchtower", "clientRef": "null-row"}
+        with patch("vapula.server.server_beads.existing_stub"), patch(
+                "vapula.server.server_beads.run_existing", return_value="[null]") as claim_command:
+            self.assertEqual(self.call("POST", path, owner["sessionToken"], body)[1]["code"],
+                             "CLAIM_UNCERTAIN")
+            self.assertEqual(self.call("POST", path, owner["sessionToken"], body)[1]["code"],
+                             "CLAIM_UNCERTAIN")
+            self.assertEqual(self.call("POST", path, owner["sessionToken"],
+                                       {**body, "clientRef": "later"})[1]["code"], "CLAIM_UNCERTAIN")
+            self.assertEqual(claim_command.call_count, 1)
+        self.assertEqual(self.store.coordination_claim("workstation", "null-row")["state"], "pending")
+
+
+class DelegationOfferTests(unittest.TestCase):
+    call = PresenceTests.call
+    register = PresenceTests.register
+    def setUp(self):
+        PresenceTests.setUp(self)
+        self.app.cfg = Config((), (), "x:y", 2, coordination=CoordinationConfig(True, 10, 30, (
+            CoordinationPrincipal("workstation", digest(PRINCIPAL_TOKEN), ("yalt/*",),
+                                  ("register", "delegate:offer"), beads_actor="alice"),
+            CoordinationPrincipal("peer", digest(PEER_TOKEN), ("yalt/*",),
+                                  ("register", "delegate:accept"), beads_actor="bob"),
+            CoordinationPrincipal("other", digest(OTHER_TOKEN), ("other/*",),
+                                  ("register", "delegate:accept"), beads_actor="charlie"),
+        )))
+        self.app.engine.git.settings.return_value = {"beads": {"database": "watchtower"}}
+        self.bead = {"id": "watchtower-1", "status": "in_progress", "assignee": "alice"}
+        self.read = patch("vapula.server.server_beads.run_existing_json", side_effect=lambda *_: [self.bead])
+        self.read.start()
+        self.addCleanup(self.read.stop)
+
+    def offer(self, sender, receiver, ref="handoff-1", repo="yalt/watchtower"):
+        return self.call("POST", "/api/v1/coordination/delegations", sender["sessionToken"], {
+            "repository": repo, "beadId": "watchtower-1", "toSessionId": receiver["sessionId"],
+            "reason": "Implement the parser", "clientRef": ref})
+
+    def test_offer_is_fenced_idempotent_and_acceptance_fails_closed(self):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        status, offered = self.offer(sender, receiver)
+        self.assertEqual((status, offered["state"], offered["created"]), (201, "proposed", True))
+        self.assertEqual(self.offer(sender, receiver)[0], 200)
+        self.assertEqual(self.offer(sender, receiver, ref="another")[1]["code"], "BEAD_DELEGATION_BUSY")
+        path = f'/api/v1/coordination/delegations/{offered["delegationId"]}'
+        self.assertEqual(self.call("POST", path + "/accept", receiver["sessionToken"])[1]["code"],
+                         "UNSUPPORTED_RUNTIME")
+        self.assertEqual(self.call("GET", path, sender["sessionToken"])[1]["state"], "proposed")
+        self.assertEqual(self.call("POST", path + "/decline", sender["sessionToken"])[0], 403)
+        self.assertEqual(self.call("POST", path + "/decline", receiver["sessionToken"])[1]["state"],
+                         "declined")
+        self.assertEqual(self.offer(sender, receiver, ref="another")[0], 201)
+
+    def test_self_reported_pause_capability_cannot_authorize_handoff(self):
+        _, sender = self.call("POST", "/api/v1/coordination/sessions", PRINCIPAL_TOKEN, {
+            "schemaVersion": 1, "instanceId": "opencode:sender", "runtime": "opencode",
+            "model": {"provider": "openai", "id": "example-model"},
+            "repository": "yalt/watchtower",
+            "capabilities": {"runtimeVersion": "2.0.32", "supportsSafePause": True}})
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        _, offered = self.offer(sender, receiver)
+        path = f'/api/v1/coordination/delegations/{offered["delegationId"]}'
+        status, response = self.call("POST", path + "/accept", receiver["sessionToken"])
+        self.assertEqual((status, response["code"]), (409, "UNSUPPORTED_RUNTIME"))
+        self.assertEqual(self.store.coordination_delegation(offered["delegationId"])["state"], "proposed")
+        self.assertEqual(self.bead["assignee"], "alice")
+
+    def test_recipient_disconnect_during_worker_start_never_opens_held_gate(self):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        _, offered = self.offer(sender, receiver)
+        delegation_id = offered["delegationId"]
+        self.store.coordination_delegation_transition(
+            delegation_id, receiver["sessionId"], "accepted", clock=lambda: self.now[0])
+        self.store.coordination_delegation_stage(
+            delegation_id, "accepted", "preparing", workspace=self.tmp.name,
+            clock=lambda: self.now[0])
+        self.store.coordination_delegation_stage(
+            delegation_id, "preparing", "committed", clock=lambda: self.now[0])
+        self.store.coordination_handoff_receiver_reserve(
+            delegation_id, gate_id="recipient-" + delegation_id,
+            container_name="fleet-opencode-race", password="x" * 32,
+            clock=lambda: self.now[0])
+        row = self.store.coordination_delegation(delegation_id)
+        runner = MagicMock()
+        service = handoff_service.LocalHandoff(
+            self.store, runner, Path(self.tmp.name) / "state", image="unused",
+            writer_image="unused", plugin_dir=Path(__file__).resolve().parents[2] /
+            "adapters/opencode-vapula", model_config={}, clock=lambda: self.now[0])
+        service.app = self.app
+        bead = {"id": row["bead_id"], "status": "in_progress", "assignee": "bob",
+                "dependencies": []}
+
+        def disconnect_during_start(*_):
+            self.store.coordination_disconnect(receiver["sessionId"], digest(receiver["sessionToken"]),
+                                               clock=lambda: self.now[0])
+
+        with (patch.object(service, "_source", return_value=("watchtower", bead, {})),
+              patch.object(service, "_launch_recipient", side_effect=disconnect_during_start)):
+            with self.assertRaisesRegex(handoff_service.HandoffFailure, "changed during worker startup"):
+                service._advance(row)
+        runner.checkpoint.assert_called_once_with("recipient-" + delegation_id)
+        runner.activate.assert_not_called()
+        self.assertEqual(self.store.coordination_delegation(delegation_id)["state"], "committed")
+
+    def test_interrupted_recipient_prompt_is_visible_and_never_resubmitted(self):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        _, offered = self.offer(sender, receiver)
+        delegation_id = offered["delegationId"]
+        self.store.coordination_delegation_transition(
+            delegation_id, receiver["sessionId"], "accepted", clock=lambda: self.now[0])
+        for before, after in (("accepted", "preparing"), ("preparing", "committed"),
+                              ("committed", "released")):
+            self.store.coordination_delegation_stage(
+                delegation_id, before, after, clock=lambda: self.now[0])
+        self.store.coordination_handoff_receiver_reserve(
+            delegation_id, gate_id="recipient-" + delegation_id,
+            container_name="fleet-opencode-prompt", password="x" * 32,
+            clock=lambda: self.now[0])
+        self.assertTrue(self.store.coordination_handoff_prompt_transition(
+            delegation_id, "pending", "submitting"))
+        service = handoff_service.LocalHandoff(
+            self.store, MagicMock(), Path(self.tmp.name) / "state", image="unused",
+            writer_image="unused", plugin_dir=Path(__file__).resolve().parents[2] /
+            "adapters/opencode-vapula", model_config={}, clock=lambda: self.now[0])
+        row = self.store.coordination_delegation(delegation_id)
+        with sqlite3.connect(self.store.path) as db:
+            db.execute("CREATE TRIGGER fail_prompt_error BEFORE UPDATE OF error_code "
+                       "ON coordination_delegations BEGIN SELECT RAISE(ABORT, 'simulated crash'); END")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "simulated crash"):
+            service._prompt_uncertain(row)
+        self.assertEqual(self.store.coordination_handoff_receiver(delegation_id)["prompt_state"],
+                         "submitting")
+        self.assertEqual(self.store.coordination_delegation(delegation_id)["error_code"], "")
+        with sqlite3.connect(self.store.path) as db:
+            db.execute("DROP TRIGGER fail_prompt_error")
+        with patch("vapula.handoff_service.httpx.Client") as client:
+            # No endpoint/worker exists: recovery still publishes the uncertainty.
+            service._recover_released_broker(row)
+            service._deliver_prompt(row, self.store.coordination_handoff_receiver(delegation_id))
+            service._deliver_prompt(row, self.store.coordination_handoff_receiver(delegation_id))
+        client.assert_not_called()
+        self.assertEqual(self.store.coordination_handoff_receiver(delegation_id)["prompt_state"],
+                         "uncertain")
+        self.assertEqual(self.store.coordination_delegation(delegation_id)["error_code"],
+                         "RECIPIENT_PROMPT_UNCERTAIN")
+
+    def test_existing_origin_checkout_syncs_renamed_directory_entry(self):
+        source = Path(self.tmp.name) / "source"
+        (source / ".git").mkdir(parents=True)
+        state = Path(self.tmp.name) / "state"
+        target = state / "cd-restart" / "origin"
+        (target / ".git").mkdir(parents=True)
+        service = handoff_service.LocalHandoff(
+            self.store, MagicMock(), state, image="unused", writer_image="unused",
+            plugin_dir=Path(__file__).resolve().parents[2] / "adapters/opencode-vapula",
+            model_config={})
+        with patch.object(service, "_sync_dir", wraps=service._sync_dir) as sync:
+            self.assertEqual(service._workspace({"id": "cd-restart"},
+                                                {"workspace": str(source)}), target)
+        sync.assert_called_once_with(target.parent)
+
+    def test_existing_broker_token_is_synced_before_recipient_reuse(self):
+        state = Path(self.tmp.name) / "state"
+        workspace = Path(self.tmp.name) / "recipient-workspace"
+        workspace.mkdir()
+        broker_dir = state / "cd-restart" / "broker"
+        broker_dir.mkdir(parents=True)
+        (broker_dir / "token").write_text("t" * 48)
+        store, runner = MagicMock(), MagicMock()
+        store.coordination_handoff_receiver_reserve.return_value = {
+            "container_name": "fleet-existing", "password": "p" * 32}
+        runner.gate.return_value = {"database_name": "itest", "bead_id": "itest-1",
+                                    "sender": "receiver", "receiver": "sender",
+                                    "workspace": str(workspace), "state": "held"}
+        service = handoff_service.LocalHandoff(
+            store, runner, state, image="unused", writer_image="unused",
+            plugin_dir=Path(__file__).resolve().parents[2] / "adapters/opencode-vapula",
+            model_config={})
+        worker = MagicMock(endpoint="http://127.0.0.1:4096")
+        with (patch.object(service, "_sync_dir", wraps=service._sync_dir) as sync,
+              patch.object(service, "_ensure_broker"),
+              patch.object(service, "_existing_worker", return_value=worker),
+              patch("vapula.handoff_service.handoff_opencode.bind_worker",
+                    new_callable=AsyncMock, return_value="ses_existing")):
+            service._launch_recipient({"id": "cd-restart", "workspace": str(workspace),
+                                       "bead_id": "itest-1", "receiver_actor": "receiver",
+                                       "sender_actor": "sender"}, "itest")
+        self.assertIn(broker_dir, [call.args[0] for call in sync.call_args_list])
+        store.coordination_handoff_receiver_started.assert_called_once()
+
+    def test_offer_rejects_untrusted_owner_and_cross_repo_recipient(self):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        self.bead["assignee"] = "fleet"
+        self.assertEqual(self.offer(sender, receiver)[1]["code"], "NOT_BEAD_OWNER")
+        self.bead["assignee"] = "alice"
+        _, outsider = self.register("outsider", token=OTHER_TOKEN, repo="other/project")
+        self.assertEqual(self.offer(sender, outsider)[1]["code"], "RECIPIENT_UNAVAILABLE")
+
+    def test_concurrent_offers_reserve_one_bead_and_survive_store_reopen(self):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        results = []
+        workers = [threading.Thread(target=lambda ref=ref: results.append(self.offer(sender, receiver, ref)))
+                   for ref in ("race-1", "race-2")]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(3)
+            self.assertFalse(worker.is_alive())
+        self.assertEqual(sorted(status for status, _ in results), [201, 409])
+        created = next(body for status, body in results if status == 201)
+        reopened = Store(self.store.path)
+        try:
+            self.assertEqual(reopened.coordination_delegation(created["delegationId"])["state"], "proposed")
+        finally:
+            reopened.close()
+
+    def test_disconnected_recipient_and_expired_offer_never_transfer_owner(self):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        _, offered = self.offer(sender, receiver)
+        path = f'/api/v1/coordination/delegations/{offered["delegationId"]}'
+        self.assertEqual(self.call("DELETE", f'/api/v1/coordination/sessions/{receiver["sessionId"]}',
+                                   receiver["sessionToken"])[0], 200)
+        self.assertEqual(self.call("POST", path + "/accept", receiver["sessionToken"])[0], 401)
+        self.now[0] += 901
+        _, fresh = self.register("fresh")
+        self.assertEqual(self.call("GET", path, fresh["sessionToken"])[0], 404)
+        self.assertEqual(self.store.coordination_delegation(offered["delegationId"],
+                                                            clock=lambda: self.now[0])["state"], "expired")
+        self.assertEqual(self.bead["assignee"], "alice")
+
+    def test_expired_offer_retry_returns_expired_state(self):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        _, offered = self.offer(sender, receiver)
+        self.now[0] += 901
+        _, reconnected = self.register("sender")
+        status, replay = self.offer(reconnected, receiver)
+        self.assertEqual((status, replay["delegationId"], replay["state"]),
+                         (200, offered["delegationId"], "expired"))
+
+    def test_recipient_retired_between_authentication_and_decline_cannot_change_offer(self):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        _, offered = self.offer(sender, receiver)
+        path = f'/api/v1/coordination/delegations/{offered["delegationId"]}'
+        original = self.store.coordination_delegation
+
+        def retire_after_lookup(delegation_id, **kwargs):
+            row = original(delegation_id, **kwargs)
+            self.store.coordination_disconnect(receiver["sessionId"], digest(receiver["sessionToken"]),
+                                               clock=lambda: self.now[0])
+            return row
+
+        with patch.object(self.store, "coordination_delegation", side_effect=retire_after_lookup):
+            self.assertEqual(self.call("POST", path + "/decline", receiver["sessionToken"])[0], 409)
+        self.assertEqual(original(offered["delegationId"])["state"], "proposed")
+
+
+class CredentialTests(unittest.TestCase):
+    def test_cli_mints_hash_only_and_revokes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({"password_scrypt": "x:y"}))
+            out = StringIO()
+            with patch.object(coordtoken.apitoken, "_agent_ids", return_value=set()), redirect_stdout(out):
+                coordtoken.main(["laptop", "--repo", "yalt/*", "--enable"], path=path)
+            token = out.getvalue().splitlines()[-1]
+            self.assertNotIn(token, path.read_text())
+            self.assertTrue(config.load(path, agent_ids=set()).coordination.bearer(token))
+            with patch.object(coordtoken.apitoken, "_agent_ids", return_value=set()):
+                coordtoken.main(["laptop", "--revoke"], path=path)
+            self.assertIsNone(config.load(path, agent_ids=set()).coordination.bearer(token))
+
+    def test_delegation_principal_needs_a_unique_trusted_beads_actor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({"password_scrypt": "x:y"}))
+            with patch.object(coordtoken.apitoken, "_agent_ids", return_value=set()), redirect_stdout(StringIO()):
+                with self.assertRaisesRegex(SystemExit, "trusted beads_actor"):
+                    coordtoken.main(["sender", "--repo", "owner/*", "--scope", "register",
+                                     "--scope", "delegate:offer"], path=path)
+                coordtoken.main(["sender", "--repo", "owner/*", "--scope", "register",
+                                 "--scope", "delegate:offer", "--beads-actor", "agent-sender"], path=path)
+                with self.assertRaisesRegex(SystemExit, "trusted beads_actor"):
+                    coordtoken.main(["claimer", "--repo", "owner/*", "--scope", "register",
+                                     "--scope", "beads:claim"], path=path)
+                coordtoken.main(["claimer", "--repo", "owner/*", "--scope", "register",
+                                 "--scope", "beads:claim", "--beads-actor", "agent-claimer"], path=path)
+            loaded = config.load(path, agent_ids=set())
+            self.assertEqual({p.beads_actor for p in loaded.coordination.principals},
+                             {"agent-sender", "agent-claimer"})
+            raw = json.loads(path.read_text())
+            raw["coordination"]["principals"].append({**raw["coordination"]["principals"][0],
+                                                           "id": "other", "token_sha256": digest(OTHER_TOKEN)})
+            path.write_text(json.dumps(raw))
+            with self.assertRaisesRegex(config.ConfigError, "duplicate coordination beads_actor"):
+                config.load(path, agent_ids=set())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 import sys
 import threading
 import time
@@ -12,6 +13,8 @@ from fleet import settings as fleet_settings
 from vapula import agents, callbacks, capacity, config, engine, gitea, mcp, models, server, tickets, worker_events
 from vapula.bd_mirror import BeadsMirror
 from vapula.opencode_runtime import OpenCodeRuntime
+from vapula.handoff_runner import HandoffRunner
+from vapula.handoff_service import LocalHandoff
 from vapula.store import Store
 
 
@@ -152,9 +155,21 @@ def run(cfg, token, store, gitea_url, client, wake, opencode_runtime):
     # Job callbacks on their own loop: a slow receiver never delays the engine.
     deliverer = callbacks.Deliverer(store, cfg, gitea_url=gitea_url)
     threading.Thread(target=_loop, args=("callbacks", 5, None, deliverer.run_once, eng._clean), daemon=True).start()
+    handoff = None
+    handoff_file = os.environ.get("VAPULA_HANDOFF_CONFIG")
+    if handoff_file:
+        handoff_settings = json.loads(Path(handoff_file).read_text())
+        handoff = LocalHandoff(
+            store, HandoffRunner(handoff_settings["ledger"]), handoff_settings["stateRoot"],
+            image=handoff_settings["image"], writer_image=handoff_settings["writerImage"],
+            plugin_dir=handoff_settings["pluginDir"], model_config=handoff_settings["modelConfig"],
+            network=handoff_settings.get("network", "bridge"))
     app = server.App(cfg, store, eng, wake=wake, ui_dir=os.environ.get("VAPULA_UI"),
                      can_write=can_write_override(client), gitea_url=gitea_url,
-                     model_list=models.ModelList())
+                     model_list=models.ModelList(), resolve_coord_repo=client.canonical_repo,
+                     handoff=handoff)
+    if handoff is not None:
+        threading.Thread(target=_loop, args=("handoff", 2, wake, handoff.tick), daemon=True).start()
     server.serve(app, os.environ.get("VAPULA_HOST", "0.0.0.0"),
                  int(os.environ.get("VAPULA_PORT", "8800")))
 

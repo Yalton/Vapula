@@ -47,6 +47,7 @@ TEAM_LIMITS = {"pieces": 12, "lead_runs": 25, "invalid_batches": 2, "review_roun
 MAX_MESSAGE_CHARS = 16000
 TEAM_ALIASES = {"budget": "worker_budget"}  # the old name of a key, still accepted
 MAX_OPEN_JOBS = 10  # a client's default cap on jobs that are not done
+COORD_SCOPES = {"register", "discover", "message", "beads:claim", "delegate:offer", "delegate:accept", "spawn:request"}
 
 
 class ConfigError(ValueError):
@@ -110,6 +111,43 @@ class ApiClient:
 
 
 @dataclass(frozen=True)
+class CoordinationPrincipal:
+    id: str
+    token_sha256: str
+    repos: tuple[str, ...]
+    scopes: tuple[str, ...]
+    contacts: tuple[str, ...] = ()
+    beads_actor: str = ""
+
+    def may_use_repo(self, repo):
+        return any(fnmatchcase(repo, pattern) for pattern in self.repos)
+
+    def allows(self, scope):
+        return scope in self.scopes
+
+
+@dataclass(frozen=True)
+class CoordinationConfig:
+    enabled: bool = False
+    heartbeat_seconds: int = 10
+    lease_seconds: int = 30
+    principals: tuple[CoordinationPrincipal, ...] = ()
+
+    def principal(self, principal_id):
+        return next((p for p in self.principals if p.id == principal_id), None)
+
+    def bearer(self, token):
+        if not self.enabled or not isinstance(token, str) or not token:
+            return None
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        found = None
+        for principal in self.principals:
+            if hmac.compare_digest(digest, principal.token_sha256):
+                found = principal
+        return found
+
+
+@dataclass(frozen=True)
 class Config:
     contacts: tuple[Contact, ...]
     repos: tuple[str, ...]
@@ -121,6 +159,7 @@ class Config:
     team_limits: tuple = ()
     # Browser origins besides public_url's that /mcp accepts (vapula.mcp); requests without one always pass.
     mcp_origins: tuple[str, ...] = ()
+    coordination: CoordinationConfig = field(default_factory=CoordinationConfig)
 
     def limit(self, name):
         return dict(self.team_limits).get(name, TEAM_LIMITS[name])
@@ -212,6 +251,58 @@ def _api_client(raw, contact_ids) -> ApiClient:
     return ApiClient(name, digest, tuple(contacts), tuple(repos), may_create, tuple(hosts), secret, cap, may_merge)
 
 
+def _coordination(raw) -> CoordinationConfig:
+    if not isinstance(raw, dict) or set(raw) - {"enabled", "heartbeat_seconds", "lease_seconds", "principals"}:
+        raise ConfigError("coordination must contain only enabled, heartbeat_seconds, lease_seconds and principals")
+    enabled = raw.get("enabled", False)
+    heartbeat = raw.get("heartbeat_seconds", 10)
+    lease = raw.get("lease_seconds", 30)
+    if not isinstance(enabled, bool):
+        raise ConfigError("coordination.enabled must be true or false")
+    if any(not isinstance(v, int) or isinstance(v, bool) or v < 1 or v > 3600 for v in (heartbeat, lease)) or lease <= heartbeat:
+        raise ConfigError("coordination heartbeat and lease must be positive seconds, with lease longer than heartbeat")
+    raw_principals = raw.get("principals", [])
+    if not isinstance(raw_principals, list):
+        raise ConfigError("coordination.principals must be a list")
+    principals = []
+    for entry in raw_principals:
+        if not isinstance(entry, dict) or set(entry) - {"id", "token_sha256", "repos", "scopes", "contacts",
+                                                      "beads_actor"}:
+            raise ConfigError("coordination principal must have id, token_sha256, repos and scopes")
+        pid, digest = entry.get("id"), entry.get("token_sha256")
+        repos, scopes = entry.get("repos"), entry.get("scopes")
+        if not isinstance(pid, str) or not CLIENT_NAME.fullmatch(pid):
+            raise ConfigError("coordination principal id must be 1-40 lowercase letters, numbers or hyphens")
+        if not isinstance(digest, str) or not SHA256_HEX.fullmatch(digest):
+            raise ConfigError(f"coordination principal {pid}: token_sha256 required")
+        if not isinstance(repos, list) or not repos or any(
+                not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_*?.-]+", repo)
+                for repo in repos):
+            raise ConfigError(f"coordination principal {pid}: repos must be owner/name globs")
+        if not isinstance(scopes, list) or not scopes or any(not isinstance(s, str) or s not in COORD_SCOPES for s in scopes):
+            raise ConfigError(f"coordination principal {pid}: invalid scopes")
+        if len(set(scopes)) != len(scopes):
+            raise ConfigError(f"coordination principal {pid}: duplicate scope")
+        contacts = entry.get("contacts", [])
+        if (not isinstance(contacts, list) or any(not isinstance(c, str) or not CLIENT_NAME.fullmatch(c)
+                                                  for c in contacts) or len(set(contacts)) != len(contacts)
+                or ("spawn:request" in scopes and not contacts)):
+            raise ConfigError(f"coordination principal {pid}: spawn:request needs explicit contacts")
+        beads_actor = entry.get("beads_actor", "")
+        if (not isinstance(beads_actor, str) or beads_actor in {"fleet", "vapula"}
+                or (beads_actor and not CLIENT_NAME.fullmatch(beads_actor))
+                or (("delegate:offer" in scopes or "beads:claim" in scopes) and not beads_actor)):
+            raise ConfigError(f"coordination principal {pid}: Beads work needs a trusted beads_actor")
+        principals.append(CoordinationPrincipal(pid, digest, tuple(repos), tuple(scopes), tuple(contacts),
+                                                beads_actor))
+    if len({p.id for p in principals}) != len(principals) or len({p.token_sha256 for p in principals}) != len(principals):
+        raise ConfigError("duplicate coordination principal or token")
+    actors = [p.beads_actor for p in principals if p.beads_actor]
+    if len(actors) != len(set(actors)):
+        raise ConfigError("duplicate coordination beads_actor")
+    return CoordinationConfig(enabled, heartbeat, lease, tuple(principals))
+
+
 def load(path: Path | None = None, *, agent_ids=None) -> Config:
     """config.json. With *agent_ids* (the fleet settings' agents) its contacts and
     max_direct_workers are superseded and skipped; API client contacts must be agents."""
@@ -268,8 +359,11 @@ def load(path: Path | None = None, *, agent_ids=None) -> Config:
     if not isinstance(origins, list) or any(not isinstance(o, str) or origin(o) != o.lower().rstrip("/")
                                             for o in origins):
         raise ConfigError("mcp_origins must be a list of http(s) origins, e.g. http://localhost:6274")
+    coordination = _coordination(raw.get("coordination", {}))
+    if {p.token_sha256 for p in coordination.principals} & {c.token_sha256 for c in clients}:
+        raise ConfigError("a coordination principal and API client share a token")
     return Config(contacts, tuple(repos), stored, workers, org, clients, public_url.rstrip("/"),
-                  tuple(team.items()), tuple(origin(o) for o in origins))
+                  tuple(team.items()), tuple(origin(o) for o in origins), coordination)
 
 
 def origin(url):
