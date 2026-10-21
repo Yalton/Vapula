@@ -19,9 +19,9 @@ from contextlib import redirect_stdout
 from io import StringIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from vapula import config, coordmetrics, coordtoken, gitea, server
+from vapula import config, coordmetrics, coordtoken, gitea, handoff_service, server
 from vapula.config import Config, CoordinationConfig, CoordinationPrincipal
 from vapula.store import Store
 
@@ -687,6 +687,131 @@ class DelegationOfferTests(unittest.TestCase):
         self.assertEqual((status, response["code"]), (409, "UNSUPPORTED_RUNTIME"))
         self.assertEqual(self.store.coordination_delegation(offered["delegationId"])["state"], "proposed")
         self.assertEqual(self.bead["assignee"], "alice")
+
+    def test_recipient_disconnect_during_worker_start_never_opens_held_gate(self):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        _, offered = self.offer(sender, receiver)
+        delegation_id = offered["delegationId"]
+        self.store.coordination_delegation_transition(
+            delegation_id, receiver["sessionId"], "accepted", clock=lambda: self.now[0])
+        self.store.coordination_delegation_stage(
+            delegation_id, "accepted", "preparing", workspace=self.tmp.name,
+            clock=lambda: self.now[0])
+        self.store.coordination_delegation_stage(
+            delegation_id, "preparing", "committed", clock=lambda: self.now[0])
+        self.store.coordination_handoff_receiver_reserve(
+            delegation_id, gate_id="recipient-" + delegation_id,
+            container_name="fleet-opencode-race", password="x" * 32,
+            clock=lambda: self.now[0])
+        row = self.store.coordination_delegation(delegation_id)
+        runner = MagicMock()
+        service = handoff_service.LocalHandoff(
+            self.store, runner, Path(self.tmp.name) / "state", image="unused",
+            writer_image="unused", plugin_dir=Path(__file__).resolve().parents[2] /
+            "adapters/opencode-vapula", model_config={}, clock=lambda: self.now[0])
+        service.app = self.app
+        bead = {"id": row["bead_id"], "status": "in_progress", "assignee": "bob",
+                "dependencies": []}
+
+        def disconnect_during_start(*_):
+            self.store.coordination_disconnect(receiver["sessionId"], digest(receiver["sessionToken"]),
+                                               clock=lambda: self.now[0])
+
+        with (patch.object(service, "_source", return_value=("watchtower", bead, {})),
+              patch.object(service, "_launch_recipient", side_effect=disconnect_during_start)):
+            with self.assertRaisesRegex(handoff_service.HandoffFailure, "changed during worker startup"):
+                service._advance(row)
+        runner.checkpoint.assert_called_once_with("recipient-" + delegation_id)
+        runner.activate.assert_not_called()
+        self.assertEqual(self.store.coordination_delegation(delegation_id)["state"], "committed")
+
+    def test_interrupted_recipient_prompt_is_visible_and_never_resubmitted(self):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        _, offered = self.offer(sender, receiver)
+        delegation_id = offered["delegationId"]
+        self.store.coordination_delegation_transition(
+            delegation_id, receiver["sessionId"], "accepted", clock=lambda: self.now[0])
+        for before, after in (("accepted", "preparing"), ("preparing", "committed"),
+                              ("committed", "released")):
+            self.store.coordination_delegation_stage(
+                delegation_id, before, after, clock=lambda: self.now[0])
+        self.store.coordination_handoff_receiver_reserve(
+            delegation_id, gate_id="recipient-" + delegation_id,
+            container_name="fleet-opencode-prompt", password="x" * 32,
+            clock=lambda: self.now[0])
+        self.assertTrue(self.store.coordination_handoff_prompt_transition(
+            delegation_id, "pending", "submitting"))
+        service = handoff_service.LocalHandoff(
+            self.store, MagicMock(), Path(self.tmp.name) / "state", image="unused",
+            writer_image="unused", plugin_dir=Path(__file__).resolve().parents[2] /
+            "adapters/opencode-vapula", model_config={}, clock=lambda: self.now[0])
+        row = self.store.coordination_delegation(delegation_id)
+        with sqlite3.connect(self.store.path) as db:
+            db.execute("CREATE TRIGGER fail_prompt_error BEFORE UPDATE OF error_code "
+                       "ON coordination_delegations BEGIN SELECT RAISE(ABORT, 'simulated crash'); END")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "simulated crash"):
+            service._prompt_uncertain(row)
+        self.assertEqual(self.store.coordination_handoff_receiver(delegation_id)["prompt_state"],
+                         "submitting")
+        self.assertEqual(self.store.coordination_delegation(delegation_id)["error_code"], "")
+        with sqlite3.connect(self.store.path) as db:
+            db.execute("DROP TRIGGER fail_prompt_error")
+        with patch("vapula.handoff_service.httpx.Client") as client:
+            # No endpoint/worker exists: recovery still publishes the uncertainty.
+            service._recover_released_broker(row)
+            service._deliver_prompt(row, self.store.coordination_handoff_receiver(delegation_id))
+            service._deliver_prompt(row, self.store.coordination_handoff_receiver(delegation_id))
+        client.assert_not_called()
+        self.assertEqual(self.store.coordination_handoff_receiver(delegation_id)["prompt_state"],
+                         "uncertain")
+        self.assertEqual(self.store.coordination_delegation(delegation_id)["error_code"],
+                         "RECIPIENT_PROMPT_UNCERTAIN")
+
+    def test_existing_origin_checkout_syncs_renamed_directory_entry(self):
+        source = Path(self.tmp.name) / "source"
+        (source / ".git").mkdir(parents=True)
+        state = Path(self.tmp.name) / "state"
+        target = state / "cd-restart" / "origin"
+        (target / ".git").mkdir(parents=True)
+        service = handoff_service.LocalHandoff(
+            self.store, MagicMock(), state, image="unused", writer_image="unused",
+            plugin_dir=Path(__file__).resolve().parents[2] / "adapters/opencode-vapula",
+            model_config={})
+        with patch.object(service, "_sync_dir", wraps=service._sync_dir) as sync:
+            self.assertEqual(service._workspace({"id": "cd-restart"},
+                                                {"workspace": str(source)}), target)
+        sync.assert_called_once_with(target.parent)
+
+    def test_existing_broker_token_is_synced_before_recipient_reuse(self):
+        state = Path(self.tmp.name) / "state"
+        workspace = Path(self.tmp.name) / "recipient-workspace"
+        workspace.mkdir()
+        broker_dir = state / "cd-restart" / "broker"
+        broker_dir.mkdir(parents=True)
+        (broker_dir / "token").write_text("t" * 48)
+        store, runner = MagicMock(), MagicMock()
+        store.coordination_handoff_receiver_reserve.return_value = {
+            "container_name": "fleet-existing", "password": "p" * 32}
+        runner.gate.return_value = {"database_name": "itest", "bead_id": "itest-1",
+                                    "sender": "receiver", "receiver": "sender",
+                                    "workspace": str(workspace), "state": "held"}
+        service = handoff_service.LocalHandoff(
+            store, runner, state, image="unused", writer_image="unused",
+            plugin_dir=Path(__file__).resolve().parents[2] / "adapters/opencode-vapula",
+            model_config={})
+        worker = MagicMock(endpoint="http://127.0.0.1:4096")
+        with (patch.object(service, "_sync_dir", wraps=service._sync_dir) as sync,
+              patch.object(service, "_ensure_broker"),
+              patch.object(service, "_existing_worker", return_value=worker),
+              patch("vapula.handoff_service.handoff_opencode.bind_worker",
+                    new_callable=AsyncMock, return_value="ses_existing")):
+            service._launch_recipient({"id": "cd-restart", "workspace": str(workspace),
+                                       "bead_id": "itest-1", "receiver_actor": "receiver",
+                                       "sender_actor": "sender"}, "itest")
+        self.assertIn(broker_dir, [call.args[0] for call in sync.call_args_list])
+        store.coordination_handoff_receiver_started.assert_called_once()
 
     def test_offer_rejects_untrusted_owner_and_cross_repo_recipient(self):
         _, sender = self.register("sender")

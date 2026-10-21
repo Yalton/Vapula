@@ -163,7 +163,7 @@ def _after(query):
 class App:
     def __init__(self, cfg, store, engine, *, wake, ui_dir, can_write=lambda repo: True, live_usage=None,
                  gitea_url="", settings_path=None, model_list=None, avatars_dir=None,
-                 frontier_models=None, resolve_coord_repo=None, coord_clock=time.time):
+                 frontier_models=None, resolve_coord_repo=None, coord_clock=time.time, handoff=None):
         self.cfg, self.store, self.engine, self.wake = cfg, store, engine, wake
         self.gitea_url = gitea_url
         self.settings_path = settings_path  # None: fleet_settings.default_path()
@@ -178,6 +178,9 @@ class App:
         self.can_write = can_write
         self.resolve_coord_repo = resolve_coord_repo
         self.coord_clock = coord_clock
+        self.handoff = handoff
+        if handoff is not None:
+            handoff.app = self
         self.sessions = set()
         self.verify_commands = {}  # attempt id -> its verify command, for the publishing status line
         self.login_lock = threading.Lock()  # one scrypt check at a time
@@ -575,8 +578,18 @@ class App:
                 return self._json(403, {"error": "recipient only"})
             action = match.group(2)
             if action == "accept":
-                return self._json(409, {"code": "UNSUPPORTED_RUNTIME",
-                                        "error": "trusted sender checkpoint and receiver workspace gate unavailable"})
+                if self.handoff is None or not self.handoff.supports(row):
+                    return self._json(409, {"code": "UNSUPPORTED_RUNTIME",
+                                            "error": "trusted sender checkpoint unavailable"})
+                if row["state"] in ("accepted", "preparing", "committed", "released"):
+                    return self._json(200 if row["state"] == "released" else 202,
+                                      self._coord_delegation_view(row))
+                result, changed = self.store.coordination_delegation_transition(
+                    row["id"], session["id"], "accepted", clock=self.coord_clock)
+                if result in ("missing", "expired", "conflict", "receiver_expired"):
+                    return self._json(409, {"code": "OFFER_UNAVAILABLE", "error": "offer unavailable"})
+                self.wake.set()
+                return self._json(202, self._coord_delegation_view(changed))
             result, changed = self.store.coordination_delegation_transition(
                 row["id"], session["id"], "declined", clock=self.coord_clock)
             if result in ("missing", "expired", "conflict", "receiver_expired"):

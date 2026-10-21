@@ -215,6 +215,7 @@ async def start_opencode_worker(
     image: str | None = None,
     network: str | None = None,
     name: str | None = None,
+    password: str | None = None,
     health_timeout: float = 30,
     handoff_socket_dir: str | Path | None = None,
     handoff_token: str | None = None,
@@ -244,7 +245,9 @@ async def start_opencode_worker(
     name = name or "fleet-opencode-" + secrets.token_hex(8)
     if not re.fullmatch(NAME_PATTERN, name):
         raise ValueError("invalid OpenCode worker name")
-    password = secrets.token_urlsafe(32)
+    password = password or secrets.token_urlsafe(32)
+    if len(password) < 32:
+        raise ValueError("worker password is too short")
     values = {"OPENCODE_SERVER_PASSWORD": password, "OPENCODE_CONFIG_CONTENT": config_content,
               **isolation.catalog_env()}
     if strict:

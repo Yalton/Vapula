@@ -204,6 +204,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS coordination_delegation_active
   WHERE state IN ('proposed', 'accepted', 'preparing', 'committed');
 CREATE INDEX IF NOT EXISTS coordination_delegation_expiry
   ON coordination_delegations (state, expires_at);
+CREATE TABLE IF NOT EXISTS coordination_handoff_senders (
+  session_id TEXT PRIMARY KEY, credential_hash TEXT NOT NULL, principal_id TEXT NOT NULL,
+  repo TEXT NOT NULL, bead_id TEXT NOT NULL, database_name TEXT NOT NULL,
+  gate_id TEXT NOT NULL UNIQUE, opencode_session TEXT NOT NULL,
+  workspace TEXT NOT NULL UNIQUE, created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS coordination_handoff_receivers (
+  delegation_id TEXT PRIMARY KEY, gate_id TEXT NOT NULL UNIQUE,
+  container_name TEXT NOT NULL UNIQUE, password TEXT NOT NULL,
+  opencode_session TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '',
+  prompt_state TEXT NOT NULL DEFAULT 'pending',
+  created_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS coordination_claims (
   principal_id TEXT NOT NULL, client_ref TEXT NOT NULL, repo TEXT NOT NULL,
   session_id TEXT NOT NULL, actor TEXT NOT NULL, state TEXT NOT NULL,
@@ -708,8 +719,7 @@ class Store:
     def coordination_delegation_offer(self, sender, receiver, *, repo, bead_id, sender_actor,
                                       receiver_actor, client_ref, fingerprint, reason, clock):
         """Reserve one live offer per origin Bead; references replay their original result."""
-        with closing(self._connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+        with self._durable_claim_transaction() as db:
             at = clock()
             db.execute("UPDATE coordination_delegations SET state = 'expired', updated_at = ? "
                        "WHERE state = 'proposed' AND expires_at <= ?", (at, at))
@@ -740,8 +750,7 @@ class Store:
     def coordination_delegation_transition(self, delegation_id, receiver_session, action, *, clock):
         """A recipient can decline, or acknowledge an offer without changing Beads."""
         assert action in ("accepted", "declined")
-        with closing(self._connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+        with self._durable_claim_transaction() as db:
             at = clock()
             row = db.execute("SELECT * FROM coordination_delegations WHERE id = ?",
                              (delegation_id,)).fetchone()
@@ -763,6 +772,106 @@ class Store:
                        (action, at, delegation_id))
             return "changed", dict(db.execute("SELECT * FROM coordination_delegations WHERE id = ?",
                                               (delegation_id,)).fetchone())
+
+    def coordination_handoff_bind(self, session, *, bead_id, database, gate_id, opencode_session,
+                                  workspace, clock):
+        """Only the host runtime calls this after inspecting its gate and OpenCode session."""
+        with self._durable_claim_transaction() as db:
+            at = clock()
+            live = db.execute("SELECT 1 FROM coordination_sessions WHERE id = ? AND credential_hash = ? "
+                              "AND principal_id = ? AND repo = ? AND ended_at IS NULL AND expires_at > ?",
+                              (session["id"], session["credential_hash"], session["principal_id"],
+                               session["repo"], at)).fetchone()
+            if not live:
+                raise ValueError("coordination session is not live")
+            old = db.execute("SELECT * FROM coordination_handoff_senders WHERE session_id = ?",
+                             (session["id"],)).fetchone()
+            identity = (session["credential_hash"], session["principal_id"], session["repo"],
+                        bead_id, database, gate_id, opencode_session, workspace)
+            if old:
+                if tuple(old[key] for key in ("credential_hash", "principal_id", "repo", "bead_id",
+                                               "database_name", "gate_id", "opencode_session", "workspace")) != identity:
+                    raise ValueError("coordination session is bound to another sender")
+            else:
+                db.execute("INSERT INTO coordination_handoff_senders VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (session["id"], *identity, at))
+
+    def coordination_handoff_sender(self, session_id):
+        rows = self._rows("SELECT * FROM coordination_handoff_senders WHERE session_id = ?", (session_id,))
+        return rows[0] if rows else None
+
+    def coordination_delegations_pending(self):
+        return self._rows("SELECT * FROM coordination_delegations "
+                          "WHERE state IN ('accepted', 'preparing', 'committed') ORDER BY created_at")
+
+    def coordination_delegations_released(self):
+        return self._rows("SELECT * FROM coordination_delegations WHERE state = 'released'")
+
+    def coordination_delegation_stage(self, delegation_id, expected, state, *, workspace=None,
+                                      error_code="", error_detail="", clock):
+        with self._durable_claim_transaction() as db:
+            at = clock()
+            fields = ["state = ?", "error_code = ?", "error_detail = ?", "updated_at = ?"]
+            values = [state, error_code, error_detail[:400], at]
+            if workspace is not None:
+                fields.append("workspace = ?")
+                values.append(workspace)
+            changed = db.execute("UPDATE coordination_delegations SET " + ", ".join(fields) +
+                                 " WHERE id = ? AND state = ?", (*values, delegation_id, expected))
+            if changed.rowcount != 1:
+                raise ValueError("delegation state changed during handoff")
+
+    def coordination_handoff_receiver_reserve(self, delegation_id, *, gate_id, container_name,
+                                               password, clock):
+        with self._durable_claim_transaction() as db:
+            old = db.execute("SELECT * FROM coordination_handoff_receivers WHERE delegation_id = ?",
+                             (delegation_id,)).fetchone()
+            if old:
+                return dict(old)
+            db.execute("INSERT INTO coordination_handoff_receivers "
+                       "(delegation_id, gate_id, container_name, password, created_at) VALUES (?, ?, ?, ?, ?)",
+                       (delegation_id, gate_id, container_name, password, clock()))
+            return dict(db.execute("SELECT * FROM coordination_handoff_receivers WHERE delegation_id = ?",
+                                   (delegation_id,)).fetchone())
+
+    def coordination_handoff_receiver_started(self, delegation_id, opencode_session, endpoint):
+        with self._durable_claim_transaction() as db:
+            row = db.execute("SELECT * FROM coordination_handoff_receivers WHERE delegation_id = ?",
+                             (delegation_id,)).fetchone()
+            if row is None or row["opencode_session"] not in ("", opencode_session):
+                raise ValueError("recipient worker identity changed")
+            db.execute("UPDATE coordination_handoff_receivers SET opencode_session = ?, endpoint = ? "
+                       "WHERE delegation_id = ?", (opencode_session, endpoint, delegation_id))
+
+    def coordination_handoff_receiver(self, delegation_id):
+        rows = self._rows("SELECT * FROM coordination_handoff_receivers WHERE delegation_id = ?",
+                          (delegation_id,))
+        return rows[0] if rows else None
+
+    def coordination_handoff_prompt_transition(self, delegation_id, expected, state):
+        with self._durable_claim_transaction() as db:
+            changed = db.execute("UPDATE coordination_handoff_receivers SET prompt_state = ? "
+                                 "WHERE delegation_id = ? AND prompt_state = ?",
+                                 (state, delegation_id, expected))
+            return changed.rowcount == 1
+
+    def coordination_handoff_prompt_uncertain(self, delegation_id, *, clock):
+        """Expose an indeterminate POST atomically with its durable prompt marker."""
+        with self._durable_claim_transaction() as db:
+            row = db.execute("SELECT prompt_state FROM coordination_handoff_receivers "
+                             "WHERE delegation_id = ?", (delegation_id,)).fetchone()
+            if row is None or row["prompt_state"] not in ("submitting", "uncertain"):
+                return False
+            changed = db.execute("UPDATE coordination_delegations SET error_code = ?, "
+                                 "error_detail = ?, updated_at = ? WHERE id = ? AND state = 'released'",
+                                 ("RECIPIENT_PROMPT_UNCERTAIN",
+                                  "recipient prompt result could not be confirmed; inspect session before retry",
+                                  clock(), delegation_id))
+            if changed.rowcount != 1:
+                raise ValueError("released delegation unavailable for uncertain prompt")
+            db.execute("UPDATE coordination_handoff_receivers SET prompt_state = 'uncertain' "
+                       "WHERE delegation_id = ? AND prompt_state = 'submitting'", (delegation_id,))
+            return True
 
     def coordination_mail_send(self, sender, recipient_key, body, priority, client_ref, thread_id, *,
                                clock, recipient_session=None):

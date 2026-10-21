@@ -1,9 +1,4 @@
-"""Local, supervised write runner foundation for strict Beads handoff.
-
-This runner is not yet an OpenCode adapter. Only commands launched here are
-covered by its fence; the coordination API must not accept handoffs based on it
-until every writable harness path uses a trusted boundary.
-"""
+"""Local, supervised write runner for strict OpenCode Beads handoff."""
 
 from __future__ import annotations
 
@@ -83,7 +78,7 @@ class HandoffRunner:
             raise RunnerError("durable runner ledger unavailable")
         return db
 
-    def register(self, gate_id, database, bead_id, sender, receiver, workspace, image):
+    def register(self, gate_id, database, bead_id, sender, receiver, workspace, image, *, held=False):
         root = Path(workspace).resolve(strict=True)
         if not root.is_dir() or self.path.is_relative_to(root) or sender == receiver:
             raise RunnerError("invalid isolated runner workspace or actors")
@@ -100,9 +95,31 @@ class HandoffRunner:
                 old = Path(existing)
                 if root == old or root.is_relative_to(old) or old.is_relative_to(root):
                     raise RunnerError("runner workspace overlaps an existing gate")
-            db.execute("INSERT INTO handoff_gates VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)",
-                       (gate_id, database, bead_id, sender, receiver, str(root), image_id, time.time()))
-        return {"gateId": gate_id, "state": "open"}
+            state = "held" if held else "open"
+            db.execute("INSERT INTO handoff_gates VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (gate_id, database, bead_id, sender, receiver, str(root), image_id, state, time.time()))
+        return {"gateId": gate_id, "state": state}
+
+    def activate(self, gate_id):
+        """Release a prepared recipient only after the host verifies current ownership."""
+        with closing(self._db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            gate = self._gate(db, gate_id)
+            if gate["state"] not in ("held", "open"):
+                raise RunnerError("recipient gate cannot be opened")
+            if not db.execute("SELECT 1 FROM handoff_sessions WHERE gate_id = ?", (gate_id,)).fetchone():
+                raise RunnerError("recipient OpenCode session is not bound")
+            db.execute("UPDATE handoff_gates SET state = 'open' WHERE id = ? AND state = 'held'", (gate_id,))
+
+    def hold(self, gate_id):
+        """Temporarily deny new writes while verification is unavailable."""
+        with closing(self._db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            gate = self._gate(db, gate_id)
+            if gate["state"] not in ("open", "held"):
+                raise RunnerError("fenced gate cannot be held")
+            db.execute("UPDATE handoff_gates SET state = 'held' WHERE id = ? AND state = 'open'",
+                       (gate_id,))
 
     def _gate(self, db, gate_id):
         row = db.execute("SELECT * FROM handoff_gates WHERE id = ?", (gate_id,)).fetchone()
@@ -110,13 +127,23 @@ class HandoffRunner:
             raise RunnerError("runner gate not found")
         return dict(row)
 
+    def gate(self, gate_id):
+        """Read the host-owned gate identity without accepting client metadata."""
+        with closing(self._db()) as db:
+            return self._gate(db, gate_id)
+
+    def session(self, gate_id):
+        with closing(self._db()) as db:
+            row = db.execute("SELECT session_id FROM handoff_sessions WHERE gate_id = ?", (gate_id,)).fetchone()
+        return row[0] if row else None
+
     def bind_session(self, gate_id, session_id):
         """Bind a host-verified OpenCode session to this durable gate once."""
         if not isinstance(session_id, str) or not session_id.startswith("ses_") or len(session_id) > 128:
             raise RunnerError("invalid OpenCode session")
         with closing(self._db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            if self._gate(db, gate_id)["state"] != "open":
+            if self._gate(db, gate_id)["state"] not in ("open", "held"):
                 raise RunnerError("cannot bind OpenCode session after fence")
             old = db.execute("SELECT session_id FROM handoff_sessions WHERE gate_id = ?", (gate_id,)).fetchone()
             if old:
@@ -136,8 +163,8 @@ class HandoffRunner:
         root = Path(workspace).resolve(strict=True)
         with closing(self._db()) as db:
             gate = self._gate(db, gate_id)
-            if gate["state"] != "open" or gate["workspace"] != str(root):
-                raise RunnerError("OpenCode workspace does not match an open runner gate")
+            if gate["state"] not in ("open", "held") or gate["workspace"] != str(root):
+                raise RunnerError("OpenCode workspace does not match an available runner gate")
             if db.execute("SELECT 1 FROM handoff_sessions WHERE gate_id = ?", (gate_id,)).fetchone():
                 raise RunnerError("gate already has an OpenCode session")
 
@@ -158,6 +185,19 @@ class HandoffRunner:
                 return {"clientRef": client_ref, "state": old["state"], "created": False}
             if gate["state"] != "open":
                 raise RunnerError("runner is fenced; new writes refused")
+            try:
+                rows = server_beads.run_existing_json(gate["database_name"], ["show", gate["bead_id"]])
+            except Exception as exc:
+                raise RunnerError("origin Bead cannot be verified for write") from exc
+            bead = rows[0] if isinstance(rows, list) and len(rows) == 1 else None
+            dependencies = bead.get("dependencies", []) if isinstance(bead, dict) else None
+            if (not isinstance(bead, dict) or bead.get("id") != gate["bead_id"] or
+                    bead.get("status") != "in_progress" or bead.get("assignee") != gate["sender"] or
+                    not isinstance(dependencies, list) or any(
+                        not isinstance(dep, dict) or
+                        (dep.get("dependency_type") == "blocks" and dep.get("status") != "closed")
+                        for dep in dependencies)):
+                raise RunnerError("origin Bead is not ready for this writer")
             name = "vapula-handoff-" + secrets.token_hex(16)
             db.execute("INSERT INTO handoff_writes (gate_id, client_ref, container_name, command_json, "
                        "state, created_at) VALUES (?, ?, ?, ?, 'reserved', ?)",
@@ -273,7 +313,7 @@ class HandoffRunner:
         with closing(self._db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             gate = self._gate(db, gate_id)
-            if gate["state"] == "open":
+            if gate["state"] in ("open", "held"):
                 db.execute("UPDATE handoff_gates SET state = 'fencing' WHERE id = ?", (gate_id,))
                 gate["state"] = "fencing"
         if gate["state"] == "drained":

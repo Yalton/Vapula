@@ -29,14 +29,44 @@ The plugin reports OpenCode's version, model and activity status as adapter meta
 ## Strict sender handoff pilot
 
 The ordinary TUI setup above provides presence and messaging. A sender that
-will hand off a claimed Bead must run inside the strict Docker boundary. The
-host creates one `HandoffRunner` ledger outside the project, registers the
-claimed origin Bead and workspace, and starts `vapula.handoff_broker` with a
-private token file and Unix socket directory. `handoff_opencode.start_sender`
-launches OpenCode with `/workspace` mounted read-only, checks the server plugin,
-creates its session, and durably binds that session to the gate. It refuses an
-already-bound or fenced gate. The host retains the returned worker and session
-ID; stopping and restarting OpenCode requires a fresh gate and session.
+will hand off a claimed Bead must run inside the strict Docker boundary. Set
+`VAPULA_HANDOFF_CONFIG` for the service to a local JSON file with absolute
+paths (the ledger and state root must be outside project checkouts):
+
+```json
+{
+  "ledger": "/var/lib/vapula/handoff/runner.sqlite",
+  "stateRoot": "/var/lib/vapula/handoff/recipients",
+  "image": "vapula-opencode-handoff:v2.0.32",
+  "writerImage": "python:3.13-slim",
+  "pluginDir": "/path/to/Vapula/adapters/opencode-vapula",
+  "modelConfig": {"model": "provider/model", "providers": {}}
+}
+```
+
+Supply a working OpenCode v2 provider configuration in `modelConfig`. Restart
+the service, then start a managed sender on the coordinator host:
+
+```sh
+python3 -m vapula.handoff_local \
+  --handoff-config /var/lib/vapula/handoff/config.json \
+  --api-url http://127.0.0.1:8800 \
+  --principal-token-file ~/.config/vapula/coordination-token \
+  --repo owner/project --bead project-123 \
+  --receiver-principal recipient-id --instance sender-1 \
+  --receipt ~/.local/state/vapula/sender-1.json
+```
+
+The host command clones the origin repository, creates the strict runner gate,
+starts the broker and OpenCode, binds the exact coordination and OpenCode
+sessions, then renews the coordination lease while it runs. The receipt is
+mode `0600` and contains the API and OpenCode session credentials. Use those
+credentials to submit an offer and interact with the sender. An accepted offer
+fences the sender, waits for admitted writes, copies its settled checkout,
+transfers the origin Bead, starts a recipient OpenCode session, and submits the
+offer reason as its first instruction once ownership is verified. The origin
+checkout and recipient worker credentials stay on the coordinator host.
+Ordinary TUI sessions still receive `UNSUPPORTED_RUNTIME` on accept.
 
 The plugin replaces OpenCode's native shell and edit tools with `vapula_shell`.
 Every command from that tool goes through the broker and durable runner, whose
@@ -56,6 +86,9 @@ docker build -f adapters/opencode-vapula/strict-image.Dockerfile \
 ```
 
 Use `python:3.13-slim` as the writer image for the local pilot, and keep the
-broker socket directory and ledger outside the writable project. This path is
-not wired to the delegation acceptance endpoint yet. That endpoint stays
-unsupported until the parent checkpoint and transfer milestone is complete.
+broker socket directory and ledger outside the writable project. Origin CI/PR
+publication and automatic recovery from an uncertain first prompt remain in
+the broader delegation epic. If the coordinator cannot confirm the initial
+prompt after a crash or network failure, the delegation reports
+`RECIPIENT_PROMPT_UNCERTAIN`. Inspect the recipient session before submitting
+any manual retry; the coordinator will not send that prompt a second time.
