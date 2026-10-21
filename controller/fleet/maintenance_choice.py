@@ -333,8 +333,11 @@ def verify_choice_change(workspace, starting_sha, component, choice, *, ecosyste
         if not fork:
             return False, "the fork this candidate should use is not recorded"
         allowed = frozenset({fork})
-    refusal = maintenance._growth_refusal(root, adapter, starting_sha, scope_base, paths,
-                                          allowed, choice)
+    try:
+        refusal = maintenance._growth_refusal(root, adapter, starting_sha, scope_base, paths,
+                                              allowed, choice)
+    except (OSError, UnicodeError, ValueError) as exc:
+        return False, f"{choice} candidate has dependency declarations it cannot parse ({exc})"
     if refusal:
         return False, refusal
     declared = getattr(adapter, "direct_requirements", None)
@@ -346,8 +349,11 @@ def verify_choice_change(workspace, starting_sha, component, choice, *, ecosyste
                       f"{len(paths)} file(s)")
     if declared is None:
         return False, f"no {ecosystem} check proves {component} was {choice}d"
-    if adapter_name(component, ecosystem) in {adapter_name(name, ecosystem)
-                                              for name in declared(after)}:
+    try:
+        requirements = {adapter_name(name, ecosystem) for name in declared(after)}
+    except (OSError, UnicodeError, ValueError) as exc:
+        return False, f"{choice} candidate has dependency declarations it cannot parse ({exc})"
+    if adapter_name(component, ecosystem) in requirements:
         return False, f"{choice} candidate still requires {component} directly"
     if choice == SWAP:
         return True, (f"swap candidate replaces {component} with {replacement or 'code that needs no new dependency'} "
