@@ -308,6 +308,50 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertEqual(save.call_args.args, ("b1",))
         self.assertEqual(save.call_args.kwargs["candidate_commit"], head)
 
+    def test_accepted_refresh_updates_new_explanation_in_existing_pr_once(self):
+        old, head = "a" * 40, "b" * 40
+        metadata = {"repo": "mine/watchtower", "issue": 2,
+                    "maintenance_issue": "yes", "phase": scanner.PHASE_AWAITING_CI,
+                    "candidate_commit": old, "maintenance_check": "source verified",
+                    "maintenance_explanation": "New repair explanation"}
+        bead = {"id": "b1", "status": "in_progress", "metadata": metadata}
+        prior = scanner.pull_request_payload(
+            {**metadata, "maintenance_explanation": "Old explanation"},
+            "fix/issue-2", "integration")["body"]
+        pull = {"number": 7, "head": {"sha": head, "ref": "fix/issue-2"},
+                "base": {"ref": "integration"}, "body": prior}
+        patches = []
+
+        def gitea(path, token, method="GET", payload=None):
+            self.assertEqual(path, "/repos/mine/watchtower/pulls/7")
+            if method == "PATCH":
+                patches.append(payload)
+                pull.update(payload)
+            return pull
+
+        def save(bead_id, **fields):
+            self.assertEqual(bead_id, "b1")
+            metadata.update(fields)
+
+        with patch.object(scanner, "verify_deferred", return_value=False), \
+                patch.object(scanner, "project_settings", return_value={
+                    "verify_command": "go test ./...", "integration_branch": "integration"}), \
+                patch.object(scanner, "extend_deadline_for_verify"), \
+                patch.object(scanner.recovery, "is_ancestor", return_value=True), \
+                patch.object(scanner.recovery, "prepare", side_effect=lambda path, *args, **kwargs: (path, head)), \
+                patch.object(scanner.recovery, "verify", return_value=scanner.recovery.Verification(True, "passed")), \
+                patch.object(scanner.tamper, "committed_findings", return_value=[]), \
+                patch.object(scanner, "gitea", side_effect=gitea), \
+                patch.object(scanner.beads, "set_metadata", side_effect=save):
+            self.assertTrue(scanner.reverify_refreshed_maintenance_head(
+                "mine/watchtower", pull, bead, "token"))
+            self.assertTrue(scanner.accept_refreshed_head(
+                "mine/watchtower", 7, bead, head, "", "token"))
+        expected = scanner.pull_request_payload(metadata, "fix/issue-2", "integration")["body"]
+        self.assertEqual(patches, [{"body": expected}])
+        self.assertIn("New repair explanation", pull["body"])
+        self.assertNotIn("Old explanation", pull["body"])
+
     def test_an_unanswered_end_of_support_proof_defers_then_goes_stuck_at_the_cap(self):
         down = scanner.isolation.InfrastructureError("PyPI did not answer for requests")
         for failures, stuck_expected in ((0, False), (1, False), (2, True)):

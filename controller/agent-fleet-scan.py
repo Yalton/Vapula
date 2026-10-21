@@ -1405,6 +1405,12 @@ def accept_refreshed_head(repo, number, bead, head, detail, token, **fields):
             beads.set_metadata(bead["id"], **fields)
         print(f"  {repo}!{number}: head moved during verification")
         return False
+    if metadata.get("maintenance_issue") == "yes" and (metadata.get("maintenance_explanation") or "").strip():
+        updated = {**metadata, "maintenance_check": detail or metadata.get("maintenance_check", "")}
+        body = pull_request_payload(updated, (current.get("head") or {}).get("ref") or "",
+                                    (current.get("base") or {}).get("ref") or "")["body"]
+        if body != (current.get("body") or ""):
+            gitea(f"/repos/{repo}/pulls/{number}", token, "PATCH", {"body": body})
     beads.set_metadata(bead["id"], candidate_commit=head,
                        verification_result="passed", maintenance_check=detail or
                        metadata.get("maintenance_check", ""), **fields)
