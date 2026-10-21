@@ -197,7 +197,7 @@ def env_args(values: dict[str, str]) -> list[str]:
 
 
 def _hardening_args(name: str, workspace: Path, *, network: str, detached: bool,
-                    create: bool = False) -> list[str]:
+                    create: bool = False, workspace_read_only: bool = False) -> list[str]:
     """The complete container boundary. Keep this list intentionally explicit.
 
     *create* yields `docker create` arguments instead of `docker run`: the
@@ -224,7 +224,8 @@ def _hardening_args(name: str, workspace: Path, *, network: str, detached: bool,
         # host path besides /workspace is mounted, and /home is an empty tmpfs
         # rather than controller state.
         "--tmpfs", "/home/openhands:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700",
-        "--mount", f"type=bind,src={workspace},dst=/workspace",
+        "--mount", f"type=bind,src={workspace},dst=/workspace" +
+                   (",readonly,bind-recursive=disabled" if workspace_read_only else ""),
         "--workdir", "/workspace",
     ]
 

@@ -216,6 +216,9 @@ async def start_opencode_worker(
     network: str | None = None,
     name: str | None = None,
     health_timeout: float = 30,
+    handoff_socket_dir: str | Path | None = None,
+    handoff_token: str | None = None,
+    handoff_plugin: str | Path | None = None,
 ) -> OpenCodeDockerWorker:
     """Start a loopback-published, authenticated OpenCode server in one worker."""
     checkout = Path(workspace).resolve()
@@ -225,16 +228,38 @@ async def start_opencode_worker(
         raise ValueError("OpenCode configuration must be an object")
     if health_timeout <= 0:
         raise ValueError("health timeout must be positive")
+    strict = any(value is not None for value in (handoff_socket_dir, handoff_token, handoff_plugin))
+    if strict and not all(value is not None for value in (handoff_socket_dir, handoff_token, handoff_plugin)):
+        raise ValueError("strict handoff requires socket, token, and plugin")
+    if strict:
+        broker_dir = Path(handoff_socket_dir).resolve(strict=True)
+        plugin_dir = Path(handoff_plugin).resolve(strict=True)
+        if not broker_dir.is_dir() or not plugin_dir.is_dir() or not handoff_token:
+            raise ValueError("invalid handoff broker or plugin")
+        parsed = json.loads(config_content)
+        if parsed.get("plugins") or parsed.get("mcp"):
+            raise ValueError("strict handoff does not permit unreviewed plugins or MCP tools")
+        parsed["plugins"] = ["/opt/vapula-handoff"]
+        config_content = json.dumps(parsed)
     name = name or "fleet-opencode-" + secrets.token_hex(8)
     if not re.fullmatch(NAME_PATTERN, name):
         raise ValueError("invalid OpenCode worker name")
     password = secrets.token_urlsafe(32)
     values = {"OPENCODE_SERVER_PASSWORD": password, "OPENCODE_CONFIG_CONTENT": config_content,
               **isolation.catalog_env()}
+    if strict:
+        values.update({"VAPULA_HANDOFF_SOCKET": "/run/vapula/handoff.sock",
+                       "VAPULA_HANDOFF_TOKEN": handoff_token,
+                       "OPENCODE_CONFIG_PROJECT_DISABLE": "1",
+                       "OPENCODE_DISABLE_PROJECT_CONFIG": "1"})
     args = isolation._hardening_args(
-        name, checkout, network=network or isolation.WORKER_NETWORK, detached=True
+        name, checkout, network=network or isolation.WORKER_NETWORK, detached=True,
+        workspace_read_only=strict,
     ) + [
         "--publish", "127.0.0.1::4096",
+        *(["--mount", f"type=bind,src={broker_dir},dst=/run/vapula,readonly,bind-recursive=disabled",
+           "--mount", f"type=bind,src={plugin_dir},dst=/opt/vapula-handoff,readonly,bind-recursive=disabled"]
+          if strict else []),
         *isolation.skills_mount(isolation.OPENCODE_SKILLS_MOUNT),
         *isolation.env_args(values),
         "--entrypoint", "/bin/sh",

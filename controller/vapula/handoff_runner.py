@@ -25,7 +25,7 @@ from fleet import isolation, server_beads
 # shell returning is not completion: wait until every adopted process exits.
 SUPERVISOR = """import os,subprocess,sys
 p=subprocess.Popen(sys.argv[1:])
-ok=p.wait()==0
+code=p.wait()
 while True:
  try:
   _,status=os.waitpid(-1,0)
@@ -33,9 +33,9 @@ while True:
   continue
  except ChildProcessError:
   break
- if not os.WIFEXITED(status) or os.WEXITSTATUS(status)!=0:
-  ok=False
-sys.exit(0 if ok else 1)
+ if (not os.WIFEXITED(status) or os.WEXITSTATUS(status)!=0) and code==0:
+  code=1
+sys.exit(code)
 """
 
 SCHEMA = """
@@ -48,6 +48,9 @@ CREATE TABLE IF NOT EXISTS handoff_writes (
   container_name TEXT NOT NULL UNIQUE, container_id TEXT NOT NULL DEFAULT '',
   command_json TEXT NOT NULL, state TEXT NOT NULL, created_at REAL NOT NULL,
   PRIMARY KEY (gate_id, client_ref));
+CREATE TABLE IF NOT EXISTS handoff_sessions (
+  gate_id TEXT PRIMARY KEY REFERENCES handoff_gates(id),
+  session_id TEXT NOT NULL UNIQUE);
 """
 
 
@@ -107,6 +110,37 @@ class HandoffRunner:
             raise RunnerError("runner gate not found")
         return dict(row)
 
+    def bind_session(self, gate_id, session_id):
+        """Bind a host-verified OpenCode session to this durable gate once."""
+        if not isinstance(session_id, str) or not session_id.startswith("ses_") or len(session_id) > 128:
+            raise RunnerError("invalid OpenCode session")
+        with closing(self._db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._gate(db, gate_id)["state"] != "open":
+                raise RunnerError("cannot bind OpenCode session after fence")
+            old = db.execute("SELECT session_id FROM handoff_sessions WHERE gate_id = ?", (gate_id,)).fetchone()
+            if old:
+                if old[0] != session_id:
+                    raise RunnerError("gate is bound to another OpenCode session")
+            else:
+                db.execute("INSERT INTO handoff_sessions VALUES (?, ?)", (gate_id, session_id))
+        return {"gateId": gate_id, "sessionId": session_id}
+
+    def require_session(self, gate_id, session_id):
+        with closing(self._db()) as db:
+            row = db.execute("SELECT session_id FROM handoff_sessions WHERE gate_id = ?", (gate_id,)).fetchone()
+        if row is None or row[0] != session_id:
+            raise RunnerError("OpenCode session is not bound to this gate")
+
+    def require_open_workspace(self, gate_id, workspace):
+        root = Path(workspace).resolve(strict=True)
+        with closing(self._db()) as db:
+            gate = self._gate(db, gate_id)
+            if gate["state"] != "open" or gate["workspace"] != str(root):
+                raise RunnerError("OpenCode workspace does not match an open runner gate")
+            if db.execute("SELECT 1 FROM handoff_sessions WHERE gate_id = ?", (gate_id,)).fetchone():
+                raise RunnerError("gate already has an OpenCode session")
+
     def admit(self, gate_id, client_ref, command):
         if (not isinstance(command, list) or not command or
                 any(not isinstance(part, str) or not part for part in command)):
@@ -158,6 +192,27 @@ class HandoffRunner:
         _docker("start", created)
         return {"clientRef": client_ref, "state": "start_issued", "created": True}
 
+    def result(self, gate_id, client_ref):
+        """Inspect one command without fencing the gate or mistaking an outage for completion."""
+        with closing(self._db()) as db:
+            self._gate(db, gate_id)
+            row = db.execute("SELECT * FROM handoff_writes WHERE gate_id = ? AND client_ref = ?",
+                             (gate_id, client_ref)).fetchone()
+        if row is None:
+            raise RunnerError("runner command not found")
+        if not row["container_id"] or row["state"] in ("reserved", "created"):
+            return {"clientRef": client_ref, "state": "uncertain"}
+        if row["state"] == "removed":
+            return {"clientRef": client_ref, "state": "removed"}
+        info = self._inspect(row["container_id"])
+        self._verify_identity(info, gate_id, client_ref, row["container_id"])
+        state = info["State"]
+        if state.get("Status") != "exited":
+            return {"clientRef": client_ref, "state": "running"}
+        logs = _docker("logs", "--tail", "200", row["container_id"])
+        return {"clientRef": client_ref, "state": "exited", "exitCode": state["ExitCode"],
+                "output": (logs.stdout + logs.stderr)[-65536:]}
+
     @staticmethod
     def _inspect(container_id):
         result = _docker("inspect", "--type", "container", container_id, check=False)
@@ -172,7 +227,9 @@ class HandoffRunner:
 
     @staticmethod
     def _verify_identity(info, gate_id, client_ref, container_id):
-        if (not isinstance(info, dict) or info.get("Id") != container_id or
+        if not isinstance(info, dict):
+            raise RunnerError("supervised container is missing")
+        if (info.get("Id") != container_id or
                 info.get("Config", {}).get("Labels", {}).get("vapula.gate") != gate_id or
                 info.get("Config", {}).get("Labels", {}).get("vapula.client_ref") != client_ref or
                 info.get("HostConfig", {}).get("RestartPolicy", {}).get("Name") not in ("", "no")):
@@ -188,7 +245,7 @@ class HandoffRunner:
         if state == "start_issued":
             self._verify_identity(info, gate["id"], row["client_ref"], row["container_id"])
             observed = info["State"]
-            if (observed.get("Status") != "exited" or observed.get("ExitCode") != 0 or
+            if (observed.get("Status") != "exited" or
                     observed.get("OOMKilled") or info.get("RestartCount") != 0):
                 return False
             with closing(self._db()) as db, db:
@@ -248,6 +305,12 @@ def main(argv=None):
     admit.add_argument("--id", required=True)
     admit.add_argument("--client-ref", required=True)
     admit.add_argument("--command-json", required=True)
+    bind = commands.add_parser("bind-session")
+    bind.add_argument("--id", required=True)
+    bind.add_argument("--session", required=True)
+    result = commands.add_parser("result")
+    result.add_argument("--id", required=True)
+    result.add_argument("--client-ref", required=True)
     checkpoint = commands.add_parser("checkpoint")
     checkpoint.add_argument("--id", required=True)
     args = parser.parse_args(argv)
@@ -258,6 +321,10 @@ def main(argv=None):
                                      args.workspace, args.image)
         elif args.action == "admit":
             result = runner.admit(args.id, args.client_ref, json.loads(args.command_json))
+        elif args.action == "bind-session":
+            result = runner.bind_session(args.id, args.session)
+        elif args.action == "result":
+            result = runner.result(args.id, args.client_ref)
         else:
             result = runner.checkpoint(args.id)
         print(json.dumps(result, sort_keys=True))

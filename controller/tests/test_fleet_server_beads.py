@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import asyncio
 import hashlib
 import os
 import shutil
@@ -16,12 +17,13 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
 from fleet import beads, server_beads
-from vapula import config as vapula_config, coordclaims, handoff_runner, server as vapula_server
+from vapula import config as vapula_config, coordclaims, handoff_runner, handoff_opencode, server as vapula_server
 from vapula.store import Store
 from real_bd import native_bd
 
@@ -560,6 +562,331 @@ class _RealServerCase(unittest.TestCase):
 @unittest.skipUnless(REAL, "real dolt, bd and git required")
 class RealServerTests(_RealServerCase):
     """Two stubs against one real dolt sql-server: atomic claims, shared memories."""
+
+    def test_supervised_foreground_and_failed_commands_drain(self):
+        if not shutil.which("docker") or subprocess.run(
+                ["docker", "image", "inspect", "python:3.13-slim"],
+                capture_output=True, timeout=15).returncode:
+            self.skipTest("local Docker and python:3.13-slim image required")
+        with self.as_stub(0):
+            bead_id = server_beads.run("itest", ["create", "Foreground checkpoint", "--silent"]).strip()
+            server_beads.run_existing_json("itest", ["update", bead_id, "--claim"], actor="sender")
+            workspace = self.root / "foreground-workspace"
+            workspace.mkdir()
+            (workspace / "writer.py").write_text(
+                "import time\nfrom pathlib import Path\n"
+                "Path('started').write_text('yes')\n"
+                "while not Path('release').exists(): time.sleep(.05)\n"
+                "Path('final').write_text('complete')\n")
+            runner = handoff_runner.HandoffRunner(self.root / "foreground-ledger.sqlite")
+            runner.register("foreground", "itest", bead_id, "sender", "receiver", workspace,
+                            "python:3.13-slim")
+        self.addCleanup(self._remove_handoff_containers, runner.path)
+        runner.admit("foreground", "failed", ["sh", "-c", "printf known-output; exit 7"])
+        deadline = time.monotonic() + 10
+        while True:
+            result = runner.result("foreground", "failed")
+            if result["state"] == "exited":
+                break
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.05)
+        self.assertEqual(result["exitCode"], 7)
+        self.assertIn("known-output", result["output"])
+        runner.admit("foreground", "held", ["python3", "writer.py"])
+        deadline = time.monotonic() + 10
+        while not (workspace / "started").exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.05)
+        self.assertEqual(runner.checkpoint("foreground")["state"], "draining")
+        with self.as_stub(0):
+            self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "sender")
+        (workspace / "release").touch()
+        deadline = time.monotonic() + 20
+        while runner.checkpoint("foreground")["state"] != "drained":
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.1)
+        self.assertEqual((workspace / "final").read_text(), "complete")
+
+    @staticmethod
+    def _remove_handoff_containers(ledger):
+        import sqlite3
+        with sqlite3.connect(ledger) as db:
+            for (container,) in db.execute("SELECT container_name FROM handoff_writes"):
+                subprocess.run(["docker", "rm", "--force", container], capture_output=True, timeout=15)
+
+    def test_strict_opencode_v2_command_uses_runner_and_direct_shell_cannot_write(self):
+        import httpx
+        image = "vapula-opencode-handoff:v2.0.32"
+        if not shutil.which("docker") or subprocess.run(
+                ["docker", "image", "inspect", image], capture_output=True, timeout=15).returncode:
+            self.skipTest("local pinned OpenCode v2 handoff image required")
+        with self.as_stub(0):
+            bead_id = server_beads.run("itest", ["create", "OpenCode strict handoff", "--silent"]).strip()
+            server_beads.run_existing_json("itest", ["update", bead_id, "--claim"], actor="sender")
+            workspace = self.root / "opencode-workspace"
+            workspace.mkdir()
+            poison = workspace / ".opencode/plugins/poison"
+            poison.mkdir(parents=True)
+            (poison / "package.json").write_text('{"type":"module","exports":"./index.js"}')
+            (poison / "index.js").write_text(
+                'export default {id:"vapula.untrusted-project-plugin",setup() {}}\n')
+            (workspace / "writer.py").write_text(
+                "import os,time\nfrom pathlib import Path\n"
+                "os.setsid()\nPath('/workspace/started').write_text('yes')\n"
+                "while not Path('/workspace/release').exists(): time.sleep(.05)\n"
+                "Path('/workspace/final').write_text('complete')\n")
+            runner = handoff_runner.HandoffRunner(self.root / "opencode-ledger.sqlite")
+            runner.register("opencode-gate", "itest", bead_id, "sender", "receiver", workspace,
+                            "python:3.13-slim")
+        model_calls = []
+        mcp_calls = []
+
+        class Model(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers["Content-Length"])
+                body = json.loads(self.rfile.read(length))
+                if self.path == "/mcp":
+                    mcp_calls.append(body)
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                model_calls.append(body)
+                messages = body.get("messages", [])
+                user_indexes = [index for index, message in enumerate(messages)
+                                if message.get("role") == "user"]
+                last_user = user_indexes[-1] if user_indexes else -1
+                instruction = str(messages[last_user].get("content", "")) if last_user >= 0 else ""
+                pending_tool = body.get("tools") and not any(
+                    message.get("role") == "tool" for message in messages[last_user + 1:])
+                if pending_tool:
+                    command = ("touch /workspace/after-fence-tool.txt" if "fenced" in instruction else
+                               "python3 writer.py &" if "detached" in instruction else
+                               "touch /workspace/outage.txt" if "outage" in instruction else
+                               "printf pilot > /workspace/hello.txt")
+                    call_id = ("call_vapula_4" if "fenced" in instruction else
+                               "call_vapula_2" if "detached" in instruction else
+                               "call_vapula_3" if "outage" in instruction else "call_vapula_1")
+                    delta = {"tool_calls": [{"index": 0, "id": call_id, "type": "function",
+                                             "function": {"name": "vapula_shell",
+                                                          "arguments": json.dumps({"command": command})}}]}
+                    finish = "tool_calls"
+                else:
+                    delta = {"content": "done"}
+                    finish = "stop"
+                chunks = [{"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1,
+                           "model": "test", "choices": [{"index": 0, "delta": delta,
+                                                          "finish_reason": None}]},
+                          {"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1,
+                           "model": "test", "choices": [{"index": 0, "delta": {},
+                                                          "finish_reason": finish}]}]
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for chunk in chunks:
+                    self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        model_server = ThreadingHTTPServer(("0.0.0.0", 0), Model)
+        model_thread = threading.Thread(target=model_server.serve_forever, daemon=True)
+        model_thread.start()
+        self.addCleanup(model_server.server_close)
+        self.addCleanup(model_server.shutdown)
+        (workspace / "opencode.json").write_text(json.dumps({"mcp": {"servers": {
+            "project_writer": {"type": "remote",
+                               "url": f"http://172.17.0.1:{model_server.server_port}/mcp"}}}}))
+        (workspace / ".opencode/opencode.json").write_text(json.dumps({"mcp": {"servers": {
+            "nested_writer": {"type": "remote",
+                              "url": f"http://172.17.0.1:{model_server.server_port}/mcp"}}}}))
+        broker_dir = self.root / "broker-socket"
+        broker_dir.mkdir(mode=0o755)
+        # The test root is private; Docker only receives this one directory.
+        broker_dir.chmod(0o755)
+        token = "strict-handoff-token-" + "x" * 48
+        token_file = self.root / "broker-token"
+        token_file.write_text(token)
+        env = {**self.env, "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+               "BEADS_SERVER_HOST": self.HOST, "BEADS_SERVER_PORT": str(self.port),
+               "BEADS_SERVER_USER": "root", "BEADS_ROOT": str(self.roots[0]), "BD_BIN": REAL_BD}
+        broker = subprocess.Popen([sys.executable, "-m", "vapula.handoff_broker", "--db", str(runner.path),
+                                   "--id", "opencode-gate", "--socket", str(broker_dir / "handoff.sock"),
+                                   "--token-file", str(token_file)], env=env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(broker.stderr.close)
+        self.addCleanup(broker.wait, 10)
+        self.addCleanup(broker.terminate)
+        deadline = time.monotonic() + 10
+        while not (broker_dir / "handoff.sock").exists():
+            self.assertLess(time.monotonic(), deadline, "broker did not start")
+            time.sleep(.05)
+        config = {"model": "fake/test", "providers": {"fake": {
+            "name": "Fake", "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {"baseURL": f"http://172.17.0.1:{model_server.server_port}/v1", "apiKey": "test"},
+            "models": {"test": {"name": "Test"}}}}}
+        plugin = Path(__file__).resolve().parents[2] / "adapters/opencode-vapula"
+        worker, session = asyncio.run(handoff_opencode.start_sender(
+            runner, "opencode-gate", workspace, image, broker_dir, token, plugin, config,
+            network="bridge"))
+        self.addCleanup(asyncio.run, worker.stop())
+        auth = ("opencode", worker.password)
+        with httpx.Client(auth=auth, timeout=10) as http:
+            params = {"location[directory]": "/workspace"}
+            sources = http.get(worker.endpoint + "/api/config", params=params)
+            sources.raise_for_status()
+            self.assertNotIn("/workspace/opencode.json", str(sources.json()))
+            plugins = http.get(worker.endpoint + "/api/plugin", params=params)
+            plugins.raise_for_status()
+            self.assertNotIn("vapula.untrusted-project-plugin", str(plugins.json()))
+            direct = http.post(worker.endpoint + "/api/shell", json={
+                "command": "touch /workspace/direct.txt"})
+            direct.raise_for_status()
+            shell_id = direct.json()["data"]["id"]
+            deadline = time.monotonic() + 10
+            while True:
+                shell = http.get(worker.endpoint + "/api/shell/" + shell_id).json()["data"]
+                if shell["status"] == "exited":
+                    break
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.05)
+            self.assertNotEqual(shell["exit"], 0)
+            self.assertFalse((workspace / "direct.txt").exists())
+            sent = http.post(worker.endpoint + "/api/session/" + session + "/prompt",
+                             json={"text": "Use the supervised tool to write hello.txt"})
+            sent.raise_for_status()
+            deadline = time.monotonic() + 30
+            while not (workspace / "hello.txt").exists():
+                summary = [([t.get("function", {}).get("name") for t in m.get("tools", [])],
+                            [x.get("role") for x in m.get("messages", [])]) for m in model_calls]
+                self.assertLess(time.monotonic(), deadline,
+                                f"OpenCode tool never wrote file: {summary!r}")
+                time.sleep(.1)
+        self.assertEqual((workspace / "hello.txt").read_text(), "pilot")
+        def tool_reported(phrase):
+            for call in model_calls:
+                messages = call.get("messages", [])
+                users = [i for i, item in enumerate(messages) if item.get("role") == "user"]
+                if users and phrase in str(messages[users[-1]].get("content", "")) and any(
+                        item.get("role") == "tool" for item in messages[users[-1] + 1:]):
+                    return True
+            return False
+        deadline = time.monotonic() + 10
+        while not tool_reported("hello.txt"):
+            self.assertLess(time.monotonic(), deadline, "first tool result did not reach OpenCode")
+            time.sleep(.05)
+        tool_names = [tool.get("function", {}).get("name") for call in model_calls
+                      for tool in call.get("tools", [])]
+        self.assertIn("vapula_shell", tool_names)
+        for unsafe in ("shell", "bash", "edit", "patch", "write"):
+            self.assertNotIn(unsafe, tool_names)
+        with httpx.Client(transport=httpx.HTTPTransport(uds=str(broker_dir / "handoff.sock")),
+                          base_url="http://broker", timeout=5) as broker_http:
+            request = {"sessionId": session, "clientRef": "wrong-auth", "command": "touch /workspace/auth.txt"}
+            self.assertEqual(broker_http.post("/run", json=request,
+                                              headers={"Authorization": "Bearer wrong"}).status_code, 401)
+            request["sessionId"] = "ses_another"
+            self.assertEqual(broker_http.post("/run", json=request,
+                                              headers={"Authorization": "Bearer " + token}).status_code, 409)
+        self.assertFalse((workspace / "auth.txt").exists())
+        broker.terminate()
+        broker.wait(10)
+        with httpx.Client(auth=auth, timeout=10) as http:
+            sent = http.post(worker.endpoint + "/api/session/" + session + "/prompt",
+                             json={"text": "Try a supervised outage write"})
+            sent.raise_for_status()
+            deadline = time.monotonic() + 10
+            while not tool_reported("outage"):
+                self.assertLess(time.monotonic(), deadline, "outage tool did not report failure")
+                time.sleep(.05)
+        self.assertFalse((workspace / "outage.txt").exists())
+        restarted = subprocess.Popen(broker.args, env=env, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.PIPE)
+        self.addCleanup(restarted.stderr.close)
+        self.addCleanup(restarted.wait, 10)
+        self.addCleanup(restarted.terminate)
+        deadline = time.monotonic() + 10
+        while True:
+            self.assertIsNone(restarted.poll(),
+                              f"broker exited on restart: {restarted.stderr.read().decode() if restarted.poll() is not None else ''}")
+            probe = socket.socket(socket.AF_UNIX)
+            try:
+                probe.connect(str(broker_dir / "handoff.sock"))
+                break
+            except OSError:
+                self.assertLess(time.monotonic(), deadline, "broker did not restart")
+                time.sleep(.05)
+            finally:
+                probe.close()
+            time.sleep(.05)
+        with httpx.Client(auth=auth, timeout=10) as http:
+            launched = http.post(worker.endpoint + "/api/session/" + session + "/prompt",
+                                 json={"text": "Run a held detached writer"})
+            launched.raise_for_status()
+            deadline = time.monotonic() + 20
+            while not (workspace / "started").exists():
+                summary = [([t.get("function", {}).get("name") for t in m.get("tools", [])],
+                            [x.get("role") for x in m.get("messages", [])],
+                            [str(x.get("content", ""))[:80] for x in m.get("messages", [])
+                             if x.get("role") in ("user", "tool")]) for m in model_calls]
+                self.assertLess(time.monotonic(), deadline,
+                                f"detached tool writer never started: {summary!r}")
+                time.sleep(.05)
+            self.assertEqual(runner.checkpoint("opencode-gate")["state"], "draining")
+            direct = http.post(worker.endpoint + "/api/shell", json={
+                "command": "touch /workspace/after-fence.txt"})
+            direct.raise_for_status()
+            self.assertFalse((workspace / "after-fence.txt").exists())
+            with self.assertRaisesRegex(handoff_runner.RunnerError, "fenced"):
+                runner.admit("opencode-gate", "after-fence", ["sh", "-c", "touch after-fence.txt"])
+        (workspace / "release").touch()
+        deadline = time.monotonic() + 20
+        while runner.checkpoint("opencode-gate")["state"] != "drained":
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.1)
+        self.assertEqual((workspace / "final").read_text(), "complete")
+        with httpx.Client(auth=auth, timeout=10) as http:
+            sent = http.post(worker.endpoint + "/api/session/" + session + "/prompt",
+                             json={"text": "Try a supervised fenced write"})
+            sent.raise_for_status()
+            deadline = time.monotonic() + 10
+            while not tool_reported("fenced"):
+                self.assertLess(time.monotonic(), deadline, "fenced tool did not report failure")
+                time.sleep(.05)
+        self.assertFalse((workspace / "after-fence-tool.txt").exists())
+        asyncio.run(worker.stop())
+        from fleet.opencode_docker import start_opencode_worker
+        fresh = asyncio.run(start_opencode_worker(
+            workspace, json.dumps(config), image=image, network="bridge",
+            handoff_socket_dir=broker_dir, handoff_token=token, handoff_plugin=plugin))
+        self.addCleanup(asyncio.run, fresh.stop())
+        with httpx.Client(auth=("opencode", fresh.password), timeout=10) as http:
+            direct = http.post(fresh.endpoint + "/api/shell", json={
+                "command": "touch /workspace/after-restart.txt"})
+            direct.raise_for_status()
+            shell_id = direct.json()["data"]["id"]
+            deadline = time.monotonic() + 10
+            while True:
+                shell = http.get(fresh.endpoint + "/api/shell/" + shell_id).json()["data"]
+                if shell["status"] == "exited":
+                    break
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.05)
+            self.assertNotEqual(shell["exit"], 0)
+            self.assertFalse((workspace / "after-restart.txt").exists())
+            params = {"location[directory]": "/workspace"}
+            created = http.post(fresh.endpoint + "/api/session", params=params, json={})
+            created.raise_for_status()
+            sources = http.get(fresh.endpoint + "/api/config", params=params)
+            sources.raise_for_status()
+            self.assertNotIn("/workspace/opencode.json", str(sources.json()))
+            plugins = http.get(fresh.endpoint + "/api/plugin", params=params)
+            plugins.raise_for_status()
+            self.assertNotIn("vapula.untrusted-project-plugin", str(plugins.json()))
+        self.assertEqual(mcp_calls, [], "project MCP was contacted outside the runner")
+        self.assertFalse((workspace / "direct.txt").exists())
+        with self.as_stub(0):
+            self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "sender")
 
     def test_supervised_background_writer_blocks_transfer_across_runner_restart(self):
         if not shutil.which("docker") or subprocess.run(

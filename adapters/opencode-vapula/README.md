@@ -25,3 +25,37 @@ interrupts tools. A retry reuses the same OpenCode ID so a process restart
 does not duplicate the queued input.
 
 The plugin reports OpenCode's version, model and activity status as adapter metadata. The current Bead is not inferred, claimed or verified by this adapter. Pause and workspace switching are unavailable; queued synthetic input is the supported message delivery path.
+
+## Strict sender handoff pilot
+
+The ordinary TUI setup above provides presence and messaging. A sender that
+will hand off a claimed Bead must run inside the strict Docker boundary. The
+host creates one `HandoffRunner` ledger outside the project, registers the
+claimed origin Bead and workspace, and starts `vapula.handoff_broker` with a
+private token file and Unix socket directory. `handoff_opencode.start_sender`
+launches OpenCode with `/workspace` mounted read-only, checks the server plugin,
+creates its session, and durably binds that session to the gate. It refuses an
+already-bound or fenced gate. The host retains the returned worker and session
+ID; stopping and restarting OpenCode requires a fresh gate and session.
+
+The plugin replaces OpenCode's native shell and edit tools with `vapula_shell`.
+Every command from that tool goes through the broker and durable runner, whose
+writer container alone mounts the project writable. Direct `/api/shell` calls
+and tools that try to write from the OpenCode container fail at the read-only
+mount, including before plugin activation. The broker has no endpoint for
+creating gates, binding sessions, or transferring Beads. Its token is scoped to
+the host-selected gate; only the host can call `bind-session` and `checkpoint`.
+
+For the local v2.0.32 pilot, build the strict image from the installed binary:
+
+```sh
+mkdir -p /tmp/vapula-opencode-image
+cp "$(command -v opencode)" /tmp/vapula-opencode-image/opencode
+docker build -f adapters/opencode-vapula/strict-image.Dockerfile \
+  -t vapula-opencode-handoff:v2.0.32 /tmp/vapula-opencode-image
+```
+
+Use `python:3.13-slim` as the writer image for the local pilot, and keep the
+broker socket directory and ledger outside the writable project. This path is
+not wired to the delegation acceptance endpoint yet. That endpoint stays
+unsupported until the parent checkpoint and transfer milestone is complete.
