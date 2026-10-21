@@ -21,7 +21,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).parent))
 
 from fleet import beads, server_beads
-from vapula import config as vapula_config, coordclaims, server as vapula_server
+from vapula import config as vapula_config, coordclaims, handoff_runner, server as vapula_server
 from vapula.store import Store
 from real_bd import native_bd
 
@@ -560,6 +560,186 @@ class _RealServerCase(unittest.TestCase):
 @unittest.skipUnless(REAL, "real dolt, bd and git required")
 class RealServerTests(_RealServerCase):
     """Two stubs against one real dolt sql-server: atomic claims, shared memories."""
+
+    def test_supervised_background_writer_blocks_transfer_across_runner_restart(self):
+        if not shutil.which("docker") or subprocess.run(
+                ["docker", "image", "inspect", "python:3.13-slim"],
+                capture_output=True, timeout=15).returncode:
+            self.skipTest("local Docker and python:3.13-slim image required")
+        with self.as_stub(0):
+            bead_id = server_beads.run("itest", ["create", "Supervised handoff", "--silent"]).strip()
+            server_beads.run_existing_json("itest", ["update", bead_id, "--claim"], actor="sender")
+        workspace = self.root / "writer-workspace"
+        workspace.mkdir()
+        (workspace / "writer.py").write_text(
+            "import os,time\nfrom pathlib import Path\n"
+            "os.setsid()\nPath('/workspace/started').write_text('yes')\n"
+            "while not Path('/workspace/release').exists(): time.sleep(.05)\n"
+            "Path('/workspace/final').write_text('complete')\n")
+        ledger = self.root / "runner.sqlite"
+        env = {**self.env, "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+               "BEADS_SERVER_HOST": self.HOST, "BEADS_SERVER_PORT": str(self.port),
+               "BEADS_SERVER_USER": "root", "BEADS_ROOT": str(self.roots[0]), "BD_BIN": REAL_BD}
+        base = [sys.executable, "-m", "vapula.handoff_runner", "--db", str(ledger)]
+
+        def runner(*args, success=True):
+            result = subprocess.run([*base, *args], env=env, capture_output=True, text=True, timeout=35)
+            if success:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return json.loads(result.stdout)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            return result.stderr
+
+        def remove_test_containers():
+            if ledger.exists():
+                import sqlite3
+                with sqlite3.connect(ledger) as db:
+                    for (name,) in db.execute("SELECT container_name FROM handoff_writes"):
+                        subprocess.run(["docker", "rm", "--force", name], capture_output=True, timeout=15)
+        self.addCleanup(remove_test_containers)
+
+        self.assertEqual(runner("register", "--id", "handoff-1", "--database", "itest",
+                                "--bead", bead_id, "--sender", "sender", "--receiver", "receiver",
+                                "--workspace", str(workspace), "--image", "python:3.13-slim")["state"], "open")
+        self.assertTrue(runner("admit", "--id", "handoff-1", "--client-ref", "write-1",
+                               "--command-json", json.dumps(["sh", "-c", "python3 writer.py &"]))["created"])
+        deadline = time.monotonic() + 15
+        while not (workspace / "started").exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertTrue((workspace / "started").exists(), "detached writer did not start")
+        # Each invocation is a fresh runner process; the Docker writer survives
+        # the process that admitted it and the first fenced checkpoint.
+        self.assertEqual(runner("checkpoint", "--id", "handoff-1")["state"], "draining")
+        failed_docker = subprocess.run([*base, "checkpoint", "--id", "handoff-1"],
+                                       env={**env, "FLEET_DOCKER": "/no-such-docker"},
+                                       capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(failed_docker.returncode, 0)
+        self.assertIn("fenced", runner("admit", "--id", "handoff-1", "--client-ref", "write-2",
+                                       "--command-json", json.dumps(["sh", "-c", "touch after-fence"]),
+                                       success=False))
+        with self.as_stub(0):
+            self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "sender")
+        self.assertFalse((workspace / "final").exists())
+        (workspace / "release").touch()
+        deadline = time.monotonic() + 20
+        state = None
+        while time.monotonic() < deadline:
+            state = runner("checkpoint", "--id", "handoff-1")["state"]
+            if state == "drained":
+                break
+            time.sleep(.2)
+        self.assertEqual(state, "drained")
+        self.assertEqual((workspace / "final").read_text(), "complete")
+        with self.as_stub(0):
+            self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "sender")
+            # The production accept route remains disabled; this isolated
+            # fixture invokes the real CAS only after its runner drained.
+            self.assertTrue(server_beads.guarded_transfer_existing("itest", bead_id,
+                                                                    "sender", "receiver"))
+            self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "receiver")
+        self.assertEqual(runner("checkpoint", "--id", "handoff-1")["state"], "drained")
+        nested = workspace / "after-drain"
+        nested.mkdir()
+        self.assertIn("overlaps", runner("register", "--id", "overlap-after-drain",
+                                        "--database", "itest", "--bead", bead_id,
+                                        "--sender", "receiver", "--receiver", "third",
+                                        "--workspace", str(nested), "--image", "python:3.13-slim",
+                                        success=False))
+
+    def test_uncertain_container_start_is_never_reissued(self):
+        if not shutil.which("docker") or subprocess.run(
+                ["docker", "image", "inspect", "python:3.13-slim"],
+                capture_output=True, timeout=15).returncode:
+            self.skipTest("local Docker and python:3.13-slim image required")
+        with self.as_stub(0):
+            bead_id = server_beads.run("itest", ["create", "Uncertain start", "--silent"]).strip()
+            server_beads.run_existing_json("itest", ["update", bead_id, "--claim"], actor="sender")
+            workspace = self.root / "uncertain-workspace"
+            workspace.mkdir()
+            runner = handoff_runner.HandoffRunner(self.root / "uncertain-ledger.sqlite")
+            runner.register("gate", "itest", bead_id, "sender", "receiver", workspace,
+                            "python:3.13-slim")
+            nested = workspace / "nested"
+            nested.mkdir()
+            with self.assertRaisesRegex(handoff_runner.RunnerError, "overlaps"):
+                runner.register("nested", "itest", bead_id, "sender", "receiver", nested,
+                                "python:3.13-slim")
+            parent = self.root / "another-workspace"
+            child = parent / "child"
+            child.mkdir(parents=True)
+            runner.register("child-first", "itest", bead_id, "sender", "receiver", child,
+                            "python:3.13-slim")
+            with self.assertRaisesRegex(handoff_runner.RunnerError, "overlaps"):
+                runner.register("parent-later", "itest", bead_id, "sender", "receiver", parent,
+                                "python:3.13-slim")
+            original = handoff_runner._docker
+
+            def lose_start(*args, **kwargs):
+                if args[0] == "start":
+                    raise handoff_runner.RunnerError("Docker start outcome lost")
+                return original(*args, **kwargs)
+
+            with patch.object(handoff_runner, "_docker", side_effect=lose_start):
+                with self.assertRaises(handoff_runner.RunnerError):
+                    runner.admit("gate", "once", ["sh", "-c", "touch /workspace/should-not-run"])
+            import sqlite3
+            with sqlite3.connect(runner.path) as db:
+                container = db.execute("SELECT container_id FROM handoff_writes").fetchone()[0]
+            self.addCleanup(subprocess.run, ["docker", "rm", "--force", container],
+                            capture_output=True, timeout=15)
+            self.assertEqual(runner.checkpoint("gate")["state"], "draining")
+            self.assertFalse(runner.admit("gate", "once", ["sh", "-c", "touch /workspace/should-not-run"])["created"])
+            with self.assertRaises(handoff_runner.RunnerError):
+                runner.admit("gate", "another", ["sh", "-c", "touch /workspace/other"])
+            self.assertFalse((workspace / "should-not-run").exists())
+            self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "sender")
+
+    def test_docker_transport_error_does_not_complete_verified_checkpoint(self):
+        if not shutil.which("docker") or subprocess.run(
+                ["docker", "image", "inspect", "python:3.13-slim"],
+                capture_output=True, timeout=15).returncode:
+            self.skipTest("local Docker and python:3.13-slim image required")
+        with self.as_stub(0):
+            bead_id = server_beads.run("itest", ["create", "Docker outage", "--silent"]).strip()
+            server_beads.run_existing_json("itest", ["update", bead_id, "--claim"], actor="sender")
+            workspace = self.root / "outage-workspace"
+            workspace.mkdir()
+            runner = handoff_runner.HandoffRunner(self.root / "outage-ledger.sqlite")
+            runner.register("outage", "itest", bead_id, "sender", "receiver", workspace,
+                            "python:3.13-slim")
+            runner.admit("outage", "short", ["sh", "-c", "true"])
+            import sqlite3
+            with sqlite3.connect(runner.path) as db:
+                container = db.execute("SELECT container_id FROM handoff_writes").fetchone()[0]
+            self.addCleanup(subprocess.run, ["docker", "rm", "--force", container],
+                            capture_output=True, timeout=15)
+            deadline = time.monotonic() + 10
+            while handoff_runner.HandoffRunner._inspect(container)["State"]["Status"] != "exited":
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.05)
+            original = handoff_runner._docker
+
+            def lose_remove(*args, **kwargs):
+                if args[0] == "rm":
+                    raise handoff_runner.RunnerError("remove response lost")
+                return original(*args, **kwargs)
+
+            with patch.object(handoff_runner, "_docker", side_effect=lose_remove):
+                with self.assertRaises(handoff_runner.RunnerError):
+                    runner.checkpoint("outage")
+            with sqlite3.connect(runner.path) as db:
+                self.assertEqual(db.execute("SELECT state FROM handoff_writes").fetchone()[0], "verified")
+
+            wrapper = self.root / "docker-offline"
+            wrapper.write_text("#!/bin/sh\nexec docker --host unix:///tmp/vapula-review-nonexistent.sock \"$@\"\n")
+            wrapper.chmod(0o755)
+            with patch.object(handoff_runner.isolation, "DOCKER", str(wrapper)):
+                with self.assertRaises(handoff_runner.RunnerError):
+                    runner.checkpoint("outage")
+            with sqlite3.connect(runner.path) as db:
+                self.assertEqual(db.execute("SELECT state FROM handoff_writes").fetchone()[0], "verified")
+                self.assertEqual(db.execute("SELECT state FROM handoff_gates").fetchone()[0], "fencing")
+            self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "sender")
 
     def test_two_concurrent_claims_never_take_the_same_bead(self):
         with self.as_stub(0):

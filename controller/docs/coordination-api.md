@@ -40,6 +40,20 @@ request using it returns `CLIENT_REF_CONFLICT`. Sender and recipient can read
 `UNSUPPORTED_RUNTIME` and does not change Beads ownership. The handoff gate remains closed
 until the sender pause and origin workspace execution path are verified.
 
+The local `python3 -m vapula.handoff_runner` prototype provides a narrower
+checkpoint proof for commands submitted through it. `register` binds a sender,
+origin Bead, immutable Docker image and workspace to a durable ledger outside
+that workspace. `admit` reserves a command before starting its container.
+`checkpoint` permanently fences new admissions, waits for the command and any
+detached descendants, then removes its verified stopped container. A restart
+reads the same ledger; ambiguous starts and unavailable Docker stay blocked.
+The real Docker/Beads test performs guarded transfer only after this checkpoint
+returns `drained`. OpenCode's own writable paths are not routed through the
+runner yet, so its checkpoint is **not** a live-handoff credential and the API
+accept route stays disabled. A future host integration must use one trusted
+ledger per workspace host and prevent other writable paths to the checkout;
+separate ledgers cannot fence one another.
+
 ## Shared Beads claims
 
 For an enrolled repository, principals with `beads:claim` and a unique operator-set
