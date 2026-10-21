@@ -584,10 +584,16 @@ class SharedBeadsApiTests(unittest.TestCase):
                 "vapula.server.server_beads.run_existing", side_effect=TimeoutError):
             self.assertEqual(self.call("POST", "/api/v1/coordination/beads/claim",
                                        owner["sessionToken"], claim)[1]["code"], "CLAIM_UNCERTAIN")
-        self.assertEqual(self.call("POST", "/api/v1/coordination/beads/claim",
-                                   owner["sessionToken"], claim)[1]["code"], "CLAIM_UNCERTAIN")
-        self.assertEqual(self.call("POST", "/api/v1/coordination/beads/claim", owner["sessionToken"],
-                                   {**claim, "clientRef": "new-request"})[1]["code"], "CLAIM_UNCERTAIN")
+        self.assertEqual(self.store.coordination_claim("workstation", "lost-reply")["state"], "pending")
+        for failure in (server.server_beads.NotEnrolled, server.server_beads.Unreachable):
+            with (patch("vapula.server.server_beads.existing_stub", side_effect=failure) as probe,
+                  patch("vapula.server.server_beads.run_existing") as claim_command):
+                for ref in ("lost-reply", "new-request"):
+                    status, body = self.call("POST", "/api/v1/coordination/beads/claim",
+                                             owner["sessionToken"], {**claim, "clientRef": ref})
+                    self.assertEqual((status, body["code"]), (409, "CLAIM_UNCERTAIN"))
+                probe.assert_not_called()
+                claim_command.assert_not_called()
 
     def test_blank_claim_reply_is_uncertain_but_explicit_empty_list_is_final(self):
         _, owner = self.register("owner")

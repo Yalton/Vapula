@@ -440,11 +440,26 @@ class App:
                         return self._json(403, {"code": "REPOSITORY_UNAVAILABLE",
                                                 "error": "repository unavailable"})
                 if claim_bead:
-                    # Reject a missing origin database before recording a pending
-                    # external mutation. This probe never initializes Beads.
-                    server_beads.existing_stub(database)
-                    result, prior = self.store.coordination_claim_begin(
+                    # Replays and a principal-wide pending claim must be read
+                    # from the durable ledger before an unavailable Beads probe
+                    # can mask their outcome. New claims still probe before reserve.
+                    result, prior = self.store.coordination_claim_inspect(
                         session, repo, principal.beads_actor, payload["clientRef"], clock=self.coord_clock)
+                    if result == "eligible":
+                        try:
+                            server_beads.existing_stub(database)
+                        except Exception:
+                            # Another request could reserve while the probe was
+                            # in flight; prefer that durable result if it did.
+                            result, prior = self.store.coordination_claim_inspect(
+                                session, repo, principal.beads_actor, payload["clientRef"],
+                                clock=self.coord_clock)
+                            if result == "eligible":
+                                raise
+                        else:
+                            result, prior = self.store.coordination_claim_begin(
+                                session, repo, principal.beads_actor, payload["clientRef"],
+                                clock=self.coord_clock)
                     if result == "conflict":
                         return self._json(409, {"code": "CLIENT_REF_CONFLICT", "error": "clientRef already used"})
                     if result == "session_expired":

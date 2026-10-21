@@ -653,6 +653,28 @@ class Store:
             finally:
                 db.execute("PRAGMA synchronous=NORMAL")
 
+    @staticmethod
+    def _coordination_claim_decision(db, session, repo, actor, client_ref, at):
+        old = db.execute("SELECT * FROM coordination_claims WHERE principal_id = ? AND client_ref = ?",
+                         (session["principal_id"], client_ref)).fetchone()
+        if old:
+            row = dict(old)
+            return ("replayed" if row["repo"] == repo and row["actor"] == actor else "conflict"), row
+        live = db.execute("SELECT 1 FROM coordination_sessions WHERE id = ? AND credential_hash = ? "
+                          "AND ended_at IS NULL AND expires_at > ? AND repo = ?",
+                          (session["id"], session["credential_hash"], at, repo)).fetchone()
+        if not live:
+            return "session_expired", None
+        pending = db.execute("SELECT 1 FROM coordination_claims WHERE principal_id = ? AND state = 'pending'",
+                             (session["principal_id"],)).fetchone()
+        return ("pending" if pending else "eligible"), None
+
+    def coordination_claim_inspect(self, session, repo, actor, client_ref, *, clock):
+        """Read replay and pending state without reserving a new Beads mutation."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN")
+            return self._coordination_claim_decision(db, session, repo, actor, client_ref, clock())
+
     def coordination_claim_begin(self, session, repo, actor, client_ref, *, clock):
         """Reserve one external Beads claim attempt before invoking bd.
 
@@ -661,16 +683,9 @@ class Store:
         """
         with self._durable_claim_transaction() as db:
             at = clock()
-            old = db.execute("SELECT * FROM coordination_claims WHERE principal_id = ? AND client_ref = ?",
-                             (session["principal_id"], client_ref)).fetchone()
-            if old:
-                row = dict(old)
-                return ("replayed" if row["repo"] == repo and row["actor"] == actor else "conflict"), row
-            live = db.execute("SELECT 1 FROM coordination_sessions WHERE id = ? AND credential_hash = ? "
-                              "AND ended_at IS NULL AND expires_at > ? AND repo = ?",
-                              (session["id"], session["credential_hash"], at, repo)).fetchone()
-            if not live:
-                return "session_expired", None
+            result, prior = self._coordination_claim_decision(db, session, repo, actor, client_ref, at)
+            if result != "eligible":
+                return result, prior
             try:
                 db.execute("INSERT INTO coordination_claims (principal_id, client_ref, repo, session_id, actor, "
                            "state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
