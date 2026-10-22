@@ -226,7 +226,8 @@ CREATE TABLE IF NOT EXISTS coordination_handoff_publications (
 CREATE TABLE IF NOT EXISTS coordination_claims (
   principal_id TEXT NOT NULL, client_ref TEXT NOT NULL, repo TEXT NOT NULL,
   session_id TEXT NOT NULL, actor TEXT NOT NULL, state TEXT NOT NULL,
-  bead_id TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL,
+  bead_id TEXT NOT NULL DEFAULT '', database_name TEXT NOT NULL DEFAULT '',
+  request_token TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL,
   PRIMARY KEY (principal_id, client_ref));
 CREATE UNIQUE INDEX IF NOT EXISTS coordination_claim_pending
   ON coordination_claims (principal_id) WHERE state = 'pending';
@@ -313,11 +314,15 @@ MIGRATIONS = {
     "coordination_handoff_receivers": {"prompt_input_id": "TEXT NOT NULL DEFAULT ''"},
     "coordination_handoff_senders": {
         "source_branch": "TEXT NOT NULL DEFAULT ''", "starting_sha": "TEXT NOT NULL DEFAULT ''"},
+    "coordination_claims": {"database_name": "TEXT NOT NULL DEFAULT ''",
+                            "request_token": "TEXT NOT NULL DEFAULT ''"},
 }
 # After MIGRATIONS: an upgraded database has no api_client column until then.
 INDEXES = """
 CREATE UNIQUE INDEX IF NOT EXISTS threads_client_ref ON threads (api_client, client_ref)
   WHERE api_client != '' AND client_ref != '';
+CREATE UNIQUE INDEX IF NOT EXISTS coordination_claim_request_token
+  ON coordination_claims (request_token) WHERE request_token != '';
 -- A database from before the pulls table: keep the current PR of each thread.
 INSERT OR IGNORE INTO pulls (thread_id, repo, series, pr_number, pr_url, state)
   SELECT id, repo, followups, pr_number, COALESCE(pr_url, ''),
@@ -688,7 +693,7 @@ class Store:
             db.execute("BEGIN")
             return self._coordination_claim_decision(db, session, repo, actor, client_ref, clock())
 
-    def coordination_claim_begin(self, session, repo, actor, client_ref, *, clock):
+    def coordination_claim_begin(self, session, repo, actor, client_ref, database, *, clock):
         """Reserve one external Beads claim attempt before invoking bd.
 
         A pending row is intentionally not retried after a crash or lost bd
@@ -701,8 +706,10 @@ class Store:
                 return result, prior
             try:
                 db.execute("INSERT INTO coordination_claims (principal_id, client_ref, repo, session_id, actor, "
-                           "state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
-                           (session["principal_id"], client_ref, repo, session["id"], actor, at, at))
+                           "state, database_name, request_token, created_at, updated_at) "
+                           "VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
+                           (session["principal_id"], client_ref, repo, session["id"], actor,
+                            database, secrets.token_hex(16), at, at))
             except sqlite3.IntegrityError:
                 return "pending", None
             return "created", None
@@ -714,7 +721,11 @@ class Store:
                                  "WHERE principal_id = ? AND client_ref = ? AND state = 'pending'",
                                  (state, bead_id, clock(), principal_id, client_ref))
             if changed.rowcount != 1:
-                raise RuntimeError("claim reservation vanished before result was recorded")
+                prior = db.execute("SELECT state, bead_id FROM coordination_claims "
+                                   "WHERE principal_id = ? AND client_ref = ?",
+                                   (principal_id, client_ref)).fetchone()
+                if not prior or (prior["state"], prior["bead_id"]) != (state, bead_id):
+                    raise RuntimeError("claim reservation changed before result was recorded")
 
     def coordination_claim(self, principal_id, client_ref):
         rows = self._rows("SELECT * FROM coordination_claims WHERE principal_id = ? AND client_ref = ?",

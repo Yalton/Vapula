@@ -84,18 +84,22 @@ copy that syncs later does not provide the same immediate claim visibility.
   response means the agent must stop editing and reconcile ownership.
 
 The session must be live and registered to that repository, and claims require
-repository write authorization. If a claim's outcome is uncertain across the
-Beads/SQLite boundary, the coordinator returns `CLAIM_UNCERTAIN` and will not
-repeat it automatically. A pending result also blocks that principal's new
-claim requests. On the coordinator host, inspect it with
+repository write authorization. Vapula reserves a random request token before
+calling Beads `ready --claim --claim-request-id`; Beads records the token and
+selected issue in the same transaction as the blocker-aware claim and lease.
+If the reply is lost, a retry of the same `clientRef` reads that exact receipt
+and returns the original Bead if still held. It never issues a second claim.
+Without a matching receipt, the coordinator returns `CLAIM_UNCERTAIN`; a pending
+result also blocks that principal's new claim requests. On the coordinator host,
+inspect it with
 `python3 -m vapula.coordclaims --db /path/to/vapula.db --principal PRINCIPAL_ID
 --client-ref CLIENT_REF --database ORIGIN_DATABASE`. The command reads the pending
-reservation and currently held Beads from the operator-supplied enrolled origin database;
-check that database matches the reservation's repository. It never
-claims, releases, or clears the reservation. Even a single newly held Bead does
-not prove which `clientRef` claimed it, since a direct Beads client can use the
-same actor. With no request-linked proof, leave the reservation pending; the
-principal cannot claim again automatically.
+reservation, request receipt when available, and currently held Beads from the
+operator-supplied enrolled origin database. Check that database matches the
+reservation's repository. The inspector never claims, releases, or clears the
+reservation. A direct Beads client using the same actor has no matching receipt
+and cannot resolve that request. Legacy reservations without tokens remain
+pending until the operator resolves them outside this API.
 Presence heartbeats and Beads lease heartbeats are separate. External harnesses
 must call the latter while editing. A claim does not enable live handoff:
 `/delegations/{id}/accept` remains unsupported until the strict sender drain is proven.

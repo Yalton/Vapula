@@ -467,12 +467,30 @@ class App:
                                 raise
                         else:
                             result, prior = self.store.coordination_claim_begin(
-                                session, repo, principal.beads_actor, payload["clientRef"],
+                                session, repo, principal.beads_actor, payload["clientRef"], database,
                                 clock=self.coord_clock)
                     if result == "conflict":
                         return self._json(409, {"code": "CLIENT_REF_CONFLICT", "error": "clientRef already used"})
                     if result == "session_expired":
                         return self._json(409, {"code": "SESSION_EXPIRED", "error": "session expired"})
+                    if result == "replayed" and prior["database_name"] and prior["database_name"] != database:
+                        return self._json(409, {"code": "CLIENT_REF_CONFLICT",
+                                                "error": "Beads database changed since claim"})
+                    if result == "replayed" and prior["state"] == "pending" and (
+                            prior["database_name"] == database and prior["request_token"]):
+                        try:
+                            receipt = server_beads.claim_receipt(database, prior["request_token"])
+                        except Exception:
+                            return self._json(409, {"code": "CLAIM_UNCERTAIN",
+                                                    "error": "prior claim outcome needs reconciliation"})
+                        if (receipt and receipt.get("request_id") == prior["request_token"]
+                                and receipt.get("actor") == principal.beads_actor
+                                and isinstance(receipt.get("issue_id"), str)
+                                and receipt["issue_id"]):
+                            self.store.coordination_claim_finish(
+                                principal.id, payload["clientRef"], "claimed", receipt["issue_id"],
+                                clock=self.coord_clock)
+                            prior = self.store.coordination_claim(principal.id, payload["clientRef"])
                     if result == "pending" or result == "replayed" and prior["state"] == "pending":
                         return self._json(409, {"code": "CLAIM_UNCERTAIN",
                                                 "error": "prior claim outcome needs reconciliation"})
@@ -481,9 +499,15 @@ class App:
                     if result == "replayed":
                         rows = server_beads.run_existing_json(database, ["show", prior["bead_id"]])
                     else:
+                        reservation = self.store.coordination_claim(principal.id, payload["clientRef"])
+                        if (not reservation or reservation["database_name"] != database
+                                or not reservation["request_token"]):
+                            return self._json(503, {"code": "CLAIM_UNCERTAIN",
+                                                    "error": "claim reservation unavailable"})
                         raw = server_beads.run_existing(
                             database, ["ready", "--claim", "--exclude-type", "epic", "--exclude-label",
-                                       ",".join(server_beads.EXCLUDED_LABELS), "--json"],
+                                       ",".join(server_beads.EXCLUDED_LABELS), "--claim-request-id",
+                                       reservation["request_token"], "--json"],
                             actor=principal.beads_actor)
                         # A successful command with no usable reply may have
                         # committed a claim. Only explicit JSON [] means empty.
@@ -497,6 +521,13 @@ class App:
                                      or row.get("status") != "in_progress"
                                      or row.get("assignee") != principal.beads_actor):
                             return self._json(503, {"code": "CLAIM_UNCERTAIN", "error": "invalid claim result"})
+                        if row is not None:
+                            receipt = server_beads.claim_receipt(database, reservation["request_token"])
+                            if (not receipt or receipt.get("request_id") != reservation["request_token"]
+                                    or receipt.get("actor") != principal.beads_actor
+                                    or receipt.get("issue_id") != row["id"]):
+                                return self._json(503, {"code": "CLAIM_UNCERTAIN",
+                                                        "error": "claim receipt unavailable"})
                         self.store.coordination_claim_finish(
                             principal.id, payload["clientRef"], "claimed" if row else "empty",
                             row["id"] if row else "", clock=self.coord_clock)

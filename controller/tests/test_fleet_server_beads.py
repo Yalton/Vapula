@@ -566,6 +566,34 @@ class _RealServerCase(unittest.TestCase):
 class RealServerTests(_RealServerCase):
     """Two stubs against one real dolt sql-server: atomic claims, shared memories."""
 
+    def test_request_linked_ready_claim_records_one_atomic_receipt(self):
+        with self.as_stub(0):
+            first = server_beads.run("itest", ["create", "Receipt task one", "--silent"]).strip()
+            second = server_beads.run("itest", ["create", "Receipt task two", "--silent"]).strip()
+            token = "a" * 32
+            rows = server_beads.run_existing_json("itest", ["ready", "--claim", "--claim-request-id", token],
+                                                  actor="alice")
+            self.assertEqual(len(rows), 1)
+            self.assertIn(rows[0]["id"], {first, second})
+            receipt = server_beads.claim_receipt("itest", token)
+            self.assertEqual((receipt["request_id"], receipt["actor"], receipt["issue_id"]),
+                             (token, "alice", rows[0]["id"]))
+            self.assertEqual(server_beads.show("itest", rows[0]["id"])["assignee"], "alice")
+            with self.assertRaises(subprocess.CalledProcessError):
+                server_beads.run_existing_json("itest", ["ready", "--claim", "--claim-request-id", token],
+                                               actor="alice")
+            other = server_beads.run_existing_json("itest", ["ready", "--claim"], actor="alice")
+            self.assertEqual(len(other), 1)
+            self.assertNotEqual(other[0]["id"], receipt["issue_id"])
+            self.assertEqual(server_beads.claim_receipt("itest", "b" * 32), None)
+            # The receipt uses an existing versioned table. An older client
+            # can still read this database without a schema upgrade.
+            old_bd = "/home/user/.local/lib/node_modules/@beads/bd/bin/bd"
+            if Path(old_bd).is_file():
+                compatible = subprocess.run([old_bd, "-C", str(server_beads.stub_path("itest")),
+                                             "show", first, "--json"], capture_output=True, text=True)
+                self.assertEqual(compatible.returncode, 0, compatible.stderr)
+
     def test_handoff_checks_live_blocker_before_transfer(self):
         with self.as_stub(0):
             bead_id = server_beads.run("itest", ["create", "Handoff target", "--silent"]).strip()
@@ -1836,9 +1864,8 @@ class RealServerTests(_RealServerCase):
                                   {"repository": "yalt/shared"})[1]["code"], "BEAD_NOT_HELD")
             self.assertIsNone(server_beads.show("itest", blocked).get("assignee"))
 
-            # A committed Beads claim whose HTTP-side result is lost must stay
-            # pending after restart. Inspection shows ownership but cannot
-            # falsely infer which clientRef created it.
+            # The Beads receipt ties a committed claim with a lost HTTP reply
+            # to its exact reservation after restart.
             committed_task = server_beads.run("itest", ["create", "Lost reply task", "--silent"]).strip()
             original_run = server_beads.run_existing
 
@@ -1856,6 +1883,8 @@ class RealServerTests(_RealServerCase):
             self.addCleanup(restarted.close)
             report = coordclaims.inspect(store_path, claimed["bead"]["assignee"], "committed-lost", "itest")
             self.assertEqual(report["outcome"], "pending")
+            self.assertTrue(report["receiptMatches"])
+            self.assertEqual(report["requestReceipt"]["issue_id"], committed_task)
             self.assertIn(committed_task, [row["beadId"] for row in report["heldBeads"]])
             self.assertEqual(restarted.coordination_claim(claimed["bead"]["assignee"],
                                                           "committed-lost")["state"], "pending")
@@ -1874,10 +1903,19 @@ class RealServerTests(_RealServerCase):
                                                              actor=other_name)[0]["id"], other_task)
             report = coordclaims.inspect(store_path, other_name, other_ref, "itest")
             self.assertEqual(report["outcome"], "pending")
+            self.assertNotIn("requestReceipt", report)
             self.assertIn(other_task, [row["beadId"] for row in report["heldBeads"]])
             self.assertEqual(restarted.coordination_claim(other_name, other_ref)["state"], "pending")
             restarted_app = vapula_server.App(cfg, restarted, engine, wake=threading.Event(), ui_dir=None,
                                               resolve_coord_repo=lambda repo: repo)
+            status, recovered = call("POST", "/api/v1/coordination/beads/claim", owner_token,
+                                     {"repository": "yalt/shared", "clientRef": "committed-lost"},
+                                     current=restarted_app)
+            self.assertEqual(status, 200)
+            self.assertEqual(recovered["bead"]["beadId"], committed_task)
+            self.assertFalse(recovered["created"])
+            self.assertEqual(restarted.coordination_claim(claimed["bead"]["assignee"],
+                                                          "committed-lost")["state"], "claimed")
             for ref in (other_ref, "fresh-ref"):
                 status, failed = call("POST", "/api/v1/coordination/beads/claim", other_token,
                                       {"repository": "yalt/shared", "clientRef": ref},
