@@ -347,6 +347,15 @@ class App:
                 "expiresAt": row["expires_at"]}
 
     @staticmethod
+    def _coord_publication_view(row):
+        if row is None:
+            return None
+        return {"stage": row["stage"], "branch": row["branch"],
+                "commitSha": row["commit_sha"] or None, "pullNumber": row["pr_number"] or None,
+                "pullUrl": row["pr_url"] or None, "ciState": row["ci_state"] or None,
+                "errorCode": row["error_code"] or None, "errorDetail": row["error_detail"] or None}
+
+    @staticmethod
     def _coord_bead_view(row):
         return {"beadId": row["id"], "title": row.get("title", ""), "status": row.get("status", ""),
                 "assignee": row.get("assignee") or None}
@@ -581,17 +590,30 @@ class App:
                 return self._json(409, {"code": code, "error": "delegation unavailable"})
             return self._json(201 if result == "created" else 200,
                               {"created": result == "created", **self._coord_delegation_view(offered)})
-        match = re.fullmatch(r"/api/v1/coordination/delegations/(cd-[0-9a-f]+)(?:/(accept|decline))?", path)
+        match = re.fullmatch(r"/api/v1/coordination/delegations/(cd-[0-9a-f]+)(?:/(accept|decline|publish))?", path)
         if match and (method == "GET" and not match.group(2) or method == "POST" and match.group(2)):
             row = self.store.coordination_delegation(match.group(1), clock=self.coord_clock)
             if (row is None or session["id"] not in (row["sender_session"], row["receiver_session"])
                     or not principal.may_use_repo(row["repo"])):
                 return self._json(404, {"error": "delegation unavailable"})
             if method == "GET":
-                return self._json(200, self._coord_delegation_view(row))
+                return self._json(200, {**self._coord_delegation_view(row),
+                                        "publication": self._coord_publication_view(
+                                            self.store.coordination_handoff_publication(row["id"]))})
             if session["id"] != row["receiver_session"] or not principal.allows("delegate:accept"):
                 return self._json(403, {"error": "recipient only"})
             action = match.group(2)
+            if action == "publish":
+                if self.handoff is None or row["state"] != "released":
+                    return self._json(409, {"code": "HANDOFF_NOT_RELEASED",
+                                            "error": "recipient handoff is not released"})
+                try:
+                    publication = self.handoff.request_publication(row)
+                except (ValueError, RuntimeError) as exc:
+                    return self._json(409, {"code": "PUBLICATION_UNAVAILABLE", "error": str(exc)})
+                self.wake.set()
+                return self._json(202, {"delegationId": row["id"],
+                                        "publication": self._coord_publication_view(publication)})
             if action == "accept":
                 if self.handoff is None or not self.handoff.supports(row):
                     return self._json(409, {"code": "UNSUPPORTED_RUNTIME",

@@ -88,6 +88,24 @@ class GiteaTests(unittest.TestCase):
         self.assertEqual(got["number"], 7)
         self.assertEqual(req.call_count, 1)  # no POST
 
+    def test_origin_pull_ignores_fork_with_matching_branch_and_sha(self):
+        fork = {"number": 7, "head": {"ref": "delegation/d-1", "sha": "abc",
+                                      "repo": {"full_name": "elsewhere/r"}},
+                "base": {"ref": "integration", "repo": {"full_name": "o/r"}}}
+        origin = {"number": 8, "head": {"ref": "delegation/d-1", "sha": "abc",
+                                        "repo": {"full_name": "o/r"}},
+                  "base": {"ref": "integration", "repo": {"full_name": "o/r"}}}
+        with patch.object(self.client, "request", return_value=[fork, origin]) as req:
+            got = self.client.open_pull("o/r", head="delegation/d-1", base="integration",
+                                        title="t", body="b", origin_only=True)
+        self.assertEqual(got["number"], 8)
+        self.assertEqual(req.call_count, 1)
+        with patch.object(self.client, "request", side_effect=[[fork], origin]) as req:
+            got = self.client.open_pull("o/r", head="delegation/d-1", base="integration",
+                                        title="t", body="b", origin_only=True)
+        self.assertEqual(got["number"], 8)
+        self.assertEqual(req.call_args.args[1], "POST")
+
     def test_find_pull_by_branch_includes_closed_and_later_pages(self):
         first = [{"head": {"ref": "other"}} for _ in range(50)]
         wanted = {"number": 9, "head": {"ref": "team/j-1-p1"}, "state": "open"}

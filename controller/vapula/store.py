@@ -208,13 +208,21 @@ CREATE TABLE IF NOT EXISTS coordination_handoff_senders (
   session_id TEXT PRIMARY KEY, credential_hash TEXT NOT NULL, principal_id TEXT NOT NULL,
   repo TEXT NOT NULL, bead_id TEXT NOT NULL, database_name TEXT NOT NULL,
   gate_id TEXT NOT NULL UNIQUE, opencode_session TEXT NOT NULL,
-  workspace TEXT NOT NULL UNIQUE, created_at REAL NOT NULL);
+  workspace TEXT NOT NULL UNIQUE, source_branch TEXT NOT NULL DEFAULT '',
+  starting_sha TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS coordination_handoff_receivers (
   delegation_id TEXT PRIMARY KEY, gate_id TEXT NOT NULL UNIQUE,
   container_name TEXT NOT NULL UNIQUE, password TEXT NOT NULL,
   opencode_session TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '',
   prompt_state TEXT NOT NULL DEFAULT 'pending', prompt_input_id TEXT NOT NULL DEFAULT '',
   created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS coordination_handoff_publications (
+  delegation_id TEXT PRIMARY KEY REFERENCES coordination_delegations(id),
+  branch TEXT NOT NULL, base_sha TEXT NOT NULL, source_branch TEXT NOT NULL,
+  stage TEXT NOT NULL DEFAULT 'requested', commit_sha TEXT NOT NULL DEFAULT '',
+  pr_number INTEGER NOT NULL DEFAULT 0, pr_url TEXT NOT NULL DEFAULT '',
+  ci_state TEXT NOT NULL DEFAULT '', error_code TEXT NOT NULL DEFAULT '',
+  error_detail TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS coordination_claims (
   principal_id TEXT NOT NULL, client_ref TEXT NOT NULL, repo TEXT NOT NULL,
   session_id TEXT NOT NULL, actor TEXT NOT NULL, state TEXT NOT NULL,
@@ -303,6 +311,8 @@ MIGRATIONS = {
     # Old submitting/uncertain rows used OpenCode-generated IDs. They must not
     # be retried with a newly derived ID after upgrade.
     "coordination_handoff_receivers": {"prompt_input_id": "TEXT NOT NULL DEFAULT ''"},
+    "coordination_handoff_senders": {
+        "source_branch": "TEXT NOT NULL DEFAULT ''", "starting_sha": "TEXT NOT NULL DEFAULT ''"},
 }
 # After MIGRATIONS: an upgraded database has no api_client column until then.
 INDEXES = """
@@ -792,7 +802,7 @@ class Store:
                                               (delegation_id,)).fetchone())
 
     def coordination_handoff_bind(self, session, *, bead_id, database, gate_id, opencode_session,
-                                  workspace, clock):
+                                  workspace, source_branch="", starting_sha="", clock):
         """Only the host runtime calls this after inspecting its gate and OpenCode session."""
         with self._durable_claim_transaction() as db:
             at = clock()
@@ -805,18 +815,68 @@ class Store:
             old = db.execute("SELECT * FROM coordination_handoff_senders WHERE session_id = ?",
                              (session["id"],)).fetchone()
             identity = (session["credential_hash"], session["principal_id"], session["repo"],
-                        bead_id, database, gate_id, opencode_session, workspace)
+                        bead_id, database, gate_id, opencode_session, workspace,
+                        source_branch, starting_sha)
             if old:
                 if tuple(old[key] for key in ("credential_hash", "principal_id", "repo", "bead_id",
-                                               "database_name", "gate_id", "opencode_session", "workspace")) != identity:
+                                               "database_name", "gate_id", "opencode_session", "workspace",
+                                               "source_branch", "starting_sha")) != identity:
                     raise ValueError("coordination session is bound to another sender")
             else:
-                db.execute("INSERT INTO coordination_handoff_senders VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                           (session["id"], *identity, at))
+                db.execute("INSERT INTO coordination_handoff_senders "
+                           "(session_id, credential_hash, principal_id, repo, bead_id, database_name, "
+                           "gate_id, opencode_session, workspace, source_branch, starting_sha, created_at) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (session["id"], *identity, at))
 
     def coordination_handoff_sender(self, session_id):
         rows = self._rows("SELECT * FROM coordination_handoff_senders WHERE session_id = ?", (session_id,))
         return rows[0] if rows else None
+
+    def coordination_handoff_publication(self, delegation_id):
+        rows = self._rows("SELECT * FROM coordination_handoff_publications WHERE delegation_id = ?",
+                          (delegation_id,))
+        return rows[0] if rows else None
+
+    def coordination_handoff_publications_pending(self):
+        return self._rows("SELECT p.* FROM coordination_handoff_publications p "
+                          "WHERE p.stage NOT IN ('passed', 'failed') ORDER BY p.created_at")
+
+    def coordination_handoff_publication_request(self, delegation_id, *, source_branch,
+                                                 starting_sha, clock):
+        with self._durable_claim_transaction() as db:
+            old = db.execute("SELECT * FROM coordination_handoff_publications WHERE delegation_id = ?",
+                             (delegation_id,)).fetchone()
+            if old:
+                return dict(old)
+            row = db.execute("SELECT state FROM coordination_delegations WHERE id = ?",
+                             (delegation_id,)).fetchone()
+            receipt = db.execute("SELECT prompt_state FROM coordination_handoff_receivers "
+                                 "WHERE delegation_id = ?", (delegation_id,)).fetchone()
+            if not row or row["state"] != "released" or not receipt or receipt["prompt_state"] != "submitted":
+                raise ValueError("recipient handoff is not ready for publication")
+            at = clock()
+            db.execute("INSERT INTO coordination_handoff_publications "
+                       "(delegation_id, branch, base_sha, source_branch, created_at, updated_at) "
+                       "VALUES (?, ?, ?, ?, ?, ?)",
+                       (delegation_id, "delegation/" + delegation_id, starting_sha, source_branch, at, at))
+            return dict(db.execute("SELECT * FROM coordination_handoff_publications "
+                                   "WHERE delegation_id = ?", (delegation_id,)).fetchone())
+
+    def coordination_handoff_publication_stage(self, delegation_id, expected, stage, *,
+                                               commit_sha=None, pr_number=None, pr_url=None,
+                                               ci_state=None, error_code="", error_detail="", clock):
+        with self._durable_claim_transaction() as db:
+            fields = ["stage = ?", "error_code = ?", "error_detail = ?", "updated_at = ?"]
+            values = [stage, error_code, error_detail[:400], clock()]
+            for name, value in (("commit_sha", commit_sha), ("pr_number", pr_number),
+                                ("pr_url", pr_url), ("ci_state", ci_state)):
+                if value is not None:
+                    fields.append(name + " = ?")
+                    values.append(value)
+            changed = db.execute("UPDATE coordination_handoff_publications SET " + ", ".join(fields) +
+                                 " WHERE delegation_id = ? AND stage = ?", (*values, delegation_id, expected))
+            if changed.rowcount != 1:
+                raise ValueError("publication state changed")
 
     def coordination_delegations_pending(self):
         return self._rows("SELECT * FROM coordination_delegations "

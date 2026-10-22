@@ -191,10 +191,13 @@ class Client:
         comparison = self.request(f"/repos/{repo}/compare/{default}...{sha}") or {}
         return not comparison.get("total_commits")
 
-    def open_pull(self, repo, *, head, base, title, body):
+    def open_pull(self, repo, *, head, base, title, body, origin_only=False):
         for pull in self.request(f"/repos/{repo}/pulls?state=open&limit=50") or []:
             if ((pull.get("head") or {}).get("ref") == head
-                    and (pull.get("base") or {}).get("ref") == base):
+                    and (pull.get("base") or {}).get("ref") == base
+                    and (not origin_only or (
+                        ((pull.get("head") or {}).get("repo") or {}).get("full_name", "").casefold() == repo.casefold()
+                        and ((pull.get("base") or {}).get("repo") or {}).get("full_name", "").casefold() == repo.casefold()))):
                 return pull
         return self.request(f"/repos/{repo}/pulls", "POST",
                             {"title": title, "body": body, "head": head, "base": base})

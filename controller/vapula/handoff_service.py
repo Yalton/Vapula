@@ -15,9 +15,10 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 from fleet.opencode_docker import OpenCodeDockerWorker
-from fleet import beads, server_beads
+from fleet import beads, recovery, server_beads
 from vapula import handoff_opencode
 from vapula.handoff_runner import HandoffRunner, RunnerError, _docker
 
@@ -48,7 +49,7 @@ class LocalHandoff:
                 broker.terminate()
                 broker.wait(timeout=10)
 
-    def bind_sender(self, session_id, gate_id, opencode_session):
+    def bind_sender(self, session_id, gate_id, opencode_session, *, source_branch="", starting_sha=""):
         """Called by the trusted host after start_sender, never by a public API."""
         if self.app is None:
             raise HandoffFailure("handoff service is not attached to the API")
@@ -70,7 +71,21 @@ class LocalHandoff:
             raise HandoffFailure("sender gate does not match the live origin claim")
         self.store.coordination_handoff_bind(
             session, bead_id=gate["bead_id"], database=database, gate_id=gate_id,
-            opencode_session=opencode_session, workspace=gate["workspace"], clock=self.clock)
+            opencode_session=opencode_session, workspace=gate["workspace"],
+            source_branch=source_branch, starting_sha=starting_sha, clock=self.clock)
+
+    def request_publication(self, row):
+        """Fence a finished receiver on the next tick, then publish from the origin repo."""
+        binding = self.store.coordination_handoff_sender(row["sender_session"])
+        if not binding or not binding["source_branch"] or not binding["starting_sha"]:
+            raise HandoffFailure("sender has no trusted origin branch and starting commit")
+        if not self._recipient_session_live(row) or not self.app.can_write(row["repo"]):
+            raise HandoffFailure("recipient or origin repository is unavailable")
+        if not self.store.coordination_handoff_receiver(row["id"]):
+            raise HandoffFailure("recipient worker is unavailable")
+        return self.store.coordination_handoff_publication_request(
+            row["id"], source_branch=binding["source_branch"],
+            starting_sha=binding["starting_sha"], clock=self.clock)
 
     def supports(self, row):
         binding = self.store.coordination_handoff_sender(row["sender_session"])
@@ -235,6 +250,124 @@ class LocalHandoff:
                 except Exception:
                     # A missing broker denies writes; another tick can recover it.
                     pass
+            for publication in self.store.coordination_handoff_publications_pending():
+                try:
+                    self._publish(publication)
+                except Exception as exc:
+                    # A failed network call or interrupted verification retains
+                    # its durable stage and is safe to replay on the next tick.
+                    current = self.store.coordination_handoff_publication(publication["delegation_id"])
+                    if current is None or current["stage"] in ("passed", "failed"):
+                        continue
+                    self.store.coordination_handoff_publication_stage(
+                        publication["delegation_id"], current["stage"], current["stage"],
+                        error_code="PUBLICATION_RETRY", error_detail=f"{type(exc).__name__}: {exc}",
+                        clock=self.clock)
+
+    def _publish(self, publication):
+        delegation_id = publication["delegation_id"]
+        row = self.store.coordination_delegation(delegation_id)
+        if row is None or row["state"] != "released":
+            raise HandoffFailure("released delegation is unavailable")
+        repo, branch, stage = row["repo"], publication["branch"], publication["stage"]
+        git = self.app.engine.git
+        token = self.app.engine.token
+        if not isinstance(token, str) or not token:
+            raise HandoffFailure("origin publication credentials are unavailable")
+        trusted = self.root / delegation_id / "publication"
+        if stage == "requested":
+            receipt = self.store.coordination_handoff_receiver(delegation_id)
+            if not receipt:
+                raise HandoffFailure("recipient worker record is missing")
+            checkpoint = self.runner.checkpoint(receipt["gate_id"])
+            if checkpoint["state"] != "drained":
+                return
+            _, bead, _ = self._source(row)
+            if not self._ready(bead, row["receiver_actor"]):
+                raise HandoffFailure("origin Bead owner or blockers changed before publication")
+            remote = git.request(f"/repos/{repo}/branches/" + quote(publication["source_branch"], safe=""))
+            if (remote.get("commit") or {}).get("id") != publication["base_sha"]:
+                raise HandoffFailure("origin branch changed after sender checkout")
+            candidate = recovery.import_candidate(
+                row["workspace"], trusted, git.clone_url(repo), branch, token=token,
+                starting_sha=publication["base_sha"])
+            if candidate is None or not candidate.changed:
+                self.store.coordination_handoff_publication_stage(
+                    delegation_id, stage, "failed", error_code="NO_CHANGE",
+                    error_detail="recipient made no publishable changes", clock=self.clock)
+                return
+            if recovery.publication_rejected(candidate):
+                self.store.coordination_handoff_publication_stage(
+                    delegation_id, stage, "failed", error_code="CANDIDATE_REJECTED",
+                    error_detail=candidate.detail, clock=self.clock)
+                return
+            settings = git.settings(repo)
+            verified = recovery.verify(candidate, settings["verify_command"],
+                                       timeout_seconds=settings.get("verify_timeout_seconds"))
+            if not verified.passed:
+                self.store.coordination_handoff_publication_stage(
+                    delegation_id, stage, "failed", error_code="VERIFICATION_FAILED",
+                    error_detail=verified.detail, clock=self.clock)
+                return
+            sha = recovery.commit(candidate, f"Handoff {row['bead_id']} ({delegation_id})")
+            # SQLite can retain a committed stage after power loss only if the
+            # referenced Git commit and checkout have reached disk first.
+            self._sync_tree(trusted)
+            self._sync_dir(trusted.parent)
+            self.store.coordination_handoff_publication_stage(
+                delegation_id, stage, "committed", commit_sha=sha, clock=self.clock)
+            publication = self.store.coordination_handoff_publication(delegation_id)
+            stage = "committed"
+        if stage == "committed":
+            self._require_publishable_origin(row, publication)
+            if not trusted.is_dir():
+                raise HandoffFailure("verified origin publication checkout is missing")
+            recovery.push(trusted, branch, token=token, remote_url=git.clone_url(repo),
+                          sha=publication["commit_sha"])
+            self.store.coordination_handoff_publication_stage(
+                delegation_id, stage, "pushed", clock=self.clock)
+            stage = "pushed"
+        if stage == "pushed":
+            self._require_publishable_origin(row, publication)
+            base = git.settings(repo)["integration_branch"]
+            pull = git.open_pull(repo, head=branch, base=base, origin_only=True,
+                                 title=f"Handoff {row['bead_id']}",
+                                 body=f"Delegation {delegation_id} for Bead {row['bead_id']}.\n\n{row['reason']}")
+            self.store.coordination_handoff_publication_stage(
+                delegation_id, stage, "pr", pr_number=pull["number"],
+                pr_url=pull.get("html_url") or "", clock=self.clock)
+            publication = self.store.coordination_handoff_publication(delegation_id)
+            stage = "pr"
+        if stage == "pr":
+            pull = git.pull(repo, publication["pr_number"])
+            if ((pull.get("head") or {}).get("ref") != branch or
+                    (pull.get("head") or {}).get("sha") != publication["commit_sha"] or
+                    (pull.get("base") or {}).get("ref") != git.settings(repo)["integration_branch"] or
+                    ((pull.get("head") or {}).get("repo") or {}).get("full_name", "").casefold()
+                    != repo.casefold() or
+                    ((pull.get("base") or {}).get("repo") or {}).get("full_name", "").casefold()
+                    != repo.casefold()):
+                raise HandoffFailure("origin pull request identity changed")
+            ci = git.check_state(repo, publication["commit_sha"])
+            if ci in ("green", "red"):
+                self.store.coordination_handoff_publication_stage(
+                    delegation_id, stage, "passed" if ci == "green" else "failed",
+                    ci_state=ci, error_code="" if ci == "green" else "CI_FAILED",
+                    error_detail="" if ci == "green" else "origin CI failed", clock=self.clock)
+            elif ci != publication["ci_state"]:
+                self.store.coordination_handoff_publication_stage(
+                    delegation_id, stage, stage, ci_state=ci, clock=self.clock)
+
+    def _require_publishable_origin(self, row, publication):
+        _, bead, _ = self._source(row)
+        if not self._ready(bead, row["receiver_actor"]):
+            raise HandoffFailure("origin Bead owner or blockers changed before publication")
+        if not self.app.can_write(row["repo"]):
+            raise HandoffFailure("origin repository is no longer writable")
+        remote = self.app.engine.git.request(
+            f"/repos/{row['repo']}/branches/" + quote(publication["source_branch"], safe=""))
+        if (remote.get("commit") or {}).get("id") != publication["base_sha"]:
+            raise HandoffFailure("origin branch changed after sender checkout")
 
     def _launch_recipient(self, row, database):
         workspace = Path(row["workspace"]).resolve(strict=True)
@@ -286,6 +419,10 @@ class LocalHandoff:
         self.store.coordination_handoff_receiver_started(row["id"], session, worker.endpoint)
 
     def _recover_released_broker(self, row):
+        # A publication request is a receiver completion fence. Never reopen
+        # its write gate while the controller verifies or publishes the tree.
+        if self.store.coordination_handoff_publication(row["id"]):
+            return
         receipt = self.store.coordination_handoff_receiver(row["id"])
         if receipt and (receipt["prompt_state"] == "submitting" or
                         (receipt["prompt_state"] == "uncertain" and

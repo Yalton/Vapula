@@ -86,8 +86,10 @@ docker build -f adapters/opencode-vapula/strict-image.Dockerfile \
 ```
 
 Use `python:3.13-slim` as the writer image for the local pilot, and keep the
-broker socket directory and ledger outside the writable project. Origin CI/PR
-publication remains in the broader delegation epic. The coordinator records an
+broker socket directory and ledger outside the writable project. After the
+recipient finishes, it calls the delegation's `/publish` endpoint. The
+coordinator fences writes, verifies the origin checkout and opens an origin PR;
+the delegation GET reports its CI state. The coordinator records an
 OpenCode input ID before sending the first recipient prompt. After a crash it
 checks the recipient inbox and transcript, then retries only with that same ID.
 Older uncertain handoffs have no recorded ID: the coordinator adopts a matching
