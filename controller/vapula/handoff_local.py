@@ -89,7 +89,7 @@ def run(args, *, stop_event=None):
     handoff = LocalHandoff(store, runner, settings["stateRoot"], image=settings["image"],
                            writer_image=settings["writerImage"], plugin_dir=settings["pluginDir"],
                            model_config=settings["modelConfig"], network=settings.get("network", "bridge"))
-    server.App(cfg, store, SimpleNamespace(git=client), wake=threading.Event(), ui_dir=None,
+    server.App(cfg, store, SimpleNamespace(git=client, token=gitea_token), wake=threading.Event(), ui_dir=None,
                can_write=client.can_write, resolve_coord_repo=client.canonical_repo, handoff=handoff)
     broker = worker = None
     session = None
@@ -104,7 +104,7 @@ def run(args, *, stop_event=None):
         gate_id = "sender-" + session["sessionId"]
         source_root = Path(settings["stateRoot"]).resolve().parent / "vapula-handoff-senders"
         workspace = source_root / session["sessionId"]
-        recovery.prepare(workspace, client.clone_url(repo), branch, token=gitea_token)
+        _, starting_sha = recovery.prepare(workspace, client.clone_url(repo), branch, token=gitea_token)
         runner.register(gate_id, database, args.bead, principal.beads_actor,
                         recipient.beads_actor, workspace, settings["writerImage"])
         broker_dir = workspace.parent / (session["sessionId"] + ".broker")
@@ -113,7 +113,8 @@ def run(args, *, stop_event=None):
             runner, gate_id, workspace, settings["image"], broker_dir, broker_token,
             settings["pluginDir"], settings["modelConfig"],
             network=settings.get("network", "bridge")))
-        handoff.bind_sender(session["sessionId"], gate_id, opencode_session)
+        handoff.bind_sender(session["sessionId"], gate_id, opencode_session,
+                            source_branch=branch, starting_sha=starting_sha)
         receipt_path = Path(args.receipt).resolve()
         if receipt_path.is_relative_to(workspace):
             raise RuntimeError("sender receipt must be outside the writable checkout")

@@ -742,6 +742,7 @@ class RealServerTests(_RealServerCase):
 
     def test_local_delegation_accept_drains_sender_and_starts_origin_recipient(self):
         import httpx
+        from types import SimpleNamespace
         image = "vapula-opencode-handoff:v2.0.32"
         if not shutil.which("docker") or subprocess.run(
                 ["docker", "image", "inspect", image], capture_output=True, timeout=15).returncode:
@@ -757,6 +758,12 @@ class RealServerTests(_RealServerCase):
             (workspace / "README.md").write_text("origin\n")
             subprocess.run(["git", "-C", str(workspace), "add", "README.md"], check=True)
             subprocess.run(["git", "-C", str(workspace), "commit", "-qm", "initial"], check=True)
+            source_branch = subprocess.run(["git", "-C", str(workspace), "branch", "--show-current"],
+                                           check=True, capture_output=True, text=True).stdout.strip()
+            starting_sha = subprocess.run(["git", "-C", str(workspace), "rev-parse", "HEAD"],
+                                          check=True, capture_output=True, text=True).stdout.strip()
+            origin = self.root / "source-origin.git"
+            subprocess.run(["git", "clone", "--bare", "-q", str(workspace), str(origin)], check=True)
             (workspace / "writer.py").write_text(
                 "import os,time\nfrom pathlib import Path\n"
                 "os.setsid()\nPath('/workspace/started').write_text('yes')\n"
@@ -827,8 +834,45 @@ class RealServerTests(_RealServerCase):
                     vapula_config.CoordinationPrincipal("receiver", hashlib.sha256(token_b.encode()).hexdigest(),
                                                          ("yalt/*",), ("register", "delegate:accept"), beads_actor="receiver"),
                 )))
-            engine = MagicMock()
-            engine.git.settings.return_value = {"beads": {"database": "itest"}}
+            class OriginGitea:
+                def __init__(self):
+                    self.opened = []
+                    self.created_pull = None
+
+                def settings(self, repo):
+                    assert repo == "yalt/source"
+                    return {"beads": {"database": "itest"}, "integration_branch": source_branch,
+                            "verify_command": "test -f recipient.txt"}
+
+                def clone_url(self, repo):
+                    assert repo == "yalt/source"
+                    return str(origin)
+
+                def request(self, path):
+                    assert path == f"/repos/yalt/source/branches/{source_branch}"
+                    return {"commit": {"id": starting_sha}}
+
+                def open_pull(self, repo, *, head, base, title, body, origin_only=False):
+                    assert origin_only
+                    if self.created_pull is not None:
+                        return self.created_pull
+                    self.opened.append((repo, head, base))
+                    sha = subprocess.run(["git", "-C", str(origin), "rev-parse", "refs/heads/" + head],
+                                         check=True, capture_output=True, text=True).stdout.strip()
+                    self.created_pull = {"number": 1, "html_url": "https://gitea.test/yalt/source/pulls/1",
+                                         "head": {"ref": head, "sha": sha, "repo": {"full_name": repo}},
+                                         "base": {"ref": base, "repo": {"full_name": repo}}}
+                    return self.created_pull
+
+                def pull(self, repo, number):
+                    assert repo == "yalt/source" and number == 1
+                    return self.created_pull
+
+                def check_state(self, repo, sha):
+                    assert repo == "yalt/source" and sha == self.created_pull["head"]["sha"]
+                    return "green"
+
+            engine = SimpleNamespace(git=OriginGitea(), token="test-token")
             app = vapula_server.App(cfg, service.store, engine, wake=threading.Event(), ui_dir=None,
                                     resolve_coord_repo=lambda repo: repo, handoff=service)
             ready = []
@@ -852,12 +896,12 @@ class RealServerTests(_RealServerCase):
                 with response:
                     return response.status, json.load(response)
 
-            def register(token, instance):
+            def register(token, instance, repo="yalt/source"):
                 return call("POST", "/api/v1/coordination/sessions", token, {
                     "schemaVersion": 1, "instanceId": instance, "runtime": "opencode",
-                    "repository": "yalt/source"})[1]
+                    "repository": repo})[1]
 
-            sender, receiver = register(token_a, "sender"), register(token_b, "receiver")
+            sender, receiver = register(token_a, "sender"), register(token_b, "receiver", "yalt/receiver-home")
             broker_dir = self.root / "sender-broker"
             broker_dir.mkdir()
             broker_dir.chmod(0o755)
@@ -881,7 +925,8 @@ class RealServerTests(_RealServerCase):
                 runner, "source-gate", workspace, image, broker_dir, sender_token, plugin,
                 model_config, network="bridge"))
             self.addCleanup(asyncio.run, worker.stop())
-            service.bind_sender(sender["sessionId"], "source-gate", session)
+            service.bind_sender(sender["sessionId"], "source-gate", session,
+                                source_branch=source_branch, starting_sha=starting_sha)
             with httpx.Client(auth=("opencode", worker.password), timeout=10) as http:
                 posted = http.post(worker.endpoint + "/api/session/" + session + "/prompt",
                                    json={"text": "sender detached write"})
@@ -1020,6 +1065,87 @@ class RealServerTests(_RealServerCase):
                 self.assertLess(time.monotonic(), deadline, "released broker did not recover")
                 time.sleep(.05)
             self.assertEqual(again.read_text(), "again")
+            publish_path = f'/api/v1/coordination/delegations/{offer["delegationId"]}/publish'
+            self.assertEqual(call("POST", publish_path, sender["sessionToken"], {})[0], 403)
+            status, requested = call("POST", publish_path, receiver["sessionToken"], {})
+            self.assertEqual((status, requested["publication"]["stage"]), (202, "requested"))
+            self.assertEqual(call("POST", publish_path, receiver["sessionToken"], {})[1]["publication"]["stage"],
+                             "requested")
+            self.assertEqual(call("DELETE", "/api/v1/coordination/sessions/" + receiver["sessionId"],
+                                  receiver["sessionToken"])[0], 200)
+            publication_id = offer["delegationId"]
+            sync_order = []
+            real_sync = recovered._sync_tree
+            real_stage = service.store.coordination_handoff_publication_stage
+            real_source = recovered._source
+            source_reads = 0
+            def owner_changed_after_verification(row):
+                nonlocal source_reads
+                source_reads += 1
+                database, bead, binding = real_source(row)
+                if source_reads > 1:
+                    bead = {**bead, "assignee": "someone-else"}
+                return database, bead, binding
+            def record_sync(path):
+                sync_order.append("sync")
+                return real_sync(path)
+            def record_stage(*args, **kwargs):
+                if args[2] == "committed":
+                    sync_order.append("committed")
+                return real_stage(*args, **kwargs)
+            with patch.object(recovered, "_source", side_effect=owner_changed_after_verification), \
+                 patch.object(recovered, "_sync_tree", side_effect=record_sync), \
+                 patch.object(service.store, "coordination_handoff_publication_stage", side_effect=record_stage):
+                with self.assertRaisesRegex(handoff_service.HandoffFailure, "owner or blockers changed"):
+                    recovered._publish(service.store.coordination_handoff_publication(publication_id))
+            self.assertEqual(sync_order, ["sync", "committed"])
+            self.assertEqual(service.store.coordination_handoff_publication(publication_id)["stage"], "committed")
+            self.assertFalse(subprocess.run(["git", "-C", str(origin), "show-ref", "--verify", "--quiet",
+                                             "refs/heads/delegation/" + publication_id]).returncode == 0)
+            def blocked_origin(row):
+                database, bead, binding = real_source(row)
+                return database, {**bead, "dependencies": [
+                    {"dependency_type": "blocks", "status": "open"}]}, binding
+            with patch.object(recovered, "_source", side_effect=blocked_origin):
+                with self.assertRaisesRegex(handoff_service.HandoffFailure, "owner or blockers changed"):
+                    recovered._publish(service.store.coordination_handoff_publication(publication_id))
+            self.assertFalse(engine.git.opened)
+            created_pull = engine.git.open_pull
+            def lost_pull_reply(*args, **kwargs):
+                created_pull(*args, **kwargs)
+                raise ConnectionError("PR created but reply lost")
+            with patch.object(engine.git, "open_pull", side_effect=lost_pull_reply):
+                recovered.tick()
+            self.assertEqual(service.store.coordination_handoff_publication(offer["delegationId"])["stage"],
+                             "pushed")
+            publish_recovered = handoff_service.LocalHandoff(
+                service.store, handoff_runner.HandoffRunner(runner.path), service.root,
+                image=image, writer_image="python:3.13-slim", plugin_dir=plugin,
+                model_config=model_config)
+            self.addCleanup(publish_recovered.close)
+            publish_recovered.app = app
+            app.handoff = publish_recovered
+            deadline = time.monotonic() + 120
+            while True:
+                publish_recovered.tick()
+                publication = service.store.coordination_handoff_publication(offer["delegationId"])
+                if publication["stage"] in ("passed", "failed"):
+                    break
+                self.assertLess(time.monotonic(), deadline, publication)
+                time.sleep(.1)
+            self.assertEqual(publication["stage"], "passed", publication["error_detail"])
+            self.assertEqual(engine.git.opened,
+                             [("yalt/source", "delegation/" + offer["delegationId"], source_branch)])
+            pushed = subprocess.run(
+                ["git", "-C", str(origin), "show",
+                 "delegation/" + offer["delegationId"] + ":recipient.txt"],
+                check=True, capture_output=True, text=True).stdout
+            self.assertEqual(pushed, "recipient")
+            self.assertEqual(runner.gate("recipient-" + offer["delegationId"])["state"], "drained")
+            published = call("GET", f'/api/v1/coordination/delegations/{offer["delegationId"]}',
+                             sender["sessionToken"])[1]["publication"]
+            self.assertEqual((published["stage"], published["ciState"], published["pullNumber"]),
+                             ("passed", "green", 1))
 
     def test_supervised_foreground_and_failed_commands_drain(self):
         if not shutil.which("docker") or subprocess.run(

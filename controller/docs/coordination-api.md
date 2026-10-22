@@ -36,9 +36,21 @@ request using it returns `CLIENT_REF_CONFLICT`. Sender and recipient can read
 `GET /api/v1/coordination/delegations/{id}`; the recipient can call
 `POST /api/v1/coordination/delegations/{id}/decline`.
 
-`POST /api/v1/coordination/delegations/{id}/accept` currently returns
-`UNSUPPORTED_RUNTIME` and does not change Beads ownership. The handoff gate remains closed
-until the sender pause and origin workspace execution path are verified.
+`POST /api/v1/coordination/delegations/{id}/accept` releases only a trusted
+local OpenCode handoff sender after its supervised writes drain, the origin
+Bead transfer succeeds, and the recipient starts in an isolated origin checkout.
+Other runtimes return `UNSUPPORTED_RUNTIME` without changing ownership.
+
+When that recipient has finished editing, it calls
+`POST /api/v1/coordination/delegations/{id}/publish` with `{}`. The coordinator
+fences and drains its write gate, imports the result into a fresh controller
+checkout, runs the origin repository's verification command, pushes a stable
+`delegation/{id}` branch to the origin repository, and opens an origin PR. The
+same request replays the durable publication; a lost PR reply is reconciled by
+branch identity. `GET /api/v1/coordination/delegations/{id}` includes the
+publication stage, PR URL, CI state, and any error. A PR remains for normal
+review and merge; green CI alone does not merge it. Handoffs bound before the
+origin branch and starting commit were recorded cannot publish automatically.
 
 The local `python3 -m vapula.handoff_runner` prototype provides a narrower
 checkpoint proof for commands submitted through it. `register` binds a sender,
@@ -48,11 +60,9 @@ that workspace. `admit` reserves a command before starting its container.
 detached descendants, then removes its verified stopped container. A restart
 reads the same ledger; ambiguous starts and unavailable Docker stay blocked.
 The real Docker/Beads test performs guarded transfer only after this checkpoint
-returns `drained`. OpenCode's own writable paths are not routed through the
-runner yet, so its checkpoint is **not** a live-handoff credential and the API
-accept route stays disabled. A future host integration must use one trusted
-ledger per workspace host and prevent other writable paths to the checkout;
-separate ledgers cannot fence one another.
+returns `drained`. The strict OpenCode host adapter mounts the project read-only
+and routes writes through this runner. It uses one trusted ledger per workspace
+host; separate ledgers cannot fence one another.
 
 ## Shared Beads claims
 
