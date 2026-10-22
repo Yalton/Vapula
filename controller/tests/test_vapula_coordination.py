@@ -589,20 +589,46 @@ class SharedBeadsApiTests(unittest.TestCase):
             self.assertEqual(self.call("POST", "/api/v1/coordination/beads/claim",
                                        owner["sessionToken"], claim)[1]["code"], "CLAIM_UNCERTAIN")
         self.assertEqual(self.store.coordination_claim("workstation", "lost-reply")["state"], "pending")
+        reservation = self.store.coordination_claim("workstation", "lost-reply")
+        with patch("vapula.server.server_beads.claim_receipt", return_value={
+                "request_id": reservation["request_token"], "actor": "unrelated",
+                "issue_id": "watchtower-123"}):
+            status, body = self.call("POST", "/api/v1/coordination/beads/claim",
+                                     owner["sessionToken"], claim)
+            self.assertEqual((status, body["code"]), (409, "CLAIM_UNCERTAIN"))
+        self.assertEqual(self.store.coordination_claim("workstation", "lost-reply")["state"], "pending")
         for failure in (server.server_beads.NotEnrolled, server.server_beads.Unreachable):
             with (patch("vapula.server.server_beads.existing_stub", side_effect=failure) as probe,
+                  patch("vapula.server.server_beads.claim_receipt", side_effect=failure) as receipt_lookup,
                   patch("vapula.server.server_beads.run_existing") as claim_command):
                 for ref in ("lost-reply", "new-request"):
                     status, body = self.call("POST", "/api/v1/coordination/beads/claim",
                                              owner["sessionToken"], {**claim, "clientRef": ref})
                     self.assertEqual((status, body["code"]), (409, "CLAIM_UNCERTAIN"))
                 probe.assert_not_called()
+                receipt_lookup.assert_called_once()
                 claim_command.assert_not_called()
+
+    def test_claim_replay_rejects_changed_database_binding(self):
+        _, owner = self.register("owner")
+        path = "/api/v1/coordination/beads/claim"
+        claim = {"repository": "yalt/watchtower", "clientRef": "bound-claim"}
+        with patch("vapula.server.server_beads.existing_stub"), patch(
+                "vapula.server.server_beads.run_existing", return_value="[]"):
+            self.assertEqual(self.call("POST", path, owner["sessionToken"], claim)[0], 200)
+        self.assertEqual(self.store.coordination_claim("workstation", "bound-claim")["database_name"],
+                         "watchtower")
+        self.app.engine.git.settings.return_value = {"beads": {"database": "other-database"}}
+        with patch("vapula.server.server_beads.run_existing_json") as read_other:
+            status, body = self.call("POST", path, owner["sessionToken"], claim)
+            self.assertEqual((status, body["code"]), (409, "CLIENT_REF_CONFLICT"))
+            read_other.assert_not_called()
 
     def test_blank_claim_reply_is_uncertain_but_explicit_empty_list_is_final(self):
         _, owner = self.register("owner")
         path = "/api/v1/coordination/beads/claim"
-        with patch("vapula.server.server_beads.existing_stub"), patch(
+        with patch("vapula.server.server_beads.claim_receipt", return_value=None), patch(
+                "vapula.server.server_beads.existing_stub"), patch(
                 "vapula.server.server_beads.run_existing", return_value="") as claim_command:
             first = {"repository": "yalt/watchtower", "clientRef": "blank-reply"}
             self.assertEqual(self.call("POST", path, owner["sessionToken"], first)[1]["code"],
@@ -632,7 +658,8 @@ class SharedBeadsApiTests(unittest.TestCase):
         _, owner = self.register("owner")
         path = "/api/v1/coordination/beads/claim"
         body = {"repository": "yalt/watchtower", "clientRef": "null-row"}
-        with patch("vapula.server.server_beads.existing_stub"), patch(
+        with patch("vapula.server.server_beads.claim_receipt", return_value=None), patch(
+                "vapula.server.server_beads.existing_stub"), patch(
                 "vapula.server.server_beads.run_existing", return_value="[null]") as claim_command:
             self.assertEqual(self.call("POST", path, owner["sessionToken"], body)[1]["code"],
                              "CLAIM_UNCERTAIN")

@@ -18,7 +18,8 @@ def inspect(path, principal, client_ref, database):
     uri = Path(path).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
-        row = db.execute("SELECT principal_id, client_ref, repo, actor, state, bead_id, created_at "
+        row = db.execute("SELECT principal_id, client_ref, repo, actor, state, bead_id, "
+                         "database_name, request_token, created_at "
                          "FROM coordination_claims WHERE principal_id = ? AND client_ref = ?",
                          (principal, client_ref)).fetchone()
     if row is None:
@@ -27,6 +28,14 @@ def inspect(path, principal, client_ref, database):
     result = {"reservation": claim, "operatorSuppliedDatabase": database, "outcome": claim["state"]}
     if claim["state"] != "pending":
         return result
+    if claim["request_token"] and claim["database_name"] == database:
+        receipt = server_beads.claim_receipt(database, claim["request_token"])
+        if receipt is not None:
+            result["requestReceipt"] = receipt
+            result["receiptMatches"] = (receipt.get("request_id") == claim["request_token"]
+                                         and receipt.get("actor") == claim["actor"]
+                                         and isinstance(receipt.get("issue_id"), str)
+                                         and bool(receipt["issue_id"]))
     # Current ownership is useful to investigate, but it cannot identify which
     # request caused a claim. A direct bd client can use the same actor.
     raw = server_beads.run_existing(
@@ -41,8 +50,9 @@ def inspect(path, principal, client_ref, database):
                             "assignee": item.get("assignee"), "status": item.get("status")}
                            for item in rows if item.get("assignee") == claim["actor"]
                            and item.get("status") == "in_progress"]
-    result["reason"] = ("Beads ownership does not identify the clientRef that made the claim; "
-                        "the reservation remains pending and no new claim was issued")
+    result["reason"] = ("Matching Beads request receipt found; retry the claim API to reconcile"
+                        if result.get("receiptMatches") else
+                        "Beads ownership alone does not identify the clientRef; the reservation remains pending")
     return result
 
 
