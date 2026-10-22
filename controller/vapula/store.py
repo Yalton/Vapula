@@ -213,7 +213,7 @@ CREATE TABLE IF NOT EXISTS coordination_handoff_receivers (
   delegation_id TEXT PRIMARY KEY, gate_id TEXT NOT NULL UNIQUE,
   container_name TEXT NOT NULL UNIQUE, password TEXT NOT NULL,
   opencode_session TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '',
-  prompt_state TEXT NOT NULL DEFAULT 'pending',
+  prompt_state TEXT NOT NULL DEFAULT 'pending', prompt_input_id TEXT NOT NULL DEFAULT '',
   created_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS coordination_claims (
   principal_id TEXT NOT NULL, client_ref TEXT NOT NULL, repo TEXT NOT NULL,
@@ -300,6 +300,9 @@ MIGRATIONS = {
     # exposing the same instruction to read_inbox or another worker attempt.
     "agent_messages": {"tool_send": "INTEGER", "push_attempt": "INTEGER", "push_id": "TEXT",
                        "push_turn_id": "TEXT NOT NULL DEFAULT ''"},
+    # Old submitting/uncertain rows used OpenCode-generated IDs. They must not
+    # be retried with a newly derived ID after upgrade.
+    "coordination_handoff_receivers": {"prompt_input_id": "TEXT NOT NULL DEFAULT ''"},
 }
 # After MIGRATIONS: an upgraded database has no api_client column until then.
 INDEXES = """
@@ -863,11 +866,31 @@ class Store:
                           (delegation_id,))
         return rows[0] if rows else None
 
-    def coordination_handoff_prompt_transition(self, delegation_id, expected, state):
+    def coordination_handoff_prompt_transition(self, delegation_id, expected, state, *, prompt_id=None):
+        if (expected, state) == ("pending", "submitting") and not prompt_id:
+            raise ValueError("recipient prompt needs a durable input ID before submission")
+        if state == "submitted" and not prompt_id:
+            raise ValueError("recipient prompt needs a verified input ID")
         with self._durable_claim_transaction() as db:
-            changed = db.execute("UPDATE coordination_handoff_receivers SET prompt_state = ? "
-                                 "WHERE delegation_id = ? AND prompt_state = ?",
-                                 (state, delegation_id, expected))
+            if (expected, state) == ("pending", "submitting"):
+                changed = db.execute("UPDATE coordination_handoff_receivers "
+                                     "SET prompt_state = ?, prompt_input_id = ? "
+                                     "WHERE delegation_id = ? AND prompt_state = ? AND prompt_input_id = ''",
+                                     (state, prompt_id, delegation_id, expected))
+            elif state == "submitted":
+                changed = db.execute("UPDATE coordination_handoff_receivers "
+                                     "SET prompt_state = ?, prompt_input_id = ? "
+                                     "WHERE delegation_id = ? AND prompt_state = ? "
+                                     "AND prompt_input_id IN ('', ?)",
+                                     (state, prompt_id, delegation_id, expected, prompt_id))
+            else:
+                changed = db.execute("UPDATE coordination_handoff_receivers SET prompt_state = ? "
+                                     "WHERE delegation_id = ? AND prompt_state = ?",
+                                     (state, delegation_id, expected))
+            if changed.rowcount == 1 and state == "submitted":
+                db.execute("UPDATE coordination_delegations SET error_code = '', error_detail = '' "
+                           "WHERE id = ? AND state = 'released' "
+                           "AND error_code = 'RECIPIENT_PROMPT_UNCERTAIN'", (delegation_id,))
             return changed.rowcount == 1
 
     def coordination_handoff_prompt_uncertain(self, delegation_id, *, clock):

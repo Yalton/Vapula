@@ -87,8 +87,10 @@ docker build -f adapters/opencode-vapula/strict-image.Dockerfile \
 
 Use `python:3.13-slim` as the writer image for the local pilot, and keep the
 broker socket directory and ledger outside the writable project. Origin CI/PR
-publication and automatic recovery from an uncertain first prompt remain in
-the broader delegation epic. If the coordinator cannot confirm the initial
-prompt after a crash or network failure, the delegation reports
-`RECIPIENT_PROMPT_UNCERTAIN`. Inspect the recipient session before submitting
-any manual retry; the coordinator will not send that prompt a second time.
+publication remains in the broader delegation epic. The coordinator records an
+OpenCode input ID before sending the first recipient prompt. After a crash it
+checks the recipient inbox and transcript, then retries only with that same ID.
+Older uncertain handoffs have no recorded ID: the coordinator adopts a matching
+prompt found in the recipient session, or leaves `RECIPIENT_PROMPT_UNCERTAIN`
+visible for operator inspection. Do not manually resend an uncertain prompt
+without checking that session.

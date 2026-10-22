@@ -915,11 +915,26 @@ class RealServerTests(_RealServerCase):
             restarted.app = app
             app.handoff = restarted
             deadline = time.monotonic() + 35
-            while service.store.coordination_delegation(offer["delegationId"])["state"] != "released":
-                self.assertLess(time.monotonic(), deadline,
-                                service.store.coordination_delegation(offer["delegationId"])["error_detail"])
-                restarted.tick()
-                time.sleep(.1)
+            with patch.object(restarted, "_deliver_prompt"):
+                while service.store.coordination_delegation(offer["delegationId"])["state"] != "released":
+                    self.assertLess(time.monotonic(), deadline,
+                                    service.store.coordination_delegation(offer["delegationId"])["error_detail"])
+                    restarted.tick()
+                    time.sleep(.1)
+            # Crash after the durable submitting marker but before the POST.
+            # Recovery must use that handoff's stable input ID, not a new input.
+            self.assertTrue(service.store.coordination_handoff_prompt_transition(
+                offer["delegationId"], "pending", "submitting",
+                prompt_id=restarted._prompt_id(service.store.coordination_delegation(offer["delegationId"]))))
+            restarted.close()
+            restarted = handoff_service.LocalHandoff(
+                service.store, handoff_runner.HandoffRunner(runner.path), service.root,
+                image=image, writer_image="python:3.13-slim", plugin_dir=plugin,
+                model_config=model_config)
+            self.addCleanup(restarted.close)
+            restarted.app = app
+            app.handoff = restarted
+            restarted.tick()
             self.assertEqual(server_beads.show("itest", bead_id)["assignee"], "receiver")
             receipt = service.store.coordination_handoff_receiver(offer["delegationId"])
             self.addCleanup(subprocess.run, ["docker", "rm", "--force", receipt["container_name"]],
@@ -943,6 +958,19 @@ class RealServerTests(_RealServerCase):
             self.assertEqual(target.read_text(), "recipient")
             self.assertEqual(service.store.coordination_handoff_receiver(offer["delegationId"])["prompt_state"],
                              "submitted")
+            # Model a crash after OpenCode admitted the POST but before the
+            # coordinator committed success. A restarted coordinator observes
+            # the same user input and does not trigger another execution.
+            self.assertTrue(service.store.coordination_handoff_prompt_transition(
+                offer["delegationId"], "submitted", "submitting"))
+            restarted._prompt_uncertain(service.store.coordination_delegation(offer["delegationId"]))
+            original_user = recipient.get(receipt["endpoint"] + "/api/session/" +
+                                          receipt["opencode_session"] + "/message",
+                                          params={"type": "user"})
+            original_user.raise_for_status()
+            prompt = restarted._prompt_text(service.store.coordination_delegation(offer["delegationId"]))
+            self.assertEqual(sum(item.get("text") == prompt
+                                 for item in original_user.json()["data"]), 1)
             self.assertFalse((workspace / "recipient.txt").exists())
             self.assertEqual(call("POST", accept_path, receiver["sessionToken"])[0], 200)
             restarted.close()
@@ -953,6 +981,16 @@ class RealServerTests(_RealServerCase):
             self.addCleanup(recovered.close)
             recovered.app = app
             app.handoff = recovered
+            recovered.tick()
+            self.assertEqual(service.store.coordination_handoff_receiver(offer["delegationId"])["prompt_state"],
+                             "submitted")
+            self.assertEqual(service.store.coordination_delegation(offer["delegationId"])["error_code"], "")
+            after_recovery = recipient.get(receipt["endpoint"] + "/api/session/" +
+                                           receipt["opencode_session"] + "/message",
+                                           params={"type": "user"})
+            after_recovery.raise_for_status()
+            self.assertEqual(sum(item.get("text") == prompt
+                                 for item in after_recovery.json()["data"]), 1)
             with patch.object(recovered, "_source", side_effect=RuntimeError("temporary Beads outage")):
                 recovered.tick()
             self.assertEqual(runner.gate("recipient-" + offer["delegationId"])["state"], "held")

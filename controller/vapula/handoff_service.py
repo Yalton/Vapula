@@ -326,25 +326,134 @@ class LocalHandoff:
         self._ensure_broker(receipt["gate_id"], broker_dir / "handoff.sock", token_file)
         self._deliver_prompt(row, receipt)
 
+    @staticmethod
+    def _prompt_id(row):
+        # The delegation ID is durable and unique. OpenCode v2 treats a repeated
+        # prompt with this ID as the same admitted input, including after restart.
+        return "msg_" + row["id"][3:]
+
+    @staticmethod
+    def _prompt_text(row):
+        return (f"Handoff {row['id']}: continue Bead {row['bead_id']} in origin repository "
+                f"{row['repo']}. {row['reason']}")
+
+    @staticmethod
+    def _matching_prompt(item, prompt_id, prompt, session):
+        if not isinstance(item, dict) or item.get("id") != prompt_id or item.get("type") != "user":
+            return False
+        # Inbox receipts and projected transcript messages have different v2
+        # shapes. Both endpoints are scoped to the selected session.
+        if "payload" in item:
+            return (item.get("sessionID") == session and isinstance(item["payload"], dict)
+                    and item["payload"].get("text") == prompt)
+        return item.get("text") == prompt
+
+    def _inspect_prompt(self, http, receipt, prompt_id, prompt):
+        base = receipt["endpoint"] + "/api/session/" + receipt["opencode_session"]
+        inbox = http.get(base + "/inbox")
+        inbox.raise_for_status()
+        items = inbox.json().get("data")
+        if not isinstance(items, list):
+            raise HandoffFailure("recipient inbox response is invalid")
+        for item in items:
+            if isinstance(item, dict) and item.get("id") == prompt_id:
+                if not self._matching_prompt(item, prompt_id, prompt, receipt["opencode_session"]):
+                    raise HandoffFailure("recipient prompt identity has different content")
+                return True
+        message = http.get(base + "/message/" + prompt_id)
+        if message.status_code == 404:
+            return False
+        message.raise_for_status()
+        if not self._matching_prompt(message.json().get("data"), prompt_id, prompt,
+                                     receipt["opencode_session"]):
+            raise HandoffFailure("recipient prompt identity has different content")
+        return True
+
+    def _inspect_legacy_prompt(self, http, receipt, prompt):
+        """Find a pre-ID admission; never infer that an absent one is safe to resend."""
+        base = receipt["endpoint"] + "/api/session/" + receipt["opencode_session"]
+        found = set()
+        inbox = http.get(base + "/inbox")
+        inbox.raise_for_status()
+        items = inbox.json().get("data")
+        if not isinstance(items, list):
+            raise HandoffFailure("recipient inbox response is invalid")
+        for item in items:
+            if (isinstance(item, dict) and item.get("type") == "user" and
+                    item.get("sessionID") == receipt["opencode_session"] and
+                    isinstance(item.get("payload"), dict) and item["payload"].get("text") == prompt):
+                found.add(item.get("id"))
+        cursor = None
+        for _ in range(100):
+            params = {"type": "user", "limit": "100"}
+            if cursor:
+                params["cursor"] = cursor
+            else:
+                params["order"] = "asc"
+            page = http.get(base + "/message", params=params)
+            page.raise_for_status()
+            data = page.json()
+            items = data.get("data")
+            if not isinstance(items, list) or not isinstance(data.get("cursor"), dict):
+                raise HandoffFailure("recipient transcript response is invalid")
+            for item in items:
+                if (isinstance(item, dict) and item.get("type") == "user" and
+                        item.get("text") == prompt):
+                    found.add(item.get("id"))
+            cursor = data["cursor"].get("next")
+            if not cursor:
+                break
+        else:
+            raise HandoffFailure("recipient transcript is too long to reconcile")
+        if not found:
+            return None
+        if len(found) != 1 or not all(isinstance(value, str) and value.startswith("msg_")
+                                      for value in found):
+            raise HandoffFailure("recipient legacy prompt is ambiguous")
+        return found.pop()
+
     def _deliver_prompt(self, row, receipt):
-        if receipt["prompt_state"] == "submitting":
-            self._prompt_uncertain(row)
+        state = receipt["prompt_state"]
+        if state not in ("pending", "submitting", "uncertain") or not receipt["endpoint"] or not receipt["opencode_session"]:
             return
-        if receipt["prompt_state"] != "pending" or not self.store.coordination_handoff_prompt_transition(
-                row["id"], "pending", "submitting"):
+        prompt = self._prompt_text(row)
+        prompt_id = receipt["prompt_input_id"]
+        if state == "pending":
+            prompt_id = self._prompt_id(row)
+            if not self.store.coordination_handoff_prompt_transition(
+                    row["id"], "pending", "submitting", prompt_id=prompt_id):
+                return
+            state = "submitting"
+        elif not prompt_id:
+            try:
+                with httpx.Client(auth=("opencode", receipt["password"]), timeout=15) as http:
+                    legacy_id = self._inspect_legacy_prompt(http, receipt, prompt)
+            except Exception:
+                self._prompt_uncertain(row)
+                return
+            if legacy_id:
+                self.store.coordination_handoff_prompt_transition(
+                    row["id"], state, "submitted", prompt_id=legacy_id)
+            else:
+                self._prompt_uncertain(row)
             return
-        prompt = (f"Handoff {row['id']}: continue Bead {row['bead_id']} in origin repository "
-                  f"{row['repo']}. {row['reason']}")
         try:
             with httpx.Client(auth=("opencode", receipt["password"]), timeout=15) as http:
-                response = http.post(receipt["endpoint"] + "/api/session/" +
-                                     receipt["opencode_session"] + "/prompt", json={"text": prompt})
-                response.raise_for_status()
+                if not self._inspect_prompt(http, receipt, prompt_id, prompt):
+                    response = http.post(receipt["endpoint"] + "/api/session/" +
+                                         receipt["opencode_session"] + "/prompt",
+                                         json={"id": prompt_id, "text": prompt})
+                    response.raise_for_status()
+                    if not self._matching_prompt(response.json().get("data"), prompt_id, prompt,
+                                                 receipt["opencode_session"]):
+                        raise HandoffFailure("recipient prompt receipt has different content")
         except Exception:
-            # The request may already have been accepted. Never submit it twice.
+            # The request may already have been accepted. The next tick inspects
+            # the session and retries only with this same durable input ID.
             self._prompt_uncertain(row)
             return
-        self.store.coordination_handoff_prompt_transition(row["id"], "submitting", "submitted")
+        self.store.coordination_handoff_prompt_transition(
+            row["id"], state, "submitted", prompt_id=prompt_id)
 
     def _prompt_uncertain(self, row):
         self.store.coordination_handoff_prompt_uncertain(row["id"], clock=self.clock)
