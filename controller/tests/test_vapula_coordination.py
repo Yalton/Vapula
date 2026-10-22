@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -21,6 +22,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+
+from fleet.opencode_docker import start_opencode_worker
 from vapula import config, coordmetrics, coordtoken, gitea, handoff_service, server
 from vapula.config import Config, CoordinationConfig, CoordinationPrincipal
 from vapula.store import Store
@@ -664,6 +668,210 @@ class DelegationOfferTests(unittest.TestCase):
             "repository": repo, "beadId": "watchtower-1", "toSessionId": receiver["sessionId"],
             "reason": "Implement the parser", "clientRef": ref})
 
+    def released_prompt(self, *, opencode_session="ses_recipient", endpoint="http://127.0.0.1:4096",
+                        password="x" * 32):
+        _, sender = self.register("sender")
+        _, receiver = self.register("receiver", token=PEER_TOKEN)
+        _, offered = self.offer(sender, receiver)
+        delegation_id = offered["delegationId"]
+        self.store.coordination_delegation_transition(
+            delegation_id, receiver["sessionId"], "accepted", clock=lambda: self.now[0])
+        for before, after in (("accepted", "preparing"), ("preparing", "committed"),
+                              ("committed", "released")):
+            self.store.coordination_delegation_stage(
+                delegation_id, before, after, clock=lambda: self.now[0])
+        self.store.coordination_handoff_receiver_reserve(
+            delegation_id, gate_id="recipient-" + delegation_id,
+            container_name="fleet-opencode-prompt", password=password,
+            clock=lambda: self.now[0])
+        self.store.coordination_handoff_receiver_started(
+            delegation_id, opencode_session, endpoint)
+        service = handoff_service.LocalHandoff(
+            self.store, MagicMock(), Path(self.tmp.name) / "state", image="unused",
+            writer_image="unused", plugin_dir=Path(__file__).resolve().parents[2] /
+            "adapters/opencode-vapula", model_config={}, clock=lambda: self.now[0])
+        return service, self.store.coordination_delegation(delegation_id), sender
+
+    def mark_legacy_submitting(self, delegation_id):
+        # Simulate a row written by the pre-ID release before Store migrated it.
+        with sqlite3.connect(self.store.path) as db:
+            self.assertEqual(db.execute(
+                "UPDATE coordination_handoff_receivers SET prompt_state = 'submitting' "
+                "WHERE delegation_id = ? AND prompt_state = 'pending' AND prompt_input_id = ''",
+                (delegation_id,)).rowcount, 1)
+
+    def test_recipient_prompt_crash_before_post_recovers_with_one_stable_id(self):
+        service, row, _ = self.released_prompt()
+        self.assertTrue(self.store.coordination_handoff_prompt_transition(
+            row["id"], "pending", "submitting", prompt_id=service._prompt_id(row)))
+        service._prompt_uncertain(row)
+        posts = []
+        prompt_id, prompt = service._prompt_id(row), service._prompt_text(row)
+
+        def answer(request):
+            if request.method == "GET" and request.url.path.endswith("/inbox"):
+                return httpx.Response(200, json={"data": []})
+            if request.method == "GET" and request.url.path.endswith("/message/" + prompt_id):
+                return httpx.Response(404)
+            if request.method == "POST":
+                posts.append(request)
+                return httpx.Response(200, json={"data": {
+                    "id": prompt_id, "sessionID": "ses_recipient", "type": "user",
+                    "payload": {"text": prompt}}})
+            raise AssertionError(request)
+
+        client = httpx.Client
+        with patch("vapula.handoff_service.httpx.Client",
+                   side_effect=lambda **kw: client(transport=httpx.MockTransport(answer), **kw)):
+            service._deliver_prompt(row, self.store.coordination_handoff_receiver(row["id"]))
+            service._deliver_prompt(row, self.store.coordination_handoff_receiver(row["id"]))
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(json.loads(posts[0].content), {"id": prompt_id, "text": prompt})
+        self.assertEqual(self.store.coordination_handoff_receiver(row["id"])["prompt_state"],
+                         "submitted")
+        self.assertEqual(self.store.coordination_delegation(row["id"])["error_code"], "")
+
+    def test_recipient_prompt_crash_after_accept_reconciles_without_post(self):
+        service, row, _ = self.released_prompt()
+        self.assertTrue(self.store.coordination_handoff_prompt_transition(
+            row["id"], "pending", "submitting", prompt_id=service._prompt_id(row)))
+        service._prompt_uncertain(row)
+        prompt_id, prompt = service._prompt_id(row), service._prompt_text(row)
+        def answer(request):
+            if request.method == "GET" and request.url.path.endswith("/inbox"):
+                return httpx.Response(200, json={"data": [{
+                    "id": prompt_id, "sessionID": "ses_recipient", "type": "user",
+                    "payload": {"text": prompt}}]})
+            raise AssertionError("accepted recipient prompt was sent again")
+
+        client = httpx.Client
+        with patch("vapula.handoff_service.httpx.Client",
+                   side_effect=lambda **kw: client(transport=httpx.MockTransport(answer), **kw)):
+            service._deliver_prompt(row, self.store.coordination_handoff_receiver(row["id"]))
+        self.assertEqual(self.store.coordination_handoff_receiver(row["id"])["prompt_state"],
+                         "submitted")
+        self.assertEqual(self.store.coordination_delegation(row["id"])["error_code"], "")
+
+    def test_legacy_uncertain_prompt_migrates_and_adopts_existing_input(self):
+        service, row, _ = self.released_prompt()
+        self.mark_legacy_submitting(row["id"])
+        service._prompt_uncertain(row)
+        self.store.close()
+        with sqlite3.connect(self.store.path) as db:
+            db.execute("ALTER TABLE coordination_handoff_receivers DROP COLUMN prompt_input_id")
+        self.store = Store(self.store.path)
+        self.addCleanup(self.store.close)
+        service.store = self.store
+        receipt = self.store.coordination_handoff_receiver(row["id"])
+        self.assertEqual(receipt["prompt_input_id"], "")
+        prompt = service._prompt_text(row)
+        legacy_id = "msg_opencode_assigned_legacy"
+        posts = []
+
+        def answer(request):
+            if request.method == "POST":
+                posts.append(request)
+                raise AssertionError("legacy prompt must not be resubmitted")
+            if request.url.path.endswith("/inbox"):
+                return httpx.Response(200, json={"data": []})
+            if request.url.path.endswith("/message"):
+                return httpx.Response(200, json={"data": [{
+                    "id": legacy_id, "type": "user", "text": prompt}],
+                    "cursor": {"previous": None, "next": None}})
+            raise AssertionError(request)
+
+        client = httpx.Client
+        with patch("vapula.handoff_service.httpx.Client",
+                   side_effect=lambda **kw: client(transport=httpx.MockTransport(answer), **kw)):
+            service._deliver_prompt(row, receipt)
+        self.assertFalse(posts)
+        self.assertEqual(self.store.coordination_handoff_receiver(row["id"])["prompt_input_id"], legacy_id)
+        self.assertEqual(self.store.coordination_handoff_receiver(row["id"])["prompt_state"], "submitted")
+        self.assertEqual(self.store.coordination_delegation(row["id"])["error_code"], "")
+
+    def test_legacy_uncertain_prompt_without_session_proof_stays_fenced(self):
+        service, row, _ = self.released_prompt()
+        self.mark_legacy_submitting(row["id"])
+        service._prompt_uncertain(row)
+
+        def answer(request):
+            if request.method == "POST":
+                raise AssertionError("legacy prompt must not be resubmitted")
+            if request.url.path.endswith("/inbox"):
+                return httpx.Response(200, json={"data": []})
+            if request.url.path.endswith("/message"):
+                return httpx.Response(200, json={"data": [],
+                                                  "cursor": {"previous": None, "next": None}})
+            raise AssertionError(request)
+
+        client = httpx.Client
+        with patch("vapula.handoff_service.httpx.Client",
+                   side_effect=lambda **kw: client(transport=httpx.MockTransport(answer), **kw)):
+            service._deliver_prompt(row, self.store.coordination_handoff_receiver(row["id"]))
+        self.assertEqual(self.store.coordination_handoff_receiver(row["id"])["prompt_state"],
+                         "uncertain")
+        self.assertEqual(self.store.coordination_handoff_receiver(row["id"])["prompt_input_id"], "")
+        self.assertEqual(self.store.coordination_delegation(row["id"])["error_code"],
+                         "RECIPIENT_PROMPT_UNCERTAIN")
+
+    def test_legacy_text_only_open_code_admission_survives_store_upgrade(self):
+        image = "vapula-opencode-handoff:v2.0.32"
+        if not shutil.which("docker") or subprocess.run(
+                ["docker", "image", "inspect", image], capture_output=True, timeout=15).returncode:
+            self.skipTest("local pinned OpenCode v2 handoff image required")
+        workspace = Path(self.tmp.name) / "legacy-worker"
+        workspace.mkdir()
+        workspace.chmod(0o755)
+        Path(self.tmp.name).chmod(0o755)
+        worker = asyncio.run(start_opencode_worker(workspace, "{}", image=image, network="bridge"))
+        self.addCleanup(asyncio.run, worker.stop())
+        with httpx.Client(auth=("opencode", worker.password), timeout=15) as http:
+            created = http.post(worker.endpoint + "/api/session", json={})
+            created.raise_for_status()
+            session = created.json()["data"]["id"]
+            service, row, sender = self.released_prompt(
+                opencode_session=session, endpoint=worker.endpoint, password=worker.password)
+            prompt = service._prompt_text(row)
+            legacy = http.post(worker.endpoint + "/api/session/" + session + "/prompt",
+                               json={"text": prompt, "resume": False})
+            legacy.raise_for_status()
+            legacy_id = legacy.json()["data"]["id"]
+            self.assertNotEqual(legacy_id, service._prompt_id(row))
+            self.mark_legacy_submitting(row["id"])
+            service._prompt_uncertain(row)
+            self.store.close()
+            with sqlite3.connect(self.store.path) as db:
+                db.execute("ALTER TABLE coordination_handoff_receivers DROP COLUMN prompt_input_id")
+            self.store = Store(self.store.path)
+            self.addCleanup(self.store.close)
+            service.store = self.store
+            self.app.store = self.store
+            self.assertEqual(self.store.coordination_handoff_receiver(row["id"])["prompt_input_id"], "")
+            self.assertEqual(service._inspect_legacy_prompt(
+                http, self.store.coordination_handoff_receiver(row["id"]), prompt), legacy_id)
+            broker_dir = service.root / row["id"] / "broker"
+            broker_dir.mkdir(parents=True)
+            (broker_dir / "token").write_text("t" * 48)
+            service.runner.gate.return_value = {"state": "open", "workspace": row["workspace"]}
+            bead = {"assignee": "bob", "status": "in_progress", "dependencies": []}
+            with (patch.object(service, "_source", return_value=("watchtower", bead, {})),
+                  patch.object(service, "_recipient_live", return_value=True),
+                  patch.object(service, "_recipient_session_live", return_value=True),
+                  patch.object(service, "_existing_worker", return_value=worker),
+                  patch.object(service, "_ensure_broker")):
+                service.tick()
+                service.tick()
+            receipt = self.store.coordination_handoff_receiver(row["id"])
+            self.assertEqual((receipt["prompt_state"], receipt["prompt_input_id"]),
+                             ("submitted", legacy_id))
+            inbox = http.get(worker.endpoint + "/api/session/" + session + "/inbox")
+            inbox.raise_for_status()
+            self.assertEqual(sum(item.get("payload", {}).get("text") == prompt
+                                 for item in inbox.json()["data"]), 1)
+            status, view = self.call("GET", "/api/v1/coordination/delegations/" + row["id"],
+                                     sender["sessionToken"])
+            self.assertEqual((status, view["errorCode"]), (200, None))
+
     def test_offer_is_fenced_idempotent_and_acceptance_fails_closed(self):
         _, sender = self.register("sender")
         _, receiver = self.register("receiver", token=PEER_TOKEN)
@@ -747,8 +955,7 @@ class DelegationOfferTests(unittest.TestCase):
             delegation_id, gate_id="recipient-" + delegation_id,
             container_name="fleet-opencode-prompt", password="x" * 32,
             clock=lambda: self.now[0])
-        self.assertTrue(self.store.coordination_handoff_prompt_transition(
-            delegation_id, "pending", "submitting"))
+        self.mark_legacy_submitting(delegation_id)
         service = handoff_service.LocalHandoff(
             self.store, MagicMock(), Path(self.tmp.name) / "state", image="unused",
             writer_image="unused", plugin_dir=Path(__file__).resolve().parents[2] /
