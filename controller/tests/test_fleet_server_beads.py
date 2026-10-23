@@ -30,6 +30,22 @@ from real_bd import native_bd
 REAL_BD = native_bd()
 
 
+def _bd_has_claim_receipts(bd):
+    """Whether *bd* takes `ready --claim-request-id`, which claim receipts
+    (e4d8faa) need. devhost's bd build has it; npm's bd 1.3.0 does not."""
+    if not bd:
+        return False
+    try:
+        found = subprocess.run([bd, "ready", "--help"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "--claim-request-id" in found.stdout + found.stderr
+
+
+CLAIM_RECEIPTS = _bd_has_claim_receipts(REAL_BD)
+NO_CLAIM_RECEIPTS = "this bd has no `ready --claim-request-id` for claim receipts"
+
+
 class FakeBd:
     """Records bd commands; answers by subcommand; can refuse some.
 
@@ -661,6 +677,7 @@ class _RealServerCase(unittest.TestCase):
 class RealServerTests(_RealServerCase):
     """Two stubs against one real dolt sql-server: atomic claims, shared memories."""
 
+    @unittest.skipUnless(CLAIM_RECEIPTS, NO_CLAIM_RECEIPTS)
     def test_request_linked_ready_claim_records_one_atomic_receipt(self):
         with self.as_stub(0):
             first = server_beads.run("itest", ["create", "Receipt task one", "--silent"]).strip()
@@ -1865,6 +1882,7 @@ class RealServerTests(_RealServerCase):
             self.assertFalse(server_beads.guarded_transfer_existing("itest", task, "sender", "other"))
             self.assertEqual(server_beads.show("itest", task)["assignee"], "receiver")
 
+    @unittest.skipUnless(CLAIM_RECEIPTS, NO_CLAIM_RECEIPTS)
     def test_coordinator_sessions_share_blocker_aware_claim(self):
         with self.as_stub(0):
             blocker = server_beads.run("itest", ["create", "Active prerequisite", "--silent"]).strip()
