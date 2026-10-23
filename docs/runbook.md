@@ -1088,6 +1088,20 @@ To remove it: `sudo apt-get purge sysbox-ce`, then take `sysbox-runc` out of
 `runtimes` in `daemon.json` and `sudo kill -HUP $(pidof dockerd)`. Leave `bip`
 and `default-address-pools` in place, since they match Docker's defaults.
 
+### Where the scenario lives
+
+A repository's scenario script (`maintenance.scenario.path` in `.fleet.json`)
+lives in a directory of its own, such as `live-check/scenario.sh`, next to its
+own helper files and any Dockerfile it builds. A maintenance fix may not change
+anything in that directory, so a candidate cannot prove itself with a scenario
+it rewrote. A script in `src/` would therefore refuse every fix to the program
+there, and a script at the repository root would protect only itself.
+
+The controller refuses a scenario candidate whose script is at the repository
+root or in a directory that already holds other repository files, and sends it back
+to the worker for repair with the reason. An owner writing the scenario by hand
+should follow the same rule.
+
 ## Open items
 
 - A/B `--lossless` and `--protect-tool-results` against passthrough on the same
