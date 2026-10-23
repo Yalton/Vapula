@@ -27,6 +27,10 @@ class HandoffFailure(RuntimeError):
     pass
 
 
+# sun_path holds 108 bytes on Linux, one of them the terminating NUL.
+MAX_SOCKET_PATH = 107
+
+
 class LocalHandoff:
     """One host coordinator. Its file lock excludes another process during side effects."""
 
@@ -607,16 +611,25 @@ class LocalHandoff:
             finally:
                 probe.close()
 
+        size = len(os.fsencode(socket_path))
+        if size > MAX_SOCKET_PATH:
+            raise HandoffFailure(f"recipient broker socket path is {size} bytes; "
+                                 f"AF_UNIX allows at most {MAX_SOCKET_PATH}: {socket_path}")
         if listening():
             return
-        process = subprocess.Popen(
-            [sys.executable, "-m", "vapula.handoff_broker", "--db", str(self.runner.path),
-             "--id", gate_id, "--socket", str(socket_path), "--token-file", str(token_file)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            env={**os.environ, "BEADS_SERVER_HOST": server_beads.HOST,
-                 "BEADS_SERVER_PORT": str(server_beads.PORT), "BEADS_SERVER_USER": server_beads.USER,
-                 "BEADS_ROOT": str(server_beads.STUB_ROOT), "BD_BIN": beads.BD_BIN},
-            start_new_session=True)
+        # Beside the broker directory, not in it: that directory is mounted into
+        # the sandboxed OpenCode container.
+        directory = Path(socket_path).parent
+        log_path = directory.with_name(directory.name + ".log")
+        with os.fdopen(os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as log:
+            process = subprocess.Popen(
+                [sys.executable, "-m", "vapula.handoff_broker", "--db", str(self.runner.path),
+                 "--id", gate_id, "--socket", str(socket_path), "--token-file", str(token_file)],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                env={**os.environ, "BEADS_SERVER_HOST": server_beads.HOST,
+                     "BEADS_SERVER_PORT": str(server_beads.PORT), "BEADS_SERVER_USER": server_beads.USER,
+                     "BEADS_ROOT": str(server_beads.STUB_ROOT), "BD_BIN": beads.BD_BIN},
+                start_new_session=True)
         self._brokers.append(process)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -625,7 +638,13 @@ class LocalHandoff:
             if process.poll() is not None:
                 break
             time.sleep(.05)
-        raise HandoffFailure("recipient broker did not become ready")
+        status = process.poll()
+        if status is None:
+            process.terminate()
+            process.wait(timeout=10)
+        what = "did not become ready" if status is None else f"exited with status {status}"
+        output = log_path.read_text(errors="replace").strip()[-2000:]
+        raise HandoffFailure(f"recipient broker {what}" + (f":\n{output}" if output else ""))
 
     def _existing_worker(self, receipt, workspace, broker_dir):
         inspected = _docker("inspect", receipt["container_name"], check=False)
