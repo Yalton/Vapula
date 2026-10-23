@@ -4,10 +4,10 @@ This local plugin connects OpenCode v2's full terminal UI to Vapula's coordinati
 
 1. Provision a repository-scoped coordination principal as described in [the coordination API](../../controller/docs/coordination-api.md).
 2. Save the printed credential in `~/.config/vapula/coordination-token` with file permissions `0600`.
-3. Add this package directory to OpenCode v2's `plugins` array in `opencode.json(c)`, using an absolute path or a path relative to that config file:
+3. Add this package directory to OpenCode v2's `plugin` array in `opencode.json(c)`, using an absolute path or a path relative to that config file:
 
    ```json
-   {"plugins":["/path/to/Vapula/adapters/opencode-vapula"]}
+   {"plugin":["/path/to/Vapula/adapters/opencode-vapula"]}
    ```
 
 The adapter uses `VAPULA_URL` for the coordinator base URL (default `http://192.168.1.154:8800`). `VAPULA_COORD_TOKEN_FILE` changes the credential path. It maps a Git `origin` remote on `VAPULA_GITEA_HOST` (default `gitea.example`) to `owner/name`; `VAPULA_COORD_REPO` explicitly overrides repository detection. Keep credentials out of prompts and shell history.

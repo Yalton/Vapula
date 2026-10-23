@@ -38,3 +38,44 @@ on clean exit. A crashed session expires after the server lease. If a session
 expires or is replaced, remove its state file and start again with a fresh
 session. The bridge reports pause, prompt injection and workspace switching as
 unsupported; Beads delegation acceptance remains unavailable.
+
+## Local harness presence hooks
+
+`hook.py` uses this bridge's HTTP transport to register Codex, Claude Code, and
+Antigravity sessions automatically. It reads each harness's `SessionStart`
+input, starts a detached watcher, and renews the lease while that harness
+process exists. Codex and Claude Code also call it on `SessionEnd` to request
+prompt disconnect. Antigravity has no documented `SessionEnd`; its watcher
+disconnects after the owning process exits. A lost connection retries, and a
+crash falls back to Vapula's session lease. Existing sessions need a new start
+or resume event after installation.
+
+Provision a separate `register`/`discover` principal for each runtime, with
+the repositories it may report. Place its credential in a private file named
+`~/.config/vapula/coordination-codex-token`,
+`coordination-claude-code-token`, or `coordination-antigravity-token` (mode
+`0600`). Set `VAPULA_URL` if the coordinator is not at
+`http://192.168.1.154:8800`. Session credentials and state live under
+`~/.local/state/vapula/presence/` with private permissions. These hooks report
+presence only; they do not inject mail, claim Beads, or accept handoffs.
+
+For Codex, add command handlers to the user `~/.codex/hooks.json` under
+`SessionStart` (matcher `startup|resume|fork`) and `SessionEnd`:
+
+```json
+{"hooks":{"SessionStart":[{"matcher":"startup|resume|fork","hooks":[{"type":"command","command":"python3 /path/to/hook.py start codex"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"python3 /path/to/hook.py end codex"}]}]}}
+```
+
+Codex requires review of changed hook definitions in `/hooks` before it runs
+them. For Claude Code, add the same two command handlers to the user
+`~/.claude/settings.json`, with `claude-code` as the runtime and without a
+SessionStart matcher. For Antigravity App, CLI, or IDE, add a named entry to
+`~/.gemini/config/hooks.json`:
+
+```json
+{"vapula-presence":{"SessionStart":[{"type":"command","command":"python3 /path/to/hook.py start antigravity"}]}}
+```
+
+Antigravity's `/hooks` view shows whether the global hook is loaded. Keep the
+script at a stable path outside a temporary Git worktree. A hook never prints
+the principal or session credential into model context.
