@@ -227,6 +227,7 @@ class App:
             return self._json(400, {"error": "invalid JSON"})
         routes = [
             ("GET", r"/api/coordination/agents", self._coord_owner_agents),
+            ("GET", r"/api/coordination/beads", self._coord_owner_beads),
             ("GET", r"/api/contacts", self._contacts),
             ("GET", r"/api/settings", self._settings),
             ("PUT", r"/api/settings", self._put_settings),
@@ -275,14 +276,45 @@ class App:
                 "capabilities": json.loads(row["capabilities_json"]), "lastHeartbeatAt": row["last_heartbeat_at"],
                 "expiresAt": row["expires_at"]}
 
-    def _coord_owner_agents(self, payload=None, query=None):
+    def _coord_owner_live(self):
         coordination = self.cfg.coordination
-        if not coordination.enabled:
-            return self._json(404, {"error": "not found"})
         rows = self.store.coordination_live(at=self.coord_clock())
-        rows = [row for row in rows if (p := coordination.principal(row["principal_id"]))
+        return [row for row in rows if (p := coordination.principal(row["principal_id"]))
                 and hmac.compare_digest(p.token_sha256, row["credential_hash"])]
-        return self._json(200, [self._coord_public(row) for row in rows])
+
+    def _coord_owner_agents(self, payload=None, query=None):
+        if not self.cfg.coordination.enabled:
+            return self._json(404, {"error": "not found"})
+        return self._json(200, [self._coord_public(row) for row in self._coord_owner_live()])
+
+    def _coord_owner_beads(self, payload=None, query=None):
+        """Ready and in-progress Beads for each repository a connected agent is in."""
+        if not self.cfg.coordination.enabled:
+            return self._json(404, {"error": "not found"})
+        repos = sorted({row["repo"] for row in self._coord_owner_live() if row["repo"]})
+        return self._json(200, {"repositories": [self._coord_repo_beads(repo) for repo in repos]})
+
+    def _coord_repo_beads(self, repo):
+        """One repository's remaining Beads; a read failure is reported, never an empty list."""
+        view = {"repository": repo, "state": "ok", "ready": [], "inProgress": []}
+        try:
+            settings = self.engine.git.settings(repo)
+            database = project.beads_database(settings) if isinstance(settings, dict) else None
+            if not database:
+                return {**view, "state": "not-enrolled"}
+            ready = server_beads.run_existing_json(
+                database, ["ready", "--exclude-type", "epic", "--exclude-label",
+                           ",".join(server_beads.EXCLUDED_LABELS)])
+            working = server_beads.run_existing_json(database, ["list", "--status", "in_progress"])
+        except server_beads.NotEnrolled:
+            return {**view, "state": "not-enrolled"}
+        except Exception:
+            return {**view, "state": "unavailable"}
+        if any(not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                                                 for row in rows) for rows in (ready, working)):
+            return {**view, "state": "unavailable"}
+        bead = lambda row: {**self._coord_bead_view(row), "priority": row.get("priority")}
+        return {**view, "ready": [bead(row) for row in ready], "inProgress": [bead(row) for row in working]}
 
     @staticmethod
     def _coord_bearer(headers):

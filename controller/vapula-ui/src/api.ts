@@ -14,6 +14,9 @@ export type ConnectedAgent = {
   status: string; beadId: string | null; currentWorkVerified: boolean;
   capabilities: Record<string, unknown>; lastHeartbeatAt: number; expiresAt: number;
 };
+export type RepoBead = { beadId: string; title: string; status: string; assignee: string | null; priority: number | null };
+/** A connected repository's remaining Beads; state is "ok", "not-enrolled" or "unavailable". */
+export type RepoBeads = { repository: string; state: string; ready: RepoBead[]; inProgress: RepoBead[] };
 export type Thread = {
   id: string; kind: "direct" | "ticket" | "team"; contact: string | null; repo: string; title: string | null;
   issue: number | null;
@@ -151,6 +154,7 @@ export const api = {
   contacts: () => call<Contact[]>("/api/contacts"),
   alerts: () => call<Alert[]>("/api/alerts"),
   connectedAgents: () => call<ConnectedAgent[]>("/api/coordination/agents"),
+  connectedBeads: () => call<{ repositories: RepoBeads[] }>("/api/coordination/beads"),
   maintenanceRepos: () => call<{ repos: Record<string, MaintainedRepo>; gitea_url: string }>("/api/maintenance/repos"),
   maintenancePreview: (repo: string) => call<MaintenancePreview>(
     `/api/maintenance/repos/preview?repo=${encodeURIComponent(repo)}`),
