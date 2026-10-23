@@ -333,6 +333,29 @@ def container_states(containers) -> dict[str, str]:
     return {name: known.get(name, "") for name in containers}
 
 
+def live_mount_sources() -> set[Path]:
+    """Host paths bind-mounted by every container that runs or is about to.
+
+    Created, running, paused and restarting containers count: a verifier is
+    created before it starts. A Docker failure raises RuntimeError, since an
+    unanswered listing is not proof that nothing mounts a path.
+    """
+    statuses = ("created", "running", "paused", "restarting")
+    listed = subprocess.run([DOCKER, "ps", "-q", "--no-trunc",
+                             *[arg for status in statuses for arg in ("--filter", f"status={status}")]],
+                            text=True, capture_output=True, check=False, timeout=20)
+    if listed.returncode != 0:
+        raise RuntimeError(f"could not list containers: {listed.stderr.strip()[:200]}")
+    ids = listed.stdout.split()
+    if not ids:
+        return set()
+    inspected = subprocess.run([DOCKER, "inspect", "--format", "{{range .Mounts}}{{.Source}}\n{{end}}", *ids],
+                               text=True, capture_output=True, check=False, timeout=30)
+    if inspected.returncode != 0:
+        raise RuntimeError(f"could not inspect containers: {inspected.stderr.strip()[:200]}")
+    return {Path(line.strip()) for line in inspected.stdout.splitlines() if line.strip()}
+
+
 def running_containers(prefix: str) -> set[str]:
     """Names of running containers starting with *prefix*, or none if Docker fails.
 
