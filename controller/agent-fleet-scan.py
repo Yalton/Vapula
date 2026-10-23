@@ -2804,6 +2804,59 @@ def prune_finished_workspaces(rows=None, now=None):
     return removed
 
 
+def release_closed_live_proofs(rows, now=None):
+    """Remove the trusted -controller copy a closed held bead leaves behind.
+
+    vap-u6go: a bead closed or superseded while awaiting its live proof is
+    never proved, so the live phase drops the committed copy it was holding at
+    once rather than after SCANNER_WORKSPACE_RETENTION. Only that copy goes;
+    the worker's own checkout waits for prune_finished_workspaces. It stays
+    while any bead claiming its name is not closed or is retained for a human,
+    while the registry records one of their workers running, or while a live
+    container mounts it. Returns the names removed.
+    """
+    root = WORKSPACE_ROOT.resolve()
+    claims = [(bead, claim) for bead in rows if isinstance(bead, dict)
+              for claim in [_workspace_claim(bead)] if claim is not None]
+    candidates = {}
+    for bead, _ in claims:
+        metadata = bead.get("metadata") or {}
+        if bead.get("status") != "closed" or metadata.get("phase") != PHASE_AWAITING_LIVE_PROOF:
+            continue
+        workspace = (live_proof_record(metadata) or {}).get("workspace")
+        if not isinstance(workspace, str) or not workspace.endswith("-controller"):
+            continue
+        path = Path(workspace)
+        if path.is_symlink() or not path.is_dir() or path.resolve().parent != root:
+            continue
+        owners = [owner for owner, claim in claims if claim.fullmatch(path.name)]
+        if (bead["id"] not in {owner["id"] for owner in owners}
+                or any(owner.get("status") != "closed" or _retained_for_inspection(owner)
+                       for owner in owners)):
+            continue
+        candidates[path.resolve()] = {owner["id"] for owner in owners}
+    if not candidates:
+        return []
+    entries = view_registry.load(strict=True)
+    mounts = {Path(os.path.realpath(source)) for source in isolation.live_mount_sources()}
+    now = now or datetime.now(timezone.utc)
+    removed = []
+    for path, owners in candidates.items():
+        if len(removed) >= WORKSPACE_PRUNE_PER_PASS:
+            break
+        if not _registry_finished_before(entries, owners, now) or _mounted(path, mounts):
+            continue
+        try:
+            _remove_workspace(path)
+        except Exception as exc:  # noqa: BLE001 - retried on the next scan
+            print(f"  could not remove closed live proof's {path.name} ({one_line(exc, None)})",
+                  file=sys.stderr)
+            continue
+        removed.append(path.name)
+        print(f"  removed {path.name}: its bead closed while awaiting the live check")
+    return removed
+
+
 def active_conversation_key(metadata):
     """Resolve the conversation owned by the current worker, not an old attempt."""
     if metadata.get("attempt_kind") == "conflict" and metadata.get("conflict_conversation_id"):
@@ -7052,9 +7105,20 @@ def run_live_detection(request, token, state_dir):
             finding = maintenance_upkeep.UpkeepFinding(
                 finding.kind, finding.ecosystem, finding.component, finding.version,
                 {**finding.evidence, "upstream_lead": lead}, finding.source)
-        created = maintenance_upkeep.publish_upkeep(repo, [finding], token, gitea)
+        filed = []
+        created = maintenance_upkeep.publish_upkeep(repo, [finding], token, gitea,
+                                                    created_rows=filed)
         print(f"  {repo}: host breakage on docker-engine {found.finding.version}; "
               f"{created} issue(s) filed")
+        try:  # vap-u6go: the repository's row shows it, as a scan's findings are
+            maintenance_view.live_finding(repo, filed)
+        except Exception as exc:  # UI projection; the Gitea issue is already durable
+            detail = one_line(exc, token)
+            print(f"  {repo}: maintenance view unavailable ({detail})", file=sys.stderr)
+            try:
+                view_registry.record_alert(f"{repo}: maintenance view unavailable ({detail})")
+            except Exception:
+                pass
     elif found.status == maintenance_live.NOTE:
         print(f"  {repo}: live check note ({one_line(found.detail, token)})", file=sys.stderr)
         try:
@@ -7107,7 +7171,14 @@ def run_live_phase(token, detections, dry_run, *, rows=None,
         return None
     state_dir = Path(state_dir or STATE_DIR / "maintenance")
     now = datetime.now(timezone.utc)
-    pending = pending_live_proofs(beads.list_all() if rows is None else rows, now, token)
+    rows = beads.list_all() if rows is None else rows
+    try:
+        release_closed_live_proofs(rows, now)
+    except ScanTimeout:
+        raise
+    except Exception as exc:  # noqa: BLE001 - cleanup; the 7-day prune still applies
+        print(f"  closed live proof cleanup skipped ({one_line(exc, token)})", file=sys.stderr)
+    pending = pending_live_proofs(rows, now, token)
     if pending:
         bead = pending[0]
         record = live_proof_record(bead.get("metadata") or {}) or {}

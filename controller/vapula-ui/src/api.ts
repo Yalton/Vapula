@@ -76,7 +76,7 @@ export type OwnerMessage = { text: string; created_at: string; delivered: boolea
 export type CachedEvent = { seq: number; series: number; bead_seq: number; piece_id: string; role: EventRole; origin?: "owner" | "controller"; event: { id: string; kind?: string; [k: string]: unknown } };
 /** time is when the alert was last seen; a repeat raises count and keeps first. */
 export type Alert = { text: string; time: string; first: string; count: number; repo: string | null; issue: number | null; thread: string | null; contact: string | null };
-export type MaintenanceEvent = { at: string; kind: "setup" | "scan" | "error" | "outcome" | "status"; text: string;
+export type MaintenanceEvent = { at: string; kind: "setup" | "scan" | "live" | "error" | "outcome" | "status"; text: string;
   url?: string; modules?: number; created?: number; deferred?: number; upkeep_created?: boolean;
   issue?: number; status?: string; evidence?: string;
   new_issues?: { number: number; id: string; component: string; version: string; source: string; reason: string }[] };

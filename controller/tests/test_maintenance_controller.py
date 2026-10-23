@@ -1090,6 +1090,88 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertEqual(published.evidence, {"log_tail": "x", "upstream_lead": url})
         self.assertEqual((published.kind, published.version), ("host_breakage", "29"))
 
+    def test_filed_host_breakage_updates_the_maintenance_view_row(self):
+        # vap-u6go: an issue the live phase files shows on the repository's row.
+        live = scanner.maintenance_live
+        state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state, True)
+        view = Path(state) / "maintenance.json"
+        view.write_text(scanner.json.dumps({"mine/a": {"status": "maintained", "modules": 4,
+                                                       "events": []}}))
+        filed = {"number": 12, "id": "host breakage", "kind": "host_breakage",
+                 "component": "docker-engine", "version": "29", "source": live.SOURCE,
+                 "reason": "upkeep check"}
+
+        def publish(repo, findings, token, gitea, created_rows=None):
+            created_rows.append(filed)
+            return 1
+        request = {"repo": "mine/a", "commit": "c", "policy": {}, "clone_url": "u",
+                   "period": "2026-W42"}
+        with patch.dict(scanner.os.environ, {"FLEET_MAINTENANCE_VIEW": str(view)}), \
+                patch.object(live, "detect", return_value=live.Detection(
+                    live.FOUND, "x", SimpleNamespace(version="29"))), \
+                patch("fleet.maintenance_upkeep.publish_upkeep", side_effect=publish), \
+                patch.object(scanner.maintenance, "record_live_detection"), \
+                patch("builtins.print"):
+            scanner.run_live_detection(request, "token", state)
+            row = scanner.maintenance_view.list_repos()["mine/a"]
+        self.assertEqual((row["status"], row["modules"]), ("maintained", 4))
+        self.assertEqual([(event["kind"], event["new_issues"]) for event in row["events"]],
+                         [("live", [filed])])
+
+    def closed_held(self, root, **changes):
+        """A held bead closed before its proof, with its checkout and -controller copy."""
+        for name in ("mine-watchtower-issue-31", "mine-watchtower-issue-31-controller"):
+            (root / name / ".git").mkdir(parents=True)
+        bead = self.held("finalize", workspace=str(root / "mine-watchtower-issue-31-controller"))
+        bead.update(status="closed", closed_at="2026-10-22T00:00:00Z", **changes)
+        return bead
+
+    def release(self, rows, mounts=()):
+        """Run the live phase over *rows*; return what remains under the workspace root."""
+        temporary = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, temporary, True)
+        registry = temporary / "registry.json"
+        registry.write_text("{}")
+        with patch.object(scanner, "WORKSPACE_ROOT", self.root), \
+                patch.dict(scanner.os.environ, {"FLEET_VIEW_REGISTRY": str(registry)}), \
+                patch.object(scanner.isolation, "live_mount_sources", return_value=set(mounts)), \
+                patch.object(scanner.isolation, "reclaim_candidate"), \
+                patch.object(scanner, "prove_pending_candidate") as prove, \
+                patch("builtins.print"):
+            scanner.run_live_phase("token", [], False, rows=rows, state_dir=temporary / "m")
+        prove.assert_not_called()
+        return sorted(path.name for path in self.root.iterdir())
+
+    def make_root(self):
+        self.root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        return self.root
+
+    def test_a_closed_held_bead_releases_its_controller_copy_at_once(self):
+        # vap-u6go: never proved, it need not wait for the 7-day prune; the
+        # worker's checkout does.
+        bead = self.closed_held(self.make_root())
+        self.assertEqual(self.release([bead]), ["mine-watchtower-issue-31"])
+
+    def test_a_closed_held_controller_copy_stays_while_anything_still_needs_it(self):
+        kept = ["mine-watchtower-issue-31", "mine-watchtower-issue-31-controller"]
+        # Retained for a human.
+        bead = self.closed_held(self.make_root(), labels=[scanner.STUCK_LABEL])
+        self.assertEqual(self.release([bead]), kept)
+        # A newer bead for the same issue owns the name.
+        bead = self.closed_held(self.make_root())
+        newer = {**self.held("finalize"), "id": "fleet-10"}
+        with patch.object(scanner, "pending_live_proofs", return_value=[]):
+            self.assertEqual(self.release([bead, newer]), kept)
+        # A live container mounts it.
+        bead = self.closed_held(self.make_root())
+        self.assertEqual(self.release([bead], mounts={self.root / kept[1]}), kept)
+        # Still held, not closed: the live phase proves it instead.
+        bead = {**self.closed_held(self.make_root()), "status": "in_progress"}
+        with patch.object(scanner, "pending_live_proofs", return_value=[]):
+            self.assertEqual(self.release([bead]), kept)
+
     def test_dry_run_skips_the_live_phase_with_a_note(self):
         bead = self.held("finalize")
         with patch.object(scanner, "prove_pending_candidate") as prove, \
