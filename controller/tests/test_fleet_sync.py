@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,7 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parent))
 
 from fleet import sync
-from real_bd import native_bd
+from real_bd import init_workspace, native_bd
 
 REAL_BD = native_bd()
 
@@ -111,11 +110,7 @@ def use_temp_bd(test):
     """Point fleet.beads at a fresh bd workspace for the length of *test*."""
     temp = tempfile.TemporaryDirectory()
     test.addCleanup(temp.cleanup)
-    db = Path(temp.name)
-    subprocess.run(["git", "init", "-q", str(db)], check=True)
-    subprocess.run([REAL_BD, "init", "--prefix", "t", "--non-interactive",
-                    "--init-if-missing", "--stealth"], cwd=db, check=True,
-                   capture_output=True, text=True)
+    db = init_workspace(temp.name)
     for name, value in (("BD_BIN", REAL_BD), ("DB_DIR", db)):
         patcher = patch.object(sync.beads, name, value)
         patcher.start()

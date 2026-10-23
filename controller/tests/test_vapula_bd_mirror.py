@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from vapula.bd_mirror import BeadsMirror
-from real_bd import native_bd
+from real_bd import init_workspace, native_bd
 
 FAKE = """#!/usr/bin/env python3
 import json, os, sys
@@ -148,11 +148,7 @@ class MirrorTests(unittest.TestCase):
     @unittest.skipUnless(REAL_BD and shutil.which("git"), "real bd and git required")
     def test_real_bd_uses_own_workspace_below_ancestor_workspace(self):
         with tempfile.TemporaryDirectory() as temp:
-            ancestor = Path(temp)
-            subprocess.run(["git", "init", "-q", str(ancestor)], check=True)
-            subprocess.run([REAL_BD, "init", "--prefix", "ancestor", "--non-interactive",
-                            "--init-if-missing", "--stealth"], cwd=ancestor, check=True,
-                           capture_output=True, text=True)
+            ancestor = init_workspace(temp)
             mirror_dir = ancestor / "fleet" / "messenger"
             mirror = real_mirror(mirror_dir)
             mirror.ensure()
