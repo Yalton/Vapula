@@ -32,6 +32,7 @@ import math
 import hashlib
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -52,6 +53,11 @@ GITEA = os.environ.get("GITEA_URL", "https://gitea.example")
 TOKEN_FILE = Path.home() / ".config" / "agent-fleet" / "gitea-token"
 WORKSPACE_ROOT = Path(os.environ.get("FLEET_WORKSPACE_ROOT", "/projects"))
 LABEL = "agent"
+# How long a finished issue's, bead's or pull request's checkouts outlive it,
+# matching Vapula's WORKSPACE_RETENTION for its own jobs (vap-nf4a).
+SCANNER_WORKSPACE_RETENTION = timedelta(days=7)
+WORKSPACE_PRUNE_PER_PASS = 10  # a backlog takes several scans; each removal walks a whole tree
+WORKSPACE_PRUNE_MARGIN_SECONDS = 120  # stop pruning this close to the scan deadline
 # Vapula's own org: its repositories land on main without review, so
 # they are never fleet work even when the scanner's token can see them.
 VAPULA_ORG = os.environ.get("VAPULA_ORG", "fleet")
@@ -2652,6 +2658,147 @@ def reap_orphan_workers(dry_run=False):
             raise
         except Exception as exc:  # noqa: BLE001 - one worker must not abort the scan
             print(f"  could not stop orphan worker {name} ({exc})", file=sys.stderr)
+
+
+# The scanner's own checkouts under WORKSPACE_ROOT: an issue's or bead's work
+# (work_workspace), a pull request's conflict and CI repairs, and beside each
+# its trusted -controller copy, the legacy -references dir and the Claude
+# worker's state. Nothing else there is the scanner's to remove.
+WORKSPACE_SIBLING = r"(?:-controller)?(?:-references|\.claude-state)?"
+PULL_NUMBER = re.compile(r"/pulls/(\d+)/?$")
+
+
+def _workspace_claim(bead):
+    """A pattern for every directory name this queue bead's work may have made, or None."""
+    metadata = bead.get("metadata") or {}
+    repo = metadata.get("repo")
+    if not isinstance(repo, str) or "/" not in repo:
+        return None
+    slug = repo.replace("/", "-")
+    names = []
+    source = source_bead_id(metadata)
+    if source or metadata.get("issue") not in (None, ""):
+        names.append(re.escape(Path(work_workspace(repo, metadata.get("issue"), source)).name))
+    pulls = {str(metadata.get(key)) for key in ("conflict_pr", "completion_pr")
+             if str(metadata.get(key) or "").isdigit()}
+    found = PULL_NUMBER.search(str(metadata.get("bead_pr_url") or ""))
+    if found:
+        pulls.add(found.group(1))
+    found = re.fullmatch(re.escape(slug) + r"-pr-(\d+)-(?:conflict|cifix)-\d+",
+                         Path(str(metadata.get("candidate_workspace") or "")).name)
+    if found:
+        pulls.add(found.group(1))
+    names += [re.escape(f"{slug}-pr-{number}-") + r"(?:conflict|cifix)-\d+" for number in sorted(pulls)]
+    if not names:
+        return None
+    return re.compile(f"(?:{'|'.join(names)}){WORKSPACE_SIBLING}")
+
+
+def _closed_at(bead):
+    stamp = bead.get("closed_at")
+    if bead.get("status") != "closed" or not isinstance(stamp, str):
+        return None
+    try:
+        closed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return closed if closed.tzinfo is not None else None
+
+
+def _retained_for_inspection(bead):
+    """A stuck or handed-back candidate stays for a human, closed or not."""
+    metadata = bead.get("metadata") or {}
+    return (STUCK_LABEL in (bead.get("labels") or []) or metadata.get("phase") == PHASE_STUCK
+            or bool(metadata.get("bead_give_up") and not metadata.get("completion_pr")))
+
+
+def _registry_finished_before(entries, bead_ids, cutoff):
+    """Whether every worker the registry records for *bead_ids* stopped before *cutoff*.
+
+    The registry forgets an attempt seven days after it stops, so no entry
+    means none is running; an entry without a readable stop time is live.
+    """
+    for entry in entries.values():
+        if not isinstance(entry, dict) or entry.get("bead") not in bead_ids:
+            continue
+        stamp = entry.get("stopped_at")
+        try:
+            stopped = datetime.fromisoformat(stamp) if isinstance(stamp, str) else None
+        except ValueError:
+            stopped = None
+        if stopped is None or stopped.tzinfo is None or stopped >= cutoff:
+            return False
+    return True
+
+
+def _mounted(path, sources):
+    return any(source == path or path in source.parents or source in path.parents
+               for source in sources)
+
+
+def _remove_workspace(path):
+    """Remove one scanner checkout, taking back what a worker wrote as UID 10001 first."""
+    isolation.reclaim_candidate(path)
+    recovery.make_writable(path)
+    shutil.rmtree(path)
+
+
+def prune_finished_workspaces(rows=None, now=None):
+    """Remove scanner checkouts whose work finished over SCANNER_WORKSPACE_RETENTION ago.
+
+    vap-zcju: Vapula prunes its own job checkouts (vap-nf4a), but the
+    scanner's were only ever overwritten by a rerun of the same work. A
+    directory goes only when its name is one the scanner makes and every queue
+    bead that could have made it is closed, with a known closed_at older than
+    the retention, nothing retained for a human, no registry entry still
+    running, and no live container mounting it. Anything else stays: an
+    unknown finish time is never a reason to delete. At most
+    WORKSPACE_PRUNE_PER_PASS go per pass; the rest wait for the next one.
+    Returns the names removed.
+    """
+    root = WORKSPACE_ROOT.resolve()
+    if not root.is_dir():
+        return []
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - SCANNER_WORKSPACE_RETENTION
+    rows = beads.list_all() if rows is None else rows
+    claims = [(bead, claim) for bead in rows if isinstance(bead, dict)
+              for claim in [_workspace_claim(bead)] if claim is not None]
+    entries = view_registry.load(strict=True)
+    candidates = []
+    for path in sorted(root.iterdir()):
+        # Vapula's own chats and team jobs (d-*) are pruned by Vapula.
+        if path.name.startswith("d-") or path.is_symlink() or not path.is_dir():
+            continue
+        owners = [bead for bead, claim in claims if claim.fullmatch(path.name)]
+        if not owners or any(_retained_for_inspection(bead) for bead in owners):
+            continue
+        closed = [_closed_at(bead) for bead in owners]
+        if any(stamp is None or stamp >= cutoff for stamp in closed):
+            continue
+        if not _registry_finished_before(entries, {bead["id"] for bead in owners}, cutoff):
+            continue
+        candidates.append((path, max(closed)))
+    if not candidates:
+        return []
+    mounts = {Path(os.path.realpath(source)) for source in isolation.live_mount_sources()}
+    removed = []
+    for path, closed in candidates:
+        if len(removed) >= WORKSPACE_PRUNE_PER_PASS:
+            break
+        if _deadline["fires"] is not None and _deadline["fires"] - time.monotonic() < WORKSPACE_PRUNE_MARGIN_SECONDS:
+            print("  workspace prune stopped: the scan deadline is near")
+            break
+        if _mounted(path, mounts):
+            continue
+        try:
+            _remove_workspace(path)
+        except Exception as exc:  # noqa: BLE001 - retried on the next scan
+            print(f"  could not remove finished workspace {path.name} ({one_line(exc, None)})", file=sys.stderr)
+            continue
+        removed.append(path.name)
+        print(f"  removed finished workspace {path.name} (work closed {closed.date().isoformat()})")
+    return removed
 
 
 def active_conversation_key(metadata):
@@ -7090,6 +7237,14 @@ def _main():
     if ran and not args.dry_run and not queue_failed:
         # The watchdog stopped excusing the old heartbeat when the marker went.
         (STATE_DIR / SCAN_HEARTBEAT).touch()
+    # After everything else: this pass's own work is settled in the queue, so
+    # only checkouts of work long finished are candidates.
+    if not args.dry_run and not queue_failed:
+        phase("workspace-prune")
+        try:
+            prune_finished_workspaces()
+        except Exception as exc:  # noqa: BLE001 - cleanup must not fail the scan
+            print(f"workspace prune skipped ({one_line(exc, token)})", file=sys.stderr)
     return 1 if queue_failed or maintenance_failed else 0
 
 

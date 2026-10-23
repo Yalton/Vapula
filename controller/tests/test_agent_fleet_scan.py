@@ -6709,6 +6709,8 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
             patch("sys.argv", ["agent-fleet-scan.py"]),
             patch.dict(os.environ, {"GITEA_TOKEN": "token"}),
             patch.object(scan, "STATE_DIR", Path(state)),
+            # Never the host's real checkouts: the scan's last phase prunes there.
+            patch.object(scan, "WORKSPACE_ROOT", Path(state) / "projects"),
             patch.object(scan, "arm_watchdog"), patch.object(scan, "phase"),
             patch.object(scan, "load_fleet_settings"),
             patch.object(scan, "bot_login", return_value="bot"),
@@ -6774,6 +6776,21 @@ class MergedWorkNeverRequeuedTests(unittest.TestCase):
         self.assertFalse((state / scan.LIVE_JOB_FILE).exists())
         self.assertGreater((state / scan.SCAN_HEARTBEAT).stat().st_mtime, 1)
         self.assertEqual(deferred.call_args.args[0], held)
+
+    def test_a_scan_ends_by_pruning_finished_workspaces_and_survives_its_failure(self):
+        queue = FakeQueue(self.bead_mirror())
+        gitea_fake = FakeGitea(self.bead_pull())
+        order = []
+
+        def prune():
+            order.append("prune")
+            raise RuntimeError("could not list containers")
+
+        with patch.object(scan, "run_live_phase", side_effect=lambda *a, **k: order.append("live")):
+            self.scan_once(queue, gitea_fake, extra_patches=[
+                patch.object(scan, "prune_finished_workspaces", side_effect=prune)])
+        self.assertEqual(order, ["live", "prune"])
+        self.assertTrue((self.last_state / scan.SCAN_HEARTBEAT).exists())
 
     def test_a_scan_removes_a_live_job_marker_left_by_a_killed_scan(self):
         queue = FakeQueue(self.bead_mirror())
@@ -7256,6 +7273,8 @@ class ScanPassListingTests(unittest.TestCase):
             patch("sys.argv", ["agent-fleet-scan.py"]),
             patch.dict(os.environ, {"GITEA_TOKEN": "token"}),
             patch.object(scan, "STATE_DIR", Path(state)),
+            # Never the host's real checkouts: the scan's last phase prunes there.
+            patch.object(scan, "WORKSPACE_ROOT", Path(state) / "projects"),
             patch.object(scan, "arm_watchdog"), patch.object(scan, "phase"),
             patch.object(scan, "load_fleet_settings"),
             patch.object(scan, "bot_login", return_value="bot"),
