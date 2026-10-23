@@ -824,6 +824,23 @@ ssh 192.168.1.112 'docker exec -u git gitea gitea admin user generate-access-tok
 
 Then remove `agent-stuck` from the bead. The next scan creates the fork.
 
+### Red default-branch CI
+
+Fleet merges are checked on the integration branch. The default branch's own
+workflows, often upstream ones a fork inherits, run only after the owner merges
+the review pull request, and nothing else reads them. So every maintenance
+scan, due or not, reads the combined status of the default-branch head
+(`fleet/maintenance_ci.py`). A `failure` or `error` starts an episode. The
+episode files one issue, "Default branch `<branch>` CI is failing", labelled
+`ci-failing` and never `agent`, so no worker takes it. The scan also records an
+alert on every scan while the branch is red; the alert list counts the repeats.
+Pending or missing statuses leave the episode open. The next green status
+ends it (the owner closes the issue), and a later failure files a new issue
+that links the previous one.
+The episode is kept in the repository's maintenance scan state (`default_ci`).
+If the status cannot be read, the scan log says `default-branch CI not read`
+and the scan goes on.
+
 ## Team jobs
 
 A team job lets several agents work one request across up to five

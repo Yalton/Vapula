@@ -1413,6 +1413,35 @@ class MaintenanceControllerTests(unittest.TestCase):
         self.assertIn("mine/watchtower: upkeep check gap (upstream_leads did not answer: down)",
                       str(printed.call_args_list))
 
+    def test_maintenance_discovery_alerts_on_red_default_branch_ci(self):
+        red = {"status": "current", "inventory": {"modules": []}, "deferred": 0,
+               "default_ci": {"branch": "main", "commit": "07d131d6" + "0" * 32,
+                              "state": "failure", "failing": ["Push to main / build (push)"],
+                              "issue": 82, "filed": True}}
+        for dry_run in (False, True):
+            with patch.object(scanner.maintenance_view, "list_repos", return_value={}), \
+                    patch.object(scanner.maintenance_view, "scan"), \
+                    patch.object(scanner.maintenance, "scan_repo", return_value=red), \
+                    patch.object(scanner.view_registry, "record_alert") as alert, \
+                    patch("builtins.print"):
+                self.assertFalse(scanner.run_maintenance_discovery(["mine/watchtower"], "t",
+                                                                   dry_run))
+            if dry_run:
+                alert.assert_not_called()
+            else:
+                alert.assert_called_once_with(
+                    "mine/watchtower: default branch main CI failing at 07d131d (issue #82)")
+        gap = dict(red, default_ci={"branch": "main", "commit": "a" * 40, "gap": "HTTP 502"})
+        with patch.object(scanner.maintenance_view, "list_repos", return_value={}), \
+                patch.object(scanner.maintenance_view, "scan"), \
+                patch.object(scanner.maintenance, "scan_repo", return_value=gap), \
+                patch.object(scanner.view_registry, "record_alert") as alert, \
+                patch("builtins.print") as printed:
+            scanner.run_maintenance_discovery(["mine/watchtower"], "t", False)
+        alert.assert_not_called()
+        self.assertIn("mine/watchtower: default-branch CI not read (HTTP 502)",
+                      str(printed.call_args_list))
+
     def test_committed_test_tampering_blocks_refreshed_head(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

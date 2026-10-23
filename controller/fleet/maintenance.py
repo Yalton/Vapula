@@ -779,6 +779,19 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
         previous = json.loads(state_path.read_text())
     except (FileNotFoundError, ValueError):
         previous = {}
+    # Every scan, not only due ones: a red default branch must not wait a week.
+    from . import maintenance_ci  # imports this module
+    ci_before = previous.get(maintenance_ci.STATE_KEY)
+    try:
+        default_ci = maintenance_ci.check(repo, default, commit, token, gitea, previous,
+                                          dry_run=dry_run,
+                                          html_url=repo_info.get("html_url") or "")
+    except Exception as exc:  # noqa: BLE001 - a status outage must not stop the scan
+        detail = " ".join((str(exc) or type(exc).__name__).split())
+        default_ci = {"branch": default, "commit": commit,
+                      "gap": (detail.replace(token, "***") if token else detail)[:300]}
+    if not dry_run and previous.get(maintenance_ci.STATE_KEY) != ci_before:
+        _write_state(state_dir, state_path, previous)
     last = previous.get("last_security_scan", "")
     due = (previous.get("source_commit") != commit or previous.get("policy") != policy)
     if last:
@@ -833,7 +846,8 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
                    "inventory": previous.get("inventory"),
                    "last_scan": previous.get("last_security_scan", ""),
                    "next_scan": next_due,
-                   "deferred": previous.get("deferred", 0)}
+                   "deferred": previous.get("deferred", 0),
+                   "default_ci": default_ci}
         if live:
             current["live_detection"] = live
         if lead_gap:
@@ -842,7 +856,7 @@ def scan_repo(repo, token, gitea, fetch_file, state_dir, now=None, *, dry_run=Fa
     result = {"status": "scanned", "ecosystem": policy["ecosystem"],
               "inventory": previous.get("inventory"),
               "created": 0, "upkeep_created": False, "deferred": previous.get("deferred", 0),
-              "last_scan": last, "next_scan": next_due}
+              "last_scan": last, "next_scan": next_due, "default_ci": default_ci}
     if live:
         result["live_detection"] = live
     if due:
