@@ -5185,13 +5185,14 @@ def publish_committed_candidate(bead, metadata, workspace, commit, branch, ci, t
                                 **fields):
     """Push a verified, committed candidate and open its pull request.
 
-    `fields` go into the first phase write (the live phase clears its proof
-    record there, so no bead is left held without one).
+    `fields` go into the pushed phase write so a failed push retains the live
+    proof record for recovery.
     """
     set_phase(bead, PHASE_VERIFYING, candidate_commit=commit,
-              publication_state="committed", verification_result="passed", **fields)
+              publication_state="committed", verification_result="passed")
     recovery.push(workspace, branch, token=token)
-    set_phase(bead, PHASE_VERIFYING, candidate_commit=commit, publication_state="pushed")
+    set_phase(bead, PHASE_VERIFYING, candidate_commit=commit, publication_state="pushed",
+              **fields)
     if not ci and owner_review(metadata):
         propose_to_owner(bead, metadata, branch, commit, token, container)
         return

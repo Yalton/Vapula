@@ -750,12 +750,33 @@ class MaintenanceControllerTests(unittest.TestCase):
                          ("/projects/c", "published-sha", "fix/issue-31", False))
         self.assertEqual(args[1]["maintenance_check"],
                          "scope ok Live check passed on docker-engine 25.0 and 29.")
-        # The record is cleared in the publish's first phase write, never alone.
+        # The publish clears the record in its pushed phase write, never alone.
         self.assertEqual(run.publish.call_args.kwargs["live_proof"], "")
         self.assertEqual(run.publish.call_args.kwargs["maintenance_check"],
                          "scope ok Live check passed on docker-engine 25.0 and 29.")
         run.save.assert_not_called()
         run.repair.assert_not_called()
+
+    def test_live_proof_is_cleared_only_after_candidate_push(self):
+        bead = self.held("finalize")
+        fields = {"live_proof": "", "live_proof_result": "passed"}
+        with patch.object(scanner, "set_phase") as phase, \
+                patch.object(scanner.recovery, "push", side_effect=RuntimeError("push failed")):
+            with self.assertRaisesRegex(RuntimeError, "push failed"):
+                scanner.publish_committed_candidate(
+                    bead, bead["metadata"], "/projects/c", "published-sha",
+                    "fix/issue-31", True, "token", None, **fields)
+        self.assertEqual(phase.call_count, 1)
+        self.assertNotIn("live_proof", phase.call_args.kwargs)
+
+        with patch.object(scanner, "set_phase") as phase, \
+                patch.object(scanner.recovery, "push"):
+            scanner.publish_committed_candidate(
+                bead, bead["metadata"], "/projects/c", "published-sha",
+                "fix/issue-31", True, "token", None, **fields)
+        self.assertNotIn("live_proof", phase.call_args_list[0].kwargs)
+        self.assertEqual(phase.call_args_list[1].kwargs["live_proof"], "")
+        self.assertEqual(phase.call_args_list[1].kwargs["live_proof_result"], "passed")
 
     def test_live_phase_refuses_unproves_and_defers(self):
         live = scanner.maintenance_live
@@ -2070,8 +2091,9 @@ class ScenarioEnrollmentTests(unittest.TestCase):
         self.assertIn("Closes #31", pull["body"])
         self.assertIn("Live check: passed on docker-engine 29.", pull["body"])
         self.assertIn(self.scenario.OWNER_MERGE_MARKER, pull["body"])
-        # The record is cleared in the first phase write; the bead ends with the proposal.
-        self.assertEqual(run.phases[0][1]["live_proof"], "")
+        # The record is cleared after push; the bead ends with the proposal.
+        self.assertNotIn("live_proof", run.phases[0][1])
+        self.assertEqual(run.phases[1][1]["live_proof"], "")
         self.assertEqual(run.phases[-1][0], scanner.PHASE_OWNER_REVIEW)
         self.assertEqual(run.phases[-1][1]["owner_pull"], 12)
         run.close.assert_called_once_with("fleet-9")
