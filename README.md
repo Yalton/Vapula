@@ -1,157 +1,89 @@
 # Vapula
 
-A self-hosted AI software-development stack running on devhost
-(192.168.1.154), with inference on mlbox (192.168.1.210).
+Vapula is a self-hosted system for assigning software work to coding agents
+and watching it through review. It combines a messaging-style web app, a
+scheduled repository fleet, and a job API. A task can go to one named agent
+or to a team with a lead, builders, and reviewers. The controller handles
+scheduling, isolated execution, verification, and pull requests; the agents
+do the coding.
 
-The premise is that no single coding agent is the system. The stack is assembled
-from layers that can be swapped independently: agent runtimes, context
-management, semantic retrieval, documentation retrieval, persistent task state,
-and development methodology.
+The controller and web app run on devhost. Local agents use a model server on
+llmhost; frontier agents use Claude or ChatGPT subscriptions through a
+credential broker. Vapula started as an OpenHands experiment, but OpenHands
+Agent Canvas and its agent server were retired in October 2026.
 
-## Contents
+## A typical task
 
-| | Layer | Status |
-|---|---|---|
-| [docs/runbook.md](docs/runbook.md) | **Start here.** The running deployment: what is up, routine commands, gotchas | operational |
-| [docs/design.md](docs/design.md) | Multiple agent fleets tracking many repos, claiming issues without collision | built; local, codex and claude tiers |
-| [controller/](controller/) | Fleet controller: scanner, Vapula, broker, worker image (moved from `OpenHands/devhost/`; Canvas retired 2026-10-04) | running |
-| [bin/](bin/) | Workstation tools: `beads-enroll`, `beads-doctor`, `beads-migrate`, `fleet-handoff`, `fleet-handoff-mcp` | in use |
-| [docs/headroom.md](docs/headroom.md) | Context compression proxy | running, compression disabled — see below |
-| [docs/context7.md](docs/context7.md) | Documentation retrieval | **tabled** — hosted service, 1,000 free calls/month, spends context |
-| [docs/beads.md](docs/beads.md) | Persistent task graph | the fleet's queue and per-repo agent memory |
-| [docs/superpowers/specs/](docs/superpowers/specs/) | Design records | — |
+In the Vapula UI, choose an agent, a writable Gitea repository, and an
+instruction. The task becomes a thread where you can follow the agent's work,
+send a follow-up, or stop it. The worker runs in a disposable container with
+a checkout of that repository. When it produces a change, the controller
+checks it and records its branch and pull request in the thread. The same
+flow is available through the HTTP job API and MCP server.
 
-## What is actually running
+For larger work, create a **team job**. A lead breaks the instruction into
+pieces, builders work on them, piece reviewers check the changes, and a final
+reviewer checks the combined result. Team members can message each other
+within their job; the owner can address a specific member from the thread.
+Teams can work across several repositories and can use ordered epics. A named
+standing team reuses its roster and receives a bounded summary of earlier
+successful jobs.
 
-```text
-                        DEVELOPER
-                            |
-          Vapula (devhost:8800)    agent-fleet-scan.timer
-                     \                  /
-                  fleet/launch.py (one worker container per task)
-              +-------------+-------------+
-              |             |             |
-         local tier     codex tier     claude tier
-          OpenCode       OpenCode      Claude Code CLI
-              |             \             /
-     Headroom proxy       credential broker (devhost:8790)
-      (devhost:8787)        ChatGPT / Claude subscriptions
-              |
-     ollama on mlbox -- RTX 4090, 24 GiB
-```
+## How work enters Vapula
 
-The scanner runs every 15 minutes, claims unclaimed `agent` issues in Gitea by
-assignment, and starts one worker per issue. The controller verifies each result
-and opens the pull request; nothing merges without a human. OpenHands Agent
-Canvas, the original runtime and UI, was retired on 2026-10-04.
+| Entry point | What it does |
+| --- | --- |
+| Web app | Start direct or team jobs, view agent conversations and team progress, steer jobs, and manage agents and fleet settings. |
+| [Job API and MCP](controller/docs/job-api.md) | Let another service or coding assistant submit, follow, message, and stop jobs with a scoped client token. The Streamable HTTP MCP endpoint is `POST /mcp` on Vapula's port; it exposes tools such as `submit_job`, `job_status`, `wait_for_job`, and `list_agents`. |
+| Repository scanner | Finds trusted Gitea issues marked `agent`, projects them into the fleet's Beads queue, claims ready work, and launches ticket workers. |
+| Shared Beads | For repositories explicitly enrolled with the Beads server, the scanner can also claim ready beads directly. Labels can hand work to a named agent or standing team. Enrollment is per repository; Vapula does not enroll every repository automatically. |
 
-## What has been learned so far
+The shared Beads server lets an enrolled repository's work be seen from a
+workstation and by the fleet. A team can receive loose beads as well as an
+epic whose children have dependencies; it does not require every task to fit
+one rigid team plan.
 
-These are measured results from this hardware, not expectations. Each is written
-up where it belongs; collected here because they shape what to build next.
+There is also a separate, worker-only `POST /team-mcp` endpoint. It gives a
+running team member `send_to_agent`, `read_inbox`, and `list_team` tools for
+messages inside that job. It is distinct from the client-facing `/mcp` job API.
 
-**Compression can cost more than it saves.** Headroom's token mode rewrote prose
-inside file content an agent had already read. The agent wrote the mangled text
-back to disk and spent its remaining turns repairing damage it could not see. The
-same issue, same model, same prompt: 581,649 prompt tokens and a wrong result
-with compression on, 199,421 and a correct one with it off. Percent saved per
-request is the wrong metric; tokens per completed task is the right one.
-Compression is disabled.
+## Agents, teams, and the fleet
 
-**Benchmarks did not predict which model works here.** Four models, one issue,
-identical harness: all four correct, but `gpt-oss:20b` finished in 1m09s against
-`muse-glimmer`'s 4m58s, using a third of the completion tokens — despite
-muse-glimmer being newer, Apache 2.0, and carrying a far better published
-SWE-Bench score. Single-shot benchmark ability and long multi-turn tool-loop
-efficiency are not the same measurement.
+Agents are named contacts with their own engine, model, and allowed modes
+(`direct` tasks, `tickets`, or both). The Settings page controls agents, the
+default team roster, worker limits, and the local model endpoint. Supported
+engines include OpenCode with a local or Codex model, Claude Code with a Claude
+model, and an automatic frontier choice with an optional local fallback.
 
-**Context capacity is an attention-architecture property.** Measured KV cost per
-token: `qwen3:14b` 166 KB, `qwen3-coder:30b` 57 KB, `gpt-oss:20b` ~2 KB,
-`muse-glimmer` ~0. The two newest models hold their full 131,072 window fully
-resident on a 24 GiB card; the coder model manages about 48K. Model choice buys
-far more context here than KV quantisation would.
+The scanner is the deterministic scheduler: it discovers, claims, launches,
+reconciles, and retries work. Beads supplies a durable, dependency-aware queue
+and shared task state for enrolled repositories. Gitea remains the place for
+human-facing issues, code, CI, and pull requests. Team pieces merge into an
+integration branch after their checks and reviews; the resulting pull request
+to the repository's default branch is left for a human to review and merge.
 
-**An idle container was eating the context budget.** `qwen3-coder:30b` at 32K was
-spilling 1.40 GB to the CPU because a dormant speaker-inference service held
-2.87 GB of VRAM at 0% utilisation. Putting it behind the Sablier gateway already
-running on that box freed it: 48K context now fits fully on the GPU, up from a
-32K window that did not. Check `size_vram` against `size` in ollama's `/api/ps`
-after any change; it reports nothing when it offloads.
+Repository maintenance is opt-in. For enrolled forks, the fleet can discover
+dependency and security advisories and schedule bounded upkeep work. Its
+policy lives in the repository's `.fleet.json`; the UI proposes enrollment or
+disabling through a pull request so the owner can review the change.
 
-**Context is the binding constraint, and it is set by VRAM.** `qwen3-coder:30b`
-fills 20.7 GiB of the 4090's 24 GiB at a 32,768-token window. That window cannot
-be raised without pushing the KV cache into system RAM. Ollama truncates silently
-when a request exceeds it, which presents as an agent losing track rather than as
-an error. Condensation must be tuned to trigger on tokens, not event counts.
+Workers use disposable containers and share a launch contract. The credential
+broker keeps subscription logins off workers. Vapula stores conversations and
+team progress for inspection and recovery after a controller restart.
 
-**Local concurrency is a fiction.** One GPU serves one 30B model; ollama
-serialises the rest. Twenty local agents is twenty agents queueing. Fleets backed
-by an API have no such ceiling, which is the real argument for pointing them at
-the work that matters and leaving the local model the rest.
+## Repository guide
 
-**The local model does real work when the plumbing is right.** Five Gitea issues
-across two repositories, worked unattended, each producing a correct pull request
-with the tests the issue asked for.
+| Path | Purpose |
+| --- | --- |
+| [controller/](controller/) | Scanner, Vapula server and UI, team engine, workers, broker, deployment units, and tests. |
+| [controller/docs/job-api.md](controller/docs/job-api.md) | HTTP and MCP job API, tokens, team jobs, and client setup. |
+| [docs/runbook.md](docs/runbook.md) | Running services, deployment, and operational commands; it also preserves older experiment notes. |
+| [docs/design.md](docs/design.md) | Fleet scheduling and trust boundaries. |
+| [docs/beads.md](docs/beads.md) | Beads enrollment, shared queue, agent and team handoff. Its earlier evaluation is historical. |
+| [bin/](bin/) | Workstation commands, including Beads enrollment and fleet handoff. |
+| [docs/superpowers/specs/](docs/superpowers/specs/) | Design records; check the code and runbook for current behavior. |
 
-**A weak model should not be allowed to write memory.** Given a step to record
-what it learned, the first agent to try it wrote pytest's output as if it were
-the test command — while the correct command was already in the store and had
-been read that same run. Wrong memory is worse than none: it is a plausible
-instruction every later run reads first. Agents read memory; humans write it.
-
-## Layers, and where each stands
-
-**Agent runtime — OpenCode and Claude Code.** Running. Local and codex workers
-run OpenCode; claude workers run the Claude Code CLI headless, because the Claude
-subscription serves only Claude Code. Subscription logins are held by a
-credential broker, never by workers. OpenHands Agent Canvas, with its native
-agent and ACP backends, was retired on 2026-10-04.
-
-**Context management — Headroom.** Running as a proxy, compression off pending an
-A/B of its lossless modes. Local-tier traffic goes through it; the subscription
-usage the scanner gates on now comes from the broker instead.
-
-**Semantic retrieval — Serena.** Registered as an MCP server on devhost but not
-yet exercised by the fleet. The pairing worth testing is retrieve-less plus
-compress-better; so far only the second half has been measured, and it lost.
-
-**Documentation retrieval — Context7.** Assessed and deferred. It is a hosted
-service — self-hosting exists only on the Enterprise tier — the free tier allows
-1,000 API calls a month, and it spends context rather than saving it. See
-[docs/context7.md](docs/context7.md).
-
-**Persistent task state — Beads.** Installed on devhost and verified. Its atomic
-claim is the primitive the fleet's claim protocol had to work around: two actors
-racing one issue, and the second is refused by name. `bd ready` also understands
-blocked work, which the scanner does not. Not yet wired into the fleet, because
-that forces a decision about whether Gitea or Beads is the source of truth. See
-[docs/beads.md](docs/beads.md).
-
-**Methodology — Superpowers.** Installed as a plugin on devhost, alongside the
-skills and configuration copied from the workstation.
-
-**Verification.** Tests run inside the agent's workspace, and a pull request is
-the gate. Nothing merges automatically. Worth remembering that a green suite
-proved little in the failed runs — one agent skipped every test the issue
-required and still passed, because it had written none.
-
-## What this is missing
-
-- **Model routing.** Deliberately out of scope for now. There is a real version
-  of the idea — a failed local attempt escalating to a stronger model — and the
-  fleet already has the raw material for it, since a run that ends in
-  `agent-stuck` is exactly an escalation signal.
-- **A knowledge base.** Architecture notes, known pitfalls, previous failed
-  attempts. Beads' memory is the closest candidate.
-- **Observability beyond token counts.** Headroom logs tokens and latency per
-  request. Issue outcomes, human corrections and retries are not tracked
-  anywhere, which is what would let this be tuned empirically instead of by feel.
-
-## Next experiment worth running
-
-Give the fleet a real backlog on a real repository and measure: issues completed
-without intervention, tokens per completed issue, test pass rate, and incorrect
-changes that reached a pull request. Then change exactly one layer — Serena on,
-or Context7 on, or a stronger backend — and measure again.
-
-The infrastructure to do that is now in place. The measurements are not.
+The controller began as an OpenHands deployment. Historical model and context
+experiments remain in [the runbook](docs/runbook.md) and
+[Headroom notes](docs/headroom.md); they describe measurements, not today's
+agent roster or system architecture.
