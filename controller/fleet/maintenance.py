@@ -38,6 +38,8 @@ OUTCOME_FILE = ".fleet-maintenance-outcome.json"
 REGRESSION_FILE = ".fleet-maintenance-regression.json"
 # The worker's explanation of an upkeep change, copied into its pull request.
 EXPLANATION_FILE = ".fleet-maintenance-explanation.md"
+# Issues that wait for the owner and never carry the agent label.
+DECISION_LABEL = "maintenance-decision"
 MAX_EXPLANATION_CHARS = 6000
 # Advisory targets, then the upkeep kinds filed by maintenance_upkeep.
 TARGET_KINDS = frozenset({"dependency", "application", "end_of_support",
@@ -136,6 +138,38 @@ def _osv_matches(modules, fetch, osv_ecosystem="Go"):
     return matches
 
 
+def _has_fix(vuln, name, osv_ecosystem):
+    """Whether *vuln* names a fixed version for *name*; None when OSV does not say.
+
+    A fix published only under another module path (github.com/docker/docker
+    advisories fixed in github.com/moby/moby/v2) is no fix for *name*.
+    """
+    affected = [row for row in vuln.get("affected") or []
+                if (row.get("package") or {}).get("name") == name
+                and (row.get("package") or {}).get("ecosystem") == osv_ecosystem]
+    if not affected:
+        return None
+    return any("fixed" in event for row in affected for spec in row.get("ranges") or []
+               for event in spec.get("events") or [])
+
+
+def _mark_fixes(found, fetch, osv_ecosystem):
+    """Record per finding whether its own module has a fixed version.
+
+    Querybatch returns only IDs, so each advisory is read once. A failed read
+    leaves `fixed` unknown, which files the ordinary assessment as before.
+    """
+    vulns = {}
+    for row in found:
+        if row["id"] not in vulns:
+            try:
+                vuln = fetch(OSV + "/vulns/" + urllib.parse.quote(row["id"]))
+                vulns[row["id"]] = vuln if isinstance(vuln, dict) else {}
+            except Exception:  # noqa: BLE001 - unknown keeps the agent assessment
+                vulns[row["id"]] = {}
+        row["fixed"] = _has_fix(vulns[row["id"]], row["component"], osv_ecosystem)
+
+
 def _upstream_advisories(upstream, fetch):
     owner, name = upstream.split("/")
     results = []
@@ -172,7 +206,9 @@ def findings(inventory, upstream, fetch=public_json, reachability=None, ecosyste
     queries = list(inventory["modules"])
     queries.extend({**row, "name": row["original_name"]} for row in inventory["modules"]
                    if row.get("original_name") and row["original_name"] != row["name"])
-    found = _osv_matches(queries, fetch, maintenance_ecosystems.get(ecosystem).osv_ecosystem)
+    osv_ecosystem = maintenance_ecosystems.get(ecosystem).osv_ecosystem
+    found = _osv_matches(queries, fetch, osv_ecosystem)
+    _mark_fixes(found, fetch, osv_ecosystem)
     if upstream:
         found.extend(_upstream_advisories(upstream, fetch))
     return _rank_findings(found, reachability or {})
@@ -558,20 +594,31 @@ def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_I
         return 0
     manifest = maintenance_ecosystems.get(ecosystem).manifest
     existing = _issues(gitea, repo, token, "open") + _issues(gitea, repo, token, "closed")
-    label = None if dry_run else _agent_label(gitea, repo, token)
+    labels = {}
     created = 0
     for row in rows:
         marker, context = _marker(repo, row, manifest), _context(row)
-        title = f"Assess {row['id']} in {row['component']}"
+        # No fixed version for this module: a repair can never clear the
+        # advisory, so the owner decides instead of an agent burning attempts.
+        unfixed = row.get("fixed") is False
+        title = f"{'Decide on unfixed' if unfixed else 'Assess'} {row['id']} in {row['component']}"
+        task = ("No fixed version of this module is published for this advisory; "
+                "any fix is under another module path, so upgrading it cannot clear "
+                "the advisory. Decide whether to accept the risk (for example when "
+                "the vulnerable code is not reachable), migrate to the fixed module, "
+                "or remove the dependency. Add the `agent` label to ask the fleet "
+                "for an assessment or migration attempt."
+                if unfixed else
+                "Establish applicability to this fork before claiming a fix. "
+                "If affected, provide a focused regression or resolved-dependency "
+                "check and report remaining risk. If not applicable or blocked, "
+                "record the evidence as a maintenance outcome.")
         body = (f"Maintenance candidate from {row['source']}\n\n"
                 f"Observed component: `{row['component']}` at `{row['version']}`.\n"
                 f"Pinned source commit: `{row.get('source_commit', 'unknown')}`.\n"
                 f"Source updated: {row['modified'] or 'unknown'}.\n"
                 f"{_reachability_text(row, ecosystem)}\n"
-                "Establish applicability to this fork before claiming a fix. "
-                "If affected, provide a focused regression or resolved-dependency "
-                "check and report remaining risk. If not applicable or blocked, "
-                "record the evidence as a maintenance outcome.\n\n"
+                f"{task}\n\n"
                 f"{marker}\n{context}\n{_target(row)}")
         body = _fresh_body(existing, marker, context, body)
         if body is None:
@@ -579,14 +626,19 @@ def publish_findings(repo, rows, token, gitea, *, dry_run=False, limit=MAX_NEW_I
         if created >= limit:
             break
         if not dry_run:
+            if unfixed not in labels:
+                labels[unfixed] = (_label(gitea, repo, token, DECISION_LABEL, "d93f0b",
+                                          "Maintenance waits for the owner's choice")
+                                   if unfixed else _agent_label(gitea, repo, token))
             issue = gitea(f"/repos/{repo}/issues", token, "POST",
-                          {"title": title, "body": body, "labels": [label]})
+                          {"title": title, "body": body, "labels": [labels[unfixed]]})
             existing.insert(0, issue)
             if created_rows is not None:
                 created_rows.append({"number": issue["number"], "id": row["id"],
                                      "component": row["component"], "version": row["version"],
                                      "source": row["source"],
-                                     "reason": ("govulncheck called symbol" if row.get("reachability") == 2
+                                     "reason": ("no fixed version for this module" if unfixed
+                                                else "govulncheck called symbol" if row.get("reachability") == 2
                                                 else "version in advisory affected range")})
         created += 1
     return created

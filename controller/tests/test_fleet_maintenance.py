@@ -690,7 +690,7 @@ class IntakeTests(unittest.TestCase):
                                          directory, now + timedelta(days=7), fetch_public=public)
             self.assertEqual(week["status"], "scanned")
             self.assertFalse(any("source upkeep" in issue["title"] for issue in api.issues))
-        self.assertTrue(all(url.endswith("/querybatch") for url in calls))
+        self.assertTrue(all(url.endswith("/querybatch") or "/vulns/" in url for url in calls))
 
     def test_closed_finding_is_reassessed_only_when_context_changes(self):
         api = GiteaFixture()
@@ -707,6 +707,59 @@ class IntakeTests(unittest.TestCase):
         self.assertIn("Reassess after #1", api.issues[1]["body"])
         self.assertEqual(maintenance.publish_findings("mine/watchtower", [changed], "secret", api), 0)
         self.assertEqual(len(api.issues), 2)
+
+    def test_fix_only_under_another_module_path_is_no_fix(self):
+        # GO-2026-4887: github.com/docker/docker has no fixed version; the fix
+        # exists only in github.com/moby/moby/v2.
+        vulns = {"GO-UNFIXED": {"affected": [
+                     {"package": {"ecosystem": "Go", "name": "example.test/lib"},
+                      "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}]}]},
+                     {"package": {"ecosystem": "Go", "name": "example.test/lib/v2"},
+                      "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"},
+                                                               {"fixed": "2.0.0"}]}]}]},
+                 "GO-FIXED": {"affected": [
+                     {"package": {"ecosystem": "Go", "name": "example.test/lib"},
+                      "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"},
+                                                               {"fixed": "1.3.0"}]}]}]}}
+        def public(url, payload=None):
+            if url.endswith("/querybatch"):
+                return {"results": [{"vulns": [{"id": key, "modified": "t"}
+                                               for key in ("GO-UNFIXED", "GO-FIXED", "GO-UNREAD")]}]}
+            if "/vulns/" in url:
+                key = url.rsplit("/", 1)[1]
+                if key not in vulns:
+                    raise OSError("feed unavailable")
+                return vulns[key]
+            raise AssertionError(url)
+        rows = maintenance.findings(self.INVENTORY, None, public)
+        self.assertEqual({row["id"]: row["fixed"] for row in rows},
+                         {"GO-UNFIXED": False, "GO-FIXED": True, "GO-UNREAD": None})
+
+    def test_unfixed_advisory_waits_for_the_owner_instead_of_an_agent(self):
+        api = GiteaFixture()
+        base = {"component": "example.test/lib", "version": "v1", "kind": "dependency",
+                "modified": "t1", "source": "https://osv.dev/vulnerability/GO-X"}
+        rows = [{**base, "id": "GO-UNFIXED", "fixed": False},
+                {**base, "id": "GO-FIXED", "fixed": True},
+                {**base, "id": "GO-UNREAD", "fixed": None}]
+        created = []
+        self.assertEqual(maintenance.publish_findings("mine/watchtower", rows, "secret", api,
+                                                      created_rows=created), 3)
+        decision = next(row["id"] for row in api.labels if row["name"] == "maintenance-decision")
+        self.assertEqual([(issue["title"], issue["labels"]) for issue in api.issues],
+                         [("Decide on unfixed GO-UNFIXED in example.test/lib", [decision]),
+                          ("Assess GO-FIXED in example.test/lib", [1]),
+                          ("Assess GO-UNREAD in example.test/lib", [1])])
+        self.assertIn("No fixed version of this module", api.issues[0]["body"])
+        self.assertEqual(created[0]["reason"], "no fixed version for this module")
+        # The identity is the advisory's, so an issue already filed for it,
+        # under either title, is never filed again.
+        self.assertEqual(maintenance.publish_findings("mine/watchtower", rows, "secret", api), 0)
+        assessed = GiteaFixture()
+        maintenance.publish_findings("mine/watchtower", [{**rows[0], "fixed": None}],
+                                     "secret", assessed)
+        self.assertEqual(maintenance.publish_findings("mine/watchtower", [rows[0]],
+                                                      "secret", assessed), 0)
 
     def test_open_assessment_gets_new_task_when_evidence_changes(self):
         api = GiteaFixture()
