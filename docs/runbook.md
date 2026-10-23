@@ -434,8 +434,35 @@ mounts nothing: each launch logs `skills: no shared skills checkout at ...`
 and the worker starts without fleet skills. A failed clone or pull only warns,
 so it never stops a deploy.
 
-To add or change a skill: commit it to `fleet-skills`, push, and redeploy. To
-update the skills without a full deploy:
+### Skills that come from AgentSkills
+
+Seven fleet skills are copies: their source of truth is the private GitHub
+repository `Citreum-LLC/AgentSkills`. They are `domain-modeling`,
+`failure-recipes`, `pre-landing-review`, `search-first`, `shared-code-audit`,
+`test-audit` and `writing-for-agents`, listed in `SKILLS` at the top of
+`bin/sync-fleet-skills`. Never edit these in `fleet-skills`; the next sync
+overwrites them. A change reaches workers this way:
+
+1. Edit the skill in AgentSkills, commit, and push to GitHub.
+2. From a clean, current AgentSkills checkout, run
+   `bin/sync-fleet-skills ~/path/to/AgentSkills --dry-run` to see the change,
+   then again without `--dry-run`. It clones `yalt/fleet-skills` into a
+   temporary directory, replaces each listed skill's directory with the version
+   committed at AgentSkills' HEAD (so deleted files go too), pushes a branch
+   `sync/agentskills-<commit>` and opens a pull request with `tea`. If
+   fleet-skills already matches it says so and opens nothing. It refuses when a
+   listed skill is missing from HEAD or has uncommitted files; other skills in
+   the checkout may be dirty and are never copied.
+3. Merge the fleet-skills pull request.
+4. Redeploy, or pull on devhost as below. `deploy.sh` fast-forwards
+   `~/agent-fleet/skills`, and workers see the new files.
+
+To send another AgentSkills skill to the fleet, check that it works headless
+(no questions to a person), add it to `SKILLS`, and run the sync.
+`FLEET_SKILLS_REPO` or `--fleet-skills` points the script at another clone URL.
+
+Skills that live only in fleet-skills: commit them there, push, and redeploy.
+To update the skills without a full deploy:
 
 ```sh
 ssh 192.168.1.154 git -C agent-fleet/skills pull --ff-only
