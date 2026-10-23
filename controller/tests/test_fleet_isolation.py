@@ -678,6 +678,42 @@ class PythonVerificationTests(unittest.TestCase):
         self.assertEqual(eol.call_args.args[0], "python")
         self.assertTrue(all("python:3.14-slim" in launch for launch in docker.launches()))
 
+    def test_without_requires_python_the_python_the_repository_runs_is_used(self):
+        # yalt/MassTranscribeGradio runs on python:3.9-slim; on the newest
+        # CPython its old pins had no wheels (vap-2h7h).
+        for files, image in (({".python-version": "3.10.14\n"}, "python:3.10-slim"),
+                             ({".python-version": "# pyenv\npypy3.10\n3.11\n"}, "python:3.11-slim"),
+                             ({"runtime.txt": "python-3.12.4\n"}, "python:3.12-slim"),
+                             ({"Dockerfile": "FROM python:3.9-slim\nCOPY . /app\n"}, "python:3.9-slim"),
+                             ({"docker/Dockerfile": "FROM python:3.11 AS build\nFROM python:3.10-slim\n"},
+                              "python:3.10-slim"),
+                             ({".python-version": "3.11\n", "Dockerfile": "FROM python:3.9\n"},
+                              "python:3.11-slim"),
+                             ({"pyproject.toml": '[project]\nname = "x"\nrequires-python = ">=3.12"\n',
+                               "Dockerfile": "FROM python:3.9\n"}, "python:3.12-slim")):
+            with self.subTest(files=files), tempfile.TemporaryDirectory() as directory, \
+                    patch("fleet.eol.EolClient.newest_stable") as newest:
+                for name, text in files.items():
+                    (Path(directory) / name).parent.mkdir(parents=True, exist_ok=True)
+                    (Path(directory) / name).write_text(text)
+                self.assertEqual(isolation.python_image(Path(directory)), image)
+                newest.assert_not_called()
+
+    def test_a_runtime_hint_without_a_minor_falls_back_to_the_newest(self):
+        for files in ({".python-version": "system\n"}, {"Dockerfile": "FROM python:3\n"},
+                      {"Dockerfile": "FROM python\n"}, {"runtime.txt": "python-3\n"}):
+            with self.subTest(files=files), tempfile.TemporaryDirectory() as directory, \
+                    patch("fleet.eol.EolClient.newest_stable", return_value={"cycle": "3.14"}):
+                for name, text in files.items():
+                    (Path(directory) / name).write_text(text)
+                self.assertEqual(isolation.python_image(Path(directory)), "python:3.14-slim")
+
+    def test_a_runtime_hint_for_an_unreleased_minor_fails_the_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / ".python-version").write_text("3.99\n")
+            with self.assertRaisesRegex(ValueError, r"\.python-version asks for 3\.99"):
+                isolation.python_image(Path(directory))
+
     def test_no_known_cpython_release_is_infrastructure(self):
         with patch("fleet.eol.EolClient.newest_stable", return_value=None):
             docker = FakeDocker()

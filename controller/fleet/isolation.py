@@ -521,10 +521,36 @@ def _snapshot_reader(snapshot: Path):
     return read_file, list_files
 
 
+def _runtime_python(read_file, list_files) -> tuple[str | None, str]:
+    """(minor, source) of the Python the repository runs on, or (None, "") when it does not say.
+
+    .python-version, then runtime.txt, then the lowest python image its
+    Dockerfiles build FROM. A hint without a minor ("system", python:3) says nothing.
+    """
+    from . import maintenance_host
+    text = read_file(".python-version") or ""
+    for line in text.splitlines():
+        match = re.match(r"(\d+)\.(\d+)(?:\.\d+)?\s*$", line.strip())
+        if match:
+            return f"{match.group(1)}.{match.group(2)}", ".python-version"
+    match = re.match(r"\s*python-(\d+)\.(\d+)", read_file("runtime.txt") or "")
+    if match:
+        return f"{match.group(1)}.{match.group(2)}", "runtime.txt"
+    minors = []
+    for row in maintenance_host.host_components(read_file, list_files).components:
+        match = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?", row.version)
+        if row.component == "docker-image:python" and match:
+            minors.append((int(match.group(1)), int(match.group(2))))
+    if minors:
+        return "%d.%d" % min(minors), "Dockerfile"
+    return None, ""
+
+
 def python_image(snapshot: Path, today=None) -> str:
     """The pinned image for a Python candidate: its lowest supported minor.
 
     Without requires-python (or Poetry's or the Pipfile's equivalent) it is the
+    Python the repository runs on (_runtime_python), and without that the
     newest CPython endoflife.date lists as supported. A minor that is not a
     released CPython (`>=3.99`) or a manifest that cannot be read raises
     ValueError, the candidate's fault; endoflife.date not answering raises
@@ -532,7 +558,10 @@ def python_image(snapshot: Path, today=None) -> str:
     """
     from datetime import date
     from . import eol, maintenance_python
-    minor = maintenance_python.lowest_python(_snapshot_reader(snapshot)[0])
+    read_file, list_files = _snapshot_reader(snapshot)
+    minor, source = maintenance_python.lowest_python(read_file), "requires-python"
+    if minor is None:
+        minor, source = _runtime_python(read_file, list_files)
     today = today or date.today()
     try:
         released = [str(row.get("cycle")) for row in eol.client().cycles("python")
@@ -546,7 +575,7 @@ def python_image(snapshot: Path, today=None) -> str:
             raise InfrastructureError(f"no supported CPython release is known ({minor or 'none'})")
     elif minor not in released:
         # Released but end-of-life minors still have images; an unreleased one never does.
-        raise ValueError(f"requires-python asks for {minor}, which is not a released CPython")
+        raise ValueError(f"{source} asks for {minor}, which is not a released CPython")
     return PYTHON_IMAGE.format(minor)
 
 
