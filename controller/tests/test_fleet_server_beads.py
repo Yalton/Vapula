@@ -513,7 +513,99 @@ def _lan_address():
     return None if address.startswith("127.") else address
 
 
+def _mysql_greeting(host, port, timeout):
+    """Whether a MySQL server answers on host:port. A server sends its
+    handshake (protocol version 10) unprompted, so a bare TCP accept from
+    some other listener does not count."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            header = sock.recv(5)
+    except OSError:
+        return False
+    return len(header) == 5 and header[4] == 10
+
+
+def _start_dolt_server(start, host, logs, deadline=30, attempts=3):
+    """Start dolt sql-server through start(port, log) and wait until it
+    answers. A server that exits first (its free port taken in between) is
+    started again on a new port; the last failure carries the server's log.
+    Returns (process, port)."""
+    for attempt in range(attempts):
+        port, log = _free_port(), logs / f"dolt-server-{attempt}.log"
+        process = start(port, log)
+        until = time.monotonic() + deadline
+        while process.poll() is None and time.monotonic() < until:
+            if _mysql_greeting(host, port, 0.5):
+                return process, port
+            time.sleep(0.2)
+        exited = process.poll()
+        if exited is None:
+            process.terminate()
+            process.wait(10)
+        what = f"exited with {exited}" if exited is not None else f"did not answer within {deadline}s"
+        tail = log.read_text(errors="replace")[-2000:] if log.exists() else ""
+        failure = f"dolt sql-server on port {port} {what}:\n{tail}"
+        if exited is None:
+            break  # a hung server is not a lost port race; another start would hide it
+    raise RuntimeError(failure)
+
+
 REAL = shutil.which("dolt") and REAL_BD and shutil.which("git")
+
+
+class ServerReadinessTests(unittest.TestCase):
+    """The fixture waits for its own dolt to speak MySQL, not just any listener (vap-2in0)."""
+
+    def listener(self, greeting):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        self.addCleanup(sock.close)
+
+        def serve():
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            with conn:
+                if greeting:
+                    conn.sendall(greeting)
+                time.sleep(1)
+        threading.Thread(target=serve, daemon=True).start()
+        return sock.getsockname()[1]
+
+    def test_only_a_mysql_handshake_counts_as_ready(self):
+        handshake = bytes([5, 0, 0, 0, 10]) + b"8.0\0"
+        self.assertTrue(_mysql_greeting("127.0.0.1", self.listener(handshake), 2))
+        self.assertFalse(_mysql_greeting("127.0.0.1", self.listener(b""), 0.3))
+        self.assertFalse(_mysql_greeting("127.0.0.1", self.listener(b"HTTP/1.1 200 OK\r\n"), 2))
+        self.assertFalse(_mysql_greeting("127.0.0.1", _free_port(), 0.3))
+
+    def test_a_server_that_exits_is_retried_on_a_new_port_then_reported_with_its_log(self):
+        starts = []
+
+        class Exited:
+            def poll(self):
+                return 1
+
+            def wait(self, timeout=None):
+                return 1
+
+        def start(port, log):
+            starts.append(port)
+            log.write_text(f"Port {port} already in use.\n")
+            return Exited()
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch(__name__ + "._mysql_greeting", return_value=True):
+            with self.assertRaises(RuntimeError) as raised:
+                _start_dolt_server(start, "127.0.0.1", Path(directory), deadline=5)
+        self.assertEqual(len(starts), 3)
+        self.assertEqual(len(set(starts)), 3)
+        self.assertIn("already in use", str(raised.exception))
+
+
 
 
 class _RealServerCase(unittest.TestCase):
@@ -535,12 +627,20 @@ class _RealServerCase(unittest.TestCase):
         data = root / "server"
         (data / "itest").mkdir(parents=True)
         subprocess.run(["dolt", "init"], cwd=data / "itest", env=env, check=True, capture_output=True)
-        self.port = _free_port()
-        self.server = subprocess.Popen(
-            ["dolt", "sql-server", "--data-dir", str(data), "--host", self.LISTEN,
-             "--port", str(self.port)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(self.server.wait, 10)
-        self.addCleanup(self.server.terminate)
+
+        def start(port, log):
+            with open(log, "w") as output:
+                server = subprocess.Popen(
+                    ["dolt", "sql-server", "--data-dir", str(data), "--host", self.LISTEN,
+                     "--port", str(port)], env=env, stdout=output, stderr=subprocess.STDOUT)
+            self.addCleanup(server.wait, 10)
+            self.addCleanup(server.terminate)
+            return server
+
+        try:
+            self.server, self.port = _start_dolt_server(start, self.HOST, root)
+        except RuntimeError as error:
+            self.fail(str(error))
         for name, value in (("HOST", self.HOST), ("PORT", self.port), ("USER", "root")):
             patcher = patch.object(server_beads, name, value)
             patcher.start()
@@ -548,11 +648,6 @@ class _RealServerCase(unittest.TestCase):
         patcher = patch.object(beads, "BD_BIN", REAL_BD)
         patcher.start()
         self.addCleanup(patcher.stop)
-        deadline = time.monotonic() + 30
-        while not server_beads.reachable(timeout=0.5):
-            if time.monotonic() > deadline:
-                self.fail("dolt sql-server did not start")
-            time.sleep(0.2)
         self.roots = [root / "stub-a", root / "stub-b"]
         patcher = patch.object(server_beads, "STUB_ROOT", self.roots[0])
         patcher.start()
